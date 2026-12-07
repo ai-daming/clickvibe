@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -9,29 +10,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 )
 
-// This file composes the two-layer review report (issue #239 review F3):
-// a reviewer verdict stores a core layer (decision brief / findings) plus a
-// technical evidence appendix, and the daemon folds only one selected field
-// into each needs_input prompt. The Feishu card must show the core as the
-// card body and keep the B appendix in the collapsible panel, without
-// duplicating content across fields or exposing raw verdict JSON. A matched
-// CHANGES_REQUIRED round-limit prompt additionally folds the priority-
-// ranked blocking findings into both surfaces.
-//
-// The prompt prefixes mirror apps/daemon/internal/runner/review.go
-// completeReview verbatim, so matching only accepts prompts the daemon
-// actually generated for the persisted report.
-
 const (
-	// reviewRoundLimitPromptPrefix precedes safeAttentionReport(verdict.Summary)
-	// when CHANGES_REQUIRED reaches the configured review round limit.
-	reviewRoundLimitPromptPrefix = "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n"
-	// reviewWaitPromptPrefix precedes safeAttentionReport(brief), where brief
-	// is the trimmed decisionBrief falling back to the summary when blank,
-	// for a WAIT verdict that needs a human decision.
-	reviewWaitPromptPrefix = "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n"
+	// The wire headings mirror the daemon runner. The historical prefixes
+	// additionally identify reports that can supply legacy evidence.
+	reviewRoundLimitHeading      = "达到配置的审查轮次上限。请确认如何处理以下审查发现。"
+	reviewWaitHeading            = "审查遇到需要人工处理的阻断。处理后回复即可重新审查。"
+	reviewRoundLimitPromptPrefix = reviewRoundLimitHeading + "\n\n"
+	reviewWaitPromptPrefix       = reviewWaitHeading + "\n\n"
 
 	reviewDecisionChangesRequired = "CHANGES_REQUIRED"
 	reviewDecisionWait            = "WAIT"
@@ -121,11 +109,6 @@ type rankedReviewFinding struct {
 	tier int
 }
 
-func reviewDisplay(text string) string {
-	text = visualReviewNewlines(text)
-	return feishu.AttentionMarkdown(text, len(text))
-}
-
 func reviewDedupeForm(text string) string {
 	return strings.Join(strings.Fields(text), " ")
 }
@@ -135,7 +118,7 @@ func reviewDedupeForm(text string) string {
 // shaped fallback (ID · Severity · Location · Impact · Fact) when the
 // summary is blank; entries with neither a summary nor textual parts
 // contribute nothing and never surface as raw JSON.
-func reviewFindingEntry(finding reviewFindingWire) (string, string, int) {
+func (s *Service) reviewFindingEntry(finding reviewFindingWire) (string, string, int) {
 	var tier int
 	switch {
 	case (finding.Blocking != nil && *finding.Blocking) ||
@@ -159,7 +142,7 @@ func reviewFindingEntry(finding reviewFindingWire) (string, string, int) {
 		}
 		text = strings.Join(parts, " · ")
 	}
-	text = reviewDisplay(text)
+	text = s.reviewPauseText(text)
 	return text, reviewDedupeForm(text), tier
 }
 
@@ -167,12 +150,12 @@ func reviewFindingEntry(finding reviewFindingWire) (string, string, int) {
 // and the structuredFindings into one priority-ordered list. Duplicates
 // collapse across fields on the folded key to the highest priority;
 // equal-priority entries keep their report order.
-func reviewPriorityFindings(verdict *reviewVerdictWire) []rankedReviewFinding {
+func (s *Service) reviewPriorityFindings(verdict *reviewVerdictWire) []rankedReviewFinding {
 	ranked := make([]rankedReviewFinding, 0, len(verdict.Findings)+len(verdict.Structured))
 	position := make(map[string]int, len(verdict.Findings)+len(verdict.Structured))
 	for _, source := range [][]reviewFindingWire{verdict.Findings, verdict.Structured} {
 		for _, finding := range source {
-			text, key, tier := reviewFindingEntry(finding)
+			text, key, tier := s.reviewFindingEntry(finding)
 			if key == "" {
 				continue
 			}
@@ -214,7 +197,7 @@ func reviewFindingsBlock(findings []rankedReviewFinding, summary, brief string) 
 
 func reviewCoreFits(core string) bool {
 	return utf8.RuneCountInString(core) <= feishu.AttentionCoreRunes &&
-		feishu.AttentionCardCoreFits(needsInputIntro+"\n\n"+core)
+		feishu.AttentionCardCoreFits(reviewRoundLimitIntro+"\n\n"+core)
 }
 
 // reviewFairSplit splits a prose allowance evenly, giving each piece what
@@ -227,9 +210,9 @@ func reviewFairSplit(firstLen, secondLen, budget int) (int, int) {
 // reviewFitProse holds the finding block fixed when measuring prose. A
 // single trailing ellipsis marks any cut, so each longer trial can only
 // use more space until the full prose fits and the marker is unnecessary.
-func reviewFitProse(context, block string, summary, brief []rune) (keptSummary, keptBrief, marked string, cut bool) {
+func reviewFitProse(block string, summary, brief []rune) (keptSummary, keptBrief, marked string, cut bool) {
 	full := reviewSections(string(summary), string(brief))
-	if reviewCoreFits(reviewSections(context, block, full)) {
+	if reviewCoreFits(reviewSections(block, full)) {
 		return string(summary), string(brief), full, false
 	}
 
@@ -240,7 +223,7 @@ func reviewFitProse(context, block string, summary, brief []rune) (keptSummary, 
 	limit := min(len(summary)+len(brief), feishu.AttentionCoreRunes+1)
 	firstTooLarge := sort.Search(limit, func(n int) bool {
 		s, b := prefix(n)
-		return !reviewCoreFits(reviewSections(context, block, reviewSections(s, b)+"…"))
+		return !reviewCoreFits(reviewSections(block, reviewSections(s, b)+"…"))
 	})
 	if firstTooLarge == 0 {
 		return "", "", "", true
@@ -291,15 +274,9 @@ func reviewPackFindings(block string, findings []rankedReviewFinding, summary, b
 	return packed, true
 }
 
-// reviewOverflowMarker can borrow the blank line before the finding
-// block when the core has room for the complete findings alone.
-func reviewOverflowMarker(context, core string) string {
+func reviewOverflowMarker(core string) string {
 	if reviewCoreFits(core + "…") {
 		return core + "…"
-	}
-	compact := context + "\n" + strings.TrimPrefix(core, context+"\n\n")
-	if compact != core && reviewCoreFits(compact+"…") {
-		return compact + "…"
 	}
 	return core
 }
@@ -307,9 +284,8 @@ func reviewOverflowMarker(context, core string) string {
 // reviewRoundLimitCore preserves all content when it fits. On overflow,
 // keep the round-limit context and allocate space to explicit blockers, then
 // legacy findings, prose, and finally nonblocking observations.
-func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictWire) string {
-	findings := reviewPriorityFindings(verdict)
-	prose := reviewSections(promptCore, complement)
+func reviewRoundLimitCore(summary, complement string, findings []rankedReviewFinding) string {
+	prose := reviewSections(summary, complement)
 	if len(findings) == 0 {
 		return prose
 	}
@@ -318,8 +294,6 @@ func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictW
 		return complete
 	}
 
-	context := strings.TrimSpace(reviewRoundLimitPromptPrefix)
-	summary := strings.TrimSpace(strings.TrimPrefix(promptCore, context))
 	endBlocking := sort.Search(len(findings), func(i int) bool {
 		return findings[i].tier != reviewFindingBlocking
 	})
@@ -331,26 +305,22 @@ func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictW
 	kept := reviewSections(summary, complement)
 	block := reviewFindingsBlock(prioritized, summary, complement)
 	proseCut := false
-	if !reviewCoreFits(reviewSections(context, block, kept)) {
+	if !reviewCoreFits(reviewSections(block, kept)) {
 		block = reviewFindingsBlock(prioritized, "", "")
-		if !reviewCoreFits(reviewSections(context, block)) {
-			fits := func(block string) bool {
-				return reviewCoreFits(reviewSections(context, block))
-			}
-			block, blockersNeedMarker := reviewPackFindings("", prioritized[:endBlocking], "", "", fits)
-			block, legacyNeedsMarker := reviewPackFindings(block, prioritized[endBlocking:], "", "", fits)
-			core := reviewSections(context, block)
+		if !reviewCoreFits(block) {
+			block, blockersNeedMarker := reviewPackFindings("", prioritized[:endBlocking], "", "", reviewCoreFits)
+			block, legacyNeedsMarker := reviewPackFindings(block, prioritized[endBlocking:], "", "", reviewCoreFits)
 			if blockersNeedMarker || legacyNeedsMarker {
-				return reviewOverflowMarker(context, core)
+				return reviewOverflowMarker(block)
 			}
-			return core
+			return block
 		}
 
 		summaryRunes, briefRunes := []rune(summary), []rune(complement)
 		// More visible prose can cover more findings. Each pass removes at
 		// least one bullet or stops, and never cuts back the visible prose.
 		for {
-			keptSummary, keptBrief, kept, proseCut = reviewFitProse(context, block, summaryRunes, briefRunes)
+			keptSummary, keptBrief, kept, proseCut = reviewFitProse(block, summaryRunes, briefRunes)
 			deduped := reviewFindingsBlock(prioritized, keptSummary, keptBrief)
 			if deduped == block {
 				break
@@ -359,11 +329,11 @@ func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictW
 		}
 	}
 	block, findingNeedsMarker := reviewPackFindings(block, observations, keptSummary, keptBrief, func(block string) bool {
-		return reviewCoreFits(reviewSections(context, block, kept))
+		return reviewCoreFits(reviewSections(block, kept))
 	})
-	core := reviewSections(context, block, kept)
+	core := reviewSections(block, kept)
 	if (proseCut && kept == "") || (findingNeedsMarker && !proseCut) {
-		return reviewOverflowMarker(context, core)
+		return reviewOverflowMarker(core)
 	}
 	return core
 }
@@ -510,88 +480,144 @@ func reviewApprovalLayers(report string) (string, string) {
 	return coreOut, appendixOut
 }
 
-// reviewNeedsInputLayers enriches only an exact daemon prompt for the
-// persisted verdict, matching the raw selected field before display
-// normalization. CHANGES_REQUIRED round-limit prompts select the summary
-// and gain the distinct brief and findings. WAIT selects the brief when
-// present, otherwise the summary, and uses findings only as a stand-in for
-// a bare core. Evidence stays in the appendix on both paths.
-func reviewNeedsInputLayers(report, prompt string) (string, string) {
-	if !strings.HasPrefix(prompt, reviewRoundLimitPromptPrefix) &&
-		!strings.HasPrefix(prompt, reviewWaitPromptPrefix) {
-		return splitAttentionAppendix(prompt)
+// detectReviewPause recognizes the wire heading and only its two known separators.
+func detectReviewPause(prompt string) (phase, body string) {
+	heading, rest, _ := strings.Cut(prompt, "\n")
+	switch heading {
+	case reviewWaitHeading:
+		phase = feishu.PhaseReviewWait
+	case reviewRoundLimitHeading:
+		phase = feishu.PhaseReviewRoundLimit
+	default:
+		return "", ""
+	}
+	if body, ok := strings.CutPrefix(rest, "\n"); ok {
+		return phase, body
+	}
+	if body, ok := strings.CutPrefix(rest, " \n"); ok {
+		return phase, body
+	}
+	return "", ""
+}
+
+var (
+	reviewPauseCommand = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
+	reviewVerdictField = regexp.MustCompile(`(?i)\\?"(?:decisionBrief|decision|breakerState|structuredFindings)\\?"\s*:`)
+	reviewJSONArray    = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|true\b|false\b|null\b)`)
+)
+
+func (s *Service) reviewPauseText(text string) string {
+	text = safeAttentionReport(recoveryEscape.ReplaceAllString(visualReviewNewlines(text), ""))
+	candidate := text
+	line, rest, _ := strings.Cut(candidate, "\n")
+	if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
+		if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+			return ""
+		}
+		candidate = rest
+	}
+	candidate = strings.TrimLeft(candidate, " \t\r\n\"\\\uFEFF")
+	// Bracketed Markdown links can start with digits or quoted labels.
+	jsonArray := reviewJSONArray.MatchString(candidate) && !strings.Contains(line, "](")
+	if strings.HasPrefix(candidate, "{") || jsonArray || reviewVerdictField.MatchString(text) {
+		return ""
+	}
+	// The recovery diagnostic flattens whitespace. Keep Markdown line breaks
+	// while applying the same credential masks to legacy and synthesized text.
+	if s.Config != nil {
+		for _, node := range s.Config.Daemons {
+			if node.Token != "" {
+				text = strings.ReplaceAll(text, node.Token, "[REDACTED]")
+			}
+		}
+		for _, bot := range s.Config.Bots {
+			if bot.AppSecret != "" {
+				text = strings.ReplaceAll(text, bot.AppSecret, "[REDACTED]")
+			}
+		}
+	}
+	text = RedactCredentials(text)
+	text = recoveryURLCredentials.ReplaceAllString(text, "${1}[REDACTED]@")
+	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
+	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
+	text = intake.SanitizeSecretsKeepLinks(text)
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if at := reviewPauseCommand.FindStringIndex(line); at != nil {
+			// Keep a complete preceding sentence when the command shares its line.
+			_, boundaryWidth := utf8.DecodeRuneInString(line[at[0]:])
+			cut := strings.LastIndexAny(line[:at[0]+boundaryWidth], "。！？")
+			if cut >= 0 {
+				_, width := utf8.DecodeRuneInString(line[cut:])
+				line = line[:cut+width]
+			} else {
+				line = ""
+			}
+		}
+		lines[i] = line
+	}
+	text = strings.Join(lines, "\n")
+	return feishu.AttentionMarkdown(text, len(text))
+}
+
+// Review pauses can use stored report fields only when the historical wire
+// text exactly matches the expected original field for that report.
+func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (string, string) {
+	rawCore, rawAppendix := splitAttentionAppendix(visualReviewNewlines(body))
+	core, appendix := s.reviewPauseText(rawCore), s.reviewPauseText(rawAppendix)
+	prefix, decision := reviewWaitPromptPrefix, reviewDecisionWait
+	if phase == feishu.PhaseReviewRoundLimit {
+		prefix, decision = reviewRoundLimitPromptPrefix, reviewDecisionChangesRequired
+	}
+	if !strings.HasPrefix(prompt, prefix) || strings.TrimSpace(body) == "" {
+		return core, appendix
 	}
 	verdict, _, ok := decodeReviewVerdict(report)
-	if !ok {
-		return splitAttentionAppendix(prompt)
+	if !ok || verdict.Decision.text != decision {
+		return core, appendix
 	}
-	var prefix, body string
-	briefSource := false
-	switch verdict.Decision.text {
-	case reviewDecisionChangesRequired:
-		prefix, body = reviewRoundLimitPromptPrefix, safeAttentionReport(verdict.Summary.text)
-	case reviewDecisionWait:
-		prefix = reviewWaitPromptPrefix
-		if strings.TrimSpace(verdict.DecisionBrief.text) != "" {
-			body, briefSource = safeAttentionReport(verdict.DecisionBrief.text), true
-		} else {
-			body = safeAttentionReport(verdict.Summary.text)
-		}
-	default:
-		return splitAttentionAppendix(prompt) // wrong verdict for either generated prompt
-	}
-	if body == "" || prompt != prefix+body {
-		return splitAttentionAppendix(prompt) // stale, mismatched, arbitrary or design-trip prompt
-	}
-	promptCore, promptAppendix := splitAttentionAppendix(visualReviewNewlines(prompt))
+	selected := verdict.Summary.text
+	briefSource := phase == feishu.PhaseReviewWait && strings.TrimSpace(verdict.DecisionBrief.text) != ""
 	if briefSource {
-		// WAIT with an explicit brief: the generated brief already supplies
-		// the A core, so the core stays exactly the generated prompt and only
-		// the summary feeds the appendix (its headed B, or the plain text
-		// when no headed appendix exists anywhere).
-		appendixOut := promptAppendix
-		_, otherAppendix := reviewFieldLayers(verdict.Summary)
-		if otherAppendix != "" && !strings.Contains(appendixOut, otherAppendix) {
-			if appendixOut != "" {
-				appendixOut += "\n\n"
+		selected = verdict.DecisionBrief.text
+	}
+	if body != safeAttentionReport(selected) {
+		return core, appendix
+	}
+
+	other := verdict.DecisionBrief
+	if briefSource {
+		other = verdict.Summary
+	}
+	otherCore, otherAppendix := reviewFieldLayers(other)
+	otherCore, otherAppendix = s.reviewPauseText(otherCore), s.reviewPauseText(otherAppendix)
+	if otherAppendix != "" && !strings.Contains(appendix, otherAppendix) {
+		appendix = reviewSections(appendix, otherAppendix)
+	}
+	if phase == feishu.PhaseReviewRoundLimit {
+		if otherCore != "" && strings.Contains(reviewDedupeForm(core), reviewDedupeForm(otherCore)) {
+			otherCore = ""
+		}
+		findings := s.reviewPriorityFindings(verdict)
+		return reviewRoundLimitCore(core, otherCore, findings), appendix
+	}
+
+	if core == "" {
+		core = otherCore
+		if core == "" {
+			var lines []string
+			seen := make(map[string]bool)
+			for _, finding := range publicReviewFindings(verdict) {
+				if text := s.reviewPauseText(finding); text != "" && !seen[text] {
+					seen[text] = true
+					lines = append(lines, "- "+text)
+				}
 			}
-			appendixOut += otherAppendix
+			core = strings.Join(lines, "\n")
 		}
-		if appendixOut == "" {
-			appendixOut = distinctPlainSummary(verdict.Summary, promptCore)
-		}
-		return promptCore, appendixOut
+	} else if briefSource && appendix == "" && otherCore != "" &&
+		!strings.Contains(reviewDedupeForm(core), reviewDedupeForm(otherCore)) {
+		appendix = otherCore
 	}
-	// Summary-generated prompt: only a matched CHANGES_REQUIRED round-limit
-	// prompt gains the priority-ranked findings and the folded brief
-	// complement; a WAIT prompt without a usable brief keeps its historical
-	// findings stand-in for a bare core.
-	coreOut := promptCore
-	complement, otherAppendix := reviewFieldLayers(verdict.DecisionBrief)
-	if prefix == reviewRoundLimitPromptPrefix {
-		coreOut, complement = reviewDisplay(coreOut), reviewDisplay(complement)
-		if complement != "" && strings.Contains(reviewDedupeForm(coreOut), reviewDedupeForm(complement)) {
-			complement = "" // already carried by the generated prompt field
-		}
-		coreOut = reviewRoundLimitCore(coreOut, complement, verdict)
-	} else {
-		if complement != "" {
-			if strings.Contains(coreOut, complement) {
-				complement = ""
-			}
-		} else if promptCore == strings.TrimSpace(prefix) {
-			complement = reviewFindingsCore(publicReviewFindings(verdict), coreOut)
-		}
-		if complement != "" {
-			coreOut = coreOut + "\n\n" + complement
-		}
-	}
-	appendixOut := promptAppendix
-	if otherAppendix != "" && !strings.Contains(appendixOut, otherAppendix) {
-		if appendixOut != "" {
-			appendixOut += "\n\n"
-		}
-		appendixOut += otherAppendix
-	}
-	return visualReviewNewlines(coreOut), visualReviewNewlines(appendixOut)
+	return core, appendix
 }

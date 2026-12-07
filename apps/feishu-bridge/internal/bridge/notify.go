@@ -190,6 +190,16 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 
 const needsInputIntro = "任务想跟你确认几个问题："
 
+// Review-pause display copy (issue #300): a daemon-generated review pause
+// replaces the generic needs_input intro with a phase-specific trusted
+// intro and names the one in-thread recovery action valid for the phase.
+const (
+	reviewWaitIntro              = "审查遇到需要人工处理的阻断："
+	reviewRoundLimitIntro        = "达到配置的审查轮次上限："
+	reviewWaitInstructions       = "处理完成后直接回复本话题即可继续审查。"
+	reviewRoundLimitInstructions = "请在本话题回复处理意见，任务将按答复继续开发。"
+)
+
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
@@ -207,11 +217,33 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
 	}
 	var core, appendix string
+	// cardPhase is the display phase stored with the card: the attention
+	// kind by default, upgraded only for a daemon-generated review pause.
+	// Routing, mentions and the outbox key stay keyed on the kind.
+	cardPhase := attention.Kind
+	reviewPause := false
 	switch attention.Kind {
 	case kindNeedsInput:
-		prefix = needsInputIntro
-		instructions = "请在此话题回复。"
-		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
+		if phase, body := detectReviewPause(attention.PromptText); phase == feishu.PhaseReviewWait || phase == feishu.PhaseReviewRoundLimit {
+			// Review pause: phase-specific trusted intro plus the single
+			// valid in-thread recovery action; the layers return the
+			// body-only core and the evidence appendix.
+			switch phase {
+			case feishu.PhaseReviewWait:
+				prefix, instructions = reviewWaitIntro, reviewWaitInstructions
+			case feishu.PhaseReviewRoundLimit:
+				prefix, instructions = reviewRoundLimitIntro, reviewRoundLimitInstructions
+			}
+			core, appendix = s.reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText, phase, body)
+			if core == "" {
+				core = "审查结论未提供可用的明细。"
+			}
+			cardPhase, reviewPause = phase, true
+		} else {
+			prefix = needsInputIntro
+			instructions = "请在此话题回复。"
+			core, appendix = splitAttentionAppendix(attention.PromptText)
+		}
 	case kindReadyToMerge:
 		prefix = mergeReadyHeader
 		// Reuse the scoped, valid approver mention audience: the approval
@@ -241,6 +273,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
 	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
+	if reviewPause && core != "" {
+		// Clip the assembled card block once so both surfaces show the same
+		// bounded review body, then strip the prefix for the assembly below.
+		core = strings.TrimPrefix(feishu.BoundAttentionCardCore(prefix+"\n\n"+core), prefix+"\n\n")
+	}
 
 	link := detail.PRURL
 	if feishu.AttentionLinkKind(link) != "PR" {
@@ -268,7 +305,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	payload := composeOutbound(body, link, mentions)
 	payload.AttentionCard = &store.AttentionCard{
-		Phase: attention.Kind, Core: cardCore, Appendix: appendix,
+		Phase: cardPhase, Core: cardCore, Appendix: appendix,
 		Instructions: strings.TrimSpace(instructions), Link: link,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
