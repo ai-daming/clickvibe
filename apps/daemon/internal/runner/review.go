@@ -313,17 +313,46 @@ var (
 	reviewPauseCommand    = regexp.MustCompile(`(?i)(^|[^a-z0-9_/.-])/(?:approve|merge|resume|steer|cancel|resolve[-_]unmerged|retry[-_]merge)($|[^a-z0-9_/-])`)
 	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
 	reviewVerdictObject   = regexp.MustCompile(`(?i)\{\s*\\*"(?:decision|baseline|breakerState|scopeAudit|decisionBrief|structuredFindings)\\*"\s*:`)
+	reviewJSONArray       = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|\\+"|true\b|false\b|null\b)`)
+	reviewSentenceEnd     = regexp.MustCompile(`[。！？]|[.!?](?:[ \t]+|$)`)
 )
 
-// A WAIT main section is prose. Reject standalone JSON objects, including
-// truncated and string-encoded ones, and embedded verdicts before bounding.
+// A WAIT main section is prose. Match the bridge's JSON shape checks before
+// bounding, including truncated and string-encoded JSON.
 func malformedReviewProse(text string) bool {
-	body := strings.TrimLeft(text, "\"\\`~ \t\n")
+	line, rest, _ := strings.Cut(text, "\n")
+	body := text
+	if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
+		if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+			return true
+		}
+		body = rest
+	}
+	body = strings.TrimLeft(body, "\"\\`~ \t\r\n\uFEFF")
 	if header, rest, ok := strings.Cut(body, "\n"); ok && strings.EqualFold(strings.TrimSpace(header), "json") {
 		body = strings.TrimSpace(rest)
 	}
-	body = strings.TrimSpace(strings.TrimLeft(body, "["))
-	return strings.HasPrefix(body, "{") || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
+	// Markdown links may have labels that start with a JSON scalar.
+	jsonArray := reviewJSONArray.MatchString(body) && !strings.Contains(line, "](")
+	return strings.HasPrefix(body, "{") || jsonArray || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
+}
+
+// Keep complete sentences before the first command on a line. Drop the
+// sentence containing the command and the rest of that line together.
+func filterReviewWaitCommands(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if command := reviewPauseCommand.FindStringIndex(line); command != nil {
+			// The match includes a preceding boundary rune, which may end a sentence.
+			_, width := utf8.DecodeRuneInString(line[command[0]:])
+			ends := reviewSentenceEnd.FindAllStringIndex(line[:command[0]+width], -1)
+			lines[i] = ""
+			if len(ends) > 0 {
+				lines[i] = strings.TrimRight(line[:ends[len(ends)-1][1]], " \t")
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 // Use the normal attention sanitizer before inspecting text that will be
@@ -343,12 +372,11 @@ func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string) {
 		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
 	default:
 		if reviewPauseCommand.MatchString(main) {
-			lines := slices.DeleteFunc(strings.Split(main, "\n"), reviewPauseCommand.MatchString)
-			main = strings.TrimSpace(strings.Join(lines, "\n"))
+			main = filterReviewWaitCommands(main)
 			if malformedReviewProse(main) {
 				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。"
 			}
-			reason = "审查简报包含此阶段无法执行的命令，相关行已省略。"
+			reason = "审查简报包含此阶段无法执行的命令，相关内容已省略。"
 		} else if utf8.RuneCountInString(main) > reviewBriefLimit {
 			reason = "审查简报超出显示长度，部分内容已截断。"
 		} else if strings.Contains(main, "[REDACTED]") {
@@ -801,7 +829,16 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 	}
 	summary := sanitizeAttentionComponent(verdict.Summary, task)
 	mainSummary, summaryEvidence := splitReviewAppendix(summary)
-	if reviewPauseCommand.MatchString(mainSummary) || (verdict.Decision == review.Wait && malformedReviewProse(mainSummary)) {
+	if verdict.Decision == review.Wait {
+		if malformedReviewProse(mainSummary) {
+			mainSummary = ""
+		} else if reviewPauseCommand.MatchString(mainSummary) {
+			mainSummary = filterReviewWaitCommands(mainSummary)
+			if malformedReviewProse(mainSummary) {
+				mainSummary = ""
+			}
+		}
+	} else if reviewPauseCommand.MatchString(mainSummary) {
 		mainSummary = ""
 	}
 	if reviewPauseCommand.MatchString(briefEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(briefEvidence)) {
