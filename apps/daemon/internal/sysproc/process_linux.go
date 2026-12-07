@@ -28,12 +28,18 @@ var bootID = sync.OnceValues(func() (string, error) {
 // pid reuse. The marker format is unchanged from previous releases so
 // recorded markers keep matching.
 func inspectProcess(pid int) (procState, error) {
-	statRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return inspectProcessWithStatReader(pid, os.ReadFile)
+}
+
+func inspectProcessWithStatReader(pid int, readStat func(string) ([]byte, error)) (procState, error) {
+	path := fmt.Sprintf("/proc/%d/stat", pid)
+	statRaw, err := readStat(path)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		// Linux can return ESRCH if the task exits after stat is opened.
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 			return procState{}, ErrProcessAbsent
 		}
-		return procState{}, fmt.Errorf("sysproc: read /proc/%d/stat: %w", pid, err)
+		return procState{}, fmt.Errorf("sysproc: read %s: %w", path, err)
 	}
 	s := string(statRaw)
 	i := strings.LastIndex(s, ")")
