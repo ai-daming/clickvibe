@@ -119,6 +119,10 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("recovered in-flight promotions as unknown", "count", recovered)
 	}
 
+	if err := db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+		return fmt.Errorf("intake:close startup recovery: %s", store.RootReactionPersistenceCause(err))
+	}
+
 	bots := make(map[string]*feishu.Client, len(cfg.Bots))
 	for name, bot := range cfg.Bots {
 		bots[name] = feishu.New(feishu.Options{

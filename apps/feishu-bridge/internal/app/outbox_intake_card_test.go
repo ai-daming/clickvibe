@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -47,20 +48,22 @@ const (
 // the app log for safe-cause assertions and every text reply's idempotency
 // UUID and recipient for the stable-UUID assertions.
 type intakeCardFixture struct {
-	logs           bytes.Buffer
-	auths          atomic.Int32
-	textReplies    atomic.Int32 // plain text replies (notice + fallback sends)
-	cardCreates    atomic.Int32 // interactive card creates
-	patches        atomic.Int32
-	reads          atomic.Int32 // any GET on the card path: must stay zero
-	failFirstAuth  bool
-	dropFirstPatch bool   // apply the card PATCH, then tear the connection
-	patchStatus    int    // nonzero: respond with this refusal status
-	patchBody      string // body for patchStatus
-	failNextText   int    // first N text replies answer 500
+	logs             bytes.Buffer
+	auths            atomic.Int32
+	textReplies      atomic.Int32 // plain text replies (notice + fallback sends)
+	cardCreates      atomic.Int32 // interactive card creates
+	patches          atomic.Int32
+	reads            atomic.Int32 // any GET on the card path: must stay zero
+	failFirstAuth    bool
+	dropFirstPatch   bool   // apply the card PATCH, then tear the connection
+	rejectFirstPatch bool   // reject exactly the first card PATCH
+	patchStatus      int    // nonzero: respond with this refusal status
+	patchBody        string // body for patchStatus
+	failNextText     int    // first N text replies answer 500
 
 	mu          sync.Mutex
 	patchBodies []string // raw JSON per PATCH attempt
+	patchPaths  []string // Feishu target per PATCH attempt
 	replyUUIDs  []string // idempotency uuid per text reply attempt
 	replyTo     []string // recipient message id per text reply attempt
 	replyTexts  []string // transmitted text content per text reply attempt
@@ -128,11 +131,11 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_fallback_reply","root_id":"om_root"}}`)
 	})
-	mux.HandleFunc("/open-apis/im/v1/messages/"+intakeCardMessage, func(w http.ResponseWriter, r *http.Request) {
+	patch := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPatch:
-			fx.patches.Add(1)
+			attempt := fx.patches.Add(1)
 			wire, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Error(err)
@@ -140,8 +143,9 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			}
 			fx.mu.Lock()
 			fx.patchBodies = append(fx.patchBodies, string(wire))
+			fx.patchPaths = append(fx.patchPaths, r.URL.Path)
 			fx.mu.Unlock()
-			if fx.dropFirstPatch && fx.patches.Load() == 1 {
+			if fx.dropFirstPatch && attempt == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
@@ -150,8 +154,12 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 				_ = conn.Close()
 				return
 			}
-			if fx.patchStatus != 0 {
-				w.WriteHeader(fx.patchStatus)
+			status := fx.patchStatus
+			if fx.rejectFirstPatch && attempt == 1 {
+				status = http.StatusBadRequest
+			}
+			if status != 0 {
+				w.WriteHeader(status)
 				fmt.Fprint(w, fx.patchBody)
 				return
 			}
@@ -162,7 +170,9 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		default:
 			http.NotFound(w, r)
 		}
-	})
+	}
+	mux.HandleFunc("/open-apis/im/v1/messages/"+intakeCardMessage, patch)
+	mux.HandleFunc("/open-apis/im/v1/messages/om_new_card", patch)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	h.app.Bots[testBotName] = feishu.New(feishu.Options{AppID: "cli_intake_card", AppSecret: "local-test-secret", Domain: srv.URL})
@@ -1215,4 +1225,585 @@ func TestMergedCardPatchCarriesSanitizedStatsLines(t *testing.T) {
 			panel.Tag, panel.Expanded)
 	}
 
+}
+
+type oversizedReceiptAgent struct{ scriptAgent }
+
+func (a *oversizedReceiptAgent) Intake(ctx context.Context, req intake.Request) (intake.Result, error) {
+	res, err := a.scriptAgent.Intake(ctx, req)
+	if res.Draft != nil {
+		res.Draft.Title = "导出标题 " + strings.Repeat("测🙂", 20)
+		res.Draft.Goal = "提供\u2028导出入口。\n" + strings.Repeat("目🙂", 200) + "。这是第三句。"
+	}
+	return res, err
+}
+
+type receiptCreateRecorder struct {
+	fakeGH
+	creates atomic.Int32
+}
+
+func (g *receiptCreateRecorder) CreateIssue(ctx context.Context, config, repo string, req intake.CreateIssueRequest) (intake.IssueRef, error) {
+	g.creates.Add(1)
+	return g.fakeGH.CreateIssue(ctx, config, repo, req)
+}
+
+func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
+	for _, mode := range []string{"confirmed", "missing delivery ID", "rejected", "ambiguous", "rejected superseded"} {
+		t.Run(mode, func(t *testing.T) {
+			fx := &intakeCardFixture{dropFirstPatch: mode == "ambiguous"}
+			if mode == "rejected" || mode == "rejected superseded" {
+				fx.patchStatus = http.StatusBadRequest
+				fx.patchBody = `{"code":230099,"msg":"private body"}`
+			}
+			h := newIntakeCardHarness(t, fx)
+			ctx := t.Context()
+			in := store.Intake{ID: "in_339", Bot: testBotName, ChatID: testChatID,
+				Repo: testRepo, RootMessageID: "om_root1", RequesterOpenID: testRequester, State: intake.StateCollecting}
+			if _, err := h.db.CreateIntake(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			const old = "notice:intake:in_339:card:msg_1"
+			const next = "notice:intake:in_339:card:msg_2"
+			const receipt = "notify:octo/demo#7:promoted"
+			queueIntakeCardRow(t, ctx, h, old, "", &store.IntakeCard{Anchor: old, Phase: "intake", Timeline: []string{"旧分析"}})
+			oldID := intakeCardMessage
+			if mode == "missing delivery ID" {
+				oldID = ""
+			}
+			if err := h.db.CompleteOutbox(ctx, old, oldID); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "rejected superseded" {
+				const business = old + "/superseded"
+				queueIntakeCardRow(t, ctx, h, business, "本轮提交已暂停，点点会按最新消息继续处理。",
+					&store.IntakeCard{Anchor: old, Finished: true, CardOnly: true})
+				h.pollOutbox(t, ctx)
+				if status, receipt, target := intakeCardRowState(t, ctx, h, business); status != store.OutboxSent ||
+					receipt != "" || target != oldID || fx.patches.Load() != 1 {
+					t.Fatalf("rejected business final: %s %q %q, PATCH=%d", status, receipt, target, fx.patches.Load())
+				}
+				reopenStoreForTest(t, h)
+				t.Cleanup(func() { h.db.Close() })
+			}
+			if mode == "confirmed" {
+				queueIntakeCardRow(t, ctx, h, next, "", &store.IntakeCard{Anchor: next, Phase: "intake"})
+				if err := h.db.CompleteOutbox(ctx, next, "om_new_card"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := h.db.AddMessage(ctx, store.Message{IntakeID: in.ID, MessageID: "msg_2",
+				Text: "请新建 Issue：修复导出入口", SenderOpenID: testRequester, Role: intake.RoleUser}); err != nil {
+				t.Fatal(err)
+			}
+			gh := &receiptCreateRecorder{}
+			svc := intake.New(intake.Options{Store: h.db, Routes: h.app.Config.Routes,
+				Agent: &oversizedReceiptAgent{}, GitHub: gh, AttachmentDir: t.TempDir(),
+				Download: func(context.Context, string, string, feishu.Resource, string, int64) (feishu.Attachment, error) {
+					return feishu.Attachment{}, fmt.Errorf("unexpected download")
+				}})
+			drain, stop := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- svc.RunDrain(drain, ctx) }()
+			defer func() { stop(); <-done }()
+			waitFor(t, "durable successful create", func() bool {
+				_, err := h.db.OutboxItem(ctx, receipt)
+				return err == nil
+			})
+			for range 3 {
+				h.pollOutbox(t, ctx)
+			}
+			status, remoteID, marker := intakeCardRowState(t, ctx, h, old+"/recovery-close")
+			switch mode {
+			case "ambiguous":
+				if status != store.OutboxParked || marker != oldID || remoteID != "" {
+					t.Fatalf("unknown PATCH outcome: %s %s %s", status, remoteID, marker)
+				}
+				requireIntakeCardLog(t, fx, []string{"parked for human verification", "phase=intake:close"}, nil)
+			case "confirmed":
+				if status != store.OutboxSent || remoteID != oldID {
+					t.Fatalf("confirmed closure: %s %s", status, remoteID)
+				}
+			default:
+				if status != store.OutboxSent || remoteID != "" {
+					t.Fatalf("unconfirmed closure: %s %s", status, remoteID)
+				}
+				requireIntakeCardLog(t, fx, []string{"remote Intake card closure unconfirmed", "phase=intake:close"}, []string{"private body"})
+			}
+			wantPatches := map[string]int32{"confirmed": 2, "rejected": 1, "ambiguous": 1, "rejected superseded": 2}[mode]
+			if fx.patches.Load() != wantPatches || fx.reads.Load() != 0 || gh.creates.Load() != 1 {
+				t.Fatalf("PATCH=%d GET=%d creates=%d", fx.patches.Load(), fx.reads.Load(), gh.creates.Load())
+			}
+			if mode == "rejected superseded" {
+				current, err := h.db.IntakeByID(ctx, in.ID)
+				if err != nil || current.State != intake.StatePromoted {
+					t.Fatalf("promotion did not settle independently of closure: %+v, %v", current, err)
+				}
+				if marker != oldID || len(fx.patchPaths) != 2 ||
+					fx.patchPaths[0] != "/open-apis/im/v1/messages/"+oldID || fx.patchPaths[1] != fx.patchPaths[0] {
+					t.Fatalf("closure changed its saved target: %q, paths=%v", marker, fx.patchPaths)
+				}
+				if !strings.Contains(fx.patchBodies[1], "本轮处理结束") {
+					t.Fatalf("next batch did not send the completed card: %s", fx.patchBodies[1])
+				}
+			}
+			row, err := h.db.OutboxItem(ctx, receipt)
+			var p store.OutboundPayload
+			if err != nil || row.Status != store.OutboxSent || json.Unmarshal(row.Payload, &p) != nil {
+				t.Fatalf("durable delivered receipt: %+v %v", row, err)
+			}
+			lines := strings.Split(p.Text, "\n")
+			if len(lines) != 3 || lines[0] != "需求已建 Issue：https://github.com/octo/demo/issues/7" ||
+				!strings.HasPrefix(lines[1], "标题：导出标题 ") || utf8.RuneCountInString(lines[1]) != 48 ||
+				!strings.HasPrefix(lines[2], "目标：提供 导出入口。 ") || utf8.RuneCountInString(lines[2]) != 243 ||
+				!feishu.FitsPlainOutgoingBudget(p.Text) || !utf8.ValidString(p.Text) {
+				t.Fatalf("receipt was not bounded and single-line per field: %q", p.Text)
+			}
+			if mode == "confirmed" {
+				var content struct{ Content string }
+				if json.Unmarshal([]byte(fx.patchBodies[1]), &content) != nil ||
+					!strings.Contains(content.Content, "本轮处理结束") ||
+					!strings.Contains(content.Content, lines[1]) || !strings.Contains(content.Content, lines[2]) ||
+					!strings.Contains(content.Content, "https://github.com/octo/demo/issues/7") ||
+					!strings.Contains(fx.patchBodies[0], "本轮处理结束") ||
+					strings.Contains(fx.patchBodies[0], "点点正在分析需求") {
+					t.Fatalf("unexpected rendered card payloads: %v", fx.patchBodies)
+				}
+			} else if len(fx.replyTexts) != 1 || fx.replyTexts[0] != p.Text {
+				t.Fatalf("unexpected receipt fallback: %v", fx.replyTexts)
+			}
+			if binding, err := h.db.BindingByIssue(ctx, "octo/demo#7"); err != nil || binding == nil || binding.RootMessageID != in.RootMessageID {
+				t.Fatalf("binding = %+v, %v", binding, err)
+			}
+			if _, err := h.db.OutboxItem(ctx, "scan:octo/demo#7"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestHistoricalIntakeClosureOrdersDeferredNewCard(t *testing.T) {
+	fx := &intakeCardFixture{failFirstAuth: true}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	const old = "notice:intake:in_339:card:msg_1"
+	const next = "notice:intake:in_339:card:msg_2"
+	queueIntakeCardRow(t, ctx, h, old, "", &store.IntakeCard{Anchor: old, Phase: "intake"})
+	if err := h.db.CompleteOutbox(ctx, old, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	// A legacy outbox can already contain the later anchor when recovery
+	// appends the closure. The row's insertion order alone is insufficient.
+	queueIntakeCardRow(t, ctx, h, next, "", &store.IntakeCard{Anchor: next, Phase: "intake"})
+	if err := h.db.CloseIntakeCards(ctx, "in_339", "msg_2", "本轮分析已结束。"); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 1; pass <= 3; pass++ {
+		h.pollOutbox(t, ctx)
+		switch pass {
+		case 1:
+			if fx.cardCreates.Load() != 0 || fx.patches.Load() != 0 {
+				t.Fatalf("new card appeared while closure was deferred: %+v", fx.cardCreates.Load())
+			}
+		case 2:
+			if fx.cardCreates.Load() != 0 || fx.patches.Load() != 1 {
+				t.Fatal("second poll must close A before opening B")
+			}
+		case 3:
+			if fx.cardCreates.Load() != 1 || fx.patches.Load() != 1 {
+				t.Fatal("third poll must open B without replaying A's closure")
+			}
+		}
+	}
+}
+
+func TestHistoricalIntakeStartupAndPendingAnchor(t *testing.T) {
+	for _, state := range []string{"sent", "unattempted", "attempted", "substantive final"} {
+		t.Run(state, func(t *testing.T) {
+			fx := &intakeCardFixture{}
+			h := newIntakeCardHarness(t, fx)
+			ctx := t.Context()
+			const anchor = "notice:intake:in_339_idle:card:msg_1"
+			const reply = "notice:intake:in_339_idle:reply:msg_1"
+			const lateProgress = anchor + "/update/4"
+			if _, err := h.db.CreateIntake(ctx, store.Intake{ID: "in_339_idle", Bot: testBotName,
+				ChatID: testChatID, Repo: testRepo, RootMessageID: "om_root1",
+				RequesterOpenID: testRequester, State: intake.StateCollecting}); err != nil {
+				t.Fatal(err)
+			}
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			switch state {
+			case "sent", "substantive final":
+				if err := h.db.CompleteOutbox(ctx, anchor, intakeCardMessage); err != nil {
+					t.Fatal(err)
+				}
+			case "attempted":
+				if ok, err := h.db.BeginOutbox(ctx, anchor); err != nil || !ok {
+					t.Fatalf("anchor attempt = %v %v", ok, err)
+				}
+			}
+			if state == "substantive final" {
+				queueIntakeCardRow(t, ctx, h, reply, "保留真实结果",
+					&store.IntakeCard{Anchor: anchor, Finished: true})
+			}
+			reopenStoreForTest(t, h)
+			t.Cleanup(func() { h.db.Close() })
+			for range 2 {
+				if err := h.db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueIntakeCardRow(t, ctx, h, lateProgress, "",
+				&store.IntakeCard{Anchor: anchor, Phase: "intake", Timeline: []string{"过期分析"}})
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+			wantPatches := int32(0)
+			if state == "sent" || state == "substantive final" {
+				wantPatches = 1
+			}
+			if fx.cardCreates.Load() != 0 || fx.patches.Load() != wantPatches || fx.textReplies.Load() != 0 {
+				t.Fatalf("POST card=%d PATCH=%d POST text=%d", fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load())
+			}
+			if status, message, marker := intakeCardRowState(t, ctx, h, lateProgress); status != store.OutboxSent || message != "" || marker != "" {
+				t.Fatalf("late progress acquired delivery evidence: %s %s %s", status, message, marker)
+			}
+			if state == "substantive final" {
+				if _, err := h.db.OutboxItem(ctx, anchor+"/recovery-close"); err != store.ErrNotFound {
+					t.Fatalf("startup replaced substantive final: %v", err)
+				}
+				if !strings.Contains(fx.patchBodies[0], "保留真实结果") {
+					t.Fatalf("substantive final missing from PATCH: %v", fx.patchBodies)
+				}
+			}
+			if state == "attempted" {
+				if status, _, _ := intakeCardRowState(t, ctx, h, anchor); status != store.OutboxParked {
+					t.Fatalf("possibly dispatched anchor = %s", status)
+				}
+			}
+		})
+	}
+}
+
+func TestIntakeStartupClosureDeliveryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		patches int32
+		texts   int32
+		closure bool
+	}{
+		{name: "rejected hold", patches: 2, closure: true},
+		{name: "rejected text final", patches: 2, texts: 1, closure: true},
+		{name: "rejected recovery", patches: 2, closure: true},
+		{name: "confirmed final", patches: 1},
+		{name: "parked ambiguous final", patches: 1},
+		{name: "pending ambiguous final"},
+		{name: "pending ambiguous progress", closure: true},
+		{name: "queued final", patches: 1},
+		{name: "queued recovery", patches: 1, closure: true},
+		{name: "queued recovery with later rejected final", patches: 2, closure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &intakeCardFixture{
+				dropFirstPatch:   tc.name == "parked ambiguous final",
+				rejectFirstPatch: strings.HasPrefix(tc.name, "rejected ") || tc.name == "queued recovery with later rejected final",
+				patchBody:        `{"code":230099,"msg":"private rejection detail"}`,
+			}
+			if tc.name == "rejected recovery" {
+				fx.patchStatus = http.StatusBadRequest
+			}
+			h := newIntakeCardHarness(t, fx)
+			t.Cleanup(func() { h.db.Close() })
+			ctx := t.Context()
+			const anchor = "notice:intake:in_339_recovery:card:msg_1"
+			const final = anchor + "/hold"
+			const closure = anchor + "/recovery-close"
+			const closureText = "本轮分析已中断。"
+			sweep := func() {
+				t.Helper()
+				if err := h.db.CloseIntakeCards(ctx, "", "", closureText); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			h.pollOutbox(t, ctx)
+			if strings.HasPrefix(tc.name, "queued recovery") {
+				sweep()
+			}
+			if tc.name != "queued recovery" {
+				progress := tc.name == "pending ambiguous progress"
+				queueIntakeCardRow(t, ctx, h, final, "本轮先保留需求。",
+					&store.IntakeCard{Anchor: anchor, Finished: !progress, CardOnly: tc.name != "rejected text final"})
+				switch tc.name {
+				case "pending ambiguous final", "pending ambiguous progress":
+					if first, err := h.db.BeginExecutionCardPatch(ctx, final, intakeCardMessage); !first || err != nil {
+						t.Fatalf("journal claim = %v, %v", first, err)
+					}
+				case "queued final", "queued recovery with later rejected final":
+				default:
+					h.pollOutbox(t, ctx)
+				}
+			}
+			if tc.name == "rejected hold" {
+				state, receipt, marker := intakeCardRowState(t, ctx, h, final)
+				if state != store.OutboxSent || receipt != "" || marker != intakeCardMessage || fx.patches.Load() != 1 {
+					t.Fatalf("legacy rejected hold = %s, %q, %q; PATCH=%d", state, receipt, marker, fx.patches.Load())
+				}
+			}
+			for range 3 {
+				reopenStoreForTest(t, h)
+				sweep()
+				sweep()
+				h.pollOutbox(t, ctx)
+				h.pollOutbox(t, ctx)
+			}
+			if tc.name == "pending ambiguous progress" {
+				const late = anchor + "/update/2"
+				queueIntakeCardRow(t, ctx, h, late, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+				h.pollOutbox(t, ctx)
+				state, receipt, marker := intakeCardRowState(t, ctx, h, late)
+				if state != store.OutboxSent || receipt != "" || marker != "" {
+					t.Fatalf("late progress acquired delivery evidence: %s, %q, %q", state, receipt, marker)
+				}
+			}
+			if !tc.closure {
+				if _, err := h.db.OutboxItem(ctx, closure); err != store.ErrNotFound {
+					t.Fatalf("unexpected recovery row: %v", err)
+				}
+			} else {
+				wantReceipt, wantMarker := intakeCardMessage, intakeCardMessage
+				if tc.name == "rejected recovery" {
+					wantReceipt = ""
+					requireIntakeCardLog(t, fx, []string{"remote Intake card closure unconfirmed after PATCH rejection", "phase=intake:close"},
+						[]string{"private rejection detail"})
+				}
+				if tc.name == "pending ambiguous progress" {
+					wantReceipt, wantMarker = "", ""
+				}
+				state, receipt, marker := intakeCardRowState(t, ctx, h, closure)
+				if state != store.OutboxSent || receipt != wantReceipt || marker != wantMarker {
+					t.Fatalf("recovery row = %s, %q, %q", state, receipt, marker)
+				}
+			}
+			if tc.name == "parked ambiguous final" || tc.name == "pending ambiguous final" {
+				state, receipt, marker := intakeCardRowState(t, ctx, h, final)
+				if state != store.OutboxParked || receipt != "" || marker != intakeCardMessage {
+					t.Fatalf("ambiguous final = %s, %q, %q", state, receipt, marker)
+				}
+			}
+			if fx.cardCreates.Load() != 1 || fx.patches.Load() != tc.patches ||
+				fx.textReplies.Load() != tc.texts || fx.reads.Load() != 0 {
+				t.Fatalf("card POST=%d PATCH=%d text POST=%d GET=%d",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+			for _, path := range fx.patchPaths {
+				if path != "/open-apis/im/v1/messages/"+intakeCardMessage {
+					t.Fatalf("PATCH path = %q", path)
+				}
+			}
+			if tc.name == "rejected hold" {
+				state, receipt, marker := intakeCardRowState(t, ctx, h, final)
+				if state != store.OutboxSent || receipt != "" || marker != intakeCardMessage {
+					t.Fatalf("original hold changed: %s, %q, %q", state, receipt, marker)
+				}
+				var envelope struct{ Content string }
+				if err := json.Unmarshal([]byte(fx.patchBodies[1]), &envelope); err != nil {
+					t.Fatal(err)
+				}
+				var card struct {
+					Header struct {
+						Template string
+						Title    struct{ Content string }
+					}
+					Body struct{ Elements []json.RawMessage }
+				}
+				if err := json.Unmarshal([]byte(envelope.Content), &card); err != nil {
+					t.Fatal(err)
+				}
+				if card.Header.Title.Content != "本轮处理结束" || card.Header.Template != "grey" ||
+					len(card.Body.Elements) == 0 || !strings.Contains(envelope.Content, closureText) ||
+					strings.Contains(envelope.Content, "本轮先保留需求。") {
+					t.Fatalf("unexpected completed card: %s", envelope.Content)
+				}
+				t.Logf("completed_card_json=%s", envelope.Content)
+				t.Logf("card_posts=%d patches=%d text_posts=%d gets=%d patch_paths=%v",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load(), fx.patchPaths)
+			}
+		})
+	}
+}
+
+func TestIntakeClosureRecoverySharedBusinessKey(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		patches         int32
+		businessStatus  string
+		businessReceipt string
+		businessTarget  string
+		recovery        bool
+		recoveryReceipt string
+	}{
+		{"queued", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, false, ""},
+		{"rejected", 2, store.OutboxSent, "", intakeCardMessage, true, intakeCardMessage},
+		{"confirmed", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, false, ""},
+		{"journaled", 0, store.OutboxParked, "", intakeCardMessage, false, ""},
+		{"parked unknown", 1, store.OutboxParked, "", intakeCardMessage, false, ""},
+		{"missing anchor receipt", 0, store.OutboxSent, "", "", true, ""},
+		{"legacy recovery rejected", 1, store.OutboxSent, "", intakeCardMessage, false, ""},
+		{"confirmed after staging", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, true, ""},
+		{"journaled after staging", 0, store.OutboxParked, "", intakeCardMessage, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &intakeCardFixture{
+				rejectFirstPatch: tc.name == "rejected" || tc.name == "legacy recovery rejected",
+				dropFirstPatch:   tc.name == "parked unknown",
+				patchBody:        `{"code":230099,"msg":"private rejection detail"}`,
+			}
+			h := newIntakeCardHarness(t, fx)
+			t.Cleanup(func() { h.db.Close() })
+			ctx := t.Context()
+			const anchor = "notice:intake:in_shared:card:msg_1"
+			const business = anchor + "/superseded"
+			const recovery = anchor + "/recovery-close"
+			const businessText = "本轮提交已暂停，点点会按最新消息继续处理。"
+			const closureText = "本轮分析已中断。"
+
+			sweep := func() {
+				t.Helper()
+				if err := h.db.CloseIntakeCards(ctx, "", "", closureText); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			wantCreates := int32(1)
+			if tc.name == "missing anchor receipt" {
+				if err := h.db.CompleteOutbox(ctx, anchor, ""); err != nil {
+					t.Fatal(err)
+				}
+				wantCreates = 0
+			} else {
+				h.pollOutbox(t, ctx)
+			}
+			if strings.HasSuffix(tc.name, "after staging") {
+				sweep()
+			}
+
+			text := businessText
+			card := &store.IntakeCard{Anchor: anchor, Finished: true, CardOnly: true}
+			if tc.name == "legacy recovery rejected" {
+				card.Phase = "intake:close"
+				text = closureText
+			}
+			queueIntakeCardRow(t, ctx, h, business, text, card)
+			switch tc.name {
+			case "queued":
+				// The startup sweep must leave this business write eligible.
+			case "journaled", "journaled after staging":
+				if first, err := h.db.BeginExecutionCardPatch(ctx, business, intakeCardMessage); !first || err != nil {
+					t.Fatalf("journal claim = %v, %v", first, err)
+				}
+			case "confirmed after staging":
+				row, err := h.db.OutboxItem(ctx, business)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.app.deliver(ctx, row)
+			default:
+				h.pollOutbox(t, ctx)
+			}
+
+			for range 3 {
+				reopenStoreForTest(t, h)
+				sweep()
+				sweep()
+				h.pollOutbox(t, ctx)
+			}
+			if status, receipt, target := intakeCardRowState(t, ctx, h, business); status != tc.businessStatus ||
+				receipt != tc.businessReceipt || target != tc.businessTarget {
+				t.Fatalf("legacy row = %s %q %q", status, receipt, target)
+			}
+			if tc.recovery {
+				status, receipt, target := intakeCardRowState(t, ctx, h, recovery)
+				if status != store.OutboxSent || receipt != tc.recoveryReceipt || target != tc.recoveryReceipt {
+					t.Fatalf("recovery row = %s %q %q", status, receipt, target)
+				}
+			} else if _, err := h.db.OutboxItem(ctx, recovery); err != store.ErrNotFound {
+				t.Fatalf("unexpected recovery row: %v", err)
+			}
+			if fx.cardCreates.Load() != wantCreates || fx.patches.Load() != tc.patches ||
+				fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("card POST=%d PATCH=%d text POST=%d GET=%d",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+			for _, path := range fx.patchPaths {
+				if path != "/open-apis/im/v1/messages/"+intakeCardMessage {
+					t.Fatalf("PATCH target = %s", path)
+				}
+			}
+			if tc.name == "rejected" {
+				var envelope struct{ Content string }
+				if err := json.Unmarshal([]byte(fx.patchBodies[1]), &envelope); err != nil ||
+					!json.Valid([]byte(envelope.Content)) ||
+					!strings.Contains(envelope.Content, "本轮处理结束") ||
+					!strings.Contains(envelope.Content, closureText) ||
+					!strings.Contains(fx.patchBodies[0], businessText) {
+					t.Fatalf("business and recovery payloads = %v, %v", fx.patchBodies, err)
+				}
+				t.Logf("completed_card_json=%s", envelope.Content)
+				t.Logf("card_posts=%d patches=%d text_posts=%d gets=%d patch_paths=%v",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load(), fx.patchPaths)
+			}
+		})
+	}
+}
+
+func TestIntakeClosureRecoveryIgnoresLegacyRowOutsideAnchorScope(t *testing.T) {
+	for _, field := range []string{"bot", "chat", "root", "anchor", "unfinished"} {
+		t.Run(field, func(t *testing.T) {
+			fx := &intakeCardFixture{}
+			h := newIntakeCardHarness(t, fx)
+			t.Cleanup(func() { h.db.Close() })
+			ctx := t.Context()
+			const anchor = "notice:intake:in_scope:card:msg_1"
+			const oldRecovery = anchor + "/superseded"
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			h.pollOutbox(t, ctx)
+
+			row := store.Outbox{Key: oldRecovery, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1"}
+			card := &store.IntakeCard{Anchor: anchor, Phase: "intake:close", Finished: true, CardOnly: true}
+			switch field {
+			case "bot":
+				row.Bot = "other-bot"
+			case "chat":
+				row.ChatID = "other-chat"
+			case "root":
+				row.RootMessageID = "om_other_root"
+			case "anchor":
+				card.Anchor = "notice:intake:in_scope:card:msg_other"
+			case "unfinished":
+				card.Finished = false
+			}
+			var err error
+			row.Payload, err = json.Marshal(store.OutboundPayload{ReplyTo: row.RootMessageID, IntakeCard: card})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.EnqueueOutbox(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.CompleteOutbox(ctx, oldRecovery, ""); err != nil {
+				t.Fatal(err)
+			}
+			reopenStoreForTest(t, h)
+			if err := h.db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+			if status, receipt, target := intakeCardRowState(t, ctx, h, anchor+"/recovery-close"); status != store.OutboxSent ||
+				receipt != intakeCardMessage || target != intakeCardMessage || fx.patches.Load() != 1 ||
+				fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("recovery = %s %q %q PATCH=%d text POST=%d GET=%d",
+					status, receipt, target, fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+		})
+	}
 }

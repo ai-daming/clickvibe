@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -276,15 +278,43 @@ func sanitizeReceiptName(name string) string {
 	}, name)
 }
 
-// receiptChunkRunes bounds one Feishu receipt message in runes; a manual
-// listing longer than this splits into additional receipt messages instead
-// of dropping file names.
+func createdIssueReceiptHead(url string, draft *Draft) string {
+	title := boundReceiptLine(ghDiagnostic(draft.Title), 120)
+	goal := []rune(ghDiagnostic(draft.Goal))
+	sentences := 0
+	for i, r := range goal {
+		switch r {
+		case '。', '！', '？':
+			sentences++
+		case '.', '!', '?':
+			if i+1 == len(goal) || goal[i+1] == ' ' {
+				sentences++
+			}
+		}
+		if sentences == 2 {
+			goal = goal[:i+1]
+			break
+		}
+	}
+	return "需求已建 Issue：" + url + "\n标题：" + title + "\n目标：" + boundReceiptLine(string(goal), 240)
+}
+
+func boundReceiptLine(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return strings.TrimSpace(string(runes[:limit-1])) + "…"
+}
+
+// receiptChunkRunes is the target size for grouping manual attachment names.
+// An individual name can use the rest of the Feishu message budget.
 const receiptChunkRunes = 2500
 
 // PromotionReceipts renders one persisted creation receipt as one or more
-// bounded Feishu messages. head is the full first line of every chunk — the
-// creation confirmation including the actual Issue URL (the runner passes
-// "需求已建 Issue：<url>", the manual repair its operator-confirmed wording).
+// bounded Feishu messages. head is the complete heading of every chunk — the
+// creation confirmation including the actual Issue URL. The runner includes
+// the draft summary and manual repair supplies its operator-confirmed wording.
 // The manual listing names every downloaded file in full (only control
 // characters are sanitized): a list that fits one message renders exactly
 // the original single success reply, while a longer list continues in
@@ -298,15 +328,15 @@ func PromotionReceipts(head string, manual []string) []string {
 		contIntro  = "\n以下附件未能自动附到 Issue，请手动添加（续）："
 	)
 	// Per-message budget for the joined file names: the chunk prefix (issue
-	// URL plus intro) is reserved on top of it. A single name longer than
-	// the budget still gets its own chunk — no file is ever dropped.
-	budget := receiptChunkRunes - len([]rune(head)) - len([]rune(contIntro))
+	// URL plus intro) is reserved on top of it. A single long name gets
+	// its own chunk and is split only at the hard Feishu message limit.
+	budget := receiptChunkRunes - utf8.RuneCountInString(head) - utf8.RuneCountInString(contIntro)
 	var chunks []string
 	var b strings.Builder
 	used := 0
 	for i, name := range manual {
-		n := sanitizeReceiptName(name)
-		w := len([]rune(n))
+		n := []rune(sanitizeReceiptName(name))
+		w := len(n)
 		if b.Len() == 0 {
 			intro := contIntro
 			if i == 0 {
@@ -325,8 +355,19 @@ func PromotionReceipts(head string, manual []string) []string {
 			b.WriteString("、")
 			used++
 		}
-		b.WriteString(n)
-		used += w
+		room := feishu.MaxPlainOutgoingRunes - utf8.RuneCountInString(b.String())
+		for room > 0 && len(n) > room {
+			b.WriteString(string(n[:room]))
+			chunks = append(chunks, b.String())
+			n = n[room:]
+			b.Reset()
+			b.WriteString(head)
+			b.WriteString(contIntro)
+			room = feishu.MaxPlainOutgoingRunes - utf8.RuneCountInString(b.String())
+			used = 0
+		}
+		b.WriteString(string(n))
+		used += len(n)
 	}
 	return append(chunks, b.String())
 }
