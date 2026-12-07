@@ -298,8 +298,9 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
 	if rt.turn == nil {
+		var recap bool
 		if rt.actor.ID == c.leadID {
-			recap := hasHumanReply(messages)
+			recap = hasHumanReply(messages)
 			if !recap && trigger == "initial" && c.task.ReplyText != "" {
 				var err error
 				recap, err = c.hasFreshLeadReply(rt.latest)
@@ -307,15 +308,12 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 					return err
 				}
 			}
-			if recap {
-				prompt = leadReplyRecap + "\n\n" + prompt
-			}
 		}
 		// The seeded Lead control round is the only session-reset boundary:
 		// a new round can arrive with mailbox input, so the decision keys on
 		// the seed boundary, never on the mailbox trigger alone.
 		rt.resetSession = initial && c.leadSessionResetDue(rt)
-		if err := c.beginTurn(rt, trigger, prompt, false); err != nil {
+		if err := c.beginTurn(rt, trigger, &prompt, false, recap); err != nil {
 			return err
 		}
 		if initial {
@@ -758,6 +756,10 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 		return err
 	}
 	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
+	if rt.replyRecap {
+		rt.log.ClearReplyRecapMarker()
+		rt.replyRecap = false
+	}
 	rt.turn, rt.latest, rt.log = nil, &turn, nil
 	if turn.Status == store.TurnDone {
 		// Keep the context-evidence anchor current for the next seed boundary.

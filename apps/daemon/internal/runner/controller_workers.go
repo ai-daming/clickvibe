@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/google/uuid"
 )
@@ -34,6 +35,7 @@ type WorkerStatus struct {
 }
 
 type workerCall struct {
+	turnID    int64
 	action    string
 	id        string
 	spec      WorkerSpec
@@ -46,6 +48,11 @@ type workerResponse struct {
 	status WorkerStatus
 	list   []WorkerStatus
 	err    error
+}
+
+// ReportReplyRecap submits optional public progress from the task's authenticated Lead endpoint.
+func (c *TaskController) ReportReplyRecap(ctx context.Context, turnID int64, message string) error {
+	return c.callWorker(ctx, workerCall{action: "reply-recap", turnID: turnID, message: message}).err
 }
 
 func (c *TaskController) Spawn(ctx context.Context, spec WorkerSpec) (WorkerStatus, error) {
@@ -109,6 +116,10 @@ func answerWorker(reply chan workerResponse, result workerResponse) {
 }
 
 func (c *TaskController) handleWorkerCall(call workerCall) {
+	if call.action == "reply-recap" {
+		answerWorker(call.reply, workerResponse{err: c.reportReplyRecap(call.turnID, call.message)})
+		return
+	}
 	if c.handoffRequested() && (call.action == "spawn" || call.action == "send" || call.action == "abort" || call.action == "close") {
 		// Hot hand-off: new writes are rejected with an actionable error so
 		// the caller is never left hung; the next daemon owns new turns.
@@ -206,6 +217,23 @@ func (rt *controllerActor) status(delivery string) WorkerStatus {
 	return status
 }
 
+func (c *TaskController) reportReplyRecap(turnID int64, message string) error {
+	rt := c.actors[c.leadID]
+	if c.handoffRequested() || rt == nil || !rt.replyRecap || rt.turn == nil || rt.turn.ID != turnID || rt.stop != nil {
+		return errors.New("reply recap is unavailable for this turn")
+	}
+	summary := runlog.PublicReplyRecap(message)
+	if summary == "" {
+		return errors.New("invalid reply recap")
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, time.Second)
+	defer cancel()
+	if err := rt.log.RecordReplyRecap(ctx, c.config.Store, summary); err != nil {
+		return errors.New("reply recap progress could not be recorded")
+	}
+	return nil
+}
+
 func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) {
 	if strings.TrimSpace(spec.Prompt) == "" || strings.TrimSpace(spec.Label) == "" {
 		return nil, errors.New("worker label and assignment are required")
@@ -228,7 +256,7 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
 	}}
 	prompt := workerAssignmentPrompt(spec, role)
-	if err := c.beginTurn(rt, "initial", prompt, true); err != nil {
+	if err := c.beginTurn(rt, "initial", &prompt, true, false); err != nil {
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
 			defer cancel()

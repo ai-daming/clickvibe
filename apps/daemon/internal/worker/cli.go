@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/browserqa"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/google/uuid"
 )
 
@@ -37,6 +40,7 @@ const helpText = `Usage: cv-worker <command> [arguments]
   status WORKER_ID
   logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
   logs WORKER_ID --raw [--offset BYTES]
+  reply-recap --turn ID --message-file PATH
   ci-diagnose --head SHA
   browser-qa --scenario PATH [--timeout 1m]
 `
@@ -63,6 +67,15 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 	// One stable UUID per CLI operation, replayed across transport
 	// switches and retries so the daemon can deduplicate safely.
 	req.RequestID = uuid.NewString()
+	if req.Op == replyRecapOp {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		resp, err := post(ctx, req)
+		if err != nil || resp.Error != "" {
+			return errors.New("worker: reply recap unavailable")
+		}
+		return nil
+	}
 	resp, err := post(ctx, req)
 	if err != nil {
 		return err
@@ -107,6 +120,19 @@ func cliRequest(op string, args []string) (Request, error) {
 	flags := flag.NewFlagSet(op, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	switch op {
+	case replyRecapOp:
+		flags.Int64Var(&req.TurnID, "turn", 0, "current Lead turn reference from the prompt")
+		path := flags.String("message-file", "", "file containing the public recap")
+		if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return req, err
+		} else if err != nil || flags.NArg() != 0 || req.TurnID <= 0 || *path == "" {
+			return req, errors.New("worker: reply-recap requires --turn and --message-file")
+		}
+		message, err := readRecapFile(*path)
+		if err != nil {
+			return req, err
+		}
+		req.Prompt = runlog.PublicReplyRecap(redactToken(message, os.Getenv(envToken)))
 	case ciDiagnoseOp:
 		flags.StringVar(&req.Head, "head", "", "full candidate HEAD SHA")
 		if err := flags.Parse(args); err != nil {
@@ -202,6 +228,24 @@ func cliRequest(op string, args []string) (Request, error) {
 		return req, fmt.Errorf("worker: unknown command %q", op)
 	}
 	return req, nil
+}
+
+func readRecapFile(path string) (string, error) {
+	invalid := errors.New("worker: recap requires a readable, nonempty UTF-8 regular file of at most 4096 bytes")
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", invalid
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", invalid
+	}
+	data, err := io.ReadAll(io.LimitReader(file, runlog.MaxReplyRecapBytes+1))
+	if err != nil || runlog.PublicReplyRecap(string(data)) == "" {
+		return "", invalid
+	}
+	return string(data), nil
 }
 
 func readTaskFile(name string) (string, error) {

@@ -170,10 +170,18 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	}
 	// The event and stored last_action share the same sanitized action.
 	action := publicAction(entry)
+	if err := progress(action, entry.TokensIn, entry.TokensOut, progressPayload(w.Run, entry, action)); err != nil {
+		return err
+	}
+	w.lastProgress = entry.TS
+	return nil
+}
+
+func progressPayload(run store.Run, entry Entry, action string) map[string]any {
 	payload := map[string]any{
-		"run_id": w.Run.ID, "task_id": w.Run.TaskID, "parent_run_id": w.Run.ParentRunID,
-		"role": w.Run.Role, "label": w.Run.Label, "type": entry.Type, "action": action,
-		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
+		"run_id": run.ID, "task_id": run.TaskID, "parent_run_id": run.ParentRunID,
+		"role": run.Role, "label": run.Label, "type": entry.Type, "action": action,
+		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
 	}
 	if entry.Type == "bash" && action == entry.Type {
@@ -184,24 +192,91 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	// Actor-backed runs (normal and resumed logging alike) enrich progress
 	// with the actor identity and its turn attempt. Legacy runs keep the
 	// bare payload: their attempt encodes review rounds, not actor turns.
-	if w.Run.ActorID != "" {
-		payload["actor_id"] = w.Run.ActorID
-		payload["attempt"] = w.Run.Attempt
+	if run.ActorID != "" {
+		payload["actor_id"] = run.ActorID
+		payload["attempt"] = run.Attempt
 	}
 	if entry.Type == "thinking" {
-		summary := []rune(sanitizePublic(entry.AnalysisSummary))
-		if len(summary) > 160 {
-			summary = append(summary[:159], '…')
-		}
-		if len(summary) != 0 {
-			payload["analysis_summary"] = string(summary)
+		if summary := publicSummary(entry.AnalysisSummary); summary != "" {
+			payload["analysis_summary"] = summary
 		}
 	}
-	if err := progress(action, entry.TokensIn, entry.TokensOut, payload); err != nil {
-		return err
+	return payload
+}
+
+// MaxReplyRecapBytes bounds the full input before credential redaction.
+const MaxReplyRecapBytes = 4096
+
+// PublicReplyRecap validates the full input and renders the public text.
+func PublicReplyRecap(message string) string {
+	if len(message) > MaxReplyRecapBytes || !utf8.ValidString(message) {
+		return ""
 	}
-	w.lastProgress = entry.TS
-	return nil
+	// Recheck after folding controls that can obscure a credential separator.
+	return publicSummary(sanitizePublic(message))
+}
+
+func publicSummary(message string) string {
+	runes := []rune(sanitizePublic(message))
+	if len(runes) > 160 {
+		runes = append(runes[:159], '…')
+	}
+	return string(runes)
+}
+
+// PromptHasPrefix recovers explicit recap eligibility on adoption from the
+// daemon's saved turn prompt. A missing prompt only disables optional progress.
+func (l *ActorLog) PromptHasPrefix(root, prefix string) bool {
+	if l == nil {
+		return false
+	}
+	file, err := openWithin(root, l.turn.PromptPath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	data := make([]byte, len(prefix))
+	_, err = io.ReadFull(file, data)
+	return err == nil && string(data) == prefix
+}
+
+// RecordReplyRecap emits the existing public progress shape. The marker is
+// kept with the private run logs and contains no recap data. Claim before
+// publication so an uncertain local outcome cannot emit twice on adoption.
+func (l *ActorLog) RecordReplyRecap(ctx context.Context, db *store.Store, summary string) error {
+	if l == nil {
+		return ErrNoLog
+	}
+	entry := normalize(Entry{Type: "thinking", Action: "reply_recap", AnalysisSummary: summary})
+	action := publicAction(entry)
+	return db.RecordReplyRecap(ctx, l.turn, action, progressPayload(l.writer.Run, entry, action), func() (bool, error) {
+		marker, err := os.OpenFile(l.turn.LogPath+replyRecapMarkerSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if err := marker.Close(); err != nil {
+			return false, err
+		}
+		dir, err := os.Open(filepath.Dir(l.turn.LogPath))
+		if err != nil {
+			return false, err
+		}
+		defer dir.Close()
+		return true, dir.Sync()
+	})
+}
+
+const replyRecapMarkerSuffix = ".reply-recap"
+
+// ClearReplyRecapMarker drops the empty claim after the turn is durably
+// finished. A cleanup failure cannot affect the completed Lead verdict.
+func (l *ActorLog) ClearReplyRecapMarker() {
+	if l != nil {
+		_ = os.Remove(l.turn.LogPath + replyRecapMarkerSuffix)
+	}
 }
 
 func (w *Writer) Finish(ctx context.Context, updated store.Run) error {

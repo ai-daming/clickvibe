@@ -2,89 +2,156 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 	const recap = "我会先核验蓝色方案，只修改配置。"
-	const private = "private deliberation that must stay local"
-	for _, tc := range []struct {
-		name         string
-		protocol     driverProtocol
-		frame        string
-		withoutIssue bool
-	}{
-		{"codex", &codexProtocol{}, `{"method":"item/completed","params":{"item":{"type":"agentMessage","phase":"commentary","text":"` + recap + ` Bearer opaqueReplyCredential"}}}`, false},
-		{"pi", piProtocol{}, `{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"thinking","thinking":"` + private + `"},{"type":"text","text":"` + recap + ` Bearer opaqueReplyCredential"}]}}`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	const secret = "opaqueReplyCredential"
+	for _, backend := range []string{"codex", "claude", "acp", "pi"} {
+		t.Run(backend, func(t *testing.T) {
 			db, task, repo, root := newDetachedStore(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, hitl.KindNeedsInput, "选择执行范围"); err != nil {
 				t.Fatal(err)
 			}
-			// The pause preceded the first Lead launch, so there is no mailbox.
-			if err := db.Change(ctx, func(tx *store.Tx) error {
-				_, err := hitl.Apply(ctx, tx, task.ID, "reply", hitl.ChannelControlAPI, []byte(`{"text":"蓝色方案，只改配置","reply_source":"feishu"}`))
-				return err
-			}); err != nil {
-				t.Fatal(err)
+			// No Lead actor yet: the fresh answer is seeded without mailbox input.
+			reply, verdict := "蓝色方案，只改配置", "done"
+			if backend == "pi" {
+				reply, verdict = "无需继续改动，结单", "no_changes"
 			}
+			replyToNeedsInput(t, ctx, db, task.ID, reply)
 			task, claimed, err := db.Claim(ctx, 1, []string{repo.Repo})
 			if err != nil || !claimed {
 				t.Fatalf("claim: %v %v", claimed, err)
 			}
-			repo.Roles.Lead.Backend = tc.name
+			repo.Roles.Lead.Backend = backend
 			cfg := detachedConfig(db, task, repo, root, nil)
-			cfg.LeadIssueUnavailable = tc.withoutIssue
+			cfg.LeadIssueUnavailable = backend == "acp"
 			cfg.LeadPrompt = leadPrompt(repo, discovery.Issue{Number: task.IssueNumber, Body: "调整配置"}, cfg.Workspace.BaseSHA, nil, task.ReplyText, "")
-			session, exit := runReplyLead(t, ctx, cfg)
-			if prompt := nextValue(t, ctx, session.initial); !strings.HasPrefix(prompt, leadReplyRecap) ||
-				!strings.Contains(prompt, task.ReplyText) {
+			session, exit, controller := runReplyLead(t, ctx, cfg)
+			prompt := nextValue(t, ctx, session.initial)
+			actorID := store.LeadActorID(task.ID)
+			turn, err := db.ActiveActorTurn(ctx, task.ID, actorID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(prompt, leadReplyRecap) || !strings.Contains(prompt, task.ReplyText) ||
+				!strings.Contains(prompt, fmt.Sprintf("reply-recap --turn %d --message-file PATH", turn.ID)) {
 				t.Fatalf("fresh reply prompt = %q", prompt)
 			}
 
-			wire := NewSessionDriver("").(*stdioDriver)
-			wire.proto = tc.protocol
-			wire.turn = &driverTurn{done: make(chan struct{})}
-			if tc.name == "codex" {
-				wire.onLine([]byte(`{"method":"item/completed","params":{"item":{"type":"reasoning","summary":[],"content":["` + private + `"]}}}`))
+			if err := controller.ReportReplyRecap(ctx, turn.ID+1, "Unrelated turn"); err == nil {
+				t.Fatal("accepted a mismatched turn reference")
 			}
-			wire.onLine([]byte(tc.frame))
-			for _, event := range wire.queue {
-				if event.Kind == SessionActivity {
-					session.events <- event
+			if err := controller.ReportReplyRecap(ctx, turn.ID, "\n\t\x00"); err == nil {
+				t.Fatal("accepted an empty progress report")
+			}
+			fixture := recap + "\n" + strings.Repeat("字", 117) + " Bearer " + secret + strings.Repeat("s", 80) + " trailing text"
+			if err := controller.ReportReplyRecap(ctx, turn.ID, fixture); err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.ReportReplyRecap(ctx, turn.ID, "Duplicate same-turn report"); err != nil {
+				t.Fatal(err)
+			}
+
+			// Recover eligibility from the recorded prompt and try the same
+			// publication using a reopened ActorLog, as hot adoption does.
+			actor, err := db.Actor(ctx, task.ID, actorID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adoptedLog, err := runlog.ResumeActorLog(cfg.LogRoot, task, actor, &turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !adoptedLog.PromptHasPrefix(cfg.LogRoot, leadReplyRecapPrompt(turn.ID, "")) {
+				t.Fatal("adopted turn lost recap eligibility")
+			}
+			if err := adoptedLog.RecordReplyRecap(ctx, db, "Duplicate after reattach"); err != nil {
+				t.Fatal(err)
+			}
+			if err := adoptedLog.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			terminal := fmt.Sprintf(`{"status":%q,"summary":"Verified the configuration"}`, verdict)
+			if backend == "pi" {
+				wire := NewSessionDriver("").(*stdioDriver)
+				wire.proto = piProtocol{}
+				wire.turn = &driverTurn{done: make(chan struct{})}
+				frame := map[string]any{"type": "message_end", "message": fixtureMessage(terminal)}
+				data, err := json.Marshal(frame)
+				if err != nil {
+					t.Fatal(err)
 				}
+				wire.onLine(data)
+				wire.onLine([]byte(`{"type":"agent_settled"}`))
+				for _, event := range wire.queue {
+					if event.Kind == SessionTurnFinished {
+						session.settle(t, event)
+					} else {
+						session.events <- event
+					}
+				}
+			} else {
+				session.finish(t, terminal)
 			}
-			session.finish(t, `{"status":"done","summary":"Verified the configuration"}`)
-			if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.Verdict.Status != "done" {
-				t.Fatalf("the recap must allow completion in the same turn: %+v", got)
+			if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.Verdict.Status != verdict || got.outcome.LeadTurnID != turn.ID {
+				t.Fatalf("recap and same-turn %s: %+v", verdict, got)
 			}
+
 			events, _, _, err := db.Events(ctx, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			found := false
+			recaps := 0
 			for _, event := range events {
 				if event.Type != "run.progress" {
 					continue
 				}
-				public := string(event.Payload)
-				if strings.Contains(public, private) || strings.Contains(public, "opaqueReplyCredential") || strings.Contains(public, task.ReplyText) {
+				var progress struct {
+					Role    string
+					Type    string
+					Action  string
+					Summary string `json:"analysis_summary"`
+				}
+				if err := json.Unmarshal(event.Payload, &progress); err != nil {
+					t.Fatal(err)
+				}
+				if public := string(event.Payload); strings.Contains(public, secret) || strings.Contains(public, task.ReplyText) ||
+					strings.Contains(public, "Verified the configuration") {
 					t.Fatalf("private content in progress: %s", public)
 				}
-				found = found || strings.Contains(public, recap) && strings.Contains(public, "[REDACTED]")
+				if progress.Action != "reply_recap" {
+					continue
+				}
+				recaps++
+				if event.RunID == nil || *event.RunID != turn.ID || progress.Role != "lead" || progress.Type != "thinking" ||
+					!strings.HasPrefix(progress.Summary, recap+" ") || !strings.Contains(progress.Summary, "[REDACTED]") ||
+					!strings.HasSuffix(progress.Summary, "…") || utf8.RuneCountInString(progress.Summary) != 160 || strings.ContainsAny(progress.Summary, "\n\t") {
+					t.Fatalf("invalid public recap event: %s", event.Payload)
+				}
 			}
-			if !found {
-				t.Fatal("public recap did not reach the existing run.progress stream")
+			if recaps != 1 {
+				t.Fatalf("expected one public progress event, got %d", recaps)
+			}
+			raw, err := os.ReadFile(turn.LogPath)
+			if err != nil || strings.Contains(string(raw), recap) || strings.Contains(string(raw), secret) {
+				t.Fatalf("raw turn log contains recap or could not be read: %v", err)
 			}
 		})
 	}
@@ -137,9 +204,16 @@ func TestLeadReplySeedIgnoresOldAnswers(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg := detachedConfig(db, task, repo, root, nil)
-			session, exit := runReplyLead(t, ctx, cfg)
+			session, exit, controller := runReplyLead(t, ctx, cfg)
 			if prompt := nextValue(t, ctx, session.initial); strings.Contains(prompt, leadReplyRecap) {
 				t.Fatalf("old answer triggered a recap: %q", prompt)
+			}
+			turn, err := db.ActiveActorTurn(ctx, task.ID, store.LeadActorID(task.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.ReportReplyRecap(ctx, turn.ID, "Stale answer"); err == nil {
+				t.Fatal("accepted a recap during a turn without a fresh answer")
 			}
 			session.finish(t, `{"status":"done","summary":"Verified"}`)
 			if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.Verdict.Status != "done" {
@@ -149,7 +223,7 @@ func TestLeadReplySeedIgnoresOldAnswers(t *testing.T) {
 	}
 }
 
-func runReplyLead(t *testing.T, ctx context.Context, cfg ControllerConfig) (*mockSession, <-chan controllerExit) {
+func runReplyLead(t *testing.T, ctx context.Context, cfg ControllerConfig) (*mockSession, <-chan controllerExit, *TaskController) {
 	t.Helper()
 	session := newMockSession()
 	cfg.NewDriver = func(config.Role) (SessionDriver, error) { return session, nil }
@@ -159,5 +233,41 @@ func runReplyLead(t *testing.T, ctx context.Context, cfg ControllerConfig) (*moc
 		outcome, err := controller.Run(ctx)
 		exit <- controllerExit{outcome, err}
 	}()
-	return session, exit
+	return session, exit, controller
+}
+
+func TestLeadReplyRecapPublishFailureIsOptional(t *testing.T) {
+	db, task, repo, root := newDetachedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, hitl.KindNeedsInput, "Confirm scope"); err != nil {
+		t.Fatal(err)
+	}
+	replyToNeedsInput(t, ctx, db, task.ID, "Continue work")
+	task, claimed, err := db.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !claimed {
+		t.Fatalf("claim: %t %v", claimed, err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER reject_recap BEFORE INSERT ON api_events
+			WHEN NEW.type='run.progress' AND json_extract(NEW.payload_json,'$.action')='reply_recap'
+			BEGIN SELECT RAISE(ABORT, 'private fixture failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	session, exit, controller := runReplyLead(t, ctx, detachedConfig(db, task, repo, root, nil))
+	nextValue(t, ctx, session.initial)
+	turn, err := db.ActiveActorTurn(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.ReportReplyRecap(ctx, turn.ID, "I will verify the requested change."); err == nil ||
+		err.Error() != "reply recap progress could not be recorded" {
+		t.Fatalf("unsafe or missing recap failure: %v", err)
+	}
+	session.finish(t, doneVerdict())
+	if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.Verdict.Status != "done" || got.outcome.LeadTurnID != turn.ID {
+		t.Fatalf("optional progress failure stopped the current turn: %+v", got)
+	}
 }

@@ -263,3 +263,29 @@ func (tx *Tx) RecordActorProgress(turn ActorTurn, action string, in, out int, pa
 	}
 	return tx.RunEvent("run.progress", turn.TaskID, turn.ID, payload)
 }
+
+// RecordReplyRecap verifies the exact active Lead turn and task state in the
+// same transaction as the public progress event.
+func (s *Store) RecordReplyRecap(ctx context.Context, turn ActorTurn, action string, payload any, claim func() (bool, error)) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		task, err := tx.Task(turn.TaskID)
+		if err != nil {
+			return err
+		}
+		if task.State != Running || turn.ActorID != LeadActorID(task.ID) {
+			return ErrConflict
+		}
+		active, err := tx.ActiveActorTurn(task.ID, turn.ActorID)
+		if err != nil {
+			return err
+		}
+		if active.ID != turn.ID {
+			return ErrConflict
+		}
+		first, err := claim()
+		if err != nil || !first {
+			return err
+		}
+		return tx.RecordActorProgress(turn, action, 0, 0, payload)
+	})
+}

@@ -276,6 +276,7 @@ Usage: cv-worker <command> [arguments]
   status WORKER_ID
   logs   WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
   logs   WORKER_ID --raw [--offset BYTES]
+  reply-recap --turn ID --message-file PATH
 ```
 
 > **明确删除**：`wait`、`resume`、`run` 全部移除，不再出现在帮助文档和 CLI 解析中。
@@ -295,6 +296,8 @@ Usage: cv-worker <command> [arguments]
   - 仅中止当前 `running` turn，保留会话与 worktree（进入 `failed`/`idle`），方便 Lead 决定后续 `send` 或 `close`。
 - **`close`**：
   - 若正在 `running` 先中止进程，再销毁 worktree、将 Actor 置为 `closed`。幂等（对已 `closed` 的 Worker 调 `close` 返回成功）。
+
+- **`reply-recap`**：作为收到新人工答复后的第一项操作，Lead 用文件工具在任务临时目录写下简短的公开复述，命令行仅传文件路径。CLI 在调用者自身的工作目录和沙箱内读取最多 4096 字节的 UTF-8 普通文件。任务端点通过既有令牌鉴权，控制器根据已持久化的 Lead 回合确认是否允许复述；提示中的回合编号仅用于拒绝跨回合请求。命令复用任务 IPC 的请求日志，回合日志旁的空标记在发布前记录本轮已认领的进度，重接后也至多发布一次。若本地发布结果不确定，Lead 继续原有工作，复述可能缺失。复述正文经脱敏和截断后进入现有公开进度事件，终态 JSON 保持原协议。
 
 ### 6.3 Lead System Prompt 必改约束
 
