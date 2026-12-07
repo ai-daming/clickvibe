@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -86,16 +87,17 @@ func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue,
 func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 	q := repo.GitMergeQueue
 	return mergequeue.Request{
-		Managed:        true,
-		Lane:           mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
-		TaskID:         task.ID,
-		Remote:         q.Remote,
-		Branch:         repo.BaseBranch,
-		Ref:            "refs/heads/" + task.Branch,
-		Head:           task.ReviewedSHA,
-		CheckCommand:   q.CheckCommand,
-		BatchSize:      q.BatchSize,
-		ParallelChecks: q.ParallelChecks,
+		Managed:         true,
+		Lane:            mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
+		TaskID:          task.ID,
+		Remote:          q.Remote,
+		Branch:          repo.BaseBranch,
+		Ref:             "refs/heads/" + task.Branch,
+		RequireApproval: protectedBranchApproval(repo) != nil,
+		Head:            task.ReviewedSHA,
+		CheckCommand:    q.CheckCommand,
+		BatchSize:       q.BatchSize,
+		ParallelChecks:  q.ParallelChecks,
 	}
 }
 
@@ -118,9 +120,12 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
 		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
 	}
+	if approval := protectedBranchApproval(repo); approval != nil && task.ApprovedSHA == "" {
+		return e.readyForApproval(ctx, task, nil, approval)
+	}
 	if repo.MergePolicy == "auto-if-green" && task.ApprovedSHA == "" && len(repo.ProtectedPaths) > 0 {
 		err := e.checkQueueProtectedPaths(ctx, task, repo)
-		var approval *protectedPathsApproval
+		var approval *mergeApproval
 		if errors.As(err, &approval) {
 			return e.readyForApproval(ctx, task, nil, approval)
 		}
@@ -154,6 +159,13 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 func (e *Engine) routeQueueOutcome(ctx context.Context, task *store.Task, repo config.Repo,
 	req mergequeue.Request, cause error) error {
 	switch {
+	case errors.Is(cause, mergequeue.ErrTargetMissing):
+		branch := summarizeExecutionError(req.Branch)
+		detail := fmt.Sprintf("Git merge queue target branch %q is missing. Restore the original branch before resuming.", branch)
+		if errors.Is(cause, mergequeue.ErrPublishUnknown) {
+			detail = fmt.Sprintf("Git merge queue publish outcome is unknown and target branch %q is missing. Restore the original branch so the queue can inspect the recorded candidate.", branch)
+		}
+		return audit.FreshCause{Detail: detail}
 	case errors.Is(cause, mergequeue.ErrAuthorizationRevoked):
 		current, err := e.Store.Task(ctx, task.ID)
 		if err != nil {

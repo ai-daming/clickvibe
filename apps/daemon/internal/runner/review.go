@@ -149,6 +149,11 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
 	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
+		if repo.GitMergeQueue != nil && verdict.Decision == review.Approve {
+			if _, err := e.Worktrees.FetchBase(ctx, repo, ws); err != nil {
+				return err
+			}
+		}
 		if repo.GitMergeQueue == nil {
 			// GitHub's PR snapshot can lag origin. Every approval needs a fresh
 			// Git check even when the PR still reports the frozen base SHA.

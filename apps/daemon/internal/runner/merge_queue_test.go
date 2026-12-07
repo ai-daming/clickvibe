@@ -563,3 +563,51 @@ func TestQueueProtectedPathRequiresApprovalBeforeLanding(t *testing.T) {
 		t.Fatalf("exact protected change should land after approval: %+v", final)
 	}
 }
+
+func TestQueueProtectedBranchRequiresExactApproval(t *testing.T) {
+	for _, moveHead := range []bool{false, true} {
+		name := "exact approval"
+		if moveHead {
+			name = "moved head"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newQueueEndToEndFixture(t, "test -f readme.txt")
+			f.repo.ProtectedBranches = []string{"main"}
+			base := f.originBase()
+			task := f.dispatch()
+			req := queueRequest(f.repo, &task)
+			attention, err := f.db.OpenAttention(f.ctx, task.ID)
+			if err != nil || task.State != store.ReadyToMerge || attention.ExternalRefs["protected_branch"] != "main" ||
+				task.ApprovedSHA != "" || f.originBase() != base {
+				t.Fatalf("protected queue admission did not pause: %+v, %+v, %v", task, attention, err)
+			}
+			if _, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("unapproved task entered the queue: %v", err)
+			}
+			f.hitl("approve_merge", "")
+			admitted := f.claimMerging()
+			if admitted.ApprovedSHA != task.ReviewedSHA {
+				t.Fatalf("queue approval was not bound to exact reviewed head: %+v", admitted)
+			}
+			if moveHead {
+				moved := f.commitCandidate("changed after queue approval")
+				f.git(f.leadDir, "push", "origin", moved+":refs/heads/"+admitted.Branch)
+			}
+			if err := f.engine.Run(f.ctx, admitted); err != nil {
+				t.Fatal(err)
+			}
+			final, err := f.db.Task(f.ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if moveHead {
+				if final.State != store.Queued || final.ResumeState != store.Running || final.ApprovedSHA != "" ||
+					final.ReviewedSHA != "" || f.originBase() != base || f.host.issueCloseCalls != 0 {
+					t.Fatalf("queue published against a stale approval: %+v", final)
+				}
+			} else if final.State != store.Merged || f.originBase() == base || f.host.issueCloseCalls != 1 {
+				t.Fatalf("exact approval did not authorize queue landing: %+v", final)
+			}
+		})
+	}
+}

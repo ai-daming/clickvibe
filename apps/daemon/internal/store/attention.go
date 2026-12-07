@@ -162,6 +162,7 @@ func (tx *Tx) NewReconcileAttention(task Task, prompt string, refs map[string]st
 // protectedPathsRef stores the redacted list in the attention transaction.
 const (
 	protectedPathsRef     = "protected_paths_v1"
+	protectedBranchRef    = "protected_branch"
 	AttentionReadyToMerge = "ready_to_merge"
 )
 
@@ -174,6 +175,14 @@ func (tx *Tx) NewProtectedPathsAttention(task Task, prompt string, paths []strin
 		return err
 	}
 	return tx.newAttention(task, AttentionReadyToMerge, prompt, map[string]string{protectedPathsRef: string(raw)})
+}
+
+// NewProtectedBranchAttention records a redacted target with an approval request.
+func (tx *Tx) NewProtectedBranchAttention(task Task, prompt, redactedBranch string) error {
+	if task.State != ReadyToMerge || task.ReviewedSHA == "" || redactedBranch == "" {
+		return errors.New("protected branch requires a merge approval with a reviewed head and target")
+	}
+	return tx.newAttention(task, AttentionReadyToMerge, prompt, map[string]string{protectedBranchRef: redactedBranch})
 }
 
 func (a Attention) ProtectedPaths() []string {
@@ -259,7 +268,7 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef {
+	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
 		// Evidence and handoff refs are immutable after creation.
 		return ErrConflict
 	}

@@ -199,6 +199,11 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	repo, err := e.resolveTaskTarget(ctx, task, repo, task.PendingEffect == "")
+	if err != nil {
+		return err
+	}
 	if task.PendingEffect != "" {
 		return e.recoverEffect(ctx, task, repo)
 	}
@@ -362,7 +367,7 @@ func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, st
 // review outbox step whose isolated failure keeps the committed task
 // progress and settles through the shared merge postcommit warning/wake.
 func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind, text string,
-	cause error, update func(*store.Task), milestone auditTxStep, paths []string) error {
+	cause error, update func(*store.Task), milestone auditTxStep, approval *mergeApproval) error {
 	var changed store.Task
 	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
@@ -378,6 +383,10 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		// or re-admitted elsewhere) belongs to another admission: this stale
 		// instance must not create a reconcile attention over it.
 		if kind != "" && current.State == store.Merging && !sameMergeOperation(&current, task) {
+			return store.ErrConflict
+		}
+		if approval != nil && (current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA) {
 			return store.ErrConflict
 		}
 		current.State = state
@@ -397,8 +406,12 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
 				return err
 			}
-		case kind == store.AttentionReadyToMerge && len(paths) != 0:
-			if err := tx.NewProtectedPathsAttention(current, text, paths); err != nil {
+		case kind == store.AttentionReadyToMerge && approval != nil && approval.branch != "":
+			if err := tx.NewProtectedBranchAttention(current, text, approval.branch); err != nil {
+				return err
+			}
+		case kind == store.AttentionReadyToMerge && approval != nil && len(approval.paths) != 0:
+			if err := tx.NewProtectedPathsAttention(current, text, approval.paths); err != nil {
 				return err
 			}
 		default:

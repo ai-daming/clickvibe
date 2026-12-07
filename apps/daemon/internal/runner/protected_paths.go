@@ -15,15 +15,16 @@ type prChangedPathsReader interface {
 	GetPRChangedPaths(context.Context, config.Repo, int) ([]string, error)
 }
 
-// protectedPathsApproval is a pre-write policy decision. The merge guard
+// mergeApproval is a pre-write policy decision. The merge guard
 // returns it without a journal or PUT, and the caller opens approval outside
 // the lock.
-type protectedPathsApproval struct {
+type mergeApproval struct {
 	reason string
 	paths  []string
+	branch string
 }
 
-func (e *protectedPathsApproval) Error() string { return e.reason }
+func (e *mergeApproval) Error() string { return e.reason }
 
 type mergedDuringFilesRead struct{ pr merge.PullRequest }
 
@@ -32,7 +33,7 @@ func (*mergedDuringFilesRead) Error() string {
 }
 
 func changedFilesUnavailable(err error) error {
-	return &protectedPathsApproval{reason: "无法核实 PR 变更文件，请在 GitHub 检查完整差异。 " + github.SummarizeDiagnostic(err.Error())}
+	return &mergeApproval{reason: "无法核实 PR 变更文件，请在 GitHub 检查完整差异。 " + github.SummarizeDiagnostic(err.Error())}
 }
 
 func (e *Engine) checkProtectedPaths(ctx context.Context, task *store.Task, repo config.Repo, fetchBase func(context.Context) (string, error)) error {
@@ -123,5 +124,19 @@ func protectedPathsDecision(patterns, paths []string) error {
 	for i, name := range matches {
 		matches[i] = github.RedactDiagnostic(name)
 	}
-	return &protectedPathsApproval{reason: "命中受保护路径", paths: matches}
+	return &mergeApproval{reason: "命中受保护路径", paths: matches}
+}
+
+// protectedBranchApproval returns the policy evidence for this task's resolved target.
+func protectedBranchApproval(repo config.Repo) *mergeApproval {
+	if repo.MergePolicy != "auto-if-green" {
+		return nil
+	}
+	for _, pattern := range repo.ProtectedBranches {
+		if config.MatchProtectedBranch(pattern, repo.BaseBranch) {
+			branch := github.SummarizeDiagnostic(repo.BaseBranch)
+			return &mergeApproval{branch: branch, reason: fmt.Sprintf("目标分支 %q 受保护，需要人工批准合并。", branch)}
+		}
+	}
+	return nil
 }

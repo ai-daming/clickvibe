@@ -327,12 +327,13 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	// workspace base (the merge-base frozen at Lead preparation) is the
 	// review baseline and the queue builds the exact candidate onto the live
 	// base, so origin movement must not spin the Lead here.
+	fetchedBase, err := e.Worktrees.FetchBase(ctx, repo, ws)
+	if err != nil {
+		return err
+	}
 	latest := ws.BaseSHA
 	if repo.GitMergeQueue == nil {
-		latest, err = e.Worktrees.FetchBase(ctx, repo, ws)
-		if err != nil {
-			return err
-		}
+		latest = fetchedBase
 		contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
 		if err != nil {
 			return err

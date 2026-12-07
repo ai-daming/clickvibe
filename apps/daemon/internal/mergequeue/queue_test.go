@@ -353,6 +353,106 @@ func TestMergeQueuePrunedChangeLandsAfterSameHeadIsAuthorized(t *testing.T) {
 	}
 }
 
+func TestMergeQueueLanesProgressIndependentlyWhileTargetDeleted(t *testing.T) {
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	work := filepath.Join(root, "source")
+	queueFixtureGit(t, root, "init", "--bare", origin)
+	queueFixtureGit(t, root, "init", "-b", "dev", work)
+	queueFixtureGit(t, work, "config", "user.name", "Queue Test")
+	queueFixtureGit(t, work, "config", "user.email", "queue@example.invalid")
+	queueFixtureGit(t, work, "commit", "--allow-empty", "-m", "base")
+	base := queueFixtureGit(t, work, "rev-parse", "HEAD")
+	queueFixtureGit(t, work, "branch", "main")
+	queueFixtureGit(t, work, "push", "-q", origin, "dev", "main")
+	db, err := store.Open(filepath.Join(root, "queue.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	queue := New(db, Git{Root: filepath.Join(root, "candidates")}, 2)
+
+	pushTask := func(i int, target string) Request {
+		req := testRequest(i)
+		req.Remote, req.Branch = origin, target
+		req.Lane = Lane("local/project", target, origin)
+		req.CheckCommand, req.BatchSize, req.ParallelChecks = "test ! -f blocked", 2, 2
+		queueFixtureGit(t, work, "checkout", "-q", "-b", req.TaskID, base)
+		if err := os.WriteFile(filepath.Join(work, req.TaskID), []byte(req.TaskID+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		queueFixtureGit(t, work, "add", ".")
+		queueFixtureGit(t, work, "commit", "-q", "-m", req.TaskID)
+		queueFixtureGit(t, work, "push", "-q", origin, req.TaskID)
+		req.Head = queueFixtureGit(t, work, "rev-parse", "HEAD")
+		if _, err := db.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+			Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	isAncestor := func(ref, head string) bool {
+		cmd := exec.CommandContext(t.Context(), "git", "merge-base", "--is-ancestor", head, ref)
+		cmd.Dir = origin
+		return cmd.Run() == nil
+	}
+
+	devReq, mainReq := pushTask(0, "dev"), pushTask(1, "main")
+	// The dev target is deleted externally after both changes were admitted.
+	queueFixtureGit(t, origin, "update-ref", "-d", "refs/heads/dev")
+
+	if _, err := queue.Submit(t.Context(), devReq); !errors.Is(err, ErrTargetMissing) {
+		t.Fatalf("deleted target must fail with ErrTargetMissing: %v", err)
+	} else if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("target diagnostics must stay bounded and single-line: %q", err.Error())
+	}
+	entry, err := db.MergeQueueEntry(t.Context(), devReq.Lane, devReq.TaskID)
+	if err != nil || entry.State != store.MergeQueued {
+		t.Fatalf("deleted target must preserve the queued entry: %+v, %v", entry, err)
+	}
+	if out := queueFixtureGit(t, root, "ls-remote", origin, "refs/heads/dev"); out != "" {
+		t.Fatalf("missing target must not be replayed or recreated: %q", out)
+	}
+
+	// The intact lane on the same remote still publishes, restricted to its
+	// own entry: no cross-target batching, no writes into the deleted lane.
+	result, err := queue.Submit(t.Context(), mainReq)
+	if err != nil {
+		t.Fatalf("intact lane must progress while the sibling target is deleted: %v", err)
+	}
+	if tip := queueFixtureGit(t, origin, "rev-parse", "refs/heads/main"); tip != result.Candidate {
+		t.Fatalf("main candidate %s, actual tip %s", result.Candidate, tip)
+	}
+	if merged, err := db.MergeQueueEntries(t.Context(), mainReq.Lane, store.MergeMerged, 0); err != nil ||
+		len(merged) != 1 || merged[0].Head != mainReq.Head {
+		t.Fatalf("intact lane must merge exactly its own entry: %+v, %v", merged, err)
+	}
+	if out := queueFixtureGit(t, root, "ls-remote", origin, "refs/heads/dev"); out != "" {
+		t.Fatalf("sibling lane must not recreate the deleted target: %q", out)
+	}
+	if isAncestor("refs/heads/main", devReq.Head) {
+		t.Fatal("cross-target batching leaked the deleted-lane change into main")
+	}
+
+	// Once the target returns, the preserved entry lands without any replay
+	// of the sibling lane's work.
+	queueFixtureGit(t, origin, "update-ref", "refs/heads/dev", base)
+	result, err = queue.Submit(t.Context(), devReq)
+	if err != nil {
+		t.Fatalf("preserved entry must land after the target returns: %v", err)
+	}
+	if tip := queueFixtureGit(t, origin, "rev-parse", "refs/heads/dev"); tip != result.Candidate {
+		t.Fatalf("dev candidate %s, actual tip %s", result.Candidate, tip)
+	}
+	if !isAncestor("refs/heads/dev", devReq.Head) || isAncestor("refs/heads/dev", mainReq.Head) {
+		t.Fatal("dev lane must contain exactly its own change")
+	}
+	if merged, err := db.MergeQueueEntries(t.Context(), devReq.Lane, store.MergeMerged, 0); err != nil || len(merged) != 1 {
+		t.Fatalf("dev lane must settle exactly its own entry: %+v, %v", merged, err)
+	}
+}
+
 func TestMergeQueuePreservesEntriesAfterTemporaryFetchFailure(t *testing.T) {
 	q, git, _ := testQueue(t)
 	req := testRequest(0)

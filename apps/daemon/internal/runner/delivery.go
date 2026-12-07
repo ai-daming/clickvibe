@@ -228,7 +228,7 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 		if current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
 			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
 			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
-			current.ReviewedBaseSHA != task.ReviewedBaseSHA ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.EffectiveBaseBranch != task.EffectiveBaseBranch ||
 			(task.ReconcileAction != "" && current.Revision != task.Revision) {
 			return store.ErrConflict
 		}
@@ -450,6 +450,9 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if !explicit {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed: the matching PR is still open")
 		}
+		if repo.GitMergeQueue != nil {
+			return audit.FreshCause{Detail: "The recorded GitHub merge is still open. Restore the prior direct merge configuration to replay it."}
+		}
 		return e.merge(ctx, task, repo)
 	case reconcile.CloseIssue:
 		if task.ReconcileAction != "resume" || task.State != store.Merging ||
@@ -572,14 +575,14 @@ func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo c
 	if current != head {
 		return false, fmt.Errorf("local HEAD differs from the recorded operation")
 	}
-	if repo.GitMergeQueue != nil {
-		// The queue owns integration: the exact branch/HEAD intent is all a
-		// replay needs; base movement is the queue's combined check concern.
-		return true, nil
-	}
 	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 	if err != nil {
 		return false, err
+	}
+	if repo.GitMergeQueue != nil {
+		// Queue integration permits base movement, while delivery still
+		// requires the exact target ref to exist.
+		return true, nil
 	}
 	contains, err := e.Worktrees.ContainsBase(ctx, ws, base)
 	if err != nil {
@@ -678,6 +681,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	// Exact human authorization covers this candidate (including an explicit
 	// replay of the still-journaled merge). The guard still checks all SHAs.
+	branchApproval := protectedBranchApproval(repo)
 	authorizedReplay := task.PendingEffect == "merge:"+task.ReviewedSHA &&
 		task.ReconcileAction == reconcile.ResolveUnmerged
 	checkPaths := repo.MergePolicy == "auto-if-green" && len(repo.ProtectedPaths) > 0 &&
@@ -689,6 +693,9 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
 			if err := waitCtx.Err(); err != nil {
 				return err
+			}
+			if branchApproval != nil && task.ApprovedSHA == "" {
+				return branchApproval
 			}
 			if checkPaths {
 				if err := e.checkProtectedPaths(waitCtx, task, repo, fetchBase); err != nil {
@@ -738,9 +745,17 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		if err == nil {
 			return e.finalizeMerge(effectCtx, task, repo, pr)
 		}
-		var approval *protectedPathsApproval
+		var approval *mergeApproval
 		if errors.As(err, &approval) {
-			return e.readyForApproval(ctx, task, nil, approval)
+			var retire func(*store.Task)
+			if approval.branch != "" && authorizedReplay {
+				// Recovery and the guard independently confirmed that the PR
+				// remains open. Replacing the old intent requires a new approval.
+				retire = func(t *store.Task) {
+					t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
+				}
+			}
+			return e.readyForApproval(ctx, task, retire, approval)
 		}
 		var observedMerge *mergedDuringFilesRead
 		if errors.As(err, &observedMerge) {
@@ -958,7 +973,8 @@ func sameMergeOperation(current, expected *store.Task) bool {
 		current.ReconcileAction == expected.ReconcileAction && current.ReviewedSHA == expected.ReviewedSHA &&
 		current.ReviewedBaseSHA == expected.ReviewedBaseSHA &&
 		current.PRNumber == expected.PRNumber && current.Branch == expected.Branch &&
-		current.Repo == expected.Repo && current.IssueNumber == expected.IssueNumber
+		current.Repo == expected.Repo && current.IssueNumber == expected.IssueNumber &&
+		current.EffectiveBaseBranch == expected.EffectiveBaseBranch
 }
 
 func (e *Engine) recordIssueClosure(ctx context.Context, task *store.Task) error {
@@ -1075,12 +1091,14 @@ func readyToMergePrompt(task *store.Task) string {
 	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
 }
 
-func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task), policy *protectedPathsApproval) error {
+func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task), policy *mergeApproval) error {
 	prompt := readyToMergePrompt(task)
-	var paths []string
 	if policy != nil {
-		prompt = hitl.ProtectedPathsApprovalPrefix + policy.reason + "\n" + prompt
-		paths = policy.paths
+		prefix := hitl.ProtectedPathsApprovalPrefix
+		if policy.branch != "" {
+			prefix = ""
+		}
+		prompt = prefix + policy.reason + "\n" + prompt
 	}
-	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, paths)
+	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, policy)
 }

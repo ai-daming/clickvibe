@@ -728,6 +728,15 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	if err != nil {
 		return err
 	}
+	if task.EffectiveBaseBranch != "" {
+		repo.BaseBranch = task.EffectiveBaseBranch
+	}
+	if !ciRouted && task.State == store.Reviewing {
+		repo, err = e.resolveTaskTarget(ctx, &task, repo, true)
+		if err != nil {
+			return err
+		}
+	}
 	if settledScratch {
 		// The scratch is already removed: prove only the task workspace so
 		// the idempotent settle can finish the retained sidecar without
@@ -998,6 +1007,10 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 	var handoff string
 	if task.State == store.Reviewing {
 		repo, err := e.ResolveRepo(ctx, task.Repo)
+		if err != nil {
+			return err
+		}
+		repo, err = e.resolveTaskTarget(ctx, &task, repo, true)
 		if err != nil {
 			return err
 		}

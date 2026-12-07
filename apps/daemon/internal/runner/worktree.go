@@ -222,7 +222,7 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 			}
 			return res, nil
 		}
-		return res, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return res, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return res, nil
 }
@@ -471,7 +471,6 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 	}
 	tracking := "refs/remotes/origin/" + repo.BaseBranch
 	fetchArgs := []string{"fetch", "--no-tags", "origin", "+" + baseRef + ":" + tracking}
-	command := strings.Join(fetchArgs, " ")
 	delays := defaultFetchRetryDelays
 	if w.fetchRetryDelays != nil {
 		delays = *w.fetchRetryDelays
@@ -496,7 +495,7 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 			if err != nil {
 				return "", fmt.Errorf("runner: fetch base branch: %w", err)
 			}
-			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError(command))
+			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError("fetch"))
 		}
 		timer := time.NewTimer(delays[attempt])
 		select {
@@ -531,6 +530,13 @@ func (w *Worktrees) resolveFetchSnapshot(ctx context.Context, repo *config.Repo,
 // exactly the tip this call fetched. Credential handling, ambient Git env
 // stripping, timeouts and cancellation follow the existing operation rules.
 func (w *Worktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
+		return "", err
+	}
+	return w.fetchTarget(ctx, repo)
+}
+
+func (w *Worktrees) fetchTarget(ctx context.Context, repo config.Repo) (string, error) {
 	owner, err := sanitize(repoOwner(repo), "owner")
 	if err != nil {
 		return "", err
@@ -539,14 +545,14 @@ func (w *Worktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspac
 	if err != nil {
 		return "", err
 	}
-	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
-		return "", err
-	}
 	root, err := w.root()
 	if err != nil {
 		return "", err
 	}
 	cache := w.cacheDir(root, owner, name)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return "", err
+	}
 	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
 	if err != nil {
 		return "", err
