@@ -8,6 +8,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -76,6 +77,39 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 	if strings.Contains(prompt, "tests directly") || strings.Contains(prompt, "Run the repository's build") {
 		t.Fatal("reviewer prompt reintroduced the blanket build/typecheck/test rerun directive")
+	}
+}
+
+func TestReviewerPromptExampleParsesAuditEvidence(t *testing.T) {
+	skill, err := review.LoadSkill("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "")
+	_, example, found := strings.Cut(prompt, "Return one JSON object, with no Markdown fences:\n")
+	if !found {
+		t.Fatal("reviewer prompt omitted the JSON verdict example")
+	}
+	example, _, _ = strings.Cut(example, "\n")
+	got, err := review.Parse(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Findings) != 1 || len(got.FindingLocations) != 1 ||
+		got.FindingLocations[0].Path == "" || got.FindingLocations[0].Line <= 0 {
+		t.Fatalf("example is missing a finding with a path and line: %+v", got)
+	}
+	if len(got.Verification) == 0 || strings.TrimSpace(got.Verification[0]) == "" {
+		t.Fatalf("example is missing verification evidence: %+v", got)
+	}
+	for _, want := range []string{
+		"right side of the diff at the reviewed HEAD",
+		"Omit both coordinates when unavailable or unverified.",
+		"each command or CI check with its actual result",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(prompt), " "), want) {
+			t.Errorf("reviewer prompt is missing %q", want)
+		}
 	}
 }
 

@@ -26,6 +26,15 @@ func (f commentFunc) PostComment(ctx context.Context, repo config.Repo, issue in
 	return f(ctx, repo, issue, body)
 }
 
+type reviewEndpoint struct {
+	commentFunc
+	review func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error)
+}
+
+func (f reviewEndpoint) PublishPRReview(ctx context.Context, repo config.Repo, pr int, request github.PRReviewRequest) (github.PRReviewResult, error) {
+	return f.review(ctx, repo, pr, request)
+}
+
 const (
 	publisherHead  = "abcdef0123456789abcdef0123456789abcdef01"
 	publisherReply = "private reply from the operator"
@@ -232,14 +241,19 @@ func TestPublisherFoldsOnlySanitizedReviewEvidence(t *testing.T) {
 		Summary: "The transaction needs repair. " + strings.Repeat("Recheck the local log. ", 8) +
 			longTail + " Synthetic value " + credential + "\n</details>\n" + fakeMarker + "\n~~~",
 	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	posts := make(chan string, 1)
-	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
-		posts <- body
-		cancel()
-		return github.Comment{}, nil
-	}), nil, nil)
+	ctx := t.Context()
+	var request github.PRReviewRequest
+	var issue string
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			issue = body
+			return github.Comment{}, nil
+		},
+		review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+			request = req
+			return github.PRReviewResult{ID: 25}, nil
+		},
+	}, nil, nil)
 	requirePublisherOK(t, p.EnqueueReview(ctx, task, 17, 2, 7, publisherHead, verdict))
 	pending, err := db.AuditEvents(ctx, 10)
 	requirePublisherOK(t, err)
@@ -247,33 +261,29 @@ func TestPublisherFoldsOnlySanitizedReviewEvidence(t *testing.T) {
 		t.Fatalf("queued %d events, want one", len(pending))
 	}
 	stored := pending[0].Evidence
-	var evidence reviewEvidence
-	requirePublisherOK(t, json.Unmarshal([]byte(stored), &evidence))
-	if len(evidence.Details) != 2 || evidence.Details[0] != labelPrivate ||
-		!strings.Contains(evidence.Details[1], longTail) || !strings.Contains(evidence.Details[1], "[REDACTED]") {
-		t.Fatalf("unexpected persisted evidence details: %q", evidence.Details)
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected one review attempt")
 	}
-	waitPublisher(t, startPublisher(ctx, p))
-	body := waitPublisher(t, posts)
-	open := "<details>\n<summary>Engineering evidence</summary>\n\n"
-	visible, folded, ok := strings.Cut(body, open)
-	if !ok || !strings.Contains(visible, verdict.DecisionBrief) || !strings.Contains(visible, "The transaction needs repair.") ||
-		!strings.Contains(visible, verdict.Findings[0]) || strings.Contains(visible, longTail) {
-		t.Fatalf("expected headline and findings above folded evidence: %q", body)
+	if request.Event != "COMMENT" || !strings.Contains(request.Body, verdict.DecisionBrief) || !strings.Contains(request.Body, labelPrivate) {
+		t.Fatalf("unexpected WAIT body: %+v", request)
 	}
-	for _, want := range []string{labelPrivate, longTail, "[REDACTED]", "&lt;/details&gt;", "&lt;!-- clickvibe:audit", "&#126;&#126;&#126;"} {
-		if !strings.Contains(folded, want) {
-			t.Errorf("folded evidence missing %q: %q", want, folded)
+	if len(request.Findings) != 2 {
+		t.Fatalf("unexpected findings: %+v", request.Findings)
+	}
+	prose := request.Body + request.Findings[0].Body + request.Findings[1].Body
+	for _, want := range []string{verdict.Findings[0], longTail, "[REDACTED]", "&lt;/details&gt;", "&lt;!-- clickvibe:audit", "&#126;&#126;&#126;"} {
+		if !strings.Contains(prose, want) {
+			t.Errorf("review missing %q: %q", want, prose)
 		}
 	}
 	marker := "<!-- clickvibe:audit task=task-1 kind=review key=review/run=17 -->"
-	if strings.Count(body, "<details>") != 1 || strings.Count(body, "</details>") != 1 || strings.Count(body, MarkerPrefix) != 1 ||
-		!strings.HasSuffix(body, "\n</details>\n\n"+marker+"\n") {
-		t.Fatalf("expected one static details block and one exact final marker: %q", body)
+	if strings.Contains(prose, MarkerPrefix) || request.Marker != marker ||
+		!strings.Contains(issue, "#pullrequestreview-25") || strings.Contains(issue, verdict.DecisionBrief) {
+		t.Fatalf("unexpected Review marker or Issue status: %+v / %q", request, issue)
 	}
 	for _, forbidden := range []string{credential, historical, "hidden baseline fixture", "hidden breaker fixture", "hidden scope fixture", "hidden severity fixture"} {
-		if strings.Contains(stored, forbidden) || strings.Contains(body, forbidden) {
-			t.Errorf("SQLite or posted body contains %q", forbidden)
+		if strings.Contains(stored, forbidden) || strings.Contains(prose, forbidden) || strings.Contains(issue, forbidden) {
+			t.Errorf("SQLite or posted content contains %q", forbidden)
 		}
 	}
 }
@@ -285,8 +295,14 @@ func TestPublisherEscapedReviewEvidenceFitsSQLite(t *testing.T) {
 	ctx := t.Context()
 	escapes := "<>&\u2028\u2029" + strings.Repeat(`\"`, maxDetail)
 	verdict := review.Verdict{Decision: review.Approve, DecisionBrief: escapes, Summary: "Long summary " + escapes}
-	for range maxFindings {
-		verdict.Findings = append(verdict.Findings, escapes)
+	for i := range maxFindings {
+		verdict.Findings = append(verdict.Findings, fmt.Sprint(i)+escapes)
+		verdict.FindingLocations = append(verdict.FindingLocations, review.FindingLocation{
+			Path: "dir/" + strings.Repeat(`"`, maxAnchorPathBytes-4), Line: maxAnchorLine,
+		})
+	}
+	for range maxVerification {
+		verdict.Verification = append(verdict.Verification, escapes)
 	}
 	requirePublisherOK(t, p.EnqueueReview(ctx, task, 17, 1, 7, publisherHead, verdict))
 	pending, err := db.AuditEvents(ctx, 10)
@@ -296,8 +312,10 @@ func TestPublisherEscapedReviewEvidenceFitsSQLite(t *testing.T) {
 	}
 	var evidence reviewEvidence
 	requirePublisherOK(t, json.Unmarshal([]byte(pending[0].Evidence), &evidence))
-	if n := utf8.RuneCountInString(pending[0].Evidence); n > maxEvidence || n < 7000 || len(evidence.Details) != maxFindings+1 {
-		t.Fatalf("expected %d long details within %d JSON runes, got %d details and %d runes", maxFindings+1, maxEvidence, len(evidence.Details), n)
+	if n := utf8.RuneCountInString(pending[0].Evidence); n > maxEvidence || n < 7800 ||
+		len(evidence.Findings) != maxFindings || len(evidence.Anchors) != maxFindings ||
+		len(evidence.Details) != 1 || len(evidence.Verification) != maxVerification {
+		t.Fatalf("unexpected escaped evidence (%d runes): %+v", n, evidence)
 	}
 }
 
@@ -306,16 +324,18 @@ func TestPublisherReviewRedactionAndNonblockingEnqueue(t *testing.T) {
 	task := seedPublisherTask(t, db)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	posts := make(chan string, 3)
-	first := true
-	p := NewPublisher(db, commentFunc(func(ctx context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
-		posts <- body
-		if first {
-			first = false
+	reviews := make(chan github.PRReviewRequest, 1)
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			t.Errorf("unexpected Issue status during canceled delivery: %s", body)
+			return github.Comment{}, nil
+		},
+		review: func(ctx context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+			reviews <- req
 			<-ctx.Done()
-		}
-		return github.Comment{}, nil
-	}), nil, nil)
+			return github.PRReviewResult{}, ctx.Err()
+		},
+	}, nil, nil)
 	requirePublisherOK(t, p.EnqueueReview(ctx, task, 42, 2, 7, publisherHead, review.Verdict{
 		Decision: review.ChangesRequired,
 		Summary:  "Verify token ghp_FixturePassword at <tag> and @maintainer",
@@ -333,9 +353,13 @@ func TestPublisherReviewRedactionAndNonblockingEnqueue(t *testing.T) {
 		cancel()
 		waitPublisher(t, done)
 	}()
-	body := waitPublisher(t, posts)
+	request := waitPublisher(t, reviews)
+	body := request.Body + request.Marker
+	for _, finding := range request.Findings {
+		body += finding.Body
+	}
 	for _, want := range []string{
-		"REQUEST_CHANGES (round 2)", "https://github.com/org/repo/pull/7",
+		"REQUEST_CHANGES (round 2)",
 		"Reviewed HEAD: " + publisherHead, "Reviewer run: 42",
 		"token [REDACTED]", "&lt;tag&gt;", "&#64;maintainer",
 		labelPrivate, "Fix docs/issue-contract.md", "key=review/run=42 -->",
@@ -455,7 +479,8 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
 		_, err := tx.Exec(`INSERT INTO audit_events
 			(task_id,marker_key,kind,round,decision,evidence_json,version,created_at)
-			VALUES ('task-1','review/run=5','review',5,'APPROVE','{"summary":"private legacy evidence"}',1,0)`)
+			VALUES ('task-1','review/run=5','review',5,'APPROVE',?,1,0)`,
+			fmt.Sprintf(`{"round":2,"pr":7,"head":%q,"summary":"private legacy evidence"}`, publisherHead))
 		return err
 	}))
 	// The current schema refuses new evidence under a prior version.
@@ -469,10 +494,16 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 	}))
 
 	var bodies []string
-	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
-		bodies = append(bodies, body)
-		return github.Comment{}, nil
-	}), nil, nil)
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			bodies = append(bodies, body)
+			return github.Comment{}, nil
+		},
+		review: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			t.Fatal("persisted v1 evidence reached PR Review transport")
+			return github.PRReviewResult{}, nil
+		},
+	}, nil, nil)
 	// The evidence-route milestone renders the persisted attention evidence:
 	// the bounded cause and phase, never the prompt prose.
 	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision))
@@ -492,8 +523,9 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 			t.Errorf("reconcile body contains %q: %s", forbidden, reconcileBody)
 		}
 	}
-	if !strings.Contains(priorBody, "Reviewer run: 5") || !strings.Contains(priorBody, "Decision: APPROVE") ||
-		strings.Contains(priorBody, "private legacy evidence") {
+	wantPrior := "🤖 ClickVibe — independent review\n\nDecision: APPROVE\nReviewer run: 5\n\n" +
+		MarkerLine(task.ID, store.AuditReview, "review/run=5") + "\n"
+	if priorBody != wantPrior {
 		t.Errorf("prior-version row rendered untrusted evidence: %s", priorBody)
 	}
 }
@@ -651,14 +683,30 @@ func TestPublisherKeepsEventQueuedWhenHistoryReadFails(t *testing.T) {
 
 func TestPublisherUntrustedEvidenceFallsBackToMetadata(t *testing.T) {
 	task := store.Task{ID: "task-1"}
+	var body string
+	p := NewPublisher(nil, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, comment string) (github.Comment, error) {
+			body = comment
+			return github.Comment{}, nil
+		},
+		review: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			t.Fatal("invalid evidence reached PR Review transport")
+			return github.PRReviewResult{}, nil
+		},
+	}, nil, nil)
 	for _, event := range []store.AuditEvent{
 		{Version: 0, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
+		{Version: 1, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
 		{Version: 28, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
-		{Version: 1, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body","body":"legacy data"}`},
-		{Version: 1, Evidence: `{"round":1,"summary":"old body"`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body","body":"unrecognized field"}`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"summary":"old body"}`},
+		{Version: 2, Evidence: `{"round":1,"head":"` + publisherHead + `","summary":"old body"}`},
 	} {
 		event.TaskID, event.Kind, event.Key, event.Round = task.ID, store.AuditReview, "review/run=9", 9
-		body := renderEvent(event, task, "org/repo")
+		event.Decision = store.AuditApprove
+		body = ""
+		p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8, &Privacy{})()
 		if !strings.Contains(body, "Reviewer run: 9") || strings.Contains(body, "old body") || strings.Contains(body, "/pull/") {
 			t.Errorf("version %d rendered non-static body: %q", event.Version, body)
 		}
@@ -815,6 +863,10 @@ func TestPublisherPostWarningRetainsTypedProxyCause(t *testing.T) {
 	t.Setenv("CV_PUB_POSTS", posts)
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 case "$4:$5:$6" in
+	repos/org/repo/pulls/7:--method:GET)
+		printf '%s' '{"head":{"sha":"abcdef0123456789abcdef0123456789abcdef01"}}' ;;
+	repos/org/repo/pulls/7/reviews:--method:POST)
+		printf 'HTTP/2.0 200\r\n\r\n%s' '{"id":12,"commit_id":"abcdef0123456789abcdef0123456789abcdef01","state":"APPROVED","body":"<!-- clickvibe:audit task=task-1 kind=review key=review/run=44 -->"}' ;;
 	*/comments:-X:POST)
 		printf '%s\n' "$8" >> "$CV_PUB_POSTS"
 		printf 'gh: could not resolve proxy using %s\n' "$HTTPS_PROXY" >&2
@@ -842,7 +894,7 @@ esac
 	}
 	out := logs.String()
 	for _, want := range []string{
-		"audit delivery failed", `phase="post comment"`,
+		"audit delivery failed", `phase="post review status to issue"`,
 		`cause="gh mode=single-shot attempt=1 exit=1 stderr=complete class=permanent:`,
 		"could not resolve proxy",
 		"http://[REDACTED]@proxy.invalid:8080",
