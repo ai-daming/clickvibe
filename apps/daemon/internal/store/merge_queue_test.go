@@ -472,23 +472,28 @@ func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t, 25)
 	seedTaskForMerge(t, db, "task-ok", Merging, "", "m-ok")
+	seedTaskForMerge(t, db, "task-moved", Merging, "", "m-new")
 	seedTaskForMerge(t, db, "task-wrong", Reviewing, "", "m-wrong")
-	publishing := enqueueMerge(t, db, "lane-a", "task-ok", "refs/heads/feature", "m-ok")
+
+	enqueueManaged := func(lane, id, head string) MergeQueueEntry {
+		t.Helper()
+		entry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+			Lane: lane, TaskID: id, Ref: "refs/heads/feature", Head: head, Managed: true,
+		})
+		if err != nil {
+			t.Fatalf("enqueue managed %s/%s: %v", lane, id, err)
+		}
+		return entry
+	}
+
+	publishing := enqueueManaged("lane-a", "task-ok", "m-ok")
 	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{publishing}, MergeQueued, MergePublishing, "pb", "pc", ""); err != nil {
 		t.Fatalf("claim authorized entry: %v", err)
 	}
-	// queued managed entries without live authorization
-	enqueueMerge(t, db, "lane-a", "task-moved", "refs/heads/feature", "m-moved")
-	enqueueMerge(t, db, "lane-a", "task-wrong", "refs/heads/feature", "m-wrong")
-	// unmanaged entries and other lanes are out of scope
+	enqueueManaged("lane-a", "task-moved", "m-moved")
+	enqueueManaged("lane-a", "task-wrong", "m-wrong")
 	enqueueMerge(t, db, "lane-a", "task-free", "refs/heads/feature", "m-free")
-	otherLane, err := db.EnqueueMerge(ctx, MergeQueueEntry{
-		Lane: "lane-b", TaskID: "task-other", Ref: "refs/heads/feature", Head: "m-other", Managed: true,
-	})
-	if err != nil {
-		t.Fatalf("enqueue managed lane-b entry: %v", err)
-	}
-	_ = otherLane
+	enqueueManaged("lane-b", "task-other", "m-other")
 
 	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
 		t.Fatalf("prune: %v", err)
@@ -500,7 +505,7 @@ func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
 			t.Fatalf("pruned %s: %+v, %v", id, got, err)
 		}
 	}
-	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-ok"); err != nil || got.State != MergePublishing {
+	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-ok"); err != nil || got.State != MergePublishing || !got.Managed {
 		t.Fatalf("publishing entry must survive prune: %+v, %v", got, err)
 	}
 	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-free"); err != nil || got.State != MergeQueued || got.Managed {
