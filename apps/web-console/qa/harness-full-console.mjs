@@ -8,7 +8,7 @@
 //
 // Sequence (one scenario, one run()):
 //  1. real initial sign-in prompt (gate rendering, no stored credential)
-//  2. invalid token: a REAL 401 Response emulated at the existing fetch
+//  2. invalid credentials: a REAL 401 Response emulated at the existing fetch
 //     boundary (harness-failures pattern) so the browser diagnostics stay
 //     truthful (no recorded HTTP 4xx) while the UI renders its genuine
 //     401 pipeline message; nothing reaches the wire (ledger proves it)
@@ -21,7 +21,7 @@
 //  7. j/k task-row focus movement with modifier guard
 //  8. global Ctrl/Cmd+K chord, palette search, Enter navigation
 //  9. desktop task detail: actor forest, mailbox, real Trace/log evidence
-// 10. Reply write: exactly one real fixture POST, exact body + Bearer +
+// 10. Reply write: exactly one real fixture POST, exact body + cookie +
 //     Idempotency-Key in the ledger, UI success (rev 12, Running, Steer)
 // 11. Steer write: exactly one real fixture POST, exact body, UI recovery
 // 12. Settings showing the node config (backends, capacity, repo override)
@@ -29,8 +29,9 @@
 // 14. manifest + referenced icons
 // 15. boot + toggle with localStorage throwing BEFORE app boot in an
 //     isolated iframe served by /qa/full/boot-throwing
-// 16. final request-ledger audit (exact Bearer everywhere, exactly two
+// 16. final request-ledger audit (session cookie everywhere, exactly two
 //     POSTs, no unexpected paths, fresh stream connects)
+import { authStatus, FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession } from './auth-helpers.mjs'
 import {
   ACTOR_ID,
   ATTENTION_ID,
@@ -38,12 +39,11 @@ import {
   OPEN_ATTENTION_PROMPT,
   REPLY_TEXT,
   TASK_ID,
-  TOKEN,
-  TOKEN_KEY,
 } from './task-detail-fixture.mjs'
 
 const THEME_KEY = 'clickvibe.console.theme'
-const BAD_TOKEN = 'qa-invalid-token'
+const BAD_PASSWORD = 'qa-fixture-invalid-password'
+let invalidLoginCalls = 0
 const STEER_TEXT = 'Keep the lazy chunk out of the critical path.'
 const REPO = 'ai-daming/clickvibe'
 const REPO_PATH = '/api/v1/repos/' + REPO + '/config'
@@ -98,7 +98,7 @@ async function requests() {
 /**
  * Opens the built console at `width`px inside a real iframe and installs the
  * fetch-boundary shim on EVERY document load:
- * - invalid-token node/info GETs are answered with a genuine 401 Response at
+ * - invalid-credentials login POSTs are answered with a genuine 401 Response at
  *   the boundary (the app runs its real error pipeline; the wire never sees
  *   the bad credential so the QA report's HTTP diagnostics stay truthful);
  * - finite run-log NDJSON responses are buffered so the console's intended
@@ -126,16 +126,23 @@ async function openConsole(width, height = 820) {
       const url = new URL(request?.url ?? input, frameWin.location.origin)
       if (url.origin !== frameWin.location.origin) return originalFetch(input, init)
       const method = init?.method ?? request?.method ?? 'GET'
-      const headers = new frameWin.Headers(init?.headers ?? request?.headers)
-      if (
-        url.pathname === '/api/v1/node/info' &&
-        method === 'GET' &&
-        headers.get('Authorization') === 'Bearer ' + BAD_TOKEN
-      ) {
-        return new frameWin.Response(
-          JSON.stringify({ error: { code: 'unauthorized', message: 'missing or invalid bearer token' } }),
-          { status: 401, headers: { 'Content-Type': 'application/json; charset=utf-8' } },
-        )
+      if (url.pathname === '/api/v1/auth/login' && method === 'POST') {
+        const body = JSON.parse(init?.body ?? '{}')
+        if (body.password === BAD_PASSWORD) {
+          const headers = new frameWin.Headers(init?.headers)
+          check(
+            body.username === FIXTURE_USERNAME &&
+              Object.keys(body).length === 2 &&
+              !headers.has('Authorization') &&
+              init?.credentials === 'same-origin',
+            'Unexpected invalid login request shape',
+          )
+          invalidLoginCalls += 1
+          return new frameWin.Response(
+            JSON.stringify({ error: { code: 'invalid_credentials', message: 'invalid credentials' } }),
+            { status: 401, headers: { 'Content-Type': 'application/json; charset=utf-8' } },
+          )
+        }
       }
       const response = await originalFetch(input, init)
       if (
@@ -267,37 +274,39 @@ function assertEditableGuard(ui, id, finalValue) {
 
 /** Stage 1: the real initial sign-in prompt. */
 async function stageGate(ui) {
-  await waitFor('initial sign-in prompt', () => ui.visible(ui.q('token-input')))
+  await waitFor('initial sign-in prompt', () => ui.visible(ui.q('auth-password')))
   check(ui.q('login-gate'), 'Login gate container missing')
-  check(ui.q('token-input')?.getAttribute('type') === 'password', 'Token input is not a password field')
+  check(ui.q('auth-password')?.getAttribute('type') === 'password', 'Password input is not a password field')
   check(ui.visible(ui.q('sign-in')), 'Sign-in button missing')
   check(ui.visible(ui.q('theme-select-login')), 'Gate theme control missing')
   check(!ui.q('boot-error'), 'Unexpected boot error on first visit')
-  check(ui.win().localStorage.getItem(TOKEN_KEY) === null, 'A credential was stored before any sign-in')
+  check(!(await authStatus()).authenticated, 'A credential was stored before any sign-in')
   check(ui.doc().documentElement.dataset.theme === resolvedSystemTheme(ui), 'Boot theme is not the system theme')
 }
 
-/** Stage 2: invalid token renders the real UI 401 diagnostic (boundary-emulated). */
-async function stageInvalidToken(ui) {
+/** Stage 2: invalid credentials renders the real UI 401 diagnostic (boundary-emulated). */
+async function stageInvalidCredentials(ui) {
   const ledgerBefore = (await requests()).length
-  ui.fill('token-input', BAD_TOKEN)
+  ui.fill('auth-username', FIXTURE_USERNAME)
+  ui.fill('auth-password', BAD_PASSWORD)
   await ui.click('sign-in')
   await waitFor('rendered 401 diagnostic', () => (ui.text('login-error') ?? '').length > 0)
   const message = ui.text('login-error') ?? ''
   const problems = []
   if (!message.includes('401')) problems.push('no 401 mention')
-  if (!message.includes('missing or invalid bearer token')) problems.push('daemon error detail missing')
-  if (!message.includes('Check the daemon control token')) problems.push('no recovery guidance')
-  if (message.includes(BAD_TOKEN)) problems.push('credential echoed back')
+  if (!message.includes('invalid credentials')) problems.push('daemon error detail missing')
+  if (!message.includes('Check the username and password')) problems.push('no recovery guidance')
+  if (message.includes(BAD_PASSWORD)) problems.push('credential echoed back')
   if (message.length > 280 || /[\r\n]/.test(message)) problems.push('diagnostic is not a bounded single line')
-  if (ui.win().localStorage.getItem(TOKEN_KEY) !== null) problems.push('failed credential was stored')
-  if (!ui.visible(ui.q('token-input'))) problems.push('gate did not stay for a retry')
+  if ((await authStatus()).authenticated) problems.push('failed sign-in authenticated')
+  if (!ui.visible(ui.q('auth-password'))) problems.push('gate did not stay for a retry')
   // The emulated 401 never left the page: the wire gained no request.
   const wire = await requests()
+  if (invalidLoginCalls !== 1) problems.push('expected one invalid login POST')
   if (wire.length !== ledgerBefore) problems.push('the emulated 401 reached the wire')
   check(problems.length === 0, '401 message problems: ' + problems.join('; '))
   // Start the next stage from a clean field.
-  ui.fill('token-input', '')
+  ui.fill('auth-password', '')
 }
 
 /** Stage 3: System/Light/Dark + reload persistence, pre-session (no stream). */
@@ -322,7 +331,7 @@ async function stageThemeGate(ui) {
   check(ui.win().localStorage.getItem(THEME_KEY) === 'dark', 'Dark preference not persisted')
 
   await reload(ui)
-  await waitFor('gate after reload', () => ui.visible(ui.q('token-input')))
+  await waitFor('gate after reload', () => ui.visible(ui.q('auth-password')))
   check(root().dataset.theme === 'dark', 'Dark preference lost on reload')
   check(ui.q('theme-select-login')?.value === 'dark', 'Theme select lost the stored value')
 
@@ -333,10 +342,12 @@ async function stageThemeGate(ui) {
 
 /** Stage 4: valid fixture sign-in over the real loopback contract. */
 async function stageSignIn(ui) {
-  ui.fill('token-input', TOKEN)
+  ui.fill('auth-username', FIXTURE_USERNAME)
+  ui.fill('auth-password', FIXTURE_PASSWORD)
   await ui.click('sign-in')
-  await waitFor('signed-in shell', () => ui.visible(ui.q('logout')))
-  check(ui.win().localStorage.getItem(TOKEN_KEY) === TOKEN, 'Verified session was not stored')
+  await waitFor('signed-in shell', () => ui.visible(ui.q('account-menu')))
+  check((await authStatus()).authenticated, 'Fixture session did not authenticate')
+  await waitFor('signed-in node snapshot', () => ui.text('header-node-status')?.includes('qa-node'))
   const nodeStatus = ui.text('header-node-status') ?? ''
   check(nodeStatus.includes('qa-node'), 'Desktop node status missing qa-node: ' + nodeStatus)
   check(nodeStatus.includes('v9.9.9-qa'), 'Desktop node status missing version: ' + nodeStatus)
@@ -512,7 +523,7 @@ async function stageReplyGuard(ui) {
   check(ui.q('action-text-reply')?.value === REPLY_TEXT, 'Reply draft did not survive the guard')
 }
 
-/** Stage 10b: Reply — exactly one real POST, exact body, Bearer key, UI success. */
+/** Stage 10b: Reply — exactly one real POST, exact body, session cookie, UI success. */
 async function stageReplyWrite(ui) {
   await waitFor('reply draft ready to send', () => {
     const button = ui.q('action-reply')
@@ -527,7 +538,7 @@ async function stageReplyWrite(ui) {
   const post = posts[0]
   const problems = []
   if (post.path !== `/api/v1/tasks/${TASK_ID}/reply`) problems.push('path ' + post.path)
-  if (post.authorization !== 'Bearer ' + TOKEN) problems.push('authorization')
+  if (!hasSession(post)) problems.push('authorization')
   if (!post.contentType.startsWith('application/json')) problems.push('content-type ' + post.contentType)
   if (!UUID_PATTERN.test(post.idempotencyKey ?? '')) problems.push('idempotency key ' + post.idempotencyKey)
   const body = JSON.parse(post.body)
@@ -582,7 +593,7 @@ async function stageSteerWrite(ui) {
   const steer = posts.find((entry) => entry.path === `/api/v1/tasks/${TASK_ID}/steer`)
   check(steer, 'Steer POST path ' + steer?.path)
   const problems = []
-  if (steer.authorization !== 'Bearer ' + TOKEN) problems.push('authorization')
+  if (!hasSession(steer)) problems.push('authorization')
   if (!steer.contentType.startsWith('application/json')) problems.push('content-type')
   if (!UUID_PATTERN.test(steer.idempotencyKey ?? '')) problems.push('idempotency key')
   const body = JSON.parse(steer.body)
@@ -642,7 +653,7 @@ async function stageSettingsTheme(ui) {
 async function stageMobileCockpit() {
   const mobile = await openConsole(390, 760)
   await waitFor('mobile cockpit signed in', () => mobile.visible(mobile.q('tasks-page')))
-  check(!mobile.q('token-input'), 'Mobile frame asked for the credential again')
+  check(!mobile.q('auth-password'), 'Mobile frame asked for the credential again')
   // The Settings sidebar Dark pick persisted into this newly opened document.
   check(mobile.win().localStorage.getItem(THEME_KEY) === 'dark', 'Dark preference lost before mobile boot')
   await waitFor('mobile cockpit booted dark', () => mobile.doc().documentElement.dataset.theme === 'dark')
@@ -763,7 +774,7 @@ async function stageThrowingStorage() {
     check(storageThrows(), 'localStorage getter did not throw in the isolated frame')
 
     // The app booted to the real sign-in prompt despite denied storage.
-    await waitFor('gate under denied storage', () => visible(q('token-input')), 10000)
+    await waitFor('gate under denied storage', () => visible(q('auth-password')), 10000)
     check(!q('boot-error'), 'Denied storage surfaced a boot error')
     const systemTheme = () => (win().matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
     check(
@@ -792,7 +803,7 @@ async function stageThrowingStorage() {
     const fresh = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }))
     win().location.reload()
     await fresh
-    await waitFor('gate after denied-storage reload', () => visible(q('token-input')), 10000)
+    await waitFor('gate after denied-storage reload', () => visible(q('auth-password')), 10000)
     check(!q('boot-error'), 'Denied storage boot error after reload')
     const reloadedTheme = doc().documentElement.dataset.theme
     check(reloadedTheme === systemTheme(), 'Reloaded theme ' + reloadedTheme + ' is not the system theme')
@@ -806,10 +817,9 @@ async function stageThrowingStorage() {
 async function stageLedger() {
   const entries = await requests()
   const problems = []
-  // Every wire request carried the exact Bearer credential: the invalid
-  // token (handled at the boundary) never produced a server-side request.
+  // Every protected wire request carried a valid browser session cookie.
   for (const entry of entries) {
-    if (entry.authorization !== 'Bearer ' + TOKEN) problems.push('bad authorization on ' + entry.path)
+    if (!hasSession(entry)) problems.push('bad authorization on ' + entry.path)
     // Only the stream may carry a resume cursor (undefined/null elsewhere).
     if (entry.path !== '/api/v1/events/stream' && entry.lastEventId != null) {
       problems.push('non-stream Last-Event-ID on ' + entry.path)
@@ -854,8 +864,9 @@ async function run() {
   await control('/qa/full/tasks')
   const desk = await openConsole(1280)
   await verify('sign-in gate', () => stageGate(desk))
-  await verify('invalid token 401', () => stageInvalidToken(desk))
+  await verify('invalid credentials 401', () => stageInvalidCredentials(desk))
   await verify('theme gate', () => stageThemeGate(desk))
+  await verify('throwing storage boot', () => stageThrowingStorage())
   await verify('valid sign-in', () => stageSignIn(desk))
   await verify('cockpit and live', () => stageCockpit(desk))
   await verify('search j-k guard', () => stageSearchGuard(desk))
@@ -872,7 +883,6 @@ async function run() {
   await verify('mobile theme system', () => stageMobileThemeSystem(mobile))
   await verify('mobile detail fullscreen', () => stageMobileDetail(mobile))
   await verify('manifest icons', () => stageManifest(desk))
-  await verify('throwing storage boot', () => stageThrowingStorage())
   await verify('request ledger', () => stageLedger())
   const output = document.createElement('output')
   output.id = 'full-console-complete'

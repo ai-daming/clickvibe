@@ -75,7 +75,7 @@
     {
       "action": "expect_text",
       "selector": "#reload-status",
-      "text": "reload verified persisted token"
+      "text": "reload verified cookie session"
     },
     {
       "action": "click",

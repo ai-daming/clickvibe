@@ -7,8 +7,9 @@
   "steps": [
     { "action": "click", "selector": "#run" },
     { "action": "expect_text", "selector": "#sign-in-gate", "text": "PASS sign-in gate" },
-    { "action": "expect_text", "selector": "#invalid-token-401", "text": "PASS invalid token 401" },
+    { "action": "expect_text", "selector": "#invalid-credentials-401", "text": "PASS invalid credentials 401" },
     { "action": "expect_text", "selector": "#theme-gate", "text": "PASS theme gate" },
+    { "action": "expect_text", "selector": "#throwing-storage-boot", "text": "PASS throwing storage boot" },
     { "action": "expect_text", "selector": "#valid-sign-in", "text": "PASS valid sign-in" },
     { "action": "expect_text", "selector": "#cockpit-and-live", "text": "PASS cockpit and live" },
     { "action": "expect_text", "selector": "#search-j-k-guard", "text": "PASS search j-k guard" },
@@ -25,7 +26,6 @@
     { "action": "expect_text", "selector": "#mobile-theme-system", "text": "PASS mobile theme system" },
     { "action": "expect_text", "selector": "#mobile-detail-fullscreen", "text": "PASS mobile detail fullscreen" },
     { "action": "expect_text", "selector": "#manifest-icons", "text": "PASS manifest icons" },
-    { "action": "expect_text", "selector": "#throwing-storage-boot", "text": "PASS throwing storage boot" },
     { "action": "expect_text", "selector": "#request-ledger", "text": "PASS request ledger" },
     { "action": "expect_text", "selector": "#full-console-complete", "text": "PASS full console sequence" }
   ]

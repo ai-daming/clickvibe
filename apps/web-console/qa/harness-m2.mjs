@@ -1,6 +1,6 @@
 import { ACTOR_ID, LATEST_RUN_ID } from '/qa/task-detail-fixture.mjs'
+import { FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession, REDACTION_PROBE } from './auth-helpers.mjs'
 
-const token = 'fixture-valid-token'
 const repo = 'ai-daming/clickvibe'
 const repoPath = '/api/v1/repos/' + repo + '/config'
 /** Full path of the M2 detail visit's first log page for the selected run. */
@@ -147,9 +147,10 @@ async function openConsole(width) {
     }
     return response
   }
-  await waitFor('login form or signed-in console', () => visible(q('token-input')) || visible(q('tasks-page')))
-  if (q('token-input')) {
-    fill('token-input', token)
+  await waitFor('login form or signed-in console', () => visible(q('auth-password')) || visible(q('tasks-page')))
+  if (q('auth-password')) {
+    fill('auth-username', FIXTURE_USERNAME)
+    fill('auth-password', FIXTURE_PASSWORD)
     await click('sign-in')
   }
   return { frame, doc, win, q, text, visible, click, fill, navigate }
@@ -597,7 +598,10 @@ async function parkedWrite(ui) {
   await navigate('/settings', 'settings-page')
   await waitFor('uncertain write notice rendered', () => text('repo-config-result')?.includes('fixture storage error'))
   const notice = text('repo-config-result')
-  check(notice.includes('500') && notice.includes('***') && !notice.includes(token), 'Unsafe error cause: ' + notice)
+  check(
+    notice.includes('500') && notice.includes('***') && !notice.includes(REDACTION_PROBE),
+    'Unsafe error cause: ' + notice,
+  )
   check(notice.includes('Refresh latest configuration'), 'Missing reconciliation guidance: ' + notice)
   check(editorValue(ui) === draft, 'Original draft lost across navigation')
   check(!q('repo-config-conflict'), 'Unexpected conflict banner for an uncertain write')
@@ -726,7 +730,7 @@ async function errors(ui) {
     await waitFor('rendered ' + status + ' cause', () => ui.text('repo-config-result')?.includes(cause))
     const result = ui.text('repo-config-result')
     check(
-      result.includes(String(status)) && result.includes('***') && !result.includes(token),
+      result.includes(String(status)) && result.includes('***') && !result.includes(REDACTION_PROBE),
       'Unsafe error cause: ' + result,
     )
     if (status === 500) check(result.includes('Refresh latest configuration'), '500 missing reconciliation guidance')
@@ -795,10 +799,7 @@ async function auditRequests() {
     'Missing Idempotency-Key',
   )
   check(new Set(actual.map(({ idempotencyKey }) => idempotencyKey)).size === actual.length, 'Duplicate Idempotency-Key')
-  check(
-    requests.every(({ authorization }) => authorization === 'Bearer ' + token),
-    'Non-exact Bearer header',
-  )
+  check(requests.every(hasSession), 'Unexpected request authentication')
   const reads = requests.filter(({ method }) => method === 'GET')
   const detailPath = (id) => '/api/v1/tasks/' + id
   const readPaths = [
@@ -823,7 +824,7 @@ async function auditRequests() {
     'Unexpected daemon read paths or headers',
   )
   // Scoped audited attention recovery: detail GETs only ever target the
-  // attention-state tasks (exact Bearer proven above) with bounded counts —
+  // attention-state tasks (cookie transport proven above) with bounded counts —
   // the deterministic core is three commits' worth of scoped reads plus the
   // cockpit stage's single detail visit.
   const detailCounts = ['input', 'merge', 'reconcile'].map(

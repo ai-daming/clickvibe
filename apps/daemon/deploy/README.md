@@ -16,9 +16,9 @@ pnpm --dir apps/web-console build
 go -C apps/daemon build ./cmd/clickvibe-daemon
 ```
 
-Start the resulting daemon with your config and provide `CLICKVIBE_DAEMON_TOKEN` in the daemon's private service environment.
-The browser console prompts for that token after the operator reaches the site. Send the token only in the
-`Authorization: Bearer …` request header. Keep credentials out of URLs, including query strings.
+Start the daemon with your config and provide `CLICKVIBE_DAEMON_TOKEN` in the daemon's private service environment.
+Machine clients, including the Feishu bridge and the curl example below, continue to use `Authorization: Bearer …`.
+Keep credentials out of URLs and query strings.
 
 The daemon serves `/` and deep SPA routes from `index.html` with `Cache-Control: no-cache`, `/favicon.svg`, and hashed
 `/assets/...` bundles marked immutable. For a PWA-enabled build, verify that the page links to `/manifest.webmanifest`, that
@@ -26,6 +26,26 @@ the manifest returns `200` with valid JSON, and that its icons load from the sam
 and returns `404` for the manifest. Keep `/api/` requests out of any service worker's cache. Go uses the OS MIME database, so a host without a
 `.webmanifest` registration may serve `text/plain` where `application/manifest+json` is recommended. Verify the JSON parses and
 the browser accepts it, and inspect the OS MIME database when the served type is generic. [Console README](../../web-console/README.md)
+
+## Set up the console account
+
+Keep the listener and proxy reachable only by the operator who will set up the first administrator. Open the console through the
+restricted HTTPS route, create the administrator, and confirm the cockpit opens before granting broader access. First-run setup
+creates the account and signs the administrator in. On subsequent visits, sign in with the daemon account username and password.
+
+The browser uses a same-origin session cookie for API requests and the event stream. HTTPS sessions use a Secure, HttpOnly,
+SameSite=Lax cookie. When terminating TLS upstream, configure the trusted proxy to supply `X-Forwarded-Proto: https` and preserve
+the browser's original `Host` (including a non-default port). The daemon uses the effective scheme and Host to validate the
+origin of browser writes. Keep the direct daemon listener private so clients cannot bypass the proxy.
+
+For offline password recovery, stop the daemon and run the following as the daemon service account with its config file.
+The command prompts for the new password without echoing it and revokes all sessions for that account. Use
+`clickvibe-daemon user --config /path/to/config.json list` if you need to look up the username. Restart the daemon and sign in
+with the new password.
+
+```sh
+clickvibe-daemon user --config /path/to/config.json reset-password USERNAME
+```
 
 ## SSE contract
 
@@ -39,7 +59,7 @@ The browser keeps its resume cursor in memory for the current session and reconn
 ID. IDs persist in the daemon's event store across restarts. If the cursor falls outside the retention window, the browser
 adopts the cursor from the resync frame and refreshes its snapshots. On Linux, use `systemctl restart clickvibe-daemon` after
 replacing the binary. The old stream closes and the browser connects to the new process. Keep request-header logging disabled
-because `Authorization` carries the control token. [Hot-upgrade design](../../../docs/design/hot-upgrade.md)
+to protect session cookies and machine control tokens. [Hot-upgrade design](../../../docs/design/hot-upgrade.md)
 
 ## Option A, standalone Caddy on a private network
 
@@ -51,7 +71,7 @@ uncomment `tls internal` and install Caddy's root CA on operator devices.
 
 Caddy flushes `text/event-stream` responses immediately by default. Setting `flush_interval -1` would additionally keep proxying
 after a client disconnects, so the file sets no flush, buffer or whole-response timeout and omits `encode` and `cache`. The
-transport turns compression off and strips the incoming `Accept-Encoding`, keeping the upstream hop identity. `Authorization` and
+transport turns compression off and strips the incoming `Accept-Encoding`, keeping the upstream hop identity. `Cookie`, `Authorization` and
 `Last-Event-ID` pass through unchanged, and the daemon's `X-Accel-Buffering: no` response header passes back.
 [Caddy reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
@@ -59,7 +79,7 @@ Caddy performs no authentication of its own. Restrict network reachability befor
 `caddy run --config /etc/caddy/Caddyfile`. For internet access, use the Tunnel plus Access option below. For private access
 directly from a tailnet, `tailscale serve --bg --https=443 http://127.0.0.1:7857` serves the daemon over tailnet HTTPS.
 Use your tailnet policy to limit access to the operator group. Each authenticated API endpoint returns `401`
-JSON without a valid Bearer token.
+JSON without a valid daemon session cookie or machine Bearer token.
 [tailscale serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
 ## Option B, Cloudflare Tunnel with Access
@@ -79,7 +99,7 @@ cloudflared tunnel --config /etc/cloudflared/config.yml run clickvibe-console
 
 `cloudflared.example.yml` holds one named tunnel, one loopback origin and a final `http_status:404` catch-all. cloudflared flushes
 responses carrying `Content-Type: text/event-stream` live, so the file has no buffering or deadline settings, and it performs no
-header rewrites, so `Authorization` and `Last-Event-ID` reach the daemon unchanged. The whole `originRequest.access` block is
+header rewrites, so `Cookie`, `Authorization` and `Last-Event-ID` reach the daemon unchanged. The whole `originRequest.access` block is
 commented out with quoted placeholders. After creating the Access application, you can uncomment that block and fill in its
 team name and AUD tag. The connector then validates `Cf-Access-Jwt-Assertion` before forwarding a request.
 [Origin parameters](https://developers.cloudflare.com/tunnel/reference/origin-parameters/)
@@ -87,8 +107,8 @@ team name and AUD tag. The connector then validates `Cf-Access-Jwt-Assertion` be
 Create one self-hosted Access application for the whole host with a blank path, under Access controls > Applications > Create new
 application > Self-hosted and private > Add public hostname. The blank path covers UI routes, static assets, the manifest and
 `/api/v1` alike. The single allow policy includes the operator emails or one narrow identity provider group. Add no Bypass policy,
-no looser overlapping application and no alternative public route to the same daemon. The Access cookie and the daemon's Bearer
-token are separate credentials, and the daemon keeps returning `401` without the token.
+no looser overlapping application and no alternative public route to the same daemon. Cloudflare Access controls entry to the
+hostname. Once admitted, operators still sign in to the daemon account, which issues its own session cookie.
 [Self-hosted public app](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/),
 [Application paths](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)
 
@@ -125,7 +145,9 @@ rests on the client's capped-backoff reconnect carrying the in-memory cursor, an
 Use the browser with its Access session for edge checks. In a fresh private session without credentials, visit `/`, the manifest
 path, a hashed asset, `/api/v1/node/info` and the stream on the public hostname. Expect an Access sign-in redirect before
 authentication and an Access denial for a signed-in identity excluded by the allow policy.
-After an allowed sign-in, the daemon still answers `401` JSON without a Bearer token.
+After an allowed Access sign-in, open the console and sign in to the daemon account. Before daemon sign-in, protected endpoints
+return `401` JSON for requests without a machine Bearer token. After daemon sign-in, confirm the cockpit loads and the stream
+becomes Live.
 
 Confirm the same paths with unauthenticated status-only curl, with no cookies and no redirect following.
 

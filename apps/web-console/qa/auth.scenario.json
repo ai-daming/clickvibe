@@ -1,0 +1,62 @@
+{
+  "path": "/qa/harness-auth.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs",
+      "auth"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "click",
+      "selector": "#run"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#first-run",
+      "text": "PASS first-run"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#setup-cockpit",
+      "text": "PASS setup-cockpit"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#cookie-live-resume",
+      "text": "PASS cookie-live-resume"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#sign-out-reload",
+      "text": "PASS sign-out-reload"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#invalid-credentials",
+      "text": "PASS invalid-credentials"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#cooldown-manual-login",
+      "text": "PASS cooldown-manual-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#change-password",
+      "text": "PASS change-password"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#protected-expiry",
+      "text": "PASS protected-expiry"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#updated-login-logout",
+      "text": "PASS updated-login-logout"
+    }
+  ]
+}

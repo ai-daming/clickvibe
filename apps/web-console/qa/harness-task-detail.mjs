@@ -19,6 +19,7 @@
 //   conflict, 500 with explicit same-key replay, applied-but-discarded
 //   response with snapshot GET readback, failing refresh) using per-frame
 //   fetch interception, and the ready_to_merge verdict rendering check.
+import { FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession } from './auth-helpers.mjs'
 import {
   ACTIVE_RUN_ID,
   ACTIVE_RUN_LINES,
@@ -34,8 +35,6 @@ import {
   runLineRaw,
   SOAK_RUN_LINES,
   TASK_ID,
-  TOKEN,
-  TOKEN_KEY,
 } from './task-detail-fixture.mjs'
 
 // The console's run-log page size (run-log-api.ts PAGE_SIZE): every log page
@@ -333,7 +332,7 @@ function installDownloadRecorder(frame) {
 const frames = [FRAME_390, FRAME_360, FRAME_DESK]
 // Install the buffered run-log transport into every frame whenever its
 // document (re)loads — frames reload at login, and the console only reads
-// run logs after a token exists, so the transport is always in place first.
+// run logs after the browser has a session, so the transport is always in place first.
 for (const frame of frames) {
   installLogTransport(frame)
   frame.addEventListener('load', () => installLogTransport(frame), true)
@@ -350,11 +349,11 @@ void waitFor(() => frames.every((frame) => q(frame, '[data-testid="login-gate"]'
 // --- Login + session mirroring (same pattern as harness-shell) -------------
 async function flowLogin() {
   try {
-    await waitFor(() => q(FRAME_390, '[data-testid="token-input"]'), Boolean)
-    typeInto(FRAME_390, '[data-testid="token-input"]', TOKEN)
+    await waitFor(() => q(FRAME_390, '[data-testid="auth-password"]'), Boolean)
+    typeInto(FRAME_390, '[data-testid="auth-username"]', FIXTURE_USERNAME)
+    typeInto(FRAME_390, '[data-testid="auth-password"]', FIXTURE_PASSWORD)
     clickIn(FRAME_390, '[data-testid="sign-in"]')
-    await waitFor(() => q(FRAME_390, '[data-testid="logout-mobile"]'), Boolean)
-    if (win(FRAME_390).localStorage.getItem(TOKEN_KEY) !== TOKEN) throw new Error('session was not stored')
+    await waitFor(() => q(FRAME_390, '[data-testid="account-menu-mobile"]'), Boolean)
     for (const id of ['frame-360', 'frame-desk']) {
       const frame = $(id)
       if (!q(frame, '[data-testid="task-detail-page"]') && q(frame, '[data-testid="login-gate"]')) {
@@ -1012,7 +1011,7 @@ async function flowLostResponse() {
     if (!diagnostic.includes('Failed to fetch')) problems.push('real cause missing')
     if (diagnostic.includes('Idempotency-Key')) problems.push('original failure offered replay on an advanced task')
     assertBoundedSingleLine(problems, diagnostic)
-    if (diagnostic.includes('fixture-valid-token')) problems.push('token echoed back')
+    if (diagnostic.includes(FIXTURE_PASSWORD)) problems.push('password echoed back')
     // The write DID reach the fixture before the response was discarded.
     if (state.appliedRevision !== 12) problems.push('fixture did not record the applied write')
     if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
@@ -1115,7 +1114,7 @@ async function flowWrite() {
     const entries = await requests()
     const post = entries.find((entry) => entry.method === 'POST' && entry.path === `/api/v1/tasks/${TASK_ID}/reply`)
     const problems = []
-    if (post.authorization !== 'Bearer ' + TOKEN) problems.push('bearer header')
+    if (!hasSession(post)) problems.push('session cookie')
     if (!post.contentType.startsWith('application/json')) problems.push('content-type')
     if (!UUID_PATTERN.test(post.idempotencyKey ?? '')) problems.push('idempotency key')
     const body = JSON.parse(post.body)
@@ -1175,7 +1174,7 @@ async function flowWindowInit() {
       problems.push('initial query ' + (reads[0]?.path ?? 'none'))
     }
     if (reads[0]?.method !== 'GET') problems.push('initial read not a GET')
-    if (reads[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('initial read authorization')
+    if (!hasSession(reads[0])) problems.push('initial read authorization')
     if (rangeText(FRAME_DESK) !== `Lines 1–${LOG_PAGE_SIZE}`) problems.push('range ' + rangeText(FRAME_DESK))
     const panelText = textOf(FRAME_DESK, '[data-testid="run-log-panel"]')
     if (panelText.includes(`Soak output line ${SOAK_RUN_LINES} of ${SOAK_RUN_LINES}.`)) {
@@ -1506,7 +1505,7 @@ async function flowActiveFollow() {
       problems.push('initial query ' + (initial[0]?.path ?? 'none'))
     }
     if (initial[0]?.method !== 'GET') problems.push('initial read not a GET')
-    if (initial[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('initial read authorization')
+    if (!hasSession(initial[0])) problems.push('initial read authorization')
     if (rangeText(FRAME_DESK) !== `Lines 1–${LOG_PAGE_SIZE}`) problems.push('open range ' + rangeText(FRAME_DESK))
     if (q(FRAME_DESK, '[data-testid="run-log-following"]') === null) {
       problems.push('Following live missing on the first active page')
@@ -1634,7 +1633,7 @@ async function flowHeavyInit() {
     if (wire.length !== 1 || queryOf(wire[0]?.path ?? '') !== `offset=0&limit=${LOG_PAGE_SIZE}`) {
       problems.push('fixture saw heavy queries ' + JSON.stringify(wire.map((entry) => queryOf(entry.path))))
     }
-    if (wire[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('heavy read authorization')
+    if (!hasSession(wire[0])) problems.push('heavy read authorization')
     if (rangeText(FRAME_DESK) !== 'Lines 1–1') problems.push('range ' + rangeText(FRAME_DESK))
     if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null) problems.push('Go to live missing after the cut')
     if (q(FRAME_DESK, '[data-testid="run-log-following"]') !== null) problems.push('Following live after a cut page')
