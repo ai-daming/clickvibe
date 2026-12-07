@@ -228,17 +228,15 @@ func TestReviewAuditPersistsOnlySafeAnchorsAndPrefersNativeFinding(t *testing.T)
 	}
 }
 
-func TestReviewAuditPublishesLegacyEvidenceAsUnanchoredReview(t *testing.T) {
+func TestReviewAuditPublishesOlderV2EvidenceAsUnanchoredReview(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	task := seedPublisherTask(t, db)
 	ctx := t.Context()
-	// Reproduce an existing v1 pending row. The current producer only writes v2.
-	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
-		_, err := tx.Exec(`INSERT INTO audit_events
-			(task_id,kind,marker_key,round,decision,version,evidence_json,created_at)
-			VALUES (?, 'review', 'review/run=21', 21, 'WAIT', 1, ?, 0)`,
-			task.ID, fmt.Sprintf(`{"round":3,"pr":7,"head":%q,"summary":"old summary","findings":["old finding","%s"]}`, publisherHead, publisherReply))
-		return err
+	// Earlier v2 producers persisted scrubbed presentation fields without anchors or verification.
+	requirePublisherOK(t, db.EnqueueAuditEvent(ctx, store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditReview, Key: "review/run=21", Round: 21,
+		Decision: store.AuditWait, Version: 2,
+		Evidence: fmt.Sprintf(`{"round":3,"pr":7,"head":%q,"summary":"old summary","findings":["old finding"],"details":["old detail"]}`, publisherHead),
 	}))
 	var request github.PRReviewRequest
 	var issue string
@@ -249,19 +247,19 @@ func TestReviewAuditPublishesLegacyEvidenceAsUnanchoredReview(t *testing.T) {
 		},
 		review: func(_ context.Context, _ config.Repo, pr int, req github.PRReviewRequest) (github.PRReviewResult, error) {
 			if pr != 7 {
-				t.Errorf("legacy event targeted PR %d", pr)
+				t.Errorf("older v2 event targeted PR %d", pr)
 			}
 			request = req
 			return github.PRReviewResult{ID: 8}, nil
 		},
 	}, nil, nil)
 	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) || request.Head != publisherHead || request.Event != "COMMENT" ||
-		!strings.Contains(request.Body, "old summary") || len(request.Findings) != 2 ||
-		request.Findings[0].Path != "" || !strings.Contains(request.Findings[0].Body, "old finding") ||
-		strings.Contains(request.Findings[1].Body, publisherReply) ||
+		!strings.Contains(request.Body, "old summary") || !strings.Contains(request.Body, "old detail") ||
+		strings.Contains(request.Body, "Verification") || len(request.Findings) != 1 ||
+		request.Findings[0].Path != "" || request.Findings[0].Line != 0 || !strings.Contains(request.Findings[0].Body, "old finding") ||
 		!strings.Contains(issue, "WAIT (round 3)") || !strings.Contains(issue, "/pull/7#pullrequestreview-8") ||
 		strings.Contains(issue, "old summary") || strings.Contains(issue, "old finding") {
-		t.Fatalf("legacy review = %+v, Issue body = %q", request, issue)
+		t.Fatalf("older v2 review = %+v, Issue body = %q", request, issue)
 	}
 }
 

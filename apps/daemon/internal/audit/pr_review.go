@@ -143,18 +143,7 @@ func safeReviewPath(privacy *Privacy, path string) bool {
 
 func readReviewEvidence(event store.AuditEvent) (reviewEvidence, bool) {
 	var evidence reviewEvidence
-	switch event.Version {
-	case store.AuditEventVersion:
-		if !decodeEvidence(event, &evidence) {
-			return reviewEvidence{}, false
-		}
-	case 1:
-		// Version 1 used the same presentation fields without locations or
-		// verification. Require the recorded PR and SHA for both versions.
-		if !decodeEvidenceJSON(event.Evidence, &evidence) || evidence.Anchors != nil || evidence.Verification != nil {
-			return reviewEvidence{}, false
-		}
-	default:
+	if !decodeEvidence(event, &evidence) {
 		return reviewEvidence{}, false
 	}
 	return evidence, evidence.Round > 0 && evidence.PR > 0 && headPattern.MatchString(evidence.Head) &&
@@ -179,7 +168,7 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 		return func() { p.postIssue(ctx, event.ID, repo, issue, status.String(), privacy, "post comment") }
 	}
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", repo.Repo, evidence.PR)
-	request := evidence.request(event, decision, marker, privacy)
+	request := evidence.request(event.Round, decision, marker)
 	return func() {
 		result := p.publishPRReview(ctx, event.ID, repo, evidence.PR, request, privacy)
 		if ctx.Err() != nil {
@@ -219,14 +208,11 @@ func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.R
 	return result
 }
 
-func (e reviewEvidence) request(event store.AuditEvent, decision, marker string, privacy *Privacy) github.PRReviewRequest {
+func (e reviewEvidence) request(runID int64, decision, marker string) github.PRReviewRequest {
 	var body strings.Builder
 	fmt.Fprintf(&body, "🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nReviewed HEAD: %s\nReviewer run: %d\n",
-		decision, e.Round, e.Head, event.Round)
+		decision, e.Round, e.Head, runID)
 	prose := func(text string) string {
-		if event.Version == 1 {
-			text = privacy.Text(text).String()
-		}
 		// Neutralize tilde fences as well as HTML, mentions and backtick fences.
 		return strings.ReplaceAll(escapeMarkdown(foldLine(text)), "~", "&#126;")
 	}

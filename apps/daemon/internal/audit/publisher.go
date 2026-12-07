@@ -602,11 +602,10 @@ func RenderReconcile(phase string, cause Safe) string {
 }
 
 func decodeEvidence(event store.AuditEvent, dst any) bool {
-	return event.Version == store.AuditEventVersion && decodeEvidenceJSON(event.Evidence, dst)
-}
-
-func decodeEvidenceJSON(raw string, dst any) bool {
-	if utf8.RuneCountInString(raw) > maxEvidence ||
+	// Historical rows retain their metadata, but only the current version
+	// carries evidence the publisher may interpret or use for routing.
+	raw := event.Evidence
+	if event.Version != store.AuditEventVersion || utf8.RuneCountInString(raw) > maxEvidence ||
 		!strings.HasPrefix(strings.TrimSpace(raw), "{") || !json.Valid([]byte(raw)) {
 		return false
 	}

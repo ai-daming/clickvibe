@@ -479,7 +479,8 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
 		_, err := tx.Exec(`INSERT INTO audit_events
 			(task_id,marker_key,kind,round,decision,evidence_json,version,created_at)
-			VALUES ('task-1','review/run=5','review',5,'APPROVE','{"summary":"private legacy evidence"}',1,0)`)
+			VALUES ('task-1','review/run=5','review',5,'APPROVE',?,1,0)`,
+			fmt.Sprintf(`{"round":2,"pr":7,"head":%q,"summary":"private legacy evidence"}`, publisherHead))
 		return err
 	}))
 	// The current schema refuses new evidence under a prior version.
@@ -493,10 +494,16 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 	}))
 
 	var bodies []string
-	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
-		bodies = append(bodies, body)
-		return github.Comment{}, nil
-	}), nil, nil)
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			bodies = append(bodies, body)
+			return github.Comment{}, nil
+		},
+		review: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			t.Fatal("persisted v1 evidence reached PR Review transport")
+			return github.PRReviewResult{}, nil
+		},
+	}, nil, nil)
 	// The evidence-route milestone renders the persisted attention evidence:
 	// the bounded cause and phase, never the prompt prose.
 	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision))
@@ -516,8 +523,9 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 			t.Errorf("reconcile body contains %q: %s", forbidden, reconcileBody)
 		}
 	}
-	if !strings.Contains(priorBody, "Reviewer run: 5") || !strings.Contains(priorBody, "Decision: APPROVE") ||
-		strings.Contains(priorBody, "private legacy evidence") {
+	wantPrior := "🤖 ClickVibe — independent review\n\nDecision: APPROVE\nReviewer run: 5\n\n" +
+		MarkerLine(task.ID, store.AuditReview, "review/run=5") + "\n"
+	if priorBody != wantPrior {
 		t.Errorf("prior-version row rendered untrusted evidence: %s", priorBody)
 	}
 }
@@ -688,11 +696,15 @@ func TestPublisherUntrustedEvidenceFallsBackToMetadata(t *testing.T) {
 	}, nil, nil)
 	for _, event := range []store.AuditEvent{
 		{Version: 0, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
+		{Version: 1, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
 		{Version: 28, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"}`},
-		{Version: 1, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body","body":"legacy data"}`},
-		{Version: 1, Evidence: `{"round":1,"summary":"old body"`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body","body":"unrecognized field"}`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"head":"` + publisherHead + `","summary":"old body"`},
+		{Version: 2, Evidence: `{"round":1,"pr":7,"summary":"old body"}`},
+		{Version: 2, Evidence: `{"round":1,"head":"` + publisherHead + `","summary":"old body"}`},
 	} {
 		event.TaskID, event.Kind, event.Key, event.Round = task.ID, store.AuditReview, "review/run=9", 9
+		event.Decision = store.AuditApprove
 		body = ""
 		p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8, &Privacy{})()
 		if !strings.Contains(body, "Reviewer run: 9") || strings.Contains(body, "old body") || strings.Contains(body, "/pull/") {

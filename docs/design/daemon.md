@@ -334,7 +334,7 @@ stateDiagram-v2
 
 #### GitHub 审计里程碑
 
-Daemon 在接受独立 Reviewer 结论的 SQLite 事务内保存审查事件，异步发布器按 reviewer run 持久认领后尝试投递。同一 run 只认领一次，重启后继续处理待认领事件，已认领事件和历史 Issue 评论保持原样。审查事件携带原始 PR 编号、完整 reviewed HEAD 和逻辑轮次。缺少有效 PR 或 SHA 的旧事件仅在源 Issue 留下状态元数据。
+Daemon 在接受独立 Reviewer 结论的 SQLite 事务内保存审查事件，异步发布器按 reviewer run 持久认领后尝试投递。同一 run 只认领一次，重启后继续处理待认领事件，已认领事件和历史 Issue 评论保持原样。发布器只解析当前版本（v2）的证据，以其中的原始 PR 编号、完整 reviewed HEAD 和逻辑轮次发布 Review。早期 v2 事件可缺省位置和验证字段，发现仍可发布到 Review 正文。v0、v1 和未知版本的证据均不解析。此类事件及缺少有效 PR 或 SHA 的 v2 事件仅在源 Issue 发布状态元数据。
 
 Daemon 使用仓库配置的 GitHub 身份在事件指向的 PR 上创建原生 Review。`APPROVE`、`REQUEST_CHANGES` 映射到相应的 Review 动作，`WAIT` 用 `COMMENT`。PR HEAD 已前移时，用 `COMMENT` 记录原结论及实际审过的提交。GitHub 明确拒绝自审动作时可以降级为 `COMMENT`。超时或回执异常时按提交和事件标记查询已有 Review，避免重复写入。脱敏并限量的摘要、发现和已有验证结果进入 Review。仅当文件路径通过隐私检查且位置能匹配已审 diff 的右侧行，才创建行内评论，其余发现留在 Review 正文。
 
