@@ -1262,13 +1262,38 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 		// whole completion, so "sent" and "provably delivered" stay one durable
 		// fact; the item stays pending and Feishu's client-UUID dedupe keeps
 		// the eventual retry from double-sending.
-		if confirmedID != "" && isPreflightDeliveryKey(item.Key) {
-			if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
-				return err
+		if confirmedID != "" {
+			if isPreflightDeliveryKey(item.Key) {
+				return insertPreflightReceiptTx(tx, item.Key, s.now())
 			}
+			return recordIntakeScopeDelivery(tx, item, s.now())
 		}
 		return nil
 	})
+}
+
+// Scope confirmations use plain thread replies. Card checkpoints and locally
+// resolved rows cannot produce this receipt. Legacy sent rows stay unproven.
+func recordIntakeScopeDelivery(tx *Tx, item Outbox, now time.Time) error {
+	intakeID, _, ok := prefixedIntakeKey(item.Key, "scope:")
+	if !ok || item.Root {
+		return nil
+	}
+	var payload OutboundPayload
+	if json.Unmarshal(item.Payload, &payload) != nil || payload.IntakeCard != nil ||
+		payload.Reaction != "" || payload.AttentionCard != nil || payload.ScanRepo != "" ||
+		payload.ExecutionCardPatchMessageID != "" || len(payload.MentionOpenIDs) != 0 ||
+		payload.ReplyTo == "" || strings.TrimSpace(payload.Text) == "" || !feishu.FitsPlainOutgoingBudget(payload.Text) {
+		return nil
+	}
+	in, err := readIntakeTx(tx, intakeID)
+	if err != nil {
+		return err
+	}
+	if item.Bot != in.Bot || item.ChatID != in.ChatID || payload.ReplyTo != in.RootMessageID {
+		return nil
+	}
+	return insertIntakeReceiptTx(tx, intakeID, IntakeScopeReceiptMessageID(item.Key), "", IntakeScopeReceiptIntent, now)
 }
 
 // isPreflightDeliveryKey reports whether a confirmed-delivery receipt is

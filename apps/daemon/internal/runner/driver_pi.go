@@ -139,8 +139,11 @@ func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, r
 		turn.parse.lastError = ""
 		turn.observePiModel(ev.Message)
 	}
+	if ev.Message.ErrorMessage != "" {
+		ev.Message.ErrorMessage = piDiagnostic(ev.Message.ErrorMessage)
+	}
 	if err := turn.parse.consume(ev, Hooks{}); err != nil {
-		turn.parse.lastError = err.Error()
+		turn.parse.lastError = piDiagnostic(err.Error())
 	}
 	kind, action := classify("pi", ev), ev.Type
 	if path := turn.parse.activityPath(ev.Args.Path); path != "" {
@@ -159,6 +162,17 @@ func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, r
 		}
 		if summary = strings.TrimSpace(strings.Join(parts, " ")); summary != "" {
 			kind = "thinking"
+		}
+	}
+	switch frame.Type {
+	case "auto_retry_start":
+		// A reattached pre-upgrade process can still emit native retry events.
+		kind, action, raw = "waiting", "Pi is waiting to retry inference", nil
+	case "auto_retry_end", "error", "agent_end":
+		raw = nil
+	default:
+		if strings.Contains(string(raw), `"errorMessage"`) {
+			raw = nil
 		}
 	}
 	d.activity(turn, kind, action, raw, summary)
@@ -189,7 +203,7 @@ func piRequest(ctx context.Context, d *stdioDriver, command, text string) (drive
 		return reply, err
 	}
 	if !reply.Success {
-		return reply, d.protocolError(command, terminalErrorMessage(reply.Error))
+		return reply, d.protocolError(command, piDiagnostic(terminalErrorMessage(reply.Error)))
 	}
 	return reply, nil
 }
@@ -218,4 +232,26 @@ func sessionModel(cfg SessionConfig) string {
 		return ""
 	}
 	return model
+}
+
+func piDiagnostic(detail string) string {
+	return failureSummary(summarizeExecutionError(redactFailureDiagnostic(detail)))
+}
+
+// Caller holds d.mu. An RPC error is generally more specific than stderr,
+// which in turn is more informative than a bare exit status.
+func (d *stdioDriver) piExitCause(reason error) error {
+	if d.config.Role.Backend != "pi" {
+		return reason
+	}
+	if d.turn != nil && d.turn.parse.lastError != "" {
+		return errors.New(d.turn.parse.lastError)
+	}
+	if d.lastStderr != "" {
+		return fmt.Errorf("pi session exited: %s", d.lastStderr)
+	}
+	if reason != nil {
+		return fmt.Errorf("pi session: %s", piDiagnostic(reason.Error()))
+	}
+	return nil
 }

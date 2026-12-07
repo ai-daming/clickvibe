@@ -1,4 +1,4 @@
-import { BarChart3, BellRing, CheckCircle2, ListTodo, Settings2, TriangleAlert } from 'lucide-react'
+import { BarChart3, BellRing, BookOpen, CheckCircle2, ListTodo, Settings2, TriangleAlert } from 'lucide-react'
 import { type ComponentType, useState } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import type { NodeInfo } from '@/api/node'
@@ -28,6 +28,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings2 },
   { to: '/stats', label: 'Stats', icon: BarChart3 },
 ]
+
+const MAINTENANCE: NavItem = { to: '/maintenance', label: 'Maintenance Playbooks', icon: BookOpen }
 
 /**
  * Responsive application shell.
@@ -76,7 +78,7 @@ export function AppShell() {
           </span>
         </div>
         <nav aria-label="Primary" data-testid="sidebar-nav" className="flex-1 space-y-1 overflow-y-auto px-2 py-2">
-          {NAV_ITEMS.map((item) => (
+          {[...NAV_ITEMS, MAINTENANCE].map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -121,6 +123,21 @@ export function AppShell() {
           <span className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
             <CommandPalette />
             <StreamStatusPill status={status} />
+            {!isTaskDetail && (
+              <NavLink
+                to={MAINTENANCE.to}
+                aria-label={MAINTENANCE.label}
+                title={MAINTENANCE.label}
+                className={({ isActive }) =>
+                  cn(
+                    'grid size-10 shrink-0 place-items-center rounded-md sm:hidden',
+                    isActive ? 'bg-accent text-primary' : 'text-muted-foreground hover:bg-accent',
+                  )
+                }
+              >
+                <MAINTENANCE.icon aria-hidden className="size-5" />
+              </NavLink>
+            )}
             <AccountMenu mobile onChangePassword={() => setPasswordOpen(true)} />
           </span>
         </header>

@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	actorIdleReclaim    = time.Minute
-	actorCommandTimeout = 30 * time.Second
-	leadDone            = "lead_done"
-	leadWaiting         = "lead_waiting"
+	actorIdleReclaim     = time.Minute
+	leadAdmissionHandoff = "lead_admission_handoff"
+	actorCommandTimeout  = 30 * time.Second
+	leadDone             = "lead_done"
+	leadWaiting          = "lead_waiting"
 )
 
 // errStageDrain is the private sentinel returned by beginTurn when the
@@ -430,7 +431,7 @@ func (c *TaskController) initialize() error {
 		lead = &controllerActor{actor: actor, mailDirty: true}
 		c.actors[actor.ID] = lead
 	}
-	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone || lead.actor.LastAction == "lead_failed"
+	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone || lead.actor.LastAction == "lead_failed" || lead.actor.LastAction == leadAdmissionHandoff
 	if err := c.attachAdopted(); err != nil {
 		c.adoptionFailed = true
 		return c.initFailure(err)

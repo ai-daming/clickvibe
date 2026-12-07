@@ -50,7 +50,8 @@ const (
 	DefaultListen   = "127.0.0.1:7857"
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
 
-	defaultMaxConcurrentTasks = 3
+	defaultMaxConcurrentTasks   = 3
+	defaultMaxConcurrentPiTurns = 2
 
 	// DefaultLeadSessionResetTokens is the context-size threshold (input
 	// tokens of the last model call in the prior completed Lead turn) above
@@ -152,18 +153,19 @@ func (c Config) ValidateStartup() error {
 
 // Config is the top-level daemon configuration.
 type Config struct {
-	NodeID             string      `json:"node_id"`
-	StateDir           string      `json:"state_dir"`
-	Database           string      `json:"-"`
-	WorkRoot           string      `json:"-"`
-	LogRoot            string      `json:"-"`
-	SkillsDir          string      `json:"skills_dir,omitempty"`
-	Listen             string      `json:"listen"`
-	ControlToken       string      `json:"-"`
-	Proxy              Proxy       `json:"-"`
-	LoginProxy         *LoginProxy `json:"-"`
-	MaxConcurrentTasks int         `json:"max_concurrent_tasks"`
-	Repos              []Repo      `json:"repos"`
+	NodeID               string      `json:"node_id"`
+	StateDir             string      `json:"state_dir"`
+	Database             string      `json:"-"`
+	WorkRoot             string      `json:"-"`
+	LogRoot              string      `json:"-"`
+	SkillsDir            string      `json:"skills_dir,omitempty"`
+	Listen               string      `json:"listen"`
+	ControlToken         string      `json:"-"`
+	Proxy                Proxy       `json:"-"`
+	LoginProxy           *LoginProxy `json:"-"`
+	MaxConcurrentTasks   int         `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns int         `json:"max_concurrent_pi_turns"`
+	Repos                []Repo      `json:"repos"`
 
 	GitMergeQueueMaxChecks int `json:"git_merge_queue_max_checks"`
 }
@@ -237,15 +239,16 @@ type hotOverrideDoc struct {
 
 // rawDoc is the raw JSON document shape used during parsing.
 type rawDoc struct {
-	NodeID             string            `json:"node_id"`
-	StateDir           string            `json:"state_dir"`
-	SkillsDir          string            `json:"skills_dir"`
-	Listen             string            `json:"listen"`
-	Proxy              json.RawMessage   `json:"proxy,omitempty"`
-	LoginProxy         *LoginProxy       `json:"login_proxy,omitempty"`
-	MaxConcurrentTasks *int              `json:"max_concurrent_tasks"`
-	Defaults           *defaultsDoc      `json:"defaults"`
-	Repos              []json.RawMessage `json:"repos"`
+	NodeID               string            `json:"node_id"`
+	StateDir             string            `json:"state_dir"`
+	SkillsDir            string            `json:"skills_dir"`
+	Listen               string            `json:"listen"`
+	Proxy                json.RawMessage   `json:"proxy,omitempty"`
+	LoginProxy           *LoginProxy       `json:"login_proxy,omitempty"`
+	MaxConcurrentTasks   *int              `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns json.RawMessage   `json:"max_concurrent_pi_turns"`
+	Defaults             *defaultsDoc      `json:"defaults"`
+	Repos                []json.RawMessage `json:"repos"`
 
 	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
 }
@@ -377,6 +380,14 @@ func Parse(data []byte) (Config, error) {
 			return Config{}, fmt.Errorf("config: max_concurrent_tasks must be > 0")
 		}
 		cfg.MaxConcurrentTasks = *raw.MaxConcurrentTasks
+	}
+	cfg.MaxConcurrentPiTurns = defaultMaxConcurrentPiTurns
+	if len(raw.MaxConcurrentPiTurns) != 0 {
+		var limit int
+		if err := json.Unmarshal(raw.MaxConcurrentPiTurns, &limit); err != nil || limit <= 0 {
+			return Config{}, fmt.Errorf("config: max_concurrent_pi_turns must be a positive integer")
+		}
+		cfg.MaxConcurrentPiTurns = limit
 	}
 	cfg.GitMergeQueueMaxChecks = 4
 	if raw.GitMergeQueueMaxChecks != nil {

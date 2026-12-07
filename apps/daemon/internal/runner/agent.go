@@ -91,6 +91,8 @@ func Available() map[string]bool {
 }
 
 type CLI struct {
+	PiTurns             *PiTurns
+	PiInferenceRetry    bool
 	ControlTokenEnv     string
 	Proxy               config.Proxy
 	BrowserQAExecutable string

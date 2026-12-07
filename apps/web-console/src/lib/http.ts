@@ -44,27 +44,38 @@ export interface JsonGetOptions {
 
 interface JsonWriteOptions extends Omit<JsonGetOptions, 'timeoutMs'> {
   method: 'POST' | 'PUT'
-  body?: unknown
+  idempotencyKey?: string
+  readJournalStatus?: boolean
+  /** Allowlisted protocol codes used to choose write recovery actions. */
+  exactErrorCodes?: readonly string[]
   ifMatch?: string
   noContent?: boolean
   /** Exact protocol codes that distinguish a rejected write from an expired session. */
   unauthorizedCodes?: readonly string[]
 }
 
+type JsonWriteRequest = JsonWriteOptions &
+  ({ body?: unknown; serializedBody?: never } | { body?: never; serializedBody: string })
+
 type JsonRequestOptions =
   | (JsonGetOptions & {
       method?: 'GET'
       body?: never
+      serializedBody?: never
+      idempotencyKey?: never
+      readJournalStatus?: never
+      exactErrorCodes?: never
       ifMatch?: never
       noContent?: never
       unauthorizedCodes?: never
     })
-  | JsonWriteOptions
+  | JsonWriteRequest
 
 interface JsonResponse<T> {
   data: T
   etag: string | null
   status: number
+  journalUnconfirmed?: true
   /** Non-authorizing session reference from the response. */
   sessionRef: string | null
 }
@@ -144,11 +155,11 @@ export function getJsonResponse<T>(options: JsonGetOptions): Promise<JsonRespons
   return requestJson<T>(options, options.timeoutMs)
 }
 
-export function writeJson<T>(options: JsonWriteOptions): Promise<JsonResponse<T>> {
+export function writeJson<T>(options: JsonWriteRequest): Promise<JsonResponse<T>> {
   return requestJson<T>(options)
 }
 
-function idempotencyKey(): string {
+export function createIdempotencyKey(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   // Web Crypto still exposes getRandomValues on non-secure HTTP origins.
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -163,6 +174,10 @@ async function requestJson<T>(
     secrets,
     method = 'GET',
     body: payload,
+    serializedBody,
+    idempotencyKey,
+    readJournalStatus,
+    exactErrorCodes,
     ifMatch,
     noContent,
     unauthorizedCodes,
@@ -179,9 +194,9 @@ async function requestJson<T>(
       // The race reaps injected fetches that ignore abort signals, so even a
       // hung implementation cannot stall past the single overall deadline.
       const headers = daemonAcceptHeaders()
-      const body = payload === undefined ? undefined : JSON.stringify(payload)
+      const body = serializedBody ?? (payload === undefined ? undefined : JSON.stringify(payload))
       if (method !== 'GET') {
-        headers['Idempotency-Key'] = idempotencyKey()
+        headers['Idempotency-Key'] = idempotencyKey ?? createIdempotencyKey()
         if (ifMatch !== undefined) headers['If-Match'] = ifMatch
         if (body !== undefined) headers['Content-Type'] = 'application/json'
       }
@@ -220,17 +235,25 @@ async function requestJson<T>(
         sessionRef: sessionRefHeader(response.headers),
       }
     }
+    const journalUnconfirmed = readJournalStatus && response.headers.get('Idempotency-Status') === 'unconfirmed'
     const bodyText = await readBody(response, secrets, deadline, signal)
     if (!response.ok) {
       const failure = parseDaemonError(response.status, bodyText, secrets)
       if (failure.kind === 'unauthorized' && unauthorizedCodes !== undefined) {
         throw { ...failure, code: exactDaemonCode(bodyText, unauthorizedCodes) } satisfies ApiFailure
       }
-      throw withRetryAfter(failure, response)
+      const normalized = withRetryAfter(
+        exactErrorCodes !== undefined && failure.kind === 'server'
+          ? { ...failure, code: exactDaemonCode(bodyText, exactErrorCodes) }
+          : failure,
+        response,
+      )
+      throw journalUnconfirmed ? { ...normalized, journalUnconfirmed: true } : normalized
     }
     try {
       return {
         data: JSON.parse(bodyText) as T,
+        ...(journalUnconfirmed ? { journalUnconfirmed: true } : {}),
         etag: response.headers.get('ETag'),
         status: response.status,
         sessionRef: sessionRefHeader(response.headers),

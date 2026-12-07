@@ -357,7 +357,8 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fake gh plus the sh wrapper that execs this test binary as the fake pi.
+	// The daemon resolves the managed Pi package and launches Node. Stub
+	// that last executable boundary with the deterministic RPC fixture.
 	testbin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +372,33 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	}
 	piWrapper := fmt.Sprintf("#!/bin/sh\nexec %q -test.run='^TestActorHotPiChild$' -test.timeout=0 -- \"$@\" 2>>%q\n",
 		testbin, filepath.Join(root, "pi-child.err"))
-	if err := os.WriteFile(filepath.Join(fakebin, "pi"), []byte(piWrapper), 0o700); err != nil {
+	piPackage := filepath.Join(root, "pi-package")
+	piBundle := filepath.Join(piPackage, "dist", "bundle")
+	if err := os.MkdirAll(piBundle, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piPackage, "package.json"), []byte(`{"name":"@earendil-works/pi-coding-agent","version":"1.7.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The fake Node executable owns execution. Stub the layout probe's
+	// expected files so this test still exercises the managed launch path.
+	for _, module := range []string{"main.js", "cli/setup.js", "core/agent-session.js", "core/model-runtime.js", "core/settings-manager.js"} {
+		path := filepath.Join(piPackage, "dist", module)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	piEntry := filepath.Join(piBundle, "cli.js")
+	if err := os.WriteFile(piEntry, []byte(piWrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(piEntry, filepath.Join(fakebin, "pi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakebin, "node"), []byte(piWrapper), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for name, brief := range map[string]string{"impl.md": "implement a.txt", "second.md": "implement b.txt"} {
@@ -602,6 +629,18 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		t.Fatalf("re-attached controller lost the slot: issue 2 state %q", got.State)
 	}
 
+	// The adopted Lead and first Worker fill the default cap. Spawning the
+	// second Worker across the restart must return while its turn waits.
+	actorHotWait(t, actorHotGap, "second worker waiting for a Pi slot", func() bool {
+		db, err := store.OpenReadOnly(database)
+		if err != nil {
+			return false
+		}
+		defer db.Close()
+		actor, err := db.Actor(ctx, first.ID, secondSpawn.WorkerID)
+		return err == nil && actor.LastAction == "waiting for daemon Pi turn slot"
+	})
+
 	// Steer reaches the fake backend; abort settles the open turn while the
 	// fake process keeps serving.
 	_, cmd = actorHotCLI(ctx, alias, env, "send", impl.WorkerID, "--message", "steer: focus a.txt")
@@ -627,6 +666,22 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		}
 		var status runner.WorkerStatus
 		return json.Unmarshal(stdout.Bytes(), &status) == nil && status.State == store.ActorFailed
+	})
+	actorHotWait(t, actorHotGap, "second worker admitted after abort", func() bool {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "pi-") || !strings.HasSuffix(entry.Name(), ".log") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(root, entry.Name()))
+			if err == nil && strings.Contains(string(data), "prompt id=") && strings.Contains(string(data), "implement b.txt") {
+				return true
+			}
+		}
+		return false
 	})
 	actorHotAssertAlive(t, metas)
 }

@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -210,11 +211,11 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 	fs := newFakeStore()
 	ag := &fakeAgent{results: []Result{{
 		Intent:            IntentComplete,
-		Draft:             &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "a"},
-		DecisionMessageID: "om_done",
+		Draft:             &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "a"},
+		DecisionMessageID: "om_done", DecisionSenderOpenID: "ou_req",
 	}}}
 	ag.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
-		return DedupeResult{}, errors.New("dedupe down")
+		return DedupeResult{}, errors.New("dedupe down\nAuthorization: Bearer secret-fixture")
 	}
 	gh := &fakeGH{issues: []IssueRef{{Number: 7, Title: "similar", URL: "https://github.com/1b-coach/mr-1b/issues/7"}}}
 	svc, _, _ := newTestService(t, fs, ag, gh)
@@ -227,10 +228,15 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 	if _, err := fs.CreateIntake(context.Background(), in); err != nil {
 		t.Fatal(err)
 	}
+	const direct = "请新建 Issue：修复登录按钮无效"
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: in.ID, MessageID: "om_done", SenderOpenID: "ou_req",
-		Role: RoleUser, Text: "可以了", CreatedAt: time.Now().Add(-time.Second),
+		Role: RoleUser, Text: direct, CreatedAt: time.Now().Add(-time.Second),
 	}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := intakeCardKey(in.ID, "om_done")
+	if err := svc.enqueueIntakeCard(t.Context(), &in, anchor, "", store.IntakeCard{Anchor: anchor}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,6 +254,18 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 	got, err := fs.IntakeByID(context.Background(), in.ID)
 	if err != nil || got.State != StateCollecting {
 		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+	}
+	item, err := fs.OutboxItem(t.Context(), anchor+"/dedupe-retry")
+	var payload store.OutboundPayload
+	if err != nil || json.Unmarshal(item.Payload, &payload) != nil ||
+		!strings.Contains(payload.Text, "相似 Issue 核对未完成（dedupe down") ||
+		strings.ContainsAny(payload.Text, "\r\n") || strings.Contains(payload.Text, "secret-fixture") {
+		t.Fatalf("unsafe or missing dedupe cause: %q err=%v", payload.Text, err)
+	}
+	pfAddUser(t, fs, in.ID, "repeat", in.RequesterOpenID, direct, false)
+	svc.processIntake(t.Context(), in)
+	if ag.callCount() != 2 || ag.calls[1].phase != phaseDiscussion || gh.attempts != 0 {
+		t.Fatalf("dedupe failure authorized a summary retry: calls=%+v attempts=%d", ag.calls, gh.attempts)
 	}
 }
 
@@ -269,8 +287,8 @@ func TestRegressionSetDuplicateFailureKeepsBackoffAndSkipsCreateIssue(t *testing
 	fs := newFakeStore()
 	ag := &fakeAgent{results: []Result{{
 		Intent:            IntentComplete,
-		Draft:             &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "a"},
-		DecisionMessageID: "om_done",
+		Draft:             &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "a"},
+		DecisionMessageID: "om_done", DecisionSenderOpenID: "ou_req",
 	}}}
 	ag.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
 		return DedupeResult{DuplicateIssue: 7}, nil
@@ -289,7 +307,7 @@ func TestRegressionSetDuplicateFailureKeepsBackoffAndSkipsCreateIssue(t *testing
 	}
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: in.ID, MessageID: "om_done", SenderOpenID: "ou_req",
-		Role: RoleUser, Text: "可以了", CreatedAt: time.Now().Add(-time.Second),
+		Role: RoleUser, Text: "请新建 Issue：修复登录按钮无效", CreatedAt: time.Now().Add(-time.Second),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +338,7 @@ func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
 		{"present", `,"scope_restatement":"  ` + restatement + `  "`, restatement + "\n\n" + reply},
 		{"omitted", "", reply},
 		{"null", `,"scope_restatement":null`, reply},
-		{"blank", `,"scope_restatement":" \t "`, reply},
+		{"blank", `,"scope_restatement":" \t "`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := `{"intent":"supplement","reply":"` + reply + `","issue_draft":null` + tc.field + "}"
@@ -334,7 +352,7 @@ func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
 				Intent: IntentComplete, DecisionMessageID: "om_confirm", DecisionSenderOpenID: "ou_req",
 				Draft: &Draft{
 					Title: "看板导出图片", Goal: "支持下载看板的 PNG 图片",
-					NonGoals: "PDF 和定时报表", AcceptanceCriteria: "导出按钮可下载 PNG",
+					NonGoals: "PDF 和定时报表", ProblemEvidence: "Requester reported the current behavior", AcceptanceCriteria: "导出按钮可下载 PNG",
 				},
 			}}}
 			svc, _, _ := newTestService(t, fs, ag, gh)
@@ -350,23 +368,37 @@ func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
 				t.Helper()
 				if _, err := fs.AddMessage(ctx, store.Message{
 					IntakeID: in.ID, MessageID: id, SenderOpenID: in.RequesterOpenID,
-					Role: RoleUser, Text: text, CreatedAt: time.Now().Add(-time.Second),
+					Role: RoleUser, Text: text, CreatedAt: time.Now().Add(-time.Second), SentAt: time.Now().Add(-2 * time.Second),
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			addTurn(in.RootMessageID, "主要是想导出图片")
+			addTurn(in.RootMessageID, "请加一个看板图片导出功能")
 			svc.processIntake(ctx, in)
 
 			notices := fs.notices()
-			if len(notices) != 1 || notices[0].Key != "notice:intake:scope:reply:om_scope" {
+			keySuffix := "reply:om_scope"
+			if tc.name == "blank" {
+				keySuffix = "analysis-retry:om_scope"
+			}
+			if tc.name == "present" {
+				keySuffix = "scope:om_scope"
+				tc.want = scopeReplyText(first)
+			}
+			if len(notices) != 1 || notices[0].Key != "notice:intake:scope:"+keySuffix {
 				t.Fatalf("expected one confirmation notice, got %+v", notices)
 			}
 			var card store.OutboundPayload
 			if err := unmarshalPayload(notices[0].Payload, &card); err != nil {
 				t.Fatal(err)
 			}
-			if card.Text != tc.want || card.ReplyTo != in.RootMessageID || card.IntakeCard == nil || !card.IntakeCard.Finished {
+			if tc.name == "blank" {
+				if !strings.Contains(card.Text, "invalid scope restatement") {
+					t.Fatalf("missing validation notice: %+v", card)
+				}
+				return
+			}
+			if card.Text != tc.want || card.ReplyTo != in.RootMessageID || (card.IntakeCard == nil) != (tc.name == "present") {
 				t.Fatalf("confirmation card = %+v, want %q in the original topic", card, tc.want)
 			}
 			rows, err := fs.Messages(ctx, in.ID)
@@ -378,8 +410,17 @@ func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
 				t.Fatalf("expected collecting before confirmation, got %+v, err=%v, attempts=%d", current, err, gh.attempts)
 			}
 
-			addTurn("om_confirm", "可以了，新建吧")
+			if tc.name == "present" {
+				deliverFakeScopeByRoot(t, fs, in.RootMessageID, "om_scope")
+			}
+			addTurn("om_confirm", confirmIssueText)
 			svc.processIntake(ctx, in)
+			if tc.name != "present" {
+				if gh.createCount() != 0 || ag.calls[1].phase != phaseDiscussion {
+					t.Fatal("an unstructured acknowledgment authorized summary")
+				}
+				return
+			}
 			current, err = fs.IntakeByID(ctx, in.ID)
 			if err != nil || current.State != StatePromoted || gh.createCount() != 1 {
 				t.Fatalf("expected one promotion, got %+v, err=%v, creates=%d", current, err, gh.createCount())

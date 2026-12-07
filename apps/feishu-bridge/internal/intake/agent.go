@@ -88,8 +88,18 @@ type Request struct {
 	// (already_satisfied) notice is awaiting the requester's closure or the
 	// uncovered difference. It gates the stricter pending validation rules.
 	PendingPreflight bool
+	phase            intakePhase
+	checkRepo        bool
+	authority        summaryAuthority
 	reportProgress   func(agentProgress)
 }
+
+type intakePhase uint8
+
+const (
+	phaseDiscussion intakePhase = iota + 1
+	phaseSummary
+)
 
 type agentProgress string
 
@@ -134,7 +144,8 @@ type Result struct {
 	ScopeRestatement string `json:"scope_restatement,omitempty"`
 	// DecisionMessageID / DecisionSenderOpenID point at the specific unhandled
 	// batch message that justifies a complete/cancel decision. The service
-	// enforces that the row exists, is unhandled and was sent by the requester.
+	// checks the decision against the latest user turn. For a summary, it
+	// must match the authority that Go verified before invoking Pi.
 	DecisionMessageID    string `json:"decision_message_id,omitempty"`
 	DecisionSenderOpenID string `json:"decision_sender_open_id,omitempty"`
 	Draft                *Draft `json:"issue_draft,omitempty"`
@@ -312,7 +323,7 @@ func preflightCitation(res Result, req Request) error {
 	if !strings.Contains(cited.Text, diff) {
 		return errors.New("pending complete difference must be copied verbatim from the cited requester message")
 	}
-	if isGenericAuthorizationExcerpt(diff) {
+	if scopeConfirmation(cited.Text) || isGenericAuthorizationExcerpt(diff) {
 		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")
 	}
 	return nil
@@ -360,7 +371,8 @@ var authorizationOnlyPhrases = map[string]bool{
 	"可以": true, "可以了": true, "说完了": true, "同意": true,
 	"继续": true, "继续吧": true, "新建": true, "新建吧": true,
 	"按差异新建": true, "同意新建": true, "开工": true,
-	"ok": true, "okk": true, "okay": true, "ｏｋ": true, "go": true, "yes": true, "yeah": true, "yep": true,
+	confirmIssueText: true,
+	"ok":             true, "okk": true, "okay": true, "ｏｋ": true, "go": true, "yes": true, "yeah": true, "yep": true,
 	// Short acks and interjections: as whole tokens these carry no
 	// business content and must never rescue a generic go-ahead excerpt.
 	"嗯": true, "嗯嗯": true, "嗯嗯嗯": true, "嗯呢": true, "嗯呐": true,
@@ -378,6 +390,8 @@ var authorizationOnlyPhrases = map[string]bool{
 // of them ("好的，可以了，开始吧"). Every field must be a known go-ahead
 // formula for the excerpt to be rejected by this check.
 func isGenericAuthorizationExcerpt(diff string) bool {
+	// Keep the documented confirmation together across its internal space.
+	diff = strings.ReplaceAll(strings.ToLower(diff), documentedScopeConfirmation, confirmIssueText)
 	// Punctuation and whitespace are protocol noise (separators and
 	// decorations such as 「」 or ！); FieldsFunc drops the empty fields the
 	// separators would produce. The normalization is deliberately shallow
@@ -390,7 +404,7 @@ func isGenericAuthorizationExcerpt(diff string) bool {
 		return true
 	}
 	for _, phrase := range phrases {
-		if !authorizationOnlyPhrases[strings.ToLower(phrase)] {
+		if !authorizationOnlyPhrases[phrase] {
 			return false
 		}
 	}
