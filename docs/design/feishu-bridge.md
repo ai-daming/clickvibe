@@ -11,7 +11,7 @@
 `apps/feishu-bridge` 是一个**独立运行的 Go 单二进制服务**，同时承担两个角色，且对 `apps/daemon` **零代码侵入、零共享数据库**：
 
 1. **上游需求入口（Feishu Intake → GitHub Issue）**：
-   - 继承原 `issue-pipeline`（小苹果）的飞书多轮需求收集体验（群内 `@Bot` 开话题、支持文字/图文混排/截图/文件附件、只读预研目标代码库、自然语言意图判断、查重总结建单）；
+   - 群内 `@Bot` 开话题并立即收到回执，可继续补充文字、图文混排、截图和文件。先轻量澄清业务范围，获得提出人授权后再做只读总结、查重和建单；
    - 建单产物直接落到 **GitHub Issue**，先落库话题绑定，再调用 `POST /api/v1/discovery/scan` 唤醒归属节点的 `apps/daemon` 秒级领单。
 2. **下游反馈与审批通路（Daemon SSE ↔ 飞书话题）**：
    - 订阅一个或多个 `apps/daemon` 节点的 `GET /api/v1/events/stream`（`Last-Event-ID` 断点续传）；
@@ -20,7 +20,7 @@
 ```mermaid
 flowchart LR
   User["飞书群成员 (含非技术人员)"] <-->|"WebSocket 长连接 (无需公网域名)"| Bridge["apps/feishu-bridge (Go 单二进制)"]
-  Bridge -->|"只读预研 + 附件整理 -> 创建 Issue"| GH["GitHub Issues"]
+  Bridge -->|"授权后整理需求、查重并创建 Issue"| GH["GitHub Issues"]
   Bridge <-->|"SSE 订阅事件 + HTTP 动作 (scan/reply/steer/approve)"| Daemon["apps/daemon (N 台节点)"]
   GH <-->|"自动发现 / 交付 PR / 自动或人工合并"| Daemon
 ```
@@ -44,7 +44,7 @@ apps/feishu-bridge/
 │   ├── config/                  # 配置解析、校验、环境变量密钥读取
 │   ├── store/                   # 独立 SQLite（flock / intakes / bindings / processed_events / sse_cursors / outbox）
 │   ├── feishu/                  # WebSocket 监听、消息解析(text/post/image/file)、防自回环、发消息/建话题/表情、附件下载
-│   ├── intake/                  # 单话题串行队列 + 防抖、只读代码缓存、多模态/文本预研、意图分类、查重与幂等建单
+│   ├── intake/                  # 单话题串行与防抖、轻量业务澄清、授权后只读总结、查重与幂等建单
 │   ├── bridge/                  # 多节点 SSE 消费、三档通知策略、防刷屏重同步、话题回复意图与权限路由
 │   └── daemonclient/            # 对接 daemon-api.openapi.yaml 的 HTTP + SSE 客户端（含 Idempotency-Key）
 ├── deploy/
@@ -122,7 +122,7 @@ apps/feishu-bridge/
 
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
 
-飞书需求澄清使用二进制内置的 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。无效目录或不可读的覆盖文件会使启动报错。Pi 使用 `--no-skills`，只做只读预研和草稿生成。需求提出人确认后，Bridge 校验并渲染草稿，由 Go 执行 GitHub 建单和回读。
+Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)，分别用于阶段 1 的轻量澄清和阶段 2 的业务草稿整理。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。配置目录不可读，或提供的覆盖资产缺失、不可读或无效时，启动报错。Pi 使用 `--no-skills`，以只读方式处理需求素材。收到有效授权和草稿后，Bridge 负责校验、查重和渲染，由 Go 执行 GitHub 建单和回读。
 
 ---
 
@@ -165,40 +165,45 @@ apps/feishu-bridge/
 1. **查 `root_id` / `thread_id` 是否命中 `thread_bindings`** → 命中：直接进入 **第 7 节（Daemon 生命周期交互）**，**不需要 `@Bot`**；
 2. **查 `root_id` / `thread_id` 是否命中进行中的 `intakes`** → 命中：直接进入 **第 6 节（Intake 多轮收集）**，**不需要 `@Bot`**；
 3. **均未命中**：检查消息是否显式 `@Bot`（`mentions` 包含 `bot.open_id`）且所在 `chat_id` 的路由配置 `allow_intake == true`：
-   - 是 → 开启新的 Intake 收集会话并在该消息下建话题；
+   - 是 → 开启新的 Intake 收集会话，在该消息下建话题并立即回执（见第 6.1 节）；
    - 否 → 直接忽略（绝不干扰群内正常闲聊）。
 
 ---
 
 ## 6. 飞书多轮需求收集与建单（Intake 详细规格）
 
-### 6.1 单话题串行与防抖（解决连发多条消息/多张图）
-- 按 `intake_id` 维护串行处理，**绝不并发调用 `intake_agent`**；
-- 新消息入库后等待 `intake_debounce_ms`（默认 2500ms），合并窗口内同一话题连发的多条文字与多张截图，再统一调一次 `intake_agent`，避免机器连回 5 条刷屏。
+### 6.1 开场回执、持续收集与防抖
 
-### 6.2 只读代码预研与附件理解（解决截图不能直接贴 GitHub 的问题）
-1. **只读代码缓存安全**：
-   - 在 `<work_cache_dir>/<owner>__<repo>/repo.git` 维护裸仓缓存，按 `fetch_min_interval_seconds`（60s）节流更新；
-   - 每次调 `intake_agent` 前用 `git archive` 或临时只读目录检出最新 `base_branch`（调用结束即清理），**强制只读执行**（如 `pi --tools read,grep,find,ls --no-session` 或 `codex --sandbox read-only`），配置 `timeout_seconds`，默认 1200 秒（20 分钟）。
-2. **截图与附件转述（核心保底）**：
-   - 飞书内网图片无法直接外链到 GitHub Issue；
-   - `intake_agent` 必须读取本地落盘的截图/文本附件，并在最终生成的 Issue 正文中**详细、准确地转述截图里的界面元素、文案、报错信息与用户标注**，确保下游 `apps/daemon` 即使无图也能 100% 准确改代码；
-   - 本地附件路径记录在 `attachments` 表中备查。
+- Intake 开启后立即在原话题发一条简短回执，告知已收到并可继续补充。回执不等待防抖、模型调用或仓库读取，按会话幂等投递，重复事件或重放不会多发。
+- 原提出人和其他群成员可继续在该话题发送文字、截图和文件，无需再次 `@Bot`。同一话题的处理串行执行，按 `intake_debounce_ms`（默认 2500ms）合并连发的消息与附件，避免逐条抢答。
 
-### 6.3 意图分类、提出人确认与查重幂等建单
-1. **五类意图**（输出严格 JSON `{"intent":"complete|cancel|hold|supplement|unclear","reply":"..."}`）：
-   - `supplement`：继续补充信息 → 结合代码库自然回应，仅在存在关键歧义时**一次问一个**简短人话问题；
-   - `hold`：表示还没说完/先等等 → 尊重等待，不催促；
-   - `unclear`：含义不清 → 简洁确认是否还有补充；
-   - `cancel`：明确取消 → 关闭 Intake，不建 Issue；
-   - `complete`：明确表示已说完可以开始（如「说完了」「就这样开始吧」「可以了」）→ 触发建单。
-   - **硬约束**：不得从沉默或「先这样」误判为 `complete`。
-2. **提出人锁定**：
-   - 群内其他人可在话题内 `supplement` 补充细节，但仅原提出人（`requester_open_id`）的 `complete` / `cancel` 生效；若他人发 `complete`，温和回复「请需求提出人确认是否已经说完」。
-3. **查重与幂等建单**：
-   - `complete` 后先读取目标仓库近期 Open Issues（`gh issue list`）做查重；若高度重复，先暂停建单并询问「沿用已有 Issue #N 还是新建」；
-   - 确认新建时：先原子更新 `intakes.state = 'promoting'` → 调用 `gh issue create` 生成结构化 Issue（含目标、背景、验收标准、截图细节转述、飞书提出人署名）→ 成功后在**同一事务**内标记 `promoted` 并写入 `thread_bindings(issue_key, thread_id, root_message_id)` → 在话题回复 Issue 链接 → 调用 `POST /api/v1/discovery/scan` 唤醒 Daemon。
-   - 若 `gh issue create` 期间超时或进程崩溃，重启恢复时标记为 `promotion_unknown` 并通知管理员用 `--resolve-promotion` 核对，绝不重复建单。
+### 6.2 阶段 1：轻量业务澄清与建单授权
+
+- 用 Grill 理清用户遇到的问题、期望行为和业务范围。依据对话和可读附件，只有关键业务歧义才追问，每次一个简短问题。普通补充用 `supplement`，需要澄清含义时用 `unclear`，对「先等等」等暂停信号用 `hold`。这一阶段无需全面技术体检、完整 Issue 契约或结构化草稿。
+- 范围清楚时输出 `supplement`，用 `scope_restatement` 简要复述目标与已商定的排除范围，在 `reply` 中请原提出人明确确认建单。
+- `complete` 仅表示原提出人已明确授权建单。授权有两种情形。与本次请求相关的助手回复实际送达后，原提出人明确确认建单，例如「按刚才说的范围建 Issue」。原提出人也可在同一条消息说明需求并明确要求直接建单。开场收件回执本身、沉默、「先这样」或泛泛、过早的「继续」「好的」「ok」均不构成授权。
+- 其他群成员可补充事实。原提出人的明确 `cancel` 才能结束收集并取消建单。预检待定时，`complete` 和 `cancel` 还须符合第 6.3 节的送达与时序要求。
+
+### 6.3 已满足结论与预检待定保护
+
+- 阶段 1 只有在诉求体现具体修改意图时，才可针对该改动进行只读核查并以确凿证据给出 `already_satisfied`。阶段 2 可根据只读核实的证据给出同一结论。相关代码的存在、含糊的诉求或缺少反例都不足以证明已满足。
+- 回复用业务语言说明已覆盖的行为，并附实际打开核实的仓库相对路径和具体事实。基线分支的证据只说明该分支现状，线上是否发布或生效需有另外的证据。该结论不附草稿、建单或取消授权、查重选择，也不进入查重或建单。
+- 结论进入预检待定后，以对应 Feishu 通知的已确认送达为准。只有能证明在实际送达之后发出并进入会话的原提出人消息，才可作为取消、继续建单或引用业务差异的依据。送达前已发出或排队的消息，以及待投递、停放或无法核实送达期间的消息，均不能用于这些决定。
+- 原提出人看到结果后可明确取消。继续建单须由原提出人指出仍未覆盖的具体业务差异并明确授权。差异证据原样摘自本人在通知送达后、最迟与授权同时发出的消息。仅有确认、应答或泛泛的推进语句无法满足差异要求。
+- 原通知停放时，仅对符合恢复条件的通知幂等安排一次有界的纯文本补发。补发也须有已确认送达的凭据。通知及恢复无法核实送达时保持待定。投递终止或证据超限时，停止自动处理并提供投递阶段和限长、脱敏的原因。投递终止且对应项已停放时，由管理员用 `--status` 核对 `parked_outbox` 中的对应项并将状态报告给维护人员。
+
+### 6.4 阶段 2：授权后只读总结
+
+- 获得有效授权后，才将已确认的业务范围、对话、可读附件及核实过的事实整理成 Issue 草稿。Intake 模型仅使用只读工具查看提供的素材。需要核对仓库时，使用目标基线分支的临时只读快照，按 `fetch_min_interval_seconds` 节流更新仓库缓存，调用结束后清理快照。按 `timeout_seconds` 限制执行时间。
+- 草稿按 [产品 Issue 契约](../issue-contract.md) 的最小业务要求提炼背景与证据、目标与非目标、可验证的验收标准、直接依赖。准确转述截图和文件中与需求有关的界面、文案、报错或标注，便于下游在 GitHub 中理解。未读到的附件内容和未核实的事实按未知处理。
+- 只有妨碍形成合格业务草稿的问题才需要返回话题追问。超时、格式错误或草稿不完整时，会话保持 `collecting` 并允许安全重试，保留对话和附件，提示当前阶段及限长、脱敏的原因。未取得合格草稿前不进入建单。
+- 明确无架构影响时可写 `Architecture impact: none`，缺少依据时写 `unknown`。技术方案、模块锚点和适用的架构约束交由 Lead 补齐。Intake 没有单独的 Spec 阶段。
+
+### 6.5 查重与幂等建单
+
+- 校验通过后读取目标仓库近期 Open Issues（`gh issue list`）查重。高度重复时暂停，请原提出人明确选择「沿用已有 Issue #N」或「新建」。查重未完成时不建单。
+- 新建前原子更新 `intakes.state = 'promoting'`，再调用 `gh issue create` 写入结构化 Issue，并保留飞书提出人署名。成功后在同一事务内标记 `promoted` 并保存 `thread_bindings(issue_key, thread_id, root_message_id)`，随后在话题回复 Issue 链接并调用 `POST /api/v1/discovery/scan`。
+- 若超时或进程崩溃导致建单结果不明，进入 `promotion_unknown`，通知管理员通过 `--resolve-promotion` 核对，禁止自动重放创建。
 
 ---
 
@@ -250,6 +255,7 @@ apps/feishu-bridge/
    - **全部单测严禁依赖宿主机真实飞书密钥、网络、`gh` 或 `pi`**（使用本地 mock HTTP/SSE Server 与 `t.TempDir()` + `t.Setenv("PATH", ...)`）。
 2. **核心功能离线集成测试必覆盖**：
    - **去重与防自回环**：重复 `event_id` 不重复处理；机器人自身 `open_id`/`sender_type=app` 直接忽略；`post` 图文混排能同时提取文字与下载全部图片。
-   - **防抖与多轮 Intake**：连发 3 条短消息 + 1 张图合并为一次 `intake_agent` 调用；非提出人说「开始吧」被拦截；提出人确认后先写 `thread_bindings` 再调 `/discovery/scan`，随后到达的 SSE 不建重复话题；`promoting` 崩溃重启转 `promotion_unknown` 不重复建单。
+   - **多轮 Intake 与授权**：开场回执先于模型调用且重放不重复，连发文字、截图和文件按话题合并。范围清楚时复述并请求明确授权。泛泛、过早的应答和其他成员的授权均无效。覆盖原提出人有效确认和单条明确直接建单两种路径。
+   - **总结、预检与建单失败路径**：阶段 2 输出超时、格式错误或不完整时仍可收集并安全重试。覆盖待定预检的实际送达、停放和恢复时序。先写 `thread_bindings` 再调 `/discovery/scan`，随后到达的 SSE 不建重复话题。`promoting` 崩溃导致结果不明时进入 `promotion_unknown`。
    - **三档通知矩阵**：同一组 SSE 事件序列下，验证 `quiet` / `compact`（默认）/ `verbose` 发出的飞书消息完全符合第 4 节，且 `verbose` 节流生效、`resync` 不重刷旧状态。
    - **审批防误伤与权限**：`ready_to_merge` 下非管理员发「合并」被拒；管理员发「合并之前改一下标题」走修改意见打回 `running` 而非合并；管理员发「合并」触发 `approve_merge`；`running` 态回复转 `/steer`。
