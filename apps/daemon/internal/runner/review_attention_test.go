@@ -196,6 +196,43 @@ func TestReviewWaitAttentionPreservesKnownBlocker(t *testing.T) {
 	}
 }
 
+func TestReviewWaitAttentionPreservesBlockerAfterFilteringCommand(t *testing.T) {
+	const opening = "未发现代码缺陷。"
+	const cause = "配额不足，3 项集成测试无法运行"
+	const command = "请回复 /resolve-unmerged。"
+	const evidence = "额度服务回执已记录。"
+	const appendix = "\n\n## B. 技术证据附录\n\n" + evidence
+	for _, tc := range []struct {
+		name, brief, summary, blocker string
+	}{
+		{"fullwidth semicolon", opening + cause + "；" + command, cause + "。", cause + "。"},
+		{"ASCII semicolon", opening + cause + "; " + command, "", cause + "."},
+		{"filtered summary fallback", opening + cause + "，" + command,
+			opening + cause + "。请回复 /merge；随后的指令。", cause + "。"},
+		{"command-only clause with trailing punctuation", opening + "\n" + command + "；随后的指令。",
+			cause + "。", cause + "。"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			s := f.playVerdicts(t, []reviewVerdictStep{{
+				decision: review.Wait, breakerState: "NORMAL", decisionBrief: tc.brief, summary: tc.summary + appendix,
+			}})
+			final := f.dispatch()
+			if final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewReport != s.lastRaw {
+				t.Fatalf("WAIT changed state or report: state=%s resume=%s report preserved=%t",
+					final.State, final.ResumeState, final.ReviewReport == s.lastRaw)
+			}
+			prompt := openPrompt(t, f, final.ID)
+			core, gotEvidence := reviewAttentionTestLayers(t, prompt)
+			requireCleanPrompt(t, core, []string{evidence}, []string{opening, tc.blocker, reviewWaitReplyGuide})
+			requireCleanPrompt(t, prompt, []string{"请回复", "/resolve-unmerged", "/merge", "随后的指令"}, nil)
+			if strings.Count(prompt, cause) != 1 || strings.Count(prompt, opening) != 1 || gotEvidence != evidence {
+				t.Fatalf("WAIT prompt repeated prose or changed the appendix: %q", prompt)
+			}
+		})
+	}
+}
+
 func TestMalformedReviewProseJSONArray(t *testing.T) {
 	for _, input := range []string{
 		`["格式无效"]`, `[12, -5]`, `[true, false, null]`, `[false`, `[null,`, `[]`,

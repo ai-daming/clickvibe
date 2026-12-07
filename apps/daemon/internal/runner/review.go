@@ -314,7 +314,7 @@ var (
 	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
 	reviewVerdictObject   = regexp.MustCompile(`(?i)\{\s*\\*"(?:decision|baseline|breakerState|scopeAudit|decisionBrief|structuredFindings)\\*"\s*:`)
 	reviewJSONArray       = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|\\+"|true\b|false\b|null\b)`)
-	reviewSentenceEnd     = regexp.MustCompile(`[。！？]|[.!?](?:[ \t]+|$)`)
+	reviewClauseEnd       = regexp.MustCompile(`[。！？；;]|[.!?](?:[ \t]+|$)`)
 )
 
 // A WAIT main section is prose. Match the bridge's JSON shape checks before
@@ -337,18 +337,26 @@ func malformedReviewProse(text string) bool {
 	return strings.HasPrefix(body, "{") || jsonArray || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
 }
 
-// Keep complete sentences before the first command on a line. Drop the
-// sentence containing the command and the rest of that line together.
+// Keep complete clauses before the first command on a line. Drop the
+// clause containing the command and the rest of that line together.
 func filterReviewWaitCommands(text string) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		if command := reviewPauseCommand.FindStringIndex(line); command != nil {
-			// The match includes a preceding boundary rune, which may end a sentence.
+			// The match can include the punctuation immediately before the command.
 			_, width := utf8.DecodeRuneInString(line[command[0]:])
-			ends := reviewSentenceEnd.FindAllStringIndex(line[:command[0]+width], -1)
+			ends := reviewClauseEnd.FindAllStringIndex(line[:command[0]+width], -1)
 			lines[i] = ""
 			if len(ends) > 0 {
-				lines[i] = strings.TrimRight(line[:ends[len(ends)-1][1]], " \t")
+				prefix := strings.TrimRight(line[:ends[len(ends)-1][1]], " \t")
+				// Close the retained prose when its next clause was dropped.
+				switch {
+				case strings.HasSuffix(prefix, "；"):
+					prefix = strings.TrimRight(strings.TrimSuffix(prefix, "；"), " \t") + "。"
+				case strings.HasSuffix(prefix, ";"):
+					prefix = strings.TrimRight(strings.TrimSuffix(prefix, ";"), " \t") + "."
+				}
+				lines[i] = prefix
 			}
 		}
 	}
@@ -357,25 +365,26 @@ func filterReviewWaitCommands(text string) string {
 
 // Use the normal attention sanitizer before inspecting text that will be
 // displayed. Keep the original verdict for the durable review report.
-func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string) {
+func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string, commandFiltered bool) {
 	normalized := attentionComparison(brief)
 	main, evidence = splitReviewAppendix(sanitized)
 	switch {
 	case normalized == "":
-		return "", "", "审查未提供供人工处理的简报。"
+		return "", "", "审查未提供供人工处理的简报。", false
 	case sanitized == "":
-		return "", "", "审查简报引用了私下提供的内容，已省略。"
+		return "", "", "审查简报引用了私下提供的内容，已省略。", false
 	case malformedReviewProse(main) ||
 		strings.HasPrefix(main, "```") || strings.HasPrefix(main, "~~~"):
-		return "", evidence, "审查简报格式有误，无法从中确认阻断原因。"
+		return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
 	case main == "":
 		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
 	default:
 		if reviewPauseCommand.MatchString(main) {
 			main = filterReviewWaitCommands(main)
 			if malformedReviewProse(main) {
-				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。"
+				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
 			}
+			commandFiltered = true
 			reason = "审查简报包含此阶段无法执行的命令，相关内容已省略。"
 		} else if utf8.RuneCountInString(main) > reviewBriefLimit {
 			reason = "审查简报超出显示长度，部分内容已截断。"
@@ -383,7 +392,7 @@ func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string) {
 			reason = "审查简报中的敏感信息已隐藏。"
 		}
 	}
-	return main, evidence, reason
+	return main, evidence, reason, commandFiltered
 }
 
 // clampMarkdownText bounds sanitized text on rune boundaries, including the ellipsis.
@@ -819,8 +828,9 @@ func boundFindingsList(entries []findingEntry, limit int) string {
 func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 	brief := sanitizeAttentionComponent(verdict.DecisionBrief, task)
 	var mainBrief, briefEvidence, reason string
+	var briefCommandFiltered bool
 	if verdict.Decision == review.Wait {
-		mainBrief, briefEvidence, reason = reviewWaitBrief(verdict.DecisionBrief, brief)
+		mainBrief, briefEvidence, reason, briefCommandFiltered = reviewWaitBrief(verdict.DecisionBrief, brief)
 	} else {
 		mainBrief, briefEvidence = splitReviewAppendix(brief)
 		if reviewPauseCommand.MatchString(mainBrief) {
@@ -848,11 +858,25 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 		summaryEvidence = ""
 	}
 
+	findings := reviewFindingsSection(verdict, task, mainBrief)
+	// A single surviving clause can be just the opening verdict. Give a
+	// distinct, sanitized summary room alongside it in the main block.
+	if briefCommandFiltered && mainBrief != "" && mainSummary != "" &&
+		!strings.Contains(mainBrief, mainSummary) && !strings.ContainsRune(mainBrief, '\n') {
+		if end := reviewClauseEnd.FindStringIndex(mainBrief); end == nil || end[1] == len(mainBrief) {
+			supplement := mainSummary
+			if end != nil {
+				supplement = strings.TrimSpace(strings.TrimPrefix(supplement, mainBrief))
+			}
+			briefLimit := max(reviewBriefLimit/2, reviewBriefLimit-2-utf8.RuneCountInString(supplement))
+			mainBrief = boundReviewMarkdown(mainBrief, briefLimit) + "\n\n" + supplement
+			mainSummary = ""
+		}
+	}
 	var sections []string
 	if mainBrief != "" {
 		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
 	}
-	findings := reviewFindingsSection(verdict, task, mainBrief)
 	if mainBrief == "" && mainSummary != "" && (verdict.Decision == review.Wait || findings == "") {
 		limit := reviewSummaryLimit
 		if findings != "" {
