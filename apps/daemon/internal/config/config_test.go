@@ -819,3 +819,31 @@ func TestValidateSkillsWithNoExternalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGitMergeQueueConfig(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./..."}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := cfg.Repos[0].GitMergeQueue
+		if q == nil || q.Remote != "/git/project.git" || q.CheckCommand != "go test ./..." ||
+			q.BatchSize != 4 || q.ParallelChecks != 2 || cfg.GitMergeQueueMaxChecks != 4 {
+			t.Fatalf("unexpected queue config: %+v, global checks %d", q, cfg.GitMergeQueueMaxChecks)
+		}
+	})
+
+	t.Run("requires remote and integration check", func(t *testing.T) {
+		for _, invalid := range []string{
+			`{"remote":"/git/project.git"}`,
+			`{"check_command":"go test ./..."}`,
+			`{"remote":"/git/project.git","check_command":"go test ./...","batch_size":-1}`,
+			`{"remote":"/git/project.git","check_command":"go test ./...","parallel_checks":33}`,
+		} {
+			data := fmt.Sprintf(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":%s}]}`, invalid)
+			if _, err := Parse([]byte(data)); err == nil || !strings.Contains(err.Error(), "git_merge_queue") {
+				t.Fatalf("expected queue configuration error for %s, got %v", invalid, err)
+			}
+		}
+	})
+}

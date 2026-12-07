@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 11
+const schemaVersion = 12
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -469,6 +469,30 @@ CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions (expires_at);
 PRAGMA user_version = 11;
 `
 
+// migrationV12 adds the durable Git merge queue. The storage key is
+// (lane, task_id): one live entry per task slot per lane, FIFO order by seq.
+// task_id is the submitter's own identifier — the queue also serves
+// standalone Git entries — so there is deliberately no foreign key into
+// tasks.
+const migrationV12 = `
+CREATE TABLE IF NOT EXISTS merge_queue (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	lane TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	ref TEXT NOT NULL,
+	head TEXT NOT NULL,
+	base TEXT NOT NULL DEFAULT '',
+	candidate TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	managed INTEGER NOT NULL DEFAULT 0 CHECK (managed IN (0,1)),
+	UNIQUE (lane, task_id)
+);
+CREATE INDEX IF NOT EXISTS merge_queue_lane_state ON merge_queue (lane, state, seq);
+CREATE INDEX IF NOT EXISTS merge_queue_managed_task_head ON merge_queue (task_id, head) WHERE managed=1;
+PRAGMA user_version = 12;
+`
+
 // legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
 // the current vocabulary. "merged" was the pre-reset name of the merge
 // milestone; anything else has no trusted identity and is never migrated.
@@ -622,6 +646,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 10:
 			if _, err := tx.Exec(migrationV11); err != nil {
+				return err
+			}
+			fallthrough
+		case 11:
+			if _, err := tx.Exec(migrationV12); err != nil {
 				return err
 			}
 			fallthrough

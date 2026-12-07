@@ -67,12 +67,15 @@ type WorktreeManager interface {
 // TaskEnvironment); the daemon owns every remote write (branch push, PR,
 // merge) and gates delivery writes behind durable pending-effect records.
 type Engine struct {
-	Store          *store.Store
-	Publisher      *audit.Publisher
-	GitHub         GitHub
-	Worktrees      WorktreeManager
-	Agent          AgentRunner
-	Guard          *merge.Guard
+	Store     *store.Store
+	Publisher *audit.Publisher
+	GitHub    GitHub
+	Worktrees WorktreeManager
+	Agent     AgentRunner
+	Guard     *merge.Guard
+	// MergeQueue, when non-nil together with repo.GitMergeQueue, owns the
+	// native Git merge queue lane for that opt-in repo.
+	MergeQueue     MergeQueue
 	SkillsDir      string
 	ResolveRepo    func(context.Context, string) (config.Repo, error)
 	CIPollInterval time.Duration
@@ -169,7 +172,7 @@ func (e *Engine) parkQueued(ctx context.Context, task *store.Task) (bool, error)
 		if !store.IsActive(current.State) || current.PendingEffect != "" {
 			return nil
 		}
-		if current.ResumeState == "" {
+		if current.ResumeState == "" || current.State == store.Merging {
 			current.ResumeState = current.State
 		}
 		current.State = store.Queued
