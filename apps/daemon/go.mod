@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/ai-daming/clickvibe/apps/internal/reconcile v0.0.0
+	github.com/ai-daming/clickvibe/apps/internal/reviewwait v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/sqlitebackup v0.0.0
 	github.com/google/uuid v1.6.0
 	golang.org/x/sys v0.33.0
@@ -25,3 +26,5 @@ require (
 replace github.com/ai-daming/clickvibe/apps/internal/sqlitebackup => ../internal/sqlitebackup
 
 replace github.com/ai-daming/clickvibe/apps/internal/reconcile => ../internal/reconcile
+
+replace github.com/ai-daming/clickvibe/apps/internal/reviewwait => ../internal/reviewwait

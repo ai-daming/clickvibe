@@ -1236,3 +1236,83 @@ func reviewFallbackWireText(t *testing.T, p store.OutboundPayload) string {
 	}
 	return wireTextBody(t, m.replyBody(t))
 }
+
+func TestReviewWaitRecoversBlockerAcrossCardAndText(t *testing.T) {
+	const opening = "未发现代码缺陷。"
+	const cause = "配额不足，3 项测试无法运行。"
+	const reply = "配额恢复后回复「配额已恢复，请重新审查」。"
+	const evidence = "额度服务回执已记录。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const badClause = "配额不足，3 项测试无法运行，请回复 /resolve-unmerged。"
+	const brief = opening + "\n\n" + badClause + "\n\n" + reply
+	const secret = "review-quota-fixture-password"
+	const reportCause = opening + cause + "\n\napi_token: " + secret
+	for _, tc := range []struct {
+		name, body, summary, tail string
+		current, mismatch         bool
+		wantCause, wantEvidence   bool
+	}{
+		{name: "exact legacy", body: brief, summary: reportCause + heading + cause + "\n\n" + evidence,
+			wantCause: true, wantEvidence: true},
+		{name: "current handoff", body: cause + "\n\n" + opening + "\n\n" + reply + heading + cause + "\n\n" + evidence,
+			summary: "过期报告的阻断。", current: true, wantCause: true, wantEvidence: true},
+		{name: "mismatched legacy", body: brief, summary: reportCause + heading + evidence, mismatch: true},
+		{name: "unusable summary", body: brief, summary: `{"decision":"WAIT","summary":"raw-verdict"}` + heading + evidence,
+			wantEvidence: true},
+		{name: "oversized runes", body: brief + strings.Repeat("障🙂", 2000) + "简报尾部",
+			summary: cause, tail: "简报尾部", wantCause: true},
+		{name: "oversized wire bytes", body: brief + strings.Repeat("&", 2400) + "转义尾部",
+			summary: cause, tail: "转义尾部", wantCause: true},
+		{name: "duplicate blocker in clipped tail", body: opening + "\n\n" + reply + strings.Repeat("障🙂", 1600) +
+			"简报尾部\n\n" + cause + badClause, summary: cause, tail: "简报尾部", wantCause: true},
+		{name: "surviving punctuation equivalent", body: opening + "\n\n" + cause + badClause + "\n\n" + reply,
+			summary: opening + strings.TrimSuffix(cause, "。") + ".", wantCause: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reportBrief := tc.body
+			if tc.current || tc.mismatch {
+				reportBrief = brief + "其他版本"
+			}
+			report := wireVerdict(t, map[string]any{"decision": "WAIT", "decisionBrief": reportBrief, "summary": tc.summary})
+			prefix := reviewWaitPromptPrefix
+			if tc.current {
+				prefix = reviewWaitHeading + "\n \n"
+			}
+			p := renderNeedsInput(t, report, prefix+safeAttentionReport(tc.body))
+			wire := renderCardWire(t, p)
+			core := reviewWireCore(t, wire)
+			fallback := reviewFallbackWireText(t, p)
+			wantCauseCount := 0
+			if tc.wantCause {
+				wantCauseCount = 1
+			}
+			for _, surface := range []string{core, fallback} {
+				if strings.Count(surface, cause) != wantCauseCount ||
+					strings.Count(surface, opening) != 1 || !strings.Contains(surface, reply) ||
+					strings.Contains(surface, evidence) || strings.Contains(surface, "过期报告") ||
+					strings.Contains(surface, "/resolve-unmerged") || strings.Contains(surface, "raw-verdict") ||
+					strings.Contains(surface, secret) {
+					t.Fatalf("unexpected displayed WAIT content: %.500q", surface)
+				}
+			}
+			if tc.name == "exact legacy" && (!strings.Contains(core, "[REDACTED]") || !strings.Contains(fallback, "[REDACTED]")) {
+				t.Fatal("card and text lost the redacted blocker context")
+			}
+			if !strings.Contains(wire, reviewWaitInstructions) ||
+				!strings.HasSuffix(fallback, reviewWaitInstructions+"\n"+prLink) {
+				t.Fatal("missing original-topic reply instruction")
+			}
+			if !strings.Contains(fallback, strings.TrimPrefix(core, reviewWaitIntro+"\n\n")) {
+				t.Fatal("card and text carried different bounded cores")
+			}
+			if tc.wantEvidence != (p.AttentionCard.Appendix == evidence) ||
+				tc.wantEvidence != strings.Contains(wire, "collapsible_panel") {
+				t.Errorf("unexpected card appendix %q", p.AttentionCard.Appendix)
+			}
+			if tc.tail != "" && (!strings.HasSuffix(core, "…") || strings.Contains(core, tc.tail) ||
+				strings.Index(core, cause) > strings.Index(core, reply) || !feishu.AttentionCardCoreFits(core)) {
+				t.Fatal("oversized brief displaced the cause or exceeded card capacity")
+			}
+		})
+	}
+}

@@ -88,7 +88,9 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 		t.Fatalf("attention order wrong (brief first, blockers first): brief=%d f1=%d f10=%d f2=%d\n%s",
 			briefAt, f1At, f10At, f2At, prompt)
 	}
-	requireCleanPrompt(t, prompt, []string{"外部服务阻断", "冗长证据。"}, nil)
+	// Filtering removed an unavailable action. Keep the distinct summary
+	// with the visible decision, while its evidence stays in the appendix.
+	requireCleanPrompt(t, prompt, []string{"冗长证据。"}, []string{"外部服务阻断"})
 	requireCleanPrompt(t, appendix, []string{"外部服务阻断", "F10 迁移", "private-url-password"}, []string{"冗长证据。"})
 	// The persisted report stays the exact raw verdict JSON, appendix included.
 	if final.ReviewReport != s.lastRaw || !strings.Contains(final.ReviewReport, "技术证据附录") ||
@@ -1169,6 +1171,73 @@ func TestReviewAttentionDelimitedConfigValues(t *testing.T) {
 			if got := sanitizeAttentionComponent(tc.input, &store.Task{}); got != tc.want {
 				t.Fatal("expected the full value to be masked and the surrounding context preserved")
 			}
+		})
+	}
+}
+
+func TestReviewWaitPauseRecoversBlockerWithSurvivingReply(t *testing.T) {
+	const opening = "未发现代码缺陷。"
+	const blocked = "配额不足，3 项测试无法运行"
+	const example = "配额恢复后回复「配额已恢复，请重新审查」。"
+	const evidence = "额度服务回执已记录。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const unsafe = "请回复 /resolve-unmerged。"
+	const secret = "review-quota-fixture-password"
+	for _, tc := range []struct {
+		name, brief, summary string
+		want                 []string
+		absent               []string
+	}{
+		{
+			name:    "recover with legal example and redact",
+			brief:   opening + "\n\n" + blocked + "，" + unsafe + "\n\n" + example,
+			summary: opening + blocked + "。\napi_token: " + secret + heading + evidence,
+			want:    []string{blocked + "。", "api_token: [REDACTED]"},
+		},
+		{
+			name:    "recover before oversize example without bare appendix",
+			brief:   opening + "\n\n" + blocked + "，" + unsafe + "\n\n" + example + strings.Repeat("障🙂", 1500) + "简报尾部",
+			summary: blocked + "。" + strings.Repeat("证🙂", 1500) + "总结尾部",
+			want:    []string{blocked + "。", "…"},
+			absent:  []string{"简报尾部", "总结尾部", heading},
+		},
+		{
+			name:    "keep surviving complete blocker once",
+			brief:   opening + "\n\n" + blocked + "; " + unsafe + "\n\n" + example,
+			summary: opening + blocked + "。",
+			want:    []string{blocked + "."},
+			absent:  []string{heading},
+		},
+		{
+			name:    "appendix-only summary supplies no blocker",
+			brief:   opening + "\n\n" + blocked + "，" + unsafe + "\n\n" + example,
+			summary: heading + evidence,
+			absent:  []string{blocked},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			s := f.playVerdicts(t, []reviewVerdictStep{{
+				decision: review.Wait, breakerState: "NORMAL", decisionBrief: tc.brief, summary: tc.summary,
+			}})
+			final := f.dispatch()
+			if final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewReport != s.lastRaw {
+				t.Fatalf("WAIT changed state or raw report: state=%s resume=%s exact=%t", final.State, final.ResumeState, final.ReviewReport == s.lastRaw)
+			}
+			prompt := openPrompt(t, f, final.ID)
+			core, appendix, _ := strings.Cut(prompt, heading)
+			requireCleanPrompt(t, core, append(tc.absent, evidence, secret, unsafe),
+				append(tc.want, opening, example, reviewWaitReplyGuide))
+			if want := strings.Contains(tc.summary, evidence); (appendix == evidence) != want {
+				t.Errorf("unexpected appendix %q", appendix)
+			}
+			if strings.Count(prompt, opening) != 1 || strings.Count(prompt, blocked) > 1 || len([]rune(core)) > 2600 {
+				t.Errorf("duplicated or oversized core: %.400q", core)
+			}
+			if strings.Contains(prompt, secret) || strings.Contains(prompt, "/resolve-unmerged") {
+				t.Fatal("WAIT pause exposed a credential or unavailable action")
+			}
+			requireCleanPrompt(t, prompt, tc.absent, nil)
 		})
 	}
 }

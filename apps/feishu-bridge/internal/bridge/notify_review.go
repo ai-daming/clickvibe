@@ -11,6 +11,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/internal/reviewwait"
 )
 
 const (
@@ -562,7 +563,6 @@ func detectReviewPause(prompt string) (phase, body string) {
 var (
 	reviewPauseCommand     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
 	reviewPauseSentenceEnd = regexp.MustCompile(`[。！？]`)
-	reviewWaitClauseEnd    = regexp.MustCompile(`[。！？；;]|[.!?](?:[ \t]+|$)`)
 	reviewVerdictField     = regexp.MustCompile(`(?i)\\?"(?:decisionBrief|decision|breakerState|structuredFindings)\\?"\s*:`)
 	reviewEvidenceVerdict  = regexp.MustCompile(`(?i)"(?:(?:decisionBrief|breakerState|structuredFindings)\\*"\s*:|decision\\*"\s*:\s*\\*"(?:APPROVE|WAIT|CHANGES_REQUIRED)\\*")`)
 	reviewJSONArray        = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|true\b|false\b|null\b)`)
@@ -570,11 +570,11 @@ var (
 
 // Evidence may contain JSON logs. Briefs and findings require readable prose.
 func (s *Service) reviewPauseText(text string, evidence bool) string {
-	text, _ = s.sanitizeReviewPause(text, evidence, reviewPauseSentenceEnd)
+	text, _ = s.sanitizeReviewPause(text, evidence, false)
 	return text
 }
 
-func (s *Service) sanitizeReviewPause(text string, evidence bool, clauseEnd *regexp.Regexp) (string, bool) {
+func (s *Service) sanitizeReviewPause(text string, evidence, wait bool) (string, bool) {
 	text = safeAttentionReport(recoveryEscape.ReplaceAllString(visualReviewNewlines(text), ""))
 	if evidence {
 		if reviewEvidenceVerdict.MatchString(text) {
@@ -615,30 +615,24 @@ func (s *Service) sanitizeReviewPause(text string, evidence bool, clauseEnd *reg
 	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
 	text = intake.SanitizeSecretsKeepLinks(text)
+	if wait {
+		text, filtered := reviewwait.FilterUnsafeActions(text)
+		return feishu.AttentionMarkdown(text, len(text)), filtered
+	}
 	lines := strings.Split(text, "\n")
-	commandFiltered := false
 	for i, line := range lines {
 		if at := reviewPauseCommand.FindStringIndex(line); at != nil {
-			commandFiltered = true
 			// The match can include punctuation immediately before the command.
-			_, boundaryWidth := utf8.DecodeRuneInString(line[at[0]:])
-			ends := clauseEnd.FindAllStringIndex(line[:at[0]+boundaryWidth], -1)
+			_, width := utf8.DecodeRuneInString(line[at[0]:])
+			ends := reviewPauseSentenceEnd.FindAllStringIndex(line[:at[0]+width], -1)
 			lines[i] = ""
-			if len(ends) == 0 {
-				continue
-			}
-			line = strings.TrimRight(line[:ends[len(ends)-1][1]], " \t")
-			switch {
-			case strings.HasSuffix(line, "；"):
-				line = strings.TrimRight(strings.TrimSuffix(line, "；"), " \t") + "。"
-			case strings.HasSuffix(line, ";"):
-				line = strings.TrimRight(strings.TrimSuffix(line, ";"), " \t") + "."
+			if len(ends) > 0 {
+				lines[i] = line[:ends[len(ends)-1][1]]
 			}
 		}
-		lines[i] = line
 	}
 	text = strings.Join(lines, "\n")
-	return feishu.AttentionMarkdown(text, len(text)), commandFiltered
+	return feishu.AttentionMarkdown(text, len(text)), false
 }
 
 // Review pauses can use stored report fields only when the historical wire
@@ -646,13 +640,12 @@ func (s *Service) sanitizeReviewPause(text string, evidence bool, clauseEnd *reg
 func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (string, string) {
 	rawCore, rawAppendix := splitAttentionAppendix(visualReviewNewlines(body))
 	prefix, decision := reviewWaitPromptPrefix, reviewDecisionWait
-	clauseEnd := reviewWaitClauseEnd
-	if phase == feishu.PhaseReviewRoundLimit {
+	wait := phase == feishu.PhaseReviewWait
+	if !wait {
 		prefix, decision = reviewRoundLimitPromptPrefix, reviewDecisionChangesRequired
-		clauseEnd = reviewPauseSentenceEnd
 	}
-	core, commandFiltered := s.sanitizeReviewPause(rawCore, false, clauseEnd)
-	appendix, _ := s.sanitizeReviewPause(rawAppendix, true, clauseEnd)
+	core, commandFiltered := s.sanitizeReviewPause(rawCore, false, wait)
+	appendix, _ := s.sanitizeReviewPause(rawAppendix, true, wait)
 	if !strings.HasPrefix(prompt, prefix) || strings.TrimSpace(body) == "" {
 		return core, appendix
 	}
@@ -674,7 +667,7 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 		other = verdict.Summary
 	}
 	otherCore, otherAppendix := reviewFieldLayers(other)
-	otherAppendix, _ = s.sanitizeReviewPause(otherAppendix, true, clauseEnd)
+	otherAppendix, _ = s.sanitizeReviewPause(otherAppendix, true, wait)
 	if otherAppendix != "" && !strings.Contains(appendix, otherAppendix) {
 		appendix = reviewSections(appendix, otherAppendix)
 	}
@@ -687,38 +680,23 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 		return reviewRoundLimitCore(core, otherCore, findings), appendix
 	}
 
+	var summaryUsed bool
+	summary, _ := s.sanitizeReviewPause(otherCore, false, true)
+	core, summaryUsed = reviewwait.Compose(core, summary, commandFiltered, feishu.AttentionMarkdown)
 	if core == "" {
-		core, _ = s.sanitizeReviewPause(otherCore, false, clauseEnd)
-		if core == "" {
-			var lines []string
-			seen := make(map[string]bool)
-			for _, finding := range publicReviewFindings(verdict) {
-				if text := s.reviewPauseText(finding, false); text != "" && !seen[text] {
-					seen[text] = true
-					lines = append(lines, "- "+text)
-				}
-			}
-			core = strings.Join(lines, "\n")
-		}
-	} else if briefSource {
-		// Filtering can leave only the opening verdict. A distinct summary
-		// can supply the blocker when it passes the same prose checks.
-		if commandFiltered && !strings.ContainsRune(core, '\n') {
-			if end := clauseEnd.FindStringIndex(core); end == nil || end[1] == len(core) {
-				summary, _ := s.sanitizeReviewPause(otherCore, false, clauseEnd)
-				if summary != "" && !strings.Contains(reviewDedupeForm(core), reviewDedupeForm(summary)) {
-					if end != nil {
-						summary = strings.TrimSpace(strings.TrimPrefix(summary, core))
-					}
-					return reviewSections(core, summary), appendix
-				}
+		var lines []string
+		seen := make(map[string]bool)
+		for _, finding := range publicReviewFindings(verdict) {
+			if text := s.reviewPauseText(finding, false); text != "" && !seen[text] {
+				seen[text] = true
+				lines = append(lines, "- "+text)
 			}
 		}
-		if appendix == "" {
-			summary, _ := s.sanitizeReviewPause(otherCore, true, clauseEnd)
-			if !strings.Contains(reviewDedupeForm(core), reviewDedupeForm(summary)) {
-				appendix = summary
-			}
+		core = strings.Join(lines, "\n")
+	} else if briefSource && appendix == "" && !commandFiltered && !summaryUsed {
+		summary, _ := s.sanitizeReviewPause(otherCore, true, true)
+		if !strings.Contains(reviewDedupeForm(core), reviewDedupeForm(summary)) {
+			appendix = summary
 		}
 	}
 	return core, appendix
