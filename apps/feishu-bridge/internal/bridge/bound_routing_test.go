@@ -321,6 +321,7 @@ func TestNeedsInputNaturalAndExplicitUseSameReply(t *testing.T) {
 	for _, tc := range []struct{ name, text, payload, result string }{
 		{"natural question", "  " + question + "  ", "  " + question + "  ", stateRunning},
 		{"explicit reply", "  /RePlY  " + question + "  ", question, stateRunning},
+		{"explicit reply with slash payload", " /reply /unknown argument ", "/unknown argument", stateRunning},
 		{"natural answer", "蓝色", "蓝色", stateReviewing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -371,6 +372,32 @@ func onlyScopedTaskReads(t *testing.T, svc *Service, daemon *mockDaemon) *int {
 		}),
 	})
 	return &reads
+}
+
+func TestNeedsInputRejectsUnrecognizedLeadingSlash(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"unknown command", "  /unknown argument  "},
+		{"bare slash", "\t / \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kindNeedsInput, 7, 3))
+			reads := onlyScopedTaskReads(t, svc, daemon)
+			if IsDeterministicSlash(tc.text) {
+				t.Fatalf("unrecognized slash entered the inbox priority path: %q", tc.text)
+			}
+			deliver(t, svc, testOther, tc.text)
+			if *reads != 1 || len(daemon.recorded()) != 0 {
+				t.Fatalf("reads=%d, writes=%+v", *reads, daemon.recorded())
+			}
+			if _, err := st.LoadAction(t.Context(), store.ActionKey(testBot, testMsgID)); !isNotFound(err) {
+				t.Fatalf("unrecognized slash must have no plan: %v", err)
+			}
+			hint := outboxText(t, st, outboxKey("hint", testIssue, "slash-invalid", testMsgID))
+			if !strings.HasPrefix(hint, slashRejection) || !slices.Equal(guidanceCommandPattern.FindAllString(hint, -1), []string{"/reply"}) {
+				t.Fatalf("unexpected invalid-command guidance %q", hint)
+			}
+		})
+	}
 }
 
 func TestNeedsInputStaleAttentionDoesNotPlanReply(t *testing.T) {

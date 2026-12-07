@@ -157,7 +157,7 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 }
 
 // handleNeedsInputReply routes both ordinary text and explicit replies to
-// the current open attention. Known slash attempts keep their command semantics.
+// the current open attention. A leading slash requires an explicit reply command.
 func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -172,7 +172,7 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 	payload := msg.Text
 	if explicit, ok := slashPayload(msg.Text, "/reply"); ok {
 		payload = explicit
-	} else if cmd, _, attempt := slashAttempt(msg.Text); attempt {
+	} else if cmd, _, attempt := slashAttempt(msg.Text); attempt || strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
 		if cmd == "/cancel" {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 				"当前阶段不接受取消。", "cancel-needsinput")
