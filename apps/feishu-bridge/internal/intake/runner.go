@@ -200,9 +200,27 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		s.enqueuePreflightNotice(ctx, &in, all[markerIdx].Text, through)
 		return
 	}
+	if s.replayScopeReply(ctx, &in, all, batch) {
+		return
+	}
 	last := batch[len(batch)-1]
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
 		return
+	}
+
+	if markerIdx < 0 {
+		// A durable rejection of this exact batch waits for new input. A
+		// later user turn changes the key, while restarts keep the history.
+		_, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, last.MessageID))
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.Warn("could not read intake analysis outcome", "intake", in.ID, "phase", "intake:analysis",
+				"error", ghDiagnostic(err.Error()))
+			s.deferFailure(in.ID)
+			return
+		}
 	}
 
 	atts, err := s.be.Attachments(ctx, in.ID)
@@ -260,7 +278,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		receiptMS = all[delivered].CreatedAt.UnixMilli()
 	}
 	for i, r := range all {
-		if r.Role == RoleAssistant && r.Intent == store.PreflightReceiptIntent {
+		if r.Role == RoleAssistant && (r.Intent == store.PreflightReceiptIntent || r.Intent == store.IntakeScopeReceiptIntent) {
 			continue // internal delivery receipt: never shown to the model
 		}
 		turn := Turn{
@@ -295,41 +313,40 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		RequesterOpenID:  in.RequesterOpenID,
 		PendingPreflight: pendingPreflight,
 	}
+	req.phase = phaseDiscussion
+	req.checkRepo = hasConcreteChange(turns)
+	req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+	if req.authority.messageID != "" {
+		req.phase = phaseSummary
+		req.checkRepo = true
+	}
 	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
+	failureLabel := "本轮分析未完成"
+	if aerr == nil {
+		aerr = validatePhaseResult(res, req)
+		failureLabel = "分析结果没有通过校验"
+	}
 	if aerr != nil {
+		phase := "需求澄清"
+		if req.phase == phaseSummary {
+			phase = "建单摘要"
+		}
+		cause := ghDiagnostic(aerr.Error())
 		if ctx.Err() == nil {
-			slog.Warn("intake analysis failed", "intake", in.ID, "error", ghDiagnostic(aerr.Error()))
+			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
+		}
+		if !pendingPreflight {
+			s.analysisFailure(ctx, &in, last.MessageID,
+				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause))
+			return
 		}
 		s.analysisFailureForNotice(ctx, &in, last.MessageID,
-			"本轮分析未完成，点点会重试。", aerr, noticeState, feedbackRecoveryKey)
+			fmt.Sprintf("%s：%s（%s），点点会重试。", phase, failureLabel, cause), aerr, noticeState, feedbackRecoveryKey)
 		return
 	}
-	if err := validatePreflightResult(res, req); !validIntent(res.Intent) || err != nil {
-		s.analysisFailureForNotice(ctx, &in, last.MessageID,
-			"这轮分析结果没有通过校验，点点会重试。", err, noticeState, feedbackRecoveryKey)
-		return
-	}
-
-	// Decision evidence: only the LATEST unhandled user turn authored by
-	// the stored requester (never the assistant prompt) may authorize
-	// complete/cancel, so a later owner hold/cancel in the same batch
-	// overrides an earlier complete, and an already-handled confirmation
-	// never counts.
-	var evidence *store.Message
-	if res.Intent == IntentComplete || res.Intent == IntentCancel {
-		evidence = lastUnhandledRequesterRow(batch, in.RequesterOpenID)
-		if evidence == nil ||
-			res.DecisionMessageID != evidence.MessageID ||
-			evidence.SenderOpenID != in.RequesterOpenID {
-			// Distinguish "someone else tried to complete" from a missing
-			// citation so other members get the clear message from the spec.
-			if last := batch[len(batch)-1]; last.SenderOpenID != in.RequesterOpenID {
-				s.noticeAndAdvance(ctx, &in, "这条需求请由需求提出人确认是否已经说完；大家的补充我都记下了～", last.MessageID)
-				return
-			}
-			res.Intent = IntentUnclear
-			res.ScopeRestatement = ""
-		}
+	if res.Intent == IntentCancel && (last.SenderOpenID != in.RequesterOpenID ||
+		last.MessageID != res.DecisionMessageID || !explicitCancellation(last.Text)) {
+		res = Result{Intent: IntentUnclear, Reply: "请需求提出人明确确认是否取消这条需求。"}
 	}
 
 	through := last.MessageID
@@ -348,9 +365,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		}
 		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through)
 	case IntentComplete:
-		if !validDraft(res.Draft) {
-			// complete without a usable draft: ask for the missing bits.
-			s.noticeAndAdvance(ctx, &in, defaultAsk(res), through)
+		if len(buildIssueBody(&in, res.Draft)) > maxIssueBodyBytes {
+			s.noticeAndAdvance(ctx, &in, "建单摘要未完成（Issue 草稿超过正文长度上限）。请精简背景或附件转述，再核对新的建单范围。", through)
 			return
 		}
 		s.handleComplete(ctx, &in, res, through)
@@ -365,11 +381,22 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.recordAssistantAndAdvance(ctx, &in, "", through)
 			return
 		}
-		reply := res.Reply
-		if restatement := strings.TrimSpace(res.ScopeRestatement); restatement != "" {
-			reply = restatement + "\n\n" + reply
+		if req.phase == phaseSummary {
+			s.noticeAndAdvance(ctx, &in, "建单摘要需要补充信息，请回答："+ghDiagnostic(res.Reply), through)
+			return
 		}
-		s.noticeAndAdvance(ctx, &in, reply, through)
+		if res.ScopeRestatement != "" {
+			if in.DuplicateIssueKey != "" {
+				if err := s.be.SetDuplicate(ctx, in.ID, ""); err != nil {
+					s.finishIntakeCard(ctx, &in, through, "duplicate-reset", "需求澄清未完成（"+ghDiagnostic(err.Error())+"），点点会重试。")
+					s.deferFailure(in.ID)
+					return
+				}
+			}
+			s.recordScopeReply(ctx, &in, scopeReplyText(res), through, scopeIntent)
+			return
+		}
+		s.noticeAndAdvance(ctx, &in, res.Reply, through)
 	}
 }
 
@@ -485,24 +512,13 @@ func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, throug
 	}
 }
 
-func defaultAsk(res Result) string {
-	if res.Reply != "" {
-		return res.Reply
-	}
-	return "收到！能再补充一下希望达成的目标和验收标准吗？（例如：什么情况下算修好了）"
-}
-
-// handleComplete drives dedupe and the idempotent issue creation flow.
 func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through string) {
-	issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
-	if err != nil {
-		// Duplicate candidate list unavailable: do not publish, keep state
-		// and batch unhandled so the requester can simply repeat.
-		s.noticeAndAdvance(ctx, in, "暂时核对不了仓库里已有的 Issue，请稍后再说一次「可以了」，我再帮你建单。", through)
-		return
-	}
-
 	if in.DuplicateIssueKey == "" {
+		issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
+		if err != nil {
+			s.noticeAndAdvance(ctx, in, "查找相似 Issue 未完成（"+ghDiagnostic(err.Error())+"）。请补充或重新说明需求，以便重新核对建单范围。", through)
+			return
+		}
 		// No pending duplicate question yet: check candidates via the
 		// narrow dedupe prompt; no guessed candidates. On analysis failure
 		// or an invalid candidate we NEVER create an issue; retry with
@@ -514,7 +530,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				Candidates: issues,
 			})
 			if derr != nil {
-				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成，点点会重试。")
+				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成（"+ghDiagnostic(derr.Error())+"），点点会重试。")
 				s.deferFailure(in.ID)
 				return
 			}
@@ -540,11 +556,11 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 					s.deferFailure(in.ID)
 					return
 				}
-				// Normal success: enqueue the duplicate question and stop;
-				// the batch is advanced by noticeAndAdvance.
-				s.noticeAndAdvance(ctx, in, fmt.Sprintf(
+				// The duplicate question also needs confirmed delivery
+				// before the requester can choose a destination.
+				s.recordScopeReply(ctx, in, fmt.Sprintf(
 					"发现一个很相似的已有 Issue #%d（%s），是要沿用这个 Issue，还是要新建一个？（请需求提出人回复「沿用」或「新建」）",
-					ref.Number, ref.Title), through)
+					ref.Number, ghDiagnostic(ref.Title)), through, duplicateIntent)
 				return
 			}
 		}
@@ -556,7 +572,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 	switch strings.ToLower(strings.TrimSpace(res.DuplicateChoice)) {
 	case DupChoiceReuse:
 		num := issueNumberFromKey(in.DuplicateIssueKey)
-		if num <= 0 {
+		if num <= 0 || num != res.DuplicateIssue {
 			// Corrupt duplicate key: forget it and re-run dedupe next round.
 			_ = s.be.SetDuplicate(ctx, in.ID, "")
 			s.deferFailure(in.ID)
@@ -565,7 +581,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 		ref, gerr := s.opts.GitHub.GetIssue(ctx, s.ghConfigDirFor(*in), in.Repo, num)
 		if gerr != nil || ref.Number != num {
 			// Existing issue data unavailable: keep waiting, re-ask.
-			s.noticeAndAdvance(ctx, in, "暂时核对不了那个已有 Issue，稍后再告诉我「沿用」或「新建」。", through)
+			s.noticeAndAdvance(ctx, in, "已有 Issue 核对未完成（"+duplicateLookupCause(gerr)+"）。请补充或重新说明需求，以便核对建单范围。", through)
 			return
 		}
 		s.promoteExistingIssue(ctx, in, ref, through)
@@ -859,16 +875,11 @@ func unhandledUserRows(rows []store.Message) []store.Message {
 	return out
 }
 
-// lastUnhandledRequesterRow returns the newest unhandled user row authored
-// by the requester, or nil.
-func lastUnhandledRequesterRow(batch []store.Message, requester string) *store.Message {
-	for i := len(batch) - 1; i >= 0; i-- {
-		if batch[i].SenderOpenID == requester {
-			m := batch[i]
-			return &m
-		}
+func duplicateLookupCause(err error) string {
+	if err != nil {
+		return ghDiagnostic(err.Error())
 	}
-	return nil
+	return "返回的 Issue 编号与待沿用编号不一致"
 }
 
 func issueNumberFromKey(key string) int {
@@ -1139,7 +1150,7 @@ func (s *Service) recordPreflightNotice(ctx context.Context, in *store.Intake, r
 		// marker, no outbox row; the batch stays pending for retry.
 		slog.Warn("preflight proof does not fit the outgoing budget; nothing persisted",
 			"intake", in.ID, "phase", "preflight:render")
-		s.analysisFailure(ctx, in, through, "本轮预检结果无法在长度限制内安全发送，点点会重试。")
+		s.analysisFailure(ctx, in, through, "本轮预检结果无法在长度限制内安全发送。请精简需求后重新发送。")
 		return
 	}
 	// Record the outcome before queueing the reply so replay cannot rerun
@@ -1260,10 +1271,14 @@ func (s *Service) preflightOversizeFeedback(ctx context.Context, in *store.Intak
 	s.deferFailure(in.ID)
 }
 
-// analysisFailure keeps the batch pending and reports a retry even if the
-// analysis failed before a progress card was posted.
+func intakeAnalysisFailureKey(id, through string) string {
+	return "notice:intake:" + id + ":analysis-retry:" + through
+}
+
+// analysisFailure keeps history and attachments and reports a bounded
+// diagnostic even when analysis failed before the progress card appeared.
 func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through, text string) {
-	if err := s.enqueueIntakeCard(ctx, in, "notice:intake:"+in.ID+":analysis-retry:"+through, text, store.IntakeCard{
+	if err := s.enqueueIntakeCard(ctx, in, intakeAnalysisFailureKey(in.ID, through), text, store.IntakeCard{
 		Anchor: intakeCardKey(in.ID, through), Finished: true,
 	}); err != nil && ctx.Err() == nil {
 		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "error", ghDiagnostic(err.Error()))

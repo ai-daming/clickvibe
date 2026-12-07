@@ -511,12 +511,15 @@ func TestReviewPreflightRecoveryFreshCreationWithVerbatimDifference(t *testing.T
 	pfDeliverRecoverySQLite(t, db, in.ID, "m1")
 	pfSubmitSQLiteTurn(t, svc, in, "m3", "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出", time.Now())
 
+	seedSQLiteScope(t, svc, db, in, "m3")
+	pfSubmitSQLiteTurn(t, svc, in, "m4", confirmIssueText, time.Now())
+
 	// The stale citation must fail closed: the difference was admitted
 	// before the recovery was delivered, so nothing is created and the
 	// proven-state feedback asks for a qualified fresh reply.
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+		DecisionMessageID: "m4", DecisionSenderOpenID: in.RequesterOpenID,
 		Draft:                        pfValidDraft("导出UTF-16"),
 		PreflightDifference:          staleDifference,
 		PreflightDifferenceMessageID: "m2",
@@ -529,7 +532,7 @@ func TestReviewPreflightRecoveryFreshCreationWithVerbatimDifference(t *testing.T
 	if err != nil || got.State != StateCollecting {
 		t.Fatalf("stale citation state = %v (err=%v), want collecting", got, err)
 	}
-	retry, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m3")
+	retry, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m4")
 	if err != nil || !strings.Contains(string(retry.Payload), "重新发送") {
 		t.Fatalf("proven-state feedback missing the fresh-reply ask (err=%v payload=%s)", err, retry.Payload)
 	}
@@ -538,7 +541,7 @@ func TestReviewPreflightRecoveryFreshCreationWithVerbatimDifference(t *testing.T
 	// exactly one issue.
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+		DecisionMessageID: "m4", DecisionSenderOpenID: in.RequesterOpenID,
 		Draft:                        pfValidDraft("导出GBK"),
 		PreflightDifference:          "另外还要支持 GBK 编码的导出",
 		PreflightDifferenceMessageID: "m3",

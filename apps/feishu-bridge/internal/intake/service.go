@@ -242,6 +242,21 @@ func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Mes
 		}
 	}
 
+	// Queue before admitting the first supported turn. If submission fails
+	// after opening the intake, a durable inbox replay uses the same key.
+	if msg.SenderOpenID == in.RequesterOpenID {
+		rows, err := s.be.Messages(ctx, in.ID)
+		if err != nil {
+			return fmt.Errorf("intake opening receipt: read history: %s", ghDiagnostic(err.Error()))
+		}
+		if len(rows) == 0 {
+			if err := s.enqueueNotice(ctx, in, "opening:"+msg.MessageID,
+				"收到，我会先帮你梳理这条需求。", msg.MessageID); err != nil {
+				return fmt.Errorf("intake opening receipt: %s", ghDiagnostic(err.Error()))
+			}
+		}
+	}
+
 	// Register attachments BEFORE recording the message so a persisted
 	// pending batch never runs with missing attachments. Each resource is
 	// downloaded again on retry: the transport is stable-hash idempotent

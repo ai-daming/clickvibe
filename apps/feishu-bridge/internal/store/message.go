@@ -334,20 +334,20 @@ func insertPreflightReceiptTx(tx *Tx, sourceKey string, now time.Time) error {
 	if _, err := readIntakeTx(tx, intakeID); err != nil {
 		return fmt.Errorf("preflight receipt for %s: %w", intakeID, err)
 	}
-	receiptID := PreflightReceiptMessageID(sourceKey)
-	var seen int
-	if err := tx.QueryRow(
-		"SELECT COUNT(*) FROM intake_messages WHERE intake_id=? AND message_id=?",
-		intakeID, receiptID).Scan(&seen); err != nil {
-		return err
-	}
-	if seen > 0 {
-		return nil
-	}
+	return insertIntakeReceiptTx(tx, intakeID, PreflightReceiptMessageID(sourceKey), PreflightReceiptText, PreflightReceiptIntent, now)
+}
+
+const IntakeScopeReceiptIntent = "intake_scope_delivered"
+
+func IntakeScopeReceiptMessageID(key string) string {
+	return "scope-delivered:" + key
+}
+
+func insertIntakeReceiptTx(tx *Tx, intakeID, receiptID, text, intent string, now time.Time) error {
 	_, err := tx.Exec(
 		"INSERT INTO intake_messages (intake_id,message_id,sender_open_id,role,text,intent,handled,created_at)"+
-			" VALUES (?,?,?,?,?,?,?,?)",
-		intakeID, receiptID, "", RoleAssistant, PreflightReceiptText, PreflightReceiptIntent, 1, ms(now))
+			" VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(intake_id,message_id) DO NOTHING",
+		intakeID, receiptID, "", RoleAssistant, text, intent, 1, ms(now))
 	return err
 }
 

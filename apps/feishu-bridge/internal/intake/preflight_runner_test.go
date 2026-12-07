@@ -349,7 +349,7 @@ func (f *failingReceiptStore) AddMessage(ctx context.Context, m store.Message) (
 
 // pfValidDraft is a complete-enough draft for the create path.
 func pfValidDraft(title string) *Draft {
-	return &Draft{Title: title, Goal: "目标", AcceptanceCriteria: "验收标准"}
+	return &Draft{Title: title, Goal: "目标", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "验收标准"}
 }
 
 // pfHitResult is a valid already_satisfied result.
@@ -561,13 +561,9 @@ func TestPreflightDifferenceThenAuthorizationCreates(t *testing.T) {
 	// An earlier handled clarification: the runner already replied to it in
 	// a prior round, but it stays citable evidence for the pending complete.
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", diffTurn, true)
-	if _, err := fs.AddMessage(context.Background(), store.Message{
-		IntakeID: in.ID, MessageID: "assistant:m2", Role: RoleAssistant,
-		Text: "收到，这条差异我记下了", CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	pfAddUser(t, fs, in.ID, "m3", "ou_req", "可以了，按这个差异建吧", false)
+	svc.recordScopeReply(t.Context(), &in, "为 Excel 增加导出，请确认。", "m2", scopeIntent)
+	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "m2")
+	pfAddUser(t, fs, in.ID, "m3", "ou_req", confirmIssueText, false)
 
 	svc.processIntake(context.Background(), in)
 
@@ -1108,7 +1104,7 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	dedupeCalls := 0
 	ag := &fakeAgent{results: []Result{
 		pfHitResult(),
-		{Intent: IntentSupplement, Reply: "收到，请描述没被覆盖到的差异"},
+		{Intent: IntentSupplement, Reply: "请核对差异", ScopeRestatement: "本次为 Excel 增加导出。"},
 		{
 			Intent: IntentComplete, Reply: "好的，整理成新需求",
 			DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
@@ -1137,7 +1133,7 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	if err := fs.SetDuplicate(context.Background(), in.ID, "1b-coach/mr-1b#7"); err != nil {
 		t.Fatal(err)
 	}
-	pfAddUser(t, fs, in.ID, "m1", "ou_req", "登录的问题帮我看看", false)
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "修复登录按钮问题", false)
 
 	ctx := context.Background()
 	// Round 1: preflight hit resets the stale duplicate selection.
@@ -1168,7 +1164,8 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 
 	// Round 3: authorization with a grounded difference resumes the normal
 	// route: fresh dedupe (not the stale reuse shortcut).
-	pfAddUser(t, fs, in.ID, "m3", "ou_req", "可以了，按差异新建吧", false)
+	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "m2")
+	pfAddUser(t, fs, in.ID, "m3", "ou_req", confirmIssueText, false)
 	svc.processIntake(ctx, in)
 	if dedupeCalls != 1 {
 		t.Fatalf("dedupe calls = %d, want 1", dedupeCalls)
@@ -1178,6 +1175,7 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	}
 
 	// Round 4: the reuse/new answer cites the earlier difference again.
+	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "m3")
 	pfAddUser(t, fs, in.ID, "m4", "ou_req", "新建", false)
 	svc.processIntake(ctx, in)
 	if n := gh.createCount(); n != 1 {
@@ -1404,10 +1402,13 @@ func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
 	// go-ahead plus a literally grounded business difference in one message.
 	pfSubmitSQLiteTurn(t, svc, in, "m3", "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出", time.Now())
 
+	seedSQLiteScope(t, svc, db, in, "m3")
+	pfSubmitSQLiteTurn(t, svc, in, "m4", confirmIssueText, time.Now())
+
 	// A fresh decision cannot authorize a difference admitted before delivery.
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+		DecisionMessageID: "m4", DecisionSenderOpenID: "ou_req",
 		Draft:                        pfValidDraft("导出UTF-16"),
 		PreflightDifference:          queuedDifference,
 		PreflightDifferenceMessageID: "m2",
@@ -1420,7 +1421,7 @@ func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
 
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+		DecisionMessageID: "m4", DecisionSenderOpenID: "ou_req",
 		Draft:                        pfValidDraft("导出GBK"),
 		PreflightDifference:          "另外还要支持 GBK 编码的导出",
 		PreflightDifferenceMessageID: "m3",
@@ -1906,10 +1907,13 @@ func TestPreflightGroundedCombinationDifferenceCreates(t *testing.T) {
 	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
 	const message = "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出"
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", message, false)
+	svc.recordScopeReply(t.Context(), &in, "核对导出 GBK 的范围。", "m2", scopeIntent)
+	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "m2")
+	pfAddUser(t, fs, in.ID, "m3", "ou_req", confirmIssueText, false)
 
 	ag.results = []Result{{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
 		Draft:                        pfValidDraft("导出GBK"),
 		PreflightDifference:          message,
 		PreflightDifferenceMessageID: "m2",

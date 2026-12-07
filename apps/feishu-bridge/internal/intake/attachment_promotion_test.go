@@ -80,12 +80,15 @@ func completeResult(decisionID string) Result {
 	return Result{
 		Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: decisionID, DecisionSenderOpenID: attRequester,
-		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify the result"},
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify the result"},
 	}
 }
 
 func (e *promotionEnv) addUserMessage(id, text string) {
 	e.t.Helper()
+	if e.through == "" && (text == "可以了" || text == "可以了，开始吧") {
+		text = "请新建 Issue：修复截图中的显示问题"
+	}
 	if _, err := e.db.AddMessage(context.Background(), store.Message{
 		IntakeID: e.intake.ID, MessageID: id, SenderOpenID: attRequester,
 		Role: RoleUser, Text: text, CreatedAt: time.Now().Add(-time.Second),
@@ -146,6 +149,25 @@ func (e *promotionEnv) seedSettled(a store.Attachment, path []string, url string
 func (e *promotionEnv) process() {
 	e.t.Helper()
 	e.reloadIntake()
+	ctx := e.t.Context()
+	rows, err := e.db.Messages(ctx, e.intake.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if len(rows) > 1 && rows[len(rows)-1].Role == RoleUser &&
+		(rows[len(rows)-1].Text == "可以了" || rows[len(rows)-1].Text == "可以了，开始吧") {
+		// The legacy fixture's terminal turn may also carry files. Establish
+		// a delivered scope that includes all material before a fresh decision.
+		old := e.through
+		seedSQLiteScope(e.t, e.svc, e.db, e.intake, old)
+		e.through = "confirm-" + old
+		pfSubmitSQLiteTurn(e.t, e.svc, e.intake, e.through, confirmIssueText, time.Now())
+		for i := range e.ag.results {
+			if e.ag.results[i].DecisionMessageID == old {
+				e.ag.results[i].DecisionMessageID = e.through
+			}
+		}
+	}
 	// Drive the real entry point the way Run polls: the store stamps
 	// CreatedAt at insert time, so retry until the debounce window has
 	// passed or the batch is fully consumed.
@@ -590,9 +612,9 @@ func TestReusePathDoesNotUpload(t *testing.T) {
 	ag := &fakeAgent{
 		results: []Result{
 			{Intent: IntentComplete, Reply: "ok", DecisionMessageID: "om_r1", DecisionSenderOpenID: attRequester,
-				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", AcceptanceCriteria: "登录按钮可点击"}},
+				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "登录按钮可点击"}},
 			{Intent: IntentComplete, Reply: "沿用", DecisionMessageID: "om_r2", DecisionSenderOpenID: attRequester,
-				Draft: &Draft{Title: "x", Goal: "y", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse},
+				Draft: &Draft{Title: "x", Goal: "y", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse, DuplicateIssue: 7},
 		},
 		dedupeFn: func(r DedupeRequest) (DedupeResult, error) { return DedupeResult{DuplicateIssue: 7}, nil },
 	}
@@ -602,7 +624,7 @@ func TestReusePathDoesNotUpload(t *testing.T) {
 	defer cancel()
 
 	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r1",
-		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "登录按钮坏了", MentionedBot: true,
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true,
 		Resources: []feishu.Resource{{Key: "img_k1", Kind: "image", Name: "pic.png"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -614,8 +636,9 @@ func TestReusePathDoesNotUpload(t *testing.T) {
 		}
 		return false
 	})
+	deliverFakeScopeByRoot(t, be, "om_r1", "om_r1")
 	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r2", RootID: "om_r1",
-		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "沿用已有的那个"}); err != nil {
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "沿用", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	runUntil2(func() bool {
@@ -790,7 +813,7 @@ func TestOverflowSkipsExcessPendingImagesIntoManual(t *testing.T) {
 	e := newPromotionEnv(t)
 	padDraft := func(pad int) *Draft {
 		return &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("x", pad),
-			AcceptanceCriteria: "Verify the result"}
+			NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify the result"}
 	}
 	first := issueAttachment{Name: "fit.png", URL: canonicalAssetURLPlaceholder()}
 	target := maxIssueBodyBytes - len(attachmentsSectionHeader) - attachmentLineLen(first)
@@ -851,7 +874,7 @@ func TestUploadedImageThatCannotFitIsListedForManualInclusion(t *testing.T) {
 	rec := e.addAttachment("om_p1", AttachmentKindImage, "big-rec.png", []byte("png"))
 	padDraft := func(pad int) *Draft {
 		return &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("x", pad),
-			AcceptanceCriteria: "Verify the result"}
+			NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify the result"}
 	}
 	big := issueAttachment{Name: "big-rec.png", URL: attSeedURL}
 	target := maxIssueBodyBytes - len(attachmentsSectionHeader) - attachmentLineLen(big) + 1
@@ -982,8 +1005,8 @@ func TestPromotionReceiptListsAllManualNamesInBoundedChunks(t *testing.T) {
 		rows = append(rows, e.addAttachment(msgID, AttachmentKindFile, name, []byte("text")))
 		e.addUserMessage(msgID, "附件来了")
 	}
-	e.addUserMessage("om_f39", "可以了")
-	e.ag.results = []Result{completeResult("om_f39")}
+	e.addUserMessage("om_review", "可以了")
+	e.ag.results = []Result{completeResult("om_review")}
 	e.process()
 
 	if e.intake.State != StatePromoted {
@@ -1229,7 +1252,7 @@ func TestNothingFitsSkipsRepositoryIDPreflight(t *testing.T) {
 	e := newPromotionEnv(t)
 	padDraft := func(pad int) *Draft {
 		return &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("x", pad),
-			AcceptanceCriteria: "Verify the result"}
+			NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify the result"}
 	}
 	// Length-neutral probe: an empty evidence renders as "unknown".
 	probe := len("unknown")
@@ -1447,7 +1470,7 @@ func TestOverflowPreflightAccountsFittingRecoveredRows(t *testing.T) {
 	// remaining space: base + section header + old.png line = limit.
 	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{{Name: recovered.FileName, URL: attSeedURL}})
 	// Length-neutral probe: an empty evidence renders as "unknown".
-	probe := len("unknown")
+	probe := len(res.Draft.ProblemEvidence)
 	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
 	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
 		t.Fatalf("setup: padded base = %d, want %d", got, target)
@@ -1529,7 +1552,7 @@ func TestLaterFitDecisionsStayWithSettlement(t *testing.T) {
 	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{
 		{Name: recovered.FileName, URL: attSeedURL}, {Name: first.FileName, URL: canonicalAssetURLPlaceholder()},
 	})
-	probe := len("unknown")
+	probe := len(res.Draft.ProblemEvidence)
 	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
 	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
 		t.Fatalf("setup: padded base = %d, want %d", got, target)
@@ -1591,7 +1614,7 @@ func TestRecoveredRowAboveLimitConsumesNoRoom(t *testing.T) {
 	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{
 		{Name: recovered.FileName, URL: attSeedURL}, {Name: fresh.FileName, URL: canonicalAssetURLPlaceholder()},
 	})
-	probe := len("unknown")
+	probe := len(res.Draft.ProblemEvidence)
 	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
 	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
 		t.Fatalf("setup: padded base = %d, want %d", got, target)
@@ -1641,9 +1664,9 @@ func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
 	ag := &fakeAgent{
 		results: []Result{
 			{Intent: IntentComplete, Reply: "ok", DecisionMessageID: "om_r1", DecisionSenderOpenID: attRequester,
-				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", AcceptanceCriteria: "登录按钮可点击"}},
+				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "登录按钮可点击"}},
 			{Intent: IntentComplete, Reply: "沿用", DecisionMessageID: "om_r2", DecisionSenderOpenID: attRequester,
-				Draft: &Draft{Title: "x", Goal: "y", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse},
+				Draft: &Draft{Title: "x", Goal: "y", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse, DuplicateIssue: 7},
 		},
 		dedupeFn: func(r DedupeRequest) (DedupeResult, error) { return DedupeResult{DuplicateIssue: 7}, nil },
 	}
@@ -1655,7 +1678,7 @@ func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
 	defer cancel()
 
 	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r1",
-		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "登录按钮坏了", MentionedBot: true}); err != nil {
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true}); err != nil {
 		t.Fatal(err)
 	}
 	runUntil2(func() bool {
@@ -1666,8 +1689,9 @@ func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
 		}
 		return false
 	})
+	deliverFakeScopeByRoot(t, be, "om_r1", "om_r1")
 	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r2", RootID: "om_r1",
-		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "沿用已有的那个"}); err != nil {
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "沿用", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	runUntil2(func() bool {

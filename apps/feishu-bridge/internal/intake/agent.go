@@ -88,8 +88,18 @@ type Request struct {
 	// (already_satisfied) notice is awaiting the requester's closure or the
 	// uncovered difference. It gates the stricter pending validation rules.
 	PendingPreflight bool
+	phase            intakePhase
+	checkRepo        bool
+	authority        summaryAuthority
 	reportProgress   func(agentProgress)
 }
+
+type intakePhase uint8
+
+const (
+	phaseDiscussion intakePhase = iota + 1
+	phaseSummary
+)
 
 type agentProgress string
 
@@ -134,7 +144,8 @@ type Result struct {
 	ScopeRestatement string `json:"scope_restatement,omitempty"`
 	// DecisionMessageID / DecisionSenderOpenID point at the specific unhandled
 	// batch message that justifies a complete/cancel decision. The service
-	// enforces that the row exists, is unhandled and was sent by the requester.
+	// checks the decision against the latest user turn. For a summary, it
+	// must match the authority that Go verified before invoking Pi.
 	DecisionMessageID    string `json:"decision_message_id,omitempty"`
 	DecisionSenderOpenID string `json:"decision_sender_open_id,omitempty"`
 	Draft                *Draft `json:"issue_draft,omitempty"`

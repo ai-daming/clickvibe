@@ -65,7 +65,7 @@ func submitReviewConfirmation(t *testing.T, env *promotionEnv, res feishu.Resour
 	env.ag.results = []Result{completeResult("om_confirm")}
 	if err := env.svc.Submit(context.Background(), testRoute, feishu.Message{
 		MessageID: "om_confirm", RootID: env.intake.RootMessageID,
-		ChatID: testRoute.ChatID, SenderOpenID: attRequester, Text: "可以了",
+		ChatID: testRoute.ChatID, SenderOpenID: attRequester, Text: "请新建 Issue：修复附件中描述的显示问题",
 		Resources: []feishu.Resource{res},
 	}); err != nil {
 		t.Fatal(err)

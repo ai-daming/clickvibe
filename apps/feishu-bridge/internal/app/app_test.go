@@ -805,7 +805,7 @@ func (d *daemonFake) sendTaskUpdated(t *testing.T, id string, task any) {
 }
 
 // scriptAgent is the fake intake.Agent. It decides supplement ONLY before
-// an explicit requester confirmation ("可以了") appears in the turns; the
+// an explicit requester confirmation appears in the turns; the
 // confirmation turn then anchors the complete decision.
 type scriptAgent struct {
 	mu          sync.Mutex
@@ -822,7 +822,8 @@ func (s *scriptAgent) supplementCount() int {
 func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Result, error) {
 	decision := ""
 	for _, turn := range req.Turns {
-		if turn.SenderOpenID == testRequester && strings.TrimSpace(turn.Text) == "可以了" {
+		if turn.SenderOpenID == testRequester && !turn.Handled &&
+			(strings.TrimSpace(turn.Text) == "确认建单" || strings.HasPrefix(turn.Text, "请新建 Issue：")) {
 			decision = turn.MessageID
 		}
 	}
@@ -831,8 +832,9 @@ func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Re
 		s.supplements++
 		s.mu.Unlock()
 		return intake.Result{
-			Intent: intake.IntentSupplement,
-			Reply:  "已记录，正在做只读代码预研；需求说完请回复“可以了”。",
+			Intent:           intake.IntentSupplement,
+			Reply:            "请核对本次需求。",
+			ScopeRestatement: "为当前页面加一个导出按钮。",
 		}, nil
 	}
 	s.mu.Lock()
@@ -1117,14 +1119,21 @@ func TestGoldenJourneyIntakeToApproval(t *testing.T) {
 	// Deliver the pre-confirmation bot reply (notice) now; step 5 still
 	// asserts every reply stays on the original message.
 	waitFor(t, "pre-confirmation notice outbox row", func() bool {
-		return len(h.pendingOutboxKeys(t, ctx)) >= 1
+		for key := range h.pendingOutboxKeys(t, ctx) {
+			if strings.HasSuffix(key, ":scope:om_msg1") {
+				return true
+			}
+		}
+		return false
 	})
 	h.pollOutbox(t, ctx)
+	// Feishu sends timestamps with millisecond precision.
+	time.Sleep(2 * time.Millisecond)
 
 	// 3. Separate explicit requester confirmation in the SAME thread.
-	confirm := baseMessage("ev2", "om_msg2", testRequester, now)
+	confirm := baseMessage("ev2", "om_msg2", testRequester, time.Now())
 	confirm.RootID = "om_msg1"
-	confirm.Text = "可以了"
+	confirm.Text = "确认建单"
 	h.admit(t, ctx, confirm)
 	h.pollInbound(t, ctx)
 

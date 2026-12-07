@@ -653,7 +653,7 @@ func TestOnlyRequesterCanComplete(t *testing.T) {
 	ag := &fakeAgent{results: []Result{{
 		Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_other",
-		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"},
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify delivery"},
 	}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
@@ -678,19 +678,11 @@ func TestOnlyRequesterCanComplete(t *testing.T) {
 		t.Fatal("expected a notice for non-requester complete")
 	}
 
-	// Now the requester confirms.
-	ag.results = append(ag.results, Result{Intent: IntentComplete, Reply: "ok",
-		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "登录按钮无反应", Goal: "修复", Background: "b", AcceptanceCriteria: "c"}})
-	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m3", RootID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "可以了，开始吧"}); err != nil {
-		t.Fatal(err)
+	if ag.calls[0].phase != phaseDiscussion {
+		t.Fatal("non-owner triggered summary")
 	}
-	runUntil2(func() bool { return gh.createCount() >= 1 })
 }
 
-// 3. Structured result validation: invalid intent or draft-less complete
-// never creates an issue; complete without evidence downgrades to unclear.
 func TestAgentStructuredResultValidation(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: "do_stuff", Reply: "嗯"}}}
@@ -755,7 +747,7 @@ func TestMalformedScopeRestatementQueuesSafeRetry(t *testing.T) {
 	if err := unmarshalPayload(reply.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Text != "本轮分析未完成，点点会重试。" || payload.ReplyTo != in.RootMessageID ||
+	if (!strings.Contains(payload.Text, "需求澄清") || !strings.Contains(payload.Text, "result schema") || strings.Contains(payload.Text, "\n")) || payload.ReplyTo != in.RootMessageID ||
 		payload.IntakeCard == nil || !payload.IntakeCard.Finished {
 		t.Fatalf("unexpected retry reply: %+v", payload)
 	}
@@ -784,7 +776,7 @@ func TestBindingReceiptAndScanAtomically(t *testing.T) {
 	defer cancel()
 
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_root1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true})
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true})
 	runUntil2(func() bool { return gh.createCount() >= 1 })
 	gh.mu.Lock()
 	body := gh.created[0].Body
@@ -858,14 +850,14 @@ func TestPromotionUnknownNoReplay(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify delivery"}}}}
 	gh := &fakeGH{createErr: errors.New("verify created issue #42: HTTP 503, token=secret-fixture")}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
 	defer cancel()
 
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true})
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true})
 	runUntil2(func() bool {
 		be.mu.Lock()
 		defer be.mu.Unlock()
@@ -908,12 +900,12 @@ func TestOverlongDraftKeepsIntakeCollecting(t *testing.T) {
 	ag := &fakeAgent{results: []Result{{
 		Intent: IntentComplete, Reply: "ok", DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
 		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("证据", maxIssueBodyBytes),
-			AcceptanceCriteria: "Verify the result", Dependencies: []string{"#17"}},
+			NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify the result", Dependencies: []string{"#17"}},
 	}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true}); err != nil {
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true}); err != nil {
 		t.Fatal(err)
 	}
 	cancel := startRun(svc)
@@ -952,9 +944,9 @@ func TestOwnerChoosesExistingDuplicate(t *testing.T) {
 	ag := &fakeAgent{
 		results: []Result{
 			{Intent: IntentComplete, Reply: "ok", DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", AcceptanceCriteria: "登录按钮可点击"}},
+				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "登录按钮可点击"}},
 			{Intent: IntentComplete, Reply: "沿用", DecisionMessageID: "m2", DecisionSenderOpenID: "ou_requester",
-				Draft: &Draft{Title: "x", Goal: "y", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse},
+				Draft: &Draft{Title: "x", Goal: "y", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse, DuplicateIssue: 7},
 		},
 		dedupeFn: func(r DedupeRequest) (DedupeResult, error) { return DedupeResult{DuplicateIssue: 7}, nil },
 	}
@@ -964,7 +956,7 @@ func TestOwnerChoosesExistingDuplicate(t *testing.T) {
 	defer cancel()
 
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "登录按钮坏了", MentionedBot: true})
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true})
 	runUntil2(func() bool {
 		be.mu.Lock()
 		defer be.mu.Unlock()
@@ -977,8 +969,9 @@ func TestOwnerChoosesExistingDuplicate(t *testing.T) {
 		t.Fatal("duplicate detected: must pause before creating")
 	}
 
+	deliverFakeScopeByRoot(t, be, "m1", "m1")
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m2", RootID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "沿用已有的那个"})
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "沿用", CreatedAt: time.Now()})
 	runUntil2(func() bool {
 		be.mu.Lock()
 		defer be.mu.Unlock()
@@ -1067,14 +1060,14 @@ func TestListUnavailableNoPublish(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify delivery"}}}}
 	gh := &fakeGH{listErr: errors.New("gh down")}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
 	defer cancel()
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
-		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true})
-	runUntil2(func() bool { return len(be.noticeTexts()) >= 1 })
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "请新建 Issue：修复登录按钮无反应", MentionedBot: true})
+	runUntil2(func() bool { return len(be.noticeTexts()) >= 2 })
 	if gh.createCount() != 0 {
 		t.Fatal("must not publish when candidate list unavailable")
 	}
@@ -1101,7 +1094,7 @@ func TestHistoryTwoTurnsAndHoldConsumes(t *testing.T) {
 
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
 		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "登录有bug", MentionedBot: true})
-	runUntil2(func() bool { return len(be.noticeTexts()) >= 1 })
+	runUntil2(func() bool { return len(be.noticeTexts()) >= 2 })
 
 	// Second turn: hold.
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m2", RootID: "m1",
@@ -1116,7 +1109,7 @@ func TestHistoryTwoTurnsAndHoldConsumes(t *testing.T) {
 				handled++
 			}
 		}
-		return handled == 3 // m1, assistant reply, m2
+		return handled == 4 // both user and assistant turns
 	})
 
 	// The second call carries the full ordered history incl. prior
@@ -1142,8 +1135,8 @@ func TestHistoryTwoTurnsAndHoldConsumes(t *testing.T) {
 		t.Fatalf("hold caused model loop: %d calls", n)
 	}
 	time.Sleep(120 * time.Millisecond)
-	if n := len(be.noticeTexts()); n != 1 {
-		t.Fatalf("notices = %d, want 1 (hold must not send)", n)
+	if n := len(be.noticeTexts()); n != 2 {
+		t.Fatalf("notices = %d, want 2 (opening and clarification, hold must not send)", n)
 	}
 }
 
@@ -1238,7 +1231,7 @@ func TestSupersedingUserMessageDelaysPromotion(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "好的",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "Verify delivery"}}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
@@ -1317,8 +1310,8 @@ func TestSQLiteSubmitHoldConsumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 0 {
-		t.Fatalf("hold must not enqueue anything, got %d rows", len(items))
+	if len(items) != 1 || !strings.HasSuffix(items[0].Key, ":opening:sm1") {
+		t.Fatalf("hold must leave only the opening receipt, got %+v", items)
 	}
 	// Once consumed, no further model calls happen (no loop).
 	time.Sleep(80 * time.Millisecond)
