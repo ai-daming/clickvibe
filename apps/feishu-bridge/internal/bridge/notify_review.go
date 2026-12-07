@@ -142,7 +142,7 @@ func (s *Service) reviewFindingEntry(finding reviewFindingWire) (string, string,
 		}
 		text = strings.Join(parts, " · ")
 	}
-	text = s.reviewPauseText(text)
+	text = s.reviewPauseText(text, false)
 	return text, reviewDedupeForm(text), tier
 }
 
@@ -501,26 +501,34 @@ func detectReviewPause(prompt string) (phase, body string) {
 }
 
 var (
-	reviewPauseCommand = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
-	reviewVerdictField = regexp.MustCompile(`(?i)\\?"(?:decisionBrief|decision|breakerState|structuredFindings)\\?"\s*:`)
-	reviewJSONArray    = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|true\b|false\b|null\b)`)
+	reviewPauseCommand    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
+	reviewVerdictField    = regexp.MustCompile(`(?i)\\?"(?:decisionBrief|decision|breakerState|structuredFindings)\\?"\s*:`)
+	reviewEvidenceVerdict = regexp.MustCompile(`(?i)"(?:(?:decisionBrief|breakerState|structuredFindings)\\*"\s*:|decision\\*"\s*:\s*\\*"(?:APPROVE|WAIT|CHANGES_REQUIRED)\\*")`)
+	reviewJSONArray       = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|true\b|false\b|null\b)`)
 )
 
-func (s *Service) reviewPauseText(text string) string {
+// Evidence may contain JSON logs. Briefs and findings require readable prose.
+func (s *Service) reviewPauseText(text string, evidence bool) string {
 	text = safeAttentionReport(recoveryEscape.ReplaceAllString(visualReviewNewlines(text), ""))
-	candidate := text
-	line, rest, _ := strings.Cut(candidate, "\n")
-	if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
-		if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+	if evidence {
+		if reviewEvidenceVerdict.MatchString(text) {
 			return ""
 		}
-		candidate = rest
-	}
-	candidate = strings.TrimLeft(candidate, " \t\r\n\"\\\uFEFF")
-	// Bracketed Markdown links can start with digits or quoted labels.
-	jsonArray := reviewJSONArray.MatchString(candidate) && !strings.Contains(line, "](")
-	if strings.HasPrefix(candidate, "{") || jsonArray || reviewVerdictField.MatchString(text) {
-		return ""
+	} else {
+		candidate := text
+		line, rest, _ := strings.Cut(candidate, "\n")
+		if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
+			if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+				return ""
+			}
+			candidate = rest
+		}
+		candidate = strings.TrimLeft(candidate, " \t\r\n\"\\\uFEFF")
+		// Bracketed Markdown links can start with digits or quoted labels.
+		jsonArray := reviewJSONArray.MatchString(candidate) && !strings.Contains(line, "](")
+		if strings.HasPrefix(candidate, "{") || jsonArray || reviewVerdictField.MatchString(text) {
+			return ""
+		}
 	}
 	// The recovery diagnostic flattens whitespace. Keep Markdown line breaks
 	// while applying the same credential masks to legacy and synthesized text.
@@ -564,7 +572,7 @@ func (s *Service) reviewPauseText(text string) string {
 // text exactly matches the expected original field for that report.
 func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (string, string) {
 	rawCore, rawAppendix := splitAttentionAppendix(visualReviewNewlines(body))
-	core, appendix := s.reviewPauseText(rawCore), s.reviewPauseText(rawAppendix)
+	core, appendix := s.reviewPauseText(rawCore, false), s.reviewPauseText(rawAppendix, true)
 	prefix, decision := reviewWaitPromptPrefix, reviewDecisionWait
 	if phase == feishu.PhaseReviewRoundLimit {
 		prefix, decision = reviewRoundLimitPromptPrefix, reviewDecisionChangesRequired
@@ -590,7 +598,10 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 		other = verdict.Summary
 	}
 	otherCore, otherAppendix := reviewFieldLayers(other)
-	otherCore, otherAppendix = s.reviewPauseText(otherCore), s.reviewPauseText(otherAppendix)
+	// When the WAIT brief already supplies the core, a distinct summary can
+	// supply evidence. The same summary needs prose checks if it is the core fallback.
+	otherCore = s.reviewPauseText(otherCore, briefSource && core != "")
+	otherAppendix = s.reviewPauseText(otherAppendix, true)
 	if otherAppendix != "" && !strings.Contains(appendix, otherAppendix) {
 		appendix = reviewSections(appendix, otherAppendix)
 	}
@@ -608,7 +619,7 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 			var lines []string
 			seen := make(map[string]bool)
 			for _, finding := range publicReviewFindings(verdict) {
-				if text := s.reviewPauseText(finding); text != "" && !seen[text] {
+				if text := s.reviewPauseText(finding, false); text != "" && !seen[text] {
 					seen[text] = true
 					lines = append(lines, "- "+text)
 				}

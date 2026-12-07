@@ -969,6 +969,77 @@ func TestReviewPauseUnsafeBriefFallback(t *testing.T) {
 	}
 }
 
+func TestReviewPauseJSONEvidence(t *testing.T) {
+	const cause = "等待配额授权。"
+	const evidenceHeading = "\n\n## B. 技术证据附录\n"
+	const log = "```json\n" + `{"event":"quota-probe","decision":"denied","status":429}` + "\n```"
+	for _, tc := range []struct {
+		name, evidence, want string
+		legacy, unheaded     bool
+	}{
+		{name: "synthesized fenced log", evidence: log, want: log},
+		{name: "exact legacy log in explicit appendix", evidence: log, want: log, legacy: true},
+		{name: "exact legacy summary used as evidence", evidence: log, want: log, legacy: true, unheaded: true},
+		{name: "bare log", evidence: `{"event":"quota-probe"}`, want: `{"event":"quota-probe"}`},
+		{name: "fenced raw verdict", evidence: "```json\n" + `{"decision":"WAIT","summary":"raw-verdict"}` + "\n```"},
+		{name: "legacy serialized brief", evidence: `"{\"decisionBrief\":\"raw-verdict\"}"`, legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := ""
+			prompt := reviewWaitHeading + "\n \n" + cause + evidenceHeading + tc.evidence
+			if tc.legacy {
+				summary := evidenceHeading + tc.evidence
+				if tc.unheaded {
+					summary = tc.evidence
+				}
+				report = wireVerdict(t, map[string]any{
+					"decision": "WAIT", "decisionBrief": cause, "summary": summary,
+				})
+				prompt = reviewWaitPromptPrefix + cause
+			}
+			p := renderNeedsInput(t, report, prompt)
+			wire, fallback := renderCardWire(t, p), reviewFallbackWireText(t, p)
+			if got := p.AttentionCard.Appendix; got != tc.want {
+				t.Fatalf("appendix = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(wire, "collapsible_panel") != (tc.want != "") ||
+				strings.Contains(wire, "quota-probe") != (tc.want != "") ||
+				strings.Contains(wire, "raw-verdict") || strings.Contains(p.AttentionCard.Core, "quota-probe") ||
+				strings.Contains(fallback, "quota-probe") || strings.Contains(fallback, "raw-verdict") ||
+				!strings.Contains(fallback, cause) {
+				t.Fatal("review evidence was misplaced or leaked into the fallback")
+			}
+		})
+	}
+}
+
+func TestReviewPauseOmitsAppendixEqualToMain(t *testing.T) {
+	const cause = "等待配额授权。"
+	const duplicate = cause + "\n\n## B. 技术证据附录\n" + cause
+	const invalidBrief = `{"decisionBrief":"raw-verdict"}`
+	for _, tc := range []struct {
+		name, prompt, report string
+	}{
+		{"synthesized WAIT", reviewWaitHeading + "\n \n" + duplicate, ""},
+		{"synthesized round limit", reviewRoundLimitHeading + "\n \n" + duplicate, ""},
+		{"legacy WAIT summary fallback", reviewWaitPromptPrefix + invalidBrief, wireVerdict(t, map[string]any{
+			"decision": "WAIT", "decisionBrief": invalidBrief, "summary": duplicate,
+		})},
+		{"legacy round limit", reviewRoundLimitPromptPrefix + duplicate, wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "summary": duplicate,
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := renderNeedsInput(t, tc.report, tc.prompt)
+			wire := renderCardWire(t, p)
+			if p.AttentionCard.Appendix != "" || strings.Contains(wire, "collapsible_panel") ||
+				strings.Count(wire, cause) != 1 || strings.Count(p.Text, cause) != 1 {
+				t.Fatalf("expected one copy of the main text and no appendix, got card %+v and text %q", p.AttentionCard, p.Text)
+			}
+		})
+	}
+}
+
 func TestReviewPauseBoundedFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, fill string

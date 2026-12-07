@@ -238,6 +238,9 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			if core == "" {
 				core = "审查结论未提供可用的明细。"
 			}
+			if appendix == core {
+				appendix = ""
+			}
 			cardPhase, reviewPause = phase, true
 		} else {
 			prefix = needsInputIntro
