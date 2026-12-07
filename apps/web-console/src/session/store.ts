@@ -4,6 +4,7 @@ import {
   type AuthFailure,
   type AuthStatus,
   fetchAuthStatus,
+  type OpenedSession,
   postAuthLogin,
   postAuthLogout,
   postAuthPassword,
@@ -20,6 +21,7 @@ import {
   describeAmbiguousPasswordRejection,
   describeBootFailure,
   describePasswordChangePending,
+  describePasswordPendingRestore,
   describeSessionExpired,
   describeSetupFailure,
   describeSignInFailure,
@@ -35,6 +37,7 @@ import {
   passwordProblem,
   usernameProblem,
 } from '@/session/validation'
+import { readPasswordPendingRef, removePasswordPendingRef, writePasswordPendingRef } from './password-pending'
 
 /**
  * Cookie-auth session state machine for the console.
@@ -65,6 +68,9 @@ import {
  *   safe diagnoses.
  * - An uncertain password write keeps the session open and blocks further
  *   password writes until the operator confirms which password signs in.
+ *
+ * Persist the pending marker before dispatch so a same-session reload
+ * can recover an in-flight write. Protected expiry alone cannot settle it.
  */
 
 export type SessionPhase = 'boot' | 'setup' | 'anonymous' | 'ready'
@@ -116,6 +122,8 @@ export interface SessionState {
    * Set when a password write settled with an unknown outcome: the request
    * is never retried and `changePassword` is blocked until the user
    * reconciles which password signs in via `reconcilePasswordChange`.
+   * Restored as a generic message after a reload when the persisted
+   * sessionStorage marker matches the active session reference.
    */
   passwordChangePending: string | null
   /** Epoch ms after which a rate-limited sign-in may be retried manually; never auto-retried. */
@@ -139,7 +147,7 @@ export interface SessionState {
    * Resolve a pending uncertain password change once the user has confirmed
    * which password actually signs in: "new" completes the change with a
    * verified success notice, "previous" reopens the form with a clean notice.
-   * Pure state transition (no I/O, no retry); true only when a pending
+   * Local confirmation with no network request; true only when a pending
    * outcome was cleared for the ready session while no account write runs.
    */
   reconcilePasswordChange(result: 'new' | 'previous'): boolean
@@ -177,6 +185,11 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
   let probe: AbortController | undefined
   let probing = false
   let unsubscribeSnapshot: (() => void) | undefined
+  let activeRef: string | null = null
+
+  function clearPendingMarker(ref: string | null) {
+    if (ref !== null && readPasswordPendingRef() === ref) removePasswordPendingRef()
+  }
 
   function startProbe() {
     probe?.abort()
@@ -190,10 +203,14 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
   }
 
   const store = create<SessionState>()((set, get) => {
-    function openSession(id: number, user: WebUser) {
+    function openSession(id: number, user: WebUser, sessionRef: string | null) {
       if (id !== sequence) return
       stopWatchingSnapshot()
       probe?.abort()
+      activeRef = sessionRef
+      const storedRef = sessionRef !== null ? readPasswordPendingRef() : null
+      const restoredPending = storedRef !== null && storedRef === sessionRef ? describePasswordPendingRestore() : null
+      if (storedRef !== null && storedRef !== sessionRef) removePasswordPendingRef()
       // Drop everything cached from the anonymous era so no snapshot outlives
       // its credential; ready-phase queries refetch under the session cookie.
       cache.clear()
@@ -206,7 +223,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         loginBusy: false,
         accountBusy: null,
         accountNotice: null,
-        passwordChangePending: null,
+        passwordChangePending: restoredPending,
         retryAt: null,
         resync: null,
       })
@@ -215,6 +232,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
     function closeSession(notice: SessionNotice | null) {
       stopWatchingSnapshot()
       probe?.abort()
+      activeRef = null
       // The bump re-guards every late callback (recovery refetches, stream
       // events, query results) against the now-dead session.
       sequence = Math.max(sequence, get().sessionId) + 1
@@ -276,7 +294,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           return
         }
         if (status.authenticated && status.user !== null) {
-          openSession(id, status.user)
+          openSession(id, status.user, status.sessionRef)
           return
         }
         set({ phase: 'anonymous', user: null, bootError: null, loginBusy: false, retryAt: null })
@@ -302,9 +320,9 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         }
         const { id, signal } = startProbe()
         set({ loginBusy: true, notice: null, bootError: null, accountNotice: null, retryAt: null })
-        let user: WebUser
+        let opened: OpenedSession
         try {
-          user = await postAuthSetup(username, password, { fetchImpl, signal })
+          opened = await postAuthSetup(username, password, { fetchImpl, signal })
         } catch (cause: unknown) {
           if (id !== sequence) return false
           const failure = toAuthFailure(cause)
@@ -318,7 +336,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           return false
         }
         if (id !== sequence) return false
-        openSession(id, user)
+        openSession(id, opened.user, opened.sessionRef)
         return true
       },
 
@@ -339,9 +357,9 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         }
         const { id, signal } = startProbe()
         set({ loginBusy: true, notice: null, bootError: null, accountNotice: null, retryAt: null })
-        let user: WebUser
+        let opened: OpenedSession
         try {
-          user = await postAuthLogin(username, password, { fetchImpl, signal })
+          opened = await postAuthLogin(username, password, { fetchImpl, signal })
         } catch (cause: unknown) {
           if (id !== sequence) return false
           const failure = toAuthFailure(cause)
@@ -361,13 +379,14 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           return false
         }
         if (id !== sequence) return false
-        openSession(id, user)
+        openSession(id, opened.user, opened.sessionRef)
         return true
       },
 
       async logout() {
         const current = get()
         if (current.phase !== 'ready' || current.loginBusy || current.accountBusy !== null) return false
+        const ref = activeRef
         const { id, signal } = startProbe()
         set({ accountBusy: 'logout', accountNotice: null })
         try {
@@ -390,6 +409,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           return false
         }
         if (id !== sequence) return false
+        clearPendingMarker(ref)
         closeSession(null)
         return true
       },
@@ -409,6 +429,9 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           set({ accountNotice: { kind: 'error', message: describePasswordProblem(issue) } })
           return false
         }
+        // An abort or reload can leave the write committed.
+        const ref = activeRef
+        if (ref !== null) writePasswordPendingRef(ref)
         const { id, signal } = startProbe()
         set({ accountBusy: 'password', accountNotice: null })
         try {
@@ -416,8 +439,11 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         } catch (cause: unknown) {
           if (id !== sequence) return false
           const failure: AuthFailure = toAuthFailure(cause)
+          const uncertain = isUncertainWrite(toApiFailure(failure))
+          if (!uncertain) clearPendingMarker(ref)
           if (failure.kind === 'unauthorized' && failure.code === 'invalid_credentials') {
-            // Wrong current password: the session stays active and usable.
+            // Wrong current password: the daemon verified and refused while
+            // the session stays active and usable.
             set({
               accountBusy: null,
               accountNotice: { kind: 'error', message: describeWrongCurrentPassword(failure) },
@@ -448,6 +474,8 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
             }
             if (id !== sequence) return false
             if (status.user !== null && status.user.id === current.user?.id) {
+              // The same account may now be using a replacement cookie.
+              activeRef = status.sessionRef ?? activeRef
               set({
                 accountBusy: null,
                 accountNotice: { kind: 'error', message: describeAmbiguousPasswordRejection(failure) },
@@ -457,7 +485,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
             }
             return false
           }
-          if (isUncertainWrite(toApiFailure(failure))) {
+          if (uncertain) {
             const message = describePasswordChangePending(failure)
             set({
               accountBusy: null,
@@ -473,6 +501,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
           return false
         }
         if (id !== sequence) return false
+        clearPendingMarker(ref)
         set({ accountBusy: null, accountNotice: { kind: 'success', message: PASSWORD_UPDATED_MESSAGE } })
         return true
       },
@@ -482,6 +511,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         if (current.phase !== 'ready' || current.accountBusy !== null || current.passwordChangePending === null) {
           return false
         }
+        clearPendingMarker(activeRef)
         set({
           passwordChangePending: null,
           accountNotice: result === 'new' ? { kind: 'success', message: PASSWORD_CHANGE_CONFIRMED_MESSAGE } : null,

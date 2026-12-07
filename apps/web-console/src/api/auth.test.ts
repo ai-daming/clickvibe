@@ -16,6 +16,9 @@ import {
 
 const USER: WebUser = { id: 1, username: 'admin', role: 'admin' }
 
+/** Well-formed daemon session reference: raw base64url, exactly 22 chars. */
+const REF = 'a3F9x7Tk2pQ8zRvB1mWc0e'
+
 const PASSWORD = 'correct horse battery'
 const NEW_PASSWORD = 'replacement staple secret'
 
@@ -51,8 +54,8 @@ describe('auth wire client', () => {
     const { fetch, calls } = stubFetch(
       () => new Response(JSON.stringify(USER), { status: 201, headers: { 'content-type': 'application/json' } }),
     )
-    const user = await postAuthSetup('admin', PASSWORD, { fetchImpl: fetch })
-    expect(user).toEqual(USER)
+    const opened = await postAuthSetup('admin', PASSWORD, { fetchImpl: fetch })
+    expect(opened).toEqual({ user: USER, sessionRef: null })
     expect(calls).toHaveLength(1)
     expect(calls[0]?.path).toBe(AUTH_SETUP_PATH)
     expect(calls[0]?.init.method).toBe('POST')
@@ -62,6 +65,8 @@ describe('auth wire client', () => {
     // Cookie transport: no token header, JSON body, browser-managed session.
     expect(headers.get('Authorization')).toBeNull()
     expect(headers.get('Content-Type')).toBe('application/json')
+    // The session reference is response metadata only: never sent.
+    expect(headers.get('ClickVibe-Session-Ref')).toBeNull()
   })
 
   it('posts the exact password field names and resolves on 204', async () => {
@@ -79,18 +84,26 @@ describe('auth wire client', () => {
   })
 
   it('parses the auth status contract, including the anonymous user omission', async () => {
-    const ready = stubFetch(
-      () => new Response(JSON.stringify({ initialized: true, authenticated: true, user: USER }), { status: 200 }),
+    const ready = stubFetch(() =>
+      Response.json(
+        { initialized: true, authenticated: true, user: USER },
+        {
+          status: 200,
+          headers: { 'ClickVibe-Session-Ref': REF },
+        },
+      ),
     )
     await expect(fetchAuthStatus({ fetchImpl: ready.fetch })).resolves.toEqual({
       initialized: true,
       authenticated: true,
       user: USER,
+      sessionRef: REF,
     })
     expect(ready.calls[0]).toMatchObject({
       path: AUTH_STATUS_PATH,
       init: { method: 'GET', credentials: 'same-origin' },
     })
+    expect(new Headers(ready.calls[0]?.init.headers).get('ClickVibe-Session-Ref')).toBeNull()
 
     const anonymous = stubFetch(
       () => new Response(JSON.stringify({ initialized: true, authenticated: false }), { status: 200 }),
@@ -99,6 +112,7 @@ describe('auth wire client', () => {
       initialized: true,
       authenticated: false,
       user: null,
+      sessionRef: null,
     })
 
     const uninitialized = stubFetch(
@@ -108,6 +122,7 @@ describe('auth wire client', () => {
       initialized: false,
       authenticated: false,
       user: null,
+      sessionRef: null,
     })
   })
 
@@ -129,9 +144,16 @@ describe('auth wire client', () => {
     expect(failure.message).not.toContain('<html>')
   })
 
-  it('returns the public user on a successful 200 login', async () => {
-    const { fetch } = stubFetch(() => new Response(JSON.stringify(USER), { status: 200 }))
-    await expect(postAuthLogin('admin', PASSWORD, { fetchImpl: fetch })).resolves.toEqual(USER)
+  it('returns the public user and the session ref on a successful 200 login', async () => {
+    const { fetch, calls } = stubFetch(() =>
+      Response.json(USER, { status: 200, headers: { 'ClickVibe-Session-Ref': REF } }),
+    )
+    await expect(postAuthLogin('admin', PASSWORD, { fetchImpl: fetch })).resolves.toEqual({
+      user: USER,
+      sessionRef: REF,
+    })
+    const headers = new Headers(calls[0]?.init.headers)
+    expect(headers.get('ClickVibe-Session-Ref')).toBeNull()
   })
 
   it('maps login 401 invalid_credentials onto the unauthorized kind', async () => {
@@ -271,5 +293,31 @@ describe('auth wire client', () => {
     expect(failure.kind).toBe('malformed')
     if (failure.kind !== 'malformed') return expect.fail()
     expect(failure.message.length).toBeLessThanOrEqual(280)
+  })
+
+  it.each([
+    ['with padding', 'c3F9x7Tk2pQ8zRvB1mWc0=='],
+    ['with standard base64 characters', 'c3F9x7Tk2pQ8zRvB1mWc0eY/'],
+    ['shorter than 22 chars', 'a3F9x7Tk2pQ8zRvB1m'],
+    ['longer than 22 chars', 'a3F9x7Tk2pQ8zRvB1mWc0eYdA'],
+  ])('ignores a %s session-ref header', async (_kind, value) => {
+    const { fetch } = stubFetch(() => Response.json(USER, { status: 200, headers: { 'ClickVibe-Session-Ref': value } }))
+    await expect(postAuthLogin('admin', PASSWORD, { fetchImpl: fetch })).resolves.toEqual({
+      user: USER,
+      sessionRef: null,
+    })
+  })
+
+  it('drops the session-ref header when the status payload is malformed', async () => {
+    const { fetch } = stubFetch(() =>
+      Response.json(
+        { initialized: true, authenticated: true },
+        {
+          status: 200,
+          headers: { 'ClickVibe-Session-Ref': REF },
+        },
+      ),
+    )
+    expect((await failureOf(fetchAuthStatus({ fetchImpl: fetch }))).kind).toBe('malformed')
   })
 })

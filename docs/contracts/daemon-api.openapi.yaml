@@ -34,10 +34,11 @@ paths:
       security: []
       responses:
         '200':
-          description: 当前 Web 会话状态。会话滑动续期时重新设置 Cookie。
+          description: 当前 Web 会话状态。会话滑动续期时重新设置 Cookie。有效会话可附带 ClickVibe-Session-Ref。
           headers:
             Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
             Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
+            ClickVibe-Session-Ref: { $ref: '#/components/headers/ClickVibeSessionRef' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WebAuthStatus' }
@@ -699,6 +700,13 @@ components:
     WebSessionCookie:
       description: clickvibe_session，HttpOnly、SameSite=Lax、Path=/、HTTPS 时加 Secure。
       schema: { type: string }
+    ClickVibeSessionRef:
+      description: |
+        可选的 Web 会话引用，旧版 Daemon 可能省略。仅在有有效 Web 会话时返回，同一 Cookie 滑动续期期间
+        保持稳定，独立会话拥有不同的引用。128 位引用使用无填充的 base64url 编码，仅用于客户端本地
+        相等性比较，无认证权限。
+      required: false
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{22}$' }
     IdempotentReplay:
       description: 命中幂等键重放时返回 true
       schema: { type: string, const: 'true' }
@@ -759,6 +767,7 @@ components:
       headers:
         Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
         Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
+        ClickVibe-Session-Ref: { $ref: '#/components/headers/ClickVibeSessionRef' }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/WebUser' }

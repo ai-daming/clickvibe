@@ -15,6 +15,17 @@ import { type ApiFailure, knownStatusBodyFailure, networkFailure, parseDaemonErr
 export const NODE_INFO_PATH = '/api/v1/node/info'
 export const EVENTS_STREAM_PATH = '/api/v1/events/stream'
 
+export const SESSION_REF_HEADER = 'ClickVibe-Session-Ref'
+
+export function isSessionRef(value: string): boolean {
+  return /^[A-Za-z0-9_-]{22}$/.test(value)
+}
+
+function sessionRefHeader(headers: Headers): string | null {
+  const raw = headers.get(SESSION_REF_HEADER)
+  return raw !== null && isSessionRef(raw) ? raw : null
+}
+
 /**
  * One sensible overall budget for a node-info GET: response headers and body
  * share a single deadline, so a hung daemon or proxy surfaces as a bounded,
@@ -53,6 +64,8 @@ interface JsonResponse<T> {
   data: T
   etag: string | null
   status: number
+  /** Non-authorizing session reference from the response. */
+  sessionRef: string | null
 }
 
 /**
@@ -194,7 +207,12 @@ async function requestJson<T>({
     }
 
     if (noContent && response.status === 204) {
-      return { data: undefined as T, etag: response.headers.get('ETag'), status: response.status }
+      return {
+        data: undefined as T,
+        etag: response.headers.get('ETag'),
+        status: response.status,
+        sessionRef: sessionRefHeader(response.headers),
+      }
     }
     const bodyText = await readBody(response, secrets, deadline, signal)
     if (!response.ok) {
@@ -205,7 +223,12 @@ async function requestJson<T>({
       throw withRetryAfter(failure, response)
     }
     try {
-      return { data: JSON.parse(bodyText) as T, etag: response.headers.get('ETag'), status: response.status }
+      return {
+        data: JSON.parse(bodyText) as T,
+        etag: response.headers.get('ETag'),
+        status: response.status,
+        sessionRef: sessionRefHeader(response.headers),
+      }
     } catch {
       throw {
         kind: 'malformed',

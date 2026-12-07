@@ -18,6 +18,14 @@ export interface AuthStatus {
   initialized: boolean
   authenticated: boolean
   user: WebUser | null
+  /** Non-authorizing session reference from the authenticated response. */
+  sessionRef: string | null
+}
+
+/** A successful sign-in or setup: the public user plus optional ref metadata. */
+export interface OpenedSession {
+  user: WebUser
+  sessionRef: string | null
 }
 
 export type AuthFailure =
@@ -73,8 +81,8 @@ function parseUser(value: unknown, status: number): WebUser {
 
 /** The current web authentication state, based on the browser's cookie. */
 export async function fetchAuthStatus(options: AuthCallOptions = {}): Promise<AuthStatus> {
-  const { data, status } = await getJsonResponse<unknown>({ path: AUTH_STATUS_PATH, ...options }).catch((cause) =>
-    authFailure(cause, options),
+  const { data, status, sessionRef } = await getJsonResponse<unknown>({ path: AUTH_STATUS_PATH, ...options }).catch(
+    (cause) => authFailure(cause, options),
   )
   if (status !== 200 || typeof data !== 'object' || data === null) {
     return malformed(status, 'The daemon returned an unexpected session status.')
@@ -88,7 +96,12 @@ export async function fetchAuthStatus(options: AuthCallOptions = {}): Promise<Au
   ) {
     return malformed(status, 'The daemon returned an unexpected session status.')
   }
-  return { initialized, authenticated, user: authenticated ? parseUser(user, status) : null }
+  return {
+    initialized,
+    authenticated,
+    user: authenticated ? parseUser(user, status) : null,
+    sessionRef: authenticated ? sessionRef : null,
+  }
 }
 
 async function openSession(
@@ -97,8 +110,8 @@ async function openSession(
   username: string,
   password: string,
   options: AuthCallOptions,
-): Promise<WebUser> {
-  const { data, status } = await writeJson<unknown>({
+): Promise<OpenedSession> {
+  const { data, status, sessionRef } = await writeJson<unknown>({
     ...options,
     method: 'POST',
     path,
@@ -106,14 +119,22 @@ async function openSession(
     secrets: [password],
   }).catch((cause) => authFailure(cause, options))
   if (status !== expectedStatus) return malformed(status, 'The daemon returned an unexpected sign-in response.')
-  return parseUser(data, status)
+  return { user: parseUser(data, status), sessionRef }
 }
 
-export function postAuthSetup(username: string, password: string, options: AuthCallOptions = {}): Promise<WebUser> {
+export function postAuthSetup(
+  username: string,
+  password: string,
+  options: AuthCallOptions = {},
+): Promise<OpenedSession> {
   return openSession(AUTH_SETUP_PATH, 201, username, password, options)
 }
 
-export function postAuthLogin(username: string, password: string, options: AuthCallOptions = {}): Promise<WebUser> {
+export function postAuthLogin(
+  username: string,
+  password: string,
+  options: AuthCallOptions = {},
+): Promise<OpenedSession> {
   return openSession(AUTH_LOGIN_PATH, 200, username, password, options)
 }
 

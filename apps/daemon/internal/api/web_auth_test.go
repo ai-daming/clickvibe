@@ -469,3 +469,61 @@ func TestWebAuthStaleLoginVerifierAndDatabaseFailure(t *testing.T) {
 		checkAuthError(t, authHTTP(h, method, path, body, c, "Sec-Fetch-Site", "same-origin"), 500, "internal_error", "internal error")
 	}
 }
+
+func TestWebAuthSessionRefHeader(t *testing.T) {
+	db := openStore(t, 100)
+	now := time.Unix(1700000000, 0)
+	h := New(Options{Store: db, Now: func() time.Time { return now }})
+	var setupRef string
+	var setupCookie *http.Cookie
+	issued := make(map[string]bool)
+	for _, issue := range []struct {
+		endpoint string
+		status   int
+	}{
+		{"setup", 201}, {"login", 200}, {"login", 200},
+	} {
+		rec := authHTTP(h, "POST", issue.endpoint, authLoginBody, nil)
+		checkAuthBody(t, rec, issue.status, authPublicUser)
+		cookie := authSessionCookie(t, rec, false, now.Add(store.WebSessionTTL))
+		ref := rec.Header().Get("ClickVibe-Session-Ref")
+		raw, _ := base64.RawURLEncoding.DecodeString(cookie.Value)
+		digest := sha256.Sum256(raw)
+		projected := sha256.Sum256(append([]byte("clickvibe/daemon/web-session-ref/v1"), digest[:]...))
+		want := base64.RawURLEncoding.EncodeToString(projected[:16])
+		if ref != want || ref == cookie.Value || ref == base64.RawURLEncoding.EncodeToString(digest[:]) ||
+			ref == base64.RawURLEncoding.EncodeToString(digest[:16]) {
+			t.Fatalf("%s response did not return a distinct 128-bit session reference", issue.endpoint)
+		}
+
+		statusRec := authHTTP(h, "GET", "status", "", cookie)
+		if statusRec.Code != 200 || statusRec.Header().Get("ClickVibe-Session-Ref") != ref {
+			t.Fatalf("%s reference did not match authenticated status", issue.endpoint)
+		}
+		if issued[ref] {
+			t.Fatal("independent sign-ins share a session reference")
+		}
+		issued[ref] = true
+		if issue.endpoint == "setup" {
+			setupRef, setupCookie = ref, cookie
+		}
+	}
+
+	now = now.Add(25 * time.Hour)
+	renewal := authHTTP(h, "GET", "status", "", setupCookie)
+	renewed := authSessionCookie(t, renewal, false, now.Add(store.WebSessionTTL))
+	if renewal.Code != 200 || renewed.Value != setupCookie.Value || renewal.Header().Get("ClickVibe-Session-Ref") != setupRef {
+		t.Fatal("sliding renewal changed the session reference or cookie")
+	}
+
+	anonymous := authHTTP(h, "GET", "status", "", nil, "ClickVibe-Session-Ref", setupRef)
+	checkAuthBody(t, anonymous, 200, `{"initialized":true,"authenticated":false}`)
+	if anonymous.Header().Get("ClickVibe-Session-Ref") != "" {
+		t.Fatal("unauthenticated status emitted a session reference")
+	}
+	badLogin := authHTTP(h, "POST", "login", authWrongBody, nil)
+	checkAuthError(t, badLogin, 401, "invalid_credentials", "invalid credentials")
+	if badLogin.Header().Get("ClickVibe-Session-Ref") != "" {
+		t.Fatal("rejected login emitted a session reference")
+	}
+}

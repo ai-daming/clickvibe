@@ -24,6 +24,13 @@ sign in with the daemon account. The console checks session status on boot. The 
 session cookie to protected API requests and the fetch-based event stream. Signing out revokes the current session and
 clears cached cockpit data. If a protected request reports an expired session, sign in again.
 
+Keep the optional `ClickVibe-Session-Ref` response header when proxying the daemon. Authenticated status and successful
+setup and sign-in responses use it to identify the same cookie session through reload or renewal. Before sending a
+password change, the console saves the reference as a pending marker in that tab's `sessionStorage`. If the outcome
+is uncertain, reopen Change password to see the verification actions. Verify which password signs in using a private
+window or separate browser profile, then confirm the result in the original session. The console uses an in-memory
+guard when an older daemon omits the header or browser storage is unavailable.
+
 During migration from a former console build, clear site data for the console origin to remove the legacy local storage
 entry. This also signs out the browser and resets its theme preference. The current console uses local storage for the
 theme preference. Rotate any machine credential previously saved by the former build and update its machine clients.
@@ -45,7 +52,7 @@ for scenario in apps/web-console/qa/*.scenario.json; do
 done
 ```
 
-- **Auth** checks first-run setup and direct cockpit entry, logout and reload, invalid credentials and a manual retry after a rate limit, password change, and expired-session handling. It verifies HttpOnly cookie transport on actual API and SSE requests, including a live update and cursor resume. The fixture uses synthetic accounts and records only safe auth metadata.
+- **Auth** checks first-run setup and direct cockpit entry, logout and reload, invalid credentials and a manual retry after a rate limit, password change, and expired-session handling. It verifies HttpOnly cookie transport on actual API and SSE requests, including a live update and cursor resume. After an applied password change loses its acknowledgement, Auth reloads the same iframe, checks the recovered verification actions, and confirms the ledger contains exactly one password POST before isolated sign-in and operator confirmation. The fixture uses synthetic accounts and records only safe auth metadata.
 - **Shell** checks authenticated GET requests for the node, tasks, stats, and repository configuration, plus stream state, layout at 360px, 390px and 1280px, keyboard focus and navigation, direct loads, cookie-backed reloads, and logout.
 - **Failures** injects expected responses at the fetch boundary to verify safe auth diagnostics, stream expiry, reconnect timing and exact int64 cursor replay. The staged recovery case keeps a stale node visible through three redacted snapshot failures and verifies the next automatic read refreshes it in place while the stream remains Live.
 

@@ -1,7 +1,9 @@
 import { QueryClient } from '@tanstack/react-query'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_PASSWORD_PATH, AUTH_SETUP_PATH, AUTH_STATUS_PATH } from '@/api/auth'
 import { NODE_INFO_KEY } from '@/api/node'
+import { SESSION_REF_HEADER } from '@/lib/http'
+import { PASSWORD_PENDING_STORAGE_KEY } from './password-pending'
 import { createSessionStore } from './store'
 
 const USER = { id: 1, username: 'admin', role: 'admin' }
@@ -504,5 +506,294 @@ describe('resync recovery', () => {
     expect(f.state().beginResync(sessionId)).toBe(false)
     f.state().failResync('Late failure', sessionId)
     expect(f.state().resync).toBeNull()
+  })
+})
+
+describe('session-ref pending marker (F2)', () => {
+  const R1 = 'a3F9x7Tk2pQ8zRvB1mWc0e'
+  const R2 = 'zY9xWvUtSrQpOnMlKjIh8g'
+
+  function withRef(body: unknown, status: number, ref: string | null) {
+    const headers = ref === null ? undefined : { [SESSION_REF_HEADER]: ref }
+    return Response.json(body, { status, ...(headers && { headers }) })
+  }
+
+  function refFixture(options: { throwOnSetItem?: boolean } = {}) {
+    const fetchImpl = vi.fn<typeof fetch>()
+    const cache = new QueryClient()
+    const data = new Map<string, string>()
+    const storage: Storage = {
+      get length() {
+        return data.size
+      },
+      key: (index: number) => [...data.keys()][index] ?? null,
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (options.throwOnSetItem === true) throw new DOMException('storage denied', 'SecurityError')
+        data.set(key, value)
+      },
+      removeItem: (key: string) => void data.delete(key),
+      clear: () => void data.clear(),
+    }
+    vi.stubGlobal('sessionStorage', storage)
+    const store = createSessionStore({ fetchImpl, cache })
+    return {
+      store,
+      state: store.getState,
+      fetchImpl,
+      cache,
+      data,
+      marker: () => data.get(PASSWORD_PENDING_STORAGE_KEY) ?? null,
+      paths: () => fetchImpl.mock.calls.map(([path]) => path),
+      headers: () => fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers)),
+      async boot(status: typeof SETUP | typeof READY, ref: string | null = null) {
+        fetchImpl.mockResolvedValueOnce(withRef(status, 200, ref))
+        await store.getState().bootstrap()
+      },
+      /** A fresh page load against the same tab storage and fetch history. */
+      reload() {
+        const next = createSessionStore({ fetchImpl, cache })
+        return { state: next.getState }
+      },
+    }
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('never sends the session ref on any request', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(true)
+    f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect(await f.state().logout()).toBe(true)
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_LOGOUT_PATH])
+    for (const requestHeaders of f.headers()) expect(requestHeaders.get(SESSION_REF_HEADER)).toBeNull()
+    // A definitive success leaves no marker behind.
+    expect(f.marker()).toBeNull()
+  })
+
+  it('restores the generic pending marker when a reload boots with the same in-flight ref', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    let finish!: (response: Response) => void
+    f.fetchImpl.mockImplementationOnce(() => {
+      expect(f.marker()).toBe(R1)
+      return new Promise<Response>((resolve) => {
+        finish = resolve
+      })
+    })
+    const writing = f.state().changePassword(PASSWORD, NEXT)
+    expect(f.state().accountBusy).toBe('password')
+    // The marker is persisted synchronously before the single POST.
+    expect(f.marker()).toBe(R1)
+
+    // A fresh page (same tab storage) boots and finds the matching marker.
+    const reloaded = f.reload()
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R1))
+    await reloaded.state().bootstrap()
+    expect(reloaded.state().phase).toBe('ready')
+    const restored = reloaded.state().passwordChangePending
+    expect(restored).toContain('pending confirmation')
+    expect(restored).not.toContain(PASSWORD.trim())
+    expect(restored).not.toContain(NEXT)
+    // The restored pending blocks another password POST in the new page.
+    const before = f.paths().length
+    expect(await reloaded.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.paths().length).toBe(before)
+
+    f.state().expire()
+    finish(new Response(null, { status: 204 }))
+    expect(await writing).toBe(false)
+    expect(f.marker()).toBe(R1)
+    expect(reloaded.state().passwordChangePending).toBe(restored)
+  })
+
+  it('restores a lost-ack pending after reload and blocks another POST until reconciliation', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    let daemonPassword = PASSWORD
+    f.fetchImpl.mockImplementationOnce(async (_path, options) => {
+      const { current_password, new_password } = JSON.parse(String(options?.body))
+      expect(current_password).toBe(daemonPassword)
+      daemonPassword = new_password
+      throw new TypeError('acknowledgement lost')
+    })
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(daemonPassword).toBe(NEXT)
+    expect(f.state().passwordChangePending).toContain('acknowledgement lost')
+    expect(f.marker()).toBe(R1)
+
+    const reloaded = f.reload()
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R1))
+    await reloaded.state().bootstrap()
+    expect(reloaded.state().passwordChangePending).toContain('pending confirmation')
+    const before = f.paths().length
+    expect(await reloaded.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.paths().length).toBe(before)
+    // Reconciliation is the only exit, and it clears the persisted marker.
+    expect(reloaded.state().reconcilePasswordChange('new')).toBe(true)
+    expect(f.marker()).toBeNull()
+    expect(reloaded.state().passwordChangePending).toBeNull()
+    expect(reloaded.state().accountNotice).toMatchObject({ kind: 'success' })
+  })
+
+  it('adopts a replacement ref observed by a same-account ambiguous 401 probe', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
+    f.fetchImpl.mockResolvedValueOnce(serverError(401, ' gateway ', 'Truncated daemon error'))
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R2))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    // F1 unchanged: the same account keeps the ready session and its cache.
+    expect(f.state()).toMatchObject({ phase: 'ready', user: USER, accountBusy: null })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('snapshot')
+    expect(f.state().accountNotice?.message).toContain('unclear HTTP 401')
+
+    // The adopted ref governs the next write's persisted marker.
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('acknowledgement lost'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.marker()).toBe(R2)
+
+    // A page that only knows the older ref cannot inherit the new marker.
+    const reloaded = f.reload()
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R1))
+    await reloaded.state().bootstrap()
+    expect(reloaded.state().passwordChangePending).toBeNull()
+    expect(f.marker()).toBeNull()
+  })
+
+  it('clears the persisted marker on an ambiguous 401 while keeping F1 behavior', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
+    // The marker persisted before the POST is definitive: an unreadable-body
+    // 401 never applied the write, and the status probe only classifies the
+    // session.
+    f.fetchImpl.mockResolvedValueOnce(new Response('<html>gateway</html>', { status: 401 }))
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R1))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.marker()).toBeNull()
+    // F1 unchanged: the same account keeps the ready session, cache and
+    // ambiguous-rejection notice; the marker can no longer be restored.
+    expect(f.state()).toMatchObject({ phase: 'ready', user: USER, accountBusy: null, passwordChangePending: null })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('snapshot')
+    expect(f.state().accountNotice?.message).toContain('unclear HTTP 401')
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_STATUS_PATH])
+    const reloaded = f.reload()
+    f.fetchImpl.mockResolvedValueOnce(withRef(READY, 200, R1))
+    await reloaded.state().bootstrap()
+    expect(reloaded.state().passwordChangePending).toBeNull()
+  })
+
+  it.each([
+    ['definitive success', () => new Response(null, { status: 204 }), true, 'ready'],
+    ['wrong current password', () => serverError(401, 'invalid_credentials', 'bad current password'), false, 'ready'],
+    ['terminal session 401', () => serverError(401, 'unauthorized', 'session unknown'), false, 'anonymous'],
+    ['definitive rejection', () => serverError(403, 'csrf_rejected', 'cross-site write'), false, 'ready'],
+  ] as const)('clears the persisted marker on a %s', async (_kind, respond, changed, phase) => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.fetchImpl.mockResolvedValueOnce(respond())
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(changed)
+    expect(f.state().phase).toBe(phase)
+    expect(f.marker()).toBeNull()
+    expect(f.state().passwordChangePending).toBeNull()
+  })
+
+  it('clears the persisted marker when the operator reconciles as previous', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('connection reset'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.marker()).toBe(R1)
+    expect(f.state().reconcilePasswordChange('previous')).toBe(true)
+    expect(f.marker()).toBeNull()
+    expect(f.state().passwordChangePending).toBeNull()
+  })
+
+  it('clears the persisted marker on a successful sign-out', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('acknowledgement lost'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.marker()).toBe(R1)
+    f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect(await f.state().logout()).toBe(true)
+    expect(f.state().phase).toBe('anonymous')
+    expect(f.marker()).toBeNull()
+  })
+
+  it('leaves a matching marker on a protected expiry and never lets a new ref inherit it', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('acknowledgement lost'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    f.state().expire()
+    // The expiry resets the session, but the write may have committed: the
+    // matching marker stays persisted for the operator to reconcile later.
+    expect(f.state()).toMatchObject({ phase: 'anonymous', passwordChangePending: null })
+    expect(f.marker()).toBe(R1)
+    // The next sign-in mints a new ref: it cannot inherit the old marker.
+    f.fetchImpl.mockResolvedValueOnce(withRef(USER, 200, R2))
+    expect(await f.state().login('admin', PASSWORD)).toBe(true)
+    expect(f.state()).toMatchObject({ phase: 'ready', user: USER, passwordChangePending: null })
+    expect(f.marker()).toBeNull()
+    f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect(await f.state().changePassword(NEXT, PASSWORD)).toBe(true)
+    expect(f.marker()).toBeNull()
+  })
+
+  it('degrades to in-memory behavior when sessionStorage refuses the marker write', async () => {
+    const f = refFixture({ throwOnSetItem: true })
+    await f.boot(READY, R1)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('acknowledgement lost'))
+    // The failed marker write never surfaces; the pending still blocks writes.
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.state().passwordChangePending).toContain('acknowledgement lost')
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.state().reconcilePasswordChange('new')).toBe(true)
+    expect(f.state().passwordChangePending).toBeNull()
+  })
+
+  it('keeps storage untouched when the daemon omits the session ref', async () => {
+    const f = refFixture()
+    f.data.set(PASSWORD_PENDING_STORAGE_KEY, R1)
+    await f.boot(READY)
+    // No ref header: plain in-memory behavior — no restore, no storage write.
+    expect(f.state().phase).toBe('ready')
+    expect(f.state().passwordChangePending).toBeNull()
+    expect(f.marker()).toBe(R1)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('acknowledgement lost'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.state().passwordChangePending).toContain('acknowledgement lost')
+    expect(f.marker()).toBe(R1)
+  })
+
+  it('ignores a late write outcome from a dead page era without mutating the new marker', async () => {
+    const f = refFixture()
+    await f.boot(READY, R1)
+    let finish!: (response: Response) => void
+    f.fetchImpl.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finish = resolve
+      }),
+    )
+    const writing = f.state().changePassword(PASSWORD, NEXT)
+    expect(f.marker()).toBe(R1)
+    f.state().expire()
+    f.fetchImpl.mockResolvedValueOnce(withRef(USER, 200, R2))
+    expect(await f.state().login('admin', PASSWORD)).toBe(true)
+    // The new session ref removed the old marker on open.
+    expect(f.marker()).toBeNull()
+    f.cache.setQueryData(NODE_INFO_KEY, 'new snapshot')
+    finish(new Response(null, { status: 204 }))
+    expect(await writing).toBe(false)
+    // The stale callback changed nothing: no success, no marker write.
+    expect(f.state()).toMatchObject({ phase: 'ready', user: USER, accountBusy: null, passwordChangePending: null })
+    expect(f.marker()).toBeNull()
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('new snapshot')
   })
 })

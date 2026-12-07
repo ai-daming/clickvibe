@@ -383,22 +383,62 @@ async function run() {
     await account('change-password')
     await waitFor('pending outcome after reopening', () => q('password-change-pending'))
     check(!q('current-password') && !q('change-password-submit'), 'Reopening exposed a password form')
+
+    await api('/qa/emit?kind=drop')
+    const stale = doc()
+    frame.contentWindow.location.reload()
+    await waitFor('fresh live cockpit after reload', () => doc() !== stale && live())
+    await account('change-password')
+    await waitFor('recovered pending outcome', () => q('password-change-pending'))
+    const recovered = text('password-change-pending')
+    check(
+      recovered.includes('Password change outcome pending confirmation.') &&
+        !recovered.includes('lost the password change acknowledgement') &&
+        !/retry/i.test(recovered),
+      'Recovered pending feedback was not generic or kept the original cause',
+    )
+    const dialog = q('change-password-dialog')?.textContent ?? ''
+    check(
+      dialog.includes('Keep this session open') && dialog.includes('private window'),
+      'Recovered pending dialog lost the private-window instructions',
+    )
+    check(
+      q('password-change-confirm-new') && q('password-change-confirm-previous'),
+      'Recovered pending dialog lost a confirmation control',
+    )
+    check(
+      !q('current-password') && !q('new-password') && !q('confirm-new-password') && !q('change-password-submit'),
+      'Recovered pending dialog exposed fields or a submit control',
+    )
+
     const attempts = (await api('/qa/auth-requests')).requests.slice(before)
     check(
-      attempts.length === 1 &&
+      attempts.length === 2 &&
         attempts[0].path === '/api/v1/auth/password' &&
         attempts[0].method === 'POST' &&
         attempts[0].status === 503 &&
         attempts[0].applied &&
         attempts[0].sessionValid &&
         !attempts[0].authorizationPresent,
-      'Expected one applied write and no automatic verification request',
+      'Expected exactly one applied password write and no retry across the reload',
+    )
+    const boot = attempts[1]
+    check(
+      boot.path === '/api/v1/auth/status' &&
+        boot.method === 'GET' &&
+        boot.sessionPresent &&
+        boot.sessionValid &&
+        !boot.authorizationPresent,
+      'Reload did not re-authenticate the same session from its stable cookie',
     )
     await verifyPasswordInIsolatedContext()
     check((await status()).authenticated, 'Isolated verification displaced the current session')
     const verified = (await api('/qa/auth-requests')).requests.length
     click('password-change-confirm-new')
-    await waitFor('confirmed password outcome', () => !q('change-password-dialog') && live())
+    await waitFor(
+      'confirmed password outcome',
+      () => !q('change-password-dialog') && live() && text('account-notice').includes('new password confirmed'),
+    )
     check(
       (await api('/qa/auth-requests')).requests.length === verified,
       'Operator confirmation sent an auth request from the active session',

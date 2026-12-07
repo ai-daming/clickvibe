@@ -289,3 +289,7 @@ export function describePasswordChangePending(failure: AuthFailure): string {
     'Verify which password works before making another change.',
   )
 }
+
+export function describePasswordPendingRestore(): string {
+  return 'Password change outcome pending confirmation. Verify which password works before making another change.'
+}

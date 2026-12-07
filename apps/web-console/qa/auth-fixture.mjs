@@ -18,7 +18,7 @@
 //
 // The session cookie is clickvibe_session, HttpOnly, SameSite=Lax, Path=/, without
 // Secure because the loopback fixture serves plain HTTP.
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { FIXTURE_PASSWORD, FIXTURE_USERNAME } from './auth-helpers.mjs'
 
 export const SESSION_COOKIE = 'clickvibe_session'
@@ -131,7 +131,7 @@ async function readAuthFields(req, first, second) {
 export function createAuthFixture({ blank = false, sendJSON }) {
   /** Safe audit ledger: method/path/status + booleans only, never secret values. */
   const requests = []
-  /** value → { expiresAt } for active sessions; values are 43-char base64url. */
+  /** value → { expiresAt, sessionRef } for active sessions; values are 43-char base64url. */
   const sessions = new Map()
   /** null until setup; { username, password } afterwards. Never logged. */
   let account = blank ? null : { username: FIXTURE_USERNAME, password: FIXTURE_PASSWORD }
@@ -155,6 +155,7 @@ export function createAuthFixture({ blank = false, sendJSON }) {
     return {
       value: matches.length === 1 ? matches[0] : null,
       present: matches.length > 0,
+      sessionRef: entry?.sessionRef,
       valid: entry !== undefined && entry.expiresAt > Date.now(),
     }
   }
@@ -194,8 +195,17 @@ export function createAuthFixture({ blank = false, sendJSON }) {
   }
 
   function createSession(res) {
-    const value = randomBytes(32).toString('base64url')
-    sessions.set(value, { expiresAt: Date.now() + SESSION_TTL_MS })
+    const raw = randomBytes(32)
+    const value = raw.toString('base64url')
+    const digest = createHash('sha256').update(raw).digest()
+    const sessionRef = createHash('sha256')
+      .update('clickvibe/daemon/web-session-ref/v1')
+      .update(digest)
+      .digest()
+      .subarray(0, 16)
+      .toString('base64url')
+    sessions.set(value, { expiresAt: Date.now() + SESSION_TTL_MS, sessionRef })
+    res.setHeader('ClickVibe-Session-Ref', sessionRef)
     res.setHeader('Set-Cookie', sessionCookieHeader(value, Math.floor(SESSION_TTL_MS / 1000)))
   }
 
@@ -212,9 +222,13 @@ export function createAuthFixture({ blank = false, sendJSON }) {
   }
 
   function handleStatus(req, res, pathname) {
-    const user = sessionOf(req).valid ? userOf() : null
+    const session = sessionOf(req)
+    const user = session.valid ? userOf() : null
     const body = { initialized: account !== null, authenticated: user !== null }
-    if (user !== null) body.user = user
+    if (user !== null) {
+      body.user = user
+      res.setHeader('ClickVibe-Session-Ref', session.sessionRef)
+    }
     record(req, pathname, 200, { bodyValid: true })
     sendJSON(res, 200, body)
   }
