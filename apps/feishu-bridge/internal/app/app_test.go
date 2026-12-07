@@ -40,6 +40,7 @@ func testLogger() *slog.Logger {
 type feishuFake struct {
 	mu            sync.Mutex
 	replies       []string // target message ids of /reply calls
+	textReplies   []string // serialized plain-text /reply content
 	reacts        [][2]string
 	creates       int
 	cards         []testCardWrite
@@ -101,6 +102,8 @@ func (f *feishuFake) handler() http.Handler {
 				if len(f.replies) > 1 {
 					messageID = fmt.Sprintf("om_sent_reply_%d", len(f.replies))
 				}
+			} else if body.Type == "text" {
+				f.textReplies = append(f.textReplies, body.Content)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"message_id":%q,"root_id":"om_root","thread_id":"om_thread"}}`, messageID)
@@ -805,7 +808,7 @@ func (d *daemonFake) sendTaskUpdated(t *testing.T, id string, task any) {
 }
 
 // scriptAgent is the fake intake.Agent. It decides supplement ONLY before
-// an explicit requester confirmation ("可以了") appears in the turns; the
+// an explicit requester confirmation appears in the turns; the
 // confirmation turn then anchors the complete decision.
 type scriptAgent struct {
 	mu          sync.Mutex
@@ -822,7 +825,8 @@ func (s *scriptAgent) supplementCount() int {
 func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Result, error) {
 	decision := ""
 	for _, turn := range req.Turns {
-		if turn.SenderOpenID == testRequester && strings.TrimSpace(turn.Text) == "可以了" {
+		if turn.SenderOpenID == testRequester && !turn.Handled &&
+			(strings.TrimSpace(turn.Text) == "确认建单" || strings.HasPrefix(turn.Text, "请新建 Issue：")) {
 			decision = turn.MessageID
 		}
 	}
@@ -831,8 +835,9 @@ func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Re
 		s.supplements++
 		s.mu.Unlock()
 		return intake.Result{
-			Intent: intake.IntentSupplement,
-			Reply:  "已记录，正在做只读代码预研；需求说完请回复“可以了”。",
+			Intent:           intake.IntentSupplement,
+			Reply:            "请核对本次需求。",
+			ScopeRestatement: "为当前页面加一个导出按钮。",
 		}, nil
 	}
 	s.mu.Lock()
@@ -1076,6 +1081,17 @@ func TestIntakeReceiptReactsOnceToEachAddressedMessage(t *testing.T) {
 	if len(got) != 2 || got[0] != [2]string{first.MessageID, "OK"} || got[1] != [2]string{follow.MessageID, "OK"} {
 		t.Fatalf("acknowledgements = %v", got)
 	}
+	targets := h.feishu.replyTargets()
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	var opening struct {
+		Text string `json:"text"`
+	}
+	if len(targets) != 1 || targets[0] != first.MessageID || len(h.feishu.textReplies) != 1 ||
+		json.Unmarshal([]byte(h.feishu.textReplies[0]), &opening) != nil ||
+		opening.Text != "收到！欢迎用文字、截图或文件补充需求。补充完毕后，需求提出人可以告诉我创建 Issue。" {
+		t.Fatalf("opening acknowledgement delivery = %v, text=%q", targets, opening.Text)
+	}
 }
 
 func TestGoldenJourneyIntakeToApproval(t *testing.T) {
@@ -1117,14 +1133,21 @@ func TestGoldenJourneyIntakeToApproval(t *testing.T) {
 	// Deliver the pre-confirmation bot reply (notice) now; step 5 still
 	// asserts every reply stays on the original message.
 	waitFor(t, "pre-confirmation notice outbox row", func() bool {
-		return len(h.pendingOutboxKeys(t, ctx)) >= 1
+		for key := range h.pendingOutboxKeys(t, ctx) {
+			if strings.HasSuffix(key, ":scope:om_msg1") {
+				return true
+			}
+		}
+		return false
 	})
 	h.pollOutbox(t, ctx)
+	// Feishu sends timestamps with millisecond precision.
+	time.Sleep(2 * time.Millisecond)
 
 	// 3. Separate explicit requester confirmation in the SAME thread.
-	confirm := baseMessage("ev2", "om_msg2", testRequester, now)
+	confirm := baseMessage("ev2", "om_msg2", testRequester, time.Now())
 	confirm.RootID = "om_msg1"
-	confirm.Text = "可以了"
+	confirm.Text = "确认建单"
 	h.admit(t, ctx, confirm)
 	h.pollInbound(t, ctx)
 
