@@ -429,6 +429,35 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/tasks/{id}/approval-paths/{revision}:
+    get:
+      tags: [tasks]
+      summary: 获取指定合并审批的受保护路径证据
+      operationId: getTaskApprovalPaths
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: revision
+          in: path
+          required: true
+          description: 审批记录的 revision，支持仍开放或已结束的审批。
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: start
+          in: query
+          required: false
+          description: 从 1 开始的路径序号。提供时返回最多 20 条，不拆分文件名。省略时返回完整列表。
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 该审批保存的脱敏路径与匹配总数
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalPaths'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
   /api/v1/tasks/{id}/actors:
     get:
       tags: [tasks]
@@ -1142,6 +1171,9 @@ components:
         kind: { type: string, enum: [needs_input, ready_to_merge, reconcile_required] }
         revision: { type: integer, format: int64 }
         prompt_text: { type: string }
+        protected_paths:
+          $ref: '#/components/schemas/ApprovalPaths'
+          description: 任务详情中的受保护路径预览。路径条数可能少于匹配总数。
         status: { type: string, enum: [open, resolved] }
         resolved_by_channel: { type: string }
         response_text: { type: string }
@@ -1150,6 +1182,19 @@ components:
           additionalProperties: { type: string }
         created_at: { type: string, format: date-time }
         resolved_at: { type: string, format: date-time }
+
+    ApprovalPaths:
+      type: object
+      required: [paths, total]
+      properties:
+        paths:
+          type: array
+          items: { type: string }
+          description: 脱敏后的完整列表、分页结果或预览。预览放不下第一条路径时为空数组。
+        total:
+          type: integer
+          minimum: 1
+          description: 指定审批中的匹配路径总数。
 
     ReplyInput:
       type: object
