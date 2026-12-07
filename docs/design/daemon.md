@@ -311,10 +311,19 @@ stateDiagram-v2
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
 
 ### 8.2 Control HTTP API & SSE 契约
-契约维护在 [docs/contracts/daemon-api.openapi.yaml](../contracts/daemon-api.openapi.yaml)。全部端点要求 Bearer Token 鉴权、默认监听 `127.0.0.1:7857`、写端点支持 `Idempotency-Key`：
+默认监听 `127.0.0.1:7857`。控制端点（含 SSE）接受机器 `Authorization: Bearer <CLICKVIBE_DAEMON_TOKEN>` 或 Web 会话 Cookie。显式 Bearer 优先，凭据无效时继续返回 `401 unauthorized` 和 `WWW-Authenticate: Bearer`。有效的机器凭据直接通过鉴权。控制写端点支持 `Idempotency-Key`。契约见 [OpenAPI](../contracts/daemon-api.openapi.yaml)。
+
+Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: same-origin` 或合法且匹配的 `Origin`。协议取自 TLS 或 `X-Forwarded-Proto: https`，主机取自请求的 Host，比较时忽略大小写并统一默认端口。任一头明确跨源或格式无效即返回 `403 csrf_rejected`。初始化和登录仅接收 `application/json`，两个来源头都缺失时允许非浏览器客户端调用。
+
+`clickvibe_session` 设置 `HttpOnly`、`SameSite=Lax` 和 `Path=/`。TLS 或大小写不敏感的 `X-Forwarded-Proto: https` 启用 `Secure`。随机会话凭据为 32 字节，数据库持久保存其 SHA-256 摘要。会话有效期为 30 天，距上次刷新超过 24 小时后，在通过适用的 CSRF 检查后续期。认证端点设有 `Cache-Control: no-store`，错误使用脱敏 JSON。无效、过期、注销或已禁用账号的会话无法访问受保护端点。
 
 | 分组 | 端点 | 说明 |
 |---|---|---|
+| **Web 认证** | `GET /api/v1/auth/status` | 无需凭据，返回 `initialized`、`authenticated`，有效 Cookie 会话附带公开的 `user`（`id`、`username`、`role`）。 |
+| | `POST /api/v1/auth/setup` | 以 `{username,password}` 初始化首个管理员及会话，无需令牌。返回 `201` 和公开用户对象，重复初始化返回 `409 already_initialized`。 |
+| | `POST /api/v1/auth/login` | 接收同样的 JSON，返回 `200` 和公开用户对象。不存在、已禁用或密码错误统一返回 `401 invalid_credentials`。按连接远端 IP 计数，连续失败 10 次后冷却一分钟，返回 `429 rate_limited` 和 `Retry-After`。登录成功重置该 IP 的连续失败计数。 |
+| | `POST /api/v1/auth/logout` | 需要有效 Cookie 和同源证据。撤销当前会话，清除 Cookie，返回 `204`。 |
+| | `POST /api/v1/auth/password` | 需要有效 Cookie 和同源证据。接收 `{current_password,new_password}`，更新密码并原子撤销其他会话，保留当前会话，返回 `204`。 |
 | **节点状态** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、Drain 状态、活跃执行数、托管 Repo、可用后端探测 |
 | **节点容量** | `PUT /api/v1/node/config` | 设置运行中的 `max_concurrent_tasks` 并持久化。调低容量后，已开始的任务继续执行 |
 | **节点排空** | `POST /api/v1/node/drain`、`POST /api/v1/node/undrain` | 开始或结束排空。默认 `stage`，也可用 `{"mode":"task"}` |
