@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reviewwait"
 )
 
 // errDrainYield marks a stage-drain yield taken at a safe CI polling
@@ -304,6 +305,67 @@ const (
 // reviewAttentionFallback keeps the needs_input prompt informative when the
 // verdict carries no usable detail.
 const reviewAttentionFallback = "审查结论未提供可用的明细内容，请回复本轮审查的处理决定。"
+
+const reviewWaitReplyGuide = "请在原讨论中回复处理结果，或补充审查所需的决定或证据。"
+
+var (
+	// The Feishu bridge receives these prompts too. Its needs_input handler
+	// accepts a reply and rejects these control commands.
+	reviewPauseCommand    = regexp.MustCompile(`(?i)(^|[^a-z0-9_/.-])/(?:approve|merge|resume|steer|cancel|resolve[-_]unmerged|retry[-_]merge)($|[^a-z0-9_/-])`)
+	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
+	reviewVerdictObject   = regexp.MustCompile(`(?i)\{\s*\\*"(?:decision|baseline|breakerState|scopeAudit|decisionBrief|structuredFindings)\\*"\s*:`)
+	reviewJSONArray       = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|\\+"|true\b|false\b|null\b)`)
+)
+
+// A WAIT main section is prose. Match the bridge's JSON shape checks before
+// bounding, including truncated and string-encoded JSON.
+func malformedReviewProse(text string) bool {
+	line, rest, _ := strings.Cut(text, "\n")
+	body := text
+	if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
+		if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+			return true
+		}
+		body = rest
+	}
+	body = strings.TrimLeft(body, "\"\\`~ \t\r\n\uFEFF")
+	if header, rest, ok := strings.Cut(body, "\n"); ok && strings.EqualFold(strings.TrimSpace(header), "json") {
+		body = strings.TrimSpace(rest)
+	}
+	// Markdown links may have labels that start with a JSON scalar.
+	jsonArray := reviewJSONArray.MatchString(body) && !strings.Contains(line, "](")
+	return strings.HasPrefix(body, "{") || jsonArray || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
+}
+
+// Use the normal attention sanitizer before inspecting text that will be
+// displayed. Keep the original verdict for the durable review report.
+func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string, commandFiltered bool) {
+	normalized := attentionComparison(brief)
+	main, evidence = splitReviewAppendix(sanitized)
+	switch {
+	case normalized == "":
+		return "", "", "审查未提供供人工处理的简报。", false
+	case sanitized == "":
+		return "", "", "审查简报引用了私下提供的内容，已省略。", false
+	case malformedReviewProse(main) ||
+		strings.HasPrefix(main, "```") || strings.HasPrefix(main, "~~~"):
+		return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
+	case main == "":
+		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
+	default:
+		if main, commandFiltered = reviewwait.FilterUnsafeActions(main); commandFiltered {
+			if malformedReviewProse(main) {
+				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
+			}
+			reason = "审查简报包含此阶段无法执行的命令，相关内容已省略。"
+		} else if utf8.RuneCountInString(main) > reviewBriefLimit {
+			reason = "审查简报超出显示长度，部分内容已截断。"
+		} else if strings.Contains(main, "[REDACTED]") {
+			reason = "审查简报中的敏感信息已隐藏。"
+		}
+	}
+	return main, evidence, reason, commandFiltered
+}
 
 // clampMarkdownText bounds sanitized text on rune boundaries, including the ellipsis.
 func clampMarkdownText(text string, limit int) string {
@@ -611,6 +673,10 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 
 	var entries []findingEntry
 	seen := make(map[string]bool)
+	usable := func(text string) bool {
+		return text != "" && !reviewPauseCommand.MatchString(text) &&
+			(verdict.Decision != review.Wait || !malformedReviewProse(text))
+	}
 	add := func(text, id string, blocking bool) {
 		// References take precedence, with blockers first within each group.
 		priority := 0
@@ -625,7 +691,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	}
 
 	for _, finding := range verdict.StructuredFindings {
-		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" {
+		if text := sanitizeAttentionComponent(finding.Summary, task); usable(text) {
 			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
 			add(text, reviewFindingID(text), blocking)
 		}
@@ -635,7 +701,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	hasStructured := len(entries) > 0
 	for _, finding := range verdict.Findings {
 		text := sanitizeAttentionComponent(finding, task)
-		if text == "" {
+		if !usable(text) {
 			continue
 		}
 		id := reviewFindingID(text)
@@ -732,26 +798,73 @@ func boundFindingsList(entries []findingEntry, limit int) string {
 // reviewAttentionContent builds a bounded core for both review pauses, then
 // appends permitted evidence under the bridge's collapsible appendix heading.
 func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
-	mainBrief, briefEvidence := splitReviewAppendix(sanitizeAttentionComponent(verdict.DecisionBrief, task))
-	summary := sanitizeAttentionComponent(verdict.Summary, task)
-	mainSummary, summaryEvidence := splitReviewAppendix(summary)
-
-	var sections []string
-	if mainBrief != "" {
-		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
-	}
-	if findings := reviewFindingsSection(verdict, task, mainBrief); findings != "" {
-		sections = append(sections, findings)
-	}
-	if len(sections) == 0 {
-		if mainSummary != "" {
-			sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
-		} else {
-			sections = append(sections, reviewAttentionFallback)
+	brief := sanitizeAttentionComponent(verdict.DecisionBrief, task)
+	var mainBrief, briefEvidence, reason string
+	var briefCommandFiltered bool
+	if verdict.Decision == review.Wait {
+		mainBrief, briefEvidence, reason, briefCommandFiltered = reviewWaitBrief(verdict.DecisionBrief, brief)
+	} else {
+		mainBrief, briefEvidence = splitReviewAppendix(brief)
+		if reviewPauseCommand.MatchString(mainBrief) {
+			mainBrief = ""
 		}
 	}
+	summary := sanitizeAttentionComponent(verdict.Summary, task)
+	mainSummary, summaryEvidence := splitReviewAppendix(summary)
+	if verdict.Decision == review.Wait {
+		if malformedReviewProse(mainSummary) {
+			mainSummary = ""
+		} else {
+			mainSummary, _ = reviewwait.FilterUnsafeActions(mainSummary)
+			if malformedReviewProse(mainSummary) {
+				mainSummary = ""
+			}
+		}
+	} else if reviewPauseCommand.MatchString(mainSummary) {
+		mainSummary = ""
+	}
+	unsafeEvidence := reviewPauseCommand.MatchString
+	if verdict.Decision == review.Wait {
+		unsafeEvidence = reviewwait.HasUnsafeAction
+	}
+	if unsafeEvidence(briefEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(briefEvidence)) {
+		briefEvidence = ""
+	}
+	if unsafeEvidence(summaryEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(summaryEvidence)) {
+		summaryEvidence = ""
+	}
+
+	findings := reviewFindingsSection(verdict, task, mainBrief)
+	var sections []string
+	var summaryUsed bool
+	if verdict.Decision == review.Wait {
+		limit := reviewBriefLimit
+		if mainBrief == "" && findings == "" {
+			limit = reviewSummaryLimit
+		}
+		visible := func(text string) string { return boundReviewMarkdown(text, limit) }
+		var main string
+		main, summaryUsed = reviewwait.Compose(mainBrief, mainSummary, briefCommandFiltered, boundReviewMarkdown, visible)
+		if main != "" {
+			sections = append(sections, visible(main))
+		}
+	} else if mainBrief != "" {
+		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
+	} else if mainSummary != "" && findings == "" {
+		sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
+	}
+	if findings != "" {
+		sections = append(sections, findings)
+	}
+	if len(sections) == 0 && reason == "" {
+		sections = append(sections, reviewAttentionFallback)
+	}
+	if reason != "" {
+		sections = append(sections, reason+" "+reviewWaitReplyGuide)
+	}
 	core := strings.Join(sections, "\n\n")
-	if verdict.Decision == review.Wait && mainBrief != "" && briefEvidence == "" && summaryEvidence == "" &&
+	if verdict.Decision == review.Wait && mainBrief != "" && !briefCommandFiltered && !summaryUsed &&
+		briefEvidence == "" && summaryEvidence == "" &&
 		mainSummary == summary && !strings.Contains(mainBrief, summary) && !strings.Contains(core, summary) {
 		summaryEvidence = summary
 	}

@@ -88,4 +88,6 @@ Follow `references/report-template.md`:
 
 - Visible review identity: `**身份：Review Agent**`.
 - Use `APPROVE` **ONLY** when exact current HEAD has no `CRITICAL` or blocking findings, is non-draft, has green required gates and a stable baseline, and has no approval-blocking `INCOMPLETE` breaker audit. Use `CHANGES_REQUIRED` for actionable defects and `WAIT` for blockers requiring external action or a human decision.
+- `WAIT` 的 `decisionBrief` 用简短、通俗的中文写三部分。先说本次审查是否发现代码缺陷，或证据是否不足。紧接着写明具体阻断和已有数字，交代基准版本上同一检查的结果或说明未查。说清问题是本次新增、原本就有，还是暂时无法归因。最后列出当前真正可行的处理选项，每项附一条符合实际情况、可原样发在当前讨论中的回复。
+- 将主要阻断放在简报前部，解释必要术语。精确 SHA、运行编号和详细日志放在 `summary` 的技术证据中。仅提供等待人工处理时可执行的动作。回复带着补充的证据或决定重新进入审查，仍须通过原有检查。
 - Never bury skipped/failed checks: record the failed action, raw error, impact on confidence, and fallback used.

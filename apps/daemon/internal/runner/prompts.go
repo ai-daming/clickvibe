@@ -226,7 +226,19 @@ Return one JSON object, with no Markdown fences:
 Use APPROVE when the code, verification and acceptance criteria are all confirmed.
 Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
-needs a human decision and cannot be resolved by Lead rework. Explain what would unblock review.
+needs a human decision and cannot be resolved by Lead rework. Write the WAIT
+decisionBrief as three short parts in plain Chinese. Start by saying whether
+you found a defect in the reviewed code, found none, or lack enough evidence.
+Give the concrete blocker and available numbers immediately after that. Say
+what happened in the same check on the base or say if the base was not checked.
+State whether the blocker is new, already present, or of unknown origin.
+Explain any necessary jargon.
+End with the options actually available now. Give each option a verbatim
+Chinese reply for this thread, with the actual decision or evidence to supply,
+or the action to finish before asking for another review. A reply returns the
+task to review with all gates still in force. Offer only plain-text replies
+that provide the needed information or report that the blocker is resolved.
+Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
 Use findings for brief string summaries and structuredFindings for objects with severity and summary.
 Calibrate blocking findings by real-world reachability and cost-benefit: only mark blocking=true for CRITICAL defects or WARNING defects reachable in normal flow or a single common failure. Compound rare-failure chains (e.g., hot-upgrade timing combined with manual config removal or a locked worktree) without silent data corruption or security impact must be non-blocking WARNING/follow-up items and must NOT trip or sustain DESIGN_TRIPPED.
 On re-review, prioritize convergence: verify prior blockers and regressions introduced by the new delta rather than stacking progressively rarer fault-injection chains.
