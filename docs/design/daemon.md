@@ -160,9 +160,14 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 - **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、`max_active_tasks`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
 - **公平调度**。Daemon 在同一个 SQLite 领单事务中读取 Repo 的生效配置并检查全局与 Repo 槽位。Repo 上限通过 API 提交后，后续提交的领单遵循新上限。`SIGHUP` 成功时，节点容量和 Repo 文件上限对领单同步生效。`running`、`reviewing`、执行旧式合并的 `merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。等待 Git 合并队列的任务释放槽位，由该队列单独限制并发。调低上限后，已领任务继续执行，Repo 的占用数降到新上限以下才可领取新任务。其他符合条件的 Repo 可使用空闲的全局槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。处于 Drain 中或仍有未接管的 Runner 时暂停全部领单。
 
-### 3.3 分支策略与 `main / dev` 最佳实践
+### 3.3 分支策略、多 `base_branch` 抽象与 `main / dev` 最佳实践
 
-- **引擎默认配置**：Daemon 的 `defaults.base_branch` 保持通用兜底值 `"main"`，**不硬编码双分支概念**，避免接入默认仅有 `main` 的仓库时开箱即报错；具体基线分支按 Repo 覆写（如 `dev`、`v2`、`main`）。
+- **引擎默认配置**：Daemon 的 `defaults.base_branch` 保持通用兜底值 `"main"`，**不硬编码双分支概念**，避免接入默认仅有 `main` 的仓库时开箱即报错；具体默认基线分支按 Repo 覆写（如 `dev`、`v2`、`main`）。
+- **多 `base_branch` 统一抽象（演进设计）**：不区分“长期维护分支（如 `main` hotfix / `release/*`）”与“临时 feature 分支”，统一收敛为四条极简规则：
+  1. **1 个默认 `base_branch`**：Repo 级 `base_branch` 作为默认目标分支，90% 常规任务无需显式指定，保持零操作负担。
+  2. **Task 级可选覆写**：单个 Issue / 任务可在领单前显式指定目标 `base_branch`（缺省回退到 Repo 默认值）；Daemon 校验远端存在该分支后将其持久化绑定到任务（worktree 切出、基线核对、PR `base` 与合并队列均以任务绑定的 `base_branch` 为准）。
+  3. **非默认分支高亮**：任务目标分支与 Repo 默认值不同时，飞书建单确认、进度卡、`ready_to_merge` 审批卡与 Web Console 均需醒目标注目标分支，防止审批看走眼。
+  4. **受保护分支强制人工批**：沿用 `protected_paths` 的降级思路，支持受保护目标分支规则（如 `protected_branches: ["main", "release/*"]`）。命中受保护分支时，即使仓库为 `auto-if-green`，在进入合并或入队前也强制停在 `ready_to_merge` 等待人工确认；若远端目标分支在执行或排队途中被删除，则转入暂停/人工核对并给出明确原因，不无限重试。
 - **推荐实践（`dev` 集成 + `main` 发布）**：在多任务并行开发且启用严格基线核对（见 §6.3–§6.4）的场景下，推荐将仓库的 **`dev` 设为 `base_branch` 并配合 `merge_policy: "auto-if-green"`**，而将 **`main` 保留为人工发布分支**：
   - **缓解严格模式下的“审批雪崩”**：若直接以 `main` 为 `base_branch` 并使用 `manual` 审批，多个已审完的 PR 停在 `ready_to_merge` 等待人工确认期间，只要合入其中一个，其余 PR 就会因 `main` 推进而全部触发严格基线失效并返工。使用 `dev` + `auto-if-green` 时，PR 审完即刻拿锁合入 `dev`，将 Review 到 Merge 的窗口压缩到秒级。
   - **保护 `main` 始终可发布**：AI 并行产出的多个 PR 先在 `dev` 完成持续集成与联调验证，人类不再逐个审批每个小 Issue，而是按阶段/里程碑将 `dev` 整体验收后合并到 `main`。
@@ -278,11 +283,11 @@ stateDiagram-v2
 
 #### Git 合并队列
 
-仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy` 仍控制是否需要人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
+仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy`（以及 `protected_paths`、受保护分支等人工门禁规则）仍控制任务在**入队/发布前**是否需要经 `ready_to_merge` 人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
 
 - `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
-- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按仓库和目标分支保存通过独立审查的 Git 提交，按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，限制并行集成检查。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
-- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。
+- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按 `(repo, base_branch, remote)` 分轨（Lane）保存通过独立审查的 Git 提交：**不同 `base_branch` 各自独立排队、独立合批、独立推进，互不阻塞且绝不跨分支合批**；同一轨道内按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，统一限制所有轨道的并行集成检查总数。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
+- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
 独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
