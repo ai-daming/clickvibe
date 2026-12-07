@@ -98,27 +98,27 @@ func DisplayWorkerTitle(title string) string {
 // covered so clipped command text never keeps even a short value.
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
-		`(\bbearer\s+)[^\s"']+|` +
+		`(\bbearer[\s\v\p{Z}\x{0085}]+)[^\s\v\p{Z}\x{0085}"']+|` +
 		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s"']{8,}|` +
 		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s"']{1,}|` +
-		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))[^\s"']{4,}|` +
+		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))(?:(\x60*)\[REDACTED\](\x60*)|[^\s"']{4,})|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
 
 // workerSendPayload matches the private instruction payload behind a
 // cv-worker send: everything after the fixed verb stays hidden.
 var workerSendPayload = regexp.MustCompile(`(?is)(\bcv-worker\s+send\s+).*$`)
 
-const apiKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key`
+const executionKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key|` + privateKeyName
 
 var (
-	apiKeyAssignment = regexp.MustCompile(`(?i)\b` + apiKeyName + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
-	quotedAPIKeyName = regexp.MustCompile(`(?i)\A` + apiKeyName + `\z`)
+	executionKeyAssignment = regexp.MustCompile(`(?i)\b(?:` + executionKeyName + `)` + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
+	quotedExecutionKeyName = regexp.MustCompile(`(?i)\A(?:` + executionKeyName + `)\z`)
 )
 
 // Find keys on the original text so a credential containing a key never
 // interrupts its enclosing value. Keep the key and any balanced quotes.
-func redactAPIKeyAssignments(text string) string {
-	hits := apiKeyAssignment.FindAllStringIndex(text, -1)
+func redactExecutionKeyAssignments(text string) string {
+	hits := executionKeyAssignment.FindAllStringIndex(text, -1)
 	if len(hits) == 0 {
 		return text
 	}
@@ -128,20 +128,25 @@ func redactAPIKeyAssignments(text string) string {
 		if hit[0] < cursor {
 			continue
 		}
-		at := apiKeyValueStart(text, hit[1])
-		if at == len(text) || (i+1 < len(hits) && hits[i+1][0] == at) {
+		at := executionKeyValueStart(text, hit[1])
+		if at == len(text) || nextAuthScheme.MatchString(text[at:]) || (i+1 < len(hits) && hits[i+1][0] == at) {
 			continue
 		}
+		private := privateKeyAssignment.MatchString(text[hit[0]:hit[1]])
 		start, end := at, len(text)
-		switch quote := text[at]; quote {
-		case '\'', '"', '`':
-			if close := quotedAPIKeyValueEnd(text, at, quote); close >= 0 {
-				after := apiKeyValueStart(text, close+1)
+		switch quote := text[at]; {
+		case private && quote == '`':
+			start, end = privateKeyBacktickValue(text, at)
+		case quote == '\'' || quote == '"' || quote == '`':
+			if close := quotedExecutionKeyValueEnd(text, at, quote, private); close >= 0 {
+				after := executionKeyValueStart(text, close+1)
 				if after < len(text) && (text[after] == ':' || text[after] == '=') &&
-					quotedAPIKeyName.MatchString(text[at+1:close]) {
+					quotedExecutionKeyName.MatchString(text[at+1:close]) {
 					continue // the value slot holds the next quoted key
 				}
-				start, end = at+1, close
+				if !private || !privateKeyQuotedSuffix(text[close+1:]) {
+					start, end = at+1, close
+				}
 			}
 		default:
 			plainStart := at
@@ -152,6 +157,9 @@ func redactAPIKeyAssignments(text string) string {
 				return unicode.IsSpace(r) || strings.ContainsRune(`"'`+"`"+`,;)}]>&`, r)
 			}); size >= 0 {
 				end = plainStart + size
+			}
+			if private && ambiguousPrivateKeyValue(text, hit[1], at, end) {
+				end = len(text)
 			}
 		}
 		if start == end {
@@ -165,7 +173,7 @@ func redactAPIKeyAssignments(text string) string {
 	return result.String()
 }
 
-func apiKeyValueStart(text string, at int) int {
+func executionKeyValueStart(text string, at int) int {
 	for i, r := range text[at:] {
 		if !unicode.IsSpace(r) {
 			return at + i
@@ -174,11 +182,15 @@ func apiKeyValueStart(text string, at int) int {
 	return len(text)
 }
 
-func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
+func quotedExecutionKeyValueEnd(text string, at int, quote byte, private bool) int {
 	for i := at + 1; i < len(text); i++ {
 		if text[i] == '\\' && quote != '`' {
 			i++
 		} else if text[i] == quote {
+			if private && quote == '\'' && i+1 < len(text) && text[i+1] == quote {
+				i++ // YAML single-quoted scalars escape a quote by doubling it.
+				continue
+			}
 			return i
 		}
 	}
@@ -187,12 +199,34 @@ func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
 
 // RedactCredentials masks credentials while preserving the text's formatting.
 func RedactCredentials(text string) string {
-	return redactCredentialFragments(redactAPIKeyAssignments(text))
+	text = redactExecutionKeyAssignments(redactPrivatePEM(text))
+	// Legacy snapshots can still contain invisible controls inside a key.
+	// Keep their original formatting when the compact view finds no match.
+	if strings.ContainsFunc(text, invisibleExecutionControl) {
+		compact := stripExecutionControls(text)
+		if redacted := redactExecutionKeyAssignments(redactPrivatePEM(compact)); redacted != compact {
+			text = redacted
+		}
+	}
+	return redactCredentialFragments(text)
+}
+
+func invisibleExecutionControl(r rune) bool {
+	return (unicode.IsControl(r) && !unicode.IsSpace(r)) || unicode.Is(unicode.Cf, r)
+}
+
+func stripExecutionControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		if invisibleExecutionControl(r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func redactCredentialFragments(text string) string {
 	return workerSendPayload.ReplaceAllString(
-		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}[REDACTED]"),
+		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}${5}[REDACTED]${6}"),
 		"${1}[REDACTED]")
 }
 
@@ -373,7 +407,7 @@ func executionSearchCommands(action string) (string, bool) {
 		if strings.ContainsFunc(command, func(r rune) bool { return unicode.IsControl(r) && !unicode.IsSpace(r) }) {
 			return "", false
 		}
-		command = redactAPIKeyAssignments(command)
+		command = redactExecutionKeyAssignments(command)
 		line := strings.Map(func(r rune) rune {
 			if unicode.IsSpace(r) {
 				return ' '
@@ -977,7 +1011,54 @@ func executionActive(state string) bool {
 const (
 	executionWaitingText = "等待补充信息"
 	executionResumedText = "已收到回复，继续执行"
+	executionReplyLimit  = 120
 )
+
+type executionReply struct {
+	eventID  string
+	metadata daemonclient.HumanReply
+}
+
+var errStaleExecutionReply = errors.New("execution reply predates the persisted card")
+
+// executionSnapshot carries the Bridge's revision evidence alongside the
+// existing outbox payload. Delivery and its PATCH journal preserve these
+// fields without needing them to render or send the card.
+type executionSnapshot struct {
+	store.OutboundPayload
+	TaskID        string `json:"execution_task_id,omitempty"`
+	TaskRevision  int64  `json:"execution_task_revision,omitempty"`
+	ReplyRevision int64  `json:"execution_reply_revision,omitempty"`
+}
+
+func executionReplyLine(reply daemonclient.HumanReply) (line, fallbackReason string) {
+	var source string
+	switch reply.Source {
+	case "web_console":
+		source = "Web Console"
+	case "github_comment":
+		source = "GitHub"
+	case "feishu":
+		source = "飞书"
+	case "":
+		return executionResumedText, "missing_source"
+	default:
+		return executionResumedText, "unknown_source"
+	}
+	redacted := intake.SanitizeSecrets(stripExecutionControls(RedactCredentials(reply.Summary)))
+	summary := RedactCredentials(strings.Join(strings.Fields(redacted), " "))
+	if summary == "" {
+		return executionResumedText, "blank_summary"
+	}
+	if utf8.RuneCountInString(summary) > executionReplyLimit {
+		summary = truncateRunes(summary, executionReplyLimit-1)
+	}
+	return "收到回复（" + source + "）：" + summary, ""
+}
+
+func legacyReplyResume(from, to string) bool {
+	return from == stateNeedsInput || (from == stateReadyMerge && to == stateRunning)
+}
 
 // appendExecutionStep appends one timeline step, folding a consecutive
 // identical step with the same notice identity into the last step's group
@@ -1211,7 +1292,7 @@ func (s *Service) resolveMergedStats(ctx context.Context, source mergedStats) (s
 // and worker activities keep filling it while the Lead awaits an answer. A
 // non-nil detail feeds the actor's grouped rolling window (issue #288).
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail) error {
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil)
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil, nil)
 	return err
 }
 
@@ -1219,15 +1300,15 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 // identity marks a transport notice, so consecutive identical notices share
 // one durable timeline group. Ordinary detail events flow into their
 // actor's grouped rolling window instead of the shared timeline.
-func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats) (bool, error) {
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats, reply *executionReply) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return false, nil
 	}
 	waiting := ref.state == stateNeedsInput
 	active := executionActive(ref.state)
 	transport := notice != store.ExecutionNotice{} // non-zero identity marks a transport notice
-	resumeCheck := active && line == "" && final == "" && worker == nil
-	if final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
+	resumeCheck := reply == nil && active && line == "" && final == "" && worker == nil
+	if reply == nil && final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
 		return false, nil
 	}
 	firstAnchor := executionCardKey(ref.issueKey)
@@ -1236,6 +1317,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if err != nil && !first {
 		return false, err
 	}
+	var fallbackReason string
 	if first {
 		if final != "" || (resumeCheck && ref.lastAttentionID == 0) {
 			return false, nil
@@ -1244,9 +1326,13 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			// A task can first enter Feishu while waiting for human action,
 			// before it has produced any progress card or run events.
 			line = executionResumedText
+			if legacyReplyResume(ref.lastNotifiedState, ref.state) {
+				fallbackReason = "missing_metadata"
+			}
 		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
+	snapshot := executionSnapshot{TaskID: ref.taskID, TaskRevision: ref.revision}
 	if ref.state == stateMerged {
 		// Merged compact summary inputs (issue #240): the bounded single-line
 		// title and the delivered PR link from the bound task reference.
@@ -1255,9 +1341,21 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	}
 	key := firstAnchor
 	if !first {
-		var previous store.OutboundPayload
+		var previous executionSnapshot
 		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
 			return false, err
+		}
+		if previous.TaskID == ref.taskID {
+			if reply != nil {
+				if ref.revision < previous.TaskRevision {
+					return false, errStaleExecutionReply
+				}
+				if ref.revision <= previous.ReplyRevision {
+					return false, nil
+				}
+			}
+			snapshot.TaskRevision = max(snapshot.TaskRevision, previous.TaskRevision)
+			snapshot.ReplyRevision = previous.ReplyRevision
 		}
 		if old := previous.IntakeCard; old != nil {
 			// Check the previous workers before a resumed card drops terminal rows.
@@ -1274,7 +1372,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				return false, nil
 			}
 			switch {
-			case active && old.Finished:
+			case active && (old.Finished || old.Phase == stateQueued):
 				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
 				key = card.Anchor
 				for _, previousWorker := range old.Workers {
@@ -1283,11 +1381,20 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 					}
 				}
 				card.Groups = runningExecutionGroups(old.Groups, card.Workers)
-				appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
+				if reply == nil && old.Phase == stateQueued && previous.TaskID == ref.taskID && snapshot.ReplyRevision > 0 && len(old.ExecutionSteps) > 0 {
+					// A queued card has no worker updates, so its last step
+					// is the accepted reply. Keep its original timestamp.
+					appendExecutionStep(&card, old.ExecutionSteps[len(old.ExecutionSteps)-1])
+				} else if reply == nil {
+					appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
+					if legacyReplyResume(old.Phase, ref.state) {
+						fallbackReason = "missing_metadata"
+					}
+				}
 			case resumeCheck && old.Phase == ref.state:
 				// Same active phase already persisted: nothing to update.
 				return false, nil
-			case final != "" || waiting || !old.Finished:
+			case reply != nil || final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps, card.Groups = old.Workers, old.OmittedSteps, old.Groups
 				card.Timeline, card.ExecutionSteps = old.Timeline, old.ExecutionSteps
 			}
@@ -1298,6 +1405,15 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			return false, nil
 		}
 		card.LastExecutionEvent = id
+	}
+	if reply != nil {
+		var text string
+		text, fallbackReason = executionReplyLine(reply.metadata)
+		snapshot.ReplyRevision = ref.revision
+		// Two accepted replies can have the same text. The revision check
+		// deduplicates replays, and each new acceptance gets its own step.
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: text, At: at})
+		trimExecutionHistory(&card)
 	}
 	var resolvedTitle string
 	if worker != nil && !transport {
@@ -1366,17 +1482,23 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats)
 	}
-	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
+	snapshot.OutboundPayload = store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card}
+	encoded, err := json.Marshal(snapshot)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("bridge: encode execution progress snapshot: %w", err)
 	}
-	return s.Store.EnqueueOutbox(ctx, store.Outbox{
+	enqueued, err := s.Store.EnqueueOutbox(ctx, store.Outbox{
 		Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
 		RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
 	})
+	if enqueued && fallbackReason != "" {
+		s.logger().Warn("execution reply summary unavailable; using fallback",
+			"issue_key", ref.issueKey, "reason", fallbackReason)
+	}
+	return enqueued, err
 }
 
-func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task) error {
+func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task, reply *executionReply) error {
 	var final string
 	switch task.State {
 	case stateNeedsInput:
@@ -1393,13 +1515,19 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	// Final states always refresh the card; active states refresh it on
 	// phase changes only — including direct active-to-active transitions —
 	// so same-active replays stay suppressed.
-	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
+	if reply != nil || final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
+		eventID := fmt.Sprintf("state/%s/%d", task.State, task.Revision)
+		if reply != nil {
+			eventID = reply.eventID
+		}
 		var stats *mergedStats
 		if task.State == stateMerged && st.client != nil {
 			stats = &mergedStats{task: task, client: st.client}
 		}
-		if _, err := s.enqueueExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil, nil, store.ExecutionNotice{}, stats); err != nil {
+		if _, err := s.enqueueExecutionLine(ctx, ref, eventID, "", final, task.UpdatedAt, nil, nil, store.ExecutionNotice{}, stats, reply); errors.Is(err, errStaleExecutionReply) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 	}

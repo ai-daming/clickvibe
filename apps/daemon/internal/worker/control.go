@@ -9,7 +9,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 )
 
+const replyRecapOp = "reply-recap"
+
 type Request struct {
+	TurnID     int64    `json:"turn_id,omitempty"`
 	Op         string   `json:"op"`
 	WorkerID   string   `json:"worker_id,omitempty"`
 	RequestID  string   `json:"request_id,omitempty"`
@@ -26,11 +29,25 @@ type Request struct {
 }
 
 // UnmarshalJSON keeps compatibility for existing worker commands while CI
-// diagnostics accepts only its candidate selector and transport metadata.
+// diagnostics and reply recaps each accept only their own fields.
 func (r *Request) UnmarshalJSON(data []byte) error {
 	type wireRequest Request
 	if err := json.Unmarshal(data, (*wireRequest)(r)); err != nil {
 		return err
+	}
+	if r.Op == replyRecapOp {
+		var recap struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			TurnID    int64  `json:"turn_id"`
+			Prompt    string `json:"prompt"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&recap); err != nil {
+			return errors.New("invalid reply recap request")
+		}
+		return nil
 	}
 	if r.Op != ciDiagnoseOp {
 		return nil

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -32,6 +33,7 @@ type Options struct {
 }
 
 type workerControl interface {
+	ReportReplyRecap(context.Context, int64, string) error
 	Spawn(context.Context, runner.WorkerSpec) (runner.WorkerStatus, error)
 	Send(context.Context, string, string, bool) (runner.WorkerStatus, error)
 	Abort(context.Context, string) (runner.WorkerStatus, error)
@@ -479,6 +481,14 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 	switch req.Op {
 	case ciDiagnoseOp:
 		return m.ciDiagnose(ctx, taskID, token, req)
+	case replyRecapOp:
+		if len(req.Prompt) > runlog.MaxReplyRecapBytes {
+			return Response{}, errors.New("invalid reply recap")
+		}
+		req.Prompt = runlog.PublicReplyRecap(redactToken(req.Prompt, token))
+		if req.TurnID <= 0 || req.Prompt == "" {
+			return Response{}, errors.New("invalid reply recap")
+		}
 	case "list", "status", "logs":
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)
@@ -706,6 +716,8 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 	var result runner.WorkerStatus
 	var err error
 	switch req.Op {
+	case replyRecapOp:
+		return Response{}, controller.ReportReplyRecap(ctx, req.TurnID, req.Prompt)
 	case "spawn":
 		if strings.TrimSpace(req.Label) == "" || len(req.Label) > 512 {
 			return Response{}, errors.New("nonempty worker label up to 512 bytes is required")

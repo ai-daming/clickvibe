@@ -1,10 +1,12 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,135 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestExecutionReplyQueuePersistsAcrossNodeRestart(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	seedBinding(t, st, testIssue, testRequester, stateReadyMerge)
+	if err := st.UpdateBindingTask(t.Context(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	client := newMockDaemon().roundTripperClient()
+	svc.Owners[testRepo] = client
+	newNode := func() *nodeState {
+		return &nodeState{client: client, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
+	}
+	node := newNode()
+	queued := testTask(stateQueued)
+	queued.Revision = 10
+	queued.UpdatedAt = time.Date(2026, 12, 7, 6, 32, 37, 0, time.UTC)
+	echo := daemonclient.TaskUpdated{Task: queued, HumanReply: &daemonclient.HumanReply{
+		Source: "github_comment", Summary: "仅修复导出入口",
+	}}
+	send := func(id, kind string, value any) {
+		t.Helper()
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: id, Type: kind, Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchor := executionCardKey(testIssue)
+	latestCard := func() (store.Outbox, store.OutboundPayload) {
+		t.Helper()
+		item, err := st.LatestExecutionCardProgress(t.Context(), anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item, decodePayload(t, item)
+	}
+	send("20", "task.updated", echo)
+	queuedItem, queuedCard := latestCard()
+	want := []store.ExecutionStep{{Text: "收到回复（GitHub）：仅修复导出入口", At: queued.UpdatedAt}}
+	if queuedItem.Key != anchor || queuedCard.IntakeCard.Phase != stateQueued ||
+		!slices.Equal(queuedCard.IntakeCard.ExecutionSteps, want) {
+		t.Fatalf("first queued card = %+v", queuedCard.IntakeCard)
+	}
+	node = newNode()
+	send("21", "task.updated", echo) // same accepted revision, different SSE id
+	queued.Revision++
+	send("22", "task.updated", queued) // queued without reply metadata
+	if latest, _ := latestCard(); latest.ID != queuedItem.ID {
+		t.Fatal("queued replay produced another card snapshot")
+	}
+
+	running := queued
+	running.State, running.Revision = stateRunning, 12
+	send("23", "task.updated", running)
+	send("24", "run.started", daemonclient.RunLifecycle{TaskID: running.ID, Role: "lead", RunID: 42})
+	resumed, resumedCard := latestCard()
+	if resumedCard.IntakeCard.Phase != stateRunning || resumedCard.IntakeCard.Anchor == anchor ||
+		!slices.Equal(resumedCard.IntakeCard.ExecutionSteps, want) {
+		t.Fatalf("resumed card = %+v", resumedCard.IntakeCard)
+	}
+
+	node = newNode()
+	send("25", "task.updated", echo) // stale accepted revision with a fresh SSE id
+	if latest, _ := latestCard(); latest.ID != resumed.ID {
+		t.Fatal("stale reply created a new card snapshot")
+	}
+	binding, err := st.BindingByIssue(t.Context(), testIssue)
+	if err != nil || binding.LastNotifiedState != stateRunning {
+		t.Fatalf("stale reply regressed the bound state: %+v, %v", binding, err)
+	}
+}
+
+func TestExecutionReplyEventEligibilityAndDiagnostics(t *testing.T) {
+	const private = "synthetic-reply-content"
+	const unknown = "synthetic-unknown-source"
+	for _, tc := range []struct {
+		name, mode, id, owner, source, summary, reason string
+		revision                                       int64
+	}{
+		{"unknown source", "compact", "t1", testNode, unknown, private, "unknown_source", 10},
+		{"missing source", "compact", "t1", testNode, "", private, "missing_source", 10},
+		{"blank summary", "compact", "t1", testNode, "web_console", "\t\n\u200e", "blank_summary", 10},
+		{"quiet", "quiet", "t1", testNode, unknown, private, "", 10},
+		{"wrong owner", "compact", "t1", "other-node", unknown, private, "", 10},
+		{"wrong task", "compact", "other-task", testNode, unknown, private, "", 10},
+		{"unverified revision", "compact", "t1", testNode, unknown, private, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute(tc.mode))
+			seedBinding(t, st, testIssue, testRequester, stateNeedsInput)
+			if err := st.UpdateBindingTask(t.Context(), testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			svc.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			svc.Owners[testRepo] = newMockDaemon().roundTripperClient()
+			node := &nodeState{
+				client: daemonclient.New(tc.owner, "http://unused.invalid", "", nil),
+				revs:   map[string]int64{}, taskIndex: map[string]taskRef{},
+			}
+			task := testTask(stateQueued)
+			task.ID, task.Revision = tc.id, tc.revision
+			body, err := json.Marshal(daemonclient.TaskUpdated{Task: task, HumanReply: &daemonclient.HumanReply{
+				Source: tc.source, Summary: tc.summary,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.handleEvent(t.Context(), node, daemonclient.Event{Type: "task.updated", ID: "20", Data: body}); err != nil {
+				t.Fatal(err)
+			}
+			anchor := executionCardKey(testIssue)
+			if tc.reason != "" {
+				_, payload := latestExecutionCard(t, st, anchor)
+				if !slices.Equal(timelineTexts(payload.IntakeCard), []string{executionResumedText}) ||
+					!strings.Contains(logs.String(), "reason="+tc.reason) {
+					t.Fatalf("fallback card = %+v, diagnostics = %q", payload.IntakeCard, logs.String())
+				}
+			} else if _, err := st.LatestExecutionCardProgress(t.Context(), anchor); !isNotFound(err) || logs.Len() != 0 {
+				t.Fatalf("ineligible reply produced card or diagnostic: %v, %q", err, logs.String())
+			}
+			if strings.Contains(logs.String(), private) || strings.Contains(logs.String(), unknown) {
+				t.Fatal("raw reply metadata reached diagnostic logs")
+			}
+		})
+	}
+}
 
 func TestAttentionMentionAudience(t *testing.T) {
 	approverRoute := testRoute("compact")
