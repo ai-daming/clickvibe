@@ -157,6 +157,13 @@ func (s *Store) TaskHold(id string) (string, bool) {
 	return reason, held
 }
 
+// RepoAdmission enables a repo for admission. A positive MaxActiveTasks limits
+// its executing tasks. A non-positive value leaves the repo unlimited.
+type RepoAdmission struct {
+	Repo           string
+	MaxActiveTasks int
+}
+
 // Claim admits one queued task from the enabled repos under the effective
 // node capacity: the persisted max_concurrent_tasks override when set, the
 // caller's fallback otherwise. While the node is draining (hot-upgrade.md
@@ -180,9 +187,31 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 // synchronized task holds (HoldTask) are always merged into the deferred
 // set, so a committed Reviewer CI handoff with an owed verified cleanup is
 // excluded from Claim and ClaimExcluding alike. An empty exclusion behaves
-// exactly like Claim.
+// exactly like Claim. Every repo is admitted without a per-repo cap; use
+// ClaimReposExcluding to bound individual repos.
 func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos []string,
 	exclude ClaimExclusion) (Task, bool, error) {
+	admissions := make([]RepoAdmission, len(enabledRepos))
+	for i, repo := range enabledRepos {
+		admissions[i] = RepoAdmission{Repo: repo}
+	}
+	return s.ClaimReposExcluding(ctx, capacity, admissions, exclude)
+}
+
+// ClaimReposExcluding applies repo limits and the effective node capacity
+// in the same claim transaction, with the same exclusions for both counts.
+func (s *Store) ClaimReposExcluding(ctx context.Context, capacity int, admissions []RepoAdmission,
+	exclude ClaimExclusion) (Task, bool, error) {
+	return s.ClaimReposExcludingWith(ctx, capacity, func(*Tx) ([]RepoAdmission, error) {
+		return admissions, nil
+	}, exclude)
+}
+
+// ClaimReposExcludingWith resolves repo limits inside the claim transaction,
+// after the node gates and merge-handoff probe. resolve must use the supplied
+// Tx for database reads. Its result applies to both admission passes.
+func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
+	resolve func(*Tx) ([]RepoAdmission, error), exclude ClaimExclusion) (Task, bool, error) {
 	// The holds mutex spans the whole admission transaction, so a concurrent
 	// HoldTask or ReleaseTaskHold can never slip between the exclusion and
 	// the serialized claim. The caller's own Deferred entries are preserved
@@ -231,8 +260,12 @@ func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos [
 		if err != nil {
 			return err
 		}
+		admissions, err := resolve(tx)
+		if err != nil {
+			return err
+		}
 		if pending {
-			task, err := admitQueued(tx, enabledRepos, true, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
+			task, err := admitQueued(tx, admissions, true, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
 			if err != nil {
 				return err
 			}
@@ -241,7 +274,7 @@ func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos [
 				return nil
 			}
 		}
-		task, err := admitQueued(tx, enabledRepos, false, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
+		task, err := admitQueued(tx, admissions, false, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
 		if err != nil {
 			return err
 		}
@@ -265,12 +298,11 @@ func (tx *Tx) hasQueuedMergeHandoff(deferredCond string, args ...any) (bool, err
 // otherwise every queued task is a candidate. candidatesCond plus
 // candidatesArgs keep the exclusion's tasks out of both the repo choice and
 // the FIFO pick; deferredCond plus deferredArgs keep them out of the
-// per-repo fairness counts. Repo choice reuses the slot-fairness and
-// dispatch-cursor ordering so merge claims stay deterministic and
-// coding-claim fairness is untouched; tasks within a repo are taken FIFO
-// by (created_at, issue_number). Only coding claims advance the repo's
-// last_dispatched_at cursor, which therefore tracks coding dispatches.
-func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool,
+// per-repo slot counts. Repo choice honors active-task limits, then uses
+// coding slot counts and dispatch cursors to rank eligible repos. Tasks
+// within a repo are taken FIFO by (created_at, issue_number). Only coding
+// claims advance the repo's last_dispatched_at cursor.
+func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	candidatesCond string, candidatesArgs []any, deferredCond string, deferredArgs []any) (Task, error) {
 	candidates := "state='queued'" + candidatesCond
 	if mergeOnly {
@@ -279,14 +311,21 @@ func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool,
 	var chosenRepo string
 	var chosenActive int
 	var chosenDispatched int64
-	for _, repo := range enabledRepos {
+	for _, admission := range admissions {
+		repo := admission.Repo
 		var active int
 		var dispatched int64
 		args := append(append([]any{}, deferredArgs...), repo)
 		args = append(args, candidatesArgs...)
+		capCond := ""
+		if admission.MaxActiveTasks > 0 {
+			capCond = " AND (SELECT COUNT(*) FROM tasks WHERE repo=c.repo AND " + taskSlotActive + deferredCond + ") < ?"
+			args = append(args, deferredArgs...)
+			args = append(args, admission.MaxActiveTasks)
+		}
 		err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM tasks WHERE repo=c.repo AND `+taskSlotHeld+deferredCond+`),
 			last_dispatched_at FROM discovery_cursors c WHERE c.repo=?
-			AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+candidates+`)`, args...).
+			AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+candidates+`)`+capCond, args...).
 			Scan(&active, &dispatched)
 		if errors.Is(ifMissing(err), ErrNotFound) {
 			continue
