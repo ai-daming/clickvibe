@@ -174,8 +174,10 @@ func TestComposePrioritizesClippedMatchesOverSummaryOnlyClauses(t *testing.T) {
 	const clipped = "Checks A & B & C & D & E & F failed."
 	const competing = "The report was saved."
 	const optional = "Filed."
+	const earlier = "The same region was selected."
 	const tail = "\n\n…"
-	brief := opening + "\n\n" + strings.Repeat("Review details. ", 20) + "\n\n" + clipped
+	lead := opening + "\n\n" + strings.Repeat("Review details. ", 20) + "\n\n"
+	brief := lead + clipped
 	summary := strings.Join([]string{opening, competing, clipped, optional}, "\n")
 	for _, tc := range []struct {
 		name string
@@ -220,6 +222,13 @@ func TestComposePrioritizesClippedMatchesOverSummaryOnlyClauses(t *testing.T) {
 			shown = visible(core)
 			if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, clipped) != 1 || strings.Contains(shown, competing) {
 				t.Fatalf("a lone leading summary addition displaced the clipped match: %q", shown)
+			}
+			terminalSummary := strings.Join([]string{opening, earlier, clipped, competing}, "\n")
+			core, used = Compose(lead+earlier+"\n"+clipped, terminalSummary, false, boundTestProse, visible)
+			shown = visible(core)
+			if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, clipped) != 1 ||
+				strings.Contains(shown, earlier) || strings.Contains(shown, competing) {
+				t.Fatalf("a competing clause displaced the terminal brief match: %q", shown)
 			}
 		})
 	}

@@ -155,12 +155,21 @@ func recoverClippedClauses(brief string, retained, recovery []string, preferClos
 	candidate := join(strings.Join(recovery, "\n"))
 	if !keepsMatches(candidate, recovery) {
 		// A lone summary-only closing clause can carry a different account of
-		// the cause. Reserve space for it ahead of clipped matches, which may
-		// be shared background. Keep clipped matches first for longer summaries
-		// with multiple distinct additions or a shared ending.
+		// the cause. Reserve space for it after any clipped match that also
+		// closes the original brief, and ahead of other clipped matches.
 		if preferClosingClause && len(recovery) > 1 {
 			last := len(recovery) - 1
-			recovery = append([]string{recovery[last]}, recovery[:last]...)
+			closing, clipped := recovery[last], recovery[:last]
+			preferred := []string{closing}
+			terminalKey := lastClauseKey(brief)
+			for i, part := range clipped {
+				if clauseKey(part) == terminalKey {
+					preferred = append([]string{part, closing}, clipped[:i]...)
+					clipped = clipped[i+1:]
+					break
+				}
+			}
+			recovery = append(preferred, clipped...)
 		}
 		// Give the confirmed visible clauses first claim on the budget.
 		// A large missing clause need not prevent a later one from fitting.
@@ -231,6 +240,23 @@ func clauses(line string) []string {
 		parts = append(parts, line[start:])
 	}
 	return parts
+}
+
+func lastClauseKey(text string) string {
+	for text != "" {
+		newline := strings.LastIndexByte(text, '\n')
+		parts := clauses(text[newline+1:])
+		for i := len(parts) - 1; i >= 0; i-- {
+			if key := clauseKey(parts[i]); key != "" {
+				return key
+			}
+		}
+		if newline < 0 {
+			break
+		}
+		text = text[:newline]
+	}
+	return ""
 }
 
 // commonPrefixLen returns the byte length of the longest common prefix of
