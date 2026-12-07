@@ -26,8 +26,6 @@ export const OTHER_TASK_ID = 'qa-task-other'
 export const MISSING_TASK_ID = 'qa-task-missing'
 /** The fixture worker actor id (the lead/reviewer ids are literal strings). */
 export const ACTOR_ID = 'actor-worker-1'
-export const TOKEN = 'fixture-valid-token'
-export const TOKEN_KEY = 'clickvibe.console.token'
 /**
  * Shared QA constant: exact NDJSON entry count of the soak run (run 18) that
  * the windowed browser groups drive. The harness imports this value for its

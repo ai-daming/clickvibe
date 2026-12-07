@@ -1,3 +1,5 @@
+import { REDACTION_PROBE } from './auth-helpers.mjs'
+
 // Mutable daemon-shaped API for the M2 scenario. The list snapshot cursor
 // models fixture state (the latest committed stream frame id) instead of a
 // hardcoded value, so retention resyncs, same-cursor replays and audited
@@ -78,7 +80,7 @@ const KIND_BY_STATE = {
   reconcile: 'reconcile_required',
 }
 
-export function createM2Fixture(snapshot, bearer, sendJSON) {
+export function createM2Fixture(snapshot, authMetadata, sendJSON) {
   const connections = new Set()
   const requests = []
   let eventId = 10
@@ -350,16 +352,11 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
     }
     if (!path.startsWith('/api/')) return false
 
-    const authorization = req.headers.authorization ?? null
     const idempotencyKey = req.headers['idempotency-key'] ?? null
     const ifMatch = req.headers['if-match'] ?? null
     const lastEventId = req.headers['last-event-id'] ?? null
     const body = method === 'GET' ? null : await readJSON(req)
-    requests.push({ method, path, authorization, idempotencyKey, ifMatch, lastEventId, body })
-    if (authorization !== bearer) {
-      response(res, 'unauthorized', 'Expected the fixture Bearer token', 401)
-      return true
-    }
+    requests.push({ method, path, ...authMetadata(req), idempotencyKey, ifMatch, lastEventId, body })
     if (method !== 'GET' && !idempotencyKey) {
       response(res, 'missing_key', 'Expected an Idempotency-Key', 400)
       return true
@@ -373,7 +370,7 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
       const id = decodeURIComponent(detailMatch[1])
       if (detail503Left > 0 && id === detail503Task) {
         detail503Left -= 1
-        managedError(res, 503, 'unavailable', 'fixture detail temporarily unavailable\n' + bearer)
+        managedError(res, 503, 'unavailable', 'fixture detail temporarily unavailable\n' + 'secret=' + REDACTION_PROBE)
         return true
       }
       const reply = () => {
@@ -510,7 +507,7 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
           // outcome is ambiguous, the state change is real (parked-500).
           capacity = body.max_concurrent_tasks
           if (parkedFailed) {
-            managedError(res, 500, 'internal_error', 'fixture capacity storage failure\n' + bearer)
+            managedError(res, 500, 'internal_error', 'fixture capacity storage failure\n' + 'secret=' + REDACTION_PROBE)
             return
           }
           sendJSON(res, 200, { max_concurrent_tasks: capacity, etag: '"qa-capacity"' })
@@ -534,11 +531,11 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
             return
           }
           if (body.required_label === 'bad-draft') {
-            managedError(res, 400, 'invalid_request', 'fixture rejected label for ' + bearer)
+            managedError(res, 400, 'invalid_request', 'fixture rejected label for ' + 'secret=' + REDACTION_PROBE)
             return
           }
           if (body.required_label === 'uncertain-draft') {
-            managedError(res, 500, 'internal_error', 'fixture storage error for ' + bearer)
+            managedError(res, 500, 'internal_error', 'fixture storage error for ' + 'secret=' + REDACTION_PROBE)
             return
           }
           if (body.required_label === 'parked-500') {
@@ -546,7 +543,7 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
             // outcome is ambiguous, the state change is real.
             config = { ...config, ...body }
             configRevision += 1
-            managedError(res, 500, 'internal_error', 'fixture storage error for ' + bearer)
+            managedError(res, 500, 'internal_error', 'fixture storage error for ' + 'secret=' + REDACTION_PROBE)
             return
           }
           config = { ...config, ...body }

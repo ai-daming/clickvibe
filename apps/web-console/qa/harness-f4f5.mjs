@@ -1,5 +1,6 @@
+import { FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession, REDACTION_PROBE } from './auth-helpers.mjs'
+
 // F4/F5 failure-path coverage against the managed M2 loopback fixture.
-const token = 'fixture-valid-token'
 const repo = 'ai-daming/clickvibe'
 const repoPath = '/api/v1/repos/' + repo + '/config'
 const testId = (id) => `[data-testid="${id}"]`
@@ -136,9 +137,10 @@ async function openConsole(width) {
       headers: { 'Content-Type': 'application/json' },
     })
   }
-  await waitFor('login form or signed-in console', () => visible(q('token-input')) || visible(q('tasks-page')))
-  if (q('token-input')) {
-    fill('token-input', token)
+  await waitFor('login form or signed-in console', () => visible(q('auth-password')) || visible(q('tasks-page')))
+  if (q('auth-password')) {
+    fill('auth-username', FIXTURE_USERNAME)
+    fill('auth-password', FIXTURE_PASSWORD)
     await click('sign-in')
   }
   return { frame, doc, win, q, text, visible, click, fill, navigate }
@@ -153,7 +155,7 @@ function checkCause(ui, where) {
   check(cause.includes('HTTP 503'), where + ': missing HTTP status: ' + cause)
   check(cause.includes('fixture detail temporarily unavailable'), where + ': missing cause: ' + cause)
   check(cause.includes('***'), where + ': missing redaction marker: ' + cause)
-  check(!cause.includes(token), where + ': leaked the fixture credential: ' + cause)
+  check(!cause.includes(REDACTION_PROBE), where + ': leaked the fixture credential: ' + cause)
   check(cause.length <= 280 && !/\r|\n/.test(cause), where + ': not a bounded single line: ' + cause)
 }
 
@@ -275,7 +277,7 @@ async function capacityHeld(ui) {
     put.path === '/api/v1/node/config' && put.body?.max_concurrent_tasks === 7,
     'unexpected parked write: ' + JSON.stringify(put),
   )
-  check(put.authorization === 'Bearer ' + token, 'parked PUT lost the exact Bearer header')
+  check(hasSession(put), 'parked PUT lacked the session cookie')
   check(put.ifMatch === null, 'capacity PUT must not carry If-Match')
   check(UUID_V4.test(put.idempotencyKey), 'unexpected Idempotency-Key shape: ' + put.idempotencyKey)
   f45.putKey = put.idempotencyKey
@@ -304,7 +306,7 @@ async function capacityFailure(ui) {
   const notice = text('node-capacity-result')
   check(notice.includes('HTTP 500'), 'notice lost the HTTP status: ' + notice)
   check(notice.includes('***'), 'notice lost the redaction marker: ' + notice)
-  check(!notice.includes(token), 'notice leaked the fixture credential: ' + notice)
+  check(!notice.includes(REDACTION_PROBE), 'notice leaked the fixture credential: ' + notice)
   check(notice.includes('The save outcome is uncertain.'), 'notice lost the uncertain guidance: ' + notice)
   check(notice.length <= 280 && !/\r|\n/.test(notice), 'notice is not a bounded single line: ' + notice)
   check(q('node-capacity-input').value === '7', 'draft lost across navigation')
@@ -339,7 +341,7 @@ async function checkOnce(ui, expectDraining) {
     delta.length === 1 && delta[0].method === 'GET' && delta[0].path === '/api/v1/node/info',
     'the check issued unexpected requests: ' + JSON.stringify(delta),
   )
-  check(delta[0].authorization === 'Bearer ' + token, 'the check GET lost the exact Bearer header')
+  check(hasSession(delta[0]), 'the check GET lacked the session cookie')
   check(writes(after).length === 1, 'the check issued a second PUT')
 }
 
@@ -372,10 +374,7 @@ async function requestAudit() {
     'Unexpected write ledger: ' + JSON.stringify(rendered),
   )
   check(actual[0].idempotencyKey === f45.putKey, 'the capacity PUT was retried or its key changed')
-  check(
-    requests.every(({ authorization }) => authorization === 'Bearer ' + token),
-    'Non-exact Bearer header',
-  )
+  check(requests.every(hasSession), 'Unexpected request authentication')
   const reads = requests.filter(({ method }) => method === 'GET')
   const allowed = [
     '/api/v1/node/info',

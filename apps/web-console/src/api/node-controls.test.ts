@@ -1,15 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { drainNode, hardStopNode, saveNodeCapacity, scanNode, undrainNode } from './node-controls'
 
-const token = 'fixture-control-secret'
+const SECRET = 'fixture-control-secret'
 const path = '/api/v1/node'
 
 describe('node writes', () => {
   afterEach(() => vi.useRealTimers())
 
-  it('sends each command with exact paths and bodies, authorization, and unique idempotency keys', async () => {
+  it('sends each command with exact paths, bodies, same-origin credentials, and unique idempotency keys', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ max_concurrent_tasks: 7 }))
-    const options = { token, fetchImpl }
+    const options = { fetchImpl }
     await drainNode(options, 'stage')
     await drainNode(options, 'task')
     await undrainNode(options)
@@ -29,9 +29,10 @@ describe('node writes', () => {
       const headers = new Headers(init?.headers)
       const key = headers.get('Idempotency-Key')
       expect(key).toMatch(/^[\da-f-]{32,36}$/)
-      expect(headers.get('Authorization')).toBe(`Bearer ${token}`)
+      // Cookie transport: no Authorization header ever leaves the console.
+      expect(headers.get('Authorization')).toBeNull()
       expect(headers.get('Content-Type')).toBe(init?.body ? 'application/json' : null)
-      expect(init).toMatchObject({ credentials: 'omit', redirect: 'error', cache: 'no-store' })
+      expect(init).toMatchObject({ credentials: 'same-origin', redirect: 'error', cache: 'no-store' })
       return key
     })
     expect(new Set(keys).size).toBe(6)
@@ -40,7 +41,7 @@ describe('node writes', () => {
   it('stops after a timeout with one request even when fetch ignores abort', async () => {
     vi.useFakeTimers()
     const fetchImpl = vi.fn<typeof fetch>(() => new Promise(() => {}))
-    const rejection = expect(hardStopNode({ fetchImpl, token })).rejects.toMatchObject({
+    const rejection = expect(hardStopNode({ fetchImpl })).rejects.toMatchObject({
       kind: 'network',
       cause: 'timed out after 10s (request deadline)',
     })
@@ -51,9 +52,9 @@ describe('node writes', () => {
 
   it('preserves a redacted daemon error without replaying the write', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () =>
-      Response.json({ error: { code: 'internal', message: `scan failed\nfor Bearer ${token}` } }, { status: 500 }),
+      Response.json({ error: { code: 'internal', message: `scan failed\nfor Bearer ${SECRET}` } }, { status: 500 }),
     )
-    await expect(scanNode({ fetchImpl, token })).rejects.toEqual({
+    await expect(scanNode({ fetchImpl })).rejects.toEqual({
       kind: 'server',
       status: 500,
       code: 'internal',

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  describeLoginFailure,
   describeSessionFailure,
   isRetryable,
   networkFailure,
@@ -29,6 +28,14 @@ describe('redactSecrets', () => {
     const out = redactSecrets('probe fixture-secret-token-123456 tail', TOKEN)
     expect(out).toBe('probe *** tail')
     expect(out).not.toContain(TOKEN)
+  })
+
+  it('redacts overlapping submitted secrets and their JSON-escaped forms', () => {
+    const current = 'space and "quotes"'
+    const next = current + '\nwith a suffix'
+    expect(redactSecrets('write failed for ' + JSON.stringify(next) + ' and ' + current, [current, next])).toBe(
+      'write failed for "***" and ***',
+    )
   })
 
   it('redacts Bearer credentials in echoed headers', () => {
@@ -137,39 +144,6 @@ describe('isRetryable', () => {
     expect(isRetryable({ kind: 'server', status: 400, code: 'x', message: 'y' })).toBe(false)
     expect(isRetryable({ kind: 'network', cause: 'x' })).toBe(true)
     expect(isRetryable({ kind: 'unauthorized' })).toBe(false)
-  })
-})
-
-describe('describeLoginFailure', () => {
-  it('names the 401 recovery action', () => {
-    const message = describeLoginFailure({ kind: 'unauthorized' })
-    expect(message).toContain('401')
-    expect(message).toContain('token')
-    expect(message).toContain('try again')
-  })
-
-  it('surfaces the daemon code and message for 5xx without swallowing them', () => {
-    const message = describeLoginFailure({
-      kind: 'server',
-      status: 503,
-      code: 'backends_unavailable',
-      message: 'runners offline',
-    })
-    expect(message).toContain('503')
-    expect(message).toContain('backends_unavailable')
-    expect(message).toContain('runners offline')
-  })
-
-  it('guides on network failures', () => {
-    const message = describeLoginFailure({ kind: 'network', cause: 'request failed before a response was received' })
-    expect(message).toContain('Cannot reach the daemon')
-    expect(message).toContain('daemon is running')
-  })
-
-  it('explains malformed responses', () => {
-    const message = describeLoginFailure({ kind: 'malformed', status: 200, message: 'body was not JSON: <html>' })
-    expect(message).toContain('unexpected response')
-    expect(message).toContain('<html>')
   })
 })
 

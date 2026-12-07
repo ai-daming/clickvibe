@@ -1,8 +1,9 @@
 /**
  * SSE client for `GET /api/v1/events/stream`.
  *
- * Uses `fetch` + `ReadableStream` (never `EventSource`) so the Bearer token
- * travels in the `Authorization` header. Handles UTF-8 chunk boundaries,
+ * Uses `fetch` + `ReadableStream` (never `EventSource`) over the same-origin
+ * session cookie (`credentials: 'same-origin'`, no `Authorization` header).
+ * Handles UTF-8 chunk boundaries,
  * CR/LF/CRLF terminators (including CRLF split across chunks), comments,
  * multiline `data:` fields, `id:`/`retry:` fields, bounded exponential
  * backoff reconnects with `Last-Event-ID`, and the daemon's `event: resync`
@@ -20,13 +21,7 @@ import {
   redactSecrets,
   toSingleLine,
 } from './api-error'
-import {
-  authorizationHeaders,
-  createRequestDeadline,
-  EVENTS_STREAM_PATH,
-  type RequestDeadline,
-  raceWithDeadline,
-} from './http'
+import { createRequestDeadline, EVENTS_STREAM_PATH, type RequestDeadline, raceWithDeadline } from './http'
 
 export interface SSEMessage {
   /** Most recent committed event ID, or an empty string after a reset. */
@@ -60,7 +55,6 @@ export interface EventStreamCallbacks {
 }
 
 export interface EventStreamOptions extends EventStreamCallbacks {
-  token(): string
   lastEventId(): string
   setLastEventId(id: string): void
   fetchImpl?: typeof fetch
@@ -328,7 +322,7 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
 
   // Redact first, bound second: a raw error must never be clipped around a
   // secret before the secret is replaced.
-  const safeReason = (text: string): string => toSingleLine(redactSecrets(text, options.token()), 160)
+  const safeReason = (text: string): string => toSingleLine(redactSecrets(text), 160)
 
   void run()
 
@@ -459,7 +453,6 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
       }
 
   async function openStream(): Promise<OpenOutcome> {
-    const token = options.token()
     const resume = options.lastEventId()
     // Fresh per-attempt budget covering pending headers and error bodies.
     const deadline = createRequestDeadline(attemptTimeoutMs, controller.signal)
@@ -470,14 +463,14 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         pending = fetchImpl(EVENTS_STREAM_PATH, {
           method: 'GET',
           headers: {
-            ...authorizationHeaders(token),
             Accept: 'text/event-stream',
             // Resume exactly where the stream left off; an int64-safe string.
             ...(resume !== '' ? { 'Last-Event-ID': resume } : {}),
           },
           signal: deadline.signal,
-          // Never leak credentials or caching semantics into the stream request.
-          credentials: 'omit',
+          // Cookie-authenticated transport: the session cookie rides only on
+          // this same-origin request; no Authorization header, no caching.
+          credentials: 'same-origin',
           cache: 'no-store',
           redirect: 'error',
         })
@@ -523,9 +516,9 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         let failure: ApiFailure
         try {
           const bodyText = await readErrorBody(response, deadline)
-          failure = parseDaemonError(response.status, bodyText, token)
+          failure = parseDaemonError(response.status, bodyText)
         } catch (cause) {
-          failure = knownStatusBodyFailure(response.status, cause, token)
+          failure = knownStatusBodyFailure(response.status, cause)
         }
         if (closed) return { kind: 'retry', reason: 'stream closed' }
         const reason = describeSessionFailure(failure)
