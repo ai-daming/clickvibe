@@ -2,12 +2,14 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -296,6 +298,19 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
 	if rt.turn == nil {
+		if rt.actor.ID == c.leadID {
+			recap := hasHumanReply(messages)
+			if !recap && trigger == "initial" && c.task.ReplyText != "" {
+				var err error
+				recap, err = c.hasFreshLeadReply(rt.latest)
+				if err != nil {
+					return err
+				}
+			}
+			if recap {
+				prompt = leadReplyRecap + "\n\n" + prompt
+			}
+		}
 		// The seeded Lead control round is the only session-reset boundary:
 		// a new round can arrive with mailbox input, so the decision keys on
 		// the seed boundary, never on the mailbox trigger alone.
@@ -330,6 +345,63 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		return ErrSteerUnsupported
 	})
 	return nil
+}
+
+func hasHumanReply(messages []store.ActorMessage) bool {
+	for _, message := range messages {
+		if message.Kind != "human_reply" {
+			continue
+		}
+		var reply struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(message.Payload, &reply) == nil && hasReplyText(reply.Message) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReplyText(reply string) bool {
+	return strings.ContainsFunc(reply, func(r rune) bool {
+		return unicode.IsGraphic(r) && !unicode.IsSpace(r)
+	})
+}
+
+// A setup or reviewer pause may be resolved before a Lead mailbox exists.
+// ReplyText is retained across rounds, so correlate it with the latest
+// Attention and compare its resolution against actual execution history.
+func (c *TaskController) hasFreshLeadReply(previous *store.ActorTurn) (bool, error) {
+	var attention store.Attention
+	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		var err error
+		attention, err = tx.LatestAttention(c.task.ID)
+		return err
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if attention.Kind != store.NeedsInput || attention.Status != "resolved" || attention.ResolvedByChannel == "" ||
+		attention.Response != c.task.ReplyText || !hasReplyText(attention.Response) || attention.ResolvedAt == nil ||
+		(previous != nil && !attention.ResolvedAt.After(previous.StartedAt)) {
+		return false, nil
+	}
+	runs, err := c.config.Store.LegacyRuns(c.ctx, c.task.ID, false)
+	if err != nil {
+		return false, err
+	}
+	for _, run := range runs {
+		// WAIT replies can resume review before a later Lead rework round.
+		// A setup retry itself is still followed by the first Lead recap.
+		if (run.Role == roleReview || run.Role == roleLead && run.Label != "worktree setup") &&
+			!run.StartedAt.Before(*attention.ResolvedAt) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64) error {

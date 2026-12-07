@@ -309,6 +309,8 @@ stateDiagram-v2
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
   - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文再次回复 `/resume`。
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
+- `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先脱敏再折叠为单行，最长 120 个 Unicode 码点（含省略号）。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
+- 从 `needs_input` 恢复的 Lead 回合先用已有的公开进度通路，在执行或调用工具前用一两句白话复述对答复的理解及工作边界，省略私密信息和凭据，再直接继续执行。Lead 识别邮箱答复，也能在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 
 ### 8.2 Control HTTP API & SSE 契约
 契约维护在 [docs/contracts/daemon-api.openapi.yaml](../contracts/daemon-api.openapi.yaml)。全部端点要求 Bearer Token 鉴权、默认监听 `127.0.0.1:7857`、写端点支持 `Idempotency-Key`：

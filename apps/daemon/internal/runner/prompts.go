@@ -54,6 +54,10 @@ or infrastructure blocker, immediately return {"status":"needs_input","question"
 Name the check and the human action needed. Omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
+const leadReplyRecap = `本轮从人工答复恢复。执行任何工作或调用工具前，先发一条用户可见的进度（Codex 的 commentary 或 Pi 的公开助手消息）。
+用 1–2 句白话复述你对最新答复的理解和接下来的工作边界。用自己的话概括，省略私密细节和凭据。
+发完后立即按答复继续执行，无需等待再次确认。不要仅为这次复述返回 needs_input。`
+
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""

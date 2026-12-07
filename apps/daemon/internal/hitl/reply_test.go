@@ -1,0 +1,244 @@
+package hitl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func TestControlAPIReplySourceIsEventOnly(t *testing.T) {
+	ctx, db, task := fixture(t, store.NeedsInput)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.NewAttention(task, KindNeedsInput, "Continue?")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, cursor, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.New(api.Options{Store: db, Token: "fixture-token",
+		ApplyAction: func(ctx context.Context, tx *store.Tx, id, action string, body []byte) (store.Task, error) {
+			return Apply(ctx, tx, id, action, ChannelControlAPI, body)
+		},
+	})
+	taskPath := "/api/v1/tasks/" + task.ID
+	for _, tc := range []struct {
+		method, path, body, token string
+		status                    int
+	}{
+		{http.MethodPost, taskPath + "/reply", `{"text":"continue","reply_source":"feishu"}`, "", http.StatusUnauthorized},
+		{http.MethodPost, taskPath + "/reply", `{"text":"continue","reply_source":"feishu"}`, "fixture-token", http.StatusOK},
+		{http.MethodPost, taskPath + "/reply", `{"text":"continue","reply_source":"feishu"}`, "fixture-token", http.StatusOK},
+		{http.MethodGet, taskPath, "", "fixture-token", http.StatusOK},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Idempotency-Key", "fixture-reply")
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != tc.status || strings.Contains(resp.Body.String(), "human_reply") {
+			t.Fatalf("%s %s returned %d: %s", tc.method, tc.path, resp.Code, resp.Body)
+		}
+	}
+	events, _, _, err := db.Events(ctx, cursor)
+	if err != nil || len(events) != 2 || events[0].Type != "attention.changed" ||
+		events[1].Type != "task.updated" || !strings.Contains(string(events[1].Payload), `"human_reply":{"source":"feishu","summary":"continue"}`) {
+		t.Fatalf("expected one accepted-reply update, events = %v, err = %v", events, err)
+	}
+}
+
+func TestReplyTaskUpdatedMetadata(t *testing.T) {
+	const secret = "privateOpaqueCredential"
+	longReply := " 先用蓝色\r\n\tBearer " + secret + " \x00再核验\u2028" + strings.Repeat("边", 130)
+	for _, tc := range []struct {
+		name, state, channel, marker, reply, source, summary string
+		retain                                               bool
+	}{
+		{"web console", store.NeedsInput, ChannelControlAPI, "", "继续验证", "web_console", "继续验证", false},
+		{"github ignores override", store.NeedsInput, ChannelGitHubComment, "feishu", "继续验证", "github_comment", "继续验证", false},
+		{"feishu retained slot", store.NeedsInput, ChannelControlAPI, "feishu", longReply, "feishu", "", true},
+		{"unknown marker", store.NeedsInput, ChannelControlAPI, "future", "继续验证", "web_console", "继续验证", false},
+		{"rework", store.ReadyToMerge, ChannelControlAPI, "feishu", "缩小范围\nBearer " + secret, "feishu", "缩小范围 Bearer [REDACTED]", false},
+		{"empty display", store.NeedsInput, ChannelControlAPI, "", "\x00\x1b", "web_console", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, task := fixture(t, tc.state)
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				if tc.retain {
+					actor := store.Actor{ID: "running-worker", TaskID: task.ID, Role: "worker", Label: "worker", Backend: "pi", State: store.ActorIdle}
+					if err := tx.CreateActor(&actor); err != nil {
+						return err
+					}
+					turn := store.ActorTurn{ActorID: actor.ID, TaskID: task.ID, TriggerKind: "initial"}
+					if err := tx.StartActorTurn(&turn, nil); err != nil {
+						return err
+					}
+				}
+				if tc.state == store.ReadyToMerge {
+					task.Steering = []string{"keep existing tests"}
+					if err := tx.SaveTask(&task); err != nil {
+						return err
+					}
+				}
+				return tx.NewAttention(task, tc.state, "如何继续？")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, cursor, _, err := db.Events(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(map[string]string{"reply": tc.reply, "reply_source": tc.marker})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var updated store.Task
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				var err error
+				updated, err = Apply(ctx, tx, task.ID, "reply", tc.channel, body)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			events, _, _, err := db.Events(ctx, cursor)
+			if err != nil || len(events) != 2 || events[0].Type != "attention.changed" || events[1].Type != "task.updated" {
+				t.Fatalf("reply events = %v, err = %v", events, err)
+			}
+			var attention store.Attention
+			if err := json.Unmarshal(events[0].Payload, &attention); err != nil {
+				t.Fatal(err)
+			}
+			if attention.ResolvedByChannel != tc.channel || attention.Response != strings.TrimSpace(tc.reply) {
+				t.Fatalf("attention lost original transport or response: %+v", attention)
+			}
+			var event struct {
+				store.Task
+				HumanReply *struct {
+					Source  string `json:"source"`
+					Summary string `json:"summary"`
+				} `json:"human_reply"`
+			}
+			if err := json.Unmarshal(events[1].Payload, &event); err != nil {
+				t.Fatal(err)
+			}
+			wantState := store.Queued
+			if tc.retain {
+				wantState = store.Running
+			}
+			if event.State != wantState || event.ID != task.ID || event.Revision != updated.Revision ||
+				event.HumanReply == nil || event.HumanReply.Source != tc.source {
+				t.Fatalf("unexpected task event: %s", events[1].Payload)
+			}
+			summary := event.HumanReply.Summary
+			if tc.retain {
+				if utf8.RuneCountInString(summary) != 120 || !strings.HasSuffix(summary, "…") ||
+					!strings.HasPrefix(summary, "先用蓝色 Bearer [REDACTED] 再核验 ") {
+					t.Fatalf("summary was not redacted, folded and clipped: %q", summary)
+				}
+			} else if summary != tc.summary {
+				t.Fatalf("summary = %q, want %q", summary, tc.summary)
+			}
+			if strings.ContainsFunc(summary, func(r rune) bool {
+				return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ')
+			}) || strings.Contains(string(events[1].Payload), secret) {
+				t.Fatalf("unsafe task.updated event: %s", events[1].Payload)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, task := range []store.Task{updated, got} {
+				data, err := json.Marshal(task)
+				if err != nil || strings.Contains(string(data), "human_reply") {
+					t.Fatalf("normal task representation = %s, err = %v", data, err)
+				}
+			}
+			if tc.state == store.ReadyToMerge {
+				if !slices.Equal(got.Steering, []string{"keep existing tests", tc.reply}) ||
+					!slices.Equal(event.Steering, []string{"keep existing tests"}) {
+					t.Fatal("rework must remain steering internally and omit only the reply text in the reply event")
+				}
+				if _, claimed, err := db.Claim(ctx, 1, []string{task.Repo}); err != nil || !claimed {
+					t.Fatalf("claim rework: claimed = %v, err = %v", claimed, err)
+				}
+				events, _, _, err := db.Events(ctx, events[1].ID)
+				if err != nil || len(events) != 1 || events[0].Type != "task.updated" ||
+					strings.Contains(string(events[0].Payload), secret) || strings.Contains(string(events[0].Payload), "human_reply") {
+					t.Fatalf("unexpected follow-up events = %v, err = %v", events, err)
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidReplyAndOtherActionsOmitReplyMetadata(t *testing.T) {
+	for _, tc := range []struct{ action, state, effect string }{
+		{"cancel", store.NeedsInput, ""},
+		{"steer", store.Running, ""},
+		{"approve_merge", store.ReadyToMerge, ""},
+		{"resume", store.Reconcile, "push:abc123"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			ctx, db, task := fixture(t, tc.state)
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				task.ReviewedSHA, task.PendingEffect = "approved-head", tc.effect
+				if task.State == store.Reconcile {
+					task.ResumeState = store.Running
+				}
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				switch task.State {
+				case store.Running:
+					return nil
+				case store.Reconcile:
+					return tx.NewReconcileAttention(task, "Continue?", nil)
+				default:
+					return tx.NewAttention(task, task.State, "Continue?")
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, cursor, _, err := db.Events(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.Change(ctx, func(tx *store.Tx) error {
+				_, err := Apply(ctx, tx, task.ID, "reply", ChannelControlAPI, []byte(`{"text":" \n\t","reply_source":"feishu"}`))
+				return err
+			})
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("blank reply error = %v", err)
+			}
+			if events, _, _, err := db.Events(ctx, cursor); err != nil || len(events) != 0 {
+				t.Fatalf("blank reply produced events = %v, err = %v", events, err)
+			}
+			body := `{"reply_source":"feishu"}`
+			if tc.action == "steer" {
+				body = `{"text":"prefer fewer edits","reply_source":"feishu"}`
+			}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				_, err := Apply(ctx, tx, task.ID, tc.action, ChannelControlAPI, []byte(body))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			events, _, _, err := db.Events(ctx, cursor)
+			if err != nil || len(events) == 0 || events[len(events)-1].Type != "task.updated" ||
+				strings.Contains(string(events[len(events)-1].Payload), "human_reply") {
+				t.Fatalf("non-reply action events = %v, err = %v", events, err)
+			}
+		})
+	}
+}

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
@@ -24,10 +26,11 @@ const (
 )
 
 type payload struct {
-	Text        string `json:"text,omitempty"`
-	Reply       string `json:"reply,omitempty"`
-	AttentionID *int64 `json:"attention_id,omitempty"`
-	Revision    *int64 `json:"revision,omitempty"`
+	Text        string          `json:"text,omitempty"`
+	Reply       string          `json:"reply,omitempty"`
+	AttentionID *int64          `json:"attention_id,omitempty"`
+	Revision    *int64          `json:"revision,omitempty"`
+	ReplySource json.RawMessage `json:"reply_source,omitempty"`
 }
 
 // Apply advances one task and resolves its attention in the caller's transaction.
@@ -225,10 +228,38 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, err
 		}
 	}
-	if err := tx.SaveTask(&task); err != nil {
+	if action == "reply" {
+		err = tx.SaveTaskWithHumanReply(&task, displayReply(channel, input.ReplySource, text))
+	} else {
+		err = tx.SaveTask(&task)
+	}
+	if err != nil {
 		return store.Task{}, err
 	}
 	return task, nil
+}
+
+func displayReply(channel string, marker json.RawMessage, text string) store.HumanReply {
+	var source string
+	switch channel {
+	case ChannelControlAPI:
+		source = "web_console"
+		var requested string
+		if json.Unmarshal(marker, &requested) == nil && requested == "feishu" {
+			source = requested
+		}
+	case ChannelGitHubComment:
+		source = ChannelGitHubComment
+	}
+	fields := strings.FieldsFunc(github.RedactDiagnostic(text), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	})
+	summary := strings.Join(fields, " ")
+	const limit = 120
+	if runes := []rune(summary); len(runes) > limit {
+		summary = string(runes[:limit-1]) + "…"
+	}
+	return store.HumanReply{Source: source, Summary: summary}
 }
 
 // EffectPhase maps journaled operations to the daemon phase allowed to recover

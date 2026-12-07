@@ -202,7 +202,26 @@ func (task *Task) ciRepairRoundsForSave() int {
 	return task.CIRepairRounds
 }
 
+// HumanReply is display metadata for the task update that accepts a reply.
+type HumanReply struct {
+	Source  string `json:"source,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type taskUpdatedEvent struct {
+	*Task
+	HumanReply *HumanReply `json:"human_reply,omitempty"`
+}
+
 func (tx *Tx) SaveTask(task *Task) error {
+	return tx.saveTask(task, nil)
+}
+
+func (tx *Tx) SaveTaskWithHumanReply(task *Task, reply HumanReply) error {
+	return tx.saveTask(task, &reply)
+}
+
+func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 	steering, err := encode(task.Steering)
 	if err != nil {
 		return err
@@ -227,7 +246,37 @@ func (tx *Tx) SaveTask(task *Task) error {
 	task.Revision++
 	task.UpdatedAt = now
 	task.CIRepairRounds = ciRepairRounds
-	return tx.Event("task.updated", task.ID, task)
+	eventTask := *task
+	if len(task.Steering) > 0 {
+		// Merge-queue replies remain steering for execution and are durable in
+		// Attention. Exclude those reply texts from the SSE projection even
+		// when a later task update carries the accumulated steering.
+		eventTask.Steering, err = tx.eventSteering(task.ID, steering)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Event("task.updated", task.ID, taskUpdatedEvent{Task: &eventTask, HumanReply: reply})
+}
+
+func (tx *Tx) eventSteering(taskID, steering string) ([]string, error) {
+	rows, err := tx.Query(`SELECT s.value FROM json_each(?) s
+		WHERE s.value NOT IN (SELECT response_text FROM attentions WHERE task_id=? AND kind=?
+			AND status='resolved' AND response_text<>'')
+		ORDER BY s.key`, steering, taskID, ReadyToMerge)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	values := []string{}
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		values = append(values, value)
+	}
+	return values, rows.Err()
 }
 
 func requireOne(result sql.Result) error {
