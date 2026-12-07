@@ -103,6 +103,7 @@ apps/daemon/
       "repo": "ai-daming/side-project",
       "base_branch": "dev",
       "merge_policy": "auto-if-green",
+      "protected_paths": ["AGENTS.md", "deploy/**", "apps/**/migrations/*.sql"],
       "required_label": "clickvibe:ready"
     },
     {
@@ -132,6 +133,10 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
 升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
+
+可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
+
+部署后修改文件中的路径规则需重启 Daemon 生效。SIGHUP 也校验路径规则，成功时仅更新节点并发容量。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -188,6 +193,7 @@ stateDiagram-v2
   ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
   merging --> queued: 基线推进时排队恢复 Lead 同步，审查失效时排队恢复 Review
+  merging --> ready_to_merge: 命中受保护路径或无法核实变更文件 (发 HITL / 释放槽位)
   merging --> merged: 合并守卫通过并合并成功
   merged --> [*]
 
@@ -249,8 +255,9 @@ stateDiagram-v2
 
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
-- **`ready_to_merge` 人工返工**：在 `manual` 模式下等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
+- **`ready_to_merge` 人工返工**：等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
 - **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
+- **受保护路径**。当 `merge_policy` 为 `auto-if-green` 且 `protected_paths` 非空，合并守卫在持锁核对 reviewed HEAD、基线和 CI 后、写入合并意图前，通过仓库级 GitHub PR files GET 读取最多一页。重命名前后的路径均参与匹配。GitHub 该接口最多可提供 3,000 个文件，Daemon 在第一页达到 100 个文件时即要求人工确认，以免组合不同 PR 版本的分页结果。读到有效列表后再验证 PR 身份与基线。命中或无法取得完整可靠的文件证据时，任务进入 `ready_to_merge`，GitHub 和飞书展示命中的路径或经过脱敏的简短原因。人工批准仅适用于已审 HEAD，仍须通过原合并守卫。已明确授权的同一合并重放沿用记录中的意图。有效列表无命中时自动合并，空列表配置和手动仓库沿用原流程。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。

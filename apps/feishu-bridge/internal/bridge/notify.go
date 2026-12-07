@@ -190,6 +190,9 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 
 const needsInputIntro = "任务想跟你确认几个问题："
 
+// Keep in sync with the daemon HITL ready_to_merge prompt's first-line prefix.
+const protectedPathsApprovalPrefix = "保护路径审批 · "
+
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
@@ -206,7 +209,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	if scoped {
 		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
 	}
-	var core, appendix string
+	var core, appendix, policyReason string
 	switch attention.Kind {
 	case kindNeedsInput:
 		prefix = needsInputIntro
@@ -222,6 +225,12 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			instructions = mergeReadyApprovalPrefix + instructions
 		}
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
+		line, _, _ := strings.Cut(attention.PromptText, "\n")
+		if reason, ok := strings.CutPrefix(line, protectedPathsApprovalPrefix); ok {
+			if safe := s.recoveryDiagnostic(reason, 512); safe != "" {
+				policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+safe, 540)
+			}
+		}
 	case kindReconcile:
 		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
 		// Split before redacting and flattening the diagnostic, so each block
@@ -239,7 +248,14 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			instructions = recoveryNotice("", route, binding, &detail, nil)
 		}
 	}
-	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
+	coreLimit := feishu.AttentionCoreRunes
+	var policyBlock string
+	if policyReason != "" {
+		// The policy line is literal even when a Git filename contains markup.
+		policyBlock = "\n\n```\n" + policyReason + "\n```"
+		coreLimit -= len([]rune(policyBlock))
+	}
+	core = feishu.AttentionMarkdown(core, coreLimit)
 	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 
 	link := detail.PRURL
@@ -250,7 +266,10 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	}
 
-	body, cardCore := prefix, prefix
+	body, cardCore := prefix, prefix+policyBlock
+	if policyReason != "" {
+		body += "\n" + policyReason
+	}
 	if core != "" {
 		cardCore += "\n\n" + core
 		if attention.Kind == kindReconcile {

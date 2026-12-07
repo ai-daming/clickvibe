@@ -18,6 +18,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
+// ProtectedPathsApprovalPrefix identifies the daemon-generated first line of a
+// ready_to_merge prompt. Feishu bridge recognizes the same wire prefix.
+const ProtectedPathsApprovalPrefix = "保护路径审批 · "
+
 const (
 	commentRef   = store.AttentionCommentRef
 	markerPrefix = "<!-- clickvibe:attention "
@@ -187,6 +191,11 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindNeedsInput:
 		instructions = "Reply here with your answer."
 	case KindReadyToMerge:
+		if line, rest, ok := strings.Cut(body, "\n"); ok && strings.HasPrefix(line, ProtectedPathsApprovalPrefix) {
+			// Indented code presents changed filenames and CLI diagnostics as
+			// literal text, including any Markdown links or user mentions.
+			body = "    " + line + "\n\n" + rest
+		}
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
 		// One pre-write snapshot (after the durable claim, before the POST)

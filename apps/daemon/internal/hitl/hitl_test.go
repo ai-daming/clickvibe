@@ -1137,3 +1137,37 @@ func TestRetryMergeIsMergeOnly(t *testing.T) {
 		t.Errorf("/retry-merge on merge produced %q, want resolve_unmerged", action)
 	}
 }
+
+func TestGitHubProtectedPathsApprovalRendersLiteralReason(t *testing.T) {
+	ctx, db, task := fixture(t, store.Reviewing)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PRNumber = 17
+		task.PRURL = "https://github.com/acme/repo/pull/17"
+		task.ReviewedSHA = "reviewed-head"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const firstLine = ProtectedPathsApprovalPrefix + `命中受保护路径 "protected/[link](https://example.test)/@someone.txt"`
+	prompt := firstLine + "\n审查已通过，请确认是否合并。"
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReadyToMerge, Prompt: prompt}, task); err != nil {
+		t.Fatal(err)
+	}
+	gh := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || gh.posts != 1 {
+		t.Fatalf("publish approval: %v posts=%d", err, gh.posts)
+	}
+	comment := gh.comments[0].Body
+	if !strings.HasPrefix(comment, "    "+firstLine+"\n\n审查已通过") ||
+		!strings.Contains(comment, task.PRURL) || !strings.Contains(comment, "`/approve`") ||
+		!strings.Contains(comment, "request changes") {
+		t.Fatalf("approval comment lost its literal reason, link or instructions: %q", comment)
+	}
+	for _, action := range []string{"/resolve-unmerged", "/resume", "/retry-merge"} {
+		if strings.Contains(comment, action) {
+			t.Fatalf("approval comment included reconciliation action %q", action)
+		}
+	}
+}

@@ -156,7 +156,10 @@ func TestMergeChecksPending(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, func() error {
+		t.Fatal("the pre-write hook ran during CI polling")
+		return nil
+	})
 	if !errors.Is(err, ErrChecksPending) {
 		t.Fatalf("err = %v, want ErrChecksPending", err)
 	}
