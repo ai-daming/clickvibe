@@ -71,20 +71,6 @@ func tag(payload []byte) string {
 	return fmt.Sprintf("\"%x\"", hash)
 }
 
-// IsStrongRepoETag reports whether s is a single strong HTTP entity tag.
-// The syntax is byte-oriented and permits obs-text (0x80-0xff).
-func IsStrongRepoETag(s string) bool {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
-		return false
-	}
-	for i := 1; i < len(s)-1; i++ {
-		if b := s[i]; b <= ' ' || b == '"' || b == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 func withOverride(base config.Repo, override store.Override, err error) (config.Repo, string, error) {
 	if errors.Is(err, store.ErrNotFound) {
 		payload, err := persistedConfig(base)
@@ -97,7 +83,7 @@ func withOverride(base config.Repo, override store.Override, err error) (config.
 	etag := override.ETag
 	// Expose ASCII tags so clients can send the JSON value back byte-for-byte
 	// in a Fetch If-Match header.
-	if !IsStrongRepoETag(etag) || strings.IndexFunc(etag, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+	if !config.IsStrongRepoETag(etag) || strings.IndexFunc(etag, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
 		etag = tag(override.Payload)
 	}
 	return repo, etag, err
