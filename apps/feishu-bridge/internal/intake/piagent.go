@@ -1137,12 +1137,13 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 	b.WriteString(`
 调用工具前，可以用一句简短的话向群里说明你准备核对什么，或已经核对到什么。写可公开的摘要。
 最终一轮请只输出一个 JSON 对象（不要多余文字、不要代码块标记）：
-{"intent":"complete|cancel|hold|supplement|unclear|already_satisfied","reply":"给群里的人话回复，一两句","decision_message_id":"作为 complete/cancel 依据的那条消息的 message_id","decision_sender_open_id":"那条消息发送人的 open_id","issue_draft":{"title":"<50字内标题>","goal":"目标","problem_evidence":"背景、已核实的事实锚点与截图细节；只写已核实的事实，未知的信息一律标 unknown","non_goals":"本次范围以外的事项","acceptance_criteria":"每行一条客观可验证的条件","dependencies":[],"architecture_impact":"影响及其约束锚点；明确无影响写 none，未知写 unknown","design_module_anchors":["技术体检中已核实的模块/文档锚点"],"technical_constraints":["技术体检中已核实的必须遵守的技术约束"]},"duplicate_choice":"reuse|new（仅在被问过沿用/新建时填）","duplicate_issue":0,"preflight_evidence":[{"path":"仓库内相对路径","fact":"在快照里核实到的具体事实"}],"preflight_difference":"仅预检待定且提出人指出差异时：原样摘自所引消息原文的业务差异片段（不得转述，纯授权或应答短语不算）","preflight_difference_message_id":"仅预检待定 complete 时：那条差异说明消息的 message_id"}
+{"intent":"complete|cancel|hold|supplement|unclear|already_satisfied","reply":"给群里的人话回复，一两句","scope_restatement":"仅补充/待确认且范围已整理好、待提出人确认时：一两句平实中文重述目标与已商定的排除范围（其他意图不要填）","decision_message_id":"作为 complete/cancel 依据的那条消息的 message_id","decision_sender_open_id":"那条消息发送人的 open_id","issue_draft":{"title":"<50字内标题>","goal":"目标","problem_evidence":"背景、已核实的事实锚点与截图细节；只写已核实的事实，未知的信息一律标 unknown","non_goals":"本次范围以外的事项","acceptance_criteria":"每行一条客观可验证的条件","dependencies":[],"architecture_impact":"影响及其约束锚点；明确无影响写 none，未知写 unknown","design_module_anchors":["技术体检中已核实的模块/文档锚点"],"technical_constraints":["技术体检中已核实的必须遵守的技术约束"]},"duplicate_choice":"reuse|new（仅在被问过沿用/新建时填）","duplicate_issue":0,"preflight_evidence":[{"path":"仓库内相对路径","fact":"在快照里核实到的具体事实"}],"preflight_difference":"仅预检待定且提出人指出差异时：原样摘自所引消息原文的业务差异片段（不得转述，纯授权或应答短语不算）","preflight_difference_message_id":"仅预检待定 complete 时：那条差异说明消息的 message_id"}
 
 字段说明：
 - design_module_anchors / technical_constraints：只写技术体检中已核实的模块锚点（相关路径、需复用的组件）与技术约束；没有就不填或留空数组，不知道的信息一律写 unknown，绝不编造。
 - preflight_evidence：仅 intent=already_satisfied 时必填，至少一条（path 必须是仓库内相对路径，fact 写核实到的具体事实）；already_satisfied 不得带 issue_draft、decision_* 或 duplicate_*。
 - preflight_difference / preflight_difference_message_id：仅预检待定且输出 complete 时必填；preflight_difference 必须原样摘自所引消息原文（非空片段），「开始吧」「好的，可以了，开始吧」等纯授权短语，以及「嗯」「嗯嗯」「哦」「啊」「行」「收到」等应答与语气词（含标点组合）都不算业务差异；其他意图一律不要填。
+- scope_restatement（可选）：仅在 supplement 或 unclear 的建单前确认回复中、且范围已明确可供确认时填写。用一两句平实中文重述目标和已商定的范围外事项，在 reply 中保留原有的建单确认请求。issue_draft 可为 null。已有有效授权时按原有建单规则处理，无需为复述再确认一次。面向群里的文字使用日常用语，避免提示词和字段术语。
 
 有直接前置依赖时，dependencies 填 "#123" 或 "owner/repo#123" 组成的数组。
 涉及外部调用、暂停或人工介入时，acceptance_criteria 至少包含一条失败路径，说明错误如何呈现及可用的处理动作。

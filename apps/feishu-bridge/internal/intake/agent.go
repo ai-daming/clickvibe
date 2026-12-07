@@ -130,6 +130,8 @@ type PreflightEvidence struct {
 type Result struct {
 	Intent string `json:"intent"`
 	Reply  string `json:"reply"`
+	// ScopeRestatement is optional chat text for a scope-ready confirmation reply.
+	ScopeRestatement string `json:"scope_restatement,omitempty"`
 	// DecisionMessageID / DecisionSenderOpenID point at the specific unhandled
 	// batch message that justifies a complete/cancel decision. The service
 	// enforces that the row exists, is unhandled and was sent by the requester.
