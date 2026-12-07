@@ -20,6 +20,7 @@ tags:
   - name: node
   - name: repos
   - name: discovery
+  - name: maintenance
   - name: tasks
   - name: events
   - name: stats
@@ -377,6 +378,140 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/maintenance/playbooks:
+    get:
+      tags: [maintenance]
+      summary: 列出内置维护手册
+      operationId: listMaintenancePlaybooks
+      responses:
+        '200':
+          description: 按内置顺序返回手册目录
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [playbooks]
+                properties:
+                  playbooks:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, title, description]
+                      properties:
+                        id: { type: string }
+                        title: { type: string }
+                        description: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/maintenance/playbooks/preview:
+    post:
+      tags: [maintenance]
+      summary: 预览维护 Issue 的标题和正文
+      description: 仅在本地解析托管仓库和渲染草稿。调用者使用 Bearer 或满足同源检查的会话 Cookie。
+      operationId: previewMaintenancePlaybook
+      requestBody: { $ref: '#/components/requestBodies/MaintenanceRequest' }
+      responses:
+        '200':
+          description: 可提交给 GitHub 的草稿
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title, body]
+                properties:
+                  title: { type: string, description: 最多 256 个 UTF-8 字节 }
+                  body: { type: string, description: 最多 65536 个 UTF-8 字节 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/MaintenanceBodyTooLarge' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/maintenance/issues:
+    post:
+      tags: [maintenance]
+      summary: 从内置手册创建维护 Issue 并请求发现扫描
+      description: |
+        使用当前解析到的托管仓库身份、凭据和 required_label。调用者使用 Bearer 或满足同源检查的会话 Cookie。
+        写入 GitHub 前先提交 SQLite 待确认记录。相同键、方法、路径和原始请求体（及 If-Match）
+        重放已存储的 201 或 502，返回 Idempotent-Replay: true。格式或字段顺序的变化也会改变原始请求体。
+        已确认的精确重放优先于当前仓库配置和发现就绪检查。键与其他控制写端点共享，记录跨重启保留且无自动过期。
+        新建仅允许已启用且已初始化发现起点的托管仓库。就绪检查返回 409 时，Daemon 不保留待确认记录或调用 GitHub。
+        仓库禁用时先启用，再请求首次发现扫描。发现起点未初始化时，调用 POST /api/v1/discovery/scan 并等待扫描初始化，
+        然后用同一个 Idempotency-Key 重试。GitHub 的 created_at 精确到秒，若发现起点晚于当前 UTC 整秒，
+        则等到该起点所在秒结束后用同一个键重试。
+        仍在处理或结局未确认时返回 409。
+        待确认记录会保留。远端写入仅尝试一次。收到未确认结果后，发起任何新创建前先检查 GitHub。
+        结果落库无法确认时，当前响应附 Idempotency-Status: unconfirmed，保留已知的远端结果，重放时可能仍收到 409。
+        确认创建且发现可用时请求一次常规扫描。信号可能被合并，扫描异步进行并遵循现有准入和 FIFO 规则。
+        后续扫描失败由 Daemon 异步记录。创建请求会携带配置的 required_label。
+        GitHub 响应的标签列表缺少该标签时仍可请求扫描，Issue 须具备该标签方可准入。
+        确认 Issue 标签和仓库启用状态后，可通过 POST /api/v1/discovery/scan 再次请求扫描。
+        这些端点是增量扩展，复用现有数据库表及控制端点认证。
+      operationId: createMaintenanceIssue
+      parameters:
+        - $ref: '#/components/parameters/MaintenanceIdempotencyKey'
+      requestBody: { $ref: '#/components/requestBodies/MaintenanceRequest' }
+      responses:
+        '201':
+          description: GitHub 已确认创建 Issue。已知即时发现问题通过 scan_warning 返回。
+          headers:
+            Idempotent-Replay: { $ref: '#/components/headers/IdempotentReplay' }
+            Idempotency-Status: { $ref: '#/components/headers/MaintenanceJournalStatus' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issue_number, issue_url, title]
+                properties:
+                  issue_number: { type: integer, minimum: 1 }
+                  issue_url: { type: string, format: uri }
+                  title: { type: string }
+                  scan_warning:
+                    type: string
+                    description: 已知即时发现问题，例如扫描触发不可用或 GitHub 响应缺少准入标签。
+        '400':
+          description: 请求格式或字段不符合要求，或缺少合法的 Idempotency-Key（invalid_idempotency_key）。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: |
+            键已用于不同请求（idempotency_key_conflict），或相同请求仍待确认（idempotency_key_pending）。
+            仓库禁用（discovery_repo_disabled）时先启用再扫描。
+            发现起点未初始化（discovery_not_initialized）时请求扫描。
+            发现起点晚于当前 UTC 整秒（discovery_start_floor_not_reached）时等待该起点所在秒结束。
+            就绪后可使用原键重试。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/MaintenanceBodyTooLarge' }
+        '500':
+          description: |
+            本地配置、鉴权、发现起点读取或幂等日志错误。无法确认或提交待确认记录时返回 idempotency_journal_unavailable。
+            发现起点读取出错（discovery_cursor_unavailable）时，查看 Daemon 日志并恢复本地存储后可使用原键重试。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: GitHub 创建阶段失败，包含有界、单行、脱敏的原因。写入仅尝试一次，远端结果可能不确定。
+          headers:
+            Idempotent-Replay: { $ref: '#/components/headers/IdempotentReplay' }
+            Idempotency-Status: { $ref: '#/components/headers/MaintenanceJournalStatus' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: GitHub Issue 创建功能不可用（issue_creation_unavailable）。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/tasks:
     get:
@@ -739,6 +874,9 @@ components:
     IdempotentReplay:
       description: 命中幂等键重放时返回 true
       schema: { type: string, const: 'true' }
+    MaintenanceJournalStatus:
+      description: 当前响应的结果落库未确认，保留的待确认记录可能使后续重放返回 409。
+      schema: { type: string, const: unconfirmed }
 
   securitySchemes:
     bearerAuth:
@@ -753,6 +891,32 @@ components:
       description: Web 会话 Cookie。写操作需要同源证据。认证端点的退出与改密仅使用此方式。
 
   requestBodies:
+    MaintenanceRequest:
+      required: true
+      description: |
+        JSON 请求体最多 1048576 字节。target_scope 和各可选条目必须为单行文本，
+        不得含控制字符、Unicode 行或段分隔符或 ClickVibe 排除标记。去除首尾空白后须非空。
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [repo, playbook_id, target_scope]
+            properties:
+              repo:
+                type: string
+                maxLength: 140
+                pattern: '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+$'
+                description: 托管仓库 owner/repo，按不区分大小写解析，repo 部分不能为点或双点。
+              playbook_id:
+                type: string
+                description: 由 GET /api/v1/maintenance/playbooks 返回的手册 ID。
+              target_scope:
+                type: string
+                minLength: 1
+                description: 最多 200 个 UTF-8 字节，渲染后还须满足 Issue 标题长度限制。
+              non_goals: { $ref: '#/components/schemas/MaintenanceOptions' }
+              extra_constraints: { $ref: '#/components/schemas/MaintenanceOptions' }
     WebCredentials:
       required: true
       description: 最多 4096 字节的严格 JSON 对象，拒绝未知或重复字段。初始化时密码必须满足 NewWebPassword 规则。
@@ -789,8 +953,19 @@ components:
       in: header
       required: false
       schema: { type: string }
+    MaintenanceIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 必须恰好提供一个值。空白、重复头和逗号拼接值均无效。
+      schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
 
   responses:
+    MaintenanceBodyTooLarge:
+      description: JSON 请求体超过 1048576 字节
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     WebSessionCreated:
       description: Web 会话已创建。返回公开用户字段。
       headers:
@@ -865,6 +1040,13 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
 
   schemas:
+    MaintenanceOptions:
+      type: array
+      maxItems: 10
+      items:
+        type: string
+        minLength: 1
+        description: 单条最多 500 个 UTF-8 字节。
     NewWebPassword:
       type: string
       format: password
@@ -946,6 +1128,7 @@ components:
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_workers_per_task: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
+        max_active_tasks: { type: integer, minimum: 0, description: 正数限制仓库并发活跃任务数；显式 0 取消上限（含继承的上限）；缺省沿用现有覆盖或继续继承 }
         max_consecutive_design_trips: { type: integer, minimum: 0, description: 连续设计熔断提前暂停阈值，0 表示禁用提前暂停 }
         enabled: { type: boolean }
 
@@ -982,6 +1165,7 @@ components:
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_workers_per_task: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
+        max_active_tasks: { type: integer, minimum: 1, description: 生效的仓库并发活跃任务上限；生效值为 0（不设上限）时省略该字段 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
         max_ci_repair_rounds: { type: integer, minimum: 0, default: 3, description: CI 自动修复轮数上限，0 表示禁用自动修复 }

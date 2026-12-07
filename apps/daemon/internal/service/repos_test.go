@@ -226,6 +226,114 @@ func TestRepoHotOverridesPreserveEmptyLabelAndCredentialIdentity(t *testing.T) {
 	}
 }
 
+func TestRepoFileCapSnapshotsPreserveLegacyOverrides(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := config.Parse([]byte(`{"node_id":"test","state_dir":"state",
+		"repos":[{"repo":"Acme/Legacy"},{"repo":"acme/explicit","max_active_tasks":2}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repos := NewRepos(cfg, db)
+	reader := repos // The API, runtime and client are wired with value copies.
+	const legacyTag = `"legacy-v1"`
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.PutOverride("Acme/Legacy", "", store.Override{ETag: legacyTag, Payload: []byte(`{"required_label":"ready"}`)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, want int) string {
+		t.Helper()
+		repo, etag, err := reader.Get(ctx, name)
+		if err != nil || repo.MaxActiveTasks != want {
+			t.Fatalf("Get(%q) cap = %d, err = %v; want %d", name, repo.MaxActiveTasks, err, want)
+		}
+		return etag
+	}
+	if got := check("acme/legacy", 0); got != legacyTag {
+		t.Fatalf("legacy ETag = %q, want %q", got, legacyTag)
+	}
+	explicitBaseTag := check("acme/explicit", 2)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, _, err := repos.Update(ctx, tx, "acme/explicit", explicitBaseTag, []byte(`{"max_active_tasks":2}`))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	explicitTag := check("acme/explicit", 2)
+	repos.PublishFileCaps(map[string]int{"acme/legacy": 3, "acme/explicit": 4, "acme/new": 8})
+	inheritedTag := check("acme/legacy", 3)
+	if inheritedTag == legacyTag || !config.IsStrongRepoETag(inheritedTag) {
+		t.Fatalf("positive inherited cap ETag = %q, legacy = %q", inheritedTag, legacyTag)
+	}
+	if got := check("acme/explicit", 2); got != explicitTag {
+		t.Fatalf("positive explicit cap ETag changed from %q to %q", explicitTag, got)
+	}
+	list, err := reader.All(ctx)
+	if err != nil || len(list) != 2 || list[0].Repo != "Acme/Legacy" || list[0].MaxActiveTasks != 3 ||
+		list[0].RequiredLabel != "ready" || list[1].MaxActiveTasks != 2 {
+		t.Fatalf("All = %+v, err = %v", list, err)
+	}
+	if repo, err := reader.Resolve(ctx, " ACME/LEGACY "); err != nil || repo.MaxActiveTasks != 3 {
+		t.Fatalf("Resolve cap = %d, err = %v; want 3", repo.MaxActiveTasks, err)
+	}
+	repos.PublishFileCaps(map[string]int{"acme/legacy": 0, "acme/explicit": 9})
+	if got := check("acme/legacy", 0); got != legacyTag {
+		t.Fatalf("reverted ETag = %q, want %q", got, legacyTag)
+	}
+	if got := check("acme/explicit", 2); got != explicitTag {
+		t.Fatalf("explicit ETag changed from %q to %q", explicitTag, got)
+	}
+	if cfg.Repos[0].MaxActiveTasks != 0 || cfg.Repos[1].MaxActiveTasks != 2 {
+		t.Fatalf("published caps mutated the startup input: %+v", cfg.Repos)
+	}
+}
+
+func TestRepoAllReadsOneFileCapSnapshot(t *testing.T) {
+	cfg, err := config.Parse([]byte(`{"node_id":"test","state_dir":"state",
+		"repos":[{"repo":"acme/one"},{"repo":"acme/two"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repos := NewRepos(cfg, db)
+	reader := repos
+	one := map[string]int{"acme/one": 1, "acme/two": 1}
+	two := map[string]int{"acme/one": 2, "acme/two": 2}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				repos.PublishFileCaps(one)
+				repos.PublishFileCaps(two)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	for range 20 {
+		all, err := reader.All(t.Context())
+		if err != nil || len(all) != 2 || all[0].MaxActiveTasks != all[1].MaxActiveTasks {
+			t.Fatalf("All crossed file snapshots: %+v, err = %v", all, err)
+		}
+	}
+}
+
 func TestRepoHotOverridesPreserveProtectedPathsFileConfig(t *testing.T) {
 	ctx := t.Context()
 	const name = "acme/example"

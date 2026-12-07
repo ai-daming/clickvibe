@@ -12,6 +12,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -48,6 +49,8 @@ var validMergePolicies = map[string]bool{
 const (
 	DefaultListen   = "127.0.0.1:7857"
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
+
+	defaultMaxConcurrentTasks = 3
 
 	// DefaultLeadSessionResetTokens is the context-size threshold (input
 	// tokens of the last model call in the prior completed Lead turn) above
@@ -122,6 +125,7 @@ type Repo struct {
 	ProtectedPaths            []string `json:"protected_paths,omitempty"`
 	Enabled                   bool     `json:"enabled"`
 	MaxWorkersPerTask         int      `json:"max_workers_per_task"`
+	MaxActiveTasks            int      `json:"max_active_tasks,omitempty"`
 	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
 	WorktreeSetupCmd          string   `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           int      `json:"max_review_rounds"`
@@ -192,17 +196,41 @@ type defaultsDoc struct {
 	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
 }
 
+// ErrInvalidMaxActiveTasks identifies a safe, field-specific validation error.
+var ErrInvalidMaxActiveTasks = errors.New("max_active_tasks must be a nonnegative integer")
+
+// Presence matters for persisted overrides, where an explicit zero masks
+// the file baseline. A value field ensures UnmarshalJSON also sees null.
+type activeTasksCap struct {
+	value *int
+}
+
+func (c *activeTasksCap) UnmarshalJSON(data []byte) error {
+	var value int
+	if bytes.Equal(data, []byte("null")) || json.Unmarshal(data, &value) != nil || value < 0 {
+		return ErrInvalidMaxActiveTasks
+	}
+	c.value = &value
+	return nil
+}
+
+type repoDoc struct {
+	defaultsDoc
+	MaxActiveTasks activeTasksCap `json:"max_active_tasks"`
+}
+
 // hotOverrideDoc is the only set of members accepted in an HTTP override
 // payload. Identity, credentials, and other startup-only settings are excluded.
 type hotOverrideDoc struct {
-	Enabled                   *bool   `json:"enabled,omitempty"`
-	MergePolicy               *string `json:"merge_policy,omitempty"`
-	MaxWorkersPerTask         *int    `json:"max_workers_per_task,omitempty"`
-	WorkerTurnTimeoutMinutes  *int    `json:"worker_turn_timeout_minutes,omitempty"`
-	MaxConsecutiveDesignTrips *int    `json:"max_consecutive_design_trips,omitempty"`
-	RequiredLabel             *string `json:"required_label,omitempty"`
-	GitHubCommentFeedback     *bool   `json:"github_comment_feedback,omitempty"`
-	Roles                     *Roles  `json:"roles,omitempty"`
+	Enabled                   *bool          `json:"enabled,omitempty"`
+	MergePolicy               *string        `json:"merge_policy,omitempty"`
+	MaxWorkersPerTask         *int           `json:"max_workers_per_task,omitempty"`
+	MaxActiveTasks            activeTasksCap `json:"max_active_tasks"`
+	WorkerTurnTimeoutMinutes  *int           `json:"worker_turn_timeout_minutes,omitempty"`
+	MaxConsecutiveDesignTrips *int           `json:"max_consecutive_design_trips,omitempty"`
+	RequiredLabel             *string        `json:"required_label,omitempty"`
+	GitHubCommentFeedback     *bool          `json:"github_comment_feedback,omitempty"`
+	Roles                     *Roles         `json:"roles,omitempty"`
 }
 
 // rawDoc is the raw JSON document shape used during parsing.
@@ -220,34 +248,92 @@ type rawDoc struct {
 	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
 }
 
-// ReloadCapacity validates protected_paths and returns the only SIGHUP
-// hot-reloadable setting, max_concurrent_tasks. When that key is omitted,
-// the startup default (3) applies. A validation error leaves the active
-// configuration in place. Errors never include file contents or resolved
-// credentials and can be logged verbatim.
-func ReloadCapacity(path string) (int, error) {
+type reloadDoc struct {
+	Defaults           json.RawMessage `json:"defaults"`
+	MaxConcurrentTasks json.RawMessage `json:"max_concurrent_tasks"`
+	Repos              json.RawMessage `json:"repos"`
+}
+
+func readReloadDoc(path string) (reloadDoc, int, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, fmt.Errorf("config: read %s: %w", path, err)
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return reloadDoc{}, 0, fmt.Errorf("config: read reload file: %w", err)
 	}
-	var doc struct {
-		MaxConcurrentTasks *int            `json:"max_concurrent_tasks"`
-		Defaults           json.RawMessage `json:"defaults"`
-		Repos              json.RawMessage `json:"repos"`
+	var doc *reloadDoc
+	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return reloadDoc{}, 0, fmt.Errorf("config: invalid JSON syntax at byte offset %d", syntaxErr.Offset)
+		}
+		return reloadDoc{}, 0, fmt.Errorf("config: expected a valid JSON object (%d bytes)", len(data))
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return 0, fmt.Errorf("config: parse json (%d bytes): %w", len(data), err)
+	capacity := defaultMaxConcurrentTasks
+	if len(doc.MaxConcurrentTasks) != 0 {
+		if err := json.Unmarshal(doc.MaxConcurrentTasks, &capacity); err != nil || capacity <= 0 {
+			return reloadDoc{}, 0, fmt.Errorf("config: max_concurrent_tasks must be a positive integer")
+		}
 	}
 	if err := validateReloadProtectedPaths(doc.Defaults, doc.Repos); err != nil {
-		return 0, err
+		return reloadDoc{}, 0, err
 	}
-	if doc.MaxConcurrentTasks == nil {
-		return 3, nil
+	return *doc, capacity, nil
+}
+
+// ReloadCapacity reads the node capacity, applying the startup default if omitted.
+func ReloadCapacity(path string) (int, error) {
+	_, capacity, err := readReloadDoc(path)
+	return capacity, err
+}
+
+// HotSettings holds the complete result of reading a reload file.
+type HotSettings struct {
+	Capacity int
+	RepoCaps map[string]int
+}
+
+// ReloadSettings reads and validates the hot settings from a single copy of the
+// file. The caller applies file caps only to repos it already manages.
+func ReloadSettings(path string) (HotSettings, error) {
+	doc, capacity, err := readReloadDoc(path)
+	if err != nil {
+		return HotSettings{}, err
 	}
-	if *doc.MaxConcurrentTasks <= 0 {
-		return 0, fmt.Errorf("config: max_concurrent_tasks must be > 0")
+	var repos []json.RawMessage
+	if len(doc.Repos) != 0 {
+		if err := json.Unmarshal(doc.Repos, &repos); err != nil {
+			return HotSettings{}, fmt.Errorf("config: repos must be an array")
+		}
 	}
-	return *doc.MaxConcurrentTasks, nil
+	caps := make(map[string]int, len(repos))
+	for i, data := range repos {
+		var entry struct {
+			Repo           string         `json:"repo"`
+			MaxActiveTasks activeTasksCap `json:"max_active_tasks"`
+		}
+		if err := json.Unmarshal(data, &entry); err != nil {
+			if errors.Is(err, ErrInvalidMaxActiveTasks) {
+				return HotSettings{}, fmt.Errorf("config: repos[%d]: %w", i, err)
+			}
+			return HotSettings{}, fmt.Errorf("config: repos[%d] must identify a repo", i)
+		}
+		key := canonicalRepoKey(entry.Repo)
+		if err := validateRepoComponents(key); err != nil {
+			return HotSettings{}, fmt.Errorf("config: repos[%d].repo must be a valid owner/name", i)
+		}
+		if _, exists := caps[key]; exists {
+			return HotSettings{}, fmt.Errorf("config: repos[%d].repo duplicates an earlier entry", i)
+		}
+		var capacity int
+		if entry.MaxActiveTasks.value != nil {
+			capacity = *entry.MaxActiveTasks.value
+		}
+		caps[key] = capacity
+	}
+	return HotSettings{Capacity: capacity, RepoCaps: caps}, nil
 }
 
 // Load reads the config file at path and parses it.
@@ -283,7 +369,7 @@ func Parse(data []byte) (Config, error) {
 	cfg.Database = filepath.Join(cfg.StateDir, "daemon.sqlite")
 	cfg.WorkRoot = filepath.Join(cfg.StateDir, "worktrees")
 	cfg.LogRoot = filepath.Join(cfg.StateDir, "logs")
-	cfg.MaxConcurrentTasks = 3
+	cfg.MaxConcurrentTasks = defaultMaxConcurrentTasks
 	if raw.MaxConcurrentTasks != nil {
 		if *raw.MaxConcurrentTasks <= 0 {
 			return Config{}, fmt.Errorf("config: max_concurrent_tasks must be > 0")
@@ -619,6 +705,9 @@ func validateRepo(r Repo) error {
 	if r.MaxWorkersPerTask <= 0 {
 		return fmt.Errorf("max_workers_per_task must be > 0")
 	}
+	if r.MaxActiveTasks < 0 {
+		return ErrInvalidMaxActiveTasks
+	}
 	if r.WorkerTurnTimeoutMinutes <= 0 || int64(r.WorkerTurnTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("worker_turn_timeout_minutes is outside the supported positive range")
 	}
@@ -690,12 +779,15 @@ func validatePiDelegateToken(field, value string) error {
 func buildRepo(def Repo, data []byte) (Repo, error) {
 	repo := def
 	if len(data) > 0 {
-		var ov defaultsDoc
+		var ov repoDoc
 		if err := decodeConfig(data, &ov); err != nil {
 			return Repo{}, fmt.Errorf("parse override: %w", err)
 		}
-		applyDefaultsOverlay(&repo, &ov)
+		applyDefaultsOverlay(&repo, &ov.defaultsDoc)
 		repo.Repo = strings.TrimSpace(ov.Repo)
+		if ov.MaxActiveTasks.value != nil {
+			repo.MaxActiveTasks = *ov.MaxActiveTasks.value
+		}
 		if ov.GitMergeQueue != nil {
 			queue := *ov.GitMergeQueue
 			if queue.BatchSize == 0 {
@@ -717,16 +809,23 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 // (persisted HTTP overrides, sections 3.2 and 8). Only settings in
 // hotOverrideDoc are accepted. Non-object payloads and unknown keys are rejected.
 func (r Repo) WithOverride(data []byte) (Repo, error) {
+	repo, _, err := r.WithOverrideAndCap(data)
+	return repo, err
+}
+
+// WithOverrideAndCap also returns the cap explicitly supplied by the override,
+// which the repository service needs to preserve file inheritance in storage.
+func (r Repo) WithOverrideAndCap(data []byte) (Repo, *int, error) {
 	if len(data) == 0 {
-		return r, nil
+		return r, nil, nil
 	}
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
-		return r, fmt.Errorf("config: repo override must be a JSON object")
+		return r, nil, fmt.Errorf("config: repo override must be a JSON object")
 	}
 	var ov hotOverrideDoc
 	if err := decodeConfig(data, &ov); err != nil {
-		return r, fmt.Errorf("config: parse repo override: %w", err)
+		return r, nil, fmt.Errorf("config: parse repo override: %w", err)
 	}
 	out := r
 	if ov.Enabled != nil {
@@ -737,6 +836,9 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	}
 	if ov.MaxWorkersPerTask != nil {
 		out.MaxWorkersPerTask = *ov.MaxWorkersPerTask
+	}
+	if ov.MaxActiveTasks.value != nil {
+		out.MaxActiveTasks = *ov.MaxActiveTasks.value
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		out.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
@@ -754,9 +856,9 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 		applyRolesOverlay(&out.Roles, ov.Roles)
 	}
 	if err := validateRepo(out); err != nil {
-		return r, fmt.Errorf("config: %w", err)
+		return r, nil, fmt.Errorf("config: %w", err)
 	}
-	return out, nil
+	return out, ov.MaxActiveTasks.value, nil
 }
 
 // FindRepo looks up a repo by name, case-insensitively on "owner/name".
