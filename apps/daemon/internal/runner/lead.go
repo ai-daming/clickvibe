@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -119,7 +119,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 }
 
 func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
-	issue := discovery.Issue{
+	issue := issue.Issue{
 		Number: task.IssueNumber,
 		Title:  task.Title,
 		Body:   "Use the existing Lead conversation for the original requirements if it is available.",
@@ -141,7 +141,7 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 // actor left; a hot detach preserves it. The issue is nil on hot takeover,
 // which skips the remote issue read.
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
-	issue *discovery.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
+	issue *issue.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
 	var prompt string
 	if issue != nil {
