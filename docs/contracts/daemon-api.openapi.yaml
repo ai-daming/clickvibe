@@ -946,6 +946,7 @@ components:
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_workers_per_task: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
+        max_active_tasks: { type: integer, minimum: 0, description: 正数限制仓库并发活跃任务数；显式 0 取消上限（含继承的上限）；缺省沿用现有覆盖或继续继承 }
         max_consecutive_design_trips: { type: integer, minimum: 0, description: 连续设计熔断提前暂停阈值，0 表示禁用提前暂停 }
         enabled: { type: boolean }
 
@@ -982,6 +983,7 @@ components:
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_workers_per_task: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
+        max_active_tasks: { type: integer, minimum: 1, description: 生效的仓库并发活跃任务上限；生效值为 0（不设上限）时省略该字段 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
         max_ci_repair_rounds: { type: integer, minimum: 0, default: 3, description: CI 自动修复轮数上限，0 表示禁用自动修复 }
