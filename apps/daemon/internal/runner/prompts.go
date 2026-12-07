@@ -54,6 +54,12 @@ or infrastructure blocker, immediately return {"status":"needs_input","question"
 Name the check and the human action needed. Omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
+const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
+
+func leadReplyRecapPrompt(turnID int64, prompt string) string {
+	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终仍只返回规定的 JSON。\n\n%s", leadReplyRecap, turnID, prompt)
+}
+
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""

@@ -652,7 +652,7 @@ paths:
                 type: string
               x-event-data-schemas:
                 task.updated:
-                  $ref: '#/components/schemas/Task'
+                  $ref: '#/components/schemas/TaskUpdatedEvent'
                 attention.changed:
                   $ref: '#/components/schemas/Attention'
                 run.started:
@@ -985,6 +985,24 @@ components:
         pending_effect: { type: string }
         review_report: { type: string }
 
+    TaskUpdatedEvent:
+      allOf:
+        - $ref: '#/components/schemas/Task'
+        - type: object
+          description: human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。SSE 的 steering 省略已通过合并队列回复提交的返工原文。
+          properties:
+            human_reply:
+              type: object
+              description: 来源或摘要缺失时，客户端显示通用的已收到答复提示。
+              properties:
+                source:
+                  type: string
+                  enum: [web_console, github_comment, feishu]
+                summary:
+                  type: string
+                  maxLength: 120
+                  description: 已脱敏的单行摘要，长度包含省略号。
+
     TaskDetail:
       allOf:
         - $ref: '#/components/schemas/Task'
@@ -1157,6 +1175,9 @@ components:
       properties:
         text: { type: string }
         reply: { type: string }
+        reply_source:
+          type: string
+          description: 飞书 Bridge 可传 feishu 标记展示来源。其他值沿用 web_console，实际授权和 Attention 通路仍为 control_api。
         attention_id: { type: integer, format: int64 }
         revision: { type: integer, format: int64 }
 

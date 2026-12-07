@@ -455,11 +455,15 @@ func TestTaskControllerQueuesWhileWaitingForHuman(t *testing.T) {
 	// return the task to Running and wake this existing controller.
 	h.apply(t, "reply", "Choose the blue option")
 	prompt := nextValue(t, h.ctx, lead.initial)
-	if !strings.Contains(prompt, "first kept running") || !strings.Contains(prompt, "Choose the blue option") {
+	if !strings.HasPrefix(prompt, leadReplyRecap) || !strings.Contains(prompt, "first kept running") ||
+		!strings.Contains(prompt, "Choose the blue option") {
 		t.Fatalf("worker event and human reply were not coalesced: %s", prompt)
 	}
 	d2.finish(t, "second independent result")
 	h.awaitActor(t, w2.WorkerID, store.ActorIdle)
+	if prompt := nextValue(t, h.ctx, lead.steers); strings.Contains(prompt, leadReplyRecap) {
+		t.Fatalf("worker continuation repeated the recap: %s", prompt)
+	}
 	h.awaitLeadMailboxEmpty(t)
 	lead.finish(t, `{"status":"done","summary":"Handled human reply"}`)
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {

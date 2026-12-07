@@ -56,6 +56,18 @@ type Task struct {
 	Steering  []string `json:"steering"`
 }
 
+// TaskUpdated is the task.updated event payload. Reply metadata belongs only
+// to the event emitted when the daemon accepts the reply.
+type TaskUpdated struct {
+	Task
+	HumanReply *HumanReply `json:"human_reply,omitempty"`
+}
+
+type HumanReply struct {
+	Source  string `json:"source,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
 // Attention is the minimum typed view of the contract Attention schema
 // (needs_input / ready_to_merge / reconcile_required prompts).
 type Attention struct {
@@ -155,7 +167,7 @@ type Command struct {
 
 // Event is one decoded SSE frame from GET /api/v1/events/stream. Data stays
 // raw so each consumer decodes the payload schema declared for its Type
-// (task.updated -> Task, attention.changed -> Attention, run.progress ->
+// (task.updated -> TaskUpdated, attention.changed -> Attention, run.progress ->
 // Progress, resync -> ResyncEvent, ...).
 type Event struct {
 	ID   string
