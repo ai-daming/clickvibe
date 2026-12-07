@@ -58,10 +58,8 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 	}
 	if shown := visible(brief); shown != brief {
 		retained, missing := sharedClippedClauses(brief, summary, shown)
-		// Recover complete matches clipped from the brief before adding
-		// summary-only clauses. A paraphrase can still follow a shared opening.
-		novel := summaryOnlyClauses(brief, summary)
-		if core := recoverClippedClauses(brief, retained, append(missing, novel...), visible); core != "" {
+		novel, loneClosingClause := summaryOnlyClauses(brief, summary)
+		if core := recoverClippedClauses(brief, retained, append(missing, novel...), loneClosingClause, visible); core != "" {
 			return core, true
 		}
 		if len(retained) != 0 || len(missing) != 0 {
@@ -129,7 +127,7 @@ func sharedClippedClauses(brief, summary, shown string) (retained, missing []str
 
 // recoverClippedClauses returns an empty core when nothing can be recovered
 // alongside the confirmed visible clauses.
-func recoverClippedClauses(brief string, retained, recovery []string, visible func(string) string) string {
+func recoverClippedClauses(brief string, retained, recovery []string, preferClosingClause bool, visible func(string) string) string {
 	if len(recovery) == 0 {
 		return ""
 	}
@@ -156,7 +154,15 @@ func recoverClippedClauses(brief string, retained, recovery []string, visible fu
 	}
 	candidate := join(strings.Join(recovery, "\n"))
 	if !keepsMatches(candidate, recovery) {
-		// Give the confirmed visible clauses first claim on a tight budget.
+		// A lone summary-only closing clause can carry a different account of
+		// the cause. Reserve space for it ahead of clipped matches, which may
+		// be shared background. Keep clipped matches first for longer summaries
+		// with multiple distinct additions or a shared ending.
+		if preferClosingClause && len(recovery) > 1 {
+			last := len(recovery) - 1
+			recovery = append([]string{recovery[last]}, recovery[:last]...)
+		}
+		// Give the confirmed visible clauses first claim on the budget.
 		// A large missing clause need not prevent a later one from fitting.
 		promoted := append([]string(nil), retained...)
 		for _, part := range recovery {
@@ -176,18 +182,25 @@ func recoverClippedClauses(brief string, retained, recovery []string, visible fu
 	return candidate
 }
 
-func summaryOnlyClauses(brief, summary string) []string {
+// summaryOnlyClauses also reports whether the sole distinct addition closes
+// the summary, so recovery can give that compact account a place of its own.
+func summaryOnlyClauses(brief, summary string) (added []string, loneClosingClause bool) {
 	seen := visibleClauseKeys(brief, len(brief))
-	var added []string
+	var lastKey string
 	for _, line := range strings.Split(summary, "\n") {
 		for _, part := range clauses(line) {
-			if key := clauseKey(part); key != "" && seen[key] == "" {
+			key := clauseKey(part)
+			if key == "" {
+				continue
+			}
+			lastKey = key
+			if seen[key] == "" {
 				seen[key] = part
 				added = append(added, strings.TrimSpace(part))
 			}
 		}
 	}
-	return added
+	return added, len(added) == 1 && clauseKey(added[0]) == lastKey
 }
 
 func clauseKey(text string) string {
