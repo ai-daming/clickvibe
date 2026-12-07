@@ -40,10 +40,14 @@ type diagnosticRun struct {
 	Name       string `json:"workflowName"`
 }
 
-// CIDiagnostics reads evidence only after binding the current PR to the task's
-// candidate. The check rollup comes from the same GitHub snapshot as the PR
-// identity. Subsequent Actions reads are pinned to the validated commit.
+// CIDiagnostics reads evidence for a candidate targeting the configured base.
 func (c *Client) CIDiagnostics(ctx context.Context, repository string, number int, branch, head string) (string, error) {
+	return c.CIDiagnosticsForBase(ctx, repository, number, branch, head, "")
+}
+
+// CIDiagnosticsForBase binds the PR to the task's candidate and target before
+// requesting checks. An empty target uses the configured base for legacy tasks.
+func (c *Client) CIDiagnosticsForBase(ctx context.Context, repository string, number int, branch, head, baseBranch string) (string, error) {
 	if !validRepo(repository) || number <= 0 || branch == "" || !ValidCandidateSHA(head) {
 		return "", errors.New("invalid CI candidate identity")
 	}
@@ -54,28 +58,43 @@ func (c *Client) CIDiagnostics(ctx context.Context, repository string, number in
 	if err != nil {
 		return "", fmt.Errorf("resolve CI repository: %s", SummarizeDiagnostic(err.Error()))
 	}
-	if !strings.EqualFold(repo.Repo, repository) || repo.BaseBranch == "" {
+	if baseBranch == "" {
+		baseBranch = repo.BaseBranch
+	}
+	if !strings.EqualFold(repo.Repo, repository) || baseBranch == "" {
 		return "", errors.New("CI repository configuration does not match the task")
 	}
 	repoArg := "github.com/" + repo.Repo
 	env := c.Environment(repo)
-	out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "pr", "view", strconv.Itoa(number), "--repo", repoArg,
-		"--json", "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,statusCheckRollup")
-	if err != nil {
-		return "", fmt.Errorf("read PR #%d checks: %w", number, err)
-	}
-	var pr struct {
-		prPayload
-		CrossRepository *bool `json:"isCrossRepository"`
-	}
-	if err := json.Unmarshal(out, &pr); err != nil {
-		return "", fmt.Errorf("decode PR checks: %s", SummarizeDiagnostic(err.Error()))
-	}
 	expectedURL := "https://" + repoArg + "/pull/" + strconv.Itoa(number)
-	if pr.Number != number || !strings.EqualFold(pr.URL, expectedURL) || pr.State != "OPEN" ||
-		pr.CrossRepository == nil || *pr.CrossRepository || pr.HeadRefName != branch ||
-		!strings.EqualFold(pr.HeadRefOid, head) || pr.BaseRefName != repo.BaseBranch {
-		return "", errors.New("GitHub PR repository, state, head or base does not match the CI candidate")
+	readPR := func(fields, phase string) (prPayload, error) {
+		out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "pr", "view", strconv.Itoa(number), "--repo", repoArg, "--json", fields)
+		if err != nil {
+			return prPayload{}, fmt.Errorf("read PR #%d %s: %w", number, phase, err)
+		}
+		var pr prPayload
+		if err := json.Unmarshal(out, &pr); err != nil {
+			return prPayload{}, fmt.Errorf("decode PR %s: %s", phase, SummarizeDiagnostic(err.Error()))
+		}
+		if pr.Number != number || !strings.EqualFold(pr.URL, expectedURL) || pr.State != "OPEN" ||
+			pr.IsCrossRepository == nil || *pr.IsCrossRepository || pr.HeadRefName != branch ||
+			!strings.EqualFold(pr.HeadRefOid, head) {
+			return prPayload{}, fmt.Errorf("verify PR #%d %s: repository, state or head does not match the CI candidate", number, phase)
+		}
+		if pr.BaseRefName != baseBranch {
+			return prPayload{}, fmt.Errorf("verify PR #%d %s: base branch does not match the task target", number, phase)
+		}
+		return pr, nil
+	}
+	const identityFields = "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository"
+	if _, err := readPR(identityFields, "identity"); err != nil {
+		return "", err
+	}
+	// Recheck identity in the rollup snapshot in case the PR changed after
+	// the first read. Only use checks from a matching snapshot.
+	pr, err := readPR(identityFields+",statusCheckRollup", "checks")
+	if err != nil {
+		return "", err
 	}
 
 	var result strings.Builder
@@ -97,7 +116,7 @@ func (c *Client) CIDiagnostics(ctx context.Context, repository string, number in
 	if len(pr.Checks) == 0 {
 		result.WriteString("GitHub returned no PR checks.\n")
 	}
-	out, _, err = readCIEvidence(ctx, env, maxCIMetadata, "run", "list", "--repo", repoArg,
+	out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "run", "list", "--repo", repoArg,
 		"--commit", head, "--branch="+branch, "--limit", "20", "--json", "databaseId,headSha,headBranch,conclusion,workflowName")
 	if err != nil {
 		fmt.Fprintf(&result, "GitHub Actions runs unavailable: %s\n", err)

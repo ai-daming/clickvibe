@@ -17,14 +17,18 @@ import (
 func TestCIDiagnosticsBindsGitHubEvidence(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	goodPR := fmt.Sprintf(`{"number":17,"url":"https://github.com/org/repo/pull/17","state":"OPEN","headRefName":"task-1","headRefOid":%q,"baseRefName":"main","isCrossRepository":false,"statusCheckRollup":[{"name":"build","conclusion":"FAILURE"}]}`, head)
+	releasePR := strings.Replace(goodPR, `"baseRefName":"main"`, `"baseRefName":"release/2.x"`, 1)
 	goodRuns := fmt.Sprintf(`[{"databaseId":41,"headSha":%q,"headBranch":"task-1","conclusion":"failure","workflowName":"checks"}]`, head)
 	for _, tc := range []struct {
 		name, pr, runs, logFailure, want string
-		commands                         string
+		base, checksPR, commands         string
 		fail                             bool
 	}{
-		{name: "available", pr: goodPR, runs: goodRuns, want: "compile error", commands: "pr view,run list,run view"},
-		{name: "log unavailable", pr: goodPR, runs: goodRuns, logFailure: "log not found (HTTP 404) Authorization: Bearer ghp_secret", want: "log not found (HTTP 404)", commands: "pr view,run list,run view"},
+		{name: "available", pr: goodPR, runs: goodRuns, want: "compile error", commands: "pr view,pr rollup,run list,run view"},
+		{name: "override", base: "release/2.x", pr: releasePR, runs: goodRuns, want: "compile error", commands: "pr view,pr rollup,run list,run view"},
+		{name: "default PR for override", base: "release/2.x", pr: goodPR, want: "does not match", commands: "pr view", fail: true},
+		{name: "target changes before rollup", base: "release/2.x", pr: releasePR, checksPR: goodPR, want: "does not match", commands: "pr view,pr rollup", fail: true},
+		{name: "log unavailable", pr: goodPR, runs: goodRuns, logFailure: "log not found (HTTP 404) Authorization: Bearer ghp_secret", want: "log not found (HTTP 404)", commands: "pr view,pr rollup,run list,run view"},
 		{name: "stale head", pr: strings.Replace(goodPR, head, strings.Repeat("b", 40), 1), want: "does not match", commands: "pr view", fail: true},
 		{name: "wrong base", pr: strings.Replace(goodPR, "main", "other", 1), want: "does not match", commands: "pr view", fail: true},
 		{name: "wrong number", pr: strings.Replace(goodPR, `"number":17`, `"number":18`, 1), want: "does not match", commands: "pr view", fail: true},
@@ -32,10 +36,10 @@ func TestCIDiagnosticsBindsGitHubEvidence(t *testing.T) {
 		{name: "wrong repo", pr: strings.Replace(goodPR, "org/repo", "org/other", 1), want: "does not match", commands: "pr view", fail: true},
 		{name: "fork", pr: strings.Replace(goodPR, "false", "true", 1), want: "does not match", commands: "pr view", fail: true},
 		{name: "closed PR", pr: strings.Replace(goodPR, "OPEN", "CLOSED", 1), want: "does not match", commands: "pr view", fail: true},
-		{name: "other commit run", pr: goodPR, runs: strings.Replace(goodRuns, head, strings.Repeat("b", 40), 1), want: "outside the candidate", commands: "pr view,run list", fail: true},
-		{name: "other branch run", pr: goodPR, runs: strings.Replace(goodRuns, "task-1", "task-2", 1), want: "outside the candidate", commands: "pr view,run list", fail: true},
-		{name: "invalid run id", pr: goodPR, runs: strings.Replace(goodRuns, ":41", ":-1", 1), want: "invalid run ID", commands: "pr view,run list", fail: true},
-		{name: "mixed runs", pr: goodPR, runs: goodRuns[:len(goodRuns)-1] + "," + strings.Replace(goodRuns[1:], head, strings.Repeat("b", 40), 1), want: "outside the candidate", commands: "pr view,run list", fail: true},
+		{name: "other commit run", pr: goodPR, runs: strings.Replace(goodRuns, head, strings.Repeat("b", 40), 1), want: "outside the candidate", commands: "pr view,pr rollup,run list", fail: true},
+		{name: "other branch run", pr: goodPR, runs: strings.Replace(goodRuns, "task-1", "task-2", 1), want: "outside the candidate", commands: "pr view,pr rollup,run list", fail: true},
+		{name: "invalid run id", pr: goodPR, runs: strings.Replace(goodRuns, ":41", ":-1", 1), want: "invalid run ID", commands: "pr view,pr rollup,run list", fail: true},
+		{name: "mixed runs", pr: goodPR, runs: goodRuns[:len(goodRuns)-1] + "," + strings.Replace(goodRuns[1:], head, strings.Repeat("b", 40), 1), want: "outside the candidate", commands: "pr view,pr rollup,run list", fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -43,13 +47,21 @@ func TestCIDiagnosticsBindsGitHubEvidence(t *testing.T) {
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("CI_TRACE", trace)
 			t.Setenv("CI_PR", tc.pr)
+			t.Setenv("CI_CHECKS_PR", tc.checksPR)
 			t.Setenv("CI_RUNS", tc.runs)
 			t.Setenv("CI_LOG_FAILURE", tc.logFailure)
 			t.Setenv("GITHUB_TOKEN", "opaque-fixture-credential")
 			script := `#!/bin/sh
-printf '%s\n' "$1 $2" >> "$CI_TRACE"
+case "$7" in
+  *statusCheckRollup*) printf 'pr rollup\n' >> "$CI_TRACE" ;;
+  *) printf '%s\n' "$1 $2" >> "$CI_TRACE" ;;
+esac
 case "$1 $2 $3 $4 $5" in
-  "pr view 17 --repo github.com/org/repo") printf '%s' "$CI_PR" ;;
+  "pr view 17 --repo github.com/org/repo")
+    case "$7" in
+      *statusCheckRollup*) printf '%s' "${CI_CHECKS_PR:-$CI_PR}" ;;
+      *) printf '%s' "$CI_PR" ;;
+    esac ;;
   "run list --repo github.com/org/repo --commit")
     [ "$6" = "` + head + `" ] && [ "$7" = "--branch=task-1" ] || exit 2
     printf '%s' "$CI_RUNS" ;;
@@ -66,12 +78,21 @@ esac
 			c := New(func(context.Context, string) (config.Repo, error) {
 				return config.Repo{Repo: "org/repo", BaseBranch: "main"}, nil
 			})
-			report, err := c.CIDiagnostics(t.Context(), "org/repo", 17, "task-1", head)
+			var report string
+			var err error
+			if tc.base == "" {
+				report, err = c.CIDiagnostics(t.Context(), "org/repo", 17, "task-1", head)
+			} else {
+				report, err = c.CIDiagnosticsForBase(t.Context(), "org/repo", 17, "task-1", head, tc.base)
+			}
 			if (err != nil) != tc.fail {
 				t.Fatalf("report %q, error %v", report, err)
 			}
 			evidence := report
 			if err != nil {
+				if report != "" {
+					t.Fatalf("rejected evidence returned a report %q", report)
+				}
 				evidence = err.Error()
 			} else if !strings.Contains(report, "build (FAILURE)") {
 				t.Fatalf("missing checks in %q", report)

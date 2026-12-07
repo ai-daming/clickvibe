@@ -42,7 +42,14 @@ func (m *Manager) ciDiagnose(ctx context.Context, taskID, token string, req Requ
 	if err != nil {
 		return Response{}, err
 	}
-	report, err := m.opts.CIDiagnostics(ctx, task.Repo, task.PRNumber, task.Branch, strings.ToLower(req.Head))
+	if task.BaseBranchError != "" {
+		cause := github.SummarizeDiagnostic(redactToken(task.BaseBranchError, token))
+		return Response{}, fmt.Errorf("diagnose CI target: %w (%s)", store.ErrBaseBranchMetadata, cause)
+	}
+	if task.EffectiveBaseBranch == "" && task.BaseBranch != "" {
+		return Response{}, errors.New("diagnose CI target: declared base branch is not bound")
+	}
+	report, err := m.opts.CIDiagnostics(ctx, task.Repo, task.PRNumber, task.Branch, strings.ToLower(req.Head), task.EffectiveBaseBranch)
 	if err != nil {
 		return Response{}, fmt.Errorf("diagnose CI: %s", github.SummarizeDiagnostic(redactToken(err.Error(), token)))
 	}
