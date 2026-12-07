@@ -266,11 +266,12 @@ func TestProtectedPathsOverflowRetrievalUsesBoundTopicWithoutAction(t *testing.T
 	server.setTask(task, attention)
 	calls := 0
 	status := http.StatusOK
+	errorBody := "raw upstream failure ghp_a12345678901234567890123456789012345"
 	server.mux.HandleFunc("/api/v1/tasks/t1/approval-paths/7", func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if status != http.StatusOK {
 			w.WriteHeader(status)
-			_, _ = w.Write([]byte("upstream unavailable ghp_a12345678901234567890123456789012345 " + strings.Repeat("x", 2000)))
+			_, _ = w.Write([]byte(errorBody))
 			return
 		}
 		start, err := strconv.Atoi(r.URL.Query().Get("start"))
@@ -351,17 +352,37 @@ func TestProtectedPathsOverflowRetrievalUsesBoundTopicWithoutAction(t *testing.T
 		t.Fatal("missing evidence did not get a read-only hint")
 	}
 	status = http.StatusServiceUnavailable
-	before = calls
 	const retry = "/approval-paths 7 2 23"
-	hint := message(101, retry)
+	if hint := message(101, retry); !strings.Contains(hint, "HTTP 503）") || strings.Contains(hint, "raw upstream failure") {
+		t.Fatalf("unstructured failure should use the fixed HTTP label: %q", hint)
+	}
+
+	const botSecret = "fixture-bot-app-value"
+	svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: botSecret}}
+	reason := "evidence/shard-7\n\x1b[31m\x00\u200b<at id=all> &lt; ` pass\x00word=bridge-proof " + botSecret +
+		"\n-----BEGIN PRIVATE KEY-----\nfixture-key-content\n-----END PRIVATE KEY----- after-key " + strings.Repeat("界", 600)
+	encoded, err := json.Marshal(map[string]map[string]string{"error": {"code": "evidence_unavailable", "message": reason}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errorBody = string(encoded)
+	before = calls
+	hint := message(102, retry)
 	if !strings.Contains(hint, "HTTP 503") || !strings.HasSuffix(hint, "\n"+retry) ||
-		strings.Contains(hint, "upstream unavailable") || strings.Contains(hint, "ghp_a123") || len(hint) > 600 {
+		!strings.Contains(hint, "evidence/shard-7") || !strings.Contains(hint, "after-key") ||
+		!strings.Contains(hint, `\u003cat id=all\u003e \u0026lt; \u0060`) || !strings.Contains(hint, "…）") ||
+		strings.Count(hint, "\n") != 1 || strings.ContainsAny(hint, "\r\x00\x1b\u200b<&`") || len(hint) > 600 {
 		t.Fatalf("unsafe or incomplete failure hint: %.200q", hint)
+	}
+	for _, secret := range []string{"bridge-proof", botSecret, "fixture-key-content", "BEGIN PRIVATE KEY"} {
+		if strings.Contains(hint, secret) {
+			t.Fatal("evidence failure hint exposed credential material")
+		}
 	}
 	if calls != before+1 {
 		t.Fatalf("initial failed lookup made %d GETs, want 1", calls-before)
 	}
-	if replayHint := message(101, retry); replayHint != hint || calls != before+2 || len(server.mutations) != 0 {
+	if replayHint := message(102, retry); replayHint != hint || calls != before+2 || len(server.mutations) != 0 {
 		t.Fatalf("evidence replay changed the hint or made unexpected requests: GETs=%d, mutations=%d",
 			calls-before-1, len(server.mutations))
 	}

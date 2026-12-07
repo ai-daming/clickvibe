@@ -91,11 +91,11 @@ func runTestInbox(t *testing.T, a *App) (context.CancelFunc, <-chan struct{}) {
 func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
 	ctx := t.Context()
 	const (
-		issue      = testRepo + "#7"
-		root       = "om_approval_root"
-		thread     = "omt_approval"
-		command    = "/approval-paths 7 2 23"
-		rawFailure = "upstream unavailable; password=proof-secret"
+		issue       = testRepo + "#7"
+		root        = "om_approval_root"
+		thread      = "omt_approval"
+		command     = "/approval-paths 7 2 23"
+		failureJSON = `{"error":{"code":"evidence_unavailable","message":"evidence/shard-7 password=proof-secret; Bearer simulated-token"}}`
 	)
 	now := time.Now()
 	lookup := baseMessage("lookup-event", "om_lookup", testRequester, now)
@@ -133,7 +133,7 @@ func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
 			if start := r.URL.Query().Get("start"); start != "2" {
 				t.Errorf("evidence start = %q, want 2", start)
 			}
-			status, body = http.StatusServiceUnavailable, rawFailure
+			status, body = http.StatusServiceUnavailable, failureJSON
 		case "POST /api/v1/tasks/t1/actions/approve_merge":
 			posts.Add(1)
 			headStatus, err := inboundStatus(r.Context(), lookup.EventID)
@@ -159,6 +159,9 @@ func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
 		}
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}))
+	bot := h.app.Config.Bots[testBotName]
+	bot.AppSecret = "fixture-inbox-bot-credential"
+	h.app.Config.Bots[testBotName] = bot
 	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
 		IssueKey: issue, TaskID: testTaskID, DaemonNodeID: testNodeID,
 		Bot: testBotName, ChatID: testChatID, RootMessageID: root, ThreadID: thread, RequesterOpenID: testRequester,
@@ -200,7 +203,8 @@ func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
 			t.Fatal("diagnostic hint has the wrong key, topic, or requester")
 		}
 		if !strings.Contains(hint.Text, "HTTP 503") || !strings.HasSuffix(hint.Text, "\n"+command) ||
-			strings.Contains(hint.Text, "upstream unavailable") || strings.Contains(hint.Text, "proof-secret") ||
+			!strings.Contains(hint.Text, "evidence/shard-7") || strings.Contains(hint.Text, "proof-secret") ||
+			strings.Contains(hint.Text, "simulated-token") || strings.Count(hint.Text, "\n") != 1 ||
 			len(hint.Text) > 600 {
 			t.Fatalf("unsafe or incomplete diagnostic hint: %.200q", hint.Text)
 		}

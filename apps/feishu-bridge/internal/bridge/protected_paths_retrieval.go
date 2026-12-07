@@ -77,7 +77,7 @@ func (s *Service) replyApprovalPaths(ctx context.Context, binding *store.Binding
 		if offset > 0 {
 			retry += " " + strconv.Itoa(offset)
 		}
-		return reply("受保护路径证据暂时读取失败（" + approvalPathsCause(err) + "）。请稍后重新发送以下指令。\n" + retry)
+		return reply("受保护路径证据暂时读取失败（" + s.approvalPathsCause(err) + "）。请稍后重新发送以下指令。\n" + retry)
 	}
 	if len(evidence.Paths) == 0 || start > evidence.Total || len(evidence.Paths)-1 > evidence.Total-start {
 		return reply("此审批版本没有可读取的受保护路径证据。")
@@ -85,14 +85,24 @@ func (s *Service) replyApprovalPaths(ctx context.Context, binding *store.Binding
 	return reply(s.approvalPathsPage(evidence, revision, start, offset))
 }
 
-// approvalPathsCause classifies a failed evidence read into a short fixed
-// label rendered from trusted structure only: the typed daemon status
-// number, timeouts, and coarse connection/decode categories. Daemon error
-// messages, response bodies and transport error text are never echoed.
-func approvalPathsCause(err error) string {
+// approvalPathsCause renders a fixed failure label with an optional reason from
+// a structured Control API error.
+func (s *Service) approvalPathsCause(err error) string {
 	var apiErr *daemonclient.Error
 	if errors.As(err, &apiErr) {
-		return "服务返回 HTTP " + strconv.Itoa(apiErr.Status)
+		status := strconv.Itoa(apiErr.Status)
+		label := "服务返回 HTTP " + status
+		// The client also uses Error for unstructured response snippets.
+		if apiErr.Code == "http_error" || apiErr.Message == status+" "+http.StatusText(apiErr.Status) {
+			return label
+		}
+		reason := stripExecutionControls(recoveryEscape.ReplaceAllString(apiErr.Message, ""))
+		reason = s.redactRecoveryCredentials(RedactCredentials(reason))
+		reason = oneLine(protectedPathEscapes.Replace(reason), 120)
+		if reason == "" {
+			return label
+		}
+		return label + "：" + reason
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "读取超时"
