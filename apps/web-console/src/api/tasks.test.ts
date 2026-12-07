@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   compareCursors,
   fetchTaskDetail,
@@ -96,6 +96,10 @@ describe('parseTasksSnapshot', () => {
 })
 
 describe('fetchTasks', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('GETs /api/v1/tasks over the same-origin cookie transport and parses the body', async () => {
     let seenPath = ''
     let capturedInit: RequestInit | undefined
@@ -110,6 +114,35 @@ describe('fetchTasks', () => {
     expect(new Headers(capturedInit?.headers).get('Authorization')).toBeNull()
     expect(snapshot.tasks).toHaveLength(1)
     expect(snapshot.streamCursor).toBe('3')
+  })
+
+  it('accepts a task list response that takes 12 seconds', async () => {
+    vi.useFakeTimers()
+    const fetchImpl: typeof fetch = () =>
+      new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(Response.json({ tasks: [TASK], stream_cursor: '3' })), 12_000)
+      })
+    const result = fetchTasks(fetchImpl).catch((error: unknown) => error)
+
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(await result).toMatchObject({ streamCursor: '3' })
+  })
+
+  it.each(['headers', 'body'] as const)('reports a 30-second deadline for a stalled task list %s', async (phase) => {
+    vi.useFakeTimers()
+    let signal: AbortSignal | null | undefined
+    const fetchImpl: typeof fetch = (_input, init) => {
+      signal = init?.signal
+      if (phase === 'headers') return new Promise<Response>(() => {})
+      return Promise.resolve(new Response(new ReadableStream<Uint8Array>()))
+    }
+    const result = fetchTasks(fetchImpl).catch((error: unknown) => error)
+
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(signal?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await result).toMatchObject({ kind: 'network', cause: 'timed out after 30s (request deadline)' })
+    expect(signal?.aborted).toBe(true)
   })
 
   it('maps a 401 to an unauthorized failure', async () => {

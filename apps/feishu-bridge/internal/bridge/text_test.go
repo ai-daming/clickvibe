@@ -25,7 +25,7 @@ func TestIsDeterministicSlash(t *testing.T) {
 		"/steer: 缩短标题", "/resume！", "请执行 /resume", "(/merge)",
 	} {
 		if IsDeterministicSlash(text) {
-			t.Errorf("%q may reach natural triage", text)
+			t.Errorf("%q did not enter the recognized slash-command path", text)
 		}
 	}
 }
