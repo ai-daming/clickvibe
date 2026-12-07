@@ -22,10 +22,13 @@ var ErrNeedsRepair = errors.New("change needs integration repair")
 // authorizes publishing the queued reviewed head.
 var ErrAuthorizationRevoked = errors.New("task no longer authorizes the queued change")
 
+// ErrApprovalRequired identifies a managed entry that has no exact human approval.
+var ErrApprovalRequired = errors.New("merge queue requires approval of the reviewed head")
+
 type Request struct {
 	Lane, TaskID, Remote, Branch, Ref, Head, CheckCommand string
 	BatchSize, ParallelChecks                             int
-	Managed                                               bool
+	Managed, RequireApproval                              bool
 }
 
 type Result struct {
@@ -67,6 +70,9 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		req.Ref == "" || req.Head == "" || strings.TrimSpace(req.CheckCommand) == "" {
 		return Result{}, errors.New("Git merge queue requires a target, change, reviewed head and check command")
 	}
+	if _, err := (Git{}).validateBranch(req.Branch); err != nil {
+		return Result{}, err
+	}
 	if err := validateChange(GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
 		return Result{}, err
 	}
@@ -74,6 +80,18 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		return Result{}, errors.New("Git merge queue batch size must be 1–128 and check concurrency 1–32")
 	}
 	if req.Managed {
+		task, err := q.store.Task(ctx, req.TaskID)
+		if err != nil {
+			return Result{}, err
+		}
+		if task.EffectiveBaseBranch != "" &&
+			(strings.TrimPrefix(req.Branch, "refs/heads/") != task.EffectiveBaseBranch ||
+				req.Lane != Lane(task.Repo, task.EffectiveBaseBranch, req.Remote)) {
+			return Result{}, errors.New("Git merge queue request does not match the task's bound target")
+		}
+		if req.RequireApproval && (task.ApprovedSHA != req.Head || task.ReviewedSHA != req.Head) {
+			return Result{}, ErrApprovalRequired
+		}
 		lane, err := q.store.ManagedMergeQueueLane(ctx, req.TaskID, req.Head)
 		if err != nil {
 			return Result{}, err
@@ -120,6 +138,8 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		err = q.advance(ctx, req)
 		<-lane
 		switch {
+		case errors.Is(err, ErrPublishUnknown), errors.Is(err, ErrTargetMissing):
+			return Result{}, err
 		case errors.Is(err, ErrBaseMoved), errors.Is(err, store.ErrConflict):
 			select {
 			case <-ctx.Done():
@@ -147,12 +167,28 @@ func (q *Queue) advance(ctx context.Context, req Request) error {
 	if err != nil || len(ready) == 0 {
 		return err
 	}
+	if req.RequireApproval {
+		approved := ready[:0]
+		for _, entry := range ready {
+			ok, err := q.entryApproved(ctx, entry)
+			if err != nil {
+				return err
+			}
+			if ok {
+				approved = append(approved, entry)
+			}
+		}
+		ready = approved
+		if len(ready) == 0 {
+			return ErrApprovalRequired
+		}
+	}
 	base, _, err := q.inspect(ctx, req, "")
 	if err != nil {
 		return err
 	}
 	if base == "" {
-		return fmt.Errorf("target branch %q is missing on the Git remote", req.Branch)
+		return missingTarget(req.Branch)
 	}
 	return q.process(ctx, req, base, ready)
 }
@@ -167,7 +203,7 @@ func (q *Queue) reconcile(ctx context.Context, req Request, batch []store.MergeQ
 		return q.store.SetMergeQueueState(ctx, batch, store.MergePublishing, store.MergeMerged, base, head, "")
 	}
 	if tip == "" {
-		return fmt.Errorf("%w: target branch %q is missing on the Git remote", ErrPublishUnknown, req.Branch)
+		return fmt.Errorf("%w: %w", ErrPublishUnknown, missingTarget(req.Branch))
 	}
 	if tip != base {
 		return q.store.SetMergeQueueState(ctx, batch, store.MergePublishing, store.MergeQueued, base, head, "")
@@ -354,6 +390,20 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		ctx = publishCtx
 	}
 	base, head := candidate.Base, candidate.Head
+	if req.RequireApproval {
+		for _, entry := range entries {
+			approved, err := q.entryApproved(ctx, entry)
+			if err != nil {
+				return err
+			}
+			if !approved {
+				if !claim {
+					return fmt.Errorf("%w: %w", ErrPublishUnknown, ErrApprovalRequired)
+				}
+				return store.ErrConflict
+			}
+		}
+	}
 	if claim {
 		if err := q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
 			return err
@@ -363,7 +413,10 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 	err = q.git.Publish(publishCtx, req.Remote, req.Branch, candidate)
 	stopPublish()
 	if err != nil {
-		if errors.Is(err, ErrBaseMoved) {
+		if !claim && (errors.Is(err, ErrTargetMissing) || errors.Is(err, ErrBaseMoved)) {
+			return fmt.Errorf("%w: %w", ErrPublishUnknown, err)
+		}
+		if errors.Is(err, ErrBaseMoved) || errors.Is(err, ErrTargetMissing) {
 			if stateErr := q.store.SetMergeQueueState(ctx, entries, store.MergePublishing, store.MergeQueued, base, head, ""); stateErr != nil {
 				return stateErr
 			}
@@ -373,7 +426,10 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		}
 		// A lost acknowledgement may still be resolved by a read in this
 		// same turn. The journal remains pending unless Git confirms it.
-		_, contains, inspectErr := q.inspect(ctx, req, head)
+		tip, contains, inspectErr := q.inspect(ctx, req, head)
+		if inspectErr == nil && tip == "" {
+			return fmt.Errorf("%w: %w", err, missingTarget(req.Branch))
+		}
 		if !contains || inspectErr != nil {
 			return errors.Join(err, inspectErr)
 		}
@@ -382,6 +438,9 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 	tip, contains, err := q.inspect(ctx, req, head)
 	if err != nil {
 		return fmt.Errorf("%w: verify published Git candidate: %w", ErrPublishUnknown, err)
+	}
+	if tip == "" {
+		return fmt.Errorf("%w: %w", ErrPublishUnknown, missingTarget(req.Branch))
 	}
 	if !contains {
 		return fmt.Errorf("%w: target %s does not contain checked candidate %s", ErrPublishUnknown, tip, head)
@@ -393,4 +452,15 @@ func (q *Queue) inspect(ctx context.Context, req Request, candidate string) (str
 	readCtx, stop := context.WithTimeout(ctx, 45*time.Second)
 	defer stop()
 	return q.git.Inspect(readCtx, req.Remote, req.Branch, candidate)
+}
+
+func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) (bool, error) {
+	if !entry.Managed {
+		return true, nil
+	}
+	task, err := q.store.Task(ctx, entry.TaskID)
+	if err != nil {
+		return false, err
+	}
+	return task.ApprovedSHA == entry.Head && task.ReviewedSHA == entry.Head, nil
 }

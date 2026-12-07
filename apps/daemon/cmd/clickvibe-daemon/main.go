@@ -208,7 +208,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	scanner := &discovery.Scanner{Source: client, Store: db}
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, StateDir: cfg.StateDir, Env: client.Environment, Proxy: cfg.Proxy}
 	manager, err := worker.Listen(runCtx, worker.Options{
-		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir, CIDiagnostics: client.CIDiagnostics,
+		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir, CIDiagnostics: client.CIDiagnosticsForBase,
 	})
 	if err != nil {
 		return fmt.Errorf("worker control: %w", err)

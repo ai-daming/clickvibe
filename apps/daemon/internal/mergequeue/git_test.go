@@ -408,3 +408,23 @@ func TestPublishWriteDeadlineUncertain(t *testing.T) {
 		t.Fatalf("expired publish: got %v, want ErrPublishUnknown or DeadlineExceeded", err)
 	}
 }
+
+func TestPublishDeletedTargetStopsBeforePush(t *testing.T) {
+	git, remote, seed := newFixture(t)
+	head := pushChange(t, seed, "task", "change.txt")
+	candidate, err := git.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task", Head: head}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Close()
+	sh(t, remote, "update-ref", "-d", "refs/heads/dev")
+
+	err = git.Publish(t.Context(), remote, "dev", candidate)
+	if err == nil || !strings.Contains(err.Error(), "target branch \"dev\" is missing") || errors.Is(err, ErrBaseMoved) {
+		t.Fatalf("publish did not stop on the missing preflight target: %v", err)
+	}
+	tip, _, err := git.Inspect(t.Context(), remote, "dev", "")
+	if err != nil || tip != "" {
+		t.Fatalf("deleted destination was recreated: %q, %v", tip, err)
+	}
+}

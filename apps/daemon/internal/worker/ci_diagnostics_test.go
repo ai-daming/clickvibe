@@ -22,6 +22,12 @@ import (
 )
 
 func TestCIDiagnoseThroughTaskMailbox(t *testing.T) {
+	t.Run("legacy default", func(t *testing.T) { testCIDiagnoseThroughTaskMailbox(t, "") })
+	t.Run("bound override", func(t *testing.T) { testCIDiagnoseThroughTaskMailbox(t, "release/2.x") })
+}
+
+func testCIDiagnoseThroughTaskMailbox(t *testing.T, declaredBase string) {
+	t.Helper()
 	ctx := t.Context()
 	manager := newTestManager(t, "")
 	db := manager.opts.Store
@@ -36,6 +42,11 @@ func TestCIDiagnoseThroughTaskMailbox(t *testing.T) {
 	t.Setenv("CI_FIXTURE_IDENTITY", identity)
 	t.Setenv("CI_FIXTURE_TRACE", trace)
 	t.Setenv("CI_FIXTURE_HEAD", head)
+	prBase := declaredBase
+	if prBase == "" {
+		prBase = "main"
+	}
+	t.Setenv("CI_FIXTURE_BASE", prBase)
 	if err := os.Mkdir(identity, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +70,7 @@ case "$1 $2 $3" in
       echo 'repository access denied (HTTP 403) Authorization: Bearer ghp_fixture_failure' >&2
       exit 1
     fi
-    printf '{"number":17,"url":"https://github.com/org/repo/pull/17","state":"OPEN","headRefName":"task-1","headRefOid":"%s","baseRefName":"main","isCrossRepository":false,"statusCheckRollup":[{"name":"compile","conclusion":"FAILURE"}]}' "$CI_FIXTURE_HEAD" ;;
+    printf '{"number":17,"url":"https://github.com/org/repo/pull/17","state":"OPEN","headRefName":"task-1","headRefOid":"%s","baseRefName":"%s","isCrossRepository":false,"statusCheckRollup":[{"name":"compile","conclusion":"FAILURE"}]}' "$CI_FIXTURE_HEAD" "$CI_FIXTURE_BASE" ;;
   "run list --repo")
     [ "$6" = "$CI_FIXTURE_HEAD" ] || exit 2
     printf '[{"databaseId":41,"headSha":"%s","headBranch":"task-1","conclusion":"failure"}]' "$CI_FIXTURE_HEAD" ;;
@@ -81,14 +92,14 @@ esac
 		}
 		return config.Repo{Repo: repo, GHConfigDir: identity, BaseBranch: "main"}, nil
 	})
-	manager.opts.CIDiagnostics = client.CIDiagnostics
+	manager.opts.CIDiagnostics = client.CIDiagnosticsForBase
 
 	now := time.Now()
 	if _, err := db.GetOrStartCursor(ctx, "org/repo", now); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CommitDiscovery(ctx, "org/repo", now, []store.Task{
-		{IssueKey: "org/repo#1", Repo: "org/repo", IssueNumber: 1, State: store.Running, CIRepairRounds: 1, CreatedAt: now},
+		{IssueKey: "org/repo#1", Repo: "org/repo", IssueNumber: 1, State: store.Running, CIRepairRounds: 1, CreatedAt: now, BaseBranch: declaredBase},
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -157,15 +168,26 @@ esac
 	for _, payload := range []string{
 		fmt.Sprintf(`{"op":"ci-diagnose","head":%q,"repo":"other/repo"}`, head),
 		fmt.Sprintf(`{"op":"ci-diagnose","head":%q,"run_id":41}`, head),
+		fmt.Sprintf(`{"op":"ci-diagnose","head":%q,"base_branch":"main"}`, head),
 	} {
 		if err := json.Unmarshal([]byte(payload), &Request{}); err == nil {
 			t.Fatalf("accepted extra selector in %s", payload)
+		}
+	}
+	if declaredBase != "" {
+		if out, err := call("--head", head); out != "" || err == nil || !strings.Contains(err.Error(), "not bound") {
+			t.Fatalf("unbound target returned %q, %v", out, err)
 		}
 	}
 	if _, err := os.Stat(trace); !os.IsNotExist(err) {
 		t.Fatalf("invalid request touched GitHub, trace stat error = %v", err)
 	}
 
+	if declaredBase != "" {
+		if _, err := db.BindBaseBranch(ctx, task.ID, declaredBase); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, err := call("--head", head)
 	if err != nil || !strings.Contains(out, "compile (FAILURE)") || !strings.Contains(out, "src/main.go:12 syntax error") ||
 		!strings.Contains(out, "[REDACTED]") || strings.Contains(out, "ghp_fixture_log") {
@@ -186,9 +208,27 @@ esac
 		!strings.Contains(err.Error(), "upstream stalled") || !strings.Contains(err.Error(), "deadline exceeded") {
 		t.Fatalf("bounded diagnostics = %q, %v", slowOutput.String(), err)
 	}
+	// Inject malformed persisted metadata and exercise rejection for both
+	// legacy tasks and tasks that already have a bound branch.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET base_branch_error=? WHERE id=?`,
+			"duplicate Base Branch metadata\nAuthorization: Bearer ghp_fixture_metadata", task.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = call("--head", head)
+	if out != "" || err == nil || !strings.Contains(err.Error(), "duplicate Base Branch metadata") ||
+		strings.Contains(err.Error(), "ghp_fixture_metadata") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("invalid target metadata returned %q, %v", out, err)
+	}
 	// Update the store after endpoint registration: a new request must
 	// see the pending effect while the registered endpoint still exists.
 	if err := db.Change(ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
 		task.PendingEffect = "merge:" + head
 		return tx.SaveTask(&task)
 	}); err != nil {
@@ -199,7 +239,7 @@ esac
 		t.Fatalf("pending-effect diagnostics = %q, %v", out, err)
 	}
 	calls, err := os.ReadFile(trace)
-	if err != nil || strings.Count(string(calls), "\n") != 5 || strings.Count(string(calls), "run view 41") != 1 {
+	if err != nil || strings.Count(string(calls), "\n") != 6 || strings.Count(string(calls), "run view 41") != 1 {
 		t.Fatalf("unexpected GitHub calls %q, %v", calls, err)
 	}
 }

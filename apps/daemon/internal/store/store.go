@@ -35,6 +35,10 @@ var (
 	ErrLocked   = errors.New("state database is locked by a running daemon")
 	ErrNotFound = errors.New("record not found")
 	ErrConflict = errors.New("record state changed")
+
+	ErrBaseBranchRequired = errors.New("base branch is required")
+	ErrBaseBranchMetadata = errors.New("task base branch metadata is invalid")
+	ErrBaseBranchMismatch = errors.New("base branch candidate differs from the declared override")
 )
 
 type Store struct {

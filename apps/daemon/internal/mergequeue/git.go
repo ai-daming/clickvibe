@@ -32,6 +32,9 @@ var (
 	// write by machine-readable stale info.
 	ErrBaseMoved = errors.New("mergequeue: base branch moved")
 
+	// ErrTargetMissing identifies an absent destination ref.
+	ErrTargetMissing = errors.New("mergequeue: target branch missing")
+
 	// ErrChangeMoved reports that a task ref no longer points at the exact
 	// Head supplied by the coordinator.
 	ErrChangeMoved = errors.New("mergequeue: task ref moved")
@@ -208,6 +211,9 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 		refspecs = append(refspecs, "+"+c.Ref+":"+fmt.Sprintf("%schange%d", slotPrefix, i))
 	}
 	if _, err := g.fetch(ctx, dir, remote, refspecs); err != nil {
+		if isMissingRemoteRef(err, qual) {
+			return nil, missingTarget(qual)
+		}
 		// Classify a missing or moved task ref without losing the fetch
 		// diagnostic for any other failure.
 		if verr := g.Verify(ctx, remote, changes); verr != nil {
@@ -394,7 +400,7 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 		return errors.New("mergequeue: candidate not created by Prepare")
 	}
 	if candidate.remote != remote || candidate.branch != qual {
-		return fmt.Errorf("mergequeue: candidate is bound to a different destination; refusing to publish to %s", qual)
+		return fmt.Errorf("mergequeue: candidate is bound to a different destination; refusing to publish to %s", safeTarget(qual))
 	}
 	if !validOID(candidate.Base) || !validOID(candidate.Head) {
 		return errors.New("mergequeue: candidate SHAs are not full commit SHAs")
@@ -423,13 +429,14 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	if err != nil {
 		return fail(err, "read remote branch")
 	}
-	if tip != "" {
-		if strings.EqualFold(tip, candidate.Head) {
-			return nil
-		}
-		if !strings.EqualFold(tip, candidate.Base) {
-			return fmt.Errorf("mergequeue: remote %s now %s, expected %s: %w", qual, tip, candidate.Base, ErrBaseMoved)
-		}
+	if tip == "" {
+		return missingTarget(qual)
+	}
+	if strings.EqualFold(tip, candidate.Head) {
+		return nil
+	}
+	if !strings.EqualFold(tip, candidate.Base) {
+		return fmt.Errorf("mergequeue: remote %s now %s, expected %s: %w", safeTarget(qual), tip, candidate.Base, ErrBaseMoved)
 	}
 
 	// One conditional write: explicit expected old branch SHA plus the exact
@@ -442,13 +449,13 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 		return nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("mergequeue: publish %s: %w: %w: %s", qual, ErrPublishUnknown, err, summarize(err))
+		return fmt.Errorf("mergequeue: publish %s: %w: %w: %s", safeTarget(qual), ErrPublishUnknown, err, summarize(err))
 	}
 	var ge *gitError
 	if errors.As(err, &ge) && staleInfoPattern.MatchString(ge.stdout) {
-		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", qual, candidate.Base, ErrBaseMoved)
+		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", safeTarget(qual), candidate.Base, ErrBaseMoved)
 	}
-	return fmt.Errorf("mergequeue: publish %s: %w: %s", qual, ErrPublishUnknown, summarize(err))
+	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, summarize(err))
 }
 
 // Inspect fetches only the target branch into a fresh temp repo and reports
@@ -496,6 +503,9 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 	defer os.RemoveAll(dir)
 
 	if _, err := g.fetch(ctx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"}); err != nil {
+		if isMissingRemoteRef(err, qual) {
+			return "", false, nil
+		}
 		return "", false, fail(err, "fetch inspection target")
 	}
 	localTip, err := g.git(ctx, dir, "rev-parse", slotPrefix+"inspect")
@@ -797,6 +807,27 @@ func gitVerb(args []string) string {
 	return "git"
 }
 
+func isMissingRemoteRef(err error, qual string) bool {
+	var gitErr *gitError
+	if !errors.As(err, &gitErr) {
+		return false
+	}
+	for _, line := range strings.Split(gitErr.stderr, "\n") {
+		if strings.TrimSpace(line) == "fatal: couldn't find remote ref "+qual {
+			return true
+		}
+	}
+	return false
+}
+
+func safeTarget(branch string) string {
+	return github.SummarizeDiagnostic(strings.TrimPrefix(branch, "refs/heads/"))
+}
+
+func missingTarget(branch string) error {
+	return fmt.Errorf("target branch %q is missing on the Git remote: %w", safeTarget(branch), ErrTargetMissing)
+}
+
 // validateBranch accepts a short branch name or a refs/heads/... name,
 // validates it with git check-ref-format, and returns the qualified form.
 func (g Git) validateBranch(branch string) (string, error) {
@@ -806,12 +837,12 @@ func (g Git) validateBranch(branch string) (string, error) {
 	var qualified string
 	if strings.HasPrefix(branch, "refs/") {
 		if !strings.HasPrefix(branch, "refs/heads/") || !validRefName(branch) {
-			return "", fmt.Errorf("mergequeue: branch %q is not a valid refs/heads/... name", branch)
+			return "", errors.New("mergequeue: invalid target branch, expected a refs/heads/... name")
 		}
 		qualified = branch
 	} else {
 		if !validRefName("refs/heads/" + branch) {
-			return "", fmt.Errorf("mergequeue: branch %q is not a valid ref name", branch)
+			return "", errors.New("mergequeue: invalid target branch name")
 		}
 		qualified = "refs/heads/" + branch
 	}

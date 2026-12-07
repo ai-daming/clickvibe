@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 12
+const schemaVersion = 13
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -319,10 +319,8 @@ ALTER TABLE tasks ADD COLUMN ci_repair_rounds INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 9;
 `
 
-// taskColumnMissing reports whether one tasks column is absent. The shared
-// probe lets the v9 step and the v10 convergence add a counter only where a
-// lineage reached that version without it; existing columns keep their
-// stored values.
+// taskColumnMissing lets migrations add missing columns while preserving
+// values already present in mixed-shape databases.
 func taskColumnMissing(tx *Tx, name string) (bool, error) {
 	var columns int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks')
@@ -493,6 +491,24 @@ CREATE INDEX IF NOT EXISTS merge_queue_managed_task_head ON merge_queue (task_id
 PRAGMA user_version = 12;
 `
 
+// migrateV13 adds the discovery and binding fields. Legacy rows start with
+// empty metadata and use the repository default when first bound.
+func migrateV13(tx *Tx) error {
+	for _, name := range []string{"base_branch", "base_branch_error", "effective_base_branch"} {
+		missing, err := taskColumnMissing(tx, name)
+		if err != nil {
+			return err
+		}
+		if missing {
+			if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN " + name + " TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 13")
+	return err
+}
+
 // legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
 // the current vocabulary. "merged" was the pre-reset name of the merge
 // milestone; anything else has no trusted identity and is never migrated.
@@ -651,6 +667,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 11:
 			if _, err := tx.Exec(migrationV12); err != nil {
+				return err
+			}
+			fallthrough
+		case 12:
+			if err := migrateV13(tx); err != nil {
 				return err
 			}
 			fallthrough

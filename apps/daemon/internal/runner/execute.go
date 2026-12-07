@@ -199,6 +199,11 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	repo, err := e.resolveTaskTarget(ctx, task, repo, task.PendingEffect == "")
+	if err != nil {
+		return err
+	}
 	if task.PendingEffect != "" {
 		return e.recoverEffect(ctx, task, repo)
 	}
@@ -260,6 +265,9 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if task.ReconcileAction == store.ResumeBaseBranchCorrection && errors.Is(cause, store.ErrConflict) {
+		return cause
 	}
 	// An ErrNoChanges that reaches the generic handler still asks what
 	// changes are needed or whether the human wants to close the task.
@@ -362,7 +370,7 @@ func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, st
 // review outbox step whose isolated failure keeps the committed task
 // progress and settles through the shared merge postcommit warning/wake.
 func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind, text string,
-	cause error, update func(*store.Task), milestone auditTxStep, paths []string) error {
+	cause error, update func(*store.Task), milestone auditTxStep, approval *mergeApproval) error {
 	var changed store.Task
 	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
@@ -380,9 +388,33 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		if kind != "" && current.State == store.Merging && !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
+		if approval != nil && (current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA) {
+			return store.ErrConflict
+		}
+		var invalidBranch invalidIssueBaseBranch
+		var correctBaseBranch bool
+		if kind == store.AttentionReconcile && errors.As(cause, &invalidBranch) &&
+			current.State == store.Running && task.CanCorrectBaseBranch() {
+			if current.Revision != task.Revision {
+				return store.ErrConflict
+			}
+			correctBaseBranch, err = tx.CanCorrectBaseBranch(current)
+			if err != nil {
+				return err
+			}
+		}
 		current.State = state
 		if update != nil {
 			update(&current)
+		}
+		if correctBaseBranch {
+			text += " " + baseBranchCorrectionPrompt
+			current.ReconcileReason = text
+			var fresh audit.FreshCause
+			if errors.As(cause, &fresh) {
+				cause = audit.FreshCause{Detail: fresh.Detail + ". " + baseBranchCorrectionPrompt}
+			}
 		}
 		if err := tx.SaveTask(&current); err != nil {
 			return err
@@ -391,14 +423,21 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		case kind == "":
 		case kind == store.AttentionReconcile:
 			refs := map[string]string{}
+			if correctBaseBranch {
+				refs[store.AttentionBaseBranchCorrectionRef] = "1"
+			}
 			if cause != nil {
 				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
 			}
 			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
 				return err
 			}
-		case kind == store.AttentionReadyToMerge && len(paths) != 0:
-			if err := tx.NewProtectedPathsAttention(current, text, paths); err != nil {
+		case kind == store.AttentionReadyToMerge && approval != nil && approval.branch != "":
+			if err := tx.NewProtectedBranchAttention(current, text, approval.branch); err != nil {
+				return err
+			}
+		case kind == store.AttentionReadyToMerge && approval != nil && len(approval.paths) != 0:
+			if err := tx.NewProtectedPathsAttention(current, text, approval.paths); err != nil {
 				return err
 			}
 		default:

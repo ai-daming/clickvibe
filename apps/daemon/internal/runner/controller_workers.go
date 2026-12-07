@@ -271,6 +271,9 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
 	}}
 	prompt := workerAssignmentPrompt(spec, role)
+	if c.config.Repo.BaseBranch != "" {
+		prompt = fmt.Sprintf("Task target branch: %s.\n\n%s", c.config.Repo.BaseBranch, prompt)
+	}
 	if err := c.beginTurn(rt, "initial", &prompt, true, false); err != nil {
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)

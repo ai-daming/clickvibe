@@ -124,6 +124,7 @@ type Repo struct {
 	BaseBranch                string   `json:"base_branch"`
 	MergePolicy               string   `json:"merge_policy"`
 	ProtectedPaths            []string `json:"protected_paths,omitempty"`
+	ProtectedBranches         []string `json:"protected_branches,omitempty"`
 	Enabled                   bool     `json:"enabled"`
 	MaxWorkersPerTask         int      `json:"max_workers_per_task"`
 	MaxActiveTasks            int      `json:"max_active_tasks,omitempty"`
@@ -178,6 +179,7 @@ type defaultsDoc struct {
 	BaseBranch                string   `json:"base_branch,omitempty"`
 	MergePolicy               string   `json:"merge_policy,omitempty"`
 	ProtectedPaths            []string `json:"protected_paths,omitempty"`
+	ProtectedBranches         []string `json:"protected_branches,omitempty"`
 	Enabled                   *bool    `json:"enabled,omitempty"`
 	MaxWorkersPerTask         *int     `json:"max_workers_per_task,omitempty"`
 	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
@@ -280,7 +282,7 @@ func readReloadDoc(path string) (reloadDoc, int, error) {
 			return reloadDoc{}, 0, fmt.Errorf("config: max_concurrent_tasks must be a positive integer")
 		}
 	}
-	if err := validateReloadProtectedPaths(doc.Defaults, doc.Repos); err != nil {
+	if err := validateReloadProtectedGlobs(doc.Defaults, doc.Repos); err != nil {
 		return reloadDoc{}, 0, err
 	}
 	return *doc, capacity, nil
@@ -426,6 +428,9 @@ func Parse(data []byte) (Config, error) {
 	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
 		return Config{}, fmt.Errorf("config: defaults.%w", err)
 	}
+	if err := validateProtectedBranches(def.ProtectedBranches); err != nil {
+		return Config{}, fmt.Errorf("config: defaults.%w", err)
+	}
 	if def.MaxConsecutiveDesignTrips < 0 {
 		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
 	}
@@ -537,6 +542,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.ProtectedPaths != nil {
 		dst.ProtectedPaths = ov.ProtectedPaths
+	}
+	if ov.ProtectedBranches != nil {
+		dst.ProtectedBranches = ov.ProtectedBranches
 	}
 	if ov.Enabled != nil {
 		dst.Enabled = *ov.Enabled
@@ -711,6 +719,9 @@ func validateRepo(r Repo) error {
 		}
 	}
 	if err := validateProtectedPaths(r.ProtectedPaths); err != nil {
+		return err
+	}
+	if err := validateProtectedBranches(r.ProtectedBranches); err != nil {
 		return err
 	}
 	if r.MaxWorkersPerTask <= 0 {

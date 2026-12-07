@@ -24,7 +24,7 @@ type Options struct {
 	Store         *store.Store
 	LogRoot       string
 	Executable    string
-	CIDiagnostics func(ctx context.Context, repo string, pr int, branch, head string) (string, error)
+	CIDiagnostics func(ctx context.Context, repo string, pr int, branch, head, baseBranch string) (string, error)
 	// StateDir enables the stable hot-upgrade runtime: a fixed cv-worker
 	// alias, per-task persisted tokens, control sockets, durable mailboxes
 	// and a durable at-most-once journal that survive daemon restarts.

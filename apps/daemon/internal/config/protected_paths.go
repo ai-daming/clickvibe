@@ -9,16 +9,24 @@ import (
 )
 
 func validateProtectedPaths(patterns []string) error {
+	return validateProtectedGlobs("protected_paths", patterns)
+}
+
+func validateProtectedBranches(patterns []string) error {
+	return validateProtectedGlobs("protected_branches", patterns)
+}
+
+func validateProtectedGlobs(field string, patterns []string) error {
 	for i, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
-			return fmt.Errorf("protected_paths[%d] must be nonblank", i)
+			return fmt.Errorf("%s[%d] must be nonblank", field, i)
 		}
 		for _, segment := range strings.Split(pattern, "/") {
 			if segment == "" || segment == "." || segment == ".." || strings.ContainsRune(segment, 0) {
-				return fmt.Errorf("protected_paths[%d] must use nonempty repo-relative path segments", i)
+				return fmt.Errorf("%s[%d] must use nonempty repo-relative path segments", field, i)
 			}
 			if _, err := path.Match(segment, ""); err != nil {
-				return fmt.Errorf("protected_paths[%d] has invalid glob syntax: %w", i, err)
+				return fmt.Errorf("%s[%d] has invalid glob syntax: %w", field, i, err)
 			}
 		}
 	}
@@ -53,21 +61,38 @@ func MatchProtectedPath(pattern, name string) bool {
 	return matched[len(parts)]
 }
 
-// validateReloadProtectedPaths inspects only the fields added for this policy.
-// The capacity loader historically ignores unrelated fields and repo shapes.
-func validateReloadProtectedPaths(defaults, repos json.RawMessage) error {
+// MatchProtectedBranch matches a validated pattern against a short branch name
+// such as main or release/v1. It uses the case-sensitive, whole-name matching
+// semantics of MatchProtectedPath, including slash-separated segments and **.
+func MatchProtectedBranch(pattern, branch string) bool {
+	return MatchProtectedPath(pattern, branch)
+}
+
+// validateReloadProtectedGlobs inspects only the protected_paths and
+// protected_branches policy fields. The capacity loader historically ignores
+// unrelated fields and repo shapes.
+func validateReloadProtectedGlobs(defaults, repos json.RawMessage) error {
 	validate := func(raw json.RawMessage) error {
 		raw = bytes.TrimSpace(raw)
 		if len(raw) == 0 || raw[0] != '{' {
 			return nil
 		}
-		var entry struct {
-			ProtectedPaths []string `json:"protected_paths"`
+		var paths struct {
+			Patterns []string `json:"protected_paths"`
 		}
-		if err := json.Unmarshal(raw, &entry); err != nil {
+		if err := json.Unmarshal(raw, &paths); err != nil {
 			return fmt.Errorf("protected_paths must be an array of glob strings")
 		}
-		return validateProtectedPaths(entry.ProtectedPaths)
+		if err := validateProtectedPaths(paths.Patterns); err != nil {
+			return err
+		}
+		var branches struct {
+			Patterns []string `json:"protected_branches"`
+		}
+		if err := json.Unmarshal(raw, &branches); err != nil {
+			return fmt.Errorf("protected_branches must be an array of glob strings")
+		}
+		return validateProtectedBranches(branches.Patterns)
 	}
 	if err := validate(defaults); err != nil {
 		return fmt.Errorf("config: defaults.%w", err)

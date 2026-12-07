@@ -268,6 +268,7 @@ Linked issue #%d: %s
 Issue body: %s
 Human response for this task: %s
 Current steering: %s
+Target branch: %q
 GitHub PR #%d: %s
 PR Title: %s
 PR Body:
@@ -282,7 +283,7 @@ Prior review evidence (empty for first review): %s
 
 Exact committed diff:
 %s`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
-		pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
+		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
 }
 

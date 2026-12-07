@@ -1245,8 +1245,9 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 				stored.ReconcileReason != "" || stored.ReconcileAction != "" || stored.BaseDriftRounds != 0 {
 				t.Fatalf("merged task retained stale bookkeeping: %+v", stored)
 			}
-			if tc.wantCalls == "pr commit issue" && tc.wantFailure == "" && stored.Revision != task.Revision+2 {
-				t.Fatalf("closed issue took %d task updates, want the verify marker plus one atomic finalization", stored.Revision-task.Revision)
+			if tc.wantCalls == "pr commit issue" && tc.wantFailure == "" && (stored.Revision != task.Revision+3 || stored.EffectiveBaseBranch != repo.BaseBranch) {
+				t.Fatalf("closed issue took %d task updates with target %q, want the target binding and verify marker plus one atomic finalization",
+					stored.Revision-task.Revision, stored.EffectiveBaseBranch)
 			}
 			lead, err := db.Actor(ctx, task.ID, leadID)
 			if err != nil || lead.State != store.ActorClosed {

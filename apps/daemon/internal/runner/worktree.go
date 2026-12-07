@@ -222,7 +222,7 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 			}
 			return res, nil
 		}
-		return res, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return res, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return res, nil
 }
@@ -451,16 +451,10 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
-// fetchBaseRef force-updates the remote-tracking ref of the configured base
-// branch and returns the exact fetched commit SHA. The leading + in the
-// refspec keeps the fetch working after an upstream force push. The caller
-// must hold the per-repo cache lock so no concurrent FetchBase/Prepare can
-// interleave. The idempotent fetch retries transient git exit diagnostics
-// within defaultFetchRetryDelays; permanent diagnostics and local git
-// failures fail immediately, and a canceled or expired caller context
-// returns ctx.Err() directly. The returned SHA is resolved from this fetch's
-// own FETCH_HEAD snapshot, not from the shared refs/remotes/origin/<base>
-// tracking ref, which a foreign fetch may rewrite without holding cache.lock.
+// fetchBaseRef fetches the exact branch into the cache's FETCH_HEAD, then
+// refreshes the tracking ref shared by the managed worktrees. The caller
+// holds the per-repo cache lock across both operations. Only the remote
+// fetch retries transient Git exit diagnostics.
 func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
 	baseRef := "refs/heads/" + repo.BaseBranch
 	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
@@ -469,9 +463,10 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		}
 		return "", fmt.Errorf("runner: invalid base branch")
 	}
-	tracking := "refs/remotes/origin/" + repo.BaseBranch
-	fetchArgs := []string{"fetch", "--no-tags", "origin", "+" + baseRef + ":" + tracking}
-	command := strings.Join(fetchArgs, " ")
+	// An empty refmap suppresses configured tracking updates. Disable pruning
+	// and submodule recursion so repository config cannot broaden this fetch.
+	fetchArgs := []string{"fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+		"--no-recurse-submodules", "--refmap=", "origin", baseRef}
 	delays := defaultFetchRetryDelays
 	if w.fetchRetryDelays != nil {
 		delays = *w.fetchRetryDelays
@@ -486,7 +481,14 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		}
 		res.mode, res.attempt = github.ModeRead, attempt+1
 		if err == nil && res.code == 0 {
-			return w.resolveFetchSnapshot(ctx, repo, cache)
+			sha, err := w.resolveFetchSnapshot(ctx, repo, cache)
+			if err != nil {
+				return "", err
+			}
+			if err := w.refreshBaseTrackingRef(ctx, repo, cache, sha); err != nil {
+				return "", err
+			}
+			return sha, nil
 		}
 		// Only genuine transient git exit diagnostics replay. Local start
 		// failures, gitRun's per-attempt timeout (surfacing as a context
@@ -496,7 +498,7 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 			if err != nil {
 				return "", fmt.Errorf("runner: fetch base branch: %w", err)
 			}
-			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError(command))
+			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError("fetch"))
 		}
 		timer := time.NewTimer(delays[attempt])
 		select {
@@ -506,6 +508,52 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		case <-timer.C:
 		}
 	}
+}
+
+// refreshBaseTrackingRef runs after a successful exact fetch. Git cannot hold
+// both a ref and its strict ancestor or descendant, so those historical
+// tracking refs are stale for this branch namespace. Remove them before
+// publishing the snapshot for linked worktrees.
+func (w *Worktrees) refreshBaseTrackingRef(ctx context.Context, repo *config.Repo, cache, sha string) error {
+	const originRefs = "refs/remotes/origin/"
+	tracking := originRefs + repo.BaseBranch
+	family, _, _ := strings.Cut(repo.BaseBranch, "/")
+	run := func(args ...string) (string, error) {
+		res, err := w.gitRun(ctx, repo, cache, args...)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err == nil && res.code != 0 {
+			// Keep ref names out of the diagnostic command label.
+			err = res.exitError(args[0])
+		}
+		if err != nil {
+			return "", fmt.Errorf("runner: fetch base branch: refresh tracking ref: %w", err)
+		}
+		return res.stdout, nil
+	}
+	refs, err := run("for-each-ref", "--format=%(refname) %(objectname) %(symref)", originRefs+family)
+	if err != nil {
+		return err
+	}
+	for line := range strings.Lines(refs) {
+		fields := strings.SplitN(strings.TrimSuffix(line, "\n"), " ", 3)
+		if len(fields) < 2 {
+			return errors.New("runner: fetch base branch: refresh tracking ref: invalid tracking ref listing")
+		}
+		ref := fields[0]
+		if !strings.HasPrefix(ref, tracking+"/") && !strings.HasPrefix(tracking, ref+"/") {
+			continue
+		}
+		if len(fields) == 3 && fields[2] != "" {
+			return errors.New("runner: fetch base branch: refresh tracking ref: conflicting symbolic tracking ref")
+		}
+		if _, err := run("update-ref", "--no-deref", "-d", ref, fields[1]); err != nil {
+			return err
+		}
+	}
+	_, err = run("update-ref", "--no-deref", tracking, sha)
+	return err
 }
 
 // resolveFetchSnapshot returns the commit captured by the most recent fetch
@@ -531,6 +579,13 @@ func (w *Worktrees) resolveFetchSnapshot(ctx context.Context, repo *config.Repo,
 // exactly the tip this call fetched. Credential handling, ambient Git env
 // stripping, timeouts and cancellation follow the existing operation rules.
 func (w *Worktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
+		return "", err
+	}
+	return w.fetchTarget(ctx, repo)
+}
+
+func (w *Worktrees) fetchTarget(ctx context.Context, repo config.Repo) (string, error) {
 	owner, err := sanitize(repoOwner(repo), "owner")
 	if err != nil {
 		return "", err
@@ -539,14 +594,14 @@ func (w *Worktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspac
 	if err != nil {
 		return "", err
 	}
-	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
-		return "", err
-	}
 	root, err := w.root()
 	if err != nil {
 		return "", err
 	}
 	cache := w.cacheDir(root, owner, name)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return "", err
+	}
 	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
 	if err != nil {
 		return "", err

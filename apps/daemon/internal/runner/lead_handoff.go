@@ -214,6 +214,11 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		notify(err)
 		return err
 	}
+	repo, err = e.resolveTaskTarget(ctx, &task, repo, true)
+	if err != nil {
+		notify(err)
+		return err
+	}
 	// The resumed control phase starts from a clean slate: rewrite the
 	// checkpoint as an unclean replay before any controller is launched, so
 	// a crash of this daemon mid-resume can never look like a clean detach.

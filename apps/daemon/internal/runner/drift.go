@@ -99,7 +99,7 @@ func (e *Engine) handleBaseDrift(ctx context.Context, task *store.Task, repo con
 		if current.BaseDriftRounds >= cap {
 			current.State, current.ResumeState = store.NeedsInput, store.Running
 			attention = fmt.Sprintf("基线分支 %s 已连续 %d 轮在同步后仍继续推进，为避免无限重审已暂停任务。当前远端基线 %s，此前冻结基线 %s。请人工协调基线推进策略；回复后 Lead 会结合答复将任务分支同步到最新基线并重走独立审查。",
-				repo.BaseBranch, current.BaseDriftRounds, shortSHA(latest), shortSHA(frozen))
+				summarizeExecutionError(repo.BaseBranch), current.BaseDriftRounds, shortSHA(latest), shortSHA(frozen))
 		} else if current.State == store.Merging {
 			// Put the Lead sync turn back in the coding queue so its
 			// admission uses the current capacity and repo order.

@@ -853,3 +853,37 @@ func TestPushKeepsSingleAttemptOnTransientFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchBaseDeletedTargetIgnoresCachedRef(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+	repo := testRepo("unused")
+	const branch = "release/ghp_a12345678901234567890123456789012345"
+	repo.BaseBranch = branch
+	gitT(t, origin, "update-ref", "refs/heads/"+branch, originTip(t, origin))
+	ws, err := w.Prepare(ctx, repo, 27)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache := w.cacheDir(w.Root, "octo", "demo")
+	tracking := "refs/remotes/origin/" + branch
+	tip := gitT(t, cache, "rev-parse", tracking)
+	gitT(t, origin, "update-ref", "refs/tags/"+branch, tip)
+	gitT(t, origin, "update-ref", "-d", "refs/heads/"+branch)
+	state := installCountedGitShim(t)
+	got, err := w.FetchBase(ctx, repo, ws)
+	if got != "" || err == nil || !strings.Contains(err.Error(), "couldn't find remote ref") {
+		t.Fatalf("deleted target returned cached tip %q or lost the cause: %v", got, err)
+	}
+	if strings.Contains(err.Error(), branch) || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("deleted target diagnostic contains a credential or newline")
+	}
+	if attempts := shimAttempts(t, state, "fetch"); attempts != 1 {
+		t.Fatalf("permanent missing ref retried %d times", attempts)
+	}
+	if got := gitT(t, cache, "rev-parse", tracking); got != tip {
+		t.Fatalf("missing target modified the historical tracking ref: %s, want %s", got, tip)
+	}
+}
