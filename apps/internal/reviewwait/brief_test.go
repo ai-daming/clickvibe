@@ -328,3 +328,62 @@ func TestComposeRecoversBlockerRemovedWithAnAction(t *testing.T) {
 		}
 	})
 }
+
+func TestComposeRecoversCauseAfterReportPreamble(t *testing.T) {
+	const section = "# A. 决策简报\n\n"
+	const identity = "**身份：Review Agent**\n\n"
+	const preamble = "# PR #308 分析报告\n\n" +
+		"> **PR**: ai-daming/clickvibe#308 — https://github.com/ai-daming/clickvibe/pull/308\n" +
+		"> **审查基线**: `4cf490085f398b38eb29eec15ecf59e26548a4ba` against `6cf8eabde4224f770a16058534379e6c77247ae6`\n" +
+		"> **身份 / 模式**: Review Agent / re-review\n" +
+		"> **本轮触发**: contextual 重新 review；已刷新证据\n" +
+		"> **源码**: matching-local-worktree — /tmp/review\n" +
+		"> **分析时间**: 2026-12-07T15:00:00Z\n\n---\n\n" +
+		section + "## 结论\n\n**建议动作**: WAIT\n\n"
+	const reply = "配额恢复后请在原讨论回复。"
+	const context = "候选版本与基准版本在同一个运行环境中完成构建，镜像和日志记录方式一致。"
+	const original = "配额不足，三项支付测试未运行。"
+	const cause = "测试服务额度用完了，三项支付验证未运行。"
+	const tail = "\n\n…"
+	lead := reply + "\n\n" + strings.Repeat("Review details. ", 100) + "\n\n"
+	visible := func(text string) string {
+		return boundTestProse(text, utf8.RuneCountInString(reply+"\n"+context+tail))
+	}
+	for _, tc := range []struct {
+		name, framing, briefFraming string
+		wantCause                   bool
+	}{
+		{"no title", "", "", true},
+		{"decision heading", section, "", true},
+		{"full template", preamble, "", true},
+		{"standalone identity", identity + section, "", true},
+		{"clipped shared framing", section, section, true},
+		{"arbitrary heading", "# Payment environment\n\n", "", false},
+		{"inline Markdown", "The field contains `# A. 决策简报`.\n\n", "", false},
+		{"heading with substantive text", "# A. 决策简报 — payment verification paused\n\n", "", false},
+		{"fenced literals", "```markdown\n" + section + identity + "```\n\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brief := lead + tc.briefFraming + context + "\n\n" + original
+			summary := tc.framing + reply + "\n\n" + context + "\n\n" + cause
+			core, used := Compose(brief, summary, false, boundTestProse, visible)
+			shown := visible(core)
+			want := context
+			if tc.wantCause {
+				want = cause
+			}
+			if !used || strings.Count(shown, reply) != 1 || !strings.HasPrefix(shown, reply+"\n"+want+"\n\n") ||
+				strings.Contains(shown, original) || (strings.Count(shown, cause) == 1) != tc.wantCause {
+				t.Fatalf("unexpected clipped recovery: %q", shown)
+			}
+		})
+	}
+
+	t.Run("unclipped brief keeps framing", func(t *testing.T) {
+		brief := preamble + reply
+		core, used := Compose(brief, cause, false, boundTestProse, testVisibleBrief)
+		if used || core != brief {
+			t.Fatalf("unclipped brief changed: %q", core)
+		}
+	})
+}

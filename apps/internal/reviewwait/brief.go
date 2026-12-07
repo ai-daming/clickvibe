@@ -10,6 +10,9 @@ import (
 var (
 	unsafeAction = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
 	clauseEnd    = regexp.MustCompile(`[。！？；;]|[.!?](?:[ \t]+|$)`)
+	reportTitle  = regexp.MustCompile(`^# PR #[0-9]+ 分析报告$`)
+	reportField  = regexp.MustCompile(`^> \*\*(?:PR|审查基线|本轮触发|源码|分析时间)\*\*:[ \t]+\S|^> \*\*身份 / 模式\*\*: Review Agent / (?:first-review|re-review)$`)
+	briefHeading = regexp.MustCompile(`^#{1,6}[ \t]+A\.[ \t]+决策简报$`)
 )
 
 func HasUnsafeAction(text string) bool {
@@ -57,6 +60,10 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		return brief, false
 	}
 	if shown := visible(brief); shown != brief {
+		summary = summaryAfterReportPreamble(summary)
+		if summary == "" {
+			return brief, false
+		}
 		retained, missing := sharedClippedClauses(brief, summary, shown)
 		novel, loneClosingClause := summaryOnlyClauses(brief, summary)
 		if core := recoverClippedClauses(brief, retained, append(missing, novel...), loneClosingClause, visible); core != "" {
@@ -101,6 +108,34 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		return brief, false
 	}
 	return bound(summary, summaryLimit) + blankLine + visibleBrief, true
+}
+
+// Match whole lines in the leading preamble of the embedded PR report
+// template. The first substantive line (including a fence opener) ends
+// recognition. Use this view only for clipped recovery, including shared
+// matches, so framing cannot compete for space with complete clauses.
+func summaryAfterReportPreamble(summary string) string {
+	lines := strings.Split(summary, "\n")
+	var metadata, decision bool
+	for i, original := range lines {
+		line := strings.TrimRight(original, " \t\r")
+		switch {
+		case line == "":
+		case i == 0 && reportTitle.MatchString(line):
+			metadata = true
+		case metadata && reportField.MatchString(line):
+		case metadata && line == "---":
+			metadata = false
+		case !decision && briefHeading.MatchString(line):
+			metadata = false
+			decision = true
+		case line == "**身份：Review Agent**":
+		case decision && (line == "## 结论" || line == "**建议动作**: WAIT"):
+		default:
+			return strings.Join(lines[i:], "\n")
+		}
+	}
+	return ""
 }
 
 // sharedClippedClauses identifies matches in the original brief so a
