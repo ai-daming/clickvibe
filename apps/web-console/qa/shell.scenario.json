@@ -3,7 +3,8 @@
   "service": {
     "command": [
       "node",
-      "apps/web-console/qa/server.mjs"
+      "apps/web-console/qa/server.mjs",
+      "shell"
     ],
     "ready": "/qa/healthz"
   },

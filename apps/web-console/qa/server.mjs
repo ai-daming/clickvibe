@@ -37,6 +37,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = resolve(process.env.QA_DIST_DIR ?? join(here, '..', '..', 'daemon', 'internal', 'webui', 'dist'))
+const CONSOLE_INDEX = join(DIST_DIR, 'index.html')
 const QA_DIR = here
 
 const TASKS_SNAPSHOT = { tasks: [], stream_cursor: '0' }
@@ -295,7 +296,7 @@ function startEventStream(req, res) {
   const client = { res, nextId: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, keepAlive: null }
   // One unrelated initial frame: the app must not refresh anything for it.
   writeSseFrame(client, 'task.updated', { task_id: OTHER_TASK_ID })
-  if (req.headers['x-qa-finite-stream'] === '1') {
+  if (mode === 'shell') {
     res.end()
     return
   }
@@ -426,6 +427,34 @@ function pathname0(req) {
   return req.url === undefined ? '' : new URL(req.url, 'http://invalid').pathname
 }
 
+// Serialized into the shell fixture document before the app modules run.
+function installShellStreamFixture() {
+  const nativeFetch = window.fetch.bind(window)
+  window.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.href)
+    if (url.origin !== window.location.origin || url.pathname !== '/api/v1/events/stream') {
+      return nativeFetch(input, init)
+    }
+
+    // Synchronous effect cleanup can cancel a connection before it reaches the wire.
+    await Promise.resolve()
+    const signal = init?.signal === undefined && input instanceof Request ? input.signal : init?.signal
+    signal?.throwIfAborted()
+    const response = await nativeFetch(input, init)
+    if (!response.ok) return response
+
+    // Complete the credentialed HTTP exchange before the app sees Live. Navigation
+    // and logout can then cancel the local reader after the HTTP response has ended.
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes)
+      },
+    })
+    return new Response(body, { status: response.status, headers: response.headers })
+  }
+}
+
 function serveFile(res, filePath, cacheable) {
   let data
   try {
@@ -434,6 +463,15 @@ function serveFile(res, filePath, cacheable) {
     res.writeHead(404, { 'Content-Type': 'text/plain' })
     res.end('not found')
     return
+  }
+  if (mode === 'shell' && filePath === CONSOLE_INDEX) {
+    const charset = '<meta charset="UTF-8" />'
+    const index = data.toString('utf8')
+    if (!index.includes(charset)) {
+      sendJSON(res, 500, { error: { code: 'fixture_error', message: 'index.html has no charset meta marker' } })
+      return
+    }
+    data = Buffer.from(index.replace(charset, () => `${charset}<script>(${installShellStreamFixture})();</script>`))
   }
   const headers = { 'Content-Type': MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream' }
   if (cacheable) headers['Cache-Control'] = 'public, max-age=31536000, immutable'
@@ -456,7 +494,7 @@ function serveConsole(res, pathname) {
       return
     }
   }
-  serveFile(res, join(DIST_DIR, 'index.html'), false)
+  serveFile(res, CONSOLE_INDEX, false)
 }
 
 const mode = process.argv[2]

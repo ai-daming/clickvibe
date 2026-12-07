@@ -252,29 +252,6 @@ async function runBrandChecks() {
   }
 }
 
-// Buffer the fixture's finite wire SSE response before presenting the bytes
-// as an open stream. This keeps expected frame navigation and sign-out from
-// aborting Chromium requests while exercising cookie transport and parsing.
-function installStreamWrapper() {
-  const W = win(FRAME_390)
-  const originalFetch = W.fetch.bind(W)
-  W.fetch = async (input, init) => {
-    const url = new URL(String(input), W.location.origin)
-    if (url.pathname !== '/api/v1/events/stream') return originalFetch(input, init)
-    const headers = new W.Headers(init?.headers)
-    headers.set('X-QA-Finite-Stream', '1')
-    const response = await originalFetch(input, { ...init, headers })
-    if (!response.ok) return response
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    const body = new W.ReadableStream({
-      start(controller) {
-        controller.enqueue(bytes)
-      },
-    })
-    return new W.Response(body, { status: response.status, headers: response.headers })
-  }
-}
-
 async function flowLogin() {
   try {
     await waitFor(() => q(FRAME_390, '[data-testid="auth-password"]'), Boolean)
@@ -467,8 +444,6 @@ $('btn-reload').addEventListener('click', () => {
 $('btn-logout').addEventListener('click', () => {
   void flowLogout()
 })
-
-FRAME_390.addEventListener('load', installStreamWrapper)
 
 const frames = [FRAME_390, $('frame-360'), $('frame-desk')]
 void waitFor(() => frames.every((frame) => q(frame, '[data-testid="login-gate"]')), Boolean)
