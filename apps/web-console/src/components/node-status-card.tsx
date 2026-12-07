@@ -3,6 +3,7 @@ import { type NodeInfo } from '@/api/node'
 import { useNodeInfo } from '@/api/use-node-info'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { asApiFailure, describeSessionFailure } from '@/lib/api-error'
+import { formatDaemonVersion } from '@/lib/format-daemon-version'
 import { cn } from '@/lib/utils'
 import { type ResyncRecovery, useSessionStore } from '@/session/store'
 
@@ -78,7 +79,7 @@ function SnapshotCard({
           </span>
         </span>
         <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid="node-version">
-          v{data.version}
+          {formatDaemonVersion(data.version)}
         </span>
         {data.draining && (
           <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
