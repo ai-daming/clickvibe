@@ -153,7 +153,7 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
 - **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、`max_active_tasks`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。Daemon 在每次领单前读取 Repo 的生效配置，并在同一个 SQLite 领单事务中检查全局与 Repo 槽位。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。调低上限后，已领任务继续执行。已读取旧配置的一次领单可继续按旧上限完成，采用新上限后，该 Repo 的占用数降到新上限以下才可领取新任务。其他符合条件的 Repo 可使用空闲的全局槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。处于 Drain 中或仍有未接管的 Runner 时暂停全部领单。
+- **公平调度**。Daemon 在同一个 SQLite 领单事务中读取 Repo 的生效配置并检查全局与 Repo 槽位。Repo 上限通过 API 提交后，后续提交的领单遵循新上限。`SIGHUP` 成功时，节点容量和 Repo 文件上限对领单同步生效。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。调低上限后，已领任务继续执行，Repo 的占用数降到新上限以下才可领取新任务。其他符合条件的 Repo 可使用空闲的全局槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。处于 Drain 中或仍有未接管的 Runner 时暂停全部领单。
 
 ### 3.3 分支策略与 `main / dev` 最佳实践
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -257,5 +258,103 @@ func TestHeartbeatUsesResolvedSlotSettings(t *testing.T) {
 	}
 	if capacities[1] != float64(0) || drainings[1] != true {
 		t.Fatalf("heartbeat while draining = capacity %v draining %v, want 0/true", capacities[1], drainings[1])
+	}
+}
+
+func TestRuntimeClaimHonorsOverlappingRepoCapUpdate(t *testing.T) {
+	ctx := t.Context()
+	const repoName = "org/capped"
+	cfg, err := config.Parse([]byte(`{
+		"node_id":"node-test","state_dir":"state","max_concurrent_tasks":4,
+		"repos":[{"repo":"org/capped","max_active_tasks":2}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, db := newTestRuntime(t, cfg)
+	repos := rt.Repos
+
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{
+		{Repo: repoName, IssueKey: repoName + "#1", IssueNumber: 1, State: store.Running, CreatedAt: now},
+		{Repo: repoName, IssueKey: repoName + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	initial, etag, err := repos.Get(ctx, repoName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		type claimResult struct {
+			task store.Task
+			ok   bool
+			err  error
+		}
+		staged := make(chan struct{})
+		release := make(chan struct{})
+		committed := make(chan error, 1)
+		go func() {
+			committed <- db.Change(ctx, func(tx *store.Tx) error {
+				if _, _, err := repos.Update(ctx, tx, repoName, etag, []byte(`{"max_active_tasks":1}`)); err != nil {
+					return err
+				}
+				close(staged)
+				<-release
+				return nil
+			})
+		}()
+		select {
+		case <-staged:
+		case err := <-committed:
+			t.Fatalf("cap update finished without staging: %v", err)
+		}
+		claimed := make(chan claimResult, 1)
+		go func() {
+			task, ok, err := rt.claim(ctx, store.ClaimExclusion{})
+			claimed <- claimResult{task: task, ok: ok, err: err}
+		}()
+		// The staged update holds the pool's only SQLite connection.
+		synctest.Wait()
+		select {
+		case result := <-claimed:
+			close(release)
+			t.Fatalf("claim returned while the cap update transaction was open: %+v", result)
+		default:
+		}
+		close(release)
+		if err := <-committed; err != nil {
+			t.Fatalf("cap update commit: %v", err)
+		}
+		result := <-claimed
+		if result.err != nil || result.ok {
+			t.Fatalf("claim after committed cap-1 update = (%+v, %v, %v), want unclaimed without error", result.task, result.ok, result.err)
+		}
+		effective, _, err := repos.Get(ctx, repoName)
+		if err != nil || effective.MaxActiveTasks != 1 {
+			t.Fatalf("effective cap after commit = %d, err = %v; want 1", effective.MaxActiveTasks, err)
+		}
+		tasks, _, err := db.Tasks(ctx, store.Filter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		states := make(map[string]string, len(tasks))
+		for _, task := range tasks {
+			states[task.IssueKey] = task.State
+		}
+		if states[repoName+"#1"] != store.Running || states[repoName+"#2"] != store.Queued {
+			t.Fatalf("task states after the claim = %v, want #1 running and #2 queued", states)
+		}
+	})
+
+	// Replay the old ordering: read cap 2, commit cap 1, then claim using cap 2.
+	snapshot := []store.RepoAdmission{{Repo: initial.Repo, MaxActiveTasks: initial.MaxActiveTasks}}
+	task, ok, err := db.ClaimReposExcluding(ctx, rt.MaxConcurrentTasks, snapshot, store.ClaimExclusion{})
+	if err != nil || !ok || task.IssueKey != repoName+"#2" {
+		t.Fatalf("stale cap-2 snapshot claim = (%s, %v, %v), want queued task admitted", task.IssueKey, ok, err)
 	}
 }

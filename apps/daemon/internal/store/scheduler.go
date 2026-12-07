@@ -197,6 +197,16 @@ func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos [
 // in the same claim transaction, with the same exclusions for both counts.
 func (s *Store) ClaimReposExcluding(ctx context.Context, capacity int, admissions []RepoAdmission,
 	exclude ClaimExclusion) (Task, bool, error) {
+	return s.ClaimReposExcludingWith(ctx, capacity, func(*Tx) ([]RepoAdmission, error) {
+		return admissions, nil
+	}, exclude)
+}
+
+// ClaimReposExcludingWith resolves repo limits inside the claim transaction,
+// after the node gates and merge-handoff probe. resolve must use the supplied
+// Tx for database reads. Its result applies to both admission passes.
+func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
+	resolve func(*Tx) ([]RepoAdmission, error), exclude ClaimExclusion) (Task, bool, error) {
 	// The holds mutex spans the whole admission transaction, so a concurrent
 	// HoldTask or ReleaseTaskHold can never slip between the exclusion and
 	// the serialized claim. The caller's own Deferred entries are preserved
@@ -242,6 +252,10 @@ func (s *Store) ClaimReposExcluding(ctx context.Context, capacity int, admission
 		// existence probe: ordinary claims with no parked hand-off anywhere
 		// skip the scan entirely.
 		pending, err := tx.hasQueuedMergeHandoff(deferredCond, deferredArgs...)
+		if err != nil {
+			return err
+		}
+		admissions, err := resolve(tx)
 		if err != nil {
 			return err
 		}

@@ -51,6 +51,8 @@ type Adopted struct {
 	Done <-chan error
 }
 
+type claimOperation = func(admissionCtx context.Context, exclude store.ClaimExclusion) (store.Task, bool, error)
+
 // DispatchOwned stops admitting work with admissionCtx while already-owned
 // executions retain runCtx until the daemon has settled its remote writes.
 // Adopted executions are registered before the first claim. repoAdmissions
@@ -58,6 +60,36 @@ type Adopted struct {
 func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capacity int,
 	repoAdmissions func(context.Context) ([]store.RepoAdmission, error),
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+) {
+	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted,
+		func(ctx context.Context) (claimOperation, error) {
+			// The repository snapshot is resolved before the finalization lock
+			// is taken; the captured snapshot feeds the legacy Store claim.
+			repos, err := repoAdmissions(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return func(admissionCtx context.Context, exclude store.ClaimExclusion) (store.Task, bool, error) {
+				return db.ClaimReposExcluding(admissionCtx, capacity, repos, exclude)
+			}, nil
+		})
+}
+
+// DispatchOwnedWithClaim uses claim for each admission attempt. The scheduler
+// holds its session lock while claim applies the supplied exclusions.
+func DispatchOwnedWithClaim(admissionCtx, runCtx context.Context, db *store.Store,
+	claim func(context.Context, store.ClaimExclusion) (store.Task, bool, error),
+	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+) {
+	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted,
+		func(context.Context) (claimOperation, error) {
+			return claim, nil
+		})
+}
+
+func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
+	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+	prepareClaim func(admissionCtx context.Context) (claimOperation, error),
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -102,12 +134,12 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 		track(execution.Task, func() error { return <-execution.Done })
 	}
 	for admissionCtx.Err() == nil {
-		repos, err := repoAdmissions(admissionCtx)
+		claim, err := prepareClaim(admissionCtx)
 		if err == nil && admissionCtx.Err() == nil {
 			var task store.Task
 			var claimed bool
 			sessionsMu.Lock()
-			task, claimed, err = db.ClaimReposExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
+			task, claimed, err = claim(admissionCtx, store.ClaimExclusion{
 				Tracked: tracked,
 			})
 			if claimed {

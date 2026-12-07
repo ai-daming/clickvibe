@@ -332,8 +332,9 @@ func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
 	return result
 }
 
-// reloadOnSignal validates the entire hot configuration before persisting
-// node capacity, publishing the repo baseline and waking the scheduler.
+// reloadOnSignal validates the entire hot configuration outside the reload
+// guard, then persists node capacity and publishes the repo baseline in one
+// guarded ApplyHotSettings before waking the scheduler.
 func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, wake func()) {
 	for {
 		select {
@@ -349,13 +350,12 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 				continue
 			}
 			persistCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = repos.Store.Change(persistCtx, func(tx *store.Tx) error { return tx.SetNodeCapacity(settings.Capacity) })
+			err = repos.ApplyHotSettings(persistCtx, settings)
 			cancel()
 			if err != nil {
 				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %s", github.SummarizeDiagnostic(err.Error()))
 				continue
 			}
-			repos.PublishFileCaps(settings.RepoCaps)
 			log.Printf("config reload applied: max_concurrent_tasks=%d", settings.Capacity)
 			if wake != nil {
 				wake()

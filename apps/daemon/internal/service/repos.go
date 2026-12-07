@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 
@@ -14,32 +15,64 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// reloadState is shared by every copy of a reloadable Repos. The mutex
+// orders reloads against claims. Readers use the atomic baseline directly.
+type reloadState struct {
+	admissionMu sync.Mutex
+	baseline    atomic.Pointer[config.Config]
+}
+
 type Repos struct {
 	Config config.Config
 	Store  *store.Store
-	// Every value copy of a reloadable Repos shares this baseline snapshot.
-	baseline *atomic.Pointer[config.Config]
+	reload *reloadState // nil for static Repos
 }
 
 // NewRepos enables file-cap reloads for the returned Repos and its value copies.
 func NewRepos(cfg config.Config, db *store.Store) Repos {
-	return Repos{Config: cfg, Store: db, baseline: new(atomic.Pointer[config.Config])}
+	return Repos{Config: cfg, Store: db, reload: new(reloadState)}
 }
 
 // PublishFileCaps replaces the baseline caps of the startup-managed repos.
-// Call it after successfully persisting the rest of the reload.
+// Repos constructed as literals retain their static configuration.
 func (r Repos) PublishFileCaps(caps map[string]int) {
+	if r.reload == nil {
+		return
+	}
+	r.reload.admissionMu.Lock()
+	defer r.reload.admissionMu.Unlock()
+	r.publishFileCaps(caps)
+}
+
+// publishFileCaps performs the baseline swap. The caller holds admissionMu.
+func (r Repos) publishFileCaps(caps map[string]int) {
 	next := r.Config
 	next.Repos = append([]config.Repo(nil), r.Config.Repos...)
 	for i := range next.Repos {
 		next.Repos[i].MaxActiveTasks = caps[strings.ToLower(strings.TrimSpace(next.Repos[i].Repo))]
 	}
-	r.baseline.Store(&next)
+	r.reload.baseline.Store(&next)
+}
+
+// ApplyHotSettings applies validated settings to a reloadable Repos. Claims
+// see the node capacity and file caps change together after a successful commit.
+func (r Repos) ApplyHotSettings(ctx context.Context, settings config.HotSettings) error {
+	if r.reload == nil {
+		return errors.New("hot settings require Repos created by NewRepos")
+	}
+	// Both reloads and claims take admissionMu before entering SQLite.
+	r.reload.admissionMu.Lock()
+	defer r.reload.admissionMu.Unlock()
+	if err := r.Store.Change(ctx, func(tx *store.Tx) error { return tx.SetNodeCapacity(settings.Capacity) }); err != nil {
+		return err
+	}
+	r.publishFileCaps(settings.RepoCaps)
+	return nil
 }
 
 func (r Repos) fileConfig() config.Config {
-	if r.baseline != nil {
-		if cfg := r.baseline.Load(); cfg != nil {
+	if r.reload != nil {
+		if cfg := r.reload.baseline.Load(); cfg != nil {
 			return *cfg
 		}
 	}
@@ -62,10 +95,14 @@ func (r Repos) Resolve(ctx context.Context, name string) (config.Repo, error) {
 }
 
 func (r Repos) All(ctx context.Context) ([]config.Repo, error) {
+	return r.all(func(name string) (store.Override, error) { return r.Store.Override(ctx, name) })
+}
+
+func (r Repos) all(override func(string) (store.Override, error)) ([]config.Repo, error) {
 	baselines := r.fileConfig().Repos
 	repos := make([]config.Repo, 0, len(baselines))
 	for _, base := range baselines {
-		overlay, err := r.Store.Override(ctx, base.Repo)
+		overlay, err := override(base.Repo)
 		repo, _, _, err := withOverride(base, overlay, err)
 		if err != nil {
 			return nil, err
