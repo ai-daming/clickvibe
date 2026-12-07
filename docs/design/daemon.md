@@ -319,6 +319,7 @@ stateDiagram-v2
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
 - `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先脱敏再折叠为单行，最长 120 个 Unicode 码点（含省略号）。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
+- 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
 
 ### 8.2 Control HTTP API & SSE 契约
 默认监听 `127.0.0.1:7857`。控制端点（含 SSE）接受机器 `Authorization: Bearer <CLICKVIBE_DAEMON_TOKEN>` 或 Web 会话 Cookie。显式 Bearer 优先，凭据无效时继续返回 `401 unauthorized` 和 `WWW-Authenticate: Bearer`。有效的机器凭据直接通过鉴权。控制写端点支持 `Idempotency-Key`。契约见 [OpenAPI](../contracts/daemon-api.openapi.yaml)。

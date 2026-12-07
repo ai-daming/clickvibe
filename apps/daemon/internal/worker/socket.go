@@ -49,6 +49,8 @@ type fallbackError struct{ cause error }
 func (e *fallbackError) Error() string { return e.cause.Error() }
 func (e *fallbackError) Unwrap() error { return e.cause }
 
+var errRecapReplyLost = errors.New("reply recap publication outcome unknown")
+
 // post delivers one CLI request. Reads and stable-ID mutations share one
 // aggregate bounded budget: the caller's deadline clamped to 10s (so a
 // longer caller deadline never extends the retry window) with saturating
@@ -105,6 +107,9 @@ func post(ctx context.Context, req Request) (Response, error) {
 		if req.Op == ciDiagnoseOp && sentAny {
 			return Response{}, fmt.Errorf("worker: CI diagnostics reply unavailable: %w", err)
 		}
+		if req.Op == replyRecapOp && sentAny {
+			return Response{}, errors.Join(errRecapReplyLost, err)
+		}
 		return Response{}, transportOutcome(req, sentAny, err)
 	}
 	for attempt := 0; ; attempt++ {
@@ -118,7 +123,7 @@ func post(ctx context.Context, req Request) (Response, error) {
 		if err == nil && !resp.Retryable {
 			return resp, nil
 		}
-		if bounded.Err() != nil || !time.Now().Before(budget) || (req.Op == ciDiagnoseOp && sentAny) {
+		if bounded.Err() != nil || !time.Now().Before(budget) || (sentAny && (req.Op == ciDiagnoseOp || req.Op == replyRecapOp)) {
 			return final(resp, err)
 		}
 		// Retry only transient transport failures and busy responses;
@@ -169,7 +174,7 @@ func postOnce(ctx context.Context, req Request) (Response, error, bool) {
 		}
 		return Response{}, err, sent
 	}
-	if req.Op == ciDiagnoseOp {
+	if req.Op == ciDiagnoseOp || req.Op == replyRecapOp {
 		return postToAttempt(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
 	}
 	resp, err := postTo(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
@@ -189,6 +194,9 @@ func postSocket(ctx context.Context, path, token string, req Request) (Response,
 	}
 	resp, err, sent := postSocketOnce(ctx, path, token, req)
 	if err != nil && !sent && isPermissionError(err) {
+		if req.Op == replyRecapOp {
+			return Response{}, &fallbackError{err}, sent
+		}
 		return Response{}, &fallbackError{fmt.Errorf("worker: dial worker socket %s: %s", path, redactToken(err.Error(), token))}, sent
 	}
 	return resp, err, sent

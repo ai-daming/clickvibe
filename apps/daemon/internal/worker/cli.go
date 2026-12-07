@@ -71,8 +71,11 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		resp, err := post(ctx, req)
-		if err != nil || resp.Error != "" {
-			return errors.New("worker: reply recap unavailable")
+		if err != nil {
+			return replyRecapTransportDiagnostic(err)
+		}
+		if resp.Error != "" {
+			return replyRecapServerDiagnostic(resp.Error)
 		}
 		return nil
 	}
@@ -113,6 +116,48 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		return nil
 	}
 	return emitResults(stdout, resp, req.Op == "list")
+}
+
+func replyRecapTransportDiagnostic(err error) error {
+	// Transport errors can contain local paths and endpoint credentials.
+	// Wrap the safe cause where one is known.
+	label := "worker: reply recap transport failed"
+	if errors.Is(err, errRecapReplyLost) {
+		label += " (publication outcome unknown)"
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", label, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err):
+		return fmt.Errorf("%s: %w", label, context.DeadlineExceeded)
+	case isPermissionError(err):
+		return fmt.Errorf("%s: endpoint access denied: %w", label, os.ErrPermission)
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("%s: endpoint unavailable", label)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("%s: incomplete daemon reply: %w", label, io.ErrUnexpectedEOF)
+	case errors.Is(err, io.EOF):
+		return fmt.Errorf("%s: daemon disconnected: %w", label, io.EOF)
+	default:
+		return fmt.Errorf("%s: worker endpoint or IPC response unavailable", label)
+	}
+}
+
+func replyRecapServerDiagnostic(detail string) error {
+	// Unknown replies may contain journal paths or other private error text.
+	// Only allow known messages through to the CLI.
+	var message string
+	switch detail {
+	case errUnauthorized.Error():
+		message = "reply recap authentication rejected"
+	case runlog.ErrReplyRecapClaim.Error(), runlog.ErrReplyRecapPersistence.Error():
+		message = detail
+	case "invalid reply recap", "reply recap is unavailable for this turn", "task controller is closed":
+		message = "reply recap rejected: " + detail
+	default:
+		message = "reply recap rejected by the daemon"
+	}
+	return errors.New(github.SummarizeDiagnostic(redactToken("worker: "+message, os.Getenv(envToken))))
 }
 
 func cliRequest(op string, args []string) (Request, error) {

@@ -217,20 +217,35 @@ func (rt *controllerActor) status(delivery string) WorkerStatus {
 	return status
 }
 
+type replyRecapState uint8
+
+const (
+	replyRecapNone replyRecapState = iota
+	replyRecapPending
+	replyRecapPublished
+	replyRecapClosed
+)
+
 func (c *TaskController) reportReplyRecap(turnID int64, message string) error {
 	rt := c.actors[c.leadID]
-	if c.handoffRequested() || rt == nil || !rt.replyRecap || rt.turn == nil || rt.turn.ID != turnID || rt.stop != nil {
+	if c.handoffRequested() || rt == nil || rt.turn == nil || rt.turn.ID != turnID || rt.stop != nil ||
+		rt.replyRecap == replyRecapNone || rt.replyRecap == replyRecapClosed {
 		return errors.New("reply recap is unavailable for this turn")
 	}
 	summary := runlog.PublicReplyRecap(message)
 	if summary == "" {
 		return errors.New("invalid reply recap")
 	}
+	if rt.replyRecap == replyRecapPublished {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(c.ctx, time.Second)
 	defer cancel()
 	if err := rt.log.RecordReplyRecap(ctx, c.config.Store, summary); err != nil {
-		return errors.New("reply recap progress could not be recorded")
+		rt.replyRecap = replyRecapClosed
+		return err
 	}
+	rt.replyRecap = replyRecapPublished
 	return nil
 }
 

@@ -129,7 +129,7 @@ type controllerActor struct {
 	// boundary and consumed by the next beginTurn, which then drops the
 	// durable session identity inside the turn-start transaction.
 	resetSession bool
-	replyRecap   bool
+	replyRecap   replyRecapState
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -398,7 +398,16 @@ func (c *TaskController) initialize() error {
 					return c.initFailure(err)
 				}
 				rt.turn, rt.log = rt.latest, log
-				rt.replyRecap = actor.ID == c.leadID && log.PromptHasPrefix(c.config.LogRoot, leadReplyRecapPrompt(rt.turn.ID, ""))
+				if actor.ID == c.leadID && log.PromptHasPrefix(c.config.LogRoot, leadReplyRecapPrompt(rt.turn.ID, "")) {
+					switch {
+					case rt.turn.LastAction == "reply_recap":
+						rt.replyRecap = replyRecapPublished
+					case rt.turn.LastAction != "" || log.ReplyRecapClaimed():
+						rt.replyRecap = replyRecapClosed
+					default:
+						rt.replyRecap = replyRecapPending
+					}
+				}
 			} else if c.task.State != store.Cancelled {
 				return c.initFailure(fmt.Errorf("actor %s still has a running turn after recovery", actor.ID))
 			} else {
@@ -575,7 +584,10 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		// view; a failed transaction leaves the previous state untouched.
 		c.task = *clearedTask
 	}
-	rt.turn, rt.latest, rt.log, rt.replyRecap = &turn, &turn, log, recap
+	rt.turn, rt.latest, rt.log, rt.replyRecap = &turn, &turn, log, replyRecapNone
+	if recap {
+		rt.replyRecap = replyRecapPending
+	}
 	rt.actor.State, rt.deferSteer, rt.lastActivity = store.ActorRunning, false, time.Now()
 	if resetSession {
 		// The in-memory identity must reflect the committed fresh state

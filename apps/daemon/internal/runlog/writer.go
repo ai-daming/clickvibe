@@ -138,14 +138,14 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 	if entry.SourceSeq != 0 {
 		return w.trace(ctx, entry, func(action string, in, out int, payload any) error {
 			return w.db.RecordRunProgressAt(ctx, w.Run, action, in, out, payload, entry.SourceSeq, entry.SourceIndex)
-		})
+		}, nil)
 	}
 	return w.trace(ctx, entry, func(action string, in, out int, payload any) error {
 		return w.db.RecordRunProgress(ctx, w.Run, action, in, out, payload)
-	})
+	}, nil)
 }
 
-func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, int, int, any) error) error {
+func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, int, int, any) error, checkpoint func() error) error {
 	entry = normalize(entry)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -157,6 +157,9 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	}
 	if ctx.Err() != nil {
 		return nil
+	}
+	if checkpoint != nil {
+		return checkpoint()
 	}
 	// Preserve every native delta on disk without flooding the replay window
 	// with token and command output chunks from parallel agents.
@@ -240,36 +243,60 @@ func (l *ActorLog) PromptHasPrefix(root, prefix string) bool {
 	return err == nil && string(data) == prefix
 }
 
+var (
+	ErrReplyRecapClaim       = errors.New("reply recap publication failed: turn claim")
+	ErrReplyRecapPersistence = errors.New("reply recap publication failed: progress persistence")
+)
+
 // RecordReplyRecap emits the existing public progress shape. The marker is
 // kept with the private run logs and contains no recap data. Claim before
 // publication so an uncertain local outcome cannot emit twice on adoption.
 func (l *ActorLog) RecordReplyRecap(ctx context.Context, db *store.Store, summary string) error {
 	if l == nil {
-		return ErrNoLog
+		return ErrReplyRecapClaim
+	}
+	first, err := l.claimReplyRecap()
+	if err != nil {
+		return ErrReplyRecapClaim
 	}
 	entry := normalize(Entry{Type: "thinking", Action: "reply_recap", AnalysisSummary: summary})
 	action := publicAction(entry)
-	return db.RecordReplyRecap(ctx, l.turn, action, progressPayload(l.writer.Run, entry, action), func() (bool, error) {
-		marker, err := os.OpenFile(l.turn.LogPath+replyRecapMarkerSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if errors.Is(err, os.ErrExist) {
-			return false, nil
+	if err := db.RecordReplyRecap(ctx, l.turn, action, progressPayload(l.writer.Run, entry, action), first); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return errors.New("reply recap is unavailable for this turn")
 		}
-		if err != nil {
-			return false, err
-		}
-		if err := marker.Close(); err != nil {
-			return false, err
-		}
-		dir, err := os.Open(filepath.Dir(l.turn.LogPath))
-		if err != nil {
-			return false, err
-		}
-		defer dir.Close()
-		return true, dir.Sync()
-	})
+		return ErrReplyRecapPersistence
+	}
+	return nil
 }
 
 const replyRecapMarkerSuffix = ".reply-recap"
+
+func (l *ActorLog) claimReplyRecap() (bool, error) {
+	marker, err := os.OpenFile(l.turn.LogPath+replyRecapMarkerSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := marker.Close(); err != nil {
+		return false, err
+	}
+	dir, err := os.Open(filepath.Dir(l.turn.LogPath))
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return true, dir.Sync()
+}
+
+// ReplyRecapClaimed recovers a publication attempt, including one whose
+// SQLite transaction did not commit. An unreadable claim is also uncertain.
+func (l *ActorLog) ReplyRecapClaimed() bool {
+	_, err := os.Lstat(l.turn.LogPath + replyRecapMarkerSuffix)
+	return !errors.Is(err, os.ErrNotExist)
+}
 
 // ClearReplyRecapMarker drops the empty claim after the turn is durably
 // finished. A cleanup failure cannot affect the completed Lead verdict.

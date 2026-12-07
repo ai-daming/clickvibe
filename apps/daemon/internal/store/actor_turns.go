@@ -247,6 +247,23 @@ func (s *Store) RecordActorProgressAt(ctx context.Context, turn ActorTurn, actio
 	})
 }
 
+func (s *Store) CheckpointActorTrace(ctx context.Context, turn ActorTurn, in, out int, seq uint64, index uint32) error {
+	if seq == 0 && in <= 0 && out <= 0 {
+		return nil
+	}
+	return s.recordProgressAt(ctx, turn.ID, seq, index, func(tx *Tx) error {
+		if in <= 0 && out <= 0 {
+			return nil
+		}
+		result, err := tx.Exec(`UPDATE actor_turns SET tokens_in=MAX(tokens_in,?),tokens_out=MAX(tokens_out,?)
+			WHERE task_id=? AND actor_id=? AND id=? AND status='running'`, in, out, turn.TaskID, turn.ActorID, turn.ID)
+		if err != nil {
+			return err
+		}
+		return requireOne(result)
+	})
+}
+
 func (tx *Tx) RecordActorProgress(turn ActorTurn, action string, in, out int, payload any) error {
 	result, err := tx.Exec(`UPDATE actor_turns SET last_action=?,tokens_in=MAX(tokens_in,?),
 		tokens_out=MAX(tokens_out,?) WHERE task_id=? AND actor_id=? AND id=? AND status='running'`,
@@ -266,7 +283,7 @@ func (tx *Tx) RecordActorProgress(turn ActorTurn, action string, in, out int, pa
 
 // RecordReplyRecap verifies the exact active Lead turn and task state in the
 // same transaction as the public progress event.
-func (s *Store) RecordReplyRecap(ctx context.Context, turn ActorTurn, action string, payload any, claim func() (bool, error)) error {
+func (s *Store) RecordReplyRecap(ctx context.Context, turn ActorTurn, action string, payload any, claimed bool) error {
 	return s.Change(ctx, func(tx *Tx) error {
 		task, err := tx.Task(turn.TaskID)
 		if err != nil {
@@ -282,9 +299,11 @@ func (s *Store) RecordReplyRecap(ctx context.Context, turn ActorTurn, action str
 		if active.ID != turn.ID {
 			return ErrConflict
 		}
-		first, err := claim()
-		if err != nil || !first {
-			return err
+		if active.LastAction == action && !claimed {
+			return nil
+		}
+		if active.LastAction != "" || !claimed {
+			return ErrConflict
 		}
 		return tx.RecordActorProgress(turn, action, 0, 0, payload)
 	})

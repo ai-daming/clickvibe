@@ -73,6 +73,17 @@ func (l *ActorLog) Trace(ctx context.Context, db *store.Store, entry Entry) erro
 	}
 	return l.writer.trace(ctx, entry, func(action string, in, out int, payload any) error {
 		return db.RecordActorProgressAt(ctx, l.turn, action, in, out, payload, entry.SourceSeq, entry.SourceIndex)
+	}, nil)
+}
+
+// TracePrivate keeps the raw trace and advances the shim progress cursor so
+// reattach cannot publish the same frame after the recap gate opens.
+func (l *ActorLog) TracePrivate(ctx context.Context, db *store.Store, entry Entry) error {
+	if l == nil {
+		return nil
+	}
+	return l.writer.trace(ctx, entry, nil, func() error {
+		return db.CheckpointActorTrace(ctx, l.turn, entry.TokensIn, entry.TokensOut, entry.SourceSeq, entry.SourceIndex)
 	})
 }
 

@@ -3,11 +3,16 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/google/uuid"
@@ -152,7 +157,91 @@ func TestReplyRecapAuthenticatedTaskTransport(t *testing.T) {
 		t.Fatal("CLI report did not reach the task controller")
 	}
 	t.Setenv(envToken, "wrong-credential")
-	if err := CLI(ctx, args, &stdout); err == nil || err.Error() != "worker: reply recap unavailable" || stdout.Len() != 0 {
+	if err := CLI(ctx, args, &stdout); err == nil || err.Error() != "worker: reply recap authentication rejected" || stdout.Len() != 0 {
 		t.Fatalf("unsafe or missing CLI failure: %q %v", &stdout, err)
+	}
+}
+
+func TestReplyRecapCLIDiagnostics(t *testing.T) {
+	const token = "opaque-context-value"
+	const body = "Private recap body"
+	const path = "/private/endpoint"
+	const secret = "fixture-credential"
+	t.Setenv(envSocket, path)
+	t.Setenv(envToken, token)
+	t.Setenv(envEndpoint, "")
+	file := filepath.Join(t.TempDir(), "recap.txt")
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{replyRecapOp, "--turn", "42", "--message-file", file}
+	originalDial := dialUnix
+	t.Cleanup(func() { dialUnix = originalDial })
+	private := body + "\nBearer " + secret + "\t" + token + " " + path + " " + strings.Repeat("长", 512)
+
+	for _, tc := range []struct {
+		name, want string
+		server     *Response
+		dialErr    error
+		cause      error
+	}{
+		{name: "transport timeout", want: "worker: reply recap transport failed: context deadline exceeded",
+			dialErr: &os.PathError{Op: private, Path: path, Err: os.ErrDeadlineExceeded}, cause: context.DeadlineExceeded},
+		{name: "server rejection", want: "worker: reply recap rejected: invalid reply recap",
+			server: &Response{Error: "invalid reply recap"}},
+		{name: "turn claim", want: "worker: reply recap publication failed: turn claim",
+			server: &Response{Error: runlog.ErrReplyRecapClaim.Error()}},
+		{name: "persistence", want: "worker: reply recap publication failed: progress persistence",
+			server: &Response{Error: runlog.ErrReplyRecapPersistence.Error()}},
+		{name: "private server detail", want: "worker: reply recap rejected by the daemon",
+			server: &Response{Error: "write journal: " + private}},
+		{name: "lost reply", want: "worker: reply recap transport failed (publication outcome unknown): daemon disconnected: EOF",
+			cause: io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.dialErr != nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancel()
+			}
+			var attempts int
+			dialUnix = func(ctx context.Context, _ string) (net.Conn, error) {
+				attempts++
+				if attempts > 1 {
+					return nil, errors.New("unexpected retry")
+				}
+				if tc.dialErr != nil {
+					<-ctx.Done()
+					return nil, tc.dialErr
+				}
+				client, server := net.Pipe()
+				go func() {
+					defer server.Close()
+					var request requestEnvelope
+					if err := json.NewDecoder(server).Decode(&request); err == nil && tc.server != nil {
+						_ = json.NewEncoder(server).Encode(tc.server)
+					}
+				}()
+				return client, nil
+			}
+			var stdout strings.Builder
+			err := CLI(ctx, args, &stdout)
+			if err == nil || err.Error() != tc.want || stdout.Len() != 0 || attempts != 1 {
+				t.Fatalf("CLI output=%q error=%v attempts=%d, want %q and one attempt", &stdout, err, attempts, tc.want)
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("missing safe wrapped cause: %v", err)
+			}
+			line := err.Error()
+			if len([]rune(line)) > 243 || strings.ContainsAny(line, "\n\r\t") {
+				t.Fatalf("unbounded or multiline error: %q", line)
+			}
+			for _, sensitive := range []string{token, body, secret, path} {
+				if strings.Contains(line, sensitive) {
+					t.Fatal("CLI diagnostic exposed private content")
+				}
+			}
+		})
 	}
 }

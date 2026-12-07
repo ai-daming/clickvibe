@@ -623,7 +623,11 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 	if event.Trace.Type != "" {
 		entry := event.Trace
 		entry.SourceSeq, entry.SourceIndex = event.SourceSeq, event.SourceIndex
-		if err := rt.log.Trace(c.ctx, c.config.Store, entry); err != nil {
+		trace := rt.log.Trace
+		if rt.replyRecap == replyRecapPending {
+			trace = rt.log.TracePrivate
+		}
+		if err := trace(c.ctx, c.config.Store, entry); err != nil {
 			return err
 		}
 	}
@@ -756,9 +760,9 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 		return err
 	}
 	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
-	if rt.replyRecap {
+	if rt.replyRecap != replyRecapNone {
 		rt.log.ClearReplyRecapMarker()
-		rt.replyRecap = false
+		rt.replyRecap = replyRecapNone
 	}
 	rt.turn, rt.latest, rt.log = nil, &turn, nil
 	if turn.Status == store.TurnDone {

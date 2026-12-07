@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -60,6 +62,17 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 			if err := controller.ReportReplyRecap(ctx, turn.ID, "\n\t\x00"); err == nil {
 				t.Fatal("accepted an empty progress report")
 			}
+			early := SessionEvent{Kind: SessionActivity, SourceSeq: 5, SourceIndex: 1,
+				Trace: runlog.Entry{Type: "thinking", Action: "thinking", Detail: "private early commentary", TokensIn: 11}}
+			session.events <- early
+			session.events <- SessionEvent{Kind: SessionActivity, SourceSeq: 6,
+				Trace: runlog.Entry{Type: "bash", Action: "git status", Detail: "private early tool trace"}}
+			session.events <- SessionEvent{Kind: SessionActivity, SourceSeq: 7,
+				Trace: runlog.Entry{Type: "transport", Action: "connected", Detail: "private early transport", TokensIn: 13}}
+			waitForReplyTrace(t, ctx, db, turn, 13)
+			if actions := replyProgressActions(t, ctx, db, turn.ID); len(actions) != 0 {
+				t.Fatalf("early traces were public: %v", actions)
+			}
 			fixture := recap + "\n" + strings.Repeat("字", 117) + " Bearer " + secret + strings.Repeat("s", 80) + " trailing text"
 			if err := controller.ReportReplyRecap(ctx, turn.ID, fixture); err != nil {
 				t.Fatal(err)
@@ -86,6 +99,13 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 			}
 			if err := adoptedLog.Close(); err != nil {
 				t.Fatal(err)
+			}
+			session.events <- early // Shim replay after publication must stay private.
+			session.events <- SessionEvent{Kind: SessionActivity, SourceSeq: 7, SourceIndex: 1,
+				Trace: runlog.Entry{Type: "thinking", Action: "after_recap", TokensIn: 17}}
+			waitForReplyTrace(t, ctx, db, turn, 17)
+			if got := replyProgressActions(t, ctx, db, turn.ID); !slices.Equal(got, []string{"reply_recap", "after_recap"}) {
+				t.Fatalf("public progress order: %v", got)
 			}
 
 			terminal := fmt.Sprintf(`{"status":%q,"summary":"Verified the configuration"}`, verdict)
@@ -152,6 +172,11 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 			raw, err := os.ReadFile(turn.LogPath)
 			if err != nil || strings.Contains(string(raw), recap) || strings.Contains(string(raw), secret) {
 				t.Fatalf("raw turn log contains recap or could not be read: %v", err)
+			}
+			for _, detail := range []string{"private early commentary", "private early tool trace", "private early transport"} {
+				if !strings.Contains(string(raw), detail) {
+					t.Errorf("raw log lost %q", detail)
+				}
 			}
 		})
 	}
@@ -237,6 +262,15 @@ func runReplyLead(t *testing.T, ctx context.Context, cfg ControllerConfig) (*moc
 }
 
 func TestLeadReplyRecapPublishFailureIsOptional(t *testing.T) {
+	for _, attempt := range []bool{true, false} {
+		t.Run(fmt.Sprintf("attempt=%t", attempt), func(t *testing.T) {
+			testLeadReplyRecapOptional(t, attempt)
+		})
+	}
+}
+
+func testLeadReplyRecapOptional(t *testing.T, attempt bool) {
+	t.Helper()
 	db, task, repo, root := newDetachedStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -262,12 +296,171 @@ func TestLeadReplyRecapPublishFailureIsOptional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.ReportReplyRecap(ctx, turn.ID, "I will verify the requested change."); err == nil ||
-		err.Error() != "reply recap progress could not be recorded" {
-		t.Fatalf("unsafe or missing recap failure: %v", err)
+	session.events <- SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{Type: "thinking", Action: "before", TokensIn: 3}}
+	waitForReplyTrace(t, ctx, db, turn, 3)
+	var want []string
+	if attempt {
+		if err := controller.ReportReplyRecap(ctx, turn.ID, "I will verify the requested change."); err == nil ||
+			err.Error() != "reply recap publication failed: progress persistence" {
+			t.Fatalf("unsafe or missing recap failure: %v", err)
+		}
+		session.events <- SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{Type: "thinking", Action: "after_failure", TokensIn: 5}}
+		waitForReplyTrace(t, ctx, db, turn, 5)
+		want = []string{"after_failure"}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("DROP TRIGGER reject_recap")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := controller.ReportReplyRecap(ctx, turn.ID, "Late recap"); err == nil {
+			t.Fatal("late recap accepted after ordinary progress")
+		}
 	}
 	session.finish(t, doneVerdict())
 	if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.Verdict.Status != "done" || got.outcome.LeadTurnID != turn.ID {
 		t.Fatalf("optional progress failure stopped the current turn: %+v", got)
 	}
+	if got := replyProgressActions(t, ctx, db, turn.ID); !slices.Equal(got, want) {
+		t.Fatalf("public progress: got %v, want %v", got, want)
+	}
+}
+
+func TestLeadReplyRecapGateOnAdoption(t *testing.T) {
+	for _, state := range []string{"pending", "claimed", "published", "ordinary progress"} {
+		t.Run(state, func(t *testing.T) {
+			db, task, repo, root := newDetachedStore(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			actor, _ := persistRunningLead(t, db, task, repo, root)
+			turn, err := db.ActiveActorTurn(ctx, task.ID, actor.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(turn.PromptPath, []byte(leadReplyRecapPrompt(turn.ID, "Continue work")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := detachedConfig(db, task, repo, root, nil)
+			log, err := runlog.ResumeActorLog(cfg.LogRoot, task, actor, &turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTrace := runlog.Entry{Type: "thinking", Action: "early_replay", TokensIn: 3, SourceSeq: 2}
+			if err := log.TracePrivate(ctx, db, oldTrace); err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			switch state {
+			case "claimed":
+				// A durable claim can survive a rolled-back publication.
+				if err := os.WriteFile(turn.LogPath+".reply-recap", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "published":
+				if err := log.RecordReplyRecap(ctx, db, "Check configuration"); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, "reply_recap")
+			case "ordinary progress":
+				// A previous daemon already reported ordinary progress.
+				if err := log.Trace(ctx, db, runlog.Entry{Type: "thinking", Action: "older_progress"}); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, "older_progress")
+			}
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			session := newMockDetached()
+			cfg.Detached = &DetachedSessions{Attach: func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+				return session, nil
+			}}
+			cfg.Adopted = map[string]shim.Meta{actor.ID: {TaskID: task.ID, ActorID: actor.ID, Role: "lead"}}
+			ready := make(chan error, 1)
+			cfg.Ready = func(err error) { ready <- err }
+			controller := NewTaskController(cfg)
+			exit := make(chan controllerExit, 1)
+			go func() {
+				outcome, err := controller.Run(ctx)
+				exit <- controllerExit{outcome, err}
+			}()
+			if err := nextValue(t, ctx, ready); err != nil {
+				t.Fatal(err)
+			}
+
+			session.events <- SessionEvent{Kind: SessionActivity, SourceSeq: 2, Trace: oldTrace}
+			session.events <- SessionEvent{Kind: SessionActivity, SourceSeq: 3,
+				Trace: runlog.Entry{Type: "thinking", Action: "after_attach", TokensIn: 5}}
+			waitForReplyTrace(t, ctx, db, turn, 5)
+			if state != "pending" {
+				want = append(want, "after_attach")
+			}
+			if got := replyProgressActions(t, ctx, db, turn.ID); !slices.Equal(got, want) {
+				t.Fatalf("progress before adopted recap: got %v, want %v", got, want)
+			}
+			err = controller.ReportReplyRecap(ctx, turn.ID, "Check configuration")
+			switch state {
+			case "pending":
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, "reply_recap")
+			case "published":
+				if err != nil {
+					t.Fatalf("duplicate published recap: %v", err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("adopted turn accepted a late recap")
+				}
+			}
+			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict()}
+			if got := nextValue(t, ctx, exit); got.err != nil || got.outcome.LeadTurnID != turn.ID {
+				t.Fatalf("adopted turn completion: %+v", got)
+			}
+			if got := replyProgressActions(t, ctx, db, turn.ID); !slices.Equal(got, want) {
+				t.Fatalf("adopted progress: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func waitForReplyTrace(t *testing.T, ctx context.Context, db *store.Store, turn store.ActorTurn, tokens int) {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		stored, err := db.ActiveActorTurn(ctx, turn.TaskID, turn.ActorID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.TokensIn >= tokens {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("trace was not consumed: %v", ctx.Err())
+		}
+	}
+}
+
+func replyProgressActions(t *testing.T, ctx context.Context, db *store.Store, turnID int64) []string {
+	t.Helper()
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actions []string
+	for _, event := range events {
+		if event.Type == "run.progress" && event.RunID != nil && *event.RunID == turnID {
+			var progress struct{ Action string }
+			if err := json.Unmarshal(event.Payload, &progress); err != nil {
+				t.Fatal(err)
+			}
+			actions = append(actions, progress.Action)
+		}
+	}
+	return actions
 }
