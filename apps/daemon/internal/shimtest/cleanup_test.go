@@ -1,9 +1,11 @@
 package shimtest
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +32,27 @@ func TestMain(m *testing.M) {
 			// race-instrumented post-close exit delay in ordinary runs.
 			time.Sleep(750 * time.Millisecond)
 		}
+		if id == "attach-eof-fixture" {
+			// Hold the shim alive until the test's EOF listener has
+			// consumed the attach handshake, then exit with a delay so
+			// Stop must reconcile the EOF instead of finding a dead shim.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = poll(ctx, func() (bool, error) {
+				_, err := os.Lstat(filepath.Join(os.Args[3], releaseMarkerName))
+				if errors.Is(err, os.ErrNotExist) {
+					return false, nil
+				}
+				return err == nil, err
+			})
+			cancel()
+			time.Sleep(500 * time.Millisecond)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
+
+const releaseMarkerName = "stop-attach-eof.release"
 
 func fixture(t *testing.T) (string, string, shim.LaunchSpec) {
 	t.Helper()
@@ -113,11 +132,11 @@ func TestLaunchCleansAfterStartupWaitIsCancelled(t *testing.T) {
 	}
 }
 
-func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
-	binary, root, spec := fixture(t)
-	spec.ShimID = "ack-exit-fixture"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+// launchAcknowledgedExit drives the shared acknowledged-exit setup: a
+// fixture shim whose child is SIGKILLed, exit acknowledged, and whose
+// control socket is unlinked while the shim process stays alive.
+func launchAcknowledgedExit(t *testing.T, ctx context.Context, binary, root string, spec shim.LaunchSpec) shim.Meta {
+	t.Helper()
 	meta, err := Launch(t, ctx, binary, root, spec)
 	if err != nil {
 		t.Fatal(err)
@@ -152,8 +171,62 @@ func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
 	if err != nil || !live {
 		t.Fatalf("acknowledged shim %d exited before Stop: live=%t, err=%v", meta.ShimPID, live, err)
 	}
+	return meta
+}
+
+func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
+	binary, root, spec := fixture(t)
+	spec.ShimID = "ack-exit-fixture"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
 	if err := Stop(meta); err != nil {
 		t.Fatalf("stop acknowledged shim: %v", err)
+	}
+	requireFixtureGone(t, meta)
+}
+
+func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
+	binary, root, spec := fixture(t)
+	spec.ShimID = "attach-eof-fixture"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
+
+	// Replace the unlinked endpoint to make Stop connect during the shim's
+	// delayed exit. Read the request before closing to deliver a clean EOF.
+	listener, err := net.Listen("unix", meta.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.Chmod(meta.SocketPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			served <- err
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, readErr := bufio.NewReader(conn).ReadBytes('\n')
+		closeErr := conn.Close()
+		if err := errors.Join(readErr, closeErr); err != nil {
+			served <- err
+			return
+		}
+		served <- os.WriteFile(filepath.Join(meta.Dir, releaseMarkerName), nil, 0600)
+	}()
+
+	stopErr := Stop(meta)
+	_ = listener.Close()
+	if err := <-served; err != nil {
+		t.Errorf("serve attach without a response: %v", err)
+	}
+	if stopErr != nil {
+		t.Fatalf("stop through the connected attach EOF: %v", stopErr)
 	}
 	requireFixtureGone(t, meta)
 }
