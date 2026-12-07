@@ -256,7 +256,7 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 }
 
 func TestReconcileOutboxGuidance(t *testing.T) {
-	svc, st, _ := frontDeskHarness(t, stateReconcile, nil)
+	svc, st, _ := boundRoutingHarness(t, stateReconcile, nil)
 	binding := harnessBinding(t, st)
 	attention := testAttention(kindReconcile, 12, 2)
 	const cause = "HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."

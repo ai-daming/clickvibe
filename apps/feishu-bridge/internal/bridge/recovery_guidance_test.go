@@ -5,21 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-type recoveryResponder func(context.Context, responder.Request) (responder.Result, error)
-
-func (f recoveryResponder) Respond(ctx context.Context, req responder.Request) (responder.Result, error) {
-	return f(ctx, req)
-}
+// Keep flags attached so a confirmation never counts as plain /resume.
+var guidanceCommandPattern = regexp.MustCompile(`/[a-zA-Z][a-zA-Z0-9_-]*(?:[ \t]+--[a-zA-Z][a-zA-Z0-9_-]*)*`)
 
 func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 	states := []struct {
@@ -56,9 +56,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{"malformed", "merge:", []string{"/cancel"}},
 		{"unknown", "future_effect:" + head, []string{"/cancel"}},
 	}
-	// Match all slash commands, keeping flags attached so a confirmation
-	// never counts as plain /resume.
-	command := regexp.MustCompile(`/[a-zA-Z][a-zA-Z0-9_-]*(?:[ \t]+--[a-zA-Z][a-zA-Z0-9_-]*)*`)
+
 	route := testRoute("compact")
 	binding := &store.Binding{TaskID: "t1", IssueKey: testIssue, RequesterOpenID: testRequester}
 	msg := &Message{SenderOpenID: testApprover, Text: "请继续处理", CreatedAt: testMsgAt}
@@ -82,7 +80,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 				if strings.Contains(notice, "/resolve-unmerged") {
 					t.Errorf("notice contains /resolve-unmerged: %q", notice)
 				}
-				got := command.FindAllString(notice, -1)
+				got := guidanceCommandPattern.FindAllString(notice, -1)
 				slices.Sort(got)
 				if got := slices.Compact(got); !slices.Equal(got, want) {
 					t.Errorf("advertised commands = %q, want %q in %q", got, want, notice)
@@ -92,182 +90,19 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 	}
 }
 
-func TestRecoveryModelFreshness(t *testing.T) {
-	for _, tc := range []struct {
-		name, change, intent, tag, cause string
-		want                             []string
-	}{
-		{name: "stable", want: []string{"/resume", "/retry-merge", "/cancel"}},
-		{name: "moved to running", change: "phase"},
-		{name: "replaced open attention", change: "attention"},
-		{name: "revised open attention", change: "attention revision"},
-		// An active run fails closed for every suggestion, not just /cancel.
-		{name: "same phase active run", change: "run"},
-		{name: "same phase no merge effect", change: "effect", want: []string{"/resume", "/cancel"}},
-		{name: "refresh failed", change: "missing"},
-		{name: "refresh task scope mismatch", change: "repo"},
-		{name: "invalid result", intent: "unexpected", tag: "triage-invalid", cause: "模型返回了不可用意图",
-			want: []string{"/resume", "/retry-merge", "/cancel"}},
-		{name: "invalid result after transition", change: "phase", intent: "unexpected", tag: "triage-invalid", cause: "模型返回了不可用意图"},
-		{name: "empty chat outcome", intent: responder.IntentChat, tag: "triage-invalid", cause: "模型返回了空回复",
-			want: []string{"/resume", "/retry-merge", "/cancel"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			attention := testAttention(kindReconcile, 11, 8)
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
-			task := testTask(stateReconcile)
-			task.PendingEffect = "merge:pr/12"
-			daemon.setTask(task, attention)
-			daemon.setRuns(task.ID, []daemonclient.TaskRun{}, true)
-			reads := countRecoveryTaskReads(svc, daemon)
-			svc.Responder = recoveryResponder(func(_ context.Context, req responder.Request) (responder.Result, error) {
-				if req.State != stateReconcile {
-					t.Fatalf("unexpected initial state %q", req.State)
-				}
-				task.Revision++
-				switch tc.change {
-				case "phase":
-					task.State, attention = stateRunning, nil
-				case "attention":
-					attention = testAttention(kindReconcile, 12, 1)
-				case "attention revision":
-					attention = testAttention(kindReconcile, 11, 9)
-				case "effect":
-					task.PendingEffect = "push:branch"
-				case "repo":
-					task.Repo = "another/repo"
-				}
-				daemon.setTask(task, attention)
-				if tc.change == "run" {
-					daemon.setRuns(task.ID, []daemonclient.TaskRun{{Status: "running"}}, true)
-				}
-				if tc.change == "missing" {
-					daemon.clearTask(task.ID)
-				}
-				if tc.intent != "" {
-					return responder.Result{Intent: tc.intent}, nil
-				}
-				return responder.Result{}, errors.New("temporary provider failure\npassword=synthetic-model-secret")
-			})
-			deliver(t, svc, testApprover, "请看一下任务进展")
-			tag, cause := tc.tag, tc.cause
-			if tag == "" {
-				tag, cause = "triage-failed", "temporary provider failure"
-			}
-			text := outboxText(t, st, outboxKey("hint", testIssue, tag, testMsgID))
-			if !strings.Contains(text, cause) || strings.ContainsAny(text, "\r\n") ||
-				strings.Contains(text, "synthetic-model-secret") {
-				t.Fatalf("recovery must retain a safe cause: %q", text)
-			}
-			for _, command := range []string{"/resume --confirm", "/retry-merge", "/cancel", "/steer", "/reply", "/approve"} {
-				if strings.Contains(text, command) != slices.Contains(tc.want, command) {
-					t.Errorf("unexpected eligibility for %s in %q", command, text)
-				}
-			}
-			if hasPlainResume(text) != slices.Contains(tc.want, "/resume") {
-				t.Errorf("unexpected eligibility for /resume in %q", text)
-			}
-			// A failed refresh GET keeps its bounded redacted cause in the
-			// fail-closed guidance; policy-driven fail-closed cases (phase,
-			// attention, effect, run, scope changes) carry no malfunction.
-			if got := strings.Contains(text, "任务核对失败"); got != (tc.change == "missing") {
-				t.Errorf("refresh-failure cause presence = %v, want %v: %q", got, tc.change == "missing", text)
-			}
-			if tc.change == "missing" && !strings.Contains(text, "unknown task") {
-				t.Errorf("refresh-failure cause must stay informative: %q", text)
-			}
-			if *reads != 2 || len(daemon.recorded()) != 0 {
-				t.Fatalf("got %d detail reads, writes %v", *reads, daemon.recorded())
-			}
-		})
-	}
-}
-
-// TestRecoveryRefreshSeesRunSettlementAndDeliveryBinding: the model-refresh
-// path re-reads run history and the attention binding, so interactive advice
-// flips with live facts. An active run suppresses every suggestion; once the
-// same run settles (or an unknown status appears), advice follows the
-// refreshed evidence; and /resume --confirm appears only while the open
-// attention revision equals the task revision — the daemon binds the
-// explicit delivery authorization to that equality — while plain /resume
-// and /cancel stay available either way. Merge suggestions are covered by
-// the proactive broadcast tests.
-func TestRecoveryRefreshSeesRunSettlementAndDeliveryBinding(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		runsDuringRespond []daemonclient.TaskRun
-		bumpRevision      bool
-		wantPlainResume   bool
-		wantConfirm       bool
-		wantCancel        bool
-	}{
-		{
-			name:              "active run settles before the refresh",
-			runsDuringRespond: []daemonclient.TaskRun{{Status: "interrupted"}},
-			wantPlainResume:   true, wantConfirm: true, wantCancel: true,
-		},
-		{
-			name:              "run stays active",
-			runsDuringRespond: []daemonclient.TaskRun{{Status: "running"}},
-		},
-		{
-			name:              "unknown refreshed status fails closed",
-			runsDuringRespond: []daemonclient.TaskRun{{Status: "future-unknown-status"}},
-		},
-		{
-			name:              "settled runs but attention revision left behind",
-			runsDuringRespond: []daemonclient.TaskRun{},
-			bumpRevision:      true,
-			wantPlainResume:   true, wantCancel: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Attention revision matches the seeded task revision (2), so the
-			// delivery binding is live until a refresh moves the task ahead.
-			attention := testAttention(kindReconcile, 11, 2)
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
-			task := testTask(stateReconcile)
-			task.PendingEffect = "push:def456"
-			daemon.setTask(task, attention)
-			daemon.setRuns(task.ID, []daemonclient.TaskRun{{Status: "running"}}, true)
-			reads := countRecoveryTaskReads(svc, daemon)
-			svc.Responder = recoveryResponder(func(_ context.Context, _ responder.Request) (responder.Result, error) {
-				if tc.bumpRevision {
-					task.Revision++
-				}
-				daemon.setTask(task, attention)
-				daemon.setRuns(task.ID, tc.runsDuringRespond, true)
-				return responder.Result{}, errors.New("temporary provider failure")
-			})
-			deliver(t, svc, testApprover, "现在怎么处理")
-			text := outboxText(t, st, outboxKey("hint", testIssue, "triage-failed", testMsgID))
-			if hasPlainResume(text) != tc.wantPlainResume ||
-				strings.Contains(text, "/resume --confirm") != tc.wantConfirm ||
-				strings.Contains(text, "/cancel") != tc.wantCancel ||
-				strings.Contains(text, "/retry-merge") {
-				t.Fatalf("unexpected refreshed reconcile advice: %q", text)
-			}
-			if *reads != 2 || len(daemon.recorded()) != 0 {
-				t.Fatalf("got %d detail reads, writes %v", *reads, daemon.recorded())
-			}
-		})
-	}
-}
-
 func TestRecoveryRequestLocalFacts(t *testing.T) {
 	for _, tc := range []struct {
 		name, sender, text, tag string
 		shape                   []func(*Message)
 		want                    bool
 	}{
-		{"nil model", testApprover, "怎么处理", "triage-unavailable", nil, true},
+		{"natural guidance", testApprover, "怎么处理", "phase-guidance", nil, true},
 		{"misplaced slash", testApprover, "/reply 继续", "slash-invalid", nil, true},
 		{"misplaced slash without role", testOther, "/reply 继续", "slash-invalid", nil, false},
 		{"disqualified slash", testApprover, "/resume", "slash-invalid", []func(*Message){attach}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
-			svc.Responder = nil
+			svc, st, daemon := boundRoutingHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
 			reads := countRecoveryTaskReads(svc, daemon)
 			deliver(t, svc, tc.sender, tc.text, tc.shape...)
 			text := outboxText(t, st, outboxKey("hint", testIssue, tc.tag, testMsgID))
@@ -297,25 +132,17 @@ func countRecoveryTaskReads(svc *Service, daemon *mockDaemon) *int {
 
 // TestQueuedRecoveryOffersNoCancel: recovery guidance in queued phases
 // never offers /cancel or any other command — Feishu cancellation is
-// disabled there, so no unavailable alternate route may appear, and
-// failures keep only the redacted single-line cause.
+// disabled there.
 func TestQueuedRecoveryOffersNoCancel(t *testing.T) {
 	for _, state := range []string{stateQueued, stateWaitingDeps} {
 		for _, tc := range []struct {
 			name, text, tag string
-			model           *stubResponder
 		}{
-			{name: "nil responder", text: "现在什么情况", tag: "triage-unavailable"},
-			{name: "triage failure", text: "现在什么情况", tag: "triage-failed"},
+			{name: "natural guidance", text: "现在什么情况", tag: "phase-guidance"},
 			{name: "misplaced slash", text: "/reply 继续", tag: "slash-invalid"},
 		} {
 			t.Run(state+"/"+tc.name, func(t *testing.T) {
-				svc, st, daemon := frontDeskHarness(t, state, nil)
-				if tc.tag == "triage-failed" {
-					svc.Responder = stubErr(errors.New("provider unavailable\nGITHUB_TOKEN=ghp_SECRETVALUE123"))
-				} else {
-					svc.Responder = nil
-				}
+				svc, st, daemon := boundRoutingHarness(t, state, nil)
 				deliver(t, svc, testRequester, tc.text)
 				if got := daemon.recorded(); len(got) != 0 {
 					t.Fatalf("queued recovery made writes: %+v", got)
@@ -343,7 +170,7 @@ func TestLegacyActionWithoutProvenanceDoesNotPostAgain(t *testing.T) {
 		{name: "legacy known outcome", outcome: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+			svc, st, daemon := boundRoutingHarness(t, stateRunning, nil)
 			ctx := t.Context()
 			reads := countRecoveryTaskReads(svc, daemon)
 			key := store.ActionKey(testBot, testMsgID)
@@ -387,37 +214,161 @@ func TestLegacyActionWithoutProvenanceDoesNotPostAgain(t *testing.T) {
 	}
 }
 
-func TestRecoveryFreshnessDoesNotAddReadsOnSuccess(t *testing.T) {
-	for _, intent := range []string{responder.IntentChat, responder.IntentSteer} {
-		t.Run(intent, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
-			reads := countRecoveryTaskReads(svc, daemon)
-			svc.Responder = stubIntent(intent, "正常答复")
-			deliver(t, svc, testOther, "请检查标题")
-			if *reads != 1 {
-				t.Fatalf("successful %s used %d task detail reads", intent, *reads)
+func TestNeedsInputReplyFailureGuidance(t *testing.T) {
+	const zaiKey = "configured-zai-fixture-value"
+	const zaiCodingKey = "configured-coding-fixture-value"
+	const ghToken = "configured-github-fixture-value"
+	const daemonToken = "configured-daemon-fixture-value"
+	const feishuSecret = "configured-feishu-fixture-value"
+	t.Setenv("ZAI_API_KEY", zaiKey)
+	t.Setenv("ZAI_CODING_CN_API_KEY", zaiCodingKey)
+	t.Setenv("GH_TOKEN", ghToken)
+
+	message := "answer rejected /cancel /resume /reply\n" + zaiKey + " " + zaiCodingKey + " " +
+		ghToken + " " + daemonToken + " " + feishuSecret + "\r\n" + strings.Repeat("原因", 200)
+	body, err := json.Marshal(map[string]any{"error": map[string]string{"code": "reply_fixture", "message": message}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, change string
+		status       int
+		wantReads    int
+		wantReply    bool
+		uncertain    bool
+	}{
+		{name: "known rejection with same attention", status: 400, wantReads: 2, wantReply: true},
+		{name: "known rejection with advanced phase", change: "phase", status: 400, wantReads: 2},
+		{name: "known rejection with replaced attention", change: "attention", status: 400, wantReads: 2},
+		{name: "known rejection with closed attention", change: "closed", status: 400, wantReads: 2},
+		{name: "known rejection with different task", change: "wrong task", status: 400, wantReads: 2},
+		{name: "known rejection with replaced binding", change: "binding", status: 400, wantReads: 2},
+		{name: "known rejection with failed refresh", change: "refresh error", status: 400, wantReads: 2},
+		{name: "stale CAS rejection", status: 409, wantReads: 1},
+		{name: "unknown write result", status: 503, wantReads: 1, uncertain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kindNeedsInput, 7, 3))
+			svc.Config.Daemons = []config.Daemon{{Token: daemonToken}}
+			svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: feishuSecret}}
+			daemon.setFailureBody("/t1/reply", tc.status, string(body))
+			reads := 0
+			svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", daemonToken, &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						switch tc.change {
+						case "phase":
+							daemon.setTask(testTask(stateReadyMerge), testAttention(kindReadyToMerge, 10, 4))
+						case "attention":
+							daemon.setTask(testTask(stateNeedsInput), testAttention(kindNeedsInput, 7, 4))
+						case "closed":
+							daemon.setTask(testTask(stateNeedsInput), closedAttention(kindNeedsInput, 7, 3))
+						case "binding":
+							err := st.Change(r.Context(), func(tx *store.Tx) error {
+								_, err := tx.Exec("UPDATE thread_bindings SET task_id=? WHERE issue_key=?", "replacement-task", testIssue)
+								return err
+							})
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+					} else {
+						if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/t1" {
+							t.Fatalf("unexpected daemon request %s %s", r.Method, r.URL)
+						}
+						reads++
+						if reads == 2 {
+							deadline, ok := r.Context().Deadline()
+							if !ok || time.Until(deadline) > recoveryReadTimeout {
+								t.Fatalf("reply refresh must be bounded, deadline=%v", deadline)
+							}
+							switch tc.change {
+							case "refresh error":
+								rec := httptest.NewRecorder()
+								writeJSON(rec, http.StatusServiceUnavailable, errBody("unavailable", "refresh unavailable\n"+zaiKey+" /steer"))
+								return rec.Result(), nil
+							case "wrong task":
+								rec := httptest.NewRecorder()
+								task := testTask(stateNeedsInput)
+								task.ID = "another-task"
+								writeJSON(rec, http.StatusOK, daemonclient.TaskDetail{Task: task, Attention: testAttention(kindNeedsInput, 7, 3)})
+								return rec.Result(), nil
+							}
+						}
+					}
+					return daemon.transport(nil)(r)
+				}),
+			})
+			deliver(t, svc, testOther, "蓝色可以吗？")
+			// The same source redelivered with different text still uses the
+			// saved action and outcome, including after a binding change.
+			deliver(t, svc, testOther, "/reply attempt to replace original")
+			if calls := daemon.recorded(); len(calls) != 1 || reads != tc.wantReads {
+				t.Fatalf("reads=%d, want %d; calls=%+v", reads, tc.wantReads, calls)
 			}
-			if intent == responder.IntentChat {
-				if got := outboxText(t, st, outboxKey("hint", testIssue, "ask", testMsgID)); got != "正常答复" {
-					t.Fatalf("ordinary reply = %q", got)
+
+			hint := outboxText(t, st, testActKey)
+			if strings.ContainsAny(hint, "\r\n") || !strings.HasPrefix(hint, needsInputFailurePhase) ||
+				!strings.Contains(hint, "reply_fixture") || !strings.Contains(hint, "answer rejected") ||
+				!strings.Contains(hint, "[REDACTED]") {
+				t.Fatalf("phase or safe cause missing from notice %q", hint)
+			}
+			for _, secret := range []string{zaiKey, zaiCodingKey, ghToken, daemonToken, feishuSecret} {
+				if strings.Contains(hint, secret) {
+					t.Fatalf("configured credential leaked: %q", hint)
 				}
-				if len(daemon.recorded()) != 0 {
-					t.Fatal("ordinary reply made a mutation")
-				}
-				return
 			}
-			key := store.ActionKey(testBot, testMsgID)
-			raw, err := st.LoadAction(t.Context(), key)
-			if err != nil {
-				t.Fatal(err)
+			_, afterOpen, _ := strings.Cut(strings.TrimPrefix(hint, needsInputFailurePhase), "（")
+			cause, _, _ := strings.Cut(afterOpen, "）")
+			if utf8.RuneCountInString(cause) > recoveryCauseBudget+1 || !strings.HasSuffix(cause, "…") {
+				t.Fatalf("cause exceeds bound or lost truncation marker: %q", cause)
 			}
-			var plan actionPlan
-			if err := json.Unmarshal(raw, &plan); err != nil {
-				t.Fatal(err)
+			var wantCommands []string
+			if tc.wantReply {
+				wantCommands = []string{"/reply"}
 			}
-			if string(plan.JournalVersion) != actionJournalVersion || daemon.countMutations("/steer") != 1 {
-				t.Fatalf("dispatch failed to persist a current journal plan and post once: %s", raw)
+			if commands := guidanceCommandPattern.FindAllString(hint, -1); !slices.Equal(commands, wantCommands) {
+				t.Fatalf("commands=%q, want %q in %q", commands, wantCommands, hint)
+			}
+			if tc.uncertain && !strings.Contains(hint, "暂勿重复发送") {
+				t.Fatalf("missing uncertain-write guidance: %q", hint)
+			}
+			if tc.change == "refresh error" && !strings.Contains(hint, "refresh unavailable") {
+				t.Fatalf("missing refresh failure: %q", hint)
 			}
 		})
+	}
+}
+
+func TestNeedsInputAttemptReplayDoesNotOfferResend(t *testing.T) {
+	svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kindNeedsInput, 7, 3))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := 0
+	svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			resp, err := daemon.transport(nil)(r)
+			if r.Method == http.MethodPost {
+				_ = resp.Body.Close()
+				cancel()
+				return nil, errors.New("response lost after POST")
+			}
+			reads++
+			return resp, err
+		}),
+	})
+	msg := Message{Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: testMsgID, SenderOpenID: testOther, Text: "蓝色可以吗？"}
+	if _, err := svc.HandleMessage(ctx, msg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first delivery should leave attempt for replay, got %v", err)
+	}
+	for range 2 {
+		deliver(t, svc, testOther, "/reply 不同的内容")
+	}
+	hint := outboxText(t, st, testActKey)
+	if calls := daemon.recorded(); len(calls) != 1 || reads != 2 || len(guidanceCommandPattern.FindAllString(hint, -1)) != 0 ||
+		!strings.HasPrefix(hint, needsInputFailurePhase) || !strings.Contains(hint, "暂勿重复发送") ||
+		!strings.Contains(hint, "缺少可核对的响应") {
+		t.Fatalf("reads=%d, calls=%+v, hint=%q", reads, calls, hint)
 	}
 }

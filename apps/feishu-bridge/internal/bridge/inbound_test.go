@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
@@ -86,11 +85,6 @@ type inboundCase struct {
 	msgAt          time.Time // overridden message creation time
 	pendingEffect  string    // task.PendingEffect (reconcile gates)
 
-	// model injects the offline classifier; nil = production nil responder
-	// (natural text is consumed conservatively without any model call).
-	model          *stubResponder
-	wantModelCalls int
-
 	wantMutations int      // daemon writes expected afterwards
 	wantPath      string   // mutation path substring
 	wantBodySub   []string // substrings expected in the JSON body
@@ -125,11 +119,6 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			return rec.Result(), nil
 		})
 		svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: rt})
-	}
-	// Only assign a non-nil model: a typed-nil *stubResponder would make the
-	// Responder interface non-nil and break the nil-responder contract.
-	if tc.model != nil {
-		svc.Responder = tc.model
 	}
 
 	if !tc.emptyTaskID {
@@ -204,9 +193,6 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			}
 		}
 	}
-	if tc.model != nil && tc.model.callCount() != tc.wantModelCalls {
-		t.Fatalf("model calls = %d, want %d", tc.model.callCount(), tc.wantModelCalls)
-	}
 }
 
 func TestHandleMessageUnbound(t *testing.T) {
@@ -222,26 +208,23 @@ func TestHandleMessageUnbound(t *testing.T) {
 
 func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	cases := []inboundCase{
-		// --- running / reviewing: steering via read-only triage ---
+		// --- running / reviewing: explicit steering ---
 		{
-			name: "running natural steering via triage", taskState: "running", sender: testOther,
-			model: stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
-			text: "把按钮改成蓝色", wantMutations: 1, wantPath: "/steer",
+			name: "running explicit steering", taskState: "running", sender: testOther,
+			text: "/steer 把按钮改成蓝色", wantMutations: 1, wantPath: "/steer",
 			wantBodySub: []string{`"text":"把按钮改成蓝色"`},
 			wantHintKey: testActKey, // ack under the single action-outcome key
 		},
 		{
-			name: "steering still steers when mentioning others", taskState: "running",
+			name: "explicit steering still steers when mentioning others", taskState: "running",
 			sender: testOther, mentionsOthers: true,
-			model: stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
-			text: "@张三 把按钮改成蓝色", wantMutations: 1, wantPath: "/steer",
+			text: "/steer @张三 把按钮改成蓝色", wantMutations: 1, wantPath: "/steer",
 			wantHintKey: testActKey,
 		},
 		{
-			name: "running informational answer never writes", taskState: "running", sender: testOther,
-			model: stubIntent(responder.IntentChat, "正在修改首页加载。"), wantModelCalls: 1,
+			name: "running question gets a guidance hint", taskState: "running", sender: testOther,
 			text: "现在做到哪一步了", wantMutations: 0,
-			wantHintKey: "hint:" + testIssue + ":ask:",
+			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name: "running cancel is not steering", taskState: "running", sender: testApprover,
@@ -256,7 +239,6 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 		{
 			name: "needs_input answer replies with attention CAS", taskState: "needs_input",
 			attention: testAttention("needs_input", 7, 3), sender: testOther,
-			model: stubIntent(responder.IntentAnswer, ""), wantModelCalls: 1,
 			text: "蓝色", wantMutations: 1, wantPath: "/reply",
 			wantBodySub: []string{`"text":"蓝色"`, `"attention_id":7`, `"revision":3`},
 			wantHintKey: testActKey,
@@ -264,7 +246,6 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 		{
 			name: "needs_input answer with stale attention timestamp still replies", taskState: "needs_input",
 			attention: testAttention("needs_input", 7, 3), sender: testOther, msgAt: staleMsgAt,
-			model: stubIntent(responder.IntentAnswer, ""), wantModelCalls: 1,
 			text: "蓝色", wantMutations: 1, wantPath: "/reply",
 		},
 		{
@@ -273,9 +254,8 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "/cancel", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "needs_input misplaced slash gets guidance without model", taskState: "needs_input",
+			name: "needs_input misplaced slash gets guidance", taskState: "needs_input",
 			attention: testAttention("needs_input", 7, 3), sender: testOther,
-			model: stubErr(context.DeadlineExceeded), wantModelCalls: 0,
 			text: "/steer 改标题", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
@@ -309,20 +289,18 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "批准", wantMutations: 0, wantHintKey: "hint:", dropTimestamp: true,
 		},
 		{
-			name: "approval mentioning others is rework", taskState: "ready_to_merge",
+			name: "approval mentioning others is guidance", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
 			mentionsOthers: true,
-			model:          stubIntent(responder.IntentAnswer, ""), wantModelCalls: 1,
-			text: "批准", wantMutations: 1, wantPath: "/reply",
-			wantHintKey: testActKey, // 已安排返工 ack under the outcome key
+			text:           "批准", wantMutations: 0,
+			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
-			name: "approval with attachments is rework", taskState: "ready_to_merge",
+			name: "approval with attachments is guidance", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
 			hasAttachments: true,
-			model:          stubIntent(responder.IntentAnswer, ""), wantModelCalls: 1,
-			text: "批准", wantMutations: 1, wantPath: "/reply",
-			wantHintKey: testActKey,
+			text:           "批准", wantMutations: 0,
+			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name: "ready_to_merge approval denied for non-approver", taskState: "ready_to_merge",
@@ -330,12 +308,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "lgtm", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "ready_to_merge mixed request is rework feedback", taskState: "ready_to_merge",
+			name: "ready_to_merge mixed request is guidance", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			model: stubIntent(responder.IntentAnswer, ""), wantModelCalls: 1,
-			text: "合并之前把按钮改蓝", wantMutations: 1, wantPath: "/reply",
-			wantBodySub: []string{`"text":"合并之前把按钮改蓝"`},
-			wantHintKey: testActKey,
+			text: "合并之前把按钮改蓝", wantMutations: 0,
+			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name:      "ready_to_merge without attention gives stale prompt, no fallback steer",
@@ -459,7 +435,7 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "现在怎么样了", wantMutations: 0, wantHintKey: "hint:",
 		},
 
-		// --- queued / waiting_deps: cancellation disabled, Q&A read-only ---
+		// --- queued / waiting_deps: cancellation disabled ---
 		{
 			name: "queued /cancel is disabled with scoped guidance", taskState: "queued",
 			sender: testRequester, text: "/cancel",
@@ -471,10 +447,9 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":cancel-queued:",
 		},
 		{
-			name: "queued natural cancel misclassification takes the normal phase gate", taskState: "queued",
+			name: "queued natural cancel request receives phase guidance", taskState: "queued",
 			sender: testApprover, text: "取消这个任务",
-			model: stubIntent(responder.IntentCancel, ""), wantModelCalls: 1,
-			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":triage-invalid:",
+			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":phase-guidance:",
 		},
 		{
 			name: "queued plain text gets conservative guidance", taskState: "waiting_deps",
@@ -501,8 +476,7 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			// the stale race is consumed without any rebase or resend.
 			name: "conflict acknowledges stale race without rebase", taskState: "running",
 			sender: testOther,
-			model:  stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
-			text: "改一下文案", failStatus: 409,
+			text:   "/steer 改一下文案", failStatus: 409,
 			failBody:      `{"error":{"code":"conflict","message":"阶段已推进，请改用/cancel或 /resume 重试"}}`,
 			wantMutations: 1, wantHintKey: testActKey,
 			wantHintText: "这条指令没能生效（daemonclient: daemon status 409 (conflict): 阶段已推进，请改用／cancel或 ／resume 重试）。请查看话题内最新进展。",
@@ -514,8 +488,7 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			// inbox retry and never blindly repeated.
 			name: "uncertain mutation outcome consumed with guidance", taskState: "running",
 			sender: testOther,
-			model:  stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
-			text: "改一下文案", failStatus: 503,
+			text:   "/steer 改一下文案", failStatus: 503,
 			failBody:      `{"error":{"code":"unavailable","message":"下游未确认，请改用 /resume --confirm 重新授权"}}`,
 			wantMutations: 1, wantHintKey: testActKey,
 			wantHintText: "修改意见的执行结果未能确认（daemonclient: daemon status 503 (unavailable): 下游未确认，请改用 ／resume --confirm 重新授权）。请以话题内最新进展为准，暂勿重复发送。",
@@ -596,7 +569,6 @@ func TestReconcileRetryMergeExactTextOnly(t *testing.T) {
 				wantMutations: 0,
 				wantHintKey:   "hint:" + testIssue + ":slash-invalid:",
 				wantHintText:  slashRejection + "当前可用指令：/resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）、/cancel 取消任务。",
-				model:         stubIntent(responder.IntentResume, ""),
 			})
 		})
 	}
@@ -651,13 +623,6 @@ func TestReconcileDeliveryResumeRequiresCurrentAttention(t *testing.T) {
 						}
 					}
 					t.Run("slash", func(t *testing.T) { runInboundCase(t, ic) })
-					ic.text = "请回查上一次的执行结果"
-					ic.model = stubIntent(responder.IntentResume, "/resume --confirm")
-					ic.wantModelCalls = 1
-					if tc.mutations == 1 {
-						ic.wantBodySub = []string{`"attention_id":11`, `"revision":8`}
-					}
-					t.Run("natural", func(t *testing.T) { runInboundCase(t, ic) })
 				})
 			}
 		})
@@ -689,7 +654,7 @@ func TestReconcileDeliveryResumeRequiresCurrentAttention(t *testing.T) {
 }
 
 // TestReconcileReplyHintsMatchPendingEffect pins the guidance matrix for
-// the reconcile phase: conservative (nil-responder) consumption still
+// the reconcile phase: natural text receives guidance that
 // advertises exactly the actions the shared effect policy permits for the
 // journaled operation — /resume only for read-back recovery, the literal
 // /resume --confirm only for delivery writes, /retry-merge only for a
@@ -718,7 +683,7 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 2))
+			svc, st, daemon := boundRoutingHarness(t, stateReconcile, testAttention(kindReconcile, 11, 2))
 			task := testTask(stateReconcile)
 			task.PendingEffect = tc.pendingEffect
 			daemon.setTask(task, testAttention(kindReconcile, 11, 2))
@@ -732,7 +697,7 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				notApproverTag = "slash-invalid"
 			}
 			for _, reply := range []struct{ tag, sender, text string }{
-				{"triage-unavailable", testApprover, "现在怎么样了"},
+				{"phase-guidance", testApprover, "现在怎么样了"},
 				{notApproverTag, testOther, "/resume"},
 			} {
 				msg := Message{MessageID: reply.tag, SenderOpenID: reply.sender, Text: reply.text}
@@ -744,7 +709,7 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 					t.Fatalf("missing %s hint: %v", reply.tag, pendingKeys(t, st))
 				}
 				text := decodePayload(t, item).Text
-				if reply.tag != "triage-unavailable" {
+				if reply.tag != "phase-guidance" {
 					for _, command := range []string{"/resume", "/retry-merge", "/cancel"} {
 						if strings.Contains(text, command) {
 							t.Fatalf("non-approver received %s: %q", command, text)
@@ -798,7 +763,7 @@ func harnessBinding(t *testing.T, st *store.Store) *store.Binding {
 func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
 	const reason = "Issue closure failed: connection reset"
 	attention := testAttention(kindReconcile, 11, 8)
-	svc, st, _ := frontDeskHarness(t, stateReconcile, attention)
+	svc, st, _ := boundRoutingHarness(t, stateReconcile, attention)
 	task := testTask(stateReconcile)
 	task.PendingEffect, task.ReconcileReason = "close_issue:abc123", reason
 	binding := harnessBinding(t, st)
@@ -821,7 +786,7 @@ func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
 func TestVerifyMergeRecoveryOffersResumeAndCancel(t *testing.T) {
 	const reason = "merge proof: read the reported merged commit: fixture GitHub HTTP 503 fetching the exact merge commit"
 	attention := testAttention(kindReconcile, 12, 9)
-	svc, st, _ := frontDeskHarness(t, stateReconcile, attention)
+	svc, st, _ := boundRoutingHarness(t, stateReconcile, attention)
 	task := testTask(stateReconcile)
 	task.PendingEffect, task.ReconcileReason = "verify_merge:abc123", reason
 	binding := harnessBinding(t, st)
@@ -1042,9 +1007,9 @@ func TestHandleMessagePostOutcomeRedeliveryConsumedWithoutPost(t *testing.T) {
 
 	msg := Message{
 		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
-		MessageID: testMsgID, SenderOpenID: testOther, Text: "把标题改短", CreatedAt: testMsgAt,
+		MessageID: testMsgID, SenderOpenID: testOther, Text: "/steer 把标题改短", CreatedAt: testMsgAt,
 	}
-	svc.Responder = stubIntent(responder.IntentSteer, "")
+
 	if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
 		t.Fatalf("first delivery: %v", err)
 	}
@@ -1106,14 +1071,13 @@ func TestHandleMessageUncertainOutcomeConsumedWithoutSecondPost(t *testing.T) {
 			daemon := newMockDaemon()
 			defer daemon.close()
 			svc.Owners[testRepo] = tc.client(daemon)
-			svc.Responder = stubIntent(responder.IntentSteer, "")
 
 			seedTaskBinding(t, st)
 			daemon.setTask(testTask("running"), nil)
 
 			msg := Message{
 				Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
-				MessageID: testMsgID, SenderOpenID: testOther, Text: "改一下文案", CreatedAt: testMsgAt,
+				MessageID: testMsgID, SenderOpenID: testOther, Text: "/steer 改一下文案", CreatedAt: testMsgAt,
 			}
 			if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
 				t.Fatalf("uncertain outcome must not propagate, got: %v", err)
@@ -1149,7 +1113,6 @@ func TestHandleMessageMalformedSuccessConsumedWithoutSecondPost(t *testing.T) {
 	daemon := newMockDaemon()
 	defer daemon.close()
 	svc.Owners[testRepo] = daemon.roundTripperClient()
-	svc.Responder = stubIntent(responder.IntentSteer, "")
 
 	seedTaskBinding(t, st)
 	daemon.setTask(testTask("running"), nil)
@@ -1157,7 +1120,7 @@ func TestHandleMessageMalformedSuccessConsumedWithoutSecondPost(t *testing.T) {
 
 	msg := Message{
 		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
-		MessageID: testMsgID, SenderOpenID: testOther, Text: "改一下文案", CreatedAt: testMsgAt,
+		MessageID: testMsgID, SenderOpenID: testOther, Text: "/steer 改一下文案", CreatedAt: testMsgAt,
 	}
 	if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
 		t.Fatalf("malformed envelope must not propagate, got: %v", err)
@@ -1226,11 +1189,10 @@ func TestHandleMessageRepoCaseInsensitive(t *testing.T) {
 	differentCase := testTask("running")
 	differentCase.Repo = "1B-Coach/MR-1B"
 	daemon.setTask(differentCase, nil)
-	svc.Responder = stubIntent(responder.IntentSteer, "")
 
 	handled, err := svc.HandleMessage(context.Background(), Message{
 		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
-		MessageID: testMsgID, SenderOpenID: testOther, Text: "改一下", CreatedAt: testMsgAt,
+		MessageID: testMsgID, SenderOpenID: testOther, Text: "/steer 改一下", CreatedAt: testMsgAt,
 	})
 	if err != nil || !handled {
 		t.Fatalf("handled=%v err=%v", handled, err)
@@ -1292,7 +1254,7 @@ func TestHandleMessageAttemptRecoveryNeverPostsAgain(t *testing.T) {
 			// The reconcile cancel stays a lawful mutation, so it carries the
 			// uncertain-outcome protocol: a committed attempt without a
 			// recorded outcome recovers read-only, never a second POST.
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+			svc, st, daemon := boundRoutingHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			changeOutbox := func(ctx context.Context, sql string) error {
@@ -1390,7 +1352,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 	}
 
 	t.Run("legacy bare cancel recovers read-only", func(t *testing.T) {
-		svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+		svc, st, daemon := boundRoutingHarness(t, stateQueued, nil)
 		key := store.ActionKey(testBot, testMsgID)
 		seedPlan(t, st, key, actionPlan{NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
 			SourceMessageID: testMsgID})
@@ -1407,7 +1369,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 		// Queue-to-running interleave: the plan was saved while the task was
 		// queued; by replay time the task is running. The old queued-only
 		// task revision is never a valid dispatch credential.
-		svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+		svc, st, daemon := boundRoutingHarness(t, stateRunning, nil)
 		key := store.ActionKey(testBot, testMsgID)
 		plan := actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
 			TaskID: "t1", Kind: actCancel, Key: key,
@@ -1445,7 +1407,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 			{AttentionID: 11, Revision: 0},  // missing revision
 			{AttentionID: -3, Revision: -8}, // negative CAS
 		} {
-			svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+			svc, st, daemon := boundRoutingHarness(t, stateQueued, nil)
 			key := store.ActionKey(testBot, testMsgID)
 			seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion),
 				NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
@@ -1463,7 +1425,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 	})
 
 	t.Run("seeded finalized outcome is retained", func(t *testing.T) {
-		svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+		svc, st, daemon := boundRoutingHarness(t, stateQueued, nil)
 		key := store.ActionKey(testBot, testMsgID)
 		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion),
 			NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
@@ -1493,7 +1455,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 		// The attempt-marker branch is only reachable for a cancel plan with
 		// a valid attention CAS (the CAS gate precedes attempt reservation):
 		// a committed attempt without an outcome stays uncertain forever.
-		svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+		svc, st, daemon := boundRoutingHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
 		key := store.ActionKey(testBot, testMsgID)
 		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
 			TaskID: "t1", Kind: actCancel, Key: key,
@@ -1512,7 +1474,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 	})
 
 	t.Run("reconcile cancel plan replays with attention CAS", func(t *testing.T) {
-		svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+		svc, st, daemon := boundRoutingHarness(t, stateRunning, nil)
 		key := store.ActionKey(testBot, testMsgID)
 		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
 			TaskID: "t1", Kind: actCancel, Key: key,
@@ -1534,7 +1496,7 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 func TestHandleMessageConflictPreservesRedactedCodeAndCause(t *testing.T) {
 	for _, code := range []string{"conflict", "idempotency_key_conflict"} {
 		t.Run(code, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+			svc, st, daemon := boundRoutingHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
 			daemon.setFailureBody("/actions/cancel", http.StatusConflict,
 				`{"error":{"code":"`+code+`","message":"prior runs have not been reconciled\ncredential test-token `+
 					strings.Repeat("长", 900)+`END"}}`)

@@ -18,7 +18,6 @@
     "work_cache_dir": "/var/lib/clickvibe/intake-repos",
     "fetch_min_interval_seconds": 60
   },
-  "front_desk_report_dirs": [],
   "bots": {
     "main-bot": {
       "app_id": "cli_xxxxxxxx",

@@ -1502,3 +1502,44 @@ func TestRouteExactCasing(t *testing.T) {
 		t.Fatal("unknown bot must not match")
 	}
 }
+
+func TestRunStartsWithLegacyFrontDeskReportDirs(t *testing.T) {
+	daemon := newHotDaemonFake(t)
+	legacy := testConfig(t, "http://feishu.test", daemon.srv.URL)
+	legacy.FrontDeskReportDirs = []string{"  ./obsolete/../reports  ", ""}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse legacy config: %v", err)
+	}
+	cfg, err = cfg.ResolveSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the same offline startup seam as the hot-restart test. The
+	// production Run path starts against a local daemon with no Feishu socket.
+	cfg.Bots = nil
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg, testLogger()) }()
+	select {
+	case <-daemon.ready:
+	case err := <-done:
+		t.Fatalf("bridge exited before connecting to daemon stream: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("bridge did not connect to daemon stream")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("bridge shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("bridge did not stop after cancellation")
+	}
+}
