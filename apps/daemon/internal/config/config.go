@@ -120,6 +120,7 @@ type Repo struct {
 	BaseBranch                string   `json:"base_branch"`
 	MergePolicy               string   `json:"merge_policy"`
 	ProtectedPaths            []string `json:"protected_paths,omitempty"`
+	ProtectedBranches         []string `json:"protected_branches,omitempty"`
 	Enabled                   bool     `json:"enabled"`
 	MaxWorkersPerTask         int      `json:"max_workers_per_task"`
 	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
@@ -172,6 +173,7 @@ type defaultsDoc struct {
 	BaseBranch                string   `json:"base_branch,omitempty"`
 	MergePolicy               string   `json:"merge_policy,omitempty"`
 	ProtectedPaths            []string `json:"protected_paths,omitempty"`
+	ProtectedBranches         []string `json:"protected_branches,omitempty"`
 	Enabled                   *bool    `json:"enabled,omitempty"`
 	MaxWorkersPerTask         *int     `json:"max_workers_per_task,omitempty"`
 	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
@@ -220,11 +222,11 @@ type rawDoc struct {
 	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
 }
 
-// ReloadCapacity validates protected_paths and returns the only SIGHUP
-// hot-reloadable setting, max_concurrent_tasks. When that key is omitted,
-// the startup default (3) applies. A validation error leaves the active
-// configuration in place. Errors never include file contents or resolved
-// credentials and can be logged verbatim.
+// ReloadCapacity validates protected_paths and protected_branches, and
+// returns the only SIGHUP hot-reloadable setting, max_concurrent_tasks.
+// When that key is omitted, the startup default (3) applies. A validation
+// error leaves the active configuration in place. Errors never include file
+// contents or resolved credentials and can be logged verbatim.
 func ReloadCapacity(path string) (int, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -238,7 +240,7 @@ func ReloadCapacity(path string) (int, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return 0, fmt.Errorf("config: parse json (%d bytes): %w", len(data), err)
 	}
-	if err := validateReloadProtectedPaths(doc.Defaults, doc.Repos); err != nil {
+	if err := validateReloadProtectedGlobs(doc.Defaults, doc.Repos); err != nil {
 		return 0, err
 	}
 	if doc.MaxConcurrentTasks == nil {
@@ -327,6 +329,9 @@ func Parse(data []byte) (Config, error) {
 
 	// Validate defaults even if every repo supplies an override.
 	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
+		return Config{}, fmt.Errorf("config: defaults.%w", err)
+	}
+	if err := validateProtectedBranches(def.ProtectedBranches); err != nil {
 		return Config{}, fmt.Errorf("config: defaults.%w", err)
 	}
 	if def.MaxConsecutiveDesignTrips < 0 {
@@ -440,6 +445,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.ProtectedPaths != nil {
 		dst.ProtectedPaths = ov.ProtectedPaths
+	}
+	if ov.ProtectedBranches != nil {
+		dst.ProtectedBranches = ov.ProtectedBranches
 	}
 	if ov.Enabled != nil {
 		dst.Enabled = *ov.Enabled
@@ -614,6 +622,9 @@ func validateRepo(r Repo) error {
 		}
 	}
 	if err := validateProtectedPaths(r.ProtectedPaths); err != nil {
+		return err
+	}
+	if err := validateProtectedBranches(r.ProtectedBranches); err != nil {
 		return err
 	}
 	if r.MaxWorkersPerTask <= 0 {
