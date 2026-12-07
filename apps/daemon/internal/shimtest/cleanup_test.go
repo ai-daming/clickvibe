@@ -186,49 +186,135 @@ func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
 	requireFixtureGone(t, meta)
 }
 
-func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
-	binary, root, spec := fixture(t)
-	spec.ShimID = "attach-eof-fixture"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
+func TestStopReconcilesAttachHandshakeFailureWhileShimAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reset         bool
+		releaseMarker bool
+	}{
+		{name: "attach_eof_exits_without_fallback", releaseMarker: true},
+		{name: "attach_econnreset_exits_without_fallback", reset: true, releaseMarker: true},
+		{name: "attach_econnreset_fallback_preserves_cause", reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary, root, spec := fixture(t)
+			spec.ShimID = "attach-eof-fixture"
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
 
-	// Replace the unlinked endpoint to make Stop connect during the shim's
-	// delayed exit. Read the request before closing to deliver a clean EOF.
-	listener, err := net.Listen("unix", meta.SocketPath)
-	if err != nil {
-		t.Fatal(err)
+			// Replace the unlinked endpoint to make Stop connect while the
+			// acknowledged shim is still held alive, then close the handshake
+			// the way the case requires.
+			listener, err := net.Listen("unix", meta.SocketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if err := os.Chmod(meta.SocketPath, 0600); err != nil {
+				t.Fatal(err)
+			}
+			served := make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					served <- err
+					return
+				}
+				if err := closeAttachHandshake(conn, tc.reset); err != nil {
+					served <- err
+					return
+				}
+				if !tc.releaseMarker {
+					// Leave the marker unwritten so the shim stays live and
+					// Stop must fall back to signals.
+					served <- nil
+					return
+				}
+				served <- os.WriteFile(filepath.Join(meta.Dir, releaseMarkerName), nil, 0600)
+			}()
+
+			stopErr := Stop(meta)
+			_ = listener.Close()
+			if err := <-served; err != nil {
+				t.Errorf("serve attach without a response: %v", err)
+			}
+			switch {
+			case tc.releaseMarker:
+				if stopErr != nil {
+					cause := "io.EOF"
+					if tc.reset {
+						cause = "syscall.ECONNRESET"
+					}
+					t.Fatalf("stop through the attach handshake closed with %s: %v", cause, stopErr)
+				}
+			default:
+				if stopErr == nil || !errors.Is(stopErr, syscall.ECONNRESET) {
+					t.Fatalf("stop fallback error = %v, want the live shim to preserve the ECONNRESET attach cause", stopErr)
+				}
+			}
+			requireFixtureGone(t, meta)
+		})
 	}
-	defer listener.Close()
-	if err := os.Chmod(meta.SocketPath, 0600); err != nil {
-		t.Fatal(err)
-	}
-	served := make(chan error, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			served <- err
-			return
+}
+
+// closeAttachHandshake closes Stop's attach connection in the mode the case
+// requests. EOF mode consumes the request before closing, so the peer read
+// sees a clean io.EOF. Reset mode never consumes: it closes with request
+// bytes still queued, which makes the kernel raise a real ECONNRESET on the
+// peer instead of EOF.
+func closeAttachHandshake(conn net.Conn, reset bool) error {
+	if !reset {
+		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			conn.Close()
+			return fmt.Errorf("bound attach request read: %w", err)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		_, readErr := bufio.NewReader(conn).ReadBytes('\n')
-		closeErr := conn.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			served <- err
-			return
-		}
-		served <- os.WriteFile(filepath.Join(meta.Dir, releaseMarkerName), nil, 0600)
-	}()
+		return errors.Join(readErr, conn.Close())
+	}
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		conn.Close()
+		return fmt.Errorf("attach connection is %T, want *net.UnixConn", conn)
+	}
+	return closeWithUnreadRequest(unixConn)
+}
 
-	stopErr := Stop(meta)
-	_ = listener.Close()
-	if err := <-served; err != nil {
-		t.Errorf("serve attach without a response: %v", err)
+// closeWithUnreadRequest waits for the attach request to arrive without
+// consuming any of it — MSG_PEEK over the connection's raw file descriptor
+// with EAGAIN retried through the runtime poller under a read deadline —
+// then closes the connection with the byte still in the receive queue.
+func closeWithUnreadRequest(conn *net.UnixConn) error {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("open attach raw control: %w", err)
 	}
-	if stopErr != nil {
-		t.Fatalf("stop through the connected attach EOF: %v", stopErr)
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		conn.Close()
+		return fmt.Errorf("bound attach request peek: %w", err)
 	}
-	requireFixtureGone(t, meta)
+	var peekErr error
+	rawErr := raw.Read(func(fd uintptr) bool {
+		buf := make([]byte, 1)
+		n, _, err := syscall.Recvfrom(int(fd), buf, syscall.MSG_PEEK)
+		if errors.Is(err, syscall.EAGAIN) {
+			return false // no request bytes queued yet; keep waiting
+		}
+		if err != nil {
+			peekErr = fmt.Errorf("peek attach request: %w", err)
+			return true
+		}
+		if n == 0 {
+			peekErr = errors.New("attach request stream ended before any bytes")
+			return true
+		}
+		return true // request byte pending; leave it unread for the reset
+	})
+	if peekErr == nil {
+		peekErr = rawErr
+	}
+	return errors.Join(peekErr, conn.Close())
 }
 
 func TestStopFallsBackOnSocketPermissions(t *testing.T) {
