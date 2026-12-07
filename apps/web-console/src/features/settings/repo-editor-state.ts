@@ -53,8 +53,20 @@ export async function readRepoEditor(
     if (!canApply()) return
     const failure = controlFailure(cause, session)
     if (!isCurrentSession(session)) return
-    const error = { error: true, text: describeControlFailure('Load repository configuration', failure) }
-    cache.setQueryData<RepoEditorState>(queryKey, previous ? { ...previous, refreshError: error } : { notice: error })
+    const malformed2xx =
+      refresh && previous?.draft && failure.kind === 'malformed' && failure.status >= 200 && failure.status < 300
+    const error = {
+      error: true,
+      text: describeControlFailure(
+        'Load repository configuration',
+        failure,
+        malformed2xx ? 'Refresh latest configuration.' : '',
+      ),
+    }
+    cache.setQueryData<RepoEditorState>(
+      queryKey,
+      previous ? { ...previous, ...(malformed2xx && { needsRefresh: true }), refreshError: error } : { notice: error },
+    )
   }
 }
 

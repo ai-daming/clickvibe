@@ -137,13 +137,38 @@ func (p process) live(ctx context.Context) (bool, error) {
 	return sysproc.ProcessMatches(ctx, p.pid, p.marker)
 }
 
-// attachError marks a failure raised by the shim.Attach handshake itself,
-// so Stop can reconcile a handshake connection that an exiting shim closed
-// mid-handshake (io.EOF or syscall.ECONNRESET) without string matching.
+// attachError marks a failed shim.Attach handshake for Stop's disconnect
+// reconciliation.
 type attachError struct{ err error }
 
 func (e *attachError) Error() string { return fmt.Sprintf("attach for cleanup: %v", e.err) }
 func (e *attachError) Unwrap() error { return e.err }
+
+// statusError marks a failed post-attach Status read for Stop's disconnect
+// reconciliation.
+type statusError struct{ err error }
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
+
+// isShutdownDisconnect reports whether a read-only stop stage — the Attach
+// handshake or a Status read — hit an exiting shim's io.EOF or ECONNRESET.
+// Only the matched stage wrapper's own chain is inspected, so a joined
+// mutating-stage failure never qualifies.
+func isShutdownDisconnect(err error) bool {
+	var stage error
+	var attachErr *attachError
+	var statusErr *statusError
+	switch {
+	case errors.As(err, &attachErr):
+		stage = attachErr
+	case errors.As(err, &statusErr):
+		stage = statusErr
+	default:
+		return false
+	}
+	return errors.Is(stage, io.EOF) || errors.Is(stage, syscall.ECONNRESET)
+}
 
 // Stop asks a test-owned shim to stop and verifies that both process identities
 // disappeared. A failed protocol operation is reconciled against the recorded
@@ -161,15 +186,17 @@ func Stop(meta shim.Meta) error {
 
 	// AckExit can close and unlink the endpoint before the shim process exits.
 	// If the child is already gone, allow for the race runtime's exit delay.
-	// A raced attach on an exiting shim can also fail with io.EOF or
-	// syscall.ECONNRESET when the shim closes the accepted handshake connection.
+	// The shim can close an accepted connection during either the attach
+	// handshake or a subsequent Status read, returning io.EOF or a wrapped
+	// syscall.ECONNRESET.
 	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
-	var attachErr *attachError
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) ||
-		(errors.As(err, &attachErr) && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET))) {
+	var inspectErr error
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || isShutdownDisconnect(err) {
 		if live, checkErr := child.live(ctx); checkErr == nil && !live {
 			cancel()
 			ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		} else if checkErr != nil {
+			inspectErr = fmt.Errorf("inspect fixture child %d: %w", child.pid, checkErr)
 		}
 	}
 	gone := waitForGone(ctx, child, server)
@@ -180,7 +207,7 @@ func Stop(meta shim.Meta) error {
 
 	childErr := forceStop(child, true)
 	serverErr := forceStop(server, false)
-	return errors.Join(err, childErr, serverErr)
+	return errors.Join(err, inspectErr, gone, childErr, serverErr)
 }
 
 func stopViaShim(ctx context.Context, meta shim.Meta, child, server process) error {
@@ -206,7 +233,7 @@ func stopViaShim(ctx context.Context, meta shim.Meta, child, server process) err
 
 	status, err := client.Status(ctx)
 	if err != nil {
-		return fmt.Errorf("read cleanup status: %w", err)
+		return fmt.Errorf("read cleanup status: %w", &statusError{err})
 	}
 	var signalErr error
 	if childLive && !status.Exited {
@@ -223,7 +250,10 @@ func stopViaShim(ctx context.Context, meta shim.Meta, child, server process) err
 	if !status.Exited {
 		if err := poll(ctx, func() (bool, error) {
 			status, err := client.Status(ctx)
-			return status.Exited, err
+			if err != nil {
+				return false, &statusError{err}
+			}
+			return status.Exited, nil
 		}); err != nil {
 			return errors.Join(signalErr, fmt.Errorf("wait for terminal shim status: %w", err))
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -88,6 +89,90 @@ func TestRepoHotOverrideMaxConsecutiveDesignTripsPersists(t *testing.T) {
 	}
 	if got, _, err := repos.Get(ctx, "acme/example"); err != nil || got.MaxConsecutiveDesignTrips != 3 || got.RequiredLabel != "ship-it" {
 		t.Fatalf("legacy override payload must inherit configured default: %+v err=%v", got, err)
+	}
+}
+
+func TestRepoOverrideETagStrongTokenLifecycle(t *testing.T) {
+	ctx := t.Context()
+	const repo = "acme/example"
+	payload := []byte(`{"required_label":"ship-it"}`)
+	fallback := fmt.Sprintf("\"%x\"", sha256.Sum256(payload))
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+		"node_id":"test","state_dir":%q,"repos":[{"repo":%q}]
+	}`, t.TempDir(), repo)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, stored, exposed string
+	}{
+		{"strong", `"legacy-v1"`, `"legacy-v1"`},
+		{"quoted empty opaque tag", `""`, `""`},
+		{"quoted non-ASCII above U+00FF", `"旧版本"`, fallback},
+		{"quoted café (non-ASCII)", `"café-v1"`, fallback},
+		{"missing", "", fallback},
+		{"unquoted", "legacy", fallback},
+		{"wildcard", "*", fallback},
+		{"weak", `W/"legacy"`, fallback},
+		{"newline", "\"line\nbreak\"", fallback},
+		{"obs-text (invalid UTF-8)", "\"\xff\"", fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			repos := Repos{Config: cfg, Store: db}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				return tx.PutOverride(repo, "", store.Override{Payload: payload, ETag: tc.stored})
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			got, exposed, err := repos.Get(ctx, repo)
+			if err != nil || exposed != tc.exposed || got.RequiredLabel != "ship-it" {
+				t.Fatalf("GET label = %q, ETag = %q, err = %v; want ship-it and %q", got.RequiredLabel, exposed, err, tc.exposed)
+			}
+
+			update := func(match string) (string, error) {
+				var next string
+				err := db.Change(ctx, func(tx *store.Tx) error {
+					_, etag, err := repos.Update(ctx, tx, repo, match, []byte(`{"required_label":"ship-it-v2"}`))
+					next = etag
+					return err
+				})
+				return next, err
+			}
+			mismatches := []string{`"stale"`}
+			if tc.stored != tc.exposed {
+				mismatches = append(mismatches, tc.stored)
+			}
+			for _, match := range mismatches {
+				if _, err := update(match); !errors.Is(err, store.ErrConflict) {
+					t.Fatalf("update with %q returned %v, want conflict", match, err)
+				}
+			}
+			unchanged, err := db.Override(ctx, repo)
+			if err != nil || unchanged.ETag != tc.stored || string(unchanged.Payload) != string(payload) {
+				t.Fatalf("override changed before successful update: %+v, err = %v", unchanged, err)
+			}
+
+			next, err := update(exposed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := db.Override(ctx, repo)
+			want := fmt.Sprintf("\"%x\"", sha256.Sum256(saved.Payload))
+			if err != nil || saved.ETag != want || next != want || next == exposed {
+				t.Fatalf("stored ETag = %q, update ETag = %q, err = %v; want fresh %q", saved.ETag, next, err, want)
+			}
+			got, etag, err := repos.Get(ctx, repo)
+			if err != nil || etag != next || got.RequiredLabel != "ship-it-v2" {
+				t.Fatalf("GET after update label = %q, ETag = %q, err = %v", got.RequiredLabel, etag, err)
+			}
+		})
 	}
 }
 

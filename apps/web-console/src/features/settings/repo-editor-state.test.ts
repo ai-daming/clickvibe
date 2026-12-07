@@ -240,4 +240,108 @@ describe('session repository editor state', () => {
     expect(getState()?.notice?.text).toContain('Refresh latest configuration')
     expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT'])
   })
+
+  it.each([
+    ['missing config', () => Response.json({ etag: '"base"', probe: `leaked ${token}` })],
+    [
+      'weak-only ETags',
+      () =>
+        Response.json(
+          { config: original, etag: 'W/"weak"', probe: `leaked ${token}` },
+          { headers: { ETag: 'W/"weak"' } },
+        ),
+    ],
+  ])('locks saving after a 2xx refresh with %s', async (_case, malformed) => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(configResponse())
+      .mockResolvedValueOnce(malformed())
+      .mockResolvedValueOnce(configResponse({ required_label: 'external' }, '"fresh"'))
+      .mockResolvedValueOnce(configResponse({ required_label: 'requested' }, '"saved"'))
+    vi.stubGlobal('fetch', fetch)
+    await read()
+    edit()
+    const edited = getState()?.draft
+    await read(repo, true)
+
+    expect(getState()?.draft).toEqual(edited)
+    expect(getState()?.needsRefresh).toBe(true)
+    expect(getState()?.refreshError).toEqual({
+      error: true,
+      text: 'Load repository configuration failed (HTTP 200). Expected a repository configuration and a strong ETag from the daemon. Refresh latest configuration.',
+    })
+
+    await save()
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+
+    await read(repo, true)
+    expect(getState()?.needsRefresh).toBeUndefined()
+    expect(getState()?.refreshError).toBeUndefined()
+    expect(getState()).toMatchObject({
+      draft: {
+        etag: '"fresh"',
+        text: '{\n  "required_label": "external"\n}',
+        previous: draft,
+        conflict: undefined,
+      },
+      notice: { text: 'Latest configuration loaded.' },
+    })
+
+    edit()
+    await save()
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET', 'GET', 'PUT'])
+    expect(new Headers(fetch.mock.calls[3]?.[1]?.headers).get('If-Match')).toBe('"fresh"')
+    expect(getState()).toMatchObject({
+      draft: { etag: '"saved"', text: '{\n  "required_label": "requested"\n}', previous: draft },
+      notice: { text: 'Repository configuration saved.' },
+    })
+  })
+
+  it('keeps saving available after a malformed non-2xx refresh response', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(configResponse())
+      .mockResolvedValueOnce(new Response('<html>Unavailable</html>', { status: 502 }))
+      .mockResolvedValueOnce(configResponse({ required_label: 'requested' }, '"saved"'))
+    vi.stubGlobal('fetch', fetch)
+    await read()
+    edit()
+
+    await read(repo, true)
+    expect(getState()?.draft).toMatchObject({ text: draft, etag: '"base"' })
+    expect(getState()?.needsRefresh).toBeUndefined()
+    expect(getState()?.refreshError?.text).toContain('Load repository configuration failed (HTTP 502).')
+    await save()
+
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET', 'PUT'])
+    expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get('If-Match')).toBe('"base"')
+  })
+
+  it('does not start a PUT after a malformed initial GET', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.json({ config: original }))
+    vi.stubGlobal('fetch', fetch)
+    await read()
+    await save()
+
+    expect(getState()?.draft).toBeUndefined()
+    expect(getState()?.notice?.text).toContain('Load repository configuration failed (HTTP 200).')
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET'])
+  })
+
+  it('requires refresh after a malformed 2xx PUT response without replaying the write', async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(configResponse())
+      .mockResolvedValueOnce(Response.json({ config: { required_label: 'requested' } }))
+    vi.stubGlobal('fetch', fetch)
+    await read()
+    edit()
+    await save()
+    await save()
+
+    expect(getState()).toMatchObject({ draft: { text: draft, etag: '"base"' }, needsRefresh: true })
+    expect(getState()?.notice?.text).toContain('Save repository configuration failed (HTTP 200).')
+    expect(getState()?.notice?.text).toContain('Refresh latest configuration to check the saved state.')
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT'])
+  })
 })
