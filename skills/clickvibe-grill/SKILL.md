@@ -47,3 +47,7 @@ After recomputing the frontier, report one exact state:
 - `investigate`: missing facts block remaining choices; inspect accessible sources first before interrupting the human.
 - `boundary_decision`: new scope or a contradiction requires reopening a fixed choice; ask explicitly.
 - `complete`: no unresolved material choice remains inside the agreed boundary — compile and lock the zero-ambiguity **Contract** (`status: "ready"`) so downstream ClickVibe Executors can finish hands-off without asking the human again.
+
+When colloquial wording creates material ambiguity, use precise engineering concepts in the technical draft while preserving the requester's intent. Distinguish verified facts from assumptions and mark unknowns. When clarification is needed, ask what behavior the requester expects to observe.
+
+When the scope is ready for sign-off, use the existing confirmation reply to restate the goal and agreed exclusions in one or two plain-language sentences before locking. Proceed on existing valid requester authorization when it covers the agreed scope.
