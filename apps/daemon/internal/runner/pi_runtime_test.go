@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,7 +32,21 @@ func TestPiRuntimeInference(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PI_OFFLINE", "1")
+	// Override the built-in provider's endpoint and key only. Keep its
+	// shipped catalog and transport so a provider routing change fails here.
+	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
 	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("Pi attempted a non-loopback request")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(name, proxy.URL)
+	}
+	const model = "glm-5.3-flash"
+	const modelRef = "zai-coding-cn/" + model
 	const secret = "fixture-private-value-732"
 	for _, tc := range []struct {
 		name, body, wantCause string
@@ -57,6 +73,15 @@ func TestPiRuntimeInference(t *testing.T) {
 					w.WriteHeader(404)
 					return
 				}
+				var request struct {
+					Model string
+				}
+				if json.NewDecoder(r.Body).Decode(&request) != nil || request.Model != model ||
+					r.Header.Get("Authorization") != "Bearer fixture-key" {
+					t.Error("loopback request did not use the target model and fixture credentials")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
 				n := int(requests.Add(1))
 				if tc.steer && n == 1 {
 					close(entered)
@@ -79,7 +104,7 @@ func TestPiRuntimeInference(t *testing.T) {
 			}))
 			defer server.Close()
 			agentDir := t.TempDir()
-			models := fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture-key","models":[{"id":"fixture-model"}]}}}`, server.URL+"/v1")
+			models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"}}}`, server.URL+"/v1")
 			if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -87,7 +112,7 @@ func TestPiRuntimeInference(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			cli := CLI{PiTurns: NewPiTurns(1), PiInferenceRetry: os.Getenv("CLICKVIBE_TEST_PI_BASELINE") == ""}
-			cfg := SessionConfig{Role: config.Role{Backend: "pi", Model: "fixture/fixture-model"}, WorkDir: t.TempDir(), SessionDir: t.TempDir()}
+			cfg := SessionConfig{Role: config.Role{Backend: "pi", Model: modelRef}, WorkDir: t.TempDir(), SessionDir: t.TempDir()}
 			var d SessionDriver
 			if tc.name == "429" {
 				binary, err := os.Executable()
@@ -164,7 +189,7 @@ func TestPiRuntimeInference(t *testing.T) {
 						if ev.Err == nil || !strings.Contains(ev.Err.Error(), tc.wantCause) || strings.ContainsAny(ev.Err.Error(), "\r\n") || len(ev.Err.Error()) > 260 {
 							t.Fatalf("failure cause = %v, want %q", ev.Err, tc.wantCause)
 						}
-					} else if !tc.cancel && (ev.Err != nil || ev.Text != "fixture success") {
+					} else if !tc.cancel && (ev.Err != nil || ev.Text != "fixture success" || ev.PiModelRef != modelRef) {
 						t.Fatalf("turn = %+v", ev)
 					}
 					wantWaits := tc.count - 1
@@ -192,6 +217,114 @@ func TestPiRuntimeInference(t *testing.T) {
 
 func writePiFixtureStream(w http.ResponseWriter, delta, stop string) {
 	w.Header().Set("Content-Type", "text/event-stream")
-	fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"fixture-model\",\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":null}]}\n\n", delta)
+	fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":\"glm-5.3-flash\",\"choices\":[{\"index\":0,\"delta\":%s,\"finish_reason\":null}]}\n\n", delta)
 	fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":%q}]}\n\ndata: [DONE]\n\n", stop)
+}
+
+func TestPiRuntimeDirectFallback(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, version, reason string
+		incomplete            bool
+	}{
+		{name: "standalone", reason: "require the Pi 1.7.0 Node package"},
+		{name: "other-version", version: "1.6.0", reason: "require the Pi 1.7.0 Node package"},
+		{name: "missing-modules", version: "1.7.0", reason: "runtime modules are unavailable", incomplete: true},
+		{name: "missing-node", version: "1.7.0", reason: "Node executable is unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := filepath.Join(root, "pi-fixture-private-location")
+			if err := os.Mkdir(bin, 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+			t.Setenv("CV_MOCK_PI_ABORT_SETTLES", "1")
+			pi := filepath.Join(bin, "pi")
+			entry := pi
+			if tc.version != "" {
+				entry = filepath.Join(root, "dist", "bundle", "cli.js")
+				writePiTestFile(t, filepath.Join(root, "package.json"),
+					fmt.Sprintf(`{"name":"@earendil-works/pi-coding-agent","version":%q}`, tc.version), 0600)
+				if !tc.incomplete {
+					for _, module := range []string{"main.js", "cli/setup.js", "core/agent-session.js", "core/model-runtime.js", "core/settings-manager.js"} {
+						writePiTestFile(t, filepath.Join(root, "dist", module), "", 0600)
+					}
+				}
+			}
+			writePiTestFile(t, entry, fmt.Sprintf("#!/bin/sh\n[ \"$1\" = --mode ] && [ \"$2\" = rpc ] || exit 3\nexec %q\n", binary), 0700)
+			if entry != pi {
+				if err := os.Symlink(entry, pi); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			log, err := os.Create(filepath.Join(root, "daemon.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
+			defer slog.SetDefault(previous)
+
+			cli := CLI{PiTurns: NewPiTurns(1), PiInferenceRetry: true}
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			leadCfg, reviewerCfg := mockSessionConfig(t), mockSessionConfig(t)
+			lead := NewSessionDriverWithCLI(cli)
+			defer lead.Close()
+			runtimeDir := t.TempDir()
+			shimtest.RegisterRuntime(t, runtimeDir)
+			reviewer := NewDetachedSessions(cli, runtimeDir, binary).New(ShimIdentity{
+				TaskID: "task", ActorID: "review", Role: "reviewer",
+			})
+			defer reviewer.Close()
+			if err := lead.Start(ctx, leadCfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := reviewer.Start(ctx, reviewerCfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := lead.Send(ctx, "hold lead slot", SendSteer); err != nil {
+				t.Fatal(err)
+			}
+			waitCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+			err = reviewer.Send(waitCtx, "expired reviewer", SendSteer)
+			stop()
+			if !errors.Is(err, context.DeadlineExceeded) || piWireCount(reviewerCfg.WorkDir, "prompt") != 0 {
+				t.Fatalf("fallback admission deadline = %v", err)
+			}
+			if err := lead.Abort(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := reviewer.Send(ctx, "SETTLE reviewer", SendSteer); err != nil {
+				t.Fatal(err)
+			}
+			if piWireCount(leadCfg.WorkDir, "prompt") != 1 || piWireCount(reviewerCfg.WorkDir, "prompt") != 1 {
+				t.Fatal("fallback sessions did not each dispatch exactly one prompt")
+			}
+			diagnostic, err := os.ReadFile(log.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(string(diagnostic), "starting direct Pi RPC without managed inference retries") != 2 ||
+				strings.Count(string(diagnostic), tc.reason) != 2 || strings.Contains(string(diagnostic), filepath.Base(bin)) {
+				t.Fatalf("fallback capability diagnostic did not contain two safe messages")
+			}
+		})
+	}
+}
+
+func writePiTestFile(t *testing.T, path, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -136,7 +136,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 
 顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `2`，重启 daemon 后生效。它限制 daemon 内纯 Pi RPC 的活跃轮次，包括跨任务的 Worker、纯 Pi Lead 和 Reviewer。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，已有轮次仍可完成。
 
-新建纯 Pi RPC 会话使用 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
+纯 Pi RPC 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
 
 `repos[]` 可选字段 `max_active_tasks` 接受非负整数。正数为该 Repo 的任务并发上限，设为 `0` 或省略时，该 Repo 仍受全局 `max_concurrent_tasks` 约束，且无独立上限。
 

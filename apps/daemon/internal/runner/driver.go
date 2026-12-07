@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -228,11 +229,16 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	if cfg.Role.Backend == "pi" && d.cli.PiInferenceRetry {
 		path, err := exec.LookPath(child)
 		if err != nil {
-			return fmt.Errorf("find Pi for inference retry: %w", err)
+			return fmt.Errorf("find Pi executable: %w", err)
 		}
-		child, spec, err = piRuntime(path, spec)
-		if err != nil {
-			return err
+		managedChild, managedSpec, runtimeErr := piRuntime(path, spec)
+		if runtimeErr != nil {
+			// Choose the legacy executable before starting a process or
+			// dispatching a prompt. Pi retains its native retry policy.
+			slog.Warn("runner: starting direct Pi RPC without managed inference retries", "cause", runtimeErr)
+			child = path
+		} else {
+			child, spec = managedChild, managedSpec
 		}
 	}
 	if d.transport != nil {

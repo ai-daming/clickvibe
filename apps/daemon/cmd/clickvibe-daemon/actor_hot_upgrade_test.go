@@ -380,6 +380,17 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(piPackage, "package.json"), []byte(`{"name":"@earendil-works/pi-coding-agent","version":"1.7.0"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The fake Node executable owns execution. Stub the layout probe's
+	// expected files so this test still exercises the managed launch path.
+	for _, module := range []string{"main.js", "cli/setup.js", "core/agent-session.js", "core/model-runtime.js", "core/settings-manager.js"} {
+		path := filepath.Join(piPackage, "dist", module)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	piEntry := filepath.Join(piBundle, "cli.js")
 	if err := os.WriteFile(piEntry, []byte(piWrapper), 0o700); err != nil {
 		t.Fatal(err)
