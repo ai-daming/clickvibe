@@ -1,5 +1,5 @@
-import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
-import type { ComponentType } from 'react'
+import { BarChart3, BellRing, ListTodo, LogOut, Settings2 } from 'lucide-react'
+import { type ComponentType, useState } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import type { NodeInfo } from '@/api/node'
 import { useNodeInfo } from '@/api/use-node-info'
@@ -12,7 +12,7 @@ import { formatDaemonVersion } from '@/lib/format-daemon-version'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { useEventStream } from '@/stream/use-event-stream'
-import { ThemeSelect } from '@/theme/theme-control'
+import { ThemeSelect, useTheme } from '@/theme/theme-control'
 
 interface NavItem {
   to: string
@@ -46,6 +46,8 @@ export function AppShell() {
   const logout = useSessionStore((s) => s.logout)
   const { pathname } = useLocation()
   const { data: node } = useNodeInfo()
+  const { resolved } = useTheme()
+  const wordmarkSrc = `/clickvibe-logo-${resolved}.svg`
   const isTaskDetail = matchPath('/tasks/:id', pathname) !== null
 
   return (
@@ -59,13 +61,10 @@ export function AppShell() {
 
       {/* Desktop sidebar */}
       <aside className="hidden w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar sm:flex">
-        <div className="flex items-center gap-2 px-4 pb-3 pt-4">
-          <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <MousePointerClick aria-hidden className="size-4" />
-          </span>
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-semibold">ClickVibe</span>
-            <span className="block truncate text-xs text-muted-foreground">Web Console</span>
+        <div className="flex flex-col gap-1 px-4 pb-3 pt-4">
+          <BrandWordmark key={wordmarkSrc} src={wordmarkSrc} className="h-10 w-[152px]" testId="shell-wordmark" />
+          <span className="block truncate text-xs text-muted-foreground" data-testid="shell-subtitle">
+            Web Console
           </span>
         </div>
         <nav aria-label="Primary" data-testid="sidebar-nav" className="flex-1 space-y-1 overflow-y-auto px-2 py-2">
@@ -107,10 +106,12 @@ export function AppShell() {
         {/* Node status bar (desktop) / one-line header (mobile) */}
         <header className="flex h-12 shrink-0 items-center gap-2 overflow-hidden whitespace-nowrap border-b bg-card px-3 sm:h-14 sm:px-4">
           <span className="flex min-w-0 items-center gap-1.5 sm:hidden">
-            <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
-              <MousePointerClick aria-hidden className="size-3.5" />
-            </span>
-            <span className="shrink-0 truncate text-sm font-semibold">ClickVibe</span>
+            <BrandWordmark
+              key={wordmarkSrc}
+              src={wordmarkSrc}
+              className="h-[30px] w-28"
+              testId="shell-wordmark-mobile"
+            />
             {node && (
               <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid="mobile-node-version">
                 {formatDaemonVersion(node.version)}
@@ -192,6 +193,20 @@ export function AppShell() {
         )}
       </div>
     </div>
+  )
+}
+
+/** Keyed by source so a theme change resets the image error state. */
+function BrandWordmark({ src, className, testId }: { src: string; className: string; testId: string }) {
+  const [failed, setFailed] = useState(false)
+  return (
+    <span data-testid={testId} className={cn('inline-flex shrink-0 items-center', className)}>
+      {failed ? (
+        <span className="text-sm font-semibold">ClickVibe</span>
+      ) : (
+        <img src={src} alt="ClickVibe" className="h-full w-full object-contain" onError={() => setFailed(true)} />
+      )}
+    </span>
   )
 }
 
