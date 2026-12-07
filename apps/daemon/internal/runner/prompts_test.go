@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -67,5 +68,97 @@ func TestLeadPromptRequiresEmpiricalVerification(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing empirical verification guidance %q", want)
 		}
+	}
+}
+
+// Issue #326: the Lead delegates substantive changes, checks worker evidence on
+// a bounded scope, and leaves comprehensive review to the independent Reviewer.
+func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "release/326"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 326, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"Delegate substantive code and test changes",
+		"Check worker evidence",
+		"Use base SHA base-sha as the integration scope reference",
+		"git diff --check",
+		"scope summary",
+		"quick compile or smoke check",
+		"independent Reviewer owns comprehensive code review, full regressions, and the UI acceptance gate",
+		"out_of_scope_files",
+		"Cherry-pick the appropriate verified commits into the Lead worktree before closing the worker",
+		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
+		"single-line redacted cause",
+		"actionable human request",
+		"offer only options valid for the current state",
+		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
+		`{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}`,
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing delegation guidance %q", want)
+		}
+	}
+	evidence := strings.Index(prompt, "Check worker evidence")
+	outOfScope := strings.Index(prompt, "out_of_scope_files")
+	pick := strings.Index(prompt, "Cherry-pick the appropriate verified commits")
+	if evidence > pick || outOfScope > pick {
+		t.Fatal("worker evidence and out_of_scope_files checks must precede cherry-pick")
+	}
+	for _, stale := range []string{
+		"Review the complete candidate", // obsolete Lead-side full-candidate review
+		"Review the worker changes",     // obsolete direct order; Lead checks worker evidence instead
+		"rerun the relevant checks",     // replaced by targeted integration checks after baseline sync
+		`run "$CLICKVIBE_BROWSER_QA"`,   // obsolete direct Browser QA order; the worker records the evidence
+	} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("lead prompt kept obsolete guidance %q", stale)
+		}
+	}
+}
+
+// Issue #326: strict baseline keeps the origin sync explicit with targeted
+// checks, a bounded drift cap, and no history rewrite.
+func TestLeadPromptBaselineSyncAnchors(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "release/326"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 326, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"latest origin/release/326",
+		"base_branch_stale mailbox event, confirm no worker is running",
+		"fetch origin/release/326",
+		"merge it into the task branch in the Lead worktree",
+		"targeted conflict or interface fixes",
+		"Resolve conflicts, run targeted integration checks on the merged result against the refreshed base, and report done again",
+		"Sync rounds do not consume review rounds",
+		fmt.Sprintf("after %d consecutive drifts", maxBaseDriftRounds),
+		"Never rewrite published history",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing baseline sync guidance %q", want)
+		}
+	}
+}
+
+// Issue #326: a Design Reset round still delegates, including the repro, and
+// retains the single active worker cap.
+func TestLeadPromptDesignResetDelegatesRepro(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 326, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", designResetReport)), " ")
+	for _, want := range []string{
+		"frozen contract invariant",
+		"Delegate the original repro and the applicable adjacent frozen-scope checks to the worker",
+		"out_of_scope_files",
+		"one active worker",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("design reset prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Verify the original repro") {
+		t.Fatal("design reset prompt still tells Lead to verify the original repro directly")
 	}
 }

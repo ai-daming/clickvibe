@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,77 @@ type recoveryResponder func(context.Context, responder.Request) (responder.Resul
 
 func (f recoveryResponder) Respond(ctx context.Context, req responder.Request) (responder.Result, error) {
 	return f(ctx, req)
+}
+
+func TestRecoveryNoticeCommandMatrix(t *testing.T) {
+	states := []struct {
+		state         string
+		attentionKind string
+		want          []string
+	}{
+		{state: stateRunning, want: []string{"/steer"}},
+		{state: stateReviewing, want: []string{"/steer"}},
+		{state: stateNeedsInput, attentionKind: kindNeedsInput, want: []string{"/reply"}},
+		{state: stateReadyMerge, attentionKind: kindReadyToMerge, want: []string{"/approve", "/reply"}},
+		{state: stateQueued},
+		{state: stateWaitingDeps},
+		{state: stateMerging},
+		{state: stateMerged},
+		{state: stateCancelled},
+		{state: "future-unknown-state"},
+		{state: stateReconcile, attentionKind: kindReconcile},
+	}
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	// Reconcile uses the effect's expected set. In every other state the
+	// journal entry must leave the state-specific commands alone.
+	effects := []struct {
+		name, pending string
+		want          []string
+	}{
+		{"absent", "", []string{"/cancel", "/resume"}},
+		{"push", "push:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
+		{"create_pr", "create_pr:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
+		{"update_pr_body", "update_pr_body:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
+		{"merge", "merge:" + head, []string{"/cancel", "/resume", "/retry-merge"}},
+		{"verify_merge", "verify_merge:" + head, []string{"/cancel", "/resume"}},
+		{"close_issue", "close_issue:" + head, []string{"/cancel", "/resume"}},
+		{"malformed", "merge:", []string{"/cancel"}},
+		{"unknown", "future_effect:" + head, []string{"/cancel"}},
+	}
+	// Match all slash commands, keeping flags attached so a confirmation
+	// never counts as plain /resume.
+	command := regexp.MustCompile(`/[a-zA-Z][a-zA-Z0-9_-]*(?:[ \t]+--[a-zA-Z][a-zA-Z0-9_-]*)*`)
+	route := testRoute("compact")
+	binding := &store.Binding{TaskID: "t1", IssueKey: testIssue, RequesterOpenID: testRequester}
+	msg := &Message{SenderOpenID: testApprover, Text: "请继续处理", CreatedAt: testMsgAt}
+	for _, phase := range states {
+		for _, effect := range effects {
+			t.Run(phase.state+"/"+effect.name, func(t *testing.T) {
+				detail := daemonclient.TaskDetail{
+					Task: testTask(phase.state),
+					Runs: []daemonclient.TaskRun{{Status: "interrupted"}},
+				}
+				detail.PendingEffect = effect.pending
+				if phase.attentionKind != "" {
+					detail.Attention = testAttention(phase.attentionKind, 11, detail.Revision)
+				}
+				want := phase.want
+				if phase.state == stateReconcile {
+					want = effect.want
+				}
+
+				notice := recoveryNotice("暂时无法处理这条消息。", route, binding, &detail, msg)
+				if strings.Contains(notice, "/resolve-unmerged") {
+					t.Errorf("notice contains /resolve-unmerged: %q", notice)
+				}
+				got := command.FindAllString(notice, -1)
+				slices.Sort(got)
+				if got := slices.Compact(got); !slices.Equal(got, want) {
+					t.Errorf("advertised commands = %q, want %q in %q", got, want, notice)
+				}
+			})
+		}
+	}
 }
 
 func TestRecoveryModelFreshness(t *testing.T) {
