@@ -189,16 +189,14 @@ export function readApprovalPathsPreview(value: unknown): ApprovalPaths | null {
   return { paths, total }
 }
 
-/** Read the unpaged saved list for an attention revision. Failures stay panel-local. */
+/** Read the unpaged saved list for an attention revision in one cookie-authenticated attempt. */
 export async function fetchApprovalPaths(
-  token: string,
   taskId: string,
   revision: number,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<ApprovalPaths> {
   const data = await getJson<unknown>({
-    token,
     path: `/api/v1/tasks/${encodeURIComponent(taskId)}/approval-paths/${revision}`,
     fetchImpl,
     signal,

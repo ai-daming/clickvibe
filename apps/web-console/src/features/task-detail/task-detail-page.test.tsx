@@ -668,6 +668,18 @@ describe('TaskDetailPage review report display boundary', () => {
 })
 
 describe('TaskDetailPage protected-path approval evidence', () => {
+  // Zustand uses the initial store snapshot during server rendering.
+  const initialSession = useSessionStore.getInitialState()
+  const originalSession = { ...initialSession }
+
+  beforeEach(() => {
+    Object.assign(initialSession, { phase: 'ready', sessionId: 3 })
+  })
+
+  afterEach(() => {
+    Object.assign(initialSession, originalSession)
+  })
+
   const attention: TaskAttention = {
     ...DETAIL.attention!,
     kind: 'ready_to_merge',
@@ -712,6 +724,15 @@ describe('TaskDetailPage protected-path approval evidence', () => {
       expect(html).not.toContain('data-testid="protected-paths"')
       expectEnabledApproval(html)
     }
+  })
+
+  it('withholds cached protected paths when the session is no longer ready', () => {
+    Object.assign(initialSession, { phase: 'anonymous' })
+
+    const html = approval({ protected_paths: { paths: ['deploy/first.yaml'], total: 2 } })
+    expect(html).toContain('Confirm the merge.')
+    expect(html).not.toContain('deploy/first.yaml')
+    expect(html).not.toContain('Read full saved list')
   })
 
   it('retains the preview and hides the optional read while task detail refresh has failed', async () => {

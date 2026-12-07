@@ -1,3 +1,4 @@
+import { FIXTURE_PASSWORD, FIXTURE_USERNAME, fillAuthInput, hasSession, REDACTION_PROBE } from './auth-helpers.mjs'
 import {
   PROTECTED_FINAL_REVISION,
   PROTECTED_FIRST_REVISION,
@@ -6,8 +7,6 @@ import {
   PROTECTED_NEXT_REVISION,
   PROTECTED_REPLACEMENT_PATH,
   PROTECTED_TASK_ID,
-  TOKEN,
-  TOKEN_KEY,
 } from './task-detail-fixture.mjs'
 
 const frame = document.getElementById('console')
@@ -59,13 +58,18 @@ function flow(buttonId, resultId, action, passed) {
   })
 }
 
-localStorage.setItem(TOKEN_KEY, TOKEN)
 frame.src = `/tasks/${PROTECTED_TASK_ID}`
 
 flow(
   'verify-overflow',
   'overflow-result',
   async () => {
+    await waitFor(() => query('[data-testid="auth-password"]'), 'sign-in prompt did not render')
+    assert(query('[data-testid="sign-in"]'), 'sign-in button missing')
+    fillAuthInput(frame, 'auth-username', FIXTURE_USERNAME)
+    fillAuthInput(frame, 'auth-password', FIXTURE_PASSWORD)
+    query('[data-testid="sign-in"]').click()
+    await waitFor(() => card(), 'cookie sign-in did not reach the approval card')
     await waitFor(() => button() && approveEnabled(), 'empty-preview approval and retrieval did not load')
     assert(card().textContent.includes(`rev ${PROTECTED_FIRST_REVISION}`), 'wrong first approval revision')
     assert(paths().length === 0 && section().textContent.includes('2'), 'missing empty preview or total')
@@ -79,7 +83,12 @@ flow(
         failed = true
         return Promise.resolve(
           browser.Response.json(
-            { error: { code: 'unavailable', message: `Saved evidence store unavailable with token=${TOKEN}` } },
+            {
+              error: {
+                code: 'unavailable',
+                message: `Saved evidence store unavailable with cookie=${REDACTION_PROBE}`,
+              },
+            },
             { status: 503 },
           ),
         )
@@ -91,9 +100,13 @@ flow(
       () => section()?.textContent.includes('Saved evidence store unavailable'),
       'safe read failure did not render',
     )
-    assert(section().textContent.includes('503') && !section().textContent.includes(TOKEN), 'unsafe read failure')
+    assert(
+      section().textContent.includes('503') && !section().textContent.includes(REDACTION_PROBE),
+      'unsafe read failure',
+    )
     assert(approveEnabled(), 'optional read disabled merge approval')
-    await waitFor(() => button() && !button().disabled, 'valid read retry missing')
+    assert(button()?.textContent === 'Retry loading paths' && !button().disabled, 'valid read retry missing')
+    assert((await readLog()).length === 0, 'failed evidence read retried automatically')
     button().click()
     await waitFor(() => paths().length === PROTECTED_FULL_PATHS.length, 'full saved paths did not render')
 
@@ -113,13 +126,13 @@ flow(
       reads.length === 1 &&
         reads[0].method === 'GET' &&
         reads[0].path === evidencePath(PROTECTED_FIRST_REVISION) &&
-        reads[0].authorization === `Bearer ${TOKEN}`,
-      'retry did not use the authenticated, unpaged approval revision URL',
+        hasSession(reads[0]),
+      'retry did not use the cookie-session, unpaged approval revision URL',
     )
     browser.fetch = fetchOriginal
     document.getElementById('verify-revision').disabled = false
   },
-  'Empty preview, safe failure, authenticated retry and literal wrapped paths passed',
+  'Cookie sign-in, safe failure, authenticated retry and literal wrapped paths passed',
 )
 
 flow(
@@ -166,8 +179,8 @@ flow(
       reads.length === 2 &&
         reads[1].method === 'GET' &&
         reads[1].path === evidencePath(PROTECTED_NEXT_REVISION) &&
-        reads[1].authorization === `Bearer ${TOKEN}`,
-      'new read used the wrong task or approval revision',
+        hasSession(reads[1]),
+      'new read used the wrong task, approval revision or cookie session',
     )
   },
   'Revision-scoped requests, stale evidence and complete single match passed',

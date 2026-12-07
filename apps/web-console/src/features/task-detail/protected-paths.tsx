@@ -7,8 +7,10 @@ import type { ApprovalPaths, TaskDetailData } from './task-detail-model'
 
 export function ProtectedPathsEvidence({ detail, snapshotFresh }: { detail: TaskDetailData; snapshotFresh: boolean }) {
   const sessionId = useSessionStore((state) => state.sessionId)
+  const ready = useSessionStore((state) => state.phase === 'ready')
   const attention = detail.attention
   if (
+    !ready ||
     detail.state !== 'ready_to_merge' ||
     attention?.kind !== 'ready_to_merge' ||
     attention.status !== 'open' ||
@@ -57,26 +59,27 @@ function ProtectedPathsSection({
   useEffect(() => () => activeRead.current?.abort(), [])
 
   async function load() {
-    const session = useSessionStore.getState()
+    // The cookie is browser-owned. Only apply evidence in this mount's
+    // ready session and while it still shows the current approval snapshot.
     const isCurrent = () => {
       const current = useSessionStore.getState()
       const query = cache.getQueryState<TaskDetailData>(taskDetailKey(detail.id))
       return (
+        current.phase === 'ready' &&
         current.sessionId === sessionId &&
-        current.token === session.token &&
         query?.status === 'success' &&
         query.fetchStatus === 'idle' &&
         !query.isInvalidated &&
         query.data === detail
       )
     }
-    if (!canRead || session.token === null || activeRead.current !== null || !isCurrent()) return
+    if (!canRead || activeRead.current !== null || !isCurrent()) return
 
     const controller = new AbortController()
     activeRead.current = controller
     setRead({ kind: 'loading' })
     try {
-      const full = await fetchApprovalPaths(session.token, detail.id, revision, undefined, controller.signal)
+      const full = await fetchApprovalPaths(detail.id, revision, undefined, controller.signal)
       if (full.total !== preview.total || !preview.paths.every((path, i) => path === full.paths[i])) {
         throw {
           kind: 'malformed',
@@ -87,7 +90,7 @@ function ProtectedPathsSection({
       if (!controller.signal.aborted && isCurrent()) setRead({ kind: 'loaded', paths: full.paths })
     } catch (cause) {
       if (!controller.signal.aborted && isCurrent()) {
-        const message = describeControlFailure('Loading saved protected paths', asApiFailure(cause, session.token))
+        const message = describeControlFailure('Loading saved protected paths', asApiFailure(cause))
         setRead({ kind: 'error', message })
       }
     } finally {

@@ -185,31 +185,43 @@ describe('fetchApprovalPaths', () => {
     // Leading/trailing/duplicate redacted strings must survive verbatim.
     const paths = ['  /repo/lead trailing  ', '/repo/with  spaces.ts', '/repo/with  spaces.ts']
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { paths, total: paths.length }))
-    const data = await fetchApprovalPaths(TOKEN, 't/1', 7, fetchImpl)
+    const data = await fetchApprovalPaths('t/1', 7, fetchImpl)
     expect(data).toEqual({ paths, total: paths.length })
     expect(calls).toHaveLength(1)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1/approval-paths/7')
     expect(calls[0]?.init.method).toBe('GET')
+    expect(calls[0]?.init.credentials).toBe('same-origin')
     const headers = new Headers(calls[0]?.init.headers)
-    expect(headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+    expect(headers.get('Authorization')).toBeNull()
     expect(headers.get('Idempotency-Key')).toBeNull()
   })
 
   it('redacts secrets from a server failure and stays a single attempt', async () => {
-    const leak = `paths unavailable for ${TOKEN} via https://user:pass@host/x`
+    const leak = `paths unavailable for cookie=${TOKEN} via https://user:pass@host/x`
     const { fetchImpl, calls } = fetchOnce(jsonResponse(500, { error: { code: 'internal_error', message: leak } }))
-    await expect(fetchApprovalPaths(TOKEN, 't-abc', 7, fetchImpl)).rejects.toMatchObject({
+    await expect(fetchApprovalPaths('t-abc', 7, fetchImpl)).rejects.toMatchObject({
       kind: 'server',
       status: 500,
       code: 'internal_error',
-      message: 'paths unavailable for *** via https://***@host/x',
+      message: 'paths unavailable for cookie=*** via https://***@host/x',
+    })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('surfaces a missing or expired cookie without retrying', async () => {
+    const message = 'missing or invalid web session'
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(401, { error: { code: 'unauthorized', message } }))
+    await expect(fetchApprovalPaths('t-abc', 7, fetchImpl)).rejects.toMatchObject({
+      kind: 'unauthorized',
+      code: 'unauthorized',
+      message,
     })
     expect(calls).toHaveLength(1)
   })
 
   it('rejects a partial response from the unpaged endpoint', async () => {
     const { fetchImpl } = fetchOnce(jsonResponse(200, { paths: ['deploy/first.yaml'], total: 2 }))
-    await expect(fetchApprovalPaths(TOKEN, 't-abc', 7, fetchImpl)).rejects.toMatchObject({
+    await expect(fetchApprovalPaths('t-abc', 7, fetchImpl)).rejects.toMatchObject({
       kind: 'malformed',
       status: 200,
     })
