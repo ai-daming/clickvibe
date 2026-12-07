@@ -34,23 +34,23 @@ func isDesignTripReport(report string) bool {
 // designResetBrief replaces the parallel-dispatch instruction while a task
 // reworks under a tripped architecture circuit breaker.
 const designResetBrief = `The prior review tripped the architecture circuit breaker (DESIGN_TRIPPED):
-run this round as a Design Reset. Restate the frozen contract invariant the
-findings violate and trace the applicable enforcement points as one coherent
-chain across the candidate. Choose a centralized fix that restores the
-invariant where applicable. Do not stack incremental per-finding patches and
-do not rewrite working components without need. Verify the original repro and
-the applicable adjacent frozen-scope points together before returning the
-candidate. This round allows one active worker: keep at most one worker
-active, and spawn the next worker only after the previous one finishes or is
-closed.`
+run this round as a Design Reset. Plan the design first: restate the frozen contract invariant
+the findings violate and trace the applicable enforcement points as one coherent
+chain across the candidate. Choose a centralized fix that restores the invariant
+where applicable. Avoid incremental per-finding patches and unnecessary rewrites.
+Delegate the original repro and the applicable adjacent frozen-scope checks
+to the worker, and check that evidence before integrating. This round allows
+one active worker: keep at most one worker active, and spawn the next worker
+only after the previous one finishes or is closed.`
 
 const ciRepairBrief = `For a ci_checks_failed mailbox event, use its PR number, candidate HEAD,
 failed-check summary, and repair round and limit. Run cv-worker ci-diagnose --head <candidate-HEAD>
 to read the candidate's PR checks and available failed-step logs through the daemon.
-If optional log details are unavailable, use the check summary and local reproduction.
-Fix code, test, type, lint, or build failures in the worktree and run the relevant local checks
-before reporting done. For a confirmed external service, billing, permission, missing secret,
-or infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
+If optional log details are unavailable, use the check summary and delegate local reproduction.
+Delegate the code, test, type, lint, or build fixes and their local checks to a worker,
+and check the reported evidence before reporting done. For a confirmed external service,
+billing, permission, missing secret, or infrastructure blocker, immediately return
+{"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
 Name the check and the human action needed. Omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
@@ -64,52 +64,68 @@ func leadReplyRecapPrompt(turnID int64, prompt string) string {
 func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
-		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
+		review = "Prior review evidence. Address actionable findings by delegating fixes and verification to workers.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries. When a worker completes with out_of_scope_files, review those extra files before integrating."
+	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries."
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
 	}
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
-Read the repository and decide the plan. Delegate substantive edits and tests using
-cv-worker spawn --label LABEL --task-file PATH --files a,b. Put task briefs in
-$CLICKVIBE_WORKER_ROOT outside Git. %s
+Read the repository and decide the plan. Delegate substantive code and test changes and
+change-appropriate verification using cv-worker spawn --label LABEL --task-file PATH
+--files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. %s
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
-of the others. On a wake, use the event to review and integrate verified worker commits,
+of the others. On a wake, use the event to check evidence and integrate verified worker commits,
 spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or continue
 an existing worker, or use abort to stop a turn and close to discard its worktree.
 Use status, list and logs to inspect evidence as needed. If work remains active after
 your decisions, end the turn so the daemon can wake you on the next event.
 
-A worker's detached worktree starts at the Lead worktree HEAD at spawn and keeps that
-base. Review the worker changes and cherry-pick the appropriate commits into the Lead
-worktree before closing the worker. For dependent work, integrate the prerequisite,
-close its worker, and spawn a new worker from the resulting Lead HEAD.
+Check worker evidence against the assignment: reported results, verification limits,
+changed files, and commit. Review any reported out_of_scope_files before integrating.
 
-Review the complete candidate against base SHA %s and run the relevant local checks.
-Match verification to the change. For bug fixes, reproduce the bug before the fix
-and rerun the same reproduction afterward when feasible, and disclose any verification limits.
-Support performance claims with measured, reproducible before/after results under
-comparable conditions. Provide concrete evidence for claimed invariants.
+A worker's detached worktree starts at the Lead worktree HEAD at spawn and keeps that
+base. Cherry-pick the appropriate verified commits into the Lead worktree before closing
+the worker. For dependent work, integrate the prerequisite, close its worker, and spawn
+a new worker from the resulting Lead HEAD.
+
+Use base SHA %s as the integration scope reference for the assembled candidate, with
+git diff --check and a changed-file scope summary against that SHA. Run a quick compile
+or smoke check only where warranted. Make only targeted conflict or interface fixes.
+Send substantive issues or evidence gaps back to workers. The independent Reviewer
+owns comprehensive code review, full regressions, and the UI acceptance gate. Do not
+review full worker diffs or repeat verified full test suites or Browser QA.
+
+Match verification to the change. For bug fixes, require the worker to reproduce the bug
+before the fix and rerun the same reproduction afterward when feasible, and disclose any
+verification limits. Support performance claims with measured, reproducible before/after
+results under comparable conditions. Require concrete evidence for claimed invariants.
 For verification, lightweight checks suffice for simple docs or copy changes.
-For UI acceptance, run "$CLICKVIBE_BROWSER_QA" browser-qa --help, then use a local
-scenario and record the revision, assertions, JSON report and screenshot path.
+For changes with UI acceptance criteria, the worker runs "$CLICKVIBE_BROWSER_QA" browser-qa --help, then uses
+a local scenario and records the tested revision, assertions, JSON report and screenshot
+path; check that evidence instead of rerunning the scenario.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
-notifications: keep scheduling-only remote lookups out of execution hot paths, preserve
-redacted/truncated error details instead of bare exit codes, retry only idempotent reads
-(never remote writes), ensure failure prompts show only valid actions for the current
-phase, and cover at least one failure path in tests.
+notifications, assign the worker these requirements: keep scheduling-only remote lookups
+out of execution hot paths, bound every failure to a single-line secret-redacted cause
+instead of bare exit codes, retry only transient failures of pure reads with bounded
+context-aware attempts (never remote writes), reconcile an uncertain remote write before
+any replay, keep failure prompts to actions valid for the current phase, and cover at
+least one failure path in tests. Check the worker's evidence for these safeguards.
 The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
-End the task only after integrating the selected work, checking the candidate, and
-confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
+End the task only after integrating the selected work, completing the integration checks,
+and confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
 In pr_body, record reproducible commands or steps and actual evidence. Include the change
 summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
+Steer or redispatch recoverable work. Use the same needs_input shape when a cherry-pick
+or baseline merge conflict or a failed worker reaches a human-owned blocker. Name the
+phase, give a specific single-line redacted cause and an actionable human request,
+and offer only options valid for the current state.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
@@ -127,10 +143,11 @@ otherwise cancelled.
 Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
 event, confirm no worker is running, then fetch origin/%s and merge it into the task
-branch in the Lead worktree, resolve any conflicts, rerun the relevant checks, and report
-done again on top of the merged result. Never rewrite published history: once the branch
-has a PR the daemon pushes without force, so sync by merging the base branch instead of
-rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts the task
+branch in the Lead worktree. Resolve conflicts, run targeted integration checks on the
+merged result against the refreshed base, and report done again. Never rewrite published
+history. Once the branch has a PR, the daemon pushes without force. Sync by merging
+the base branch instead of rebasing.
+Sync rounds do not consume review rounds; after %d consecutive drifts the task
 pauses for a human decision.
 
 %s
