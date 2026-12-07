@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -32,10 +34,9 @@ func TestMain(m *testing.M) {
 			// race-instrumented post-close exit delay in ordinary runs.
 			time.Sleep(750 * time.Millisecond)
 		}
-		if id == "attach-eof-fixture" {
-			// Hold the shim alive until the test's EOF listener has
-			// consumed the attach handshake, then exit with a delay so
-			// Stop must reconcile the EOF instead of finding a dead shim.
+		if id == "attach-close-fixture" {
+			// Hold the shim alive until the test listener closes the
+			// handshake, then delay exit beyond the short cleanup wait.
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_ = poll(ctx, func() (bool, error) {
 				_, err := os.Lstat(filepath.Join(os.Args[3], releaseMarkerName))
@@ -52,7 +53,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-const releaseMarkerName = "stop-attach-eof.release"
+const releaseMarkerName = "stop-attach.release"
 
 func fixture(t *testing.T) (string, string, shim.LaunchSpec) {
 	t.Helper()
@@ -187,14 +188,36 @@ func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
 }
 
 func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
+	testStopReconcilesConnectedAttachClose(t, func(conn net.Conn) error {
+		// Drain the request so closing the socket delivers EOF.
+		_, err := bufio.NewReader(conn).ReadBytes('\n')
+		return err
+	})
+}
+
+func TestStopReconcilesConnectedAttachResetWhileShimAlive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux Unix stream reset on close with unread data")
+	}
+	testStopReconcilesConnectedAttachClose(t, func(conn net.Conn) error {
+		// Attach sends the entire request in one write. Read its first byte
+		// so close happens after the write and with request data still unread.
+		var firstByte [1]byte
+		_, err := io.ReadFull(conn, firstByte[:])
+		return err
+	})
+}
+
+func testStopReconcilesConnectedAttachClose(t *testing.T, readRequest func(net.Conn) error) {
+	t.Helper()
 	binary, root, spec := fixture(t)
-	spec.ShimID = "attach-eof-fixture"
+	spec.ShimID = "attach-close-fixture"
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
 
 	// Replace the unlinked endpoint to make Stop connect during the shim's
-	// delayed exit. Read the request before closing to deliver a clean EOF.
+	// delayed exit.
 	listener, err := net.Listen("unix", meta.SocketPath)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +234,7 @@ func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, readErr := bufio.NewReader(conn).ReadBytes('\n')
+		readErr := readRequest(conn)
 		closeErr := conn.Close()
 		if err := errors.Join(readErr, closeErr); err != nil {
 			served <- err
@@ -226,7 +249,7 @@ func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
 		t.Errorf("serve attach without a response: %v", err)
 	}
 	if stopErr != nil {
-		t.Fatalf("stop through the connected attach EOF: %v", stopErr)
+		t.Fatalf("stop through the connected attach close: %v", stopErr)
 	}
 	requireFixtureGone(t, meta)
 }

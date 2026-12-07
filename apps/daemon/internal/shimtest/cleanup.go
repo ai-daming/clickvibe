@@ -138,8 +138,7 @@ func (p process) live(ctx context.Context) (bool, error) {
 }
 
 // attachError marks a failure raised by the shim.Attach handshake itself,
-// so Stop can reconcile a handshake connection that an exiting shim closed
-// mid-handshake (io.EOF) without string matching.
+// so Stop can recognize a connection closed or reset by an exiting shim.
 type attachError struct{ err error }
 
 func (e *attachError) Error() string { return fmt.Sprintf("attach for cleanup: %v", e.err) }
@@ -161,12 +160,11 @@ func Stop(meta shim.Meta) error {
 
 	// AckExit can close and unlink the endpoint before the shim process exits.
 	// If the child is already gone, allow for the race runtime's exit delay.
-	// A raced attach on an exiting shim can also fail with io.EOF when the
-	// shim closes the accepted handshake connection.
+	// Closing an accepted attach connection can also yield EOF or a reset.
 	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
 	var attachErr *attachError
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) ||
-		(errors.As(err, &attachErr) && errors.Is(err, io.EOF)) {
+		(errors.As(err, &attachErr) && (errors.Is(attachErr, io.EOF) || errors.Is(attachErr, syscall.ECONNRESET))) {
 		if live, checkErr := child.live(ctx); checkErr == nil && !live {
 			cancel()
 			ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
