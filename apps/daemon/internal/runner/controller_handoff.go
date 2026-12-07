@@ -139,6 +139,11 @@ func (c *TaskController) startHandoff() {
 	// Consume the (closed) signal so neither the Run loop nor the blocking
 	// select keeps re-reading it in a busy loop.
 	c.handoffSignal = nil
+	for _, rt := range c.actors {
+		if rt.operation != nil && rt.operation.cancelAdmission != nil {
+			rt.operation.cancelAdmission()
+		}
+	}
 	c.ackHandoffIfSettled()
 }
 

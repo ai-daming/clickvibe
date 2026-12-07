@@ -138,6 +138,11 @@ func (s *detachedSessions) attach(ctx context.Context, cfg SessionConfig, meta s
 		d.session = cfg.SessionID
 		d.mu.Unlock()
 	}
+	d.mu.Lock()
+	if turns := d.piTurns(); turns != nil && d.turn != nil {
+		d.turn.releasePi = turns.adopt()
+	}
+	d.mu.Unlock()
 	return d, nil
 }
 
@@ -265,11 +270,10 @@ func (d *stdioDriver) initReplayState(fromSeq, watermark uint64) {
 
 // launchDetached starts a fresh shim.KindDuplex shim for the agent CLI
 // and switches the driver onto its transport before the handshake.
-func (d *stdioDriver) launchDetached(ctx context.Context, spec []string, env []string) error {
+func (d *stdioDriver) launchDetached(ctx context.Context, childPath string, spec []string, env []string) error {
 	t := d.transport
-	childPath := t.childPath
-	if childPath == "" {
-		childPath = executable(d.config.Role.Backend)
+	if t.childPath != "" {
+		childPath = t.childPath
 	}
 	if t.childArgs != nil {
 		spec = t.childArgs
@@ -763,7 +767,7 @@ func (d *stdioDriver) applyHistoricReply(frame driverFrame, cmd string) {
 			// A historically failed prompt (Success=false) must finish the
 			// reconstructed turn with the original protocol error.
 			if !frame.Success {
-				d.finish(d.turn, false, d.protocolErrorLocked("prompt", terminalErrorMessage(frame.Error)))
+				d.finish(d.turn, false, d.protocolErrorLocked("prompt", piDiagnostic(terminalErrorMessage(frame.Error))))
 				return
 			}
 			var data struct {
@@ -845,6 +849,9 @@ func (d *stdioDriver) finalizeDetached(exit shim.Exit, err error) {
 	reason := exitReason(d.config.Role.Backend, exit, err)
 	d.srcSeq.Store(0)
 	d.mu.Lock()
+	d.terminal = true
+	reason = d.piExitCause(reason)
+	d.terminalCause = reason
 	if d.turn != nil {
 		// Synthesize a terminal event only for a genuinely unfinished
 		// turn; normal protocol errors already finished it causally.
@@ -912,6 +919,9 @@ func (d *stdioDriver) Detach() error {
 		_ = t.client.Close()
 	}
 	d.stopRelay()
+	d.mu.Lock()
+	d.releasePiTurn()
+	d.mu.Unlock()
 	return nil
 }
 
@@ -920,6 +930,11 @@ func (d *stdioDriver) Detach() error {
 // the exit was actually consumed. A detached (abandoned) driver is
 // pure local cleanup.
 func (d *stdioDriver) closeDetached() {
+	defer func() {
+		d.mu.Lock()
+		d.releasePiTurn()
+		d.mu.Unlock()
+	}()
 	d.stopRelay()
 	if d.detachedFlag.Load() {
 		return

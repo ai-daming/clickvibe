@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -89,6 +90,7 @@ type SessionDriver interface {
 }
 
 type driverTurn struct {
+	releasePi    func()
 	done         chan struct{}
 	started      bool
 	id           string
@@ -110,25 +112,29 @@ type driverProtocol interface {
 }
 
 type stdioDriver struct {
-	cli          CLI
-	config       SessionConfig
-	proto        driverProtocol
-	cmd          *exec.Cmd
-	input        *os.File
-	output       *os.File
-	stderr       *os.File
-	pid          int
-	marker       string
-	opMu         sync.Mutex
-	lifecycleMu  sync.Mutex
-	writeMu      sync.Mutex
-	mu           sync.Mutex
-	turn         *driverTurn
-	session      string
-	model        string
-	waiting      map[string]chan driverFrame
-	startupError string
-	nextID       atomic.Uint64
+	cli             CLI
+	config          SessionConfig
+	proto           driverProtocol
+	cmd             *exec.Cmd
+	input           *os.File
+	output          *os.File
+	stderr          *os.File
+	pid             int
+	marker          string
+	opMu            sync.Mutex
+	lifecycleMu     sync.Mutex
+	writeMu         sync.Mutex
+	mu              sync.Mutex
+	turn            *driverTurn
+	session         string
+	model           string
+	waiting         map[string]chan driverFrame
+	startupError    string
+	lastStderr      string
+	terminal        bool
+	terminalCause   error
+	cancelAdmission context.CancelFunc
+	nextID          atomic.Uint64
 
 	// Detached transport (hot-upgrade.md §5/§6): when transport is set
 	// the child runs behind an M4 shim and all I/O flows through its
@@ -219,10 +225,26 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	if err != nil {
 		return err
 	}
-	if d.transport != nil {
-		return d.launchDetached(ctx, spec, env)
+	child := executable(cfg.Role.Backend)
+	if cfg.Role.Backend == "pi" && d.cli.PiInferenceRetry {
+		path, err := exec.LookPath(child)
+		if err != nil {
+			return fmt.Errorf("find Pi executable: %w", err)
+		}
+		managedChild, managedSpec, runtimeErr := piRuntime(path, spec)
+		if runtimeErr != nil {
+			// Choose the legacy executable before starting a process or
+			// dispatching a prompt. Pi retains its native retry policy.
+			slog.Warn("runner: starting direct Pi RPC without managed inference retries", "cause", runtimeErr)
+			child = path
+		} else {
+			child, spec = managedChild, managedSpec
+		}
 	}
-	cmd := exec.Command(executable(cfg.Role.Backend), spec...)
+	if d.transport != nil {
+		return d.launchDetached(ctx, child, spec, env)
+	}
+	cmd := exec.Command(child, spec...)
 	cmd.Dir, cmd.Env = cfg.WorkDir, env
 	sysproc.SetProcessGroup(cmd)
 	return d.launch(ctx, cmd)
@@ -375,6 +397,11 @@ func (d *stdioDriver) emit(ev SessionEvent) {
 			}
 		}
 	}
+	d.emitLocal(ev)
+}
+
+// emitLocal queues an event with no source journal frame.
+func (d *stdioDriver) emitLocal(ev SessionEvent) {
 	d.queueMu.Lock()
 	d.queue = append(d.queue, ev)
 	d.queueMu.Unlock()
@@ -452,9 +479,9 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 	if mode != SendSteer && mode != SendQueue && mode != SendInterrupt {
 		return fmt.Errorf("unsupported session send mode %q", mode)
 	}
-	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
+	requestCtx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
 	defer cancel()
-	if err := d.ready(ctx); err != nil {
+	if err := d.ready(requestCtx); err != nil {
 		return err
 	}
 	d.mu.Lock()
@@ -462,11 +489,11 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 	d.mu.Unlock()
 	if turn != nil {
 		if mode == SendInterrupt {
-			if err := d.abort(ctx, turn); err != nil {
+			if err := d.abort(requestCtx, turn); err != nil {
 				return err
 			}
 		} else {
-			err := d.proto.steer(ctx, d, turn, content, mode)
+			err := d.proto.steer(requestCtx, d, turn, content, mode)
 			if mode == SendQueue && errors.Is(err, ErrSteerUnsupported) {
 				if d.queueAfter(turn, content) {
 					return nil
@@ -476,12 +503,15 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 			if !errors.Is(err, ErrSessionIdle) || runningOnly {
 				return err
 			}
-			if err := d.waitTurn(ctx, turn); err != nil {
+			if err := d.waitTurn(requestCtx, turn); err != nil {
 				return err
 			}
 		}
 	} else if runningOnly {
 		return ErrSessionIdle
+	}
+	if d.piTurns() == nil {
+		return d.prompt(requestCtx, content)
 	}
 	return d.prompt(ctx, content)
 }
@@ -524,10 +554,46 @@ func (d *stdioDriver) ready(ctx context.Context) error {
 }
 
 func (d *stdioDriver) prompt(ctx context.Context, content string) error {
-	turn := &driverTurn{done: make(chan struct{}), parse: parseState{
+	release, err := d.acquirePiTurn(ctx)
+	if err != nil {
+		return err
+	}
+	completed := false
+	if release != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, driverRequestTimeout)
+		defer cancel()
+		// If no result can be observed after an uncertain prompt dispatch,
+		// reap the session before making the slot available to another turn.
+		defer func() {
+			if !completed {
+				_ = d.Close()
+			}
+		}()
+	}
+	turn := &driverTurn{releasePi: release, done: make(chan struct{}), parse: parseState{
 		backend: d.config.Role.Backend, workDir: d.config.WorkDir,
 	}}
 	d.mu.Lock()
+	select {
+	case <-d.stop:
+		d.mu.Unlock()
+		if release != nil {
+			release()
+		}
+		completed = true
+		return errSessionClosed
+	default:
+	}
+	if d.terminal {
+		d.mu.Unlock()
+		if release != nil {
+			release()
+		}
+		completed = true
+		return errSessionClosed
+	}
+	d.lastStderr = ""
 	// Arm the pending turn anchor so it rides exactly the first prompt
 	// write (never initialization or async protocol replies).
 	d.anchorArmed = true
@@ -536,9 +602,20 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	if err := d.proto.prompt(ctx, d, turn, content); err != nil {
 		d.mu.Lock()
 		d.anchorArmed = false
-		if d.turn == turn {
+		var rejected *driverProtocolError
+		if d.turn == turn && (release == nil || errors.As(err, &rejected)) {
+			d.releasePiTurn()
 			d.turn = nil
 			close(turn.done)
+			completed = true
+		}
+		if release != nil && d.terminal {
+			// The process reader already released the slot. Let its terminal
+			// events drain while the caller handles the tracked exit.
+			completed = true
+			if d.terminalCause != nil && errors.Is(err, errSessionClosed) {
+				err = d.terminalCause
+			}
 		}
 		d.mu.Unlock()
 		return err
@@ -549,10 +626,16 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 		d.markStarted(turn)
 	}
 	d.mu.Unlock()
+	completed = true
 	return nil
 }
 
 func (d *stdioDriver) Abort(ctx context.Context) error {
+	d.mu.Lock()
+	if d.cancelAdmission != nil {
+		d.cancelAdmission()
+	}
+	d.mu.Unlock()
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
@@ -651,6 +734,7 @@ func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
 		Kind: SessionTurnFinished, Text: turn.parse.text, Usage: turn.parse.usage,
 		SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef, Err: err, Aborted: aborted,
 	})
+	d.releasePiTurn()
 	d.turn = nil
 	close(turn.done)
 	if len(turn.followUp) != 0 && !aborted && err == nil {
@@ -737,8 +821,15 @@ func (d *stdioDriver) readProcess() {
 		reason = errors.New("agent process exited")
 	}
 	d.mu.Lock()
+	d.terminal = true
+	reason = d.piExitCause(reason)
+	d.terminalCause = reason
 	if d.turn != nil {
-		d.finish(d.turn, false, fmt.Errorf("%s session: %w", d.config.Role.Backend, reason))
+		turnErr := reason
+		if d.config.Role.Backend != "pi" {
+			turnErr = fmt.Errorf("%s session: %w", d.config.Role.Backend, reason)
+		}
+		d.finish(d.turn, false, turnErr)
 	}
 	d.mu.Unlock()
 	d.emit(SessionEvent{Kind: SessionExited, SessionID: d.SessionID(), Err: reason})
@@ -765,6 +856,25 @@ func (d *stdioDriver) onStderr(line []byte) {
 	detail := d.cli.Proxy.RedactURLCredentials(string(line))
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.config.Role.Backend == "pi" {
+		kind := "stderr"
+		if wait, ok := strings.CutPrefix(detail, "clickvibe-pi-wait: "); ok {
+			kind, detail = "waiting", wait
+		}
+		detail = piDiagnostic(detail)
+		if detail == "" {
+			return
+		}
+		if d.turn != nil {
+			if kind == "stderr" {
+				d.lastStderr = detail
+			}
+			d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
+				TS: time.Now(), Type: kind, Action: detail,
+			}})
+			return
+		}
+	}
 	if d.turn != nil {
 		d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
 			TS: time.Now(), Type: "stderr", Detail: detail,
