@@ -246,6 +246,57 @@ func TestClaimHonorsStoreTaskHold(t *testing.T) {
 	}
 }
 
+func TestRepoAdmissionSlotStates(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   string
+		worker  bool
+		holding bool
+	}{
+		{"running", Running, false, true},
+		{"reviewing", Reviewing, false, true},
+		{"merging", Merging, false, true},
+		{"needs_input with running worker", NeedsInput, true, true},
+		{"needs_input without worker", NeedsInput, false, false},
+		{"waiting_deps", WaitingDeps, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openSchedulerFixture(t)
+			ctx := t.Context()
+			now := time.Now()
+			const repo = "org/slots"
+			holder := seedClaimTask(t, db, repo, 1, now)
+			queued := seedClaimTask(t, db, repo, 2, now.Add(time.Second))
+			if _, err := db.UpdateTask(ctx, holder.ID, Queued, func(task *Task) error {
+				task.State = tc.state
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.worker {
+				if err := db.Change(ctx, func(tx *Tx) error {
+					worker := Actor{ID: "worker", TaskID: holder.ID, Role: "worker", Backend: "pi"}
+					if err := tx.CreateActor(&worker); err != nil {
+						return err
+					}
+					return tx.StartActorTurn(&ActorTurn{TaskID: holder.ID, ActorID: worker.ID, TriggerKind: "initial"}, nil)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task, claimed, err := db.ClaimReposExcluding(ctx, 2, []RepoAdmission{{Repo: repo, MaxActiveTasks: 1}}, ClaimExclusion{})
+			if err != nil || claimed == tc.holding || (claimed && task.ID != queued.ID) {
+				t.Fatalf("claim (slot held=%t): %+v, claimed=%t (%v)", tc.holding, task, claimed, err)
+			}
+			if tc.holding {
+				if current, err := db.Task(ctx, queued.ID); err != nil || current.State != Queued {
+					t.Fatalf("the capped repo's task must remain queued: %+v (%v)", current, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTerminalResourcesSkipsTasksWithReviewerCleanupOwed(t *testing.T) {
 	db := openTestStore(t, 100)
 	ctx := t.Context()
@@ -265,6 +316,146 @@ func TestTerminalResourcesSkipsTasksWithReviewerCleanupOwed(t *testing.T) {
 	db.ReleaseTaskHold(task.ID)
 	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 1 || tasks[0].ID != task.ID {
 		t.Fatalf("terminal maintenance cannot see the released task: %v (%v)", tasks, err)
+	}
+}
+
+func TestRepoAdmissionSkipsCappedMergeAndKeepsEligiblePriority(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	now := time.Now()
+	active := seedClaimTask(t, db, "org/capped", 1, now)
+	cappedMerge := seedClaimTask(t, db, active.Repo, 2, now)
+	coding := seedClaimTask(t, db, "org/eligible", 1, now)
+	eligibleMerge := seedClaimTask(t, db, coding.Repo, 2, now.Add(time.Second))
+	if _, err := db.UpdateTask(ctx, active.ID, Queued, func(task *Task) error {
+		task.State = Merging
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, parked := range []Task{cappedMerge, eligibleMerge} {
+		if _, err := db.UpdateTask(ctx, parked.ID, Queued, func(task *Task) error {
+			task.ResumeState = Merging
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repos := []RepoAdmission{{Repo: active.Repo, MaxActiveTasks: 1}, {Repo: coding.Repo}}
+	for _, want := range []struct {
+		task  Task
+		state string
+	}{{eligibleMerge, Merging}, {coding, Running}} {
+		got, claimed, err := db.ClaimReposExcluding(ctx, 4, repos, ClaimExclusion{})
+		if err != nil || !claimed || got.ID != want.task.ID || got.State != want.state {
+			t.Fatalf("claim want %s in %s: got %+v, claimed=%t (%v)", want.task.IssueKey, want.state, got, claimed, err)
+		}
+	}
+	got, err := db.Task(ctx, cappedMerge.ID)
+	if err != nil || got.State != Queued || got.ResumeState != Merging {
+		t.Fatalf("capped merge must remain queued for its merge handoff: %+v (%v)", got, err)
+	}
+}
+
+func TestRepoAdmissionUnlimitedRespectsNodeCapacity(t *testing.T) {
+	for _, repo := range []RepoAdmission{{Repo: "org/omitted"}, {Repo: "org/zero", MaxActiveTasks: 0}} {
+		t.Run(repo.Repo, func(t *testing.T) {
+			db := openSchedulerFixture(t)
+			ctx := t.Context()
+			now := time.Now()
+			for i := 1; i <= 3; i++ {
+				seedClaimTask(t, db, repo.Repo, i, now)
+			}
+			if err := db.Change(ctx, func(tx *Tx) error { return tx.SetNodeCapacity(2) }); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= 2; i++ {
+				got, claimed, err := db.ClaimReposExcluding(ctx, 5, []RepoAdmission{repo}, ClaimExclusion{})
+				if err != nil || !claimed || got.IssueNumber != i {
+					t.Fatalf("claim want FIFO issue #%d: got %+v, claimed=%t (%v)", i, got, claimed, err)
+				}
+			}
+			if got, claimed, err := db.ClaimReposExcluding(ctx, 5, []RepoAdmission{repo}, ClaimExclusion{}); err != nil || claimed {
+				t.Fatalf("node override must block the third claim: %+v, claimed=%t (%v)", got, claimed, err)
+			}
+		})
+	}
+}
+
+func TestRepoAdmissionWaitsForHandoffAndExcludesDeferredSlots(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	now := time.Now()
+	adopted := seedClaimTask(t, db, "org/adopting", 1, now)
+	held := seedClaimTask(t, db, adopted.Repo, 2, now)
+	deferred := seedClaimTask(t, db, adopted.Repo, 3, now)
+	queued := seedClaimTask(t, db, adopted.Repo, 4, now)
+	other := seedClaimTask(t, db, "org/other", 1, now)
+	for _, active := range []Task{adopted, held, deferred} {
+		if _, err := db.UpdateTask(ctx, active.ID, Queued, func(task *Task) error {
+			task.State = Running
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.HoldTask(held.ID, "cleanup pending")
+	repos := []RepoAdmission{{Repo: adopted.Repo, MaxActiveTasks: 1}, {Repo: other.Repo, MaxActiveTasks: 1}}
+	exclude := ClaimExclusion{Deferred: map[string]bool{held.ID: false, deferred.ID: true}}
+	db.SetUnattachedRunners(1)
+	if got, claimed, err := db.ClaimReposExcluding(ctx, 2, repos, exclude); err != nil || claimed {
+		t.Fatalf("unattached runners must pause even the free repo: %+v, claimed=%t (%v)", got, claimed, err)
+	}
+	db.SetUnattachedRunners(0)
+	if got, claimed, err := db.ClaimReposExcluding(ctx, 2, repos, exclude); err != nil || !claimed || got.ID != other.ID {
+		t.Fatalf("clearing the pause must admit the free repo: %+v, claimed=%t (%v)", got, claimed, err)
+	}
+	if got, claimed, err := db.ClaimReposExcluding(ctx, 3, repos, exclude); err != nil || claimed {
+		t.Fatalf("the adopted slot must still cap its repo after handoff: %+v, claimed=%t (%v)", got, claimed, err)
+	}
+	if got, err := db.Task(ctx, queued.ID); err != nil || got.State != Queued {
+		t.Fatalf("the durable adopted slot must keep its repo queued: %+v (%v)", got, err)
+	}
+	if _, err := db.UpdateTask(ctx, adopted.ID, Running, func(task *Task) error {
+		task.State = Merged
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, claimed, err := db.ClaimReposExcluding(ctx, 2, repos, exclude); err != nil || !claimed || got.ID != queued.ID {
+		t.Fatalf("held and deferred slots must stay out of both counts: %+v, claimed=%t (%v)", got, claimed, err)
+	}
+}
+
+func TestRepoAdmissionSerializesConcurrentClaims(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	now := time.Now()
+	first := seedClaimTask(t, db, "org/concurrent", 1, now)
+	second := seedClaimTask(t, db, first.Repo, 2, now)
+	repos := []RepoAdmission{{Repo: first.Repo, MaxActiveTasks: 1}}
+	start := make(chan struct{})
+	done := make(chan bool, 4)
+	for range cap(done) {
+		go func() {
+			<-start
+			_, claimed, err := db.ClaimReposExcluding(ctx, 4, repos, ClaimExclusion{})
+			if err != nil {
+				t.Errorf("concurrent claim: %v", err)
+			}
+			done <- claimed
+		}()
+	}
+	close(start)
+	claims := 0
+	for range cap(done) {
+		if <-done {
+			claims++
+		}
+	}
+	if got, err := db.Task(ctx, second.ID); claims != 1 || err != nil || got.State != Queued {
+		t.Fatalf("concurrent calls made %d claims, second task = %+v (%v)", claims, got, err)
 	}
 }
 

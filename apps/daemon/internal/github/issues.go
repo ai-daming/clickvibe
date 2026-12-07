@@ -35,6 +35,14 @@ type labelPayload struct {
 	Name string `json:"name"`
 }
 
+// CreatedIssue contains the issue fields confirmed by GitHub after creation.
+type CreatedIssue struct {
+	Number int
+	URL    string
+	Title  string
+	Labels []string
+}
+
 func (c *Client) ListIssues(ctx context.Context, repo config.Repo, since time.Time) ([]discovery.Issue, error) {
 	endpoint := "repos/" + repoSlug(repo) + "/issues"
 	rows, err := fetchPages[issuePayload](ctx, c, repo, endpoint, "state=open", "sort=created",
@@ -120,6 +128,54 @@ func (c *Client) GetIssue(ctx context.Context, repo config.Repo, key string) (di
 		return discovery.Issue{}, err
 	}
 	return p.toIssue(repo.Repo), nil
+}
+
+// CreateIssue sends one request to create an issue, including the configured
+// admission label when present. The caller owns reconciliation.
+func (c *Client) CreateIssue(ctx context.Context, repo config.Repo, title, body string) (CreatedIssue, error) {
+	if !validRepo(repo.Repo) {
+		return CreatedIssue{}, fmt.Errorf("create issue: invalid GitHub repository identity")
+	}
+	args := []string{"repos/" + repoSlug(repo) + "/issues", "--method", "POST",
+		"-f", "title=" + title, "-f", "body=" + body}
+	if repo.RequiredLabel != "" {
+		args = append(args, "-f", "labels[]="+repo.RequiredLabel)
+	}
+	out, err := c.api(ctx, repo, args...)
+	if err != nil {
+		return CreatedIssue{}, fmt.Errorf("create issue: outcome uncertain: %w", err)
+	}
+
+	var p struct {
+		issuePayload
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.Unmarshal(out, &p); err != nil {
+		return CreatedIssue{}, fmt.Errorf("create issue: outcome uncertain: invalid GitHub response JSON")
+	}
+	if p.Number <= 0 || p.isPR() || !matchesCreatedIssueURL(p.HTMLURL, repo, p.Number) {
+		return CreatedIssue{}, fmt.Errorf("create issue: outcome uncertain: GitHub did not confirm the new issue identity")
+	}
+	if strings.TrimSpace(p.Title) == "" || p.Labels == nil {
+		return CreatedIssue{}, fmt.Errorf("create issue: outcome uncertain: GitHub omitted the issue title or labels")
+	}
+	labels := labelNames(p.Labels)
+	for _, name := range labels {
+		if strings.TrimSpace(name) == "" {
+			return CreatedIssue{}, fmt.Errorf("create issue: outcome uncertain: GitHub returned an invalid issue label")
+		}
+	}
+	return CreatedIssue{Number: p.Number, URL: p.HTMLURL, Title: p.Title, Labels: labels}, nil
+}
+
+func matchesCreatedIssueURL(rawURL string, repo config.Repo, number int) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
+		u.User != nil || strings.ContainsAny(rawURL, "?#") {
+		return false
+	}
+	repoPath, ok := strings.CutSuffix(u.EscapedPath(), "/issues/"+strconv.Itoa(number))
+	return ok && strings.EqualFold(repoPath, "/"+repoSlug(repo))
 }
 
 // CloseIssue sends a single request to close the issue as completed.

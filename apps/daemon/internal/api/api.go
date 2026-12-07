@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -37,8 +38,8 @@ type Options struct {
 	// renewal and login rate limiting. Nil means time.Now.
 	Now func() time.Time
 
-	// Wake is invoked after a successful node-level mutation commits so the
-	// scheduler performs an immediate admission pass. It must never block.
+	// Wake signals the scheduler after relevant control API mutations commit.
+	// It must never block.
 	Wake func()
 	// ActiveRunners optionally overrides the node-info runner count; callers
 	// fall back to the database slot count when unset.
@@ -50,6 +51,7 @@ type Options struct {
 	Repo        func(context.Context, string) (config.Repo, string, error)
 	UpdateRepo  func(context.Context, *store.Tx, string, string, []byte) (config.Repo, string, error)
 	RequestScan func(repo string)
+	CreateIssue func(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
 	ApplyAction func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
 	Stats       func(context.Context, time.Duration) (any, error)
 }
@@ -86,6 +88,9 @@ func New(opts Options) http.Handler {
 	registerControl("GET /api/v1/repos/{owner}/{repo}/config", s.handleGetRepoConfig)
 	registerControl("PUT /api/v1/repos/{owner}/{repo}/config", s.handlePutRepoConfig)
 	registerControl("POST /api/v1/discovery/scan", s.handleDiscoveryScan)
+	registerControl("GET /api/v1/maintenance/playbooks", s.handleMaintenancePlaybooks)
+	registerControl("POST /api/v1/maintenance/playbooks/preview", s.handleMaintenancePreview)
+	registerControl("POST /api/v1/maintenance/issues", s.handleMaintenanceCreate)
 	registerControl("GET /api/v1/tasks", s.handleListTasks)
 	registerControl("GET /api/v1/tasks/{id}", s.handleGetTask)
 	registerControl("GET /api/v1/tasks/{id}/approval-paths/{revision}", s.handleApprovalPaths)
@@ -185,7 +190,11 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request")
+		message := "invalid request"
+		if errors.Is(err, config.ErrInvalidMaxActiveTasks) {
+			message = config.ErrInvalidMaxActiveTasks.Error()
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", message)
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 	}

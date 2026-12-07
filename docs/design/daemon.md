@@ -97,7 +97,8 @@ apps/daemon/
     {
       "repo": "ai-daming/clickvibe",
       "base_branch": "v2",
-      "merge_policy": "manual"
+      "merge_policy": "manual",
+      "max_active_tasks": 2
     },
     {
       "repo": "ai-daming/side-project",
@@ -132,6 +133,10 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
+`repos[]` 可选字段 `max_active_tasks` 接受非负整数。正数为该 Repo 的任务并发上限，设为 `0` 或省略时，该 Repo 仍受全局 `max_concurrent_tasks` 约束，且无独立上限。
+
+发送 `SIGHUP` 后，Daemon 重新读取配置文件并更新启动时已托管 Repo 的文件上限。省略该字段或从文件移除对应 Repo 条目会将其文件上限重置为 `0`。托管范围仍由启动配置决定。通过 Repo 配置 API 显式设置的上限保存在 SQLite 的 `repo_overrides` 中，优先于文件上限，重启后继续生效。API 显式设置 `0` 会取消独立上限，即使文件设有正数。API 更新省略该字段时保留已有的覆写或继承状态。
+
 独立 Caddy 或 Cloudflare Tunnel 可以通过可选的代理专用 Unix 监听器接入整个控制站点（Web、API 和 SSE）。例如，在 `daemon.json` 顶层加入 `"login_proxy": {"socket": "/run/clickvibe-proxy/control.sock", "provider": "caddy"}`。Cloudflare Tunnel 使用 `"provider": "cloudflare"`。该字段只在 Daemon 启动时生效。省略该字段时只监听 TCP。启用后，现有 TCP 地址继续服务直连和 Feishu Bridge。
 
 1. 创建专用代理组，只允许受信的代理服务账号加入。将套接字的父目录预先建为 Daemon 账号所有、代理组所属、权限 `2750`。路径必须为绝对路径且各级目录均为实际目录，由 root 或 Daemon 账号所有。确保上级目录允许代理服务遍历，且没有额外的 ACL 授权（含可继承 ACL）扩大套接字访问权限。例如，以管理员身份运行 `install -d -o clickvibe -g clickvibe-proxy -m 2750 /run/clickvibe-proxy`。如果目录位于 `/run`，安排系统在每次开机后、Daemon 启动前创建它。
@@ -140,7 +145,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 
 Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
 
-升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
+从仍使用已移除配置字段的版本升级时，重启前按当前字段集更新 `daemon.json` 和 SQLite 中的 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
 
 可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
 
@@ -152,12 +157,17 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 - **② Git 工作区隔离**。本地缓存为 `<state_dir>/worktrees/<owner>__<repo>/repo.git`，每个任务使用独立 worktree `<state_dir>/worktrees/<owner>__<repo>/worktrees/issue-<num>` 和分支 `clickvibe/issue-<num>`。
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
-- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。`max_concurrent_tasks` 限制全局执行并发。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。Drain 暂停全部领单。
+- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、`max_active_tasks`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
+- **公平调度**。Daemon 在同一个 SQLite 领单事务中读取 Repo 的生效配置并检查全局与 Repo 槽位。Repo 上限通过 API 提交后，后续提交的领单遵循新上限。`SIGHUP` 成功时，节点容量和 Repo 文件上限对领单同步生效。`running`、`reviewing`、执行旧式合并的 `merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。等待 Git 合并队列的任务释放槽位，由该队列单独限制并发。调低上限后，已领任务继续执行，Repo 的占用数降到新上限以下才可领取新任务。其他符合条件的 Repo 可使用空闲的全局槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。处于 Drain 中或仍有未接管的 Runner 时暂停全部领单。
 
-### 3.3 分支策略与 `main / dev` 最佳实践
+### 3.3 分支策略、多 `base_branch` 抽象与 `main / dev` 最佳实践
 
-- **引擎默认配置**：Daemon 的 `defaults.base_branch` 保持通用兜底值 `"main"`，**不硬编码双分支概念**，避免接入默认仅有 `main` 的仓库时开箱即报错；具体基线分支按 Repo 覆写（如 `dev`、`v2`、`main`）。
+- **引擎默认配置**：Daemon 的 `defaults.base_branch` 保持通用兜底值 `"main"`，**不硬编码双分支概念**，避免接入默认仅有 `main` 的仓库时开箱即报错；具体默认基线分支按 Repo 覆写（如 `dev`、`v2`、`main`）。
+- **多 `base_branch` 统一抽象（演进设计）**：不区分“长期维护分支（如 `main` hotfix / `release/*`）”与“临时 feature 分支”，统一收敛为四条极简规则：
+  1. **1 个默认 `base_branch`**：Repo 级 `base_branch` 作为默认目标分支，90% 常规任务无需显式指定，保持零操作负担。
+  2. **Task 级可选覆写**：单个 Issue / 任务可在领单前显式指定目标 `base_branch`（缺省回退到 Repo 默认值）；Daemon 校验远端存在该分支后将其持久化绑定到任务（worktree 切出、基线核对、PR `base` 与合并队列均以任务绑定的 `base_branch` 为准）。
+  3. **非默认分支高亮**：任务目标分支与 Repo 默认值不同时，飞书建单确认、进度卡、`ready_to_merge` 审批卡与 Web Console 均需醒目标注目标分支，防止审批看走眼。
+  4. **受保护分支强制人工批**：沿用 `protected_paths` 的降级思路，支持受保护目标分支规则（如 `protected_branches: ["main", "release/*"]`）。命中受保护分支时，即使仓库为 `auto-if-green`，在进入合并或入队前也强制停在 `ready_to_merge` 等待人工确认；若远端目标分支在执行或排队途中被删除，则转入暂停/人工核对并给出明确原因，不无限重试。
 - **推荐实践（`dev` 集成 + `main` 发布）**：在多任务并行开发且启用严格基线核对（见 §6.3–§6.4）的场景下，推荐将仓库的 **`dev` 设为 `base_branch` 并配合 `merge_policy: "auto-if-green"`**，而将 **`main` 保留为人工发布分支**：
   - **缓解严格模式下的“审批雪崩”**：若直接以 `main` 为 `base_branch` 并使用 `manual` 审批，多个已审完的 PR 停在 `ready_to_merge` 等待人工确认期间，只要合入其中一个，其余 PR 就会因 `main` 推进而全部触发严格基线失效并返工。使用 `dev` + `auto-if-green` 时，PR 审完即刻拿锁合入 `dev`，将 Review 到 Merge 的窗口压缩到秒级。
   - **保护 `main` 始终可发布**：AI 并行产出的多个 PR 先在 `dev` 完成持续集成与联调验证，人类不再逐个审批每个小 Issue，而是按阶段/里程碑将 `dev` 整体验收后合并到 `main`。
@@ -273,11 +283,11 @@ stateDiagram-v2
 
 #### Git 合并队列
 
-仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy` 仍控制是否需要人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
+仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy`（以及 `protected_paths`、受保护分支等人工门禁规则）仍控制任务在**入队/发布前**是否需要经 `ready_to_merge` 人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
 
 - `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
-- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按仓库和目标分支保存通过独立审查的 Git 提交，按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，限制并行集成检查。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
-- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。
+- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按 `(repo, base_branch, remote)` 分轨（Lane）保存通过独立审查的 Git 提交：**不同 `base_branch` 各自独立排队、独立合批、独立推进，互不阻塞且绝不跨分支合批**；同一轨道内按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，统一限制所有轨道的并行集成检查总数。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
+- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
 独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
@@ -370,6 +380,9 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | **彻底停机** | `POST /api/v1/node/shutdown?kill_runners=true` | 等待正在进行的远端写入收尾，关闭执行进程和 Daemon |
 | | `GET / PUT /api/v1/repos/{owner}/{repo}/config` | Repo 级配置热读写（ETag 乐观锁） |
 | **发现** | `POST /api/v1/discovery/scan` | 立即触发一轮发现扫描（仍走正常 FIFO） |
+| **维护手册** | `GET /api/v1/maintenance/playbooks` | 返回 `200` 和内置手册数组 `playbooks`。 |
+| | `POST /api/v1/maintenance/playbooks/preview` | 本地校验托管仓库并渲染草稿，返回 `200`、`title` 和 `body`。 |
+| | `POST /api/v1/maintenance/issues` | 创建 Issue 并请求常规发现扫描，返回 `201`、`issue_number`、`issue_url`、`title` 和可选的 `scan_warning`。 |
 | **任务与可观测性** | `GET /api/v1/tasks` | 任务列表（支持 `repo`、`state`、`needs_attention` 过滤） |
 | | `GET /api/v1/tasks/{id}` | 任务详情（含完整 **Run Tree**、PR/Review 报告、依赖与当前 Attention） |
 | | `GET /api/v1/tasks/{id}/runs/{run_id}/logs` | 读取指定 Lead / Worker / Reviewer 的 NDJSON 过程日志与任务书 |
@@ -378,6 +391,14 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | | `POST /api/v1/tasks/{id}/actions/{action}` | `approve_merge` / `resume` / `resolve_unmerged` / `cancel` |
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
+
+维护预览和创建接收最多 1 MiB 的 JSON 请求，包含 `repo`、`playbook_id`、`target_scope` 和可选的 `non_goals`、`extra_constraints` 字符串数组。仓库名最多 140 字节，目标范围最多 200 字节，两个数组各最多 10 项、每项最多 500 字节。范围和条目遵守 OpenAPI 中的单行 UTF-8 规则。格式与字段错误返回 `400`，未托管的仓库返回 `404`，请求体超限返回 `413`。
+
+维护创建端点强制要求一个 `Idempotency-Key` 值，由 1–128 个 ASCII 字母、数字、点、下划线、连字符或冒号组成。SQLite 日志的键与其他控制写端点共享，记录跨重启保留且无自动过期。相同方法、路径、原始请求体和 `If-Match` 重放已保存的 `201` 或 `502`，并附 `Idempotent-Replay: true`。不同请求复用键，或相同请求仍待确认，均返回 `409`。GitHub 写入在待确认记录提交之后单次执行。断线、崩溃或结果落库失败可能留下待确认记录，Daemon 保留该记录，发起任何新创建前应先检查 GitHub。结果落库无法确认时，响应附 `Idempotency-Status: unconfirmed` 并保留已知远端结果。GitHub 创建失败时返回 `502` 和单行、脱敏、有界的阶段原因，远端结果可能不确定。
+
+已确认的精确重放优先于当前仓库配置和发现就绪检查。新建要求托管仓库已启用且发现扫描已经初始化该仓库的固定起点。仓库禁用时先启用，再发起首次扫描。尚无发现起点时请求 `POST /api/v1/discovery/scan`，等待起点初始化后使用原键重试。GitHub 的 `created_at` 为整秒，若起点晚于当前 UTC 整秒，则等待该起点所在秒结束后使用原键重试。这些就绪检查返回 `409`，发生在提交待确认记录及 GitHub 写入之前。发现起点读取错误返回 `500`，可查看 Daemon 日志并恢复本地存储后使用原键重试。
+
+创建时使用解析后的托管仓库配置和凭据，且在同一 GitHub 请求中携带已配置的 `required_label`。创建确认后，Daemon 在发现可用时向目标仓库发出常规扫描信号，信号可合并，扫描异步执行。即时已知的发现问题可随 `201` 返回，包含 GitHub 响应的标签列表缺少准入标签的情况。扫描仍遵循仓库启用状态、准入标签、排除规则和现有 FIFO。确认 Issue 标签、仓库启用状态后，可调用 `POST /api/v1/discovery/scan` 让已创建的 Issue 重新参与扫描。三个端点是增量扩展，复用现有认证和数据库表。
 
 ---
 
