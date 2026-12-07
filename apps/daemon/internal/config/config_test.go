@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,37 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestRepoMaxActiveTasksConfiguration(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"state","repos":[
+		{"repo":"acme/omitted"},{"repo":"acme/zero","max_active_tasks":0},
+		{"repo":"acme/positive","max_active_tasks":2}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"", "", "2"} {
+		data, err := json.Marshal(cfg.Repos[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(data, &doc); err != nil || string(doc["max_active_tasks"]) != want {
+			t.Fatalf("repo %d effective JSON = %s, err = %v; want max_active_tasks %q", i, data, err, want)
+		}
+	}
+
+	for _, input := range []string{"-1", "1.0", "1e0", "null", "false", "[]", "{}", strings.Repeat("9", 80), `"untrusted"`} {
+		file := fmt.Sprintf(`{"node_id":"n","state_dir":"state","repos":[{"repo":"acme/test","max_active_tasks":%s}]}`, input)
+		if _, err := Parse([]byte(file)); !errors.Is(err, ErrInvalidMaxActiveTasks) {
+			t.Errorf("Parse cap %s returned %v", input, err)
+		}
+		base := cfg.Repos[2]
+		repo, supplied, err := base.WithOverrideAndCap([]byte(`{"max_active_tasks":` + input + `}`))
+		if !errors.Is(err, ErrInvalidMaxActiveTasks) || supplied != nil || repo.MaxActiveTasks != 2 {
+			t.Errorf("WithOverride cap %s returned cap %d, supplied %v, err %v", input, repo.MaxActiveTasks, supplied, err)
+		}
+	}
+}
 
 func configJSONWithProxy(proxy string) []byte {
 	return []byte(strings.Replace(baseConfigJSON(), `"node_id":`, `"proxy":`+proxy+`,"node_id":`, 1))

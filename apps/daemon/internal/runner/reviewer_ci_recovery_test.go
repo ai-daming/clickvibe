@@ -666,7 +666,9 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 			go func() {
 				defer close(dispatchDone)
 				scheduler.DispatchOwned(dispatchCtx, ctx, engine.Store, 1,
-					func(context.Context) ([]string, error) { return []string{repo.Repo}, nil },
+					func(context.Context) ([]store.RepoAdmission, error) {
+						return []store.RepoAdmission{{Repo: repo.Repo}}, nil
+					},
 					func(runCtx context.Context, claimed store.Task) error {
 						executions <- claimed
 						if claimed.ID != task.ID {

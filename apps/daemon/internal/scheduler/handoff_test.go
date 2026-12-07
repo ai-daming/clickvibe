@@ -40,12 +40,12 @@ func TestDispatchOwnedAccountsForAdoptionAndStopsClaimsBeforeExecution(t *testin
 	dispatchDone := make(chan struct{})
 	go func() {
 		defer close(dispatchDone)
-		DispatchOwned(claimCtx, runCtx, db, 1, func(context.Context) ([]string, error) {
+		DispatchOwned(claimCtx, runCtx, db, 2, func(context.Context) ([]store.RepoAdmission, error) {
 			select {
 			case checked <- struct{}{}:
 			default:
 			}
-			return []string{repo}, nil
+			return []store.RepoAdmission{{Repo: repo, MaxActiveTasks: 1}}, nil
 		}, func(ctx context.Context, _ store.Task) error {
 			entered <- ctx
 			<-ctx.Done()
@@ -66,16 +66,14 @@ func TestDispatchOwnedAccountsForAdoptionAndStopsClaimsBeforeExecution(t *testin
 		t.Fatal(runCtx.Err())
 	}
 	select {
-	case <-entered:
-		t.Fatal("scheduler claimed a new task while the adopted task held the only slot")
 	case <-checked:
 	case <-runCtx.Done():
 		t.Fatal(runCtx.Err())
 	}
-	select {
-	case <-entered:
-		t.Fatal("scheduler claimed a new task while the adopted task held the only slot")
-	default:
+	// The second snapshot read guarantees the first claim pass completed.
+	queued, _, err := db.Tasks(runCtx, store.Filter{Repo: repo, State: store.Queued})
+	if err != nil || len(queued) != 1 || queued[0].IssueNumber != 2 {
+		t.Fatalf("same-repo work must stay queued while adoption fills the repo cap: %+v (%v)", queued, err)
 	}
 	if _, err := db.UpdateTask(runCtx, task.ID, store.Running, func(t *store.Task) error {
 		t.State = store.Merged

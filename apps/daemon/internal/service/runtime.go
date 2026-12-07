@@ -132,7 +132,7 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.DispatchOwned(ctx, runCtx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.enabledRepos, dispatch, rt.wake, adopted)
+		scheduler.DispatchOwnedWithClaim(ctx, runCtx, rt.Repos.Store, rt.claim, dispatch, rt.wake, adopted)
 	}()
 	go func() {
 		defer group.Done()
@@ -180,15 +180,25 @@ func (rt *Runtime) scanRepo(ctx context.Context, name string, signal <-chan stru
 	}
 }
 
-func (rt *Runtime) enabledRepos(ctx context.Context) ([]string, error) {
-	repos, err := rt.Repos.All(ctx)
+func (rt *Runtime) claim(ctx context.Context, exclude store.ClaimExclusion) (store.Task, bool, error) {
+	// ApplyHotSettings holds the same mutex from before its SQLite transaction
+	// until after publishing the new baseline.
+	if reload := rt.Repos.reload; reload != nil {
+		reload.admissionMu.Lock()
+		defer reload.admissionMu.Unlock()
+	}
+	return rt.Repos.Store.ClaimReposExcludingWith(ctx, rt.MaxConcurrentTasks, rt.repoAdmissions, exclude)
+}
+
+func (rt *Runtime) repoAdmissions(tx *store.Tx) ([]store.RepoAdmission, error) {
+	repos, err := rt.Repos.all(tx.Override)
 	if err != nil {
 		return nil, err
 	}
-	enabled := make([]string, 0, len(repos))
+	enabled := make([]store.RepoAdmission, 0, len(repos))
 	for _, repo := range repos {
 		if repo.Enabled {
-			enabled = append(enabled, repo.Repo)
+			enabled = append(enabled, store.RepoAdmission{Repo: repo.Repo, MaxActiveTasks: repo.MaxActiveTasks})
 		}
 	}
 	return enabled, nil
