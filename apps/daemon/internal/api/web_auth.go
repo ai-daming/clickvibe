@@ -488,9 +488,5 @@ func (s *server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, err)
 		return
 	}
-	if err := s.renewSession(w, r, &session, now); err != nil {
-		writeSessionError(w, err)
-		return
-	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -332,7 +332,12 @@ func TestWebAuthPasswordLogoutAndInvalidSessions(t *testing.T) {
 	}
 	checkAuthError(t, authHTTP(h, "POST", "password", `{"current_password":"wrong fixture password","new_password":"replacement password 123"}`,
 		current, "Sec-Fetch-Site", "same-origin"), 401, "invalid_credentials", "invalid credentials")
-	checkAuthBody(t, authHTTP(h, "POST", "password", change, current, "Sec-Fetch-Site", "same-origin"), 204, "")
+	now = now.Add(25 * time.Hour)
+	changed := authHTTP(h, "POST", "password", change, current, "Sec-Fetch-Site", "same-origin")
+	checkAuthBody(t, changed, 204, "")
+	if len(changed.Result().Cookies()) != 0 {
+		t.Fatal("password change unexpectedly renewed the cookie")
+	}
 	checkStatus(t, h, current, true, true)
 	checkStatus(t, h, other, true, false)
 	checkAuthError(t, authHTTP(h, "POST", "password", change, other, "Sec-Fetch-Site", "same-origin"), 401, "unauthorized", "missing or invalid web session")

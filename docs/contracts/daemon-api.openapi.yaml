@@ -136,10 +136,9 @@ paths:
                 new_password: { $ref: '#/components/schemas/NewWebPassword' }
       responses:
         '204':
-          description: 密码已更新，当前会话仍有效。会话滑动续期时重新设置 Cookie。
+          description: 密码已更新，当前会话仍有效。
           headers:
             Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
-            Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
         '400': { $ref: '#/components/responses/AuthInvalidRequest' }
         '401':
           description: 会话无效或凭据已变化（unauthorized），或当前密码错误（invalid_credentials）。
