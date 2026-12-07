@@ -18,6 +18,10 @@ import (
 // independently into the target. The caller can return it to development.
 var ErrNeedsRepair = errors.New("change needs integration repair")
 
+// ErrAuthorizationRevoked identifies a task whose local state no longer
+// authorizes publishing the queued reviewed head.
+var ErrAuthorizationRevoked = errors.New("task no longer authorizes the queued change")
+
 type Request struct {
 	Lane, TaskID, Remote, Branch, Ref, Head, CheckCommand string
 	BatchSize, ParallelChecks                             int
@@ -63,6 +67,9 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		req.Ref == "" || req.Head == "" || strings.TrimSpace(req.CheckCommand) == "" {
 		return Result{}, errors.New("Git merge queue requires a target, change, reviewed head and check command")
 	}
+	if err := validateChange(GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
+		return Result{}, err
+	}
 	if req.BatchSize < 1 || req.BatchSize > 128 || req.ParallelChecks < 1 || req.ParallelChecks > 32 {
 		return Result{}, errors.New("Git merge queue batch size must be 1–128 and check concurrency 1–32")
 	}
@@ -75,7 +82,7 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 			return Result{}, fmt.Errorf("Git queue target changed after %s was queued; restore the prior Git remote and target branch to reconcile", req.TaskID)
 		}
 	}
-	entry, err := q.store.EnqueueMerge(ctx, store.MergeQueueEntry{
+	_, err := q.store.EnqueueMerge(ctx, store.MergeQueueEntry{
 		Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head, Managed: req.Managed,
 	})
 	if err != nil {
@@ -89,13 +96,16 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		if current.Seq != entry.Seq || current.Head != req.Head {
+		if current.Ref != req.Ref || current.Head != req.Head || current.Managed != req.Managed {
 			return Result{}, ErrChangeMoved
 		}
 		switch current.State {
 		case store.MergeMerged:
 			return Result{Candidate: current.Candidate}, nil
 		case store.MergeRepair:
+			if current.AuthorizationRevoked() {
+				return Result{}, ErrAuthorizationRevoked
+			}
 			if message, ok := strings.CutPrefix(current.Reason, "head moved: "); ok {
 				return Result{}, fmt.Errorf("%w: %s", ErrChangeMoved, message)
 			}
@@ -141,6 +151,9 @@ func (q *Queue) advance(ctx context.Context, req Request) error {
 	if err != nil {
 		return err
 	}
+	if base == "" {
+		return fmt.Errorf("target branch %q is missing on the Git remote", req.Branch)
+	}
 	return q.process(ctx, req, base, ready)
 }
 
@@ -152,6 +165,9 @@ func (q *Queue) reconcile(ctx context.Context, req Request, batch []store.MergeQ
 	}
 	if contains {
 		return q.store.SetMergeQueueState(ctx, batch, store.MergePublishing, store.MergeMerged, base, head, "")
+	}
+	if tip == "" {
+		return fmt.Errorf("%w: target branch %q is missing on the Git remote", ErrPublishUnknown, req.Branch)
 	}
 	if tip != base {
 		return q.store.SetMergeQueueState(ctx, batch, store.MergePublishing, store.MergeQueued, base, head, "")
@@ -289,7 +305,7 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 		return err
 	}
 	switch {
-	case errors.Is(cause, ErrMergeConflict), errors.Is(cause, ErrChangeMoved), errors.Is(cause, ErrCheckFailed):
+	case errors.Is(cause, ErrMergeConflict), errors.Is(cause, ErrChangeMoved), errors.Is(cause, ErrCheckFailed), errors.Is(cause, ErrInvalidChange):
 	default:
 		return cause
 	}

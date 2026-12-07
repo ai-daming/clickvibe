@@ -23,6 +23,7 @@ type queueTestGit struct {
 	tip            string
 	parents        map[string]string
 	failHeads      map[string]bool
+	prepareErr     error
 	badCandidates  map[string]bool
 	lostResponse   bool
 	lostReadback   bool
@@ -33,6 +34,9 @@ type queueTestGit struct {
 func (g *queueTestGit) Prepare(_ context.Context, _, _, base string, changes []GitChange) (*Candidate, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.prepareErr != nil {
+		return nil, g.prepareErr
+	}
 	if base != g.tip {
 		return nil, ErrBaseMoved
 	}
@@ -218,11 +222,15 @@ func TestMergeQueueBareGitCombinesIndependentChangesPastConflict(t *testing.T) {
 	defer db.Close()
 	queue := New(db, Git{Root: filepath.Join(root, "candidates")}, 2)
 	var requests []Request
-	for i, file := range []string{"one", "two", "one", "three", "four"} {
+	for i, file := range []string{"one", "two", "one", "three", "orphan", "four"} {
 		req := testRequest(i)
 		req.Remote, req.Branch = origin, "dev"
 		req.CheckCommand, req.BatchSize, req.ParallelChecks = "test ! -f blocked", 2, 2
-		queueFixtureGit(t, work, "checkout", "-b", req.TaskID, base)
+		if file == "orphan" {
+			queueFixtureGit(t, work, "checkout", "--orphan", req.TaskID)
+		} else {
+			queueFixtureGit(t, work, "checkout", "-b", req.TaskID, base)
+		}
 		if err := os.WriteFile(filepath.Join(work, file), []byte(req.TaskID+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -237,7 +245,7 @@ func TestMergeQueueBareGitCombinesIndependentChangesPastConflict(t *testing.T) {
 		}
 		requests = append(requests, req)
 	}
-	result, err := queue.Submit(t.Context(), requests[4])
+	result, err := queue.Submit(t.Context(), requests[5])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,12 +253,16 @@ func TestMergeQueueBareGitCombinesIndependentChangesPastConflict(t *testing.T) {
 	if tip != result.Candidate {
 		t.Fatalf("reported candidate %s, actual dev %s", result.Candidate, tip)
 	}
-	for _, i := range []int{0, 1, 3, 4} {
+	for _, i := range []int{0, 1, 3, 5} {
 		queueFixtureGit(t, origin, "merge-base", "--is-ancestor", requests[i].Head, tip)
 	}
 	if _, err := queue.Submit(t.Context(), requests[2]); !errors.Is(err, ErrNeedsRepair) {
 		t.Fatalf("expected conflict to be returned for repair: %v", err)
 	}
+	if _, err := queue.Submit(t.Context(), requests[4]); !errors.Is(err, ErrNeedsRepair) || !strings.Contains(err.Error(), "no common Git ancestor") {
+		t.Fatalf("expected unrelated history to be returned for repair: %v", err)
+	}
+
 	first, err := db.MergeQueueEntry(t.Context(), requests[0].Lane, requests[0].TaskID)
 	if err != nil {
 		t.Fatal(err)
@@ -270,4 +282,91 @@ func queueFixtureGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func TestMergeQueuePrunedChangeLandsAfterSameHeadIsAuthorized(t *testing.T) {
+	q, git, path := testQueue(t)
+	ctx := t.Context()
+	first, next := testRequest(0), testRequest(1)
+	now := time.Now()
+	if _, err := q.store.GetOrStartCursor(ctx, "local/project", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.store.CommitDiscovery(ctx, "local/project", now, []store.Task{{
+		Repo: "local/project", IssueKey: "local/project#1", IssueNumber: 1, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := q.store.Claim(ctx, 1, []string{"local/project"})
+	if err != nil || !ok {
+		t.Fatalf("claim: %t, %v", ok, err)
+	}
+	first.TaskID, first.Managed = task.ID, true
+	if _, err := q.store.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.State, task.ReviewedSHA = store.Merging, first.Head
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := q.store.EnqueueMerge(ctx, store.MergeQueueEntry{
+		Lane: first.Lane, TaskID: first.TaskID, Ref: first.Ref, Head: first.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.store.UpdateTask(ctx, task.ID, store.Merging, func(task *store.Task) error {
+		task.State, task.ResumeState = store.Queued, store.Running
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Submit(ctx, next); err != nil {
+		t.Fatalf("another submission must pass the unauthorized entry: %v", err)
+	}
+	pruned, err := q.store.MergeQueueEntry(ctx, first.Lane, first.TaskID)
+	if err != nil || pruned.State != store.MergeRepair {
+		t.Fatalf("expected pruned entry: %+v, %v", pruned, err)
+	}
+	if err := q.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	q = &Queue{store: db, git: git, checkSlots: make(chan struct{}, 1)}
+
+	if _, err := q.store.UpdateTask(ctx, task.ID, store.Queued, func(task *store.Task) error {
+		task.State = store.Merging
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := q.Submit(ctx, first)
+	if err != nil || result.Candidate != git.tip {
+		t.Fatalf("same approved head must land after reauthorization: %+v, %v", result, err)
+	}
+	merged, err := q.store.MergeQueueEntry(ctx, first.Lane, first.TaskID)
+	if err != nil || merged.State != store.MergeMerged || merged.Head != first.Head || merged.Seq <= entry.Seq {
+		t.Fatalf("expected a new delivery of the same reviewed head: %+v, %v", merged, err)
+	}
+}
+
+func TestMergeQueuePreservesEntriesAfterTemporaryFetchFailure(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req := testRequest(0)
+	temporary := errors.New("temporary remote fetch timeout")
+	git.prepareErr = temporary
+	if _, err := q.Submit(t.Context(), req); !errors.Is(err, temporary) {
+		t.Fatalf("prepare error was lost: %v", err)
+	}
+	entry, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || entry.State != store.MergeQueued {
+		t.Fatalf("temporary failure should preserve the entry: %+v, %v", entry, err)
+	}
+	git.prepareErr = nil
+	if _, err := q.Submit(t.Context(), req); err != nil {
+		t.Fatalf("valid delivery should resume after the remote recovers: %v", err)
+	}
 }

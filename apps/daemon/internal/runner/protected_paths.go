@@ -82,10 +82,31 @@ func (e *Engine) checkProtectedPaths(ctx context.Context, task *store.Task, repo
 		return changedFilesUnavailable(fmt.Errorf("changed-file evidence does not establish the reviewed PR and base"))
 	}
 
+	return protectedPathsDecision(repo.ProtectedPaths, paths)
+}
+
+// checkQueueProtectedPaths uses the independent review's immutable diff.
+// Movement of the destination branch does not change the reviewed paths.
+func (e *Engine) checkQueueProtectedPaths(ctx context.Context, task *store.Task, repo config.Repo) error {
+	reader, ok := e.Worktrees.(interface {
+		ReviewedPaths(context.Context, config.Repo, int, string, string) ([]string, error)
+	})
+	if !ok {
+		return changedFilesUnavailable(fmt.Errorf("reviewed Git paths reader is unavailable"))
+	}
+	paths, err := reader.ReviewedPaths(ctx, repo, task.IssueNumber, task.ReviewedBaseSHA, task.ReviewedSHA)
+	if err != nil {
+		return changedFilesUnavailable(err)
+	}
+	return protectedPathsDecision(repo.ProtectedPaths, paths)
+}
+
+func protectedPathsDecision(patterns, paths []string) error {
+
 	var matches []string
 	seen := make(map[string]bool)
 	for _, name := range paths {
-		for _, pattern := range repo.ProtectedPaths {
+		for _, pattern := range patterns {
 			if config.MatchProtectedPath(pattern, name) {
 				if !seen[name] {
 					matches = append(matches, name)

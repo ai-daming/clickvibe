@@ -14,6 +14,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
@@ -812,6 +813,33 @@ func (w *Worktrees) Diff(ctx context.Context, ws Workspace) (string, error) {
 		return "", errors.New("runner: workspace has no base SHA")
 	}
 	return w.git(ctx, nil, ws.Dir, "diff", "--no-ext-diff", "--full-index", ws.BaseSHA+"...HEAD", "--")
+}
+
+// ReviewedPaths lists both ends of a rename and keeps filenames intact.
+func (w *Worktrees) ReviewedPaths(ctx context.Context, repo config.Repo, issue int, base, head string) ([]string, error) {
+	if !merge.ValidCommitOID(base) || !merge.ValidCommitOID(head) {
+		return nil, errors.New("runner: invalid reviewed Git range for changed paths")
+	}
+	ws, err := w.Prepare(ctx, repo, issue)
+	if err != nil {
+		return nil, err
+	}
+	out, err := w.git(ctx, &repo, ws.Dir, "diff", "--name-status", "--no-renames", "-z", base, head, "--")
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	if out == "" {
+		return nil, nil
+	}
+	if len(fields)%2 != 0 {
+		return nil, errors.New("runner: incomplete changed paths from Git")
+	}
+	paths := make([]string, 0, len(fields)/2)
+	for i := 1; i < len(fields); i += 2 {
+		paths = append(paths, fields[i])
+	}
+	return paths, nil
 }
 
 // Push performs a safe (never forced) push of the task branch and returns

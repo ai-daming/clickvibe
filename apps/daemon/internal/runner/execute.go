@@ -172,7 +172,7 @@ func (e *Engine) parkQueued(ctx context.Context, task *store.Task) (bool, error)
 		if !store.IsActive(current.State) || current.PendingEffect != "" {
 			return nil
 		}
-		if current.ResumeState == "" {
+		if current.ResumeState == "" || current.State == store.Merging {
 			current.ResumeState = current.State
 		}
 		current.State = store.Queued

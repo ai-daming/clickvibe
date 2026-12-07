@@ -40,6 +40,10 @@ var (
 	// index entries), not any other Git failure.
 	ErrMergeConflict = errors.New("mergequeue: merge conflict")
 
+	// ErrInvalidChange identifies a permanent failure intrinsic to the
+	// submitted revision rather than the Git remote or local environment.
+	ErrInvalidChange = errors.New("mergequeue: invalid change")
+
 	// ErrPublishUnknown reports an uncertain publish outcome. The write may
 	// or may not have happened; reconcile with Inspect. Never retried.
 	ErrPublishUnknown = errors.New("mergequeue: publish outcome unknown, reconcile required")
@@ -146,6 +150,23 @@ var (
 	staleInfoPattern = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
 )
 
+func validateChange(change GitChange, index int) error {
+	if !strings.HasPrefix(change.Ref, "refs/heads/") {
+		return fmt.Errorf("%w: change %d: ref %q must be a fully qualified refs/heads/... name", ErrInvalidChange, index, change.Ref)
+	}
+	if err := exec.Command("git", "check-ref-format", change.Ref).Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return fmt.Errorf("%w: change %d: invalid source ref %q", ErrInvalidChange, index, change.Ref)
+		}
+		return fmt.Errorf("validate source ref for change %d: %w", index, err)
+	}
+	if !validOID(change.Head) {
+		return fmt.Errorf("%w: change %d: head %q is not a full commit SHA", ErrInvalidChange, index, change.Head)
+	}
+	return nil
+}
+
 // Prepare fetches the current base branch and every task ref in one bulk
 // fetch into an isolated temp repository under Root, verifies each task
 // ref still points at its exact Head, and builds an ordered chain of
@@ -165,11 +186,8 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 		return nil, fmt.Errorf("mergequeue: expectedBase %q is not a full commit SHA", expectedBase)
 	}
 	for i, c := range changes {
-		if !strings.HasPrefix(c.Ref, "refs/heads/") || !validRefName(c.Ref) {
-			return nil, fmt.Errorf("mergequeue: change %d: ref %q must be a fully qualified refs/heads/... name", i, c.Ref)
-		}
-		if !validOID(c.Head) {
-			return nil, fmt.Errorf("mergequeue: change %d: head %q is not a full commit SHA", i, c.Head)
+		if err := validateChange(c, i); err != nil {
+			return nil, err
 		}
 	}
 
@@ -259,11 +277,8 @@ func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) err
 		return err
 	}
 	for i, c := range changes {
-		if !strings.HasPrefix(c.Ref, "refs/heads/") || !validRefName(c.Ref) {
-			return fmt.Errorf("mergequeue: change %d: ref %q must be a fully qualified refs/heads/... name", i, c.Ref)
-		}
-		if !validOID(c.Head) {
-			return fmt.Errorf("mergequeue: change %d: head %q is not a full commit SHA", i, c.Head)
+		if err := validateChange(c, i); err != nil {
+			return err
 		}
 	}
 	if len(changes) == 0 {
@@ -328,6 +343,10 @@ func (g Git) merge(ctx context.Context, dir string, index int, c GitChange) erro
 		if entries, lerr := g.git(ctx, dir, "ls-files", "--unmerged"); lerr == nil && strings.TrimSpace(entries) != "" {
 			return &ConflictError{Index: index, Err: ErrMergeConflict, Detail: summarize(err)}
 		}
+	}
+	if code, ancestryErr := g.gitCode(ctx, dir, "merge-base", "HEAD", c.Head); ancestryErr == nil && code == 1 {
+		return fmt.Errorf("%w: change %d has no common Git ancestor with the integration candidate: %s",
+			ErrInvalidChange, index, summarize(err))
 	}
 	return fail(err, "merge change %d", index)
 }

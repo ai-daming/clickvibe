@@ -277,7 +277,7 @@ func requeueTask(ctx context.Context, db *store.Store, task store.Task) error {
 		if current.State != task.State || current.PendingEffect != "" {
 			return nil
 		}
-		if current.ResumeState == "" {
+		if current.ResumeState == "" || current.State == store.Merging {
 			current.ResumeState = current.State
 		}
 		current.State = store.Queued

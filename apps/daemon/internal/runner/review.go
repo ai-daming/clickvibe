@@ -984,7 +984,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		if repo.MergePolicy == "manual" {
 			// The repair count stays until the queue lands: an approval wait
 			// never resets accumulated repair budget.
-			return e.readyForApproval(ctx, task, nil)
+			return e.readyForApproval(ctx, task, nil, nil)
 		}
 		return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
 	}

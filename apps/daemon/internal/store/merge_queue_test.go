@@ -500,7 +500,7 @@ func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
 	}
 	for _, id := range []string{"task-moved", "task-wrong"} {
 		got, err := db.MergeQueueEntry(ctx, "lane-a", id)
-		if err != nil || got.State != MergeRepair || got.Reason != "head moved: task no longer authorizes this change" ||
+		if err != nil || got.State != MergeRepair || got.Reason != mergeQueuePruneReason ||
 			got.Base != "" || got.Candidate != "" {
 			t.Fatalf("pruned %s: %+v, %v", id, got, err)
 		}

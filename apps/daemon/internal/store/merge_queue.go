@@ -18,7 +18,8 @@ const (
 
 // mergeQueuePruneReason is the exact reason recorded when a queued managed
 // entry loses the task authorization it was enqueued under.
-const mergeQueuePruneReason = "head moved: task no longer authorizes this change"
+const mergeQueuePruneReason = "task no longer authorizes this change"
+const legacyMergeQueuePruneReason = "head moved: " + mergeQueuePruneReason
 
 // MergeQueueEntry is one merge-queue identity in a Git lane. (Lane, TaskID)
 // is the storage key; the lead verifies the full identity
@@ -37,6 +38,25 @@ type MergeQueueEntry struct {
 	State     string
 	Reason    string
 	Managed   bool
+}
+
+// AuthorizationRevoked distinguishes a local authorization change from a
+// moved Git ref or other integration failure, including older saved rows.
+func (e MergeQueueEntry) AuthorizationRevoked() bool {
+	return e.Managed && e.State == MergeRepair &&
+		(e.Reason == mergeQueuePruneReason || e.Reason == legacyMergeQueuePruneReason)
+}
+
+const mergeQueueAuthorizedPhase = "(state=? OR (state=? AND resume_state=?))"
+
+func mergeQueueAuthorized(tx *Tx, entry MergeQueueEntry) (bool, error) {
+	var authorized bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND reviewed_sha=? AND `+mergeQueueAuthorizedPhase+`)`,
+		entry.TaskID, entry.Head, Merging, Queued, Merging).Scan(&authorized)
+	if err != nil {
+		return false, fmt.Errorf("merge queue authorization %s: %w", entry.TaskID, err)
+	}
+	return authorized, nil
 }
 
 const mergeQueueFields = `seq, lane, task_id, ref, head, base, candidate, state, reason, managed`
@@ -72,8 +92,9 @@ func insertQueuedMerge(tx *Tx, entry MergeQueueEntry) (MergeQueueEntry, error) {
 // in queued state. Re-enqueueing the same (lane, task, ref, head) identity
 // is idempotent and returns the stored entry; a Managed flip conflicts
 // immediately — the flag is immutable, terminal head replacements included.
-// A new head may replace a terminal (merged, repair) entry; the old row is
-// deleted inside the transaction so a rollback keeps it, and the replacement
+// A new head may replace a terminal entry. A pruned managed entry can also
+// be replaced on the same head once authorized again. The old row is deleted
+// inside the transaction so a rollback keeps it, and the replacement
 // lands at the tail. A same-head/different-ref enqueue, or a rework of an
 // active (queued, publishing) entry, conflicts.
 func (s *Store) EnqueueMerge(ctx context.Context, entry MergeQueueEntry) (MergeQueueEntry, error) {
@@ -100,8 +121,20 @@ func (s *Store) EnqueueMerge(ctx context.Context, entry MergeQueueEntry) (MergeQ
 				return fmt.Errorf("%w: lane %s task %s holds head %s for ref %s, not %s",
 					ErrConflict, entry.Lane, entry.TaskID, existing.Head, existing.Ref, entry.Ref)
 			}
-			stored = existing
-			return nil
+			if !existing.AuthorizationRevoked() {
+				stored = existing
+				return nil
+			}
+			authorized, err := mergeQueueAuthorized(tx, existing)
+			if err != nil {
+				return err
+			}
+			if !authorized {
+				stored = existing
+				return nil
+			}
+			// Reuse the terminal replacement path so stale claims cannot
+			// touch a reauthorized entry even when its head is unchanged.
 		}
 		switch existing.State {
 		case MergeMerged, MergeRepair:
@@ -184,7 +217,7 @@ func (s *Store) PruneMergeQueue(ctx context.Context, lane string) error {
 			WHERE lane=? AND state=? AND managed=1 AND NOT EXISTS (
 				SELECT 1 FROM tasks
 				WHERE id=merge_queue.task_id AND reviewed_sha=merge_queue.head
-					AND (state=? OR (state=? AND resume_state=?)))`,
+					AND `+mergeQueueAuthorizedPhase+`)`,
 			MergeRepair, mergeQueuePruneReason, lane, MergeQueued, Merging, Queued, Merging); err != nil {
 			return fmt.Errorf("merge queue prune %s: %w", lane, err)
 		}
@@ -320,12 +353,9 @@ func (s *Store) SetMergeQueueState(ctx context.Context, entries []MergeQueueEntr
 				if !got.Managed {
 					continue
 				}
-				var authorized bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks
-					WHERE id=? AND reviewed_sha=?
-						AND (state=? OR (state=? AND resume_state=?)))`,
-					got.TaskID, got.Head, Merging, Queued, Merging).Scan(&authorized); err != nil {
-					return fmt.Errorf("merge queue authorization %s: %w", got.TaskID, err)
+				authorized, err := mergeQueueAuthorized(tx, got)
+				if err != nil {
+					return err
 				}
 				if !authorized {
 					return fmt.Errorf("%w: managed task %s no longer authorizes head %s",

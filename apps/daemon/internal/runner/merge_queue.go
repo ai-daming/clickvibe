@@ -118,6 +118,17 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
 		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
 	}
+	if repo.MergePolicy == "auto-if-green" && task.ApprovedSHA == "" && len(repo.ProtectedPaths) > 0 {
+		err := e.checkQueueProtectedPaths(ctx, task, repo)
+		var approval *protectedPathsApproval
+		if errors.As(err, &approval) {
+			return e.readyForApproval(ctx, task, nil, approval)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
 	req := queueRequest(repo, task)
 	result, err := e.MergeQueue.Submit(ctx, req)
 	if err != nil {
@@ -143,6 +154,13 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 func (e *Engine) routeQueueOutcome(ctx context.Context, task *store.Task, repo config.Repo,
 	req mergequeue.Request, cause error) error {
 	switch {
+	case errors.Is(cause, mergequeue.ErrAuthorizationRevoked):
+		current, err := e.Store.Task(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		*task = current
+		return nil
 	case errors.Is(cause, mergequeue.ErrNeedsRepair):
 		// An owned Git conflict or failed CheckCommand is candidate work.
 		return e.routeQueueRepair(ctx, task, repo, req, cause, queueRepairReason)
@@ -159,7 +177,7 @@ func (e *Engine) routeQueueOutcome(ctx context.Context, task *store.Task, repo c
 }
 
 const (
-	queueRepairReason = "合并队列集成失败：Git 冲突或 CheckCommand 未通过。可复现：在候选 HEAD 上运行 CheckCommand，或将任务分支同步到最新基线后修复冲突再交付。"
+	queueRepairReason = "合并队列集成失败：请根据下方原因核对任务分支与目标基线，修复后运行仓库集成验证再交付。"
 	queueMovedReason  = "已审查的分支头被外部移动，过期批准已清除。请将任务分支与远程最新状态同步后重走独立审查。"
 )
 

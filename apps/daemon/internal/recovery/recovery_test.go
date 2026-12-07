@@ -1163,7 +1163,7 @@ func TestStartupRequeuesManagedGitMergeForAutomaticReconciliation(t *testing.T) 
 	task := fixtureTask(t, ctx, db, "acme/test")
 	head := strings.Repeat("a", 40)
 	task, err = db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-		task.State, task.ReviewedSHA = store.Merging, head
+		task.State, task.ResumeState, task.ReviewedSHA = store.Merging, store.Running, head
 		return nil
 	})
 	if err != nil {

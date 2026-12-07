@@ -512,6 +512,7 @@ func (h gitQueueIssueAdapter) CloseIssue(_ context.Context, repo config.Repo, nu
 func TestQueueEngineDeliversWithRealGit(t *testing.T) {
 	t.Run("latest-target-after-development-and-review", func(t *testing.T) {
 		f := newQueueEndToEndFixture(t, "test -f base-drift-lead-1.txt && test -f base-drift-review-1.txt")
+		f.repo.ProtectedPaths = []string{"docs/**"}
 		f.driftOnLead = func(call int) bool { return call == 1 }
 		f.driftOnReview = func(call int) bool { return call == 1 }
 		final := f.dispatch()
@@ -546,4 +547,19 @@ func newQueueEndToEndFixture(t *testing.T, command string) *strictFixture {
 	f.engine.GitHub = gitQueueIssueAdapter{f.host}
 	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{Root: filepath.Join(f.root, "integrations")}, 2)
 	return f
+}
+
+func TestQueueProtectedPathRequiresApprovalBeforeLanding(t *testing.T) {
+	f := newQueueEndToEndFixture(t, "test -f readme.txt")
+	f.repo.ProtectedPaths = []string{"readme.txt"}
+	base := f.originBase()
+	final := f.dispatch()
+	if final.State != store.ReadyToMerge || f.originBase() != base || f.host.issueCloseCalls != 0 {
+		t.Fatalf("protected change must wait before publishing: %+v", final)
+	}
+	f.hitl("approve_merge", "")
+	final = f.dispatch()
+	if final.State != store.Merged || f.originBase() == base || f.host.issueCloseCalls != 1 {
+		t.Fatalf("exact protected change should land after approval: %+v", final)
+	}
 }
