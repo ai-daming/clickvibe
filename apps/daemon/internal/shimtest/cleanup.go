@@ -150,9 +150,15 @@ func Stop(meta shim.Meta) error {
 		return nil
 	}
 
-	// A client may have already acknowledged exit just before our attach.
-	// Give that shutdown time to finish before escalating.
+	// AckExit can close and unlink the endpoint before the shim process exits.
+	// If the child is already gone, allow for the race runtime's exit delay.
 	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+		if live, checkErr := child.live(ctx); checkErr == nil && !live {
+			cancel()
+			ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		}
+	}
 	gone := waitForGone(ctx, child, server)
 	cancel()
 	if gone == nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,12 +17,18 @@ import (
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 5 && os.Args[1] == "shim" && os.Args[2] == "--dir" && os.Args[4] == "--report-startup" {
-		if filepath.Base(os.Args[3]) == "late-launch-fixture" {
+		id := filepath.Base(os.Args[3])
+		if id == "late-launch-fixture" {
 			time.Sleep(200 * time.Millisecond)
 		}
 		if err := shim.ServeWithReporter(os.Args[3], os.NewFile(3, "shim-launch"), os.NewFile(4, "shim-start-error")); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
+		}
+		if id == "ack-exit-fixture" {
+			// Stay alive after the acknowledged socket close, mirroring the
+			// race-instrumented post-close exit delay in ordinary runs.
+			time.Sleep(750 * time.Millisecond)
 		}
 		os.Exit(0)
 	}
@@ -104,6 +111,51 @@ func TestLaunchCleansAfterStartupWaitIsCancelled(t *testing.T) {
 	if _, err := Launch(t, ctx, binary, root, spec); err == nil || !strings.Contains(err.Error(), "startup wait cancelled") {
 		t.Fatalf("launch error = %v, want cancelled startup wait", err)
 	}
+}
+
+func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
+	binary, root, spec := fixture(t)
+	spec.ShimID = "ack-exit-fixture"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	meta, err := Launch(t, ctx, binary, root, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := shim.Attach(ctx, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Signal(ctx, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if err := poll(ctx, func() (bool, error) {
+		status, err := client.Status(ctx)
+		return status.Exited, err
+	}); err != nil {
+		t.Fatalf("wait for terminal shim status: %v", err)
+	}
+	if err := client.AckExit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := poll(ctx, func() (bool, error) {
+		_, err := os.Lstat(meta.SocketPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}); err != nil {
+		t.Fatalf("wait for acknowledged control socket unlink: %v", err)
+	}
+	live, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
+	if err != nil || !live {
+		t.Fatalf("acknowledged shim %d exited before Stop: live=%t, err=%v", meta.ShimPID, live, err)
+	}
+	if err := Stop(meta); err != nil {
+		t.Fatalf("stop acknowledged shim: %v", err)
+	}
+	requireFixtureGone(t, meta)
 }
 
 func TestStopFallsBackOnSocketPermissions(t *testing.T) {
