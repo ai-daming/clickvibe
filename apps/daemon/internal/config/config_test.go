@@ -879,3 +879,29 @@ func TestGitMergeQueueConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestMaxConcurrentPiTurns(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		want  int
+	}{
+		{"", 2},
+		{`,"max_concurrent_pi_turns":5`, 5},
+		{`,"max_concurrent_pi_turns":0`, 0},
+		{`,"max_concurrent_pi_turns":-1`, 0},
+		{`,"max_concurrent_pi_turns":null`, 0},
+		{`,"max_concurrent_pi_turns":1.5`, 0},
+		{`,"max_concurrent_pi_turns":"3"`, 0},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project"}]` + tc.field + `}`))
+			if tc.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "max_concurrent_pi_turns") {
+					t.Fatalf("expected validation error, got %v", err)
+				}
+			} else if err != nil || cfg.MaxConcurrentPiTurns != tc.want || cfg.MaxConcurrentTasks != 3 {
+				t.Fatalf("config limit = %d, tasks = %d, err = %v", cfg.MaxConcurrentPiTurns, cfg.MaxConcurrentTasks, err)
+			}
+		})
+	}
+}

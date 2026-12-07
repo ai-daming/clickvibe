@@ -74,6 +74,7 @@ apps/daemon/
   "skills_dir": "",
   "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
+  "max_concurrent_pi_turns": 2,
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",
     "base_branch": "main",
@@ -132,6 +133,10 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
+
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `2`，重启 daemon 后生效。它限制 daemon 内纯 Pi RPC 的活跃轮次，包括跨任务的 Worker、纯 Pi Lead 和 Reviewer。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，已有轮次仍可完成。
+
+新建纯 Pi RPC 会话使用 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
 
 `repos[]` 可选字段 `max_active_tasks` 接受非负整数。正数为该 Repo 的任务并发上限，设为 `0` 或省略时，该 Repo 仍受全局 `max_concurrent_tasks` 约束，且无独立上限。
 

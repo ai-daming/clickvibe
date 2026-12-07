@@ -283,7 +283,7 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		return nil, err
 	}
 	c.actors[id] = rt
-	if err := c.launchTurn(rt, prompt, nil); err != nil {
+	if err := c.launchTurn(rt, prompt, nil, false); err != nil {
 		return nil, err
 	}
 	c.noProgress = 0
