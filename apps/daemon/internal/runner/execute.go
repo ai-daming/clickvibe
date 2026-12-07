@@ -9,8 +9,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -18,7 +18,7 @@ import (
 )
 
 type GitHub interface {
-	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
+	GetIssue(context.Context, config.Repo, string) (issue.Issue, error)
 	CloseIssue(context.Context, config.Repo, int) error
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
 	// GetCommit reads one exact, already-observed commit OID repo-scoped
