@@ -867,6 +867,10 @@ func TestFetchBaseDeletedTargetIgnoresCachedRef(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cache := w.cacheDir(w.Root, "octo", "demo")
+	tracking := "refs/remotes/origin/" + branch
+	tip := gitT(t, cache, "rev-parse", tracking)
+	gitT(t, origin, "update-ref", "refs/tags/"+branch, tip)
 	gitT(t, origin, "update-ref", "-d", "refs/heads/"+branch)
 	state := installCountedGitShim(t)
 	got, err := w.FetchBase(ctx, repo, ws)
@@ -878,5 +882,8 @@ func TestFetchBaseDeletedTargetIgnoresCachedRef(t *testing.T) {
 	}
 	if attempts := shimAttempts(t, state, "fetch"); attempts != 1 {
 		t.Fatalf("permanent missing ref retried %d times", attempts)
+	}
+	if got := gitT(t, cache, "rev-parse", tracking); got != tip {
+		t.Fatalf("missing target modified the historical tracking ref: %s, want %s", got, tip)
 	}
 }
