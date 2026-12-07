@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 10
+const schemaVersion = 11
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -403,7 +403,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
 // import must never run again over such a database — the claim/event dedupe
 // below would reimport those validly retired rows. Otherwise it ensures the
 // audit boundary, adds missing streak counters without resetting stored
-// values, imports legacy pending rows, and closes with one version bump.
+// values, imports legacy pending rows, and advances the version to at least 10.
 func migrateV10(tx *Tx) error {
 	var auditMigrated bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master
@@ -434,9 +434,40 @@ func migrateV10(tx *Tx) error {
 			return err
 		}
 	}
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version >= 10 {
+		return err
+	}
 	_, err := tx.Exec("PRAGMA user_version = 10")
 	return err
 }
+
+// migrationV11 adds web identities and sessions. The username check mirrors
+// webauth.NormalizeUsername, and the session key holds the SHA-256 digest.
+const migrationV11 = `
+CREATE TABLE IF NOT EXISTS web_users (
+	id INTEGER PRIMARY KEY,
+	username TEXT NOT NULL UNIQUE COLLATE NOCASE
+		CHECK(length(username) BETWEEN 1 AND 64
+			AND username NOT GLOB '*[^a-z0-9._-]*'
+			AND username GLOB '[a-z0-9]*'
+			AND instr(username,char(0))=0),
+	password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'admin',
+	disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS web_sessions (
+	digest BLOB NOT NULL PRIMARY KEY CHECK(length(digest)=32),
+	user_id INTEGER NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,
+	created_at INTEGER NOT NULL,
+	last_seen_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions (expires_at);
+PRAGMA user_version = 11;
+`
 
 // legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
 // the current vocabulary. "merged" was the pre-reset name of the merge
@@ -586,6 +617,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 9:
 			if err := migrateV10(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 10:
+			if _, err := tx.Exec(migrationV11); err != nil {
 				return err
 			}
 			fallthrough

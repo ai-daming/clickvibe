@@ -6,6 +6,7 @@ require (
 	github.com/ai-daming/clickvibe/apps/internal/reconcile v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/sqlitebackup v0.0.0
 	github.com/google/uuid v1.6.0
+	golang.org/x/crypto v0.31.0
 	golang.org/x/sys v0.33.0
 	modernc.org/sqlite v1.37.1
 	mvdan.cc/sh/v3 v3.12.0

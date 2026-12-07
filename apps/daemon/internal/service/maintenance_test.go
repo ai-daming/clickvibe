@@ -235,3 +235,31 @@ func checkMaintenancePaths(t *testing.T, present bool, paths ...string) {
 		}
 	}
 }
+
+func TestStorageSweepExpiresWebSessions(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	now := time.Now()
+	expired, active := [32]byte{1}, [32]byte{2}
+	session, err := db.SetupWebAuth(ctx, "admin", "test-hash", expired, now.Add(-30*24*time.Hour))
+	if err != nil {
+		t.Fatal("could not set up auth fixture")
+	}
+	if _, err := db.CreateWebSession(ctx, session.User.ID, "test-hash", active, now); err != nil {
+		t.Fatal("could not create active auth fixture")
+	}
+
+	m := Maintenance{Repos: Repos{Store: db}}
+	m.sweepStorage(ctx, now)
+	if removed, err := db.DeleteExpiredWebSessions(ctx, now); err != nil || removed != 0 {
+		t.Fatal("hourly storage sweep left an expired session")
+	}
+	if _, err := db.LookupWebSession(ctx, active, now); err != nil {
+		t.Fatal("hourly storage sweep removed an active session")
+	}
+}
