@@ -560,14 +560,21 @@ func (c *Client) ActionTask(ctx context.Context, id, action, key string, command
 // validateMutationTask applies the client-side validation shared by every
 // task mutation variant and encodes the command payload, so the plain and
 // envelope variants stay wire-identical by construction.
-func validateMutationTask(id, key string, command Command) ([]byte, error) {
+func validateMutationTask(id, suffix, key string, command Command) ([]byte, error) {
 	if id == "" {
 		return nil, fmt.Errorf("%w: empty task id", ErrInvalidArgument)
 	}
 	if key == "" {
 		return nil, ErrMissingKey
 	}
-	payload, err := json.Marshal(command)
+	body := struct {
+		Command
+		ReplySource string `json:"reply_source,omitempty"`
+	}{Command: command}
+	if suffix == replyPath {
+		body.ReplySource = "feishu"
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("daemonclient: encode command: %w", err)
 	}
@@ -576,7 +583,7 @@ func validateMutationTask(id, key string, command Command) ([]byte, error) {
 
 // taskMutation posts a Command to a task endpoint with the idempotency key.
 func (c *Client) taskMutation(ctx context.Context, id, suffix, key string, command Command) error {
-	payload, err := validateMutationTask(id, key, command)
+	payload, err := validateMutationTask(id, suffix, key, command)
 	if err != nil {
 		return err
 	}
@@ -587,7 +594,7 @@ func (c *Client) taskMutation(ctx context.Context, id, suffix, key string, comma
 // Task (see ReplyTask). It shares validateMutationTask with taskMutation and
 // takes the same no-redirect, no-replay mutation path.
 func (c *Client) taskMutationTask(ctx context.Context, id, suffix, key string, command Command) (Task, error) {
-	payload, err := validateMutationTask(id, key, command)
+	payload, err := validateMutationTask(id, suffix, key, command)
 	if err != nil {
 		return Task{}, err
 	}

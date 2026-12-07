@@ -43,18 +43,21 @@ type recentTransportNotice struct {
 }
 
 type taskRef struct {
-	issueKey        string
-	repo            string
-	issueNumber     int
-	title           string
-	prURL           string
-	state           string
-	mode            string // route notify mode snapshot for progress gating
-	bot             string
-	chatID          string
-	threadID        string
-	rootMessage     string
-	lastAttentionID int64
+	taskID            string
+	revision          int64
+	issueKey          string
+	repo              string
+	issueNumber       int
+	title             string
+	prURL             string
+	state             string
+	mode              string // route notify mode snapshot for progress gating
+	bot               string
+	chatID            string
+	threadID          string
+	rootMessage       string
+	lastAttentionID   int64
+	lastNotifiedState string
 }
 
 // nodeWork is one unit of serialized work. All store mutations for a node —
@@ -300,7 +303,7 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclient.Event) error {
 	switch ev.Type {
 	case "task.updated":
-		var task daemonclient.Task
+		var task daemonclient.TaskUpdated
 		if err := decodeEventPayload(ev.Data, &task); err != nil {
 			s.logger().Warn("malformed task.updated payload dropped", "err", err)
 			return nil
@@ -309,7 +312,13 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		// filters by route and re-reads live state, so the signal itself is
 		// cheap and nonblocking.
 		s.NotifyDashboardRefresh()
-		return s.processTask(ctx, st, &task)
+		var reply *executionReply
+		if task.HumanReply != nil && task.Revision > 0 && (task.State == stateQueued || task.State == stateRunning) {
+			if id, err := strconv.ParseInt(ev.ID, 10, 64); err == nil && id > 0 {
+				reply = &executionReply{eventID: ev.ID, metadata: *task.HumanReply}
+			}
+		}
+		return s.processTaskUpdate(ctx, st, &task.Task, reply)
 	case "attention.changed":
 		var attention daemonclient.Attention
 		if err := decodeEventPayload(ev.Data, &attention); err != nil {
@@ -421,6 +430,10 @@ func observeRevision(st *nodeState, id string, revision int64) bool {
 // processTask is the shared bound/external path for task.updated events and
 // deferred retries.
 func (s *Service) processTask(ctx context.Context, st *nodeState, task *daemonclient.Task) error {
+	return s.processTaskUpdate(ctx, st, task, nil)
+}
+
+func (s *Service) processTaskUpdate(ctx context.Context, st *nodeState, task *daemonclient.Task, reply *executionReply) error {
 	if !validTask(task) {
 		s.logger().Warn("task with invalid key/repo/id dropped", "task_id", taskID(task))
 		return nil
@@ -469,7 +482,7 @@ func (s *Service) processTask(ctx context.Context, st *nodeState, task *daemoncl
 	// eligibility/ownership checks, independent of the notification
 	// baselines applied by notifyIndexedTask below.
 	s.syncRootReaction(ctx, task)
-	return s.notifyIndexedTask(ctx, st, *route, binding, *task)
+	return s.notifyIndexedTask(ctx, st, *route, binding, *task, reply)
 }
 
 // boundRoute resolves the authoritative route for a bound thread: the
@@ -629,7 +642,7 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	// Same ordered-observation projection as processTask: the reservation
 	// path already validated identity and ownership.
 	s.syncRootReaction(ctx, task)
-	return s.notifyIndexedTask(ctx, st, route, binding, *task)
+	return s.notifyIndexedTask(ctx, st, route, binding, *task, nil)
 }
 
 // externalRootOutbox selects the initial root message for a detached topic:
@@ -734,18 +747,21 @@ func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Bi
 
 func boundTaskRef(route config.Route, binding *store.Binding, task *daemonclient.Task) taskRef {
 	return taskRef{
-		issueKey:        task.IssueKey,
-		repo:            task.Repo,
-		issueNumber:     task.IssueNumber,
-		title:           task.Title,
-		prURL:           task.PRURL,
-		state:           task.State,
-		mode:            route.NotifyMode,
-		bot:             binding.Bot,
-		chatID:          binding.ChatID,
-		threadID:        binding.ThreadID,
-		rootMessage:     binding.RootMessageID,
-		lastAttentionID: binding.LastAttentionID,
+		taskID:            task.ID,
+		revision:          task.Revision,
+		issueKey:          task.IssueKey,
+		repo:              task.Repo,
+		issueNumber:       task.IssueNumber,
+		title:             task.Title,
+		prURL:             task.PRURL,
+		state:             task.State,
+		mode:              route.NotifyMode,
+		bot:               binding.Bot,
+		chatID:            binding.ChatID,
+		threadID:          binding.ThreadID,
+		rootMessage:       binding.RootMessageID,
+		lastAttentionID:   binding.LastAttentionID,
+		lastNotifiedState: binding.LastNotifiedState,
 	}
 }
 
@@ -841,7 +857,7 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 	// Issue #288: the notice text is the actor's next rolling detail; the
 	// throttle and terminal gates above are untouched. No merged statistics
 	// source: transport notices never trigger a lookup.
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice, nil)
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice, nil, nil)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

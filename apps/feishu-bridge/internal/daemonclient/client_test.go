@@ -407,7 +407,7 @@ func (cm *captureMutation) handler(w http.ResponseWriter, r *http.Request) {
 
 func TestReplySteerActionWireFormat(t *testing.T) {
 	// JSON body fields each case must produce (omitempty honoured).
-	replyFields := map[string]bool{"text": true, "attention_id": true, "revision": true}
+	replyFields := map[string]bool{"text": true, "attention_id": true, "revision": true, "reply_source": true}
 	textOnly := map[string]bool{"text": true}
 	casOnly := map[string]bool{"attention_id": true, "revision": true}
 	empty := map[string]bool{}
@@ -492,11 +492,57 @@ func TestReplySteerActionWireFormat(t *testing.T) {
 				}
 			}
 			if tc.name == "reply" {
-				if body["text"] != "please hurry" || body["attention_id"] != float64(9) || body["revision"] != float64(7) {
+				if body["text"] != "please hurry" || body["attention_id"] != float64(9) || body["revision"] != float64(7) ||
+					body["reply_source"] != "feishu" {
 					t.Errorf("reply body = %v", body)
 				}
 			}
 		})
+	}
+}
+
+func TestReplySourcePreservesLegacyCommandAndSinglePost(t *testing.T) {
+	command := Command{Text: "use this option", AttentionID: 9, Revision: 7}
+	for name, call := range map[string]func(*Client) error{
+		"Reply": func(c *Client) error { return c.Reply(t.Context(), "t-1", "stable-key", command) },
+		"ReplyTask": func(c *Client) error {
+			_, err := c.ReplyTask(t.Context(), "t-1", "stable-key", command)
+			return err
+		},
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("%s/%d", name, status), func(t *testing.T) {
+				cm := &captureMutation{respond: func(w http.ResponseWriter, _ *http.Request, body string) {
+					// Like older daemon handlers, this decoder accepts unknown fields.
+					var legacy Command
+					if err := json.Unmarshal([]byte(body), &legacy); err != nil || legacy != command {
+						t.Errorf("legacy reply command = %+v, %v", legacy, err)
+					}
+					var wire map[string]any
+					if err := json.Unmarshal([]byte(body), &wire); err != nil || wire["reply_source"] != "feishu" {
+						t.Errorf("display metadata = %v, %v", wire, err)
+					}
+					w.WriteHeader(status)
+				}}
+				srv := httptest.NewServer(http.HandlerFunc(cm.handler))
+				defer srv.Close()
+				err := call(newNodeClient(t, srv))
+				if status == http.StatusOK && err != nil {
+					t.Fatalf("legacy handler: %v", err)
+				}
+				if status != http.StatusOK {
+					var daemonErr *Error
+					if !errors.As(err, &daemonErr) || daemonErr.Status != status {
+						t.Fatalf("503 reply error = %v", err)
+					}
+				}
+				cm.mu.Lock()
+				defer cm.mu.Unlock()
+				if cm.hits != 1 || cm.method != http.MethodPost || cm.path != "/api/v1/tasks/t-1/reply" || cm.key != "stable-key" {
+					t.Errorf("calls = %d %s %s with key %q", cm.hits, cm.method, cm.path, cm.key)
+				}
+			})
+		}
 	}
 }
 
