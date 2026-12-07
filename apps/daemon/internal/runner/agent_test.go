@@ -16,6 +16,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 )
 
 func writeScript(t *testing.T, dir, name, body string) string {
@@ -158,6 +159,7 @@ func TestManagedPathsReachDirectAndDetachedAgentProcesses(t *testing.T) {
 	bin := t.TempDir()
 	sessions := t.TempDir()
 	captureDir := t.TempDir()
+	runtimeRoot := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GOCACHE", "/inherited-cache")
 	t.Setenv("TMPDIR", "/inherited-temp")
@@ -218,9 +220,13 @@ done
 					shimBinary = writeScript(t, bin, "capture-shim-"+tc.role,
 						fmt.Sprintf("#!/bin/sh\n/bin/cat <&3 > %q\nexit 78\n", capture))
 				}
-				detached := NewDetachedSessions(cli, filepath.Join(worktrees.StateDir, "runtime"), shimBinary)
+				runtimeDir := filepath.Join(runtimeRoot, tc.role)
+				if socketErr == nil {
+					shimtest.RegisterRuntime(t, runtimeDir)
+				}
+				detached := NewDetachedSessions(cli, runtimeDir, shimBinary)
 				driver := detached.New(ShimIdentity{TaskID: "octo/demo#276", ActorID: tc.role, Role: tc.role, RunID: "1"})
-				defer driver.Close()
+				t.Cleanup(func() { _ = driver.Close() })
 				err := driver.Start(ctx, req)
 				if socketErr == nil && err != nil {
 					t.Fatal(err)

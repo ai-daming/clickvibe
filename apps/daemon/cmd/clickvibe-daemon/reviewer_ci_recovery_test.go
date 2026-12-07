@@ -20,6 +20,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
@@ -62,7 +63,7 @@ func TestReviewerCIHandoffStartupSettlesTerminalTaskAndReleasesClaim(t *testing.
 			defer writer.Close()
 			run := writer.Run
 			runID := strconv.FormatInt(run.ID, 10)
-			meta, err := shim.Launch(ctx, fx.binary, fx.runtimeDir, shim.LaunchSpec{
+			meta, err := shimtest.Launch(t, ctx, fx.binary, fx.runtimeDir, shim.LaunchSpec{
 				ShimID: "terminal-reviewer", TaskID: task.ID, RunID: runID,
 				Role: "reviewer", Kind: shim.KindDuplex, Path: filepath.Join(fx.fakeBin, "codex"),
 				Dir: scratch.Dir, Env: fx.env(),
@@ -277,7 +278,7 @@ func seedStartupDeferredHandoff(t *testing.T) *startupDeferredHandoff {
 	}
 	run := writer.Run
 	runID := strconv.FormatInt(run.ID, 10)
-	meta, err := shim.Launch(ctx, fx.binary, fx.runtimeDir, shim.LaunchSpec{
+	meta, err := shimtest.Launch(t, ctx, fx.binary, fx.runtimeDir, shim.LaunchSpec{
 		ShimID: "terminal-reviewer", TaskID: task.ID, RunID: runID,
 		Role: "reviewer", Kind: shim.KindDuplex, Path: filepath.Join(fx.fakeBin, "codex"),
 		Dir: scratch.Dir, Env: fx.env(),
@@ -285,15 +286,6 @@ func seedStartupDeferredHandoff(t *testing.T) *startupDeferredHandoff {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if processAlive(meta.ChildPID, meta.ChildStartTime) || processAlive(meta.ShimPID, meta.ShimStartTime) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := stopRunner(ctx, meta); err != nil {
-				t.Errorf("fixture cleanup: %v", err)
-			}
-		}
-	})
 	if err := db.SetProcess(ctx, run.ID, meta.ChildPID, meta.ChildStartTime); err != nil {
 		t.Fatal(err)
 	}

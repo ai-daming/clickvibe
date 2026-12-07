@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,6 +36,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
@@ -158,6 +160,7 @@ type reviewFixture struct {
 	ghLog, promptLog, startedMarker              string
 	gate, mergeEntered, mergeRelease, mergedFlag string
 	exitAfter                                    bool
+	shimCleanupRegistered                        bool
 }
 
 func buildReviewDaemon(t *testing.T) string {
@@ -310,8 +313,7 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		// Fault injection is isolated to temp fixtures: release the merge gate
-		// so no fixture child lingers, and kill any still-running daemon.
+		// Release the fixture's gated child processes.
 		if _, err := os.Stat(fx.mergeEntered); err == nil {
 			_ = os.WriteFile(fx.mergeRelease, nil, 0600)
 			deadline := time.Now().Add(3 * time.Second)
@@ -323,24 +325,6 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 			}
 		}
 		_ = os.WriteFile(fx.gate, nil, 0600)
-		root := filepath.Join(fx.runtimeDir, "shims")
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			meta, err := shim.ReadMeta(filepath.Join(root, entry.Name()))
-			if err != nil || meta.Role != "reviewer" {
-				continue
-			}
-			// The isolated test daemon is already stopped. Only terminate
-			// processes whose identity matches this fixture's shim record.
-			for _, victim := range []struct {
-				pid    int
-				marker string
-			}{{meta.ShimPID, meta.ShimStartTime}, {meta.ChildPID, meta.ChildStartTime}} {
-				if processAlive(victim.pid, victim.marker) {
-					_ = syscall.Kill(victim.pid, syscall.SIGKILL)
-				}
-			}
-		}
 	})
 	return fx
 }
@@ -505,7 +489,12 @@ func startReviewDaemon(t *testing.T, fx *reviewFixture) *reviewDaemon {
 		t.Fatal(err)
 	}
 	cmd.Stdout, cmd.Stderr = output, output
+	if !fx.shimCleanupRegistered {
+		shimtest.RegisterRuntime(t, fx.runtimeDir)
+		fx.shimCleanupRegistered = true
+	}
 	if err := cmd.Start(); err != nil {
+		_ = output.Close()
 		t.Fatal(err)
 	}
 	child := &reviewDaemon{cmd: cmd, done: make(chan struct{}), log: fx.logPath}
@@ -520,10 +509,13 @@ func startReviewDaemon(t *testing.T, fx *reviewFixture) *reviewDaemon {
 			return
 		default:
 		}
-		_ = cmd.Process.Kill()
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("stop review fixture daemon: %v", err)
+		}
 		select {
 		case <-child.done:
 		case <-time.After(10 * time.Second):
+			t.Errorf("review fixture daemon %d did not exit during teardown", cmd.Process.Pid)
 		}
 	})
 	child.awaitHealthy(t, fx)

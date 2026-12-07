@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
@@ -251,11 +253,14 @@ func actorHotStartDaemon(t *testing.T, binary string, cfg smokeConfig, root stri
 		case <-child.done:
 			return
 		default:
-			_ = cmd.Process.Kill()
+		}
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("stop actor fixture daemon: %v", err)
 		}
 		select {
 		case <-child.done:
 		case <-time.After(smokeTimeout):
+			t.Errorf("actor fixture daemon %d did not exit during teardown", cmd.Process.Pid)
 		}
 	})
 	child.await(t, func(ctx context.Context) bool {
@@ -303,37 +308,6 @@ func actorHotAssertAlive(t *testing.T, metas map[string]shim.Meta) {
 			if err != nil || !live {
 				t.Fatalf("%s shim process %d is not the same live process: live=%t err=%v", role, candidate.pid, live, err)
 			}
-		}
-	}
-}
-
-// Stop test-owned shims normally. If a shim cannot acknowledge its exit,
-// clean up only processes whose recorded identities still match.
-func actorHotCleanupShims(runtimeDir string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if stopRunners(ctx, runtimeDir) == nil {
-		return
-	}
-	records, err := shimRecords(runtimeDir)
-	if err != nil {
-		return
-	}
-	fallback, cancelFallback := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelFallback()
-	for _, meta := range records {
-		for _, candidate := range []struct {
-			pid    int
-			marker string
-		}{{meta.ShimPID, meta.ShimStartTime}, {meta.ChildPID, meta.ChildStartTime}} {
-			if candidate.pid <= 0 || candidate.marker == "" {
-				continue
-			}
-			live, err := sysproc.ProcessMatches(fallback, candidate.pid, candidate.marker)
-			if err != nil || !live {
-				continue
-			}
-			_ = syscall.Kill(candidate.pid, syscall.SIGKILL)
 		}
 	}
 }
@@ -445,7 +419,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	cfg := smokeConfig{path: configPath, database: database, baseURL: baseURL}
 	daemonBinary := filepath.Join(root, "clickvibe-daemon")
 	runtimeDir := filepath.Join(state, "runtime")
-	t.Cleanup(func() { actorHotCleanupShims(runtimeDir) })
+	shimtest.RegisterRuntime(t, runtimeDir)
 	daemon := actorHotStartDaemon(t, daemonBinary, cfg, root)
 
 	// The Lead session goes live and snapshots its task IPC environment.

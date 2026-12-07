@@ -11,12 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
@@ -212,17 +212,19 @@ func newDetachedDriver(t *testing.T, cfg SessionConfig) (*DetachedSessions, *std
 	if err != nil {
 		t.Fatalf("resolve test binary: %v", err)
 	}
-	ds := NewDetachedSessions(CLI{}, t.TempDir(), testBin)
+	runtimeDir := t.TempDir()
+	shimtest.RegisterRuntime(t, runtimeDir)
+	ds := NewDetachedSessions(CLI{}, runtimeDir, testBin)
 	drv := ds.New(ShimIdentity{TaskID: "task-1", ActorID: "actor-1", RunID: "run-1"}).(*stdioDriver)
 	drv.transport.childPath = testBin
 	drv.transport.childArgs = []string{} // the mock agent needs no CLI args
+	t.Cleanup(func() { _ = drv.Close() })
 	if err := drv.Start(context.Background(), cfg); err != nil {
 		t.Fatalf("start detached session: %v", err)
 	}
 	if drv.SessionID() != "sess-mock" {
 		t.Fatalf("session id = %q, want sess-mock", drv.SessionID())
 	}
-	t.Cleanup(func() { _ = drv.Close() })
 	return ds, drv
 }
 
@@ -233,14 +235,68 @@ func childAlive(meta shim.Meta) bool {
 
 func waitForChildExit(t *testing.T, meta shim.Meta) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if !childAlive(meta) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		live, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime)
+		if err != nil {
+			t.Fatalf("check fixture child %d: %v", meta.ChildPID, err)
+		}
+		if !live {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("fixture child %d still live: %v", meta.ChildPID, ctx.Err())
+		case <-ticker.C:
+		}
 	}
-	t.Fatalf("child %d still alive after close", meta.ChildPID)
+}
+
+func TestDetachedFixtureCleanup(t *testing.T) {
+	for _, name := range []string{"live", "exited_unacked"} {
+		t.Run(name, func(t *testing.T) {
+			var meta shim.Meta
+			if !t.Run("detach", func(t *testing.T) {
+				_, drv := newDetachedDriver(t, mockSessionConfig(t))
+				var ok bool
+				meta, ok = drv.detachedMeta()
+				if !ok {
+					t.Fatal("missing fixture shim metadata")
+				}
+				if name == "exited_unacked" {
+					if err := drv.Send(t.Context(), "DIE-LATER", SendSteer); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := drv.Detach(); err != nil {
+					t.Fatal(err)
+				}
+				if name == "exited_unacked" {
+					waitForChildExit(t, meta)
+				} else if !childAlive(meta) {
+					t.Fatal("fixture child exited before teardown")
+				}
+				live, err := sysproc.ProcessMatches(t.Context(), meta.ShimPID, meta.ShimStartTime)
+				if err != nil || !live {
+					t.Fatalf("expected unacknowledged shim before teardown: live=%t, err=%v", live, err)
+				}
+			}) {
+				return
+			}
+			for _, target := range []struct {
+				pid    int
+				marker string
+			}{{meta.ChildPID, meta.ChildStartTime}, {meta.ShimPID, meta.ShimStartTime}} {
+				live, err := sysproc.ProcessMatches(t.Context(), target.pid, target.marker)
+				if err != nil || live {
+					t.Errorf("fixture process %d after teardown: live=%t, err=%v", target.pid, live, err)
+				}
+			}
+		})
+	}
 }
 
 // TestDetachedLiveActiveAttach covers the hot path of hot-upgrade.md
@@ -429,7 +485,7 @@ func TestDetachedExitDuringDowntime(t *testing.T) {
 
 // TestDetachedOfflineReadExitReplay covers branch B when the shim
 // itself is gone: ReadExit + Replay reconstruct offline, verifying the
-// LastSeq and the exit cause, without any signal or ack.
+// LastSeq and the exit cause, without a live control socket.
 func TestDetachedOfflineReadExitReplay(t *testing.T) {
 	cfg := mockSessionConfig(t)
 	ds, drv := newDetachedDriver(t, cfg)
@@ -443,25 +499,10 @@ func TestDetachedOfflineReadExitReplay(t *testing.T) {
 		t.Fatalf("detach: %v", err)
 	}
 	waitForChildExit(t, meta)
-	// The shim publishes exit.json after a bounded output drain; give
-	// it time to finish before killing it, or offline replay has no
-	// terminal state to reconstruct from.
-	waitDeadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(waitDeadline) {
-		if _, err := shim.ReadExit(meta.Dir); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := syscall.Kill(meta.ShimPID, syscall.SIGKILL); err != nil {
-		t.Fatalf("kill shim: %v", err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if syscall.Kill(meta.ShimPID, 0) != nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Acknowledge the completed journal and verify the shim is gone
+	// before exercising offline adoption.
+	if err := shimtest.Stop(meta); err != nil {
+		t.Fatalf("stop fixture shim before offline attach: %v", err)
 	}
 
 	attachCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -915,18 +956,15 @@ exec "$CV_DRIVER_FIXTURE" -test.run '^TestSessionDriverHelper$'
 			if backend == "acp" {
 				t.Setenv("CLICKVIBE_ACP_BRIDGE", filepath.Join(root, backend))
 			}
-			ds := NewDetachedSessions(CLI{}, t.TempDir(), exe)
+			runtimeDir := t.TempDir()
+			shimtest.RegisterRuntime(t, runtimeDir)
+			ds := NewDetachedSessions(CLI{}, runtimeDir, exe)
 			cfg := SessionConfig{Role: config.Role{Backend: backend}, WorkDir: root, SessionDir: root}
 			drv := ds.New(ShimIdentity{TaskID: "task-native", ActorID: "actor-native", Role: "worker", RunID: "run-native"}).(*stdioDriver)
+			t.Cleanup(func() { _ = drv.Close() })
 			if err := drv.Start(context.Background(), cfg); err != nil {
 				t.Fatalf("start detached %s session: %v", backend, err)
 			}
-			// Cleanup must handle every failure point before the successor
-			// subtest claims anything: it stops only the child this test
-			// owns (identified by this driver's own published meta), either
-			// through the owning driver or, after a detach, through a fresh
-			// raw client.
-			cleanupDetachedNativeChild(t, drv)
 			events := collectEvents(drv)
 
 			drv.SetTurnAnchor("turn-1")
@@ -959,6 +997,7 @@ exec "$CV_DRIVER_FIXTURE" -test.run '^TestSessionDriverHelper$'
 				t.Fatalf("reattach active %s turn: %v", backend, err)
 			}
 			attDrv := att.(*stdioDriver)
+			t.Cleanup(func() { _ = attDrv.Close() })
 			attEvents := collectEvents(attDrv)
 			replayed := attEvents.waitFor(t, SessionTurnStarted, 5*time.Second)
 			if replayed.SourceSeq == 0 {
@@ -985,55 +1024,8 @@ exec "$CV_DRIVER_FIXTURE" -test.run '^TestSessionDriverHelper$'
 			if !childAlive(meta) {
 				t.Fatal("abort after reattach must not kill the child")
 			}
-			// Explicit close signals the known test-owned child; cleanup
-			// mops up anything left after an earlier failure point.
-			_ = attDrv.Close()
 		})
 	}
-}
-
-// cleanupDetachedNativeChild registers a cleanup that reliably stops the
-// child this subtest launched behind the shim, whether or not the driver
-// still owns it. Only the child identified by this driver's published meta
-// is ever touched.
-func cleanupDetachedNativeChild(t *testing.T, drv *stdioDriver) {
-	t.Helper()
-	t.Cleanup(func() {
-		meta, ok := drv.detachedMeta()
-		if !ok {
-			return
-		}
-		if !drv.detachedFlag.Load() {
-			// The driver still owns the child: Close signals it safely.
-			_ = drv.Close()
-			waitForChildExit(t, meta)
-			return
-		}
-		// Ownership was released (detach or abandoned attach): adopt the
-		// known child through a fresh raw client and stop it explicitly.
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		client, err := shim.Attach(ctx, meta)
-		if err != nil {
-			t.Logf("cleanup attach: %v", err)
-			return
-		}
-		defer client.Close()
-		if st, err := client.Status(ctx); err == nil && !st.Exited {
-			_ = client.Signal(ctx, syscall.SIGTERM)
-			for i := 0; i < 100; i++ {
-				if st, err := client.Status(ctx); err != nil || st.Exited {
-					break
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			if st, err := client.Status(ctx); err == nil && !st.Exited {
-				_ = client.Signal(ctx, syscall.SIGKILL)
-			}
-		}
-		_ = client.AckExit(ctx)
-		waitForChildExit(t, meta)
-	})
 }
 
 func contains(list []string, want string) bool {
