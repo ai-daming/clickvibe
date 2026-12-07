@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 var version = "dev"
 
 const eventRetention = 10000
+const defaultConfigPath = "/etc/clickvibe/config.json"
 
 func main() {
 	log.SetPrefix("clickvibe-daemon: ")
@@ -48,6 +50,10 @@ func main() {
 }
 
 func run(args []string) error {
+	return runWithUserIO(args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) != 0 && args[0] == "shim" {
 		return runShim(args[1:])
 	}
@@ -60,7 +66,13 @@ func run(args []string) error {
 		return worker.CLI(ctx, args[1:], os.Stdout)
 	}
 	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
-	configPath := flags.String("config", "/etc/clickvibe/config.json", "daemon JSON configuration")
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprintln(stderr, "Usage of clickvibe-daemon:")
+		flags.PrintDefaults()
+		fmt.Fprintln(stderr, "  user list | user reset-password <username> (see user --help)")
+	}
+	configPath := flags.String("config", defaultConfigPath, "daemon JSON configuration")
 	status := flags.Bool("status", false, "read a status snapshot and exit")
 	resume := flags.String("resume", "", "queue a reconciled task after checking the remote outcome")
 	resolve := flags.String("resolve-unmerged", "", "confirm a task is unmerged and queue reconciliation")
@@ -69,6 +81,12 @@ func run(args []string) error {
 			return nil
 		}
 		return err
+	}
+	if flags.Arg(0) == "user" {
+		if *status || *resume != "" || *resolve != "" {
+			return errors.New("user commands cannot be combined with --status, --resume, or --resolve-unmerged")
+		}
+		return runUser(flags.Args()[1:], *configPath, stdin, stdout, stderr)
 	}
 	if flags.NArg() != 0 || (*status && (*resume != "" || *resolve != "")) || (*resume != "" && *resolve != "") {
 		return errors.New("use at most one of --status, --resume, --resolve-unmerged")
