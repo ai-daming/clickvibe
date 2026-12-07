@@ -37,6 +37,10 @@ func TestGitHubMutationsDoNotRetry(t *testing.T) {
 		{"close issue", "api --hostname github.com repos/testorg/project/issues/17 --method PATCH", "close issue testorg/project#17", func(c *Client) error {
 			return c.CloseIssue(ctx, repo, 17)
 		}},
+		{"create issue", "api --hostname github.com repos/testorg/project/issues --method POST", "create issue", func(c *Client) error {
+			_, err := c.CreateIssue(ctx, repo, "Title", "Body")
+			return err
+		}},
 		{"delete branch", "api --hostname github.com repos/testorg/project/git/refs/heads/candidate --method DELETE", "delete remote branch", func(c *Client) error {
 			return c.DeleteBranch(ctx, repo, "candidate")
 		}},

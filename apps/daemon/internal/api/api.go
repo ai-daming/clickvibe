@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -50,6 +51,7 @@ type Options struct {
 	Repo        func(context.Context, string) (config.Repo, string, error)
 	UpdateRepo  func(context.Context, *store.Tx, string, string, []byte) (config.Repo, string, error)
 	RequestScan func(repo string)
+	CreateIssue func(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
 	ApplyAction func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
 	Stats       func(context.Context, time.Duration) (any, error)
 }
@@ -86,6 +88,9 @@ func New(opts Options) http.Handler {
 	registerControl("GET /api/v1/repos/{owner}/{repo}/config", s.handleGetRepoConfig)
 	registerControl("PUT /api/v1/repos/{owner}/{repo}/config", s.handlePutRepoConfig)
 	registerControl("POST /api/v1/discovery/scan", s.handleDiscoveryScan)
+	registerControl("GET /api/v1/maintenance/playbooks", s.handleMaintenancePlaybooks)
+	registerControl("POST /api/v1/maintenance/playbooks/preview", s.handleMaintenancePreview)
+	registerControl("POST /api/v1/maintenance/issues", s.handleMaintenanceCreate)
 	registerControl("GET /api/v1/tasks", s.handleListTasks)
 	registerControl("GET /api/v1/tasks/{id}", s.handleGetTask)
 	registerControl("GET /api/v1/tasks/{id}/approval-paths/{revision}", s.handleApprovalPaths)

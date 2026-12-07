@@ -416,12 +416,15 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 }
 
 func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) http.Handler {
+	client := github.New(repos.Resolve)
+	client.Proxy = cfg.Proxy
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
 		Wake: runtime.RequestWake, ActiveRunners: runtime.ActiveRunners,
 		RequestShutdown: requestShutdown,
 		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
+		CreateIssue: client.CreateIssue,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)
 			if errors.Is(err, service.ErrInvalidConfig) {
