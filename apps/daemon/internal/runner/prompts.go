@@ -235,7 +235,7 @@ Use the daemon run records for execution evidence. When a criterion describes a 
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
 Return one JSON object, with no Markdown fences:
-{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":["Brief description of the issue"],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}]}
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}
 Use APPROVE when the code, verification and acceptance criteria are all confirmed.
 Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
@@ -252,7 +252,12 @@ or the action to finish before asking for another review. A reply returns the
 task to review with all gates still in force. Offer only plain-text replies
 that provide the needed information or report that the blocker is resolved.
 Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
-Use findings for brief string summaries and structuredFindings for objects with severity and summary.
+Use findings objects with a brief summary. For each verified anchor, include the
+repository-relative path and a single positive integer line on the right side
+of the diff at the reviewed HEAD. Omit both coordinates when unavailable or unverified.
+Keep severity, blocking, and summary in structuredFindings.
+Use the optional verification array for strings pairing each command or CI check
+with its actual result. Record evidence gaps in the report.
 Calibrate blocking findings by real-world reachability and cost-benefit: only mark blocking=true for CRITICAL defects or WARNING defects reachable in normal flow or a single common failure. Compound rare-failure chains (e.g., hot-upgrade timing combined with manual config removal or a locked worktree) without silent data corruption or security impact must be non-blocking WARNING/follow-up items and must NOT trip or sustain DESIGN_TRIPPED.
 On re-review, prioritize convergence: verify prior blockers and regressions introduced by the new delta rather than stacking progressively rarer fault-injection chains.
 APPROVE cannot contain critical or blocking findings, an incomplete scope audit, or a tripped breaker.

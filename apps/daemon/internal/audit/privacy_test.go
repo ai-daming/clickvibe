@@ -604,10 +604,21 @@ func TestControlSeparatedCredentialsInReviewAndDiagnostic(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	task := seedPublisherTask(t, db)
 	var body string
-	publisher := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, posted string) (github.Comment, error) {
-		body = posted
-		return github.Comment{ID: 1}, nil
-	}), nil, nil)
+	publisher := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, posted string) (github.Comment, error) {
+			if strings.Contains(posted, "could not resolve host") || strings.Contains(posted, labelPrivate) {
+				t.Errorf("Issue status carried review evidence: %q", posted)
+			}
+			return github.Comment{ID: 1}, nil
+		},
+		review: func(_ context.Context, _ config.Repo, _ int, request github.PRReviewRequest) (github.PRReviewResult, error) {
+			body = request.Body
+			for _, finding := range request.Findings {
+				body += "\n" + finding.Body
+			}
+			return github.PRReviewResult{ID: 1}, nil
+		},
+	}, nil, nil)
 	requirePublisherOK(t, publisher.EnqueueReview(t.Context(), task, 17, 1, 7, publisherHead, review.Verdict{
 		Decision: review.Wait,
 		Summary:  source,
