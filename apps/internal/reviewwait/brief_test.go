@@ -1,6 +1,7 @@
 package reviewwait
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -168,6 +169,56 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 	})
 }
 
+func TestComposePrioritizesClippedMatchesOverSummaryOnlyClauses(t *testing.T) {
+	const opening = "Review complete."
+	const clipped = "Checks A & B & C & D & E & F failed."
+	const competing = "The report was saved."
+	const optional = "Filed."
+	const tail = "\n\n…"
+	brief := opening + "\n\n" + strings.Repeat("Review details. ", 20) + "\n\n" + clipped
+	summary := strings.Join([]string{opening, competing, clipped, optional}, "\n")
+	for _, tc := range []struct {
+		name string
+		size func(string) int
+	}{
+		{"runes", utf8.RuneCountInString},
+		{"escaped bytes", func(text string) int {
+			encoded, _ := json.Marshal(text)
+			return len(encoded)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := tc.size(opening + "\n" + clipped + "\n" + optional + tail)
+			visible := func(text string) string {
+				if tc.size(text) <= limit {
+					return text
+				}
+				runes := []rune(text)
+				for end := min(len(runes), limit) - 1; end > 0; end-- {
+					if shown := string(runes[:end]) + "…"; tc.size(shown) <= limit {
+						return shown
+					}
+				}
+				return "…"
+			}
+			competingPrefix := opening + "\n" + competing
+			if tc.size(competingPrefix+tail) > limit || tc.size(competingPrefix+"\n"+clipped+tail) <= limit {
+				t.Fatal("fixture must make the competing clause fit only without the clipped match")
+			}
+			original := visible(brief)
+			if !strings.Contains(original, opening) || strings.Contains(original, clipped) {
+				t.Fatal("fixture must display the opening and clip the exact match")
+			}
+			core, used := Compose(brief, summary, false, boundTestProse, visible)
+			shown := visible(core)
+			if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, clipped) != 1 ||
+				strings.Count(shown, optional) != 1 || strings.Contains(shown, competing) {
+				t.Fatalf("unexpected recovered content: %q", shown)
+			}
+		})
+	}
+}
+
 func TestComposeRecoversParaphrasedBlocker(t *testing.T) {
 	const opening = "Unit tests passed."
 	const blocker = "Quota exhausted."
@@ -175,14 +226,15 @@ func TestComposeRecoversParaphrasedBlocker(t *testing.T) {
 	const context = "The runner used the same image as the base revision."
 	brief := opening + "\n\n" + strings.Repeat("Long review details. ", 60) + "\n\n" + context + "\n\n" + blocker
 	for _, tc := range []struct {
-		name, summary string
-		limit         int
-		wantContext   bool
+		name, summary  string
+		limit          int
+		wantContext    bool
+		wantParaphrase bool
 	}{
-		{"shared opening", opening + "\n" + paraphrase, 800, false},
-		{"exact clipped context alongside the paraphrase", opening + "\n" + context + "\n" + paraphrase, 800, true},
+		{"shared opening", opening + "\n" + paraphrase, 800, false, true},
+		{"exact clipped context alongside the paraphrase", opening + "\n" + context + "\n" + paraphrase, 800, true, true},
 		{"clipped context competing for recovery space", opening + "\n" + context + "\n" + paraphrase,
-			utf8.RuneCountInString(opening + "\n" + context + "\n\n…"), false},
+			utf8.RuneCountInString(opening + "\n" + context + "\n\n…"), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			visible := func(text string) string { return boundTestProse(text, tc.limit) }
@@ -192,7 +244,8 @@ func TestComposeRecoversParaphrasedBlocker(t *testing.T) {
 			}
 			core, used := Compose(brief, tc.summary, false, boundTestProse, visible)
 			shown := visible(core)
-			if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, paraphrase) != 1 ||
+			if !used || strings.Count(shown, opening) != 1 ||
+				strings.Contains(shown, paraphrase) != tc.wantParaphrase || strings.Count(shown, paraphrase) > 1 ||
 				strings.Contains(shown, blocker) ||
 				strings.Contains(shown, context) != tc.wantContext || strings.Count(shown, context) > 1 {
 				t.Fatalf("unexpected recovered content: %q", shown)

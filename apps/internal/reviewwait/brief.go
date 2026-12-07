@@ -58,10 +58,10 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 	}
 	if shown := visible(brief); shown != brief {
 		retained, missing := sharedClippedClauses(brief, summary, shown)
-		// A shared clause may be context. Give summary-only clauses first
-		// claim on recovery space, alongside any exact matches that were cut.
+		// Recover complete matches clipped from the brief before adding
+		// summary-only clauses. A paraphrase can still follow a shared opening.
 		novel := summaryOnlyClauses(brief, summary)
-		if core := recoverClippedClauses(brief, retained, append(novel, missing...), visible); core != "" {
+		if core := recoverClippedClauses(brief, retained, append(missing, novel...), visible); core != "" {
 			return core, true
 		}
 		if len(retained) != 0 || len(missing) != 0 {
