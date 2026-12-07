@@ -131,6 +131,14 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
+独立 Caddy 或 Cloudflare Tunnel 可以通过可选的代理专用 Unix 监听器接入整个控制站点（Web、API 和 SSE）。例如，在 `daemon.json` 顶层加入 `"login_proxy": {"socket": "/run/clickvibe-proxy/control.sock", "provider": "caddy"}`。Cloudflare Tunnel 使用 `"provider": "cloudflare"`。该字段只在 Daemon 启动时生效。省略该字段时只监听 TCP。启用后，现有 TCP 地址继续服务直连和 Feishu Bridge。
+
+1. 创建专用代理组，只允许受信的代理服务账号加入。将套接字的父目录预先建为 Daemon 账号所有、代理组所属、权限 `2750`。路径必须为绝对路径且各级目录均为实际目录，由 root 或 Daemon 账号所有。确保上级目录允许代理服务遍历，且没有额外的 ACL 授权（含可继承 ACL）扩大套接字访问权限。例如，以管理员身份运行 `install -d -o clickvibe -g clickvibe-proxy -m 2750 /run/clickvibe-proxy`。如果目录位于 `/run`，安排系统在每次开机后、Daemon 启动前创建它。
+2. 写入配置后重启 Daemon。Daemon 校验目录权限并创建 `0660` 套接字，组从 setgid 目录继承。若为代理账号新加了组，重启对应服务以加载组成员身份。
+3. 确认套接字就绪后，把独立 Caddy 的整个站点上游改为 `unix//run/clickvibe-proxy/control.sock`，并按 [Caddy 示例](../../apps/daemon/deploy/Caddyfile.example) 覆写 `X-Forwarded-For` 为 Caddy 直连对端 IP。使用 Cloudflare Tunnel 时，将公开主机名的源服务改为 `unix:/run/clickvibe-proxy/control.sock`，保留 Cloudflare 边缘提供的 `CF-Connecting-IP`。边缘路由和同区域 Worker 须由受信方管理，以保持该头的来源。示例见 [cloudflared 配置](../../apps/daemon/deploy/cloudflared.example.yml) 和 [Cloudflare 请求头文档](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip)。
+
+Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
+
 升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
 
 ### 3.2 五层硬隔离与公平调度
@@ -321,7 +329,7 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 |---|---|---|
 | **Web 认证** | `GET /api/v1/auth/status` | 无需凭据，返回 `initialized`、`authenticated`，有效 Cookie 会话附带公开的 `user`（`id`、`username`、`role`）。 |
 | | `POST /api/v1/auth/setup` | 以 `{username,password}` 初始化首个管理员及会话，无需令牌。返回 `201` 和公开用户对象，重复初始化返回 `409 already_initialized`。 |
-| | `POST /api/v1/auth/login` | 接收同样的 JSON，返回 `200` 和公开用户对象。不存在、已禁用或密码错误统一返回 `401 invalid_credentials`。按连接远端 IP 计数，连续失败 10 次后冷却一分钟，返回 `429 rate_limited` 和 `Retry-After`。登录成功重置该 IP 的连续失败计数。 |
+| | `POST /api/v1/auth/login` | 接收同样的 JSON，返回 `200` 和公开用户对象。不存在、已禁用或密码错误统一返回 `401 invalid_credentials`。TCP 按连接远端 IP 计数，代理专用 Unix 监听器按所选代理提供的 IP 计数。连续失败 10 次后冷却一分钟，返回 `429 rate_limited` 和 `Retry-After`。登录成功重置该来源的连续失败计数。 |
 | | `POST /api/v1/auth/logout` | 需要有效 Cookie 和同源证据。撤销当前会话，清除 Cookie，返回 `204`。 |
 | | `POST /api/v1/auth/password` | 需要有效 Cookie 和同源证据。接收 `{current_password,new_password}`，更新密码并原子撤销其他会话，保留当前会话，返回 `204`。 |
 | **节点状态** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、Drain 状态、活跃执行数、托管 Repo、可用后端探测 |

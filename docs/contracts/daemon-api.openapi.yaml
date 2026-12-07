@@ -71,7 +71,9 @@ paths:
       description: |
         无需认证。仅接受 application/json。没有 Origin 和 Sec-Fetch-Site 的客户端也可以调用。
         任一头明确跨源或格式无效时拒绝请求。
-        同一来源 IP 连续失败 10 次后冷却 60 秒，成功登录重置计数。IP 取自连接的远端地址。
+        同一来源 IP 连续失败 10 次后冷却 60 秒，成功登录重置计数。
+        TCP 使用连接的远端 IP。可选的代理专用 Unix 监听器仅使用所选代理写入的单个 IP，
+        缺失或无效时使用共享计数桶。
       operationId: postAuthLogin
       security: []
       requestBody: { $ref: '#/components/requestBodies/WebCredentials' }

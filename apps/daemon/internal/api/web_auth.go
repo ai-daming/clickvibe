@@ -367,7 +367,7 @@ func (s *server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeInvalidAuth(w)
 		return
 	}
-	attempt, retry := s.loginLimits.begin(loginIP(r.RemoteAddr), s.now())
+	attempt, retry := s.loginLimits.begin(loginRequestIP(r), s.now())
 	if attempt == nil {
 		seconds := (retry + time.Second - 1) / time.Second
 		w.Header().Set("Retry-After", strconv.Itoa(int(seconds)))

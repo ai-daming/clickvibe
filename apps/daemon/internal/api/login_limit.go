@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"net"
+	"net/http"
 	"net/netip"
 	"sync"
 	"time"
@@ -47,6 +49,34 @@ func loginIP(remoteAddr string) netip.Addr {
 	}
 	addr, _ := netip.ParseAddr(remoteAddr)
 	return addr.WithZone("").Unmap()
+}
+
+type loginSourceHeaderKey struct{}
+
+// WithLoginProxySource marks only accepted Unix connections as eligible for
+// proxy-supplied login IPs. The caller selects the header at startup and
+// restricts access to the Unix listener to the configured proxy.
+func WithLoginProxySource(ctx context.Context, conn net.Conn, header string) context.Context {
+	if _, ok := conn.(*net.UnixConn); ok && header != "" {
+		return context.WithValue(ctx, loginSourceHeaderKey{}, header)
+	}
+	return ctx
+}
+
+func loginRequestIP(r *http.Request) netip.Addr {
+	header, trusted := r.Context().Value(loginSourceHeaderKey{}).(string)
+	if !trusted {
+		return loginIP(r.RemoteAddr)
+	}
+	values := r.Header.Values(header)
+	if len(values) != 1 {
+		return netip.Addr{}
+	}
+	addr, err := netip.ParseAddr(values[0])
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}
+	}
+	return addr.Unmap()
 }
 
 // begin reserves one of the remaining attempts before password verification.

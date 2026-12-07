@@ -368,23 +368,42 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, db *
 func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
-		return nil, nil, fmt.Errorf("control API: %w", err)
+		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
+	}
+	listeners := []net.Listener{listener}
+	var sourceHeader string
+	if cfg.LoginProxy != nil {
+		proxy, header, err := listenLoginProxy(*cfg.LoginProxy)
+		if err != nil {
+			_ = listener.Close()
+			return nil, nil, fmt.Errorf("control API login proxy: %s", github.SummarizeDiagnostic(err.Error()))
+		}
+		listeners = append(listeners, proxy)
+		sourceHeader = header
 	}
 	server := &controlHTTP{Server: &http.Server{
+		Addr:              listener.Addr().String(),
 		Handler:           newControlHandler(cfg, repos, runtime, requestShutdown),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return api.WithLoginProxySource(ctx, conn, sourceHeader)
+		},
 	}, idle: make(map[net.Conn]struct{})}
 	server.ConnState = server.trackConnection
-	listening := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		listening <- err
-	}()
+	listening := make(chan error, len(listeners))
+	for _, listener := range listeners {
+		go func() {
+			err := server.Serve(listener)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			} else if err != nil {
+				err = fmt.Errorf("control API %s listener: %s", listener.Addr().Network(), github.SummarizeDiagnostic(err.Error()))
+			}
+			listening <- err
+		}()
+	}
 	return server, listening, nil
 }
 
