@@ -1147,6 +1147,56 @@ func TestReviewPauseLegacySameLineCommandPreservesCause(t *testing.T) {
 	}
 }
 
+func TestReviewPauseLegacyWaitCommandClauses(t *testing.T) {
+	const opening = "未发现代码缺陷。"
+	const blocker = "配额不足，3 项集成测试无法运行"
+	const cause = blocker + "。"
+	const evidence = "额度服务回执已记录。"
+	const appendix = "\n\n## B. 技术证据附录\n\n" + evidence
+	const command = "请回复 /resolve-unmerged。"
+	for _, tc := range []struct {
+		name, brief, summary, wantCore string
+		mismatch, wantEvidence         bool
+	}{
+		{"fullwidth semicolon", opening + blocker + "；" + command, cause + appendix, opening + cause, false, true},
+		{"ASCII semicolon", opening + blocker + "; " + command, cause + appendix, opening + blocker + ".", false, true},
+		{"immediate command", opening + blocker + "；/resolve-unmerged。", cause, opening + cause, false, false},
+		{"distinct sanitized summary", opening + command, opening + blocker + "；" + command + appendix,
+			opening + "\n\n" + cause, false, true},
+		{"duplicate summary", opening + command, opening + appendix, opening, false, true},
+		{"raw verdict in summary", opening + command, `{"decisionBrief":"raw-verdict"}` + appendix, opening, false, true},
+		{"unmatched brief", opening + command, cause + appendix, opening, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := wireVerdict(t, map[string]any{"decision": "WAIT", "decisionBrief": tc.brief, "summary": tc.summary})
+			prompt := reviewWaitPromptPrefix + safeAttentionReport(tc.brief)
+			if tc.mismatch {
+				prompt += "\n"
+			}
+			p := renderNeedsInput(t, report, prompt)
+			wire, fallback := renderCardWire(t, p), reviewFallbackWireText(t, p)
+			if got, want := reviewWireCore(t, wire), reviewWaitIntro+"\n\n"+tc.wantCore; got != want {
+				t.Errorf("wire core = %q, want %q", got, want)
+			}
+			if want := reviewWaitIntro + "\n" + tc.wantCore + "\n" + reviewWaitInstructions + "\n" + prLink; fallback != want {
+				t.Errorf("wire fallback = %q, want %q", fallback, want)
+			}
+			wantEvidenceCount := 0
+			if tc.wantEvidence {
+				wantEvidenceCount = 1
+			}
+			if strings.Count(wire, evidence) != wantEvidenceCount || strings.Count(wire, "collapsible_panel") != wantEvidenceCount {
+				t.Errorf("unexpected evidence in wire card: %s", wire)
+			}
+			if strings.Count(wire, opening) != 1 || strings.Count(wire, blocker) != strings.Count(tc.wantCore, blocker) ||
+				!strings.Contains(wire, reviewWaitInstructions) || strings.Contains(wire, "请回复") ||
+				strings.Contains(wire, "/resolve-unmerged") || strings.Contains(wire, "raw-verdict") {
+				t.Errorf("unexpected content in wire card: %s", wire)
+			}
+		})
+	}
+}
+
 func TestReviewPauseBoundedFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, fill string
