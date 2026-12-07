@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
@@ -27,18 +29,13 @@ func TestHardStopTerminatesRunnerRetainedBySIGTERM(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build daemon: %v\n%s", err, out)
 	}
-	meta, err := shim.Launch(ctx, binary, filepath.Join(root, "runtime"), shim.LaunchSpec{
+	meta, err := shimtest.Launch(t, ctx, binary, filepath.Join(root, "runtime"), shim.LaunchSpec{
 		ShimID: "disconnected-worker", TaskID: "orphaned-task", Role: "worker",
 		Kind: shim.KindDuplex, Path: "/bin/sleep", Args: []string{"30"}, Dir: root,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		_ = stopRunner(cleanup, meta)
-	})
 	old := startHardStopFixtureDaemon(t, ctx, fixture, binary)
 	if err := old.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
@@ -99,7 +96,9 @@ func startHardStopFixtureDaemon(t *testing.T, ctx context.Context, fixture smoke
 		select {
 		case <-child.done:
 		default:
-			_ = cmd.Process.Kill()
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("stop hard-stop fixture daemon: %v", err)
+			}
 			child.wait(t)
 		}
 	})

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 )
 
 func TestShimEntrypointRequiresDirectory(t *testing.T) {
@@ -35,7 +36,7 @@ func TestShimEntrypointRunsOneshotThroughBootstrap(t *testing.T) {
 	}
 
 	const payload = "review-result\n"
-	meta, err := shim.Launch(ctx, binary, filepath.Join(root, "runtime"), shim.LaunchSpec{
+	meta, err := shimtest.Launch(t, ctx, binary, filepath.Join(root, "runtime"), shim.LaunchSpec{
 		ShimID: "entrypoint-review", TaskID: "task-1", RunID: "1",
 		Role: "reviewer", Kind: shim.KindOneshot, Path: "/bin/cat",
 		Dir: root, Input: []byte(payload),
