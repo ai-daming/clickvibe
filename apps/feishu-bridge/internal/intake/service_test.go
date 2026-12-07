@@ -182,6 +182,8 @@ func (f *fakeStore) CompletePromotion(ctx context.Context, id string, b store.Bi
 	f.completeLog = append(f.completeLog, completeCall{ID: id, Binding: b, Items: items})
 	return nil
 }
+func (f *fakeStore) CloseIntakeCards(context.Context, string, string, string) error { return nil }
+
 func (f *fakeStore) RecoverPromotions(ctx context.Context) (int64, error) { return 0, nil }
 func (f *fakeStore) AddMessage(ctx context.Context, m store.Message) (bool, error) {
 	f.mu.Lock()

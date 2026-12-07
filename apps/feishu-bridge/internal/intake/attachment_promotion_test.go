@@ -1714,3 +1714,46 @@ func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateIssueReceiptBoundsUnicodeAndKeepsManualChunks(t *testing.T) {
+	e := newPromotionEnv(t)
+	ctx := t.Context()
+	e.addUserMessage("msg_2", "请新建 Issue：修复导出入口")
+	a := e.addAttachment(e.through, AttachmentKindFile, "manual.pdf", []byte("manual"))
+	display := strings.Repeat("手🙂", 2000)
+	if err := e.db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE attachments SET display_name=? WHERE id=?", display, a.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The production summary validator has a tighter title limit. Drive
+	// createIssue directly to verify its independent receipt size guard.
+	res := completeResult(e.through)
+	res.Draft.Title = "导出\n标题 " + strings.Repeat("测🙂", 100)
+	res.Draft.Goal = "提供导出。保证稳定！不应展示第三句。" + strings.Repeat("目🙂", 200)
+	e.svc.createIssue(ctx, &e.intake, res, e.through)
+	e.reloadIntake()
+	chunks := e.outboxTexts("notify:")
+	if e.intake.State != StatePromoted || len(e.gh.created) != 1 || len(chunks) != 2 {
+		t.Fatalf("state=%s creates=%d receipt chunks=%d", e.intake.State, len(e.gh.created), len(chunks))
+	}
+	var names strings.Builder
+	for _, chunk := range chunks {
+		lines := strings.Split(chunk, "\n")
+		if !feishu.FitsPlainOutgoingBudget(chunk) || len(lines) != 4 ||
+			lines[0] != "需求已建 Issue：https://github.com/1b-coach/mr-1b/issues/101" ||
+			!strings.HasPrefix(lines[1], "标题：导出 标题 ") || len([]rune(lines[1])) != 123 ||
+			lines[2] != "目标：提供导出。保证稳定！" {
+			t.Fatalf("invalid bounded receipt: %.400s", chunk)
+		}
+		_, name, ok := strings.Cut(lines[3], "：")
+		if !ok {
+			t.Fatal("manual attachment heading missing")
+		}
+		names.WriteString(name)
+	}
+	if names.String() != display {
+		t.Fatalf("receipt lost attachment name content: %d of %d runes", len([]rune(names.String())), len([]rune(display)))
+	}
+}

@@ -111,7 +111,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
 	if err != nil {
-		a.logger().Error("begin outbox failed", "key", item.Key)
+		if p.IntakeCard != nil && p.IntakeCard.Phase == "intake" && p.IntakeCard.Anchor == item.Key {
+			a.logger().Error("begin Intake card outbox failed", "key", item.Key,
+				"phase", "intake:anchor", "cause", store.RootReactionPersistenceCause(err))
+		} else {
+			a.logger().Error("begin outbox failed", "key", item.Key)
+		}
 		return
 	}
 	if !eligible {
@@ -355,6 +360,13 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			p.Text = fallback
 			return false
 		}
+		if card.Phase == "intake:close" {
+			var original store.OutboundPayload
+			if json.Unmarshal(anchor.Payload, &original) != nil || !original.IntakeCreateSkipped {
+				a.logger().Warn("remote Intake card closure unconfirmed",
+					"key", item.Key, "phase", card.Phase, "cause", "no eligible anchor delivery receipt")
+			}
+		}
 		complete("")
 		return true
 	}
@@ -483,8 +495,11 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// Feishu definitively processed and refused the write, so no
 		// uncertainty remains and the prior fallback rules apply unchanged.
 		// The typed cause carries the bounded status and Feishu code.
-		a.logger().Warn(phrases.rejected(),
-			"key", item.Key, "phase", card.Phase, "error", err)
+		warning := phrases.rejected()
+		if card.Phase == "intake:close" {
+			warning = "remote Intake card closure unconfirmed after PATCH rejection"
+		}
+		a.logger().Warn(warning, "key", item.Key, "phase", card.Phase, "error", err)
 		if cardPatchTextBearing(card, p) {
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and

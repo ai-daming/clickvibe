@@ -432,3 +432,130 @@ func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoricalIntakeCardSupersession(t *testing.T) {
+	e := newPromotionEnv(t)
+	e.svc.opts.Debounce = 0
+	ctx := t.Context()
+	e.addUserMessage("msg_1", "第一条需求")
+	anchor := intakeCardKey(e.intake.ID, "msg_1")
+	if err := e.svc.enqueueIntakeCard(ctx, &e.intake, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.CompleteOutbox(ctx, anchor, "om_old"); err != nil {
+		t.Fatal(err)
+	}
+	e.addUserMessage("msg_2", "补充需求")
+	e.ag.results = []Result{{Intent: IntentHold}}
+	e.svc.processIntake(ctx, e.intake)
+	rows, err := e.db.Messages(ctx, e.intake.ID)
+	if err != nil || len(unhandledUserRows(rows)) != 0 {
+		t.Fatalf("batch B left unhandled: %v, %v", rows, err)
+	}
+	final, err := e.db.OutboxItem(ctx, anchor+"/superseded")
+	if err != nil {
+		t.Fatalf("batch A has no durable closure: %v", err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(final.Payload, &payload); err != nil || payload.IntakeCard == nil ||
+		payload.IntakeCard.Anchor != anchor || !payload.IntakeCard.Finished || !payload.IntakeCard.CardOnly {
+		t.Fatalf("batch A closure = %s, %v", final.Payload, err)
+	}
+}
+
+type stoppedCardAgent struct {
+	fakeAgent
+	started chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (a *stoppedCardAgent) Intake(ctx context.Context, _ Request) (Result, error) {
+	if a.started == nil {
+		return Result{}, a.err
+	}
+	close(a.started)
+	select {
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case <-a.release:
+		return Result{Intent: IntentHold}, nil
+	}
+}
+
+func TestIntakeTerminalPathsRetireCurrentAndHistoricalCards(t *testing.T) {
+	for _, mode := range []string{"hold", "cancel", "failure", "graceful drain", "operation canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			ctx := t.Context()
+			current := "补充导出需求"
+			wantFinal := intakeCardKey(e.intake.ID, "msg_2") + "/hold"
+			switch mode {
+			case "cancel":
+				current = "取消"
+				e.ag.results = []Result{{Intent: IntentCancel, DecisionMessageID: "msg_2", DecisionSenderOpenID: attRequester}}
+				wantFinal = "notice:intake:" + e.intake.ID + ":reply:msg_2"
+			case "failure":
+				e.svc.opts.Agent = &stoppedCardAgent{err: errors.New("analysis unavailable")}
+				wantFinal = intakeAnalysisFailureKey(e.intake.ID, "msg_2")
+			default:
+				e.ag.results = []Result{{Intent: IntentHold}}
+			}
+			e.addUserMessage("msg_1", "导出需求")
+			e.addUserMessage("msg_2", current)
+			for _, through := range []string{"msg_1", "msg_2"} {
+				anchor := intakeCardKey(e.intake.ID, through)
+				if err := e.svc.enqueueIntakeCard(ctx, &e.intake, anchor, "",
+					store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.db.CompleteOutbox(ctx, anchor, "om_"+through); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "graceful drain" || mode == "operation canceled" {
+				agent := &stoppedCardAgent{started: make(chan struct{}), release: make(chan struct{})}
+				e.svc.opts.Agent = agent
+				drain, stopDrain := context.WithCancel(ctx)
+				defer stopDrain()
+				op, stopOp := context.WithCancel(ctx)
+				defer stopOp()
+				done := make(chan error, 1)
+				go func() { done <- e.svc.RunDrain(drain, op) }()
+				select {
+				case <-agent.started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("agent was never admitted")
+				}
+				stopDrain()
+				if mode == "operation canceled" {
+					stopOp()
+					wantFinal = intakeCardKey(e.intake.ID, "msg_2") + "/superseded"
+				} else {
+					close(agent.release)
+				}
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("runner did not settle after drain")
+				}
+			} else {
+				e.svc.processIntake(ctx, e.intake)
+			}
+			for _, key := range []string{intakeCardKey(e.intake.ID, "msg_1") + "/superseded", wantFinal} {
+				row, err := e.db.OutboxItem(ctx, key)
+				var p store.OutboundPayload
+				if err != nil || json.Unmarshal(row.Payload, &p) != nil || p.IntakeCard == nil || !p.IntakeCard.Finished {
+					t.Fatalf("final %s = %s, %v", key, row.Payload, err)
+				}
+			}
+			if mode == "failure" {
+				e.svc.processIntake(ctx, e.intake)
+				if _, err := e.db.OutboxItem(ctx, intakeCardKey(e.intake.ID, "msg_2")+"/superseded"); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("same-through retry added a redundant final: %v", err)
+				}
+			}
+		})
+	}
+}

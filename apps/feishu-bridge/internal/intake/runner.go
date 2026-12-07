@@ -168,7 +168,13 @@ const (
 func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// Recheck batch state on fetch: the intake may have changed while queued.
 	fresh, err := s.be.IntakeByID(ctx, in.ID)
-	if err != nil || fresh == nil || fresh.State != StateCollecting {
+	if err != nil || fresh == nil {
+		return
+	}
+	if fresh.State != StateCollecting {
+		if fresh.State != StatePromoting {
+			s.closeIntakeCards(ctx, fresh.ID, "", "本轮分析已结束。")
+		}
 		return
 	}
 	in = *fresh
@@ -179,8 +185,20 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	batch := unhandledUserRows(rows)
 	if len(batch) == 0 {
+		s.closeIntakeCards(ctx, in.ID, "", "本轮分析已结束。")
 		return
 	}
+	last := batch[len(batch)-1]
+	s.closeIntakeCards(ctx, in.ID, last.MessageID, "本轮分析已结束，点点会按最新消息继续处理。")
+	defer func() {
+		settleCtx, cancel := settleContext(ctx)
+		defer cancel()
+		text := "本轮分析已结束。"
+		if ctx.Err() != nil {
+			text = "本轮分析已中断。"
+		}
+		s.closeIntakeCards(settleCtx, in.ID, "", text)
+	}()
 	if s.replaySummaryFailure(ctx, &in, rows, batch) {
 		return
 	}
@@ -209,7 +227,6 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if s.replayScopeReply(ctx, &in, all, batch) {
 		return
 	}
-	last := batch[len(batch)-1]
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
 		return
 	}
@@ -332,7 +349,10 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		req.checkRepo = true
 	}
 	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
-	if veto && ctx.Err() == nil {
+	if ctx.Err() != nil {
+		return
+	}
+	if veto {
 		reply := "好的，先保留需求，暂不建单。你可以继续补充，准备好后再告诉我建单，我会请你核对范围。"
 		if aerr != nil {
 			cause := ghDiagnostic(aerr.Error())
@@ -522,6 +542,13 @@ func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, thro
 		case <-ticker.C:
 			publish(false)
 		}
+	}
+}
+
+func (s *Service) closeIntakeCards(ctx context.Context, id, keepThrough, text string) {
+	if err := s.be.CloseIntakeCards(ctx, id, keepThrough, text); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue abandoned Intake card closure", "intake", id,
+			"phase", "intake:close", "cause", store.RootReactionPersistenceCause(err))
 	}
 }
 
@@ -743,7 +770,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, PromotionReceipts("需求已建 Issue："+ref.URL, manual)) {
+	if !s.completePromotion(ctx, in, ref, through, PromotionReceipts(createdIssueReceiptHead(ref.URL, res.Draft), manual)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
