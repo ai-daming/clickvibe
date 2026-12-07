@@ -108,6 +108,7 @@ describe('maintenance issue creation', () => {
     expect(start(body)).toBeUndefined()
     expect(retry()).toBeUndefined()
     clear(true)
+    expect(store.getState().creation?.kind).toBe('sending')
     expect(fetch).toHaveBeenCalledTimes(1)
 
     initial.resolve(error(409, 'idempotency_key_pending'))
@@ -115,10 +116,11 @@ describe('maintenance issue creation', () => {
     expect(store.getState().creation).toMatchObject({
       kind: 'failure',
       retry: true,
-      reset: null,
-      guidance: expect.stringContaining('Check GitHub'),
+      reset: 'checked',
     })
     const next = retry()
+    clear(true)
+    expect(store.getState().creation?.kind).toBe('sending')
     expect(retry()).toBeUndefined()
     expect(start(body)).toBeUndefined()
     expect(fetch).toHaveBeenCalledTimes(2)
@@ -126,6 +128,74 @@ describe('maintenance issue creation', () => {
     replay.resolve(created())
     await next
     expect(store.getState().creation?.kind).toBe('success')
+  })
+
+  it('keeps repeated pending responses locked across reload until a confirmed local exit', async () => {
+    const { fetch, storage, start } = fixture()
+    const replacement = serializeRequest('owner/project', 'rules-audit', 'another/module', '', '') as string
+    fetch
+      .mockRejectedValueOnce(new TypeError('Connection lost'))
+      .mockImplementation(async () =>
+        error(409, 'idempotency_key_pending', `GitHub creation is pending\n token=fixture-secret ${'x'.repeat(300)}`),
+      )
+    await start(body)
+    await makeCreationStore(storage).retry()
+
+    const reopened = makeCreationStore(storage)
+    expect(reopened.store.getState().creation).toMatchObject({
+      kind: 'failure',
+      reset: 'checked',
+      retry: true,
+      uncertain: true,
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await reopened.retry()
+    const calls = fetch.mock.calls.map(wire)
+    expect(calls[0]).toEqual({
+      path: '/api/v1/maintenance/issues',
+      method: 'POST',
+      body,
+      key: expect.stringMatching(/^[A-Za-z0-9._:-]+$/),
+    })
+    expect(calls).toEqual([calls[0], calls[0], calls[0]])
+
+    const failure = reopened.store.getState().creation
+    if (failure?.kind !== 'failure') throw new Error('Expected pending failure')
+    expect(failure.diagnostic).toMatch(/^Create Maintenance Issue failed \(HTTP 409\)\. GitHub creation is pending/)
+    expect(failure.diagnostic.length).toBeLessThanOrEqual(280)
+    expect(failure.diagnostic).not.toMatch(/[\r\n]|fixture-secret/)
+    reopened.clear()
+    expect(reopened.store.getState().creation).toEqual(failure)
+    expect(reopened.start(replacement)).toBeUndefined()
+    expect(makeCreationStore(storage).store.getState().creation).toEqual(failure)
+
+    reopened.clear(true)
+    expect(reopened.store.getState().creation).toBeNull()
+    expect(makeCreationStore(storage).store.getState().creation).toBeNull()
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
+  it('offers a checked local exit for a pending record saved by an older console', () => {
+    const { fetch, storage } = fixture()
+    storage.setItem(
+      'clickvibe.maintenance.creation.v1',
+      JSON.stringify({
+        kind: 'failure',
+        body,
+        key: 'previous-creation',
+        diagnostic: 'Create Maintenance Issue failed (HTTP 409).',
+        guidance:
+          'Check GitHub for the issue. If the daemon is still processing the request, wait before retrying this same creation to consult the journal.',
+        retry: true,
+        reset: null,
+        uncertain: true,
+      }),
+    )
+    const reopened = makeCreationStore(storage)
+    expect(reopened.store.getState().creation).toMatchObject({ body, key: 'previous-creation', reset: 'checked' })
+    reopened.clear(true)
+    expect(makeCreationStore(storage).store.getState().creation).toBeNull()
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it.each([

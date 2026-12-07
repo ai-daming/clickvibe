@@ -19,9 +19,12 @@ If session storage is unavailable, the guard lasts for the current document and 
 Draft form fields and unsubmitted previews live only on the page.
 
 After a lost response, Retry same creation sends the original bytes and key so the daemon can consult its durable
-journal. A pending record may stay pending. A recorded GitHub failure stays failed when replayed. Check GitHub
-before starting any new creation after an uncertain outcome. The console cannot verify that check or recover a key
-lost through tab closure, cleared or unavailable storage, or use of another browser. The daemon journal persists
+journal. A pending record can represent an attempt that is still running or one that stopped before recording its
+result. For a persistent pending response, confirm the previous attempt has stopped and check its outcome on
+GitHub before starting a new preview. An absent issue does not establish that the attempt stopped. Starting a
+new preview clears the local record and requires a fresh contract preview before another creation. A recorded
+GitHub failure stays failed when replayed. The console cannot verify the outcome check or recover a key lost
+through tab closure, cleared or unavailable storage, or use of another browser. The daemon journal persists
 independently of browser state.
 
 ## Development
@@ -95,7 +98,9 @@ done
 - **Maintenance** runs the built console at 1280px and 390px. It verifies navigation, required inputs, the daemon-shaped
   catalog, the complete preview, and a simulated lost create response. It reloads the tab, recovers the original intent,
   and checks the receipt, scan warning and Tasks link. The local ledger asserts two preview POSTs and two create POSTs
-  with identical creation keys and bodies for one synthetic publication. The fixture converts a managed response to HTTP 502 at the app fetch boundary.
+  with identical creation keys and bodies for one synthetic publication. A second flow checks persistent pending
+  recovery at both widths, including reload, exact replay and a confirmed local exit with zero maintenance POSTs.
+  The app fetch boundary presents managed responses as HTTP 502 and HTTP 409.
   Run `"$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/maintenance.scenario.json --timeout 1m`
   from the repository root.
 

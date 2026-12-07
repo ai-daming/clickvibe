@@ -20,6 +20,7 @@ export const DRAFT = {
 }
 export const ISSUE_URL = `https://github.com/${REPO}/issues/3170`
 export const SCAN_WARNING = 'The discovery scan trigger is unavailable.'
+export const PENDING_SCOPE = 'src/persistent-pending'
 
 // Present the managed failure at the app fetch boundary so the QA runner
 // treats browser console and wire errors outside this assertion as failures.
@@ -30,7 +31,7 @@ export function installMaintenanceFailure() {
     if (input !== '/api/v1/maintenance/issues') return response
     // Finish the wire request before the harness can reload the document.
     const bytes = await response.arrayBuffer()
-    const status = response.headers.get('X-QA-Managed-Status') === '502' ? 502 : response.status
+    const status = Number(response.headers.get('X-QA-Managed-Status')) || response.status
     return new Response(bytes, { status, headers: response.headers })
   }
 }
@@ -38,6 +39,7 @@ export function installMaintenanceFailure() {
 export function createMaintenanceFixture(metadata, sendJSON) {
   const requests = []
   let reservation
+  let pendingReservation
   let publications = 0
   return async (req, res, url) => {
     const path = url.pathname
@@ -55,7 +57,18 @@ export function createMaintenanceFixture(metadata, sendJSON) {
     } else if (path === '/api/v1/maintenance/playbooks/preview' && req.method === 'POST') {
       sendJSON(res, 200, DRAFT)
     } else if (path === '/api/v1/maintenance/issues' && req.method === 'POST' && key) {
-      if (!reservation) {
+      const pending = JSON.parse(body).target_scope === PENDING_SCOPE
+      if (pending && (!pendingReservation || (pendingReservation.key === key && pendingReservation.body === body))) {
+        pendingReservation ??= { key, body }
+        // Leave the reservation pending across requests and browser reloads.
+        res.setHeader('X-QA-Managed-Status', '409')
+        sendJSON(res, 200, {
+          error: {
+            code: 'idempotency_key_pending',
+            message: 'GitHub issue creation is in progress or its outcome is unconfirmed.\n token=fixture-secret',
+          },
+        })
+      } else if (!pending && !reservation) {
         reservation = { key, body }
         publications += 1
         // Simulate an ambiguous proxy response after the journal has confirmed creation.
@@ -63,7 +76,7 @@ export function createMaintenanceFixture(metadata, sendJSON) {
         sendJSON(res, 200, {
           error: { code: 'proxy_failure', message: 'Upstream response lost\n token=fixture-secret' },
         })
-      } else if (reservation.key === key && reservation.body === body) {
+      } else if (!pending && reservation?.key === key && reservation.body === body) {
         res.setHeader('Idempotent-Replay', 'true')
         sendJSON(res, 201, { issue_number: 3170, issue_url: ISSUE_URL, title: DRAFT.title, scan_warning: SCAN_WARNING })
       } else {

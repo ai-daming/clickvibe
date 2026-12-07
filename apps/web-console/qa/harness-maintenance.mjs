@@ -1,5 +1,5 @@
 import { FIXTURE_PASSWORD, FIXTURE_USERNAME } from './auth-helpers.mjs'
-import { DRAFT, ISSUE_URL, PLAYBOOKS, REPO, SCAN_WARNING } from './maintenance-fixture.mjs'
+import { DRAFT, ISSUE_URL, PENDING_SCOPE, PLAYBOOKS, REPO, SCAN_WARNING } from './maintenance-fixture.mjs'
 
 const frame = document.querySelector('#console')
 const result = document.querySelector('#result')
@@ -56,6 +56,116 @@ async function navigate() {
   link.click()
   await waitFor(() => main()?.querySelector('h1')?.textContent === 'Maintenance Playbooks', 'maintenance heading')
   assert(link.getAttribute('aria-current') === 'page', 'Maintenance navigation marks current page')
+}
+
+async function reloadConsole() {
+  const previousDocument = doc()
+  frame.contentWindow.location.reload()
+  await waitFor(() => doc() && doc() !== previousDocument, 'a new document after reload')
+}
+
+function assertPendingView() {
+  const diagnostic = main().querySelector('[role="alert"]').textContent
+  const confirmation = main().querySelector('input[type="checkbox"]')
+  const exit = button('Start a new preview')
+  assert(
+    diagnostic.startsWith('Create Maintenance Issue failed (HTTP 409). GitHub issue creation is in progress') &&
+      diagnostic.length <= 280 &&
+      !/[\r\n]|fixture-secret/.test(diagnostic),
+    'Pending diagnostic names the phase and includes a bounded, redacted, single-line cause',
+  )
+  assert(
+    main().textContent.includes('may still be running') &&
+      main().querySelector(`a[href="https://github.com/${REPO}/issues"]`)?.textContent.includes('Check GitHub') &&
+      confirmation?.labels[0]?.textContent.includes('confirmed the previous attempt stopped and checked its outcome') &&
+      doc()
+        .getElementById(confirmation.getAttribute('aria-describedby'))
+        ?.textContent.includes('An absent issue does not'),
+    'Pending exit explains that the attempt may still run and requires confirming it stopped and checking GitHub',
+  )
+  assert(
+    !confirmation.checked && exit.disabled && exit.getBoundingClientRect().height >= 40,
+    'Local exit is visible but disabled until confirmed',
+  )
+  assert(
+    !button('Preview Contract') && !button('Create Maintenance Issue'),
+    'Pending lock hides new preview and create',
+  )
+  assertFits()
+  return { confirmation, exit }
+}
+
+async function runPendingRecovery(priorPosts) {
+  frame.width = '1280'
+  await waitFor(() => frame.contentWindow.innerWidth === 1280, '1280px viewport')
+  button('Start a new preview').click()
+  const pendingScope = await waitFor(() => main()?.querySelector('input[required]'), 'fresh creation form')
+  const [repo, preset] = main().querySelectorAll('select')
+  fill(repo, REPO)
+  fill(preset, 'prune-code')
+  fill(pendingScope, PENDING_SCOPE)
+  button('Preview Contract').click()
+  const create = await waitFor(() => button('Create Maintenance Issue'), 'creation after fresh preview')
+  create.click()
+  const retry = await waitFor(() => button('Retry same creation'), 'first pending response')
+  assertPendingView()
+  mark('pending-desktop', 'Persistent pending offers guarded recovery at 1280px')
+
+  retry.click()
+  await waitFor(() => button('Retry same creation') && button('Retry same creation') !== retry, 'repeated pending')
+  frame.width = '390'
+  await waitFor(() => frame.contentWindow.innerWidth === 390, '390px viewport')
+  await reloadConsole()
+  const reopenedRetry = await waitFor(() => button('Retry same creation'), 'persisted pending after reload')
+  assertPendingView()
+  const maintenancePosts = async () => (await ledger()).requests.filter(({ method }) => method === 'POST')
+  assert((await maintenancePosts()).length === priorPosts + 3, 'Pending and reload sent only manual POSTs')
+  mark('pending-mobile', 'Pending survives reload and offers guarded recovery at 390px')
+
+  reopenedRetry.click()
+  await waitFor(
+    () => button('Retry same creation') && button('Retry same creation') !== reopenedRetry,
+    'pending after explicit mobile retry',
+  )
+  const { confirmation, exit } = assertPendingView()
+  const beforeExit = await maintenancePosts()
+  const [preview, first, replay, reopenedReplay] = beforeExit.slice(priorPosts)
+  assert(
+    beforeExit.length === priorPosts + 4 &&
+      preview.path === '/api/v1/maintenance/playbooks/preview' &&
+      first.path === '/api/v1/maintenance/issues' &&
+      first.body === preview.body &&
+      JSON.parse(first.body).target_scope === PENDING_SCOPE &&
+      first.key &&
+      [replay, reopenedReplay].every(
+        ({ path, body, key }) => path === first.path && body === first.body && key === first.key,
+      ) &&
+      [preview, first, replay, reopenedReplay].every(
+        ({ sessionValid, authorizationPresent }) => sessionValid && !authorizationPresent,
+      ),
+    'Pending creation and both manual retries used the exact original authenticated request',
+  )
+  mark('pending-wire', 'Two manual pending retries used the exact original body and key')
+
+  exit.click()
+  assert(button('Retry same creation'), 'Unconfirmed exit keeps the pending lock')
+  confirmation.click()
+  await waitFor(() => !exit.disabled, 'confirmed local exit')
+  exit.click()
+  await waitFor(() => button('Preview Contract'), 'preview form after confirmed local exit')
+  assert(!button('Create Maintenance Issue') && !main().querySelector('pre'), 'Local exit requires a fresh preview')
+  await reloadConsole()
+  await waitFor(() => button('Preview Contract'), 'preview form remains unlocked after reload')
+  assert(
+    !button('Retry same creation') && !button('Create Maintenance Issue'),
+    'Cleared lock stays cleared after reload',
+  )
+  assertFits()
+  assert(
+    (await maintenancePosts()).length === beforeExit.length && (await ledger()).publications === 1,
+    'Local exit and reload sent zero maintenance POSTs and made no additional synthetic publication',
+  )
+  mark('pending-exit', 'Confirmed local exit sent zero maintenance POSTs and requires a fresh preview')
 }
 
 async function run() {
@@ -137,9 +247,7 @@ async function run() {
     'Creation POST was not retried automatically',
   )
 
-  const previousDocument = doc()
-  frame.contentWindow.location.reload()
-  await waitFor(() => doc() && doc() !== previousDocument, 'a new document after reload')
+  await reloadConsole()
   const retry = await waitFor(() => button('Retry same creation'), 'recovery after reload')
   assert(
     !button('Create Maintenance Issue') || button('Create Maintenance Issue').disabled,
@@ -199,6 +307,7 @@ async function run() {
   await navigate()
   assertFits()
   mark('mobile', 'Mobile navigation, layout, receipt, warning and Tasks link verified')
+  await runPendingRecovery(writes.length)
 }
 
 document.querySelector('#run').addEventListener('click', (event) => {

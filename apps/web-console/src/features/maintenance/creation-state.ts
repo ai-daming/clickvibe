@@ -52,6 +52,10 @@ function recover(storage?: StorageAccess): Creation | null {
       }
     }
     if (saved.kind === 'failure' && typeof saved.diagnostic === 'string' && typeof saved.guidance === 'string') {
+      // Older tabs recorded this response using only its recovery guidance.
+      if (saved.reset === null && saved.retry && saved.uncertain && saved.guidance === legacyPendingGuidance) {
+        return { ...saved, ...intent, ...pendingRecovery }
+      }
       return { ...saved, ...intent }
     }
     if (
@@ -68,6 +72,15 @@ function recover(storage?: StorageAccess): Creation | null {
 
 const recoveryGuidance =
   'Retry this same creation to consult the daemon journal. Check GitHub before attempting any new creation.'
+const legacyPendingGuidance =
+  'Check GitHub for the issue. If the daemon is still processing the request, wait before retrying this same creation to consult the journal.'
+const pendingRecovery = {
+  guidance:
+    'The daemon reports a pending reservation. The previous attempt may still be running or may have stopped before recording its result. Wait if it is still running. Retry this same creation to consult the journal.',
+  retry: true,
+  reset: 'checked',
+  uncertain: true,
+} as const
 
 function recoveryFor(failure: ApiFailure, previouslyUncertain: boolean): Omit<Problem, 'kind' | 'diagnostic'> {
   const code = 'code' in failure ? failure.code : undefined
@@ -96,10 +109,7 @@ function recoveryFor(failure: ApiFailure, previouslyUncertain: boolean): Omit<Pr
     )
   }
   if (status === 409 && code === 'idempotency_key_pending') {
-    return retry(
-      'Check GitHub for the issue. If the daemon is still processing the request, wait before retrying this same creation to consult the journal.',
-      true,
-    )
+    return pendingRecovery
   }
   if (status === 409 && code === 'discovery_repo_disabled') {
     return retry(

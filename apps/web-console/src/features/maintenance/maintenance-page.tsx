@@ -14,6 +14,33 @@ const panel = 'min-w-0 space-y-3 rounded-lg border bg-card p-4'
 const field = 'w-full min-w-0 min-h-10 rounded-md border bg-background px-3 text-sm'
 const label = 'grid min-w-0 gap-1.5 text-sm font-medium'
 
+function PendingCreationExit({ onExit }: { onExit: () => void }) {
+  const [confirmed, setConfirmed] = useState(false)
+
+  return (
+    <div className="space-y-2 border-t pt-3 text-sm">
+      <p id="maintenance-pending-exit">
+        Before starting a new preview, confirm the previous attempt has stopped and check its outcome on GitHub. An
+        absent issue does not establish that the attempt has stopped. Starting a new preview clears this tab’s saved
+        request.
+      </p>
+      <label className="flex min-h-10 items-center gap-2">
+        <input
+          type="checkbox"
+          className="size-4 shrink-0"
+          aria-describedby="maintenance-pending-exit"
+          checked={confirmed}
+          onChange={(event) => setConfirmed(event.target.checked)}
+        />
+        I confirmed the previous attempt stopped and checked its outcome on GitHub.
+      </label>
+      <Button variant="outline" className="min-h-10" disabled={!confirmed} onClick={onExit}>
+        Start a new preview
+      </Button>
+    </div>
+  )
+}
+
 export function MaintenancePage() {
   const sessionId = useSessionStore((state) => state.sessionId)
   return <MaintenanceForm key={sessionId} sessionId={sessionId} />
@@ -195,7 +222,7 @@ function MaintenanceForm({ sessionId }: { sessionId: number }) {
                     >
                       Check GitHub issues
                     </a>
-                    {creation.reset === 'checked' && (
+                    {creation.reset === 'checked' && !creation.retry && (
                       <Button variant="outline" onClick={() => newPreview(true)}>
                         I checked GitHub. Start a new preview
                       </Button>
@@ -208,6 +235,9 @@ function MaintenanceForm({ sessionId }: { sessionId: number }) {
                   </Button>
                 )}
               </div>
+              {creation.reset === 'checked' && creation.retry && (
+                <PendingCreationExit onExit={() => newPreview(true)} />
+              )}
             </>
           )}
         </section>
