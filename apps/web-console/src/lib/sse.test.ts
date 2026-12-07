@@ -96,7 +96,6 @@ function startStream(
 ): { harness: Harness; handle: ReturnType<typeof connectEventStream> } {
   const harness: Harness = { events: [], resyncs: [], statuses: [], unauthorized: [], lastEventId: '', delays: [] }
   const handle = connectEventStream({
-    token: () => 'qa-token-123456',
     lastEventId: () => harness.lastEventId,
     setLastEventId: (id) => {
       harness.lastEventId = id
@@ -259,7 +258,10 @@ describe('connectEventStream', () => {
     const first = calls[0] as FetchCall
     expect(first.path).toBe('/api/v1/events/stream')
     expect(first.init.method).toBe('GET')
-    expect(header(first.init, 'Authorization')).toBe('Bearer qa-token-123456')
+    // Cookie transport: same-origin credentials, never a Bearer header.
+    expect(first.init.credentials).toBe('same-origin')
+    expect(header(first.init, 'Authorization')).toBeNull()
+    expect(header(first.init, 'Accept')).toBe('text/event-stream')
     // No resume cursor on the first connect.
     expect(header(first.init, 'Last-Event-ID')).toBeNull()
   })

@@ -29,9 +29,8 @@ export function NodeToolbar() {
 }
 
 function SessionToolbar({ sessionId }: { sessionId: number }) {
-  const token = useSessionStore((state) => state.token)
   const recovery = useSessionStore((state) => state.resync)
-  const session = { sessionId, token }
+  const session = { sessionId }
   const { data } = useNodeInfo()
   const knownCapacity = useKnownCapacity(session, data)
   const cache = useQueryClient()
@@ -40,17 +39,17 @@ function SessionToolbar({ sessionId }: { sessionId: number }) {
   const [stopping, setStopping] = useState(false)
   const cancel = useRef<HTMLButtonElement>(null)
   const more = useRef<HTMLButtonElement>(null)
-  const { busy, start } = useControlMutation(session, ['node-controls'], async (token, action: Action) => {
+  const { busy, start } = useControlMutation(session, ['node-controls'], async (action: Action) => {
     switch (action) {
       case 'stage':
       case 'task':
-        return drainNode({ token }, action)
+        return drainNode({}, action)
       case 'undrain':
-        return undrainNode({ token })
+        return undrainNode({})
       case 'scan':
-        return scanNode({ token })
+        return scanNode({})
       case 'shutdown':
-        return hardStopNode({ token })
+        return hardStopNode({})
     }
   })
 
@@ -90,7 +89,7 @@ function SessionToolbar({ sessionId }: { sessionId: number }) {
       })
     } catch (cause) {
       if (!isCurrentSession(session)) return
-      const failure = asApiFailure(cause, token ?? '')
+      const failure = asApiFailure(cause)
       const uncertain = isUncertainWrite(failure)
       if (uncertain && (action === 'stage' || action === 'task' || action === 'undrain')) {
         void refreshNodeInfo(cache, session)

@@ -23,6 +23,8 @@ import (
 
 const (
 	webSessionCookie = "clickvibe_session"
+	sessionRefHeader = "ClickVibe-Session-Ref"
+	sessionRefDomain = "clickvibe/daemon/web-session-ref/v1"
 	sessionBytes     = 32
 	maxAuthBody      = 4096
 )
@@ -62,6 +64,13 @@ func newWebToken() (string, [32]byte, error) {
 		return "", [32]byte{}, err
 	}
 	return base64.RawURLEncoding.EncodeToString(raw[:]), sha256.Sum256(raw[:]), nil
+}
+
+// setSessionRef projects the token digest into a separate domain for local
+// session equality. Cookie renewal keeps the digest and the reference stable.
+func setSessionRef(w http.ResponseWriter, digest [32]byte) {
+	ref := sha256.Sum256(append([]byte(sessionRefDomain), digest[:]...))
+	w.Header().Set(sessionRefHeader, base64.RawURLEncoding.EncodeToString(ref[:16]))
 }
 
 func (s *server) lookupSession(r *http.Request, now time.Time) (requestSession, error) {
@@ -295,6 +304,7 @@ func (s *server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case err == nil:
+		setSessionRef(w, session.digest)
 		user := publicUser(session.data.User)
 		status.Authenticated, status.User = true, &user
 	case !errors.Is(err, store.ErrNotFound):
@@ -353,6 +363,7 @@ func (s *server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeAuthInternal(w)
 		return
 	}
+	setSessionRef(w, digest)
 	setSessionCookie(w, r, value, session.ExpiresAt, now)
 	writeJSON(w, http.StatusCreated, publicUser(session.User))
 }
@@ -420,6 +431,7 @@ func (s *server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result = loginSucceeded
+	setSessionRef(w, digest)
 	setSessionCookie(w, r, value, session.ExpiresAt, now)
 	writeJSON(w, http.StatusOK, publicUser(session.User))
 }

@@ -16,14 +16,20 @@ const VALID = {
 }
 
 describe('fetchNodeInfo', () => {
-  it('returns the verified snapshot', async () => {
-    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify(VALID), { status: 200 })
-    await expect(fetchNodeInfo('tok', fetchImpl)).resolves.toMatchObject({ node_id: 'qa-node' })
+  it('returns the verified snapshot over the same-origin cookie transport', async () => {
+    let capturedInit: RequestInit | undefined
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      capturedInit = init
+      return new Response(JSON.stringify(VALID), { status: 200 })
+    }
+    await expect(fetchNodeInfo(fetchImpl)).resolves.toMatchObject({ node_id: 'qa-node' })
+    expect(capturedInit).toMatchObject({ credentials: 'same-origin' })
+    expect(new Headers(capturedInit?.headers).get('Authorization')).toBeNull()
   })
 
   it('fails with an explicit diagnostic when the shape is violated', async () => {
     const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({ ...VALID, slots: {} }), { status: 200 })
-    const failure = (await fetchNodeInfo('tok', fetchImpl).catch((error: unknown) => error)) as {
+    const failure = (await fetchNodeInfo(fetchImpl).catch((error: unknown) => error)) as {
       kind: string
       message: string
     }

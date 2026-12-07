@@ -6,12 +6,25 @@ import { type ApiFailure, knownStatusBodyFailure, networkFailure, parseDaemonErr
  * Invariants:
  * - Only absolute-path URLs (`/api/v1/...`) are sent: the same bundle works
  *   behind 127.0.0.1:7857 and any reverse-proxied domain.
- * - The token travels exclusively in the `Authorization: Bearer` header —
- *   never in the URL, never in a query string, never via EventSource.
+ * - Transport is the browser session cookie: every request goes out with
+ *   `credentials: 'same-origin'` and carries no `Authorization` header, no
+ *   token in the URL or query string, and never an `EventSource`.
+ * - The optional `secrets` list is used to redact diagnostics.
  */
 
 export const NODE_INFO_PATH = '/api/v1/node/info'
 export const EVENTS_STREAM_PATH = '/api/v1/events/stream'
+
+export const SESSION_REF_HEADER = 'ClickVibe-Session-Ref'
+
+export function isSessionRef(value: string): boolean {
+  return /^[A-Za-z0-9_-]{22}$/.test(value)
+}
+
+function sessionRefHeader(headers: Headers): string | null {
+  const raw = headers.get(SESSION_REF_HEADER)
+  return raw !== null && isSessionRef(raw) ? raw : null
+}
 
 /**
  * One sensible overall budget for a node-info GET: response headers and body
@@ -21,24 +34,38 @@ export const EVENTS_STREAM_PATH = '/api/v1/events/stream'
 export const NODE_INFO_TIMEOUT_MS = 10_000
 
 export interface JsonGetOptions {
-  token: string
   path: string
   fetchImpl?: typeof fetch | undefined
   signal?: AbortSignal | undefined
+  /** Credential material to redact from surfaced diagnostics. */
+  secrets?: readonly string[] | undefined
 }
 
 interface JsonWriteOptions extends JsonGetOptions {
   method: 'POST' | 'PUT'
   body?: unknown
   ifMatch?: string
+  noContent?: boolean
+  /** Exact protocol codes that distinguish a rejected write from an expired session. */
+  unauthorizedCodes?: readonly string[]
 }
 
-type JsonRequestOptions = (JsonGetOptions & { method?: 'GET'; body?: never; ifMatch?: never }) | JsonWriteOptions
+type JsonRequestOptions =
+  | (JsonGetOptions & {
+      method?: 'GET'
+      body?: never
+      ifMatch?: never
+      noContent?: never
+      unauthorizedCodes?: never
+    })
+  | JsonWriteOptions
 
 interface JsonResponse<T> {
   data: T
   etag: string | null
   status: number
+  /** Non-authorizing session reference from the response. */
+  sessionRef: string | null
 }
 
 /**
@@ -126,13 +153,15 @@ function idempotencyKey(): string {
 }
 
 async function requestJson<T>({
-  token,
   path,
   fetchImpl = fetch,
   signal,
+  secrets,
   method = 'GET',
   body: payload,
   ifMatch,
+  noContent,
+  unauthorizedCodes,
 }: JsonRequestOptions): Promise<JsonResponse<T>> {
   // An already-aborted caller must not reach the network at all.
   if (signal?.aborted) throw signal.reason
@@ -143,7 +172,7 @@ async function requestJson<T>({
     try {
       // The race reaps injected fetches that ignore abort signals, so even a
       // hung implementation cannot stall past the single overall deadline.
-      const headers = authorizationHeaders(token)
+      const headers = daemonAcceptHeaders()
       const body = payload === undefined ? undefined : JSON.stringify(payload)
       if (method !== 'GET') {
         headers['Idempotency-Key'] = idempotencyKey()
@@ -155,7 +184,9 @@ async function requestJson<T>({
         headers,
         ...(body === undefined ? {} : { body }),
         signal: deadline.signal,
-        credentials: 'omit',
+        // Cookie-authenticated transport: the session cookie rides only on
+        // same-origin requests; cross-site sends stay credential-free.
+        credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
       })
@@ -172,15 +203,32 @@ async function requestJson<T>({
       }
       if (signal?.aborted) throw cause
       if (deadline.timedOut) throw requestTimeoutFailure()
-      throw networkFailure(cause, token)
+      throw networkFailure(cause, secrets)
     }
 
-    const bodyText = await readBody(response, token, deadline, signal)
+    if (noContent && response.status === 204) {
+      return {
+        data: undefined as T,
+        etag: response.headers.get('ETag'),
+        status: response.status,
+        sessionRef: sessionRefHeader(response.headers),
+      }
+    }
+    const bodyText = await readBody(response, secrets, deadline, signal)
     if (!response.ok) {
-      throw parseDaemonError(response.status, bodyText, token)
+      const failure = parseDaemonError(response.status, bodyText, secrets)
+      if (failure.kind === 'unauthorized' && unauthorizedCodes !== undefined) {
+        throw { ...failure, code: exactDaemonCode(bodyText, unauthorizedCodes) } satisfies ApiFailure
+      }
+      throw withRetryAfter(failure, response)
     }
     try {
-      return { data: JSON.parse(bodyText) as T, etag: response.headers.get('ETag'), status: response.status }
+      return {
+        data: JSON.parse(bodyText) as T,
+        etag: response.headers.get('ETag'),
+        status: response.status,
+        sessionRef: sessionRefHeader(response.headers),
+      }
     } catch {
       throw {
         kind: 'malformed',
@@ -194,13 +242,22 @@ async function requestJson<T>({
   }
 }
 
+function exactDaemonCode(body: string, recognized: readonly string[]): string {
+  try {
+    const envelope = JSON.parse(body) as { error?: { code?: unknown } } | null
+    return recognized.find((code) => code === envelope?.error?.code) ?? ''
+  } catch {
+    return ''
+  }
+}
+
 function requestTimeoutFailure(): ApiFailure {
   return { kind: 'network', cause: `timed out after ${NODE_INFO_TIMEOUT_MS / 1000}s (request deadline)` }
 }
 
 async function readBody(
   response: Response,
-  token: string,
+  secrets: readonly string[] | undefined,
   deadline: RequestDeadline,
   signal: AbortSignal | undefined,
 ): Promise<string> {
@@ -208,16 +265,29 @@ async function readBody(
     return await raceWithDeadline(response.text(), deadline)
   } catch (cause: unknown) {
     if (signal?.aborted) throw cause
-    if (!response.ok) throw knownStatusBodyFailure(response.status, cause, token)
+    if (!response.ok) throw withRetryAfter(knownStatusBodyFailure(response.status, cause, secrets), response)
     if (deadline.timedOut) throw requestTimeoutFailure()
-    throw networkFailure(cause, token)
+    throw networkFailure(cause, secrets)
   }
 }
 
-/** Authorization headers for both JSON and SSE requests. */
-export function authorizationHeaders(token: string): Record<string, string> {
+/** Accept headers for JSON requests; SSE overrides with its own media type. */
+export function daemonAcceptHeaders(): Record<string, string> {
   return {
-    Authorization: `Bearer ${token}`,
     Accept: 'application/json, text/event-stream;q=0.9, */*;q=0.5',
   }
+}
+
+/** The daemon contract specifies Retry-After as positive delta seconds. */
+function retryAfterSeconds(response: Response): number | undefined {
+  const raw = response.headers.get('Retry-After')
+  if (response.status !== 429 || raw === null || !/^\d+$/.test(raw)) return undefined
+  const seconds = Number(raw)
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined
+}
+
+/** Surface the auth API's rate-limit wait on any failure carrying the header. */
+function withRetryAfter(failure: ApiFailure, response: Response): ApiFailure {
+  const seconds = retryAfterSeconds(response)
+  return seconds === undefined ? failure : { ...failure, retryAfterSeconds: seconds }
 }

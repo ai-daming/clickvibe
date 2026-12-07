@@ -1,7 +1,7 @@
+import { authStatus, FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession } from './auth-helpers.mjs'
+
 const $ = (id) => document.getElementById(id)
 const FRAME_390 = $('frame-390')
-const TOKEN = 'fixture-valid-token'
-const TOKEN_KEY = 'clickvibe.console.token'
 
 function mark(id, ok, text) {
   const el = $(id)
@@ -100,8 +100,8 @@ function shellLayoutReport(frame, mobile) {
       tabs && W.getComputedStyle(tabs).position === 'fixed' && tabs.getBoundingClientRect().bottom === W.innerHeight,
       'fixed bottom navigation',
     )
-    const logout = q(frame, '[data-testid="logout-mobile"]')?.getBoundingClientRect()
-    push(logout && logout.width >= 40 && logout.height >= 40, 'sign-out hit target at least 40px')
+    const account = q(frame, '[data-testid="account-menu-mobile"]')?.getBoundingClientRect()
+    push(account && account.width >= 40 && account.height >= 40, 'account menu hit target at least 40px')
     const tabLinks = [...(tabs ? tabs.querySelectorAll('a') : [])]
     push(tabLinks.length === 4, `4 bottom tabs (${tabLinks.length})`)
     let tabSizesValid = true
@@ -147,6 +147,10 @@ async function runShellLayoutChecks() {
     }
     await waitFor(
       () => q($('frame-360'), '[data-testid="bottom-tabs"]') && q($('frame-desk'), '[data-testid="sidebar-nav"]'),
+      Boolean,
+    )
+    await waitFor(
+      () => q($('frame-desk'), '[data-testid="header-node-status"]')?.textContent.includes('qa-node'),
       Boolean,
     )
     const mobile390 = shellLayoutReport(FRAME_390, true)
@@ -248,64 +252,14 @@ async function runBrandChecks() {
   }
 }
 
-// --- Auth + stream + route flows (390 frame) ------------------------------
-// The event stream is served as an in-page fixture (a real ReadableStream
-// parsed by the app's real SSE client): cancelling an open network stream
-// always records net::ERR_ABORTED in the QA report, and logout/reload flows
-// must tear the stream down mid-flight. Node-info requests stay REAL network
-// calls so exact GET/Bearer behavior is verified server-side via /qa/requests.
-const streamWrapperRecord = []
-
-function installStreamWrapper() {
-  const W = win(FRAME_390)
-  const originalFetch = W.fetch.bind(W)
-  const wrapped = (input, init) => {
-    const url = new URL(String(input), W.location.origin)
-    if (url.pathname !== '/api/v1/events/stream') return originalFetch(input, init)
-    const headers = new Headers((init && init.headers) || undefined)
-    streamWrapperRecord.push({
-      method: (init && init.method) || 'GET',
-      path: url.pathname + url.search,
-      authorization: headers.get('Authorization'),
-    })
-    const encoder = new W.TextEncoder()
-    let counter = 0
-    const body = new W.ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode('retry: 3000\n\n'))
-        const pushEvent = () => {
-          counter += 1
-          controller.enqueue(
-            encoder.encode(`id: ${counter}\nevent: task.updated\ndata: {"task_id":"qa-${counter}"}\n\n`),
-          )
-        }
-        pushEvent()
-        pushEvent()
-        const keepAlive = W.setInterval(() => {
-          try {
-            controller.enqueue(encoder.encode(': keep-alive\n\n'))
-          } catch {
-            W.clearInterval(keepAlive)
-          }
-        }, 500)
-        W.__qaStreamKeepAlive = keepAlive
-      },
-      cancel() {
-        if (W.__qaStreamKeepAlive) W.clearInterval(W.__qaStreamKeepAlive)
-      },
-    })
-    return Promise.resolve(new W.Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
-  }
-  W.fetch = wrapped
-}
-
 async function flowLogin() {
   try {
-    await waitFor(() => q(FRAME_390, '[data-testid="token-input"]'), Boolean)
-    typeInto(FRAME_390, '[data-testid="token-input"]', TOKEN)
+    await waitFor(() => q(FRAME_390, '[data-testid="auth-password"]'), Boolean)
+    typeInto(FRAME_390, '[data-testid="auth-username"]', FIXTURE_USERNAME)
+    typeInto(FRAME_390, '[data-testid="auth-password"]', FIXTURE_PASSWORD)
     clickIn(FRAME_390, '[data-testid="sign-in"]')
-    await waitFor(() => q(FRAME_390, '[data-testid="logout-mobile"]'), Boolean)
-    if (win(FRAME_390).localStorage.getItem(TOKEN_KEY) !== TOKEN) throw new Error('Verified session was not stored')
+    await waitFor(() => q(FRAME_390, '[data-testid="account-menu-mobile"]'), Boolean)
+    if (!(await authStatus()).authenticated) throw new Error('Session was not authenticated')
     mark('auth-status', true, 'logged in')
     // Kick off the shell assertions that depend on the session being ready.
     void flowNodeStatus()
@@ -360,21 +314,14 @@ async function flowRequests() {
     const problems = []
     for (const entry of realRequests) {
       if (entry.method !== 'GET') problems.push('non-GET ' + entry.method + ' ' + entry.path)
-      if (entry.authorization !== 'Bearer ' + TOKEN) problems.push('bad authorization on ' + entry.path)
+      if (!hasSession(entry)) problems.push('missing cookie authentication on ' + entry.path)
       if (!required.includes(entry.path) && entry.path !== '/api/v1/events/stream')
         problems.push('unexpected API path ' + entry.path)
     }
     for (const path of required) {
       if (!realRequests.some((entry) => entry.path === path)) problems.push('missing authenticated GET ' + path)
     }
-    // The stream travels through the in-page fixture; assert its exact
-    // request shape as observed by the wrapper.
-    if (streamWrapperRecord.length < 1) problems.push('stream was not requested')
-    for (const entry of streamWrapperRecord) {
-      if (entry.method !== 'GET') problems.push('stream non-GET ' + entry.method)
-      if (entry.path !== '/api/v1/events/stream') problems.push('stream path ' + entry.path)
-      if (entry.authorization !== 'Bearer ' + TOKEN) problems.push('stream bad authorization')
-    }
+    if (!realRequests.some((entry) => entry.path === '/api/v1/events/stream')) problems.push('stream was not requested')
     mark(
       'requests-status',
       problems.length === 0,
@@ -401,6 +348,7 @@ async function assertRoute(route) {
     () =>
       win(FRAME_390).location.pathname === '/' + route &&
       q(FRAME_390, selector)?.textContent === expected.heading &&
+      q(FRAME_390, '[data-testid="stream-status"][data-state="live"]') &&
       q(FRAME_390, '[data-testid="' + expected.ready + '"]') &&
       q(FRAME_390, 'nav[data-testid="bottom-tabs"] a[aria-current="page"]')?.pathname === '/' + route,
     Boolean,
@@ -453,12 +401,9 @@ async function flowReload() {
     const after = await fetch('/qa/requests').then((res) => res.json())
     const verifications = after.requests
       .slice(before.requests.length)
-      .filter(
-        (entry) =>
-          entry.path === '/api/v1/node/info' && entry.method === 'GET' && entry.authorization === 'Bearer ' + TOKEN,
-      )
-    if (verifications.length !== routes.length) throw new Error('Expected one token verification per reload')
-    mark('reload-status', true, 'reload verified persisted token')
+      .filter((entry) => entry.path === '/api/v1/node/info' && entry.method === 'GET' && hasSession(entry))
+    if (verifications.length !== routes.length) throw new Error('Expected one authenticated node GET per reload')
+    mark('reload-status', true, 'reload verified cookie session')
   } catch (error) {
     mark('reload-status', false, 'reload FAIL: ' + error.message)
   }
@@ -466,11 +411,12 @@ async function flowReload() {
 
 async function flowLogout() {
   try {
+    clickIn(FRAME_390, '[data-testid="account-menu-mobile"]')
     await waitFor(() => q(FRAME_390, '[data-testid="logout-mobile"]'), Boolean)
     clickIn(FRAME_390, '[data-testid="logout-mobile"]')
     await waitFor(() => q(FRAME_390, '[data-testid="login-gate"]')?.textContent ?? null, Boolean)
-    const cleared = win(FRAME_390).localStorage.getItem(TOKEN_KEY) === null
-    mark('auth-status', cleared, cleared ? 'logged out' : 'logout FAIL: token still stored')
+    const cleared = !(await authStatus()).authenticated
+    mark('auth-status', cleared, cleared ? 'logged out' : 'logout FAIL: cookie still authenticates')
     if (cleared) mark('logout-status', true, 'logout cleared credential')
   } catch (error) {
     mark('auth-status', false, 'logout FAIL: ' + error.message)
@@ -498,8 +444,6 @@ $('btn-reload').addEventListener('click', () => {
 $('btn-logout').addEventListener('click', () => {
   void flowLogout()
 })
-
-FRAME_390.addEventListener('load', installStreamWrapper)
 
 const frames = [FRAME_390, $('frame-360'), $('frame-desk')]
 void waitFor(() => frames.every((frame) => q(frame, '[data-testid="login-gate"]')), Boolean)

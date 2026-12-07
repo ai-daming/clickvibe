@@ -5,10 +5,10 @@ import { RUN_LOG_PAGE_SIZE, windowEnd } from './run-log-window'
 import { createRunLogResource, matchesRunLogEvent } from './use-run-log'
 
 const previousSession = useSessionStore.getState()
-const identity = { sessionId: 11, token: 'run-log-test-token', taskId: 'task', runId: 13 }
+const identity = { sessionId: 11, taskId: 'task', runId: 13 }
 const mounted = new Set<() => void>()
 
-beforeEach(() => useSessionStore.setState({ sessionId: identity.sessionId, token: identity.token }))
+beforeEach(() => useSessionStore.setState({ sessionId: identity.sessionId, phase: 'ready' }))
 afterEach(() => {
   for (const unsubscribe of mounted) unsubscribe()
   mounted.clear()
@@ -280,7 +280,7 @@ it('aborts both reads and rejects stale results when the session changes', async
   vi.stubGlobal('fetch', fetchMock)
   const log = mount()
   const prompt = log.loadPrompt()
-  useSessionStore.setState({ sessionId: 12, token: null })
+  useSessionStore.setState({ sessionId: 12 })
   settleOld(page('{"stale":true}\n', 1))
   await prompt
   expect(fetchMock.mock.calls.map(([, options]) => options?.signal?.aborted)).toEqual([true, true])

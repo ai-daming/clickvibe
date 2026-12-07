@@ -96,7 +96,6 @@ afterEach(() => {
   useSessionStore.setState({
     phase: 'anonymous',
     sessionId: 0,
-    token: null,
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -109,26 +108,27 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('fetchTaskDetail', () => {
-  it('GETs the absolute task path with the bearer token only in headers', async () => {
+  it('GETs the absolute task path over the same-origin cookie transport', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
-    const detail = await fetchTaskDetail(TOKEN, 't-abc', fetchImpl)
+    const detail = await fetchTaskDetail('t-abc', fetchImpl)
     expect(detail).toEqual(DETAIL)
     expect(calls).toHaveLength(1)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t-abc')
     const headers = new Headers(calls[0]?.init.headers)
-    expect(headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+    expect(calls[0]?.init.credentials).toBe('same-origin')
+    expect(headers.get('Authorization')).toBeNull()
     expect(calls[0]?.init.method).toBe('GET')
   })
 
   it('URL-encodes the task id', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
-    await fetchTaskDetail(TOKEN, 't/1', fetchImpl)
+    await fetchTaskDetail('t/1', fetchImpl)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1')
   })
 
   it('maps daemon errors onto bounded failures', async () => {
     const { fetchImpl } = fetchOnce(jsonResponse(500, { error: { code: 'internal_error', message: 'internal error' } }))
-    await expect(fetchTaskDetail(TOKEN, 't-abc', fetchImpl)).rejects.toMatchObject({
+    await expect(fetchTaskDetail('t-abc', fetchImpl)).rejects.toMatchObject({
       kind: 'server',
       status: 500,
       code: 'internal_error',
@@ -137,7 +137,7 @@ describe('fetchTaskDetail', () => {
 
   it('rejects malformed snapshots instead of leaking raw bodies', async () => {
     const { fetchImpl } = fetchOnce(jsonResponse(200, { id: 't-abc' }))
-    await expect(fetchTaskDetail(TOKEN, 't-abc', fetchImpl)).rejects.toMatchObject({ kind: 'malformed', status: 200 })
+    await expect(fetchTaskDetail('t-abc', fetchImpl)).rejects.toMatchObject({ kind: 'malformed', status: 200 })
   })
 
   it('accepts runs without unused private fields (session_id, pid)', async () => {
@@ -156,27 +156,27 @@ describe('fetchTaskDetail', () => {
       ],
     }
     const { fetchImpl } = fetchOnce(jsonResponse(200, lean))
-    await expect(fetchTaskDetail(TOKEN, 't-abc', fetchImpl)).resolves.toMatchObject({ runs: [{ id: 7 }] })
+    await expect(fetchTaskDetail('t-abc', fetchImpl)).resolves.toMatchObject({ runs: [{ id: 7 }] })
   })
 
   it('accepts a null attention and legacy actor-turn runs', async () => {
     const legacy: TaskDetailData = { ...DETAIL, attention: null }
     const { fetchImpl } = fetchOnce(jsonResponse(200, legacy))
-    await expect(fetchTaskDetail(TOKEN, 't-abc', fetchImpl)).resolves.toMatchObject({ attention: null })
+    await expect(fetchTaskDetail('t-abc', fetchImpl)).resolves.toMatchObject({ attention: null })
   })
 })
 
 describe('fetchTaskActors', () => {
   it('GETs the actors endpoint and validates the envelope', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, ACTORS))
-    const data = await fetchTaskActors(TOKEN, 't-abc', fetchImpl)
+    const data = await fetchTaskActors('t-abc', fetchImpl)
     expect(data).toEqual(ACTORS)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t-abc/actors')
   })
 
   it('rejects malformed envelopes', async () => {
     const { fetchImpl } = fetchOnce(jsonResponse(200, { actors: 'nope' }))
-    await expect(fetchTaskActors(TOKEN, 't-abc', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
+    await expect(fetchTaskActors('t-abc', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
   })
 })
 
@@ -224,26 +224,24 @@ describe('postTaskAction', () => {
   it('keeps an unreadable success ambiguous and redacts the cause without replaying', async () => {
     const body = new ReadableStream({
       start(controller) {
-        controller.error(new Error(`response interrupted for ${TOKEN}`))
+        controller.error(new Error(`response interrupted for Bearer ${TOKEN}`))
       },
     })
     const { fetchImpl, calls } = fetchOnce(new Response(body, { status: 200 }))
     const failure = await postTaskAction({
-      token: TOKEN,
       taskId: 't-abc',
       endpoint: 'cancel',
       body: '{}',
       idempotencyKey: 'key-1',
       fetchImpl,
     }).catch((error: unknown) => error)
-    expect(failure).toMatchObject({ kind: 'malformed', status: 200, message: 'response interrupted for ***' })
+    expect(failure).toMatchObject({ kind: 'malformed', status: 200, message: 'response interrupted for Bearer ***' })
     expect(calls).toHaveLength(1)
   })
 
   it('POSTs reply to the direct endpoint with the Idempotency-Key header and exact body', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
     const task = await postTaskAction({
-      token: TOKEN,
       taskId: 't-abc',
       endpoint: 'reply',
       body: JSON.stringify({ text: 'hi', attention_id: 42, revision: 11 }),
@@ -256,7 +254,9 @@ describe('postTaskAction', () => {
     const headers = new Headers(calls[0]?.init.headers)
     expect(headers.get('Idempotency-Key')).toBe('key-1')
     expect(headers.get('Content-Type')).toBe('application/json')
-    expect(headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+    // Cookie transport: same-origin credentials, never a Bearer header.
+    expect(calls[0]?.init.credentials).toBe('same-origin')
+    expect(headers.get('Authorization')).toBeNull()
     expect(calls[0]?.init.body).toBe(JSON.stringify({ text: 'hi', attention_id: 42, revision: 11 }))
   })
 
@@ -267,14 +267,13 @@ describe('postTaskAction', () => {
     ['cancel', '/api/v1/tasks/t-abc/actions/cancel'],
   ])('routes %s through /actions/', async (endpoint, path) => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
-    await postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint, body: '{}', idempotencyKey: 'k', fetchImpl })
+    await postTaskAction({ taskId: 't-abc', endpoint, body: '{}', idempotencyKey: 'k', fetchImpl })
     expect(calls[0]?.path).toBe(path)
   })
 
   it('steer stays on the direct endpoint', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
     await postTaskAction({
-      token: TOKEN,
       taskId: 't-abc',
       endpoint: 'steer',
       body: '{}',
@@ -288,7 +287,6 @@ describe('postTaskAction', () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
     await expect(
       postTaskAction({
-        token: TOKEN,
         taskId: 't-abc',
         endpoint: 'approve',
         body: '{}',
@@ -304,7 +302,7 @@ describe('postTaskAction', () => {
       jsonResponse(409, { error: { code: 'conflict', message: 'state or configuration changed' } }),
     )
     await expect(
-      postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
+      postTaskAction({ taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
     ).rejects.toMatchObject({
       kind: 'server',
       status: 409,
@@ -319,7 +317,7 @@ describe('postTaskAction', () => {
       jsonResponse(500, { error: { code: 'internal_error', message: 'internal error' } }),
     )
     await expect(
-      postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint: 'resume', body: '{}', idempotencyKey: 'k', fetchImpl }),
+      postTaskAction({ taskId: 't-abc', endpoint: 'resume', body: '{}', idempotencyKey: 'k', fetchImpl }),
     ).rejects.toMatchObject({ kind: 'server', status: 500 })
     expect(calls).toHaveLength(1)
   })
@@ -328,7 +326,6 @@ describe('postTaskAction', () => {
     const leak = `boom Bearer ${TOKEN} and https://user:pass@host/x`
     const { fetchImpl } = fetchOnce(jsonResponse(500, { error: { code: 'internal_error', message: leak } }))
     const failure = (await postTaskAction({
-      token: TOKEN,
       taskId: 't-abc',
       endpoint: 'cancel',
       body: '{}',
@@ -340,12 +337,11 @@ describe('postTaskAction', () => {
     expect(failure.message).not.toContain('user:pass@host')
   })
 
-  it('redacts the token from network failure causes', async () => {
+  it('redacts credentials from network failure causes', async () => {
     const fetchImpl: typeof fetch = async () => {
-      throw new TypeError(`Failed to fetch with ${TOKEN}`)
+      throw new TypeError(`Failed to fetch with Bearer ${TOKEN}`)
     }
     const failure = (await postTaskAction({
-      token: TOKEN,
       taskId: 't-abc',
       endpoint: 'cancel',
       body: '{}',
@@ -360,7 +356,7 @@ describe('postTaskAction', () => {
   it('treats an unreadable 2xx body as ambiguous malformed, not success', async () => {
     const { fetchImpl } = fetchOnce(new Response('<html>', { status: 200 }))
     await expect(
-      postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
+      postTaskAction({ taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
     ).rejects.toMatchObject({ kind: 'malformed', status: 200 })
   })
 
@@ -369,14 +365,14 @@ describe('postTaskAction', () => {
       new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } }),
     )
     await expect(
-      postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
+      postTaskAction({ taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
     ).rejects.toMatchObject({ kind: 'malformed', status: 200 })
   })
 
   it('maps an array JSON envelope onto malformed', async () => {
     const { fetchImpl } = fetchOnce(new Response('[]', { status: 200 }))
     await expect(
-      postTaskAction({ token: TOKEN, taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
+      postTaskAction({ taskId: 't-abc', endpoint: 'cancel', body: '{}', idempotencyKey: 'k', fetchImpl }),
     ).rejects.toMatchObject({ kind: 'malformed', status: 200 })
   })
 
@@ -386,7 +382,6 @@ describe('postTaskAction', () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
     await expect(
       postTaskAction({
-        token: TOKEN,
         taskId: 't-abc',
         endpoint: 'cancel',
         body: '{}',
@@ -419,31 +414,54 @@ describe('query keys', () => {
 
 describe('session-guarded query functions', () => {
   it('expire the session on a surviving 401', async () => {
-    useSessionStore.setState({ phase: 'ready', sessionId: 3, token: TOKEN })
-    const queryFn = createTaskDetailQueryFn(TOKEN, 3, 't-abc', fetchOnce(jsonResponse(401, {})).fetchImpl)
+    useSessionStore.setState({ phase: 'ready', sessionId: 3 })
+    const queryFn = createTaskDetailQueryFn(3, 't-abc', fetchOnce(jsonResponse(401, {})).fetchImpl)
     await expect(queryFn({ signal: new AbortController().signal })).rejects.toBeTruthy()
-    expect(useSessionStore.getState().token).toBeNull()
     expect(useSessionStore.getState().phase).toBe('anonymous')
   })
 
   it('keep the session on non-401 failures', async () => {
-    useSessionStore.setState({ phase: 'ready', sessionId: 3, token: TOKEN })
+    useSessionStore.setState({ phase: 'ready', sessionId: 3 })
     const queryFn = createTaskActorsQueryFn(
-      TOKEN,
       3,
       't-abc',
       fetchOnce(jsonResponse(500, { error: { code: 'internal_error', message: 'internal error' } })).fetchImpl,
     )
     await expect(queryFn({ signal: new AbortController().signal })).rejects.toBeTruthy()
-    expect(useSessionStore.getState().token).toBe(TOKEN)
     expect(useSessionStore.getState().phase).toBe('ready')
   })
 
+  it('never expire a superseded session (captured sessionId guard)', async () => {
+    useSessionStore.setState({ phase: 'ready', sessionId: 4 })
+    const queryFn = createTaskDetailQueryFn(3, 't-abc', fetchOnce(jsonResponse(401, {})).fetchImpl)
+    await expect(queryFn({ signal: new AbortController().signal })).rejects.toBeTruthy()
+    expect(useSessionStore.getState().phase).toBe('ready')
+    expect(useSessionStore.getState().sessionId).toBe(4)
+  })
+
+  it('never expire when the session phase is not ready', async () => {
+    useSessionStore.setState({ phase: 'anonymous', sessionId: 5 })
+    const queryFn = createTaskActorsQueryFn(5, 't-abc', fetchOnce(jsonResponse(401, {})).fetchImpl)
+    await expect(queryFn({ signal: new AbortController().signal })).rejects.toBeTruthy()
+    expect(useSessionStore.getState().phase).toBe('anonymous')
+    expect(useSessionStore.getState().sessionId).toBe(5)
+  })
+
+  it('do not fire expiry from an aborted request', async () => {
+    useSessionStore.setState({ phase: 'ready', sessionId: 3 })
+    const controller = new AbortController()
+    controller.abort()
+    const queryFn = createTaskDetailQueryFn(3, 't-abc', fetchOnce(jsonResponse(401, {})).fetchImpl)
+    await expect(queryFn({ signal: controller.signal })).rejects.toBeTruthy()
+    expect(useSessionStore.getState().phase).toBe('ready')
+    expect(useSessionStore.getState().sessionId).toBe(3)
+  })
+
   it('return the validated snapshot on success', async () => {
-    useSessionStore.setState({ phase: 'ready', sessionId: 3, token: TOKEN })
-    const queryFn = createTaskDetailQueryFn(TOKEN, 3, 't-abc', fetchOnce(jsonResponse(200, DETAIL)).fetchImpl)
+    useSessionStore.setState({ phase: 'ready', sessionId: 3 })
+    const queryFn = createTaskDetailQueryFn(3, 't-abc', fetchOnce(jsonResponse(200, DETAIL)).fetchImpl)
     await expect(queryFn({ signal: new AbortController().signal })).resolves.toMatchObject({ id: 't-abc' })
-    expect(useSessionStore.getState().token).toBe(TOKEN)
+    expect(useSessionStore.getState().phase).toBe('ready')
   })
 })
 

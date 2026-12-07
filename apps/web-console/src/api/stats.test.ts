@@ -116,53 +116,53 @@ describe('isStatsSnapshot contract', () => {
 describe('fetchStats', () => {
   it('returns the verified snapshot and requests exactly the selected range', async () => {
     const fetchImpl = vi.fn(jsonFetch(snapshot('7d')))
-    await expect(fetchStats('7d', SECRET, fetchImpl)).resolves.toMatchObject({ range: '7d' })
+    await expect(fetchStats('7d', fetchImpl)).resolves.toMatchObject({ range: '7d' })
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     const [path, init] = fetchImpl.mock.calls[0] as [string, RequestInit]
     expect(path).toBe(`${STATS_PATH}?range=7d`)
-    // The credential travels only in the Authorization header, never the URL.
-    expect(path).not.toContain(SECRET)
-    expect(new Headers(init.headers).get('Authorization')).toBe(`Bearer ${SECRET}`)
+    // Cookie transport: same-origin credentials, never a Bearer header.
+    expect(init.credentials).toBe('same-origin')
+    expect(new Headers(init.headers).get('Authorization')).toBeNull()
   })
 
   it('requests the 30d window as its own endpoint call', async () => {
     const fetchImpl = vi.fn(jsonFetch(snapshot('30d')))
-    await expect(fetchStats('30d', SECRET, fetchImpl)).resolves.toMatchObject({ range: '30d' })
+    await expect(fetchStats('30d', fetchImpl)).resolves.toMatchObject({ range: '30d' })
     expect(fetchImpl.mock.calls[0]?.[0]).toBe(`${STATS_PATH}?range=30d`)
   })
 
   it('fails bounded when the daemon echoes the wrong window', async () => {
-    const failure = await failureOf(fetchStats('7d', SECRET, jsonFetch(snapshot('30d'))))
+    const failure = await failureOf(fetchStats('7d', jsonFetch(snapshot('30d'))))
     expect(failure.kind).toBe('malformed')
     expect(failure.message).toContain('wrong window')
   })
 
   it('fails bounded when the payload shape is violated', async () => {
-    const failure = await failureOf(fetchStats('7d', SECRET, jsonFetch({ range: '7d', stats: { throughput: 1 } })))
+    const failure = await failureOf(fetchStats('7d', jsonFetch({ range: '7d', stats: { throughput: 1 } })))
     expect(failure.kind).toBe('malformed')
     expect(failure.message).toContain('missing required fields')
   })
 
   it('surfaces a 401 as terminal unauthorized (the trigger for session expiry)', async () => {
     const fetchImpl = jsonFetch({ error: { code: 'unauthorized', message: 'missing or invalid bearer token' } }, 401)
-    const failure = await failureOf(fetchStats('7d', SECRET, fetchImpl))
+    const failure = await failureOf(fetchStats('7d', fetchImpl))
     expect(failure.kind).toBe('unauthorized')
   })
 
-  it('redacts the credential from network and server failure diagnostics', async () => {
+  it('redacts credential-shaped diagnostics from network and server failures', async () => {
     const networkLeak: typeof fetch = async () => {
-      throw new Error(`POST ${STATS_PATH} failed: credential ${SECRET} leaked in the transport error`)
+      throw new Error(`POST ${STATS_PATH} failed: credential Bearer ${SECRET} leaked in the transport error`)
     }
-    const network = await failureOf(fetchStats('7d', SECRET, networkLeak))
+    const network = await failureOf(fetchStats('7d', networkLeak))
     expect(network.kind).toBe('network')
     expect(network.cause).not.toContain(SECRET)
     expect(network.cause).toContain('***')
 
     const serverLeak = jsonFetch(
-      { error: { code: 'internal_error', message: `upstream auth failed for token ${SECRET}` } },
+      { error: { code: 'internal_error', message: `upstream auth failed for token=${SECRET}` } },
       500,
     )
-    const server = await failureOf(fetchStats('7d', SECRET, serverLeak))
+    const server = await failureOf(fetchStats('7d', serverLeak))
     expect(server.kind).toBe('server')
     expect(server.message).not.toContain(SECRET)
     expect(server.message).toContain('***')

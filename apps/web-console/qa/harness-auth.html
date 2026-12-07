@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Web Console account session Browser QA</title>
+    <link rel="icon" href="/favicon.svg" />
+    <style>
+      body { margin: 12px; font: 14px system-ui, sans-serif; }
+      iframe { display: block; width: 100%; height: 490px; border: 1px solid #888; }
+      #results { white-space: pre-line; margin-block: 8px; }
+      [data-failed] { color: #a30000; }
+    </style>
+  </head>
+  <body>
+    <button id="run" type="button">Run account session checks</button>
+    <div id="results" aria-live="polite"></div>
+    <script type="module" src="/qa/harness-auth.mjs"></script>
+  </body>
+</html>

@@ -10,12 +10,12 @@ export function knownCapacityKey(sessionId: number) {
 export function useKnownCapacity(session: ControlSession, node: NodeInfo | undefined) {
   const cache = useQueryClient()
   const observed = node && !node.draining && node.slots.capacity > 0 ? node.slots.capacity : undefined
-  const { sessionId, token } = session
+  const { sessionId } = session
   useEffect(() => {
-    if (observed !== undefined && isCurrentSession({ sessionId, token })) {
+    if (observed !== undefined && isCurrentSession({ sessionId })) {
       cache.setQueryData(knownCapacityKey(sessionId), observed)
     }
-  }, [cache, observed, sessionId, token])
+  }, [cache, observed, sessionId])
 
   const { data } = useQuery<number>({
     queryKey: knownCapacityKey(sessionId),

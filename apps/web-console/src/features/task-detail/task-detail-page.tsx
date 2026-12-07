@@ -209,7 +209,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   useEffect(() => {
     if (subscribeToEvents === undefined) return
     const session = useSessionStore.getState()
-    if (session.token === null) return
+    if (session.phase !== 'ready') return
     const sessionId = session.sessionId
     const isCurrent = () => useSessionStore.getState().sessionId === sessionId
 

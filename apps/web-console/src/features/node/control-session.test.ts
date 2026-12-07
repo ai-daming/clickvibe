@@ -5,14 +5,14 @@ import { useSessionStore } from '@/session/store'
 import { controlFailure, refreshNodeInfo } from './control-session'
 
 const original = useSessionStore.getState()
-const session = { sessionId: 4, token: 'fixture-token' }
+const session = { sessionId: 4 }
 
 describe('session-scoped control settlement', () => {
   afterEach(() => useSessionStore.setState(original, true))
 
   it('does not expire a replacement session if a delayed write returns 401', () => {
     const expire = vi.fn()
-    useSessionStore.setState({ phase: 'ready', token: session.token, sessionId: 5, expire })
+    useSessionStore.setState({ phase: 'ready', sessionId: 5, expire })
     controlFailure({ kind: 'unauthorized', message: 'token rejected' }, session)
     expect(expire).not.toHaveBeenCalled()
 
@@ -21,7 +21,7 @@ describe('session-scoped control settlement', () => {
   })
 
   it('leaves the new session cache alone after a previous session settles', async () => {
-    useSessionStore.setState({ phase: 'ready', token: session.token, sessionId: 5 })
+    useSessionStore.setState({ phase: 'ready', sessionId: 5 })
     const cache = new QueryClient()
     cache.setQueryData(NODE_INFO_KEY, { node_id: 'new-node' })
     const invalidate = vi.spyOn(cache, 'invalidateQueries')

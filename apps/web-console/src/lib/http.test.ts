@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { type ApiFailure, describeLoginFailure, describeSessionFailure } from './api-error'
-import { authorizationHeaders, getJson, NODE_INFO_PATH, NODE_INFO_TIMEOUT_MS } from './http'
+import { type ApiFailure, describeControlFailure, describeSessionFailure } from './api-error'
+import { daemonAcceptHeaders, getJson, NODE_INFO_PATH, NODE_INFO_TIMEOUT_MS, writeJson } from './http'
 
 const encoder = new TextEncoder()
 
 describe('getJson', () => {
-  it('sends a relative GET with the Bearer token only in headers', async () => {
+  it('sends a relative GET with same-origin credentials and no Authorization header', async () => {
     let capturedPath = ''
     let capturedInit: RequestInit | undefined
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -14,13 +14,18 @@ describe('getJson', () => {
       capturedInit = init
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
     }
-    const data = await getJson<{ ok: boolean }>({ token: 'tok-1', path: NODE_INFO_PATH, fetchImpl })
+    const data = await getJson<{ ok: boolean }>({ path: NODE_INFO_PATH, fetchImpl })
     expect(data).toEqual({ ok: true })
     expect(capturedPath).toBe('/api/v1/node/info')
-    expect(capturedInit).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store' })
+    expect(capturedInit).toMatchObject({
+      method: 'GET',
+      redirect: 'error',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
     const headers = new Headers(capturedInit?.headers)
-    expect(headers.get('Authorization')).toBe('Bearer tok-1')
-    expect(capturedPath).not.toContain('tok-1')
+    expect(headers.get('Authorization')).toBeNull()
+    expect(capturedInit?.body).toBeUndefined()
   })
 
   it('maps 401 onto the unauthorized failure kind', async () => {
@@ -28,7 +33,7 @@ describe('getJson', () => {
       new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'missing or invalid bearer token' } }), {
         status: 401,
       })
-    await expect(getJson({ token: 'bad', path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
+    await expect(getJson({ path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
       kind: 'unauthorized',
     })
   })
@@ -36,7 +41,7 @@ describe('getJson', () => {
   it('maps 500 with the daemon error payload onto a server failure', async () => {
     const fetchImpl: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'internal_error', message: 'internal error' } }), { status: 500 })
-    await expect(getJson({ token: 'fixture-token', path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
+    await expect(getJson({ path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
       kind: 'server',
       status: 500,
       code: 'internal_error',
@@ -46,9 +51,10 @@ describe('getJson', () => {
 
   it('reports malformed JSON without displaying the response body', async () => {
     const fetchImpl: typeof fetch = async () => new Response('<html>'.repeat(5000), { status: 200 })
-    const failure = (await getJson({ token: 't', path: NODE_INFO_PATH, fetchImpl }).catch(
-      (error: unknown) => error,
-    )) as { kind: string; message: string }
+    const failure = (await getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)) as {
+      kind: string
+      message: string
+    }
     expect(failure.kind).toBe('malformed')
     expect(failure.message.length).toBeLessThanOrEqual(280)
     expect(failure.message).not.toContain('<html>')
@@ -59,7 +65,7 @@ describe('getJson', () => {
     const fetchImpl: typeof fetch = async () => {
       throw new TypeError('Failed to fetch')
     }
-    await expect(getJson({ token: 'fixture-token', path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
+    await expect(getJson({ path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
       kind: 'network',
     })
   })
@@ -68,15 +74,13 @@ describe('getJson', () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
-        // The read cause itself carries the credential: it must be redacted.
+        // The read cause itself carries a credential: it must be redacted.
         controller.error(new TypeError('body stream failed for Bearer tok'))
       },
     })
     const fetchImpl: typeof fetch = async () =>
       new Response(stream, { status: 500, headers: { 'content-type': 'application/json' } })
-    const failure = (await getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch(
-      (error: unknown) => error,
-    )) as ApiFailure
+    const failure = (await getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)) as ApiFailure
     // The trusted status and the redacted read cause survive; the partial
     // body never surfaces.
     expect(failure).toMatchObject({ kind: 'server', status: 500 })
@@ -85,7 +89,11 @@ describe('getJson', () => {
     expect(failure.message).toContain('***')
     expect(failure.message).not.toContain('Bearer tok')
     expect(failure.message).not.toContain('internal_')
-    const userMessage = describeLoginFailure(failure)
+    const userMessage = describeControlFailure(
+      'Read node status',
+      failure,
+      'Check that the daemon is running and retry. Retry later if the error persists.',
+    )
     expect(userMessage).toContain('HTTP 500')
     expect(userMessage).not.toContain('\n')
     expect(userMessage.length).toBeLessThanOrEqual(280)
@@ -100,9 +108,7 @@ describe('getJson', () => {
     })
     const fetchImpl: typeof fetch = async () =>
       new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } })
-    const failure = (await getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch(
-      (error: unknown) => error,
-    )) as ApiFailure
+    const failure = (await getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)) as ApiFailure
     expect(failure).toMatchObject({ kind: 'unauthorized', status: 401 })
     if (failure.kind !== 'unauthorized') return expect.fail()
     expect(failure.message).toContain('body stream failed')
@@ -115,9 +121,9 @@ describe('getJson', () => {
       controller.abort()
       throw new DOMException('The user aborted a request.', 'AbortError')
     }
-    await expect(
-      getJson({ token: 't', path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }),
-    ).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(getJson({ path: NODE_INFO_PATH, fetchImpl, signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    })
   })
 })
 
@@ -138,15 +144,19 @@ describe('getJson deadline', () => {
           reject(signal.reason)
         })
       })
-    const settled = getJson({ token: 't', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
     await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
     const failure = (await settled) as ApiFailure
     expect(failure.kind).toBe('network')
     if (failure.kind !== 'network') return expect.fail()
     // Safe, actionable, single-line: points at retrying, leaks nothing.
     expect(failure.cause).toBe('timed out after 10s (request deadline)')
-    const userMessage = describeLoginFailure(failure)
-    expect(userMessage).toContain('Cannot reach the daemon')
+    const userMessage = describeControlFailure(
+      'Read node status',
+      failure,
+      'Check that the daemon is running and retry. Retry later if the error persists.',
+    )
+    expect(userMessage).toContain('Read node status failed')
     expect(userMessage).toContain('daemon is running')
     expect(userMessage).not.toContain('\n')
     // The deadline aborted the in-flight request and left no timers behind.
@@ -168,7 +178,7 @@ describe('getJson deadline', () => {
         }),
         { status: 200 },
       )
-    const settled = getJson({ token: 'tok-1', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
     await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
     const failure = (await settled) as ApiFailure
     expect(failure.kind).toBe('network')
@@ -181,7 +191,7 @@ describe('getJson deadline', () => {
     vi.useFakeTimers()
     const controller = new AbortController()
     const fetchImpl: typeof fetch = () => new Promise<Response>(() => {})
-    const settled = getJson({ token: 't', path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
       (error: unknown) => error,
     )
     await vi.advanceTimersByTimeAsync(1000)
@@ -207,7 +217,7 @@ describe('getJson deadline', () => {
         }),
         { status: 200 },
       )
-    const settled = getJson({ token: 't', path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
       (error: unknown) => error,
     )
     await vi.advanceTimersByTimeAsync(1)
@@ -225,9 +235,9 @@ describe('getJson deadline', () => {
       calls += 1
       return Promise.resolve(new Response('{}', { status: 200 }))
     }
-    await expect(
-      getJson({ token: 'tok-1', path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }),
-    ).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(getJson({ path: NODE_INFO_PATH, fetchImpl, signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    })
     expect(calls).toBe(0)
   })
 
@@ -240,7 +250,7 @@ describe('getJson deadline', () => {
       new Promise<Response>((resolve) => {
         release = resolve
       })
-    const settled = getJson({ token: 'tok-1', path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl, signal: controller.signal }).catch(
       (error: unknown) => error,
     )
     await vi.advanceTimersByTimeAsync(1)
@@ -266,7 +276,7 @@ describe('getJson deadline', () => {
   it('disposes the deadline once a healthy response completes', async () => {
     vi.useFakeTimers()
     const fetchImpl: typeof fetch = async () => new Response('{"ok":true}', { status: 200 })
-    const data = await getJson<{ ok: boolean }>({ token: 't', path: NODE_INFO_PATH, fetchImpl })
+    const data = await getJson<{ ok: boolean }>({ path: NODE_INFO_PATH, fetchImpl })
     expect(data).toEqual({ ok: true })
     expect(vi.getTimerCount()).toBe(0)
     // No late deadline firing after success.
@@ -287,13 +297,17 @@ describe('getJson deadline', () => {
         }),
         { status: 500, headers: { 'content-type': 'application/json' } },
       )
-    const settled = getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
     await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
     const failure = (await settled) as ApiFailure
     expect(failure).toMatchObject({ kind: 'server', status: 500 })
     if (failure.kind !== 'server') return expect.fail()
     expect(failure.message).toContain('deadline exceeded after 10s')
-    const userMessage = describeLoginFailure(failure)
+    const userMessage = describeControlFailure(
+      'Read node status',
+      failure,
+      'Check that the daemon is running and retry. Retry later if the error persists.',
+    )
     expect(userMessage).toContain('HTTP 500')
     expect(userMessage).toContain('Retry')
     expect(userMessage).not.toContain('\n')
@@ -311,7 +325,7 @@ describe('getJson deadline', () => {
         }),
         { status: 401, headers: { 'content-type': 'application/json' } },
       )
-    const settled = getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    const settled = getJson({ path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
     await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
     const failure = (await settled) as ApiFailure
     // The known status stays terminal despite the spent body deadline.
@@ -325,11 +339,97 @@ describe('getJson deadline', () => {
   })
 })
 
-describe('authorizationHeaders', () => {
-  it('never puts the token anywhere but the Authorization header', () => {
-    const headers = authorizationHeaders('secret-value')
-    expect(Object.values(headers).join('|')).toBe(
-      'Bearer secret-value|application/json, text/event-stream;q=0.9, */*;q=0.5',
-    )
+describe('daemonAcceptHeaders', () => {
+  it('carries the stable Accept preference and never an Authorization header', () => {
+    const headers = daemonAcceptHeaders()
+    expect(headers).toEqual({ Accept: 'application/json, text/event-stream;q=0.9, */*;q=0.5' })
+    expect(new Headers(headers).get('Authorization')).toBeNull()
+  })
+})
+
+describe('auth response transport', () => {
+  it('treats an empty 204 as a successful body-less response', async () => {
+    let capturedInit: RequestInit | undefined
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      capturedInit = init
+      return new Response(undefined, { status: 204 })
+    }
+    const response = await writeJson<undefined>({
+      method: 'POST',
+      path: '/api/v1/auth/logout',
+      noContent: true,
+      fetchImpl,
+    })
+    expect(response).toMatchObject({ data: undefined, status: 204 })
+    expect(capturedInit).toMatchObject({ method: 'POST', credentials: 'same-origin' })
+    const headers = new Headers(capturedInit?.headers)
+    expect(headers.get('Authorization')).toBeNull()
+    expect(headers.get('Idempotency-Key')).toMatch(/^[\da-f-]{32,36}$/)
+  })
+
+  it('surfaces an integer Retry-After header on a rate-limited failure', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'rate_limited', message: 'too many attempts' } }), {
+        status: 429,
+        headers: { 'Retry-After': '7' },
+      })
+    await expect(getJson({ path: '/api/v1/auth/status', fetchImpl })).rejects.toMatchObject({
+      kind: 'server',
+      status: 429,
+      code: 'rate_limited',
+      retryAfterSeconds: 7,
+    })
+  })
+
+  it('ignores a non-integer (HTTP-date) Retry-After header', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'rate_limited', message: 'too many attempts' } }), {
+        status: 429,
+        headers: { 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' },
+      })
+    const failure = (await getJson({ path: '/api/v1/auth/status', fetchImpl }).catch(
+      (error: unknown) => error,
+    )) as ApiFailure
+    expect(failure).toMatchObject({ kind: 'server', status: 429 })
+    expect('retryAfterSeconds' in failure).toBe(false)
+  })
+})
+
+describe('optional secrets redaction', () => {
+  it('redacts every supplied secret from network causes without sending them', async () => {
+    let capturedInit: RequestInit | undefined
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      capturedInit = init
+      throw new TypeError('login failed for admin and hunter2 over the wire')
+    }
+    const failure = (await getJson({
+      path: '/api/v1/auth/login',
+      fetchImpl,
+      secrets: ['admin', 'hunter2'],
+    }).catch((error: unknown) => error)) as ApiFailure
+    expect(failure.kind).toBe('network')
+    if (failure.kind !== 'network') return expect.fail()
+    expect(failure.cause).toContain('***')
+    expect(failure.cause).not.toContain('admin')
+    expect(failure.cause).not.toContain('hunter2')
+    // The secrets never reach the request itself.
+    expect(JSON.stringify(capturedInit)).not.toContain('hunter2')
+  })
+
+  it('redacts every supplied secret from daemon error payloads', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'invalid_credentials', message: 'rejected admin / hunter2' } }), {
+        status: 401,
+      })
+    const failure = (await getJson({
+      path: '/api/v1/auth/login',
+      fetchImpl,
+      secrets: ['admin', 'hunter2'],
+    }).catch((error: unknown) => error)) as ApiFailure
+    expect(failure).toMatchObject({ kind: 'unauthorized', code: 'invalid_credentials' })
+    if (failure.kind !== 'unauthorized') return expect.fail()
+    expect(failure.message).toContain('*** / ***')
+    expect(failure.message).not.toContain('admin')
+    expect(failure.message).not.toContain('hunter2')
   })
 })

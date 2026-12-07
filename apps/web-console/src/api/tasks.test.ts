@@ -96,17 +96,18 @@ describe('parseTasksSnapshot', () => {
 })
 
 describe('fetchTasks', () => {
-  it('sends the bearer token to GET /api/v1/tasks and parses the body', async () => {
+  it('GETs /api/v1/tasks over the same-origin cookie transport and parses the body', async () => {
     let seenPath = ''
-    let seenAuth = ''
+    let capturedInit: RequestInit | undefined
     const fetchImpl: typeof fetch = async (input, init) => {
       seenPath = String(input)
-      seenAuth = new Headers(init?.headers).get('Authorization') ?? ''
+      capturedInit = init
       return new Response(JSON.stringify({ tasks: [TASK], stream_cursor: '3' }), { status: 200 })
     }
-    const snapshot = await fetchTasks('tok', fetchImpl)
+    const snapshot = await fetchTasks(fetchImpl)
     expect(seenPath).toBe('/api/v1/tasks')
-    expect(seenAuth).toBe('Bearer tok')
+    expect(capturedInit).toMatchObject({ credentials: 'same-origin' })
+    expect(new Headers(capturedInit?.headers).get('Authorization')).toBeNull()
     expect(snapshot.tasks).toHaveLength(1)
     expect(snapshot.streamCursor).toBe('3')
   })
@@ -114,13 +115,13 @@ describe('fetchTasks', () => {
   it('maps a 401 to an unauthorized failure', async () => {
     const fetchImpl: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad token' } }), { status: 401 })
-    await expect(fetchTasks('tok', fetchImpl)).rejects.toMatchObject({ kind: 'unauthorized' })
+    await expect(fetchTasks(fetchImpl)).rejects.toMatchObject({ kind: 'unauthorized' })
   })
 
   it('keeps the daemon error code on a 500', async () => {
     const fetchImpl: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'internal_error', message: 'boom' } }), { status: 500 })
-    await expect(fetchTasks('tok', fetchImpl)).rejects.toMatchObject({
+    await expect(fetchTasks(fetchImpl)).rejects.toMatchObject({
       kind: 'server',
       status: 500,
       code: 'internal_error',
@@ -131,14 +132,14 @@ describe('fetchTasks', () => {
     const fetchImpl: typeof fetch = async () => {
       throw new Error('socket hang up')
     }
-    await expect(fetchTasks('tok', fetchImpl)).rejects.toMatchObject({
+    await expect(fetchTasks(fetchImpl)).rejects.toMatchObject({
       kind: 'network',
       cause: 'socket hang up',
     })
   })
 
   it('surfaces malformed bodies through okFetch-shaped responses', async () => {
-    await expect(fetchTasks('tok', okFetch({ tasks: 'nope', stream_cursor: '1' }))).rejects.toMatchObject({
+    await expect(fetchTasks(okFetch({ tasks: 'nope', stream_cursor: '1' }))).rejects.toMatchObject({
       kind: 'malformed',
     })
   })
@@ -147,15 +148,16 @@ describe('fetchTasks', () => {
 describe('flattened task detail (attention recovery source)', () => {
   it('parses task fields plus the open attention and escapes the path', async () => {
     let seenPath = ''
-    let seenAuth = ''
+    let capturedInit: RequestInit | undefined
     const fetchImpl: typeof fetch = async (input, init) => {
       seenPath = String(input)
-      seenAuth = new Headers(init?.headers).get('Authorization') ?? ''
+      capturedInit = init
       return new Response(JSON.stringify({ ...TASK, runs: [], run_tree: [], attention: ATTENTION }), { status: 200 })
     }
-    const detail = await fetchTaskDetail('tok', 't-abc', fetchImpl)
+    const detail = await fetchTaskDetail('t-abc', fetchImpl)
     expect(seenPath).toBe('/api/v1/tasks/t-abc')
-    expect(seenAuth).toBe('Bearer tok')
+    expect(capturedInit).toMatchObject({ credentials: 'same-origin' })
+    expect(new Headers(capturedInit?.headers).get('Authorization')).toBeNull()
     expect(detail.task).toMatchObject({ id: 't-abc', state: 'needs_input', revision: 12 })
     expect(detail.attention).toMatchObject({ id: 3, status: 'open', prompt_text: 'Choose the target branch' })
     expect(taskDetailPath('t/x y')).toBe('/api/v1/tasks/t%2Fx%20y')
@@ -185,10 +187,10 @@ describe('flattened task detail (attention recovery source)', () => {
   it('maps detail failures through the shared failure pipeline', async () => {
     const unauthorized: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad token' } }), { status: 401 })
-    await expect(fetchTaskDetail('tok', 't-abc', unauthorized)).rejects.toMatchObject({ kind: 'unauthorized' })
+    await expect(fetchTaskDetail('t-abc', unauthorized)).rejects.toMatchObject({ kind: 'unauthorized' })
     const missing: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'not_found', message: 'task not found' } }), { status: 404 })
-    await expect(fetchTaskDetail('tok', 't-abc', missing)).rejects.toMatchObject({
+    await expect(fetchTaskDetail('t-abc', missing)).rejects.toMatchObject({
       kind: 'server',
       status: 404,
       code: 'not_found',
@@ -200,7 +202,7 @@ describe('flattened task detail (attention recovery source)', () => {
           status: 503,
         },
       )
-    await expect(fetchTaskDetail('fixture-secret', 't-abc', unavailable)).rejects.toMatchObject({
+    await expect(fetchTaskDetail('t-abc', unavailable)).rejects.toMatchObject({
       kind: 'server',
       status: 503,
       message: 'Backend offline Authorization: Bearer ***',
@@ -209,6 +211,6 @@ describe('flattened task detail (attention recovery source)', () => {
 
   it('rejects a valid detail returned for a different task', async () => {
     const fetchImpl: typeof fetch = async () => Response.json({ ...TASK, attention: null })
-    await expect(fetchTaskDetail('tok', 't-other', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
+    await expect(fetchTaskDetail('t-other', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
   })
 })

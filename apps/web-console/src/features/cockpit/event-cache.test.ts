@@ -40,7 +40,6 @@ function readySession(): number {
   useSessionStore.setState({
     phase: 'ready',
     sessionId,
-    token: 'tok',
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -167,7 +166,7 @@ describe('snapshot commit and live updates', () => {
       })
     const observer = new QueryObserver(queryClient, {
       queryKey: TASKS_KEY,
-      queryFn: createTasksQueryFn('tok', sessionId, fetchImpl),
+      queryFn: createTasksQueryFn(sessionId, fetchImpl),
       structuralSharing: (oldData: unknown, newData: unknown): TasksCacheData =>
         mergeTasksData(oldData as TasksCacheData | undefined, newData as TasksCacheData),
     })
@@ -505,7 +504,7 @@ describe('node heartbeat merge', () => {
 describe('session guards', () => {
   it('ignores frames once the session is gone', () => {
     commitSnapshot({ tasks: [task()], streamCursor: '5' })
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     ingestStreamEvent(event('6', 'task.updated', task({ revision: 9 })))
     expect(queryClient.getQueryData(TASKS_KEY)).toBeUndefined() // cleared by logout
     expect(getTaskAttention('t-abc')).toBeUndefined()
@@ -513,7 +512,7 @@ describe('session guards', () => {
   })
 
   it('refuses resync handling outside a ready session', () => {
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     expect(beginTasksResync('1')).toBe(false)
   })
 
@@ -521,20 +520,20 @@ describe('session guards', () => {
     const sessionId = readySession()
     const unauthorizedFetch: typeof fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad token' } }), { status: 401 })
-    const queryFn = createTasksQueryFn('tok', sessionId, unauthorizedFetch)
+    const queryFn = createTasksQueryFn(sessionId, unauthorizedFetch)
     await expect(queryFn({ signal: new AbortController().signal })).rejects.toMatchObject({ kind: 'unauthorized' })
     expect(useSessionStore.getState().phase).toBe('anonymous')
 
     // Late 401 from a superseded session never expires the new one.
     const stillReady = readySession()
-    const stale = createTasksQueryFn('tok', stillReady - 1, unauthorizedFetch)
+    const stale = createTasksQueryFn(stillReady - 1, unauthorizedFetch)
     await expect(stale({ signal: new AbortController().signal })).rejects.toMatchObject({ kind: 'unauthorized' })
     expect(useSessionStore.getState().phase).toBe('ready')
 
     // A caller abort is deliberate cancellation, not expiry.
     const abortedController = new AbortController()
     abortedController.abort()
-    const aborted = createTasksQueryFn('tok', stillReady, unauthorizedFetch)
+    const aborted = createTasksQueryFn(stillReady, unauthorizedFetch)
     await expect(aborted({ signal: abortedController.signal })).rejects.toMatchObject({ name: 'AbortError' })
     expect(useSessionStore.getState().phase).toBe('ready')
   })
@@ -609,7 +608,7 @@ describe('attention prompts survive the snapshot handoff (snapshot cursor covers
     const sessionId = useSessionStore.getState().sessionId
     const observer = new QueryObserver(queryClient, {
       queryKey: TASKS_KEY,
-      queryFn: createTasksQueryFn('tok', sessionId, async () =>
+      queryFn: createTasksQueryFn(sessionId, async () =>
         Response.json({ tasks: [task({ state: 'needs_input', revision: 5 })], stream_cursor: '42' }),
       ),
       structuralSharing: (oldData: unknown, newData: unknown): TasksCacheData =>
@@ -986,7 +985,7 @@ describe('scoped attention recovery via GET /api/v1/tasks/{id}', () => {
     commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
     await vi.waitFor(() => expect(signals).toHaveLength(1))
 
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     // Production closeSession always moves the session id (internal ++sequence);
     // the fixture's synthetic sessionId would collide with it, so mirror the
     // teardown's id change to fire the cockpit session-change listener.
@@ -1076,7 +1075,7 @@ describe('missing-prompt recovery failure diagnostics (F4)', () => {
           error: {
             code: 'unavailable',
             message:
-              'fixture detail temporarily unavailable\nleaking tok and Bearer ghu_ZZsecret9x and github_pat_AAAAbbbbCCCCdddd1111\n' +
+              'fixture detail temporarily unavailable\nleaking token=fixture-secret and Bearer ghu_ZZsecret9x and github_pat_AAAAbbbbCCCCdddd1111\n' +
               'proxy note: '.padEnd(400, 'x'),
           },
         }),
@@ -1101,7 +1100,7 @@ describe('missing-prompt recovery failure diagnostics (F4)', () => {
     // Redacted (session token, bearer credential, GitHub token shape),
     // bounded, single-line.
     expect(failure.message).toContain('***')
-    expect(failure.message).not.toContain('tok')
+    expect(failure.message).not.toContain('fixture-secret')
     expect(failure.message).not.toContain('ghu_')
     expect(failure.message).not.toContain('github_pat')
     expect(failure.message).not.toMatch(/[\r\n]/)
@@ -1271,7 +1270,7 @@ describe('missing-prompt recovery failure diagnostics (F4)', () => {
     commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 7 })], streamCursor: '120' })
     await vi.waitFor(() => expect(calls).toBe(10))
     expect(failures()).toHaveLength(1)
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     useSessionStore.setState({ sessionId: useSessionStore.getState().sessionId + 1 })
     expect(failures()).toHaveLength(0)
     expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
@@ -1288,7 +1287,7 @@ describe('missing-prompt recovery failure diagnostics (F4)', () => {
     setAttentionRecoveryHooks({ fetchImpl: unavailableFetch, sleep: instantSleep })
     const observer = new QueryObserver(queryClient, {
       queryKey: TASKS_KEY,
-      queryFn: createTasksQueryFn('tok', sessionId, async () => {
+      queryFn: createTasksQueryFn(sessionId, async () => {
         listCalls += 1
         return Response.json({ tasks: [task({ state: 'needs_input', revision: 5 })], stream_cursor: '5' })
       }),

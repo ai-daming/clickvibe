@@ -1,8 +1,11 @@
+import { authStatus, FIXTURE_PASSWORD, FIXTURE_USERNAME, REDACTION_PROBE } from './auth-helpers.mjs'
+
 const $ = (id) => document.getElementById(id)
 const FRAME = $('frame')
-const TOKEN_KEY = 'clickvibe.console.token'
-const GOOD_TOKEN = 'fixture-valid-token'
-const SECRET_TOKEN = 'super-secret-token-abc123DEF'
+const REDACTION_PASSWORD = 'qa-fixture-redaction-password'
+const LOGIN_PATH = '/api/v1/auth/login'
+let loginRule = 'passthrough'
+let loginCalls = []
 const BIG_CURSOR = '9223372036854775807' // > 2**53: must survive as a string
 
 function mark(id, ok, text) {
@@ -68,9 +71,9 @@ const snapshot = {
   backends: {},
 }
 const rules = { info: 'passthrough', stream: 'passthrough' }
-let recorded = [] // { path, method, authorization, at }
+let recorded = [] // { path, method, authorizationPresent, sameOrigin, at }
 let streamCallCount = 0
-// Recovery fixture bookkeeping: one login GET, exactly three synthetic 500s,
+// Recovery fixture bookkeeping: one initial snapshot GET, exactly three synthetic 500s,
 // then the final GET parks until the finish stage releases it.
 let infoCallCount = 0
 let recovery500Count = 0
@@ -123,7 +126,7 @@ function handleFixture(path) {
     path === '/api/v1/node/info' ? rules.info : path === '/api/v1/events/stream' ? rules.stream : 'passthrough'
   if (rule === 'passthrough') return undefined
   if (rule === 'recovery-sequence') {
-    // Call 1 verifies the login (old node); the recovery refetch consumes
+    // Call 1 loads the initial snapshot (old node); the recovery refetch consumes
     // exactly three synthetic 500s; the next automatic GET parks here until
     // the finish stage releases it (no new request is issued on release).
     infoCallCount += 1
@@ -131,7 +134,7 @@ function handleFixture(path) {
     if (recovery500Count < 3) {
       recovery500Count += 1
       return fixtureResponse(500, {
-        error: { code: 'internal_error', message: 'snapshot unavailable for Bearer ' + GOOD_TOKEN },
+        error: { code: 'internal_error', message: 'snapshot unavailable for secret=' + REDACTION_PROBE },
       })
     }
     return new Promise((resolve) => {
@@ -140,18 +143,11 @@ function handleFixture(path) {
   }
   if (rule === 'resync-snapshot')
     return fixtureResponse(200, { ...snapshot, node_id: streamCallCount ? 'resynced-node' : 'qa-node' })
-  if (rule === '401')
-    return fixtureResponse(401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
-  if (rule === '500') return fixtureResponse(500, { error: { code: 'internal_error', message: 'internal error' } })
-  if (rule === 'custom500')
-    return fixtureResponse(500, {
-      error: {
-        code: 'verifier_crash',
-        message: 'verifier crashed for token ' + SECRET_TOKEN + ' (Bearer ' + SECRET_TOKEN + ')',
-      },
-    })
-  if (rule === 'malformed') return fixtureResponse(200, '<html>gateway oops</html>')
-  if (rule === 'network') return Promise.reject(new TypeError('Failed to fetch'))
+  if (rule === '401') {
+    return expireFixture().then(() =>
+      fixtureResponse(401, { error: { code: 'unauthorized', message: 'missing or invalid web session' } }),
+    )
+  }
   if (rule === 'resync-once') {
     // Every stream call stays in-page: a real network stream would be
     // aborted by the next flow's reload and recorded as a network error.
@@ -165,13 +161,51 @@ function handleFixture(path) {
   return undefined
 }
 
+function handleLoginFailure(rule) {
+  if (rule === '401')
+    return fixtureResponse(401, { error: { code: 'invalid_credentials', message: 'invalid credentials' } })
+  if (rule === '500') return fixtureResponse(500, { error: { code: 'internal_error', message: 'internal error' } })
+  if (rule === 'custom500')
+    return fixtureResponse(500, {
+      error: {
+        code: 'verifier_crash',
+        message: 'verifier rejected ' + REDACTION_PASSWORD + ' and secret=' + REDACTION_PROBE,
+      },
+    })
+  if (rule === 'malformed') return fixtureResponse(200, '<html>gateway oops</html>')
+  if (rule === 'network') return Promise.reject(new TypeError('Failed to fetch'))
+  return undefined
+}
+
+async function expireFixture() {
+  const response = await fetch('/qa/auth-expire', { method: 'POST' })
+  if (!response.ok) throw new Error('Fixture session expiry failed')
+}
+
 function installWrapper() {
   const W = iframeWin()
   const originalFetch = W.fetch.bind(W)
-  const wrapped = (input, init) => {
+  const wrapped = async (input, init) => {
     const url = new URL(String(input), W.location.origin)
     const path = url.pathname
     const headers = new Headers((init && init.headers) || undefined)
+    const method = init?.method ?? 'GET'
+    const authorizationPresent = headers.has('Authorization')
+    const sameOrigin = init?.credentials === 'same-origin'
+    if (path === '/api/v1/auth/status') return originalFetch(input, init)
+    if (path === LOGIN_PATH) {
+      const body = JSON.parse(init?.body ?? '{}')
+      loginCalls.push({
+        method,
+        authorizationPresent,
+        sameOrigin,
+        bodyMatches:
+          Object.keys(body).length === 2 &&
+          body.username === FIXTURE_USERNAME &&
+          body.password === (loginRule === 'custom500' ? REDACTION_PASSWORD : FIXTURE_PASSWORD),
+      })
+      return handleLoginFailure(loginRule) ?? originalFetch(input, init)
+    }
     // Mirror resume cursors so flows can assert exact Last-Event-ID strings.
     const lastEventId = headers.get('Last-Event-ID')
     if (lastEventId !== null) {
@@ -180,18 +214,19 @@ function installWrapper() {
     }
     recorded.push({
       path: path + url.search,
-      method: (init && init.method) || 'GET',
-      authorization: headers.get('Authorization'),
+      method,
+      authorizationPresent,
+      sameOrigin,
       at: performance.now(),
     })
     if (path === '/api/v1/tasks' && !url.search && (!init?.method || init.method === 'GET')) {
       // These flows deliberately replace the frame or expire the session.
       // Serve the snapshot here so those actions cannot abort a network GET.
-      return Promise.resolve(
-        headers.get('Authorization') === 'Bearer ' + GOOD_TOKEN
-          ? fixtureResponse(200, { tasks: [], stream_cursor: '0' })
-          : fixtureResponse(401, { error: { code: 'unauthorized', message: 'Invalid fixture Bearer token' } }),
-      )
+      return fixtureResponse(200, { tasks: [], stream_cursor: '0' })
+    }
+    if (path === '/api/v1/events/stream' && rules.stream === 'resync-once' && streamCallCount === 0) {
+      // Render the initial snapshot before the first resync invalidates it.
+      await waitFor(() => q('[data-testid="node-id"]')?.textContent, Boolean)
     }
     const fixture = handleFixture(path)
     if (fixture !== undefined) return Promise.resolve(fixture)
@@ -202,9 +237,9 @@ function installWrapper() {
 
 // --- Flow helpers ---------------------------------------------------------
 async function resetFrame() {
-  try {
-    iframeWin().localStorage.removeItem(TOKEN_KEY)
-  } catch {}
+  await expireFixture()
+  loginRule = 'passthrough'
+  loginCalls = []
   rules.info = 'passthrough'
   rules.stream = 'passthrough'
   streamCallCount = 0
@@ -218,12 +253,23 @@ async function resetFrame() {
   const reloaded = new Promise((resolvePromise) => FRAME.addEventListener('load', resolvePromise, { once: true }))
   FRAME.contentWindow.location.reload()
   await reloaded
-  await waitFor(() => q('[data-testid="token-input"]'), Boolean)
+  await waitFor(() => q('[data-testid="auth-password"]'), Boolean)
 }
 
-async function login(token) {
-  typeInto('[data-testid="token-input"]', token)
+async function login(password) {
+  typeInto('[data-testid="auth-username"]', FIXTURE_USERNAME)
+  typeInto('[data-testid="auth-password"]', password)
   clickIn('[data-testid="sign-in"]')
+}
+
+function oneLogin() {
+  return (
+    loginCalls.length === 1 &&
+    loginCalls[0].method === 'POST' &&
+    loginCalls[0].sameOrigin &&
+    !loginCalls[0].authorizationPresent &&
+    loginCalls[0].bodyMatches
+  )
 }
 
 function errorText() {
@@ -231,15 +277,16 @@ function errorText() {
 }
 
 // --- Failure flows --------------------------------------------------------
-async function flowLoginFailure(kind, token, asserts, marker) {
+async function flowLoginFailure(kind, password, asserts, marker) {
   try {
     await resetFrame()
-    rules.info = kind
-    await login(token)
+    loginRule = kind
+    await login(password)
     await waitFor(errorText, (text) => text.length > 0)
     const text = errorText()
     const problems = asserts(text)
-    if (iframeWin().localStorage.getItem(TOKEN_KEY) !== null) problems.push('failed credential was stored')
+    if ((await authStatus()).authenticated) problems.push('failed login authenticated')
+    if (!oneLogin()) problems.push('expected exactly one correctly shaped sign-in POST')
     if (text.length > 280 || /[\r\n]/.test(text)) problems.push('diagnostic is not a bounded single line')
     mark(
       marker,
@@ -248,7 +295,7 @@ async function flowLoginFailure(kind, token, asserts, marker) {
         ? marker.replace('m-', '') + ' ok'
         : marker.replace('m-', '') + ' FAIL: ' + problems.join('; '),
     )
-    if (problems.length > 0) detail('[' + marker + '] message: ' + text)
+    if (problems.length > 0) detail('[' + marker + '] ' + problems.join('; '))
   } catch (error) {
     mark(marker, false, marker.replace('m-', '') + ' FAIL: ' + error.message)
   }
@@ -259,15 +306,15 @@ async function flowExpiry() {
   try {
     await resetFrame()
     rules.stream = '401'
-    await login(GOOD_TOKEN)
+    await login(FIXTURE_PASSWORD)
     // The app signs in, connects the stream, gets the fixture 401, clears the
     // session and returns to the gate with an explicit sign-in-again notice.
     await waitFor(() => q('[data-testid="expired-notice"]')?.textContent ?? null, Boolean)
     const notice = q('[data-testid="expired-notice"]').textContent
     await new Promise((resolve) => setTimeout(resolve, 650))
     const terminal = recorded.filter((entry) => entry.path === '/api/v1/events/stream').length === 1
-    const cleared = iframeWin().localStorage.getItem(TOKEN_KEY) === null
-    const ok = cleared && terminal && notice.includes('Sign in again') && notice.includes('401')
+    const cleared = !(await authStatus()).authenticated
+    const ok = oneLogin() && cleared && terminal && notice.includes('Sign in again') && notice.includes('401')
     mark(marker, ok, ok ? 'expiry ok' : 'expiry FAIL: cleared=' + cleared + ' notice=' + notice)
   } catch (error) {
     mark(marker, false, 'expiry FAIL: ' + error.message)
@@ -281,7 +328,7 @@ async function flowResync() {
     rules.info = 'resync-snapshot'
     rules.stream = 'resync-once'
     const infoCallsBefore = recorded.filter((entry) => entry.path === '/api/v1/node/info').length
-    await login(GOOD_TOKEN)
+    await login(FIXTURE_PASSWORD)
     await waitFor(
       () => q('[data-testid="stream-status"]')?.getAttribute('data-state') ?? null,
       (state) => state === 'live',
@@ -293,7 +340,7 @@ async function flowResync() {
     )
     const streamCalls = recorded.filter((entry) => entry.path === '/api/v1/events/stream')
     const infoCallsAfter = recorded.filter((entry) => entry.path === '/api/v1/node/info').length
-    const resumeAuth = streamCalls.length >= 2 ? streamCalls[1].authorization : null
+    const resume = streamCalls[1]
     const lastEventIdMirror = window.__qaLastEventIds ?? []
     const problems = []
     if (streamCalls.length < 2)
@@ -301,7 +348,7 @@ async function flowResync() {
     if (infoCallsAfter < infoCallsBefore + 2) problems.push('node info snapshot was not refetched after resync')
     if (!lastEventIdMirror.includes(BIG_CURSOR))
       problems.push('Last-Event-ID cursor missing; saw ' + JSON.stringify(lastEventIdMirror))
-    if (resumeAuth !== 'Bearer ' + GOOD_TOKEN) problems.push('reconnect lost bearer header')
+    if (!resume?.sameOrigin || resume.authorizationPresent) problems.push('reconnect used unexpected authentication')
     mark(marker, problems.length === 0, problems.length === 0 ? 'resync ok' : 'resync FAIL: ' + problems.join('; '))
     if (problems.length > 0)
       detail(
@@ -324,7 +371,7 @@ async function flowReconnect() {
   try {
     await resetFrame()
     rules.stream = 'drop-once'
-    await login(GOOD_TOKEN)
+    await login(FIXTURE_PASSWORD)
     await waitFor(
       () => q('[data-testid="stream-status"]')?.getAttribute('data-state') ?? null,
       (state) => state === 'live',
@@ -376,14 +423,14 @@ function resizeFrame(width, height) {
   FRAME.style.height = height + 'px'
 }
 
-/** Every recorded call must be an exact-path GET with the exact Bearer header.
+/** Every recorded call must be an exact-path GET with the same-origin credentials.
  *  The live Tasks page adds the authenticated tasks snapshot GET. */
 function exactHeaders(problems, entries, label) {
   for (const entry of entries) {
     if (entry.path !== '/api/v1/node/info' && entry.path !== '/api/v1/events/stream' && entry.path !== '/api/v1/tasks')
       problems.push(label + ' unexpected path ' + entry.path)
     if (entry.method !== 'GET') problems.push(label + ' method ' + entry.method)
-    if (entry.authorization !== 'Bearer ' + GOOD_TOKEN) problems.push(label + ' wrong authorization header')
+    if (!entry.sameOrigin || entry.authorizationPresent) problems.push(label + ' unexpected authentication')
   }
 }
 
@@ -403,8 +450,8 @@ async function flowRecoveryStale() {
     await resetFrame()
     rules.info = 'recovery-sequence'
     rules.stream = 'resync-once'
-    await login(GOOD_TOKEN)
-    // The verified login snapshot is the old node.
+    await login(FIXTURE_PASSWORD)
+    // The initial authenticated snapshot is the old node.
     await waitFor(
       () => q('[data-testid="node-id"]')?.textContent,
       (id) => id === 'old-node',
@@ -426,7 +473,8 @@ async function flowRecoveryStale() {
     // Exactly three synthetic 500s were consumed; every GET so far is exact.
     if (recovery500Count !== 3) problems.push('expected exactly 3 synthetic 500s, got ' + recovery500Count)
     const infoCalls = recorded.filter((entry) => entry.path === '/api/v1/node/info')
-    if (infoCalls.length !== 4) problems.push('expected 4 info GETs so far (login + 3x500), got ' + infoCalls.length)
+    if (infoCalls.length !== 4) problems.push('expected 4 info GETs so far (initial + 3x500), got ' + infoCalls.length)
+    if (!oneLogin()) problems.push('expected one correctly shaped sign-in POST')
     exactHeaders(problems, recorded, 'recovery')
     const streamCalls = recorded.filter((entry) => entry.path === '/api/v1/events/stream')
     if (streamCalls.length !== 2)
@@ -464,10 +512,10 @@ async function flowRecoveryStale() {
     )
     if (causes.length < 2) problems.push('expected causes in the sidebar and tasks card, got ' + causes.length)
     for (const cause of causes) {
-      if (!cause.includes('HTTP 500') || !cause.includes('snapshot unavailable for Bearer ***'))
+      if (!cause.includes('HTTP 500') || !cause.includes('snapshot unavailable for secret=***'))
         problems.push('missing redacted failure cause: ' + JSON.stringify(cause))
       if (cause.length > 280 || /\r|\n/.test(cause)) problems.push('cause is not a bounded single line')
-      if (cause.includes(GOOD_TOKEN) || cause.includes(SECRET_TOKEN)) problems.push('cause leaked a credential')
+      if (cause.includes(REDACTION_PROBE)) problems.push('cause leaked a credential')
     }
     if (iframeWin().location.pathname !== '/tasks') problems.push('expected the original Tasks route')
     window.__qaRecovery = {
@@ -525,6 +573,7 @@ async function flowRecoveryRecovered() {
     const infoCalls = recorded.filter((entry) => entry.path === '/api/v1/node/info')
     if (infoCalls.length !== stage1.infoCalls + 1)
       problems.push('parked GET was replaced instead of resolved: ' + stage1.infoCalls + ' -> ' + infoCalls.length)
+    if (!oneLogin()) problems.push('expected one correctly shaped sign-in POST')
     exactHeaders(problems, recorded, 'recovery')
     const streamCalls = recorded.filter((entry) => entry.path === '/api/v1/events/stream')
     if (streamCalls.length !== stage1.streamCalls)
@@ -548,13 +597,13 @@ async function flowRecoveryRecovered() {
 $('btn-401').addEventListener('click', () => {
   void flowLoginFailure(
     '401',
-    GOOD_TOKEN,
+    FIXTURE_PASSWORD,
     (text) => {
       const problems = []
       if (!text.includes('401')) problems.push('no 401 mention')
-      if (!text.includes('missing or invalid bearer token')) problems.push('daemon error detail missing')
-      if (!text.toLowerCase().includes('token')) problems.push('no token guidance')
-      if (text.includes(GOOD_TOKEN)) problems.push('token echoed back')
+      if (!text.includes('invalid credentials')) problems.push('daemon error detail missing')
+      if (!text.includes('Check the username and password')) problems.push('no sign-in guidance')
+      if (text.includes(FIXTURE_PASSWORD)) problems.push('password echoed back')
       return problems
     },
     'm-401',
@@ -563,7 +612,7 @@ $('btn-401').addEventListener('click', () => {
 $('btn-500').addEventListener('click', () => {
   void flowLoginFailure(
     '500',
-    GOOD_TOKEN,
+    FIXTURE_PASSWORD,
     (text) => {
       const problems = []
       if (!text.includes('500')) problems.push('no 500 mention')
@@ -577,11 +626,11 @@ $('btn-500').addEventListener('click', () => {
 $('btn-malformed').addEventListener('click', () => {
   void flowLoginFailure(
     'malformed',
-    GOOD_TOKEN,
+    FIXTURE_PASSWORD,
     (text) => {
       const problems = []
       if (!text.includes('unexpected response')) problems.push('no malformed explanation')
-      if (!text.includes('JSON node snapshot') || text.includes('gateway oops'))
+      if (!text.includes('Check the daemon or proxy') || text.includes('gateway oops'))
         problems.push('unsafe or missing malformed-body guidance')
       return problems
     },
@@ -591,7 +640,7 @@ $('btn-malformed').addEventListener('click', () => {
 $('btn-network').addEventListener('click', () => {
   void flowLoginFailure(
     'network',
-    GOOD_TOKEN,
+    FIXTURE_PASSWORD,
     (text) => {
       const problems = []
       if (!text.includes('Cannot reach the daemon')) problems.push('no network guidance')
@@ -603,10 +652,10 @@ $('btn-network').addEventListener('click', () => {
 $('btn-redact').addEventListener('click', () => {
   void flowLoginFailure(
     'custom500',
-    SECRET_TOKEN,
+    REDACTION_PASSWORD,
     (text) => {
       const problems = []
-      if (text.includes(SECRET_TOKEN)) problems.push('token leaked verbatim')
+      if (text.includes(REDACTION_PASSWORD) || text.includes(REDACTION_PROBE)) problems.push('secret leaked verbatim')
       if (!text.includes('***')) problems.push('no redaction marker')
       if (!text.includes('verifier_crash')) problems.push('daemon code missing')
       return problems

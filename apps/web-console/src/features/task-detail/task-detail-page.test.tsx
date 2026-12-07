@@ -294,7 +294,6 @@ beforeEach(() => {
   useSessionStore.setState({
     phase: 'ready',
     sessionId: 3,
-    token: 'test-token',
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -306,7 +305,6 @@ afterEach(() => {
   useSessionStore.setState({
     phase: 'anonymous',
     sessionId: 0,
-    token: null,
     notice: null,
     bootError: null,
     loginBusy: false,

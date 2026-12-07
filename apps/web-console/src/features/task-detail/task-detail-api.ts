@@ -6,7 +6,8 @@
  * - Reads may retry on transient failures; writes never retry. An uncertain
  *   write outcome is reconciled by the caller (same Idempotency-Key on an
  *   explicit repetition of the same guarded intent, then snapshot refresh).
- * - The token travels only in the Authorization header.
+ * - Requests carry no Authorization header: the session cookie travels via
+ *   same-origin credentials only.
  * - 401 that survives to the result expires the session; everything else is
  *   a bounded, redacted, panel-local failure.
  */
@@ -51,13 +52,11 @@ export function invalidateTaskQueries(cache: QueryClient, taskId: string): void 
 // ---------------------------------------------------------------------------
 
 export async function fetchTaskDetail(
-  token: string,
   taskId: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<TaskDetailData> {
   const data = await getJson<unknown>({
-    token,
     path: `/api/v1/tasks/${encodeURIComponent(taskId)}`,
     fetchImpl,
     signal,
@@ -133,13 +132,11 @@ export interface TaskActorsData {
 }
 
 export async function fetchTaskActors(
-  token: string,
   taskId: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<TaskActorsData> {
   const data = await getJson<unknown>({
-    token,
     path: `/api/v1/tasks/${encodeURIComponent(taskId)}/actors`,
     fetchImpl,
     signal,
@@ -231,7 +228,6 @@ const WRITE_ENDPOINTS: ReadonlySet<string> = new Set([
 ])
 
 export interface TaskActionInput {
-  token: string
   taskId: string
   /** reply|steer hit /tasks/{id}/{endpoint}; others hit /tasks/{id}/actions/{endpoint}. */
   endpoint: string
@@ -248,7 +244,6 @@ export interface TaskActionInput {
  * surface as bounded, redacted ApiFailures.
  */
 export async function postTaskAction({
-  token,
   taskId,
   endpoint,
   body,
@@ -272,14 +267,15 @@ export async function postTaskAction({
       pending = fetchImpl(path, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${token}`,
           Accept: 'application/json',
           'Content-Type': 'application/json',
           'Idempotency-Key': idempotencyKey,
         },
         body,
         signal: deadline.signal,
-        credentials: 'omit',
+        // Cookie-authenticated write: same-origin credentials only, no
+        // Authorization header.
+        credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
       })
@@ -299,7 +295,7 @@ export async function postTaskAction({
           cause: `timed out after ${NODE_INFO_TIMEOUT_MS / 1000}s (request deadline)`,
         } satisfies ApiFailure
       }
-      throw networkFailure(cause, token)
+      throw networkFailure(cause)
     }
 
     let bodyText: string
@@ -307,14 +303,14 @@ export async function postTaskAction({
       bodyText = await raceWithDeadline(response.text(), deadline)
     } catch (cause: unknown) {
       if (signal?.aborted) throw cause
-      const failure = knownStatusBodyFailure(response.status, cause, token)
+      const failure = knownStatusBodyFailure(response.status, cause)
       if (response.ok && failure.kind === 'server') {
         throw { kind: 'malformed', status: response.status, message: failure.message } satisfies ApiFailure
       }
       throw failure
     }
     if (!response.ok) {
-      throw parseDaemonError(response.status, bodyText, token)
+      throw parseDaemonError(response.status, bodyText)
     }
     let parsed: unknown
     try {
@@ -345,42 +341,49 @@ export async function postTaskAction({
 // Session-guarded query hooks (mirrors api/use-node-info.ts conventions)
 // ---------------------------------------------------------------------------
 
-function guardUnauthorized(cause: unknown, token: string, sessionId: number, signal: AbortSignal): never {
-  const failure = asApiFailure(cause, token)
+function guardUnauthorized(cause: unknown, sessionId: number, signal: AbortSignal): never {
+  const failure = asApiFailure(cause)
   const session = useSessionStore.getState()
-  if (!signal.aborted && failure.kind === 'unauthorized' && session.sessionId === sessionId) {
+  // Only a live, ready session may be expired: late 401s from an aborted or
+  // superseded session must never tear down the current one.
+  if (
+    !signal.aborted &&
+    failure.kind === 'unauthorized' &&
+    session.phase === 'ready' &&
+    session.sessionId === sessionId
+  ) {
     session.expire(describeSessionFailure(failure))
   }
   throw cause
 }
 
-export function createTaskDetailQueryFn(token: string, sessionId: number, taskId: string, fetchImpl?: typeof fetch) {
+export function createTaskDetailQueryFn(sessionId: number, taskId: string, fetchImpl?: typeof fetch) {
   return async ({ signal }: { signal: AbortSignal }): Promise<TaskDetailData> => {
     try {
-      return await fetchTaskDetail(token, taskId, fetchImpl, signal)
+      return await fetchTaskDetail(taskId, fetchImpl, signal)
     } catch (cause) {
-      guardUnauthorized(cause, token, sessionId, signal)
+      guardUnauthorized(cause, sessionId, signal)
     }
   }
 }
 
-export function createTaskActorsQueryFn(token: string, sessionId: number, taskId: string, fetchImpl?: typeof fetch) {
+export function createTaskActorsQueryFn(sessionId: number, taskId: string, fetchImpl?: typeof fetch) {
   return async ({ signal }: { signal: AbortSignal }): Promise<TaskActorsData> => {
     try {
-      return await fetchTaskActors(token, taskId, fetchImpl, signal)
+      return await fetchTaskActors(taskId, fetchImpl, signal)
     } catch (cause) {
-      guardUnauthorized(cause, token, sessionId, signal)
+      guardUnauthorized(cause, sessionId, signal)
     }
   }
 }
 
 /** Task + runs + open attention snapshot. Retries per the app-wide policy. */
 export function useTaskDetail(taskId: string) {
-  const token = useSessionStore((state) => state.token)
+  const phase = useSessionStore((state) => state.phase)
   const sessionId = useSessionStore((state) => state.sessionId)
   return useQuery({
     queryKey: taskDetailKey(taskId),
-    queryFn: token === null ? skipToken : createTaskDetailQueryFn(token, sessionId, taskId),
+    queryFn: phase === 'ready' ? createTaskDetailQueryFn(sessionId, taskId) : skipToken,
   })
 }
 
@@ -389,11 +392,11 @@ export function useTaskDetail(taskId: string) {
  * automatic retries, so the panel never flaps behind the user's back.
  */
 export function useTaskActors(taskId: string) {
-  const token = useSessionStore((state) => state.token)
+  const phase = useSessionStore((state) => state.phase)
   const sessionId = useSessionStore((state) => state.sessionId)
   return useQuery({
     queryKey: taskActorsKey(taskId),
-    queryFn: token === null ? skipToken : createTaskActorsQueryFn(token, sessionId, taskId),
+    queryFn: phase === 'ready' ? createTaskActorsQueryFn(sessionId, taskId) : skipToken,
     retry: false,
   })
 }
