@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Protected-path approval Browser QA</title>
+  <style>
+    body { font: 14px system-ui; }
+    iframe { display: block; width: 375px; height: 690px; border: 1px solid #999; }
+    button { margin-block: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Protected-path approval Browser QA</h1>
+  <button id="verify-overflow">Verify empty preview, failure and retry</button>
+  <output id="overflow-result">Pending</output><br>
+  <button id="verify-revision" disabled>Verify revision change and late evidence</button>
+  <output id="revision-result">Pending</output>
+  <iframe id="console" title="Production task detail at mobile width"></iframe>
+  <script type="module" src="./harness-protected-paths.mjs"></script>
+</body>
+</html>

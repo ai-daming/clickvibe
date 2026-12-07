@@ -71,14 +71,21 @@ type HumanReply struct {
 // Attention is the minimum typed view of the contract Attention schema
 // (needs_input / ready_to_merge / reconcile_required prompts).
 type Attention struct {
-	ID           int64             `json:"id"`
-	TaskID       string            `json:"task_id"`
-	Kind         string            `json:"kind"`
-	Revision     int64             `json:"revision"`
-	PromptText   string            `json:"prompt_text"`
-	Status       string            `json:"status"` // open | resolved
-	ExternalRefs map[string]string `json:"external_refs,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
+	ID             int64             `json:"id"`
+	TaskID         string            `json:"task_id"`
+	Kind           string            `json:"kind"`
+	Revision       int64             `json:"revision"`
+	PromptText     string            `json:"prompt_text"`
+	Status         string            `json:"status"` // open | resolved
+	ExternalRefs   map[string]string `json:"external_refs,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	ProtectedPaths *ApprovalPaths    `json:"protected_paths,omitempty"`
+}
+
+// ApprovalPaths holds all or a contiguous page of one approval's evidence.
+type ApprovalPaths struct {
+	Paths []string `json:"paths"`
+	Total int      `json:"total"`
 }
 
 // TaskDetail mirrors GET /api/v1/tasks/{id}: the Task fields inlined (the

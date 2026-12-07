@@ -218,6 +218,34 @@ export function mergeTaskActors() {
   return { task_id: MERGE_TASK_ID, actors: [], mailbox: [] }
 }
 
+export const PROTECTED_TASK_ID = 'qa-task-protected'
+export const PROTECTED_FIRST_REVISION = 31
+export const PROTECTED_NEXT_REVISION = 32
+export const PROTECTED_FINAL_REVISION = 33
+export const PROTECTED_LITERAL_PATH = 'deploy/[policy]  <rules>.yaml'
+export const PROTECTED_LONG_PATH = `deploy/${'long-path-'.repeat(65)}rules.yaml`
+export const PROTECTED_REPLACEMENT_PATH = 'deploy/current.yaml'
+export const PROTECTED_FULL_PATHS = [PROTECTED_LITERAL_PATH, PROTECTED_LONG_PATH]
+export const PROTECTED_REPLACEMENT_PATHS = [PROTECTED_REPLACEMENT_PATH, ...PROTECTED_FULL_PATHS]
+
+export function protectedTaskDetail(approvalRevision, preview) {
+  const detail = mergeTaskDetail()
+  return {
+    ...detail,
+    id: PROTECTED_TASK_ID,
+    title: 'Fixture: protected-path merge approval',
+    revision: approvalRevision + 1,
+    review_report: '',
+    attention: {
+      ...detail.attention,
+      id: approvalRevision + 100,
+      task_id: PROTECTED_TASK_ID,
+      revision: approvalRevision,
+      protected_paths: preview,
+    },
+  }
+}
+
 const ZERO_TIME = '0001-01-01T00:00:00Z'
 
 // NDJSON log lines per run (RunLogEntry: ts/type/detail/tokens_in/tokens_out).

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
 import { type TaskActorsData, taskActorsKey, taskDetailKey } from './task-detail-api'
-import type { TaskDetailData } from './task-detail-model'
+import type { TaskAttention, TaskDetailData } from './task-detail-model'
 import { TaskDetailPage, TaskRefreshError } from './task-detail-page'
 
 // ---------------------------------------------------------------------------
@@ -664,6 +664,99 @@ describe('TaskDetailPage review report display boundary', () => {
     // The original text renders byte-for-byte through the fallback (React
     // escapes the double quotes in text content).
     expect(html).toContain('{&quot;decision&quot;: &quot;APPROVE&quot;}')
+  })
+})
+
+describe('TaskDetailPage protected-path approval evidence', () => {
+  // Zustand uses the initial store snapshot during server rendering.
+  const initialSession = useSessionStore.getInitialState()
+  const originalSession = { ...initialSession }
+
+  beforeEach(() => {
+    Object.assign(initialSession, { phase: 'ready', sessionId: 3 })
+  })
+
+  afterEach(() => {
+    Object.assign(initialSession, originalSession)
+  })
+
+  const attention: TaskAttention = {
+    ...DETAIL.attention!,
+    kind: 'ready_to_merge',
+    revision: 10,
+    prompt_text: 'Confirm the merge.',
+  }
+
+  function approval(overrides: Partial<TaskAttention> = {}) {
+    return renderWithDetail({ state: 'ready_to_merge', attention: { ...attention, ...overrides } })
+  }
+
+  function expectEnabledApproval(html: string) {
+    const button = /<button[^>]*data-testid="action-approve_merge"[^>]*>/.exec(html)?.[0]
+    expect(button).toBeDefined()
+    expect(button).not.toContain(' disabled=')
+  }
+
+  it('renders a complete single path as literal text with its exact spaces and no read control', () => {
+    const html = approval({ protected_paths: { paths: ['deploy/[policy]  <rules>.yaml'], total: 1 } })
+    const evidence = /data-testid="protected-paths"[^>]*>(.*?)<\/section>/s.exec(textOf(html))?.[1] ?? ''
+    expect(evidence).toContain('deploy/[policy]  &lt;rules&gt;.yaml')
+    expect(evidence).toContain('whitespace-break-spaces')
+    expect(evidence).toContain('wrap-anywhere')
+    expect(evidence).not.toContain('<button')
+    expectEnabledApproval(html)
+  })
+
+  it.each([
+    [['deploy/first.yaml'], 73],
+    [[], 73],
+  ])('offers a read when the preview %j is shorter than the total', (paths, total) => {
+    const html = approval({ protected_paths: { paths, total } })
+    const evidence = /data-testid="protected-paths"[^>]*>(.*?)<\/section>/s.exec(textOf(html))?.[1] ?? ''
+    expect(evidence).toContain(String(total))
+    expect(evidence).toContain('<button')
+    expect((evidence.match(/<li[ >]/g) ?? []).length).toBe(paths.length)
+  })
+
+  it('preserves the approval card for legacy and malformed optional evidence', () => {
+    for (const html of [approval(), approval({ protected_paths: { paths: [null], total: 1 } })]) {
+      expect(html).toContain('Confirm the merge.')
+      expect(html).not.toContain('data-testid="protected-paths"')
+      expectEnabledApproval(html)
+    }
+  })
+
+  it('withholds cached protected paths when the session is no longer ready', () => {
+    Object.assign(initialSession, { phase: 'anonymous' })
+
+    const html = approval({ protected_paths: { paths: ['deploy/first.yaml'], total: 2 } })
+    expect(html).toContain('Confirm the merge.')
+    expect(html).not.toContain('deploy/first.yaml')
+    expect(html).not.toContain('Read full saved list')
+  })
+
+  it('retains the preview and hides the optional read while task detail refresh has failed', async () => {
+    const cache = makeCache()
+    const key = taskDetailKey(DETAIL.id)
+    cache.setQueryData(key, {
+      ...DETAIL,
+      state: 'ready_to_merge',
+      attention: { ...attention, protected_paths: { paths: ['deploy/first.yaml'], total: 2 } },
+    })
+    await cache.invalidateQueries({ queryKey: key })
+    await expect(
+      cache.fetchQuery({
+        queryKey: key,
+        queryFn: () =>
+          Promise.reject({ kind: 'server', status: 503, code: 'unavailable', message: 'task unavailable' }),
+      }),
+    ).rejects.toMatchObject({ status: 503 })
+
+    const html = renderPage(cache)
+    expect(html).toContain('data-testid="task-refresh-error"')
+    expect(html).toContain('deploy/first.yaml')
+    expect(html).not.toContain('Read full saved list')
+    expect(/<button[^>]*data-testid="action-approve_merge"[^>]*>/.exec(html)?.[0]).toContain(' disabled=')
   })
 })
 

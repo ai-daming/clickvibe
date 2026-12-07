@@ -228,8 +228,7 @@ var (
 	recoveryAPIKey         = regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9_-]{16,}|AKIA[A-Z0-9]{16}|xox[a-z]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{30,})\b`)
 )
 
-func (s *Service) redactConfiguredRecoverySecrets(text string) string {
-	text = recoveryEscape.ReplaceAllString(text, "")
+func (s *Service) redactConfiguredSecrets(text string) string {
 	redact := func(secret string) {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[REDACTED]")
@@ -246,23 +245,35 @@ func (s *Service) redactConfiguredRecoverySecrets(text string) string {
 	for _, name := range []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY"} {
 		redact(os.Getenv(name))
 	}
-	text = strings.Map(func(r rune) rune {
+	return text
+}
+
+func (s *Service) redactConfiguredRecoverySecrets(text string) string {
+	text = s.redactConfiguredSecrets(recoveryEscape.ReplaceAllString(text, ""))
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, text)
-	return text
 }
 
 // recoveryDiagnostic redacts credentials before flattening and bounding notices.
 func (s *Service) recoveryDiagnostic(text string, budget int) string {
-	text = s.redactConfiguredRecoverySecrets(text)
+	return oneLine(redactRecoveryPatterns(s.redactConfiguredRecoverySecrets(text)), budget)
+}
+
+// redactRecoveryCredentials preserves whitespace for literal evidence.
+func (s *Service) redactRecoveryCredentials(text string) string {
+	return redactRecoveryPatterns(s.redactConfiguredSecrets(text))
+}
+
+func redactRecoveryPatterns(text string) string {
 	text = recoveryURLCredentials.ReplaceAllString(text, "${1}[REDACTED]@")
 	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
-	return oneLine(intake.SanitizeSecretsKeepLinks(text), budget)
+	return intake.SanitizeSecretsKeepLinks(text)
 }
 
 // recoveryRunSummary also masks short assignments while keeping the

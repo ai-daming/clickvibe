@@ -219,11 +219,11 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // observation is right.
 //
 // begin is invoked after all guards pass and before the mutating remote call,
-// so the caller can persist intent (e.g. mark the task as merging); if begin
-// fails, nothing is merged. An already-merged PR with the exact reviewed SHA
-// and expected base is a definitive success: begin is not invoked, the base
-// is not re-verified (the merge itself is what advanced it) and no remote
-// merge is issued.
+// so the caller can apply pre-write policy and then persist intent. A begin
+// error is wrapped and prevents the write. An already-merged PR with the
+// exact reviewed SHA and expected base is a definitive success: begin is not
+// invoked, the base is not re-verified (the merge itself advanced it), and
+// no remote merge is issued.
 //
 // After an acknowledged PUT, Merge returns the fresh PR snapshot once it
 // confirms the merge. If confirmation fails, Merge returns ErrUnknownOutcome
