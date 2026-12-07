@@ -386,7 +386,7 @@ func TestWebAuthDatabaseConstraintsAndInputRedaction(t *testing.T) {
 	session, err := db.SetupWebAuth(ctx, "admin", hash, authTestDigest(1), now)
 	requireWebAuthError(t, err, nil)
 	for _, invalid := range []any{make([]byte, 31), strings.Repeat("a", 32)} {
-		if _, err := db.db.Exec(`INSERT INTO web_sessions(digest,user_id,created_at,last_seen_at,expires_at)
+		if _, err := db.db.Exec(`INSERT INTO web_sessions(token_hash,user_id,created_at,last_seen_at,expires_at)
 			VALUES (?,?,0,0,0)`, invalid, session.User.ID); err == nil {
 			t.Fatal("database accepted a digest outside the 32-byte BLOB format")
 		}

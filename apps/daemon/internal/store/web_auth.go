@@ -52,7 +52,7 @@ func (s WebSession) NeedsRenewal(now time.Time) bool {
 const webSessionSelect = `SELECT u.id,u.username,u.role,u.disabled,u.created_at,u.updated_at,
 	s.created_at,s.last_seen_at,s.expires_at
 	FROM web_sessions s JOIN web_users u ON u.id=s.user_id
-	WHERE s.digest=? AND s.expires_at>? AND u.disabled=0`
+	WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0`
 
 func readWebSession(row rowScanner) (WebSession, error) {
 	var session WebSession
@@ -149,7 +149,7 @@ func (s *Store) CreateWebSession(ctx context.Context, userID int64, verifiedHash
 
 func insertWebSession(tx *Tx, userID int64, verifiedHash string, digest [32]byte, now time.Time) (WebSession, error) {
 	var insertedID int64
-	if err := tx.QueryRow(`INSERT INTO web_sessions(digest,user_id,created_at,last_seen_at,expires_at)
+	if err := tx.QueryRow(`INSERT INTO web_sessions(token_hash,user_id,created_at,last_seen_at,expires_at)
 		SELECT ?,id,?,?,? FROM web_users WHERE id=? AND password_hash=? AND disabled=0
 		RETURNING user_id`,
 		digest[:], ns(now), ns(now), ns(now.Add(WebSessionTTL)), userID, verifiedHash).Scan(&insertedID); err != nil {
@@ -180,7 +180,7 @@ func (s *Store) RenewWebSession(ctx context.Context, digest [32]byte, now time.T
 			return nil
 		}
 		if _, err := tx.Exec(`UPDATE web_sessions SET last_seen_at=?,expires_at=?
-			WHERE digest=? AND expires_at>? AND last_seen_at<?
+			WHERE token_hash=? AND expires_at>? AND last_seen_at<?
 			AND user_id IN (SELECT id FROM web_users WHERE disabled=0)`,
 			ns(now), ns(now.Add(WebSessionTTL)), digest[:], ns(now), ns(now.Add(-webSessionRenewAfter))); err != nil {
 			return err
@@ -196,7 +196,7 @@ func (s *Store) RenewWebSession(ctx context.Context, digest [32]byte, now time.T
 
 // DeleteWebSession revokes one session. An absent digest is a no-op.
 func (s *Store) DeleteWebSession(ctx context.Context, digest [32]byte) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE digest=?", digest[:])
+	_, err := s.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE token_hash=?", digest[:])
 	return webAuthError("delete web session", err)
 }
 
@@ -207,11 +207,11 @@ func (s *Store) ChangeWebPassword(ctx context.Context, digest [32]byte, verified
 		var userID int64
 		if err := tx.QueryRow(`UPDATE web_users SET password_hash=?,updated_at=?
 			WHERE password_hash=? AND disabled=0 AND id=(
-				SELECT user_id FROM web_sessions WHERE digest=? AND expires_at>?)
+				SELECT user_id FROM web_sessions WHERE token_hash=? AND expires_at>?)
 			RETURNING id`, newHash, ns(now), verifiedHash, digest[:], ns(now)).Scan(&userID); err != nil {
 			return err
 		}
-		_, err := tx.Exec("DELETE FROM web_sessions WHERE user_id=? AND digest<>?", userID, digest[:])
+		_, err := tx.Exec("DELETE FROM web_sessions WHERE user_id=? AND token_hash<>?", userID, digest[:])
 		return err
 	})
 	return webAuthError("change web password", err)

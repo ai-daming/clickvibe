@@ -459,7 +459,7 @@ CREATE TABLE IF NOT EXISTS web_users (
 	updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS web_sessions (
-	digest BLOB NOT NULL PRIMARY KEY CHECK(length(digest)=32),
+	token_hash BLOB NOT NULL PRIMARY KEY CHECK(length(token_hash)=32),
 	user_id INTEGER NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,
 	created_at INTEGER NOT NULL,
 	last_seen_at INTEGER NOT NULL,
