@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -35,9 +36,90 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
 	store.Task
-	Runs      []store.Run      `json:"runs"`
-	RunTree   []store.RunNode  `json:"run_tree"`
-	Attention *store.Attention `json:"attention"`
+	Runs      []store.Run     `json:"runs"`
+	RunTree   []store.RunNode `json:"run_tree"`
+	Attention *taskAttention  `json:"attention"`
+}
+
+type taskAttention struct {
+	store.Attention
+	ProtectedPaths *approvalPaths `json:"protected_paths,omitempty"`
+}
+
+type approvalPaths struct {
+	Paths []string `json:"paths"`
+	Total int      `json:"total"`
+}
+
+const approvalPathsPreviewBytes = 24 * 1024
+
+// approvalPathPrefix bounds the encoded path array without slicing a filename.
+func approvalPathPrefix(paths []string, keepFirst bool) []string {
+	used := 2
+	for i, path := range paths {
+		encoded, _ := json.Marshal(path)
+		used += len(encoded) + 1
+		if used > approvalPathsPreviewBytes && (!keepFirst || i > 0) {
+			return paths[:i]
+		}
+	}
+	return paths
+}
+
+func redactedApprovalPaths(paths []string) []string {
+	for i, path := range paths {
+		paths[i] = github.RedactDiagnostic(path)
+	}
+	return paths
+}
+
+func projectTaskAttention(a *store.Attention) *taskAttention {
+	if a == nil {
+		return nil
+	}
+	projected := &taskAttention{Attention: a.WithoutProtectedPaths()}
+	if paths := redactedApprovalPaths(a.ProtectedPaths()); len(paths) > 0 {
+		projected.ProtectedPaths = &approvalPaths{Paths: approvalPathPrefix(paths, false), Total: len(paths)}
+	}
+	return projected
+}
+
+// handleApprovalPaths reads the persisted evidence for one approval revision.
+// start selects a 1-based path index for a small page. An unpaged response
+// gives an operator the complete list in machine-readable form.
+func (s *server) handleApprovalPaths(w http.ResponseWriter, r *http.Request) {
+	revision, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
+	if err != nil || revision <= 0 {
+		s.mapError(w, ErrInvalid)
+		return
+	}
+	var start int
+	if input := r.URL.Query().Get("start"); input != "" {
+		start, err = strconv.Atoi(input)
+		if err != nil || start < 1 {
+			s.mapError(w, ErrInvalid)
+			return
+		}
+	}
+	attention, err := s.store.ApprovalAttention(r.Context(), r.PathValue("id"), revision)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	paths := attention.ProtectedPaths()
+	if len(paths) == 0 || start > len(paths) {
+		s.mapError(w, store.ErrNotFound)
+		return
+	}
+	total := len(paths)
+	if start > 0 {
+		start--
+		paths = approvalPathPrefix(redactedApprovalPaths(paths[start:min(start+20, total)]), true)
+	} else {
+		paths = redactedApprovalPaths(paths)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, approvalPaths{Paths: paths, Total: total})
 }
 
 // handleGetTask serves GET /api/v1/tasks/{id}, including runs, the open
@@ -49,7 +131,7 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, taskDetail{
-		Task: task, Runs: runs, RunTree: store.BuildRunTree(runs), Attention: attention,
+		Task: task, Runs: runs, RunTree: store.BuildRunTree(runs), Attention: projectTaskAttention(attention),
 	})
 }
 

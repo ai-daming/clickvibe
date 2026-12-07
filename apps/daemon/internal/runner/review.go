@@ -227,7 +227,7 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		if resume != "" {
 			t.ResumeState = resume
 		}
-	}, milestone)
+	}, milestone, nil)
 	if err != nil {
 		return err
 	}
@@ -952,7 +952,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if repo.MergePolicy == "manual" {
 		// The detached resume already proved this exact approved outcome.
 		// Persisting that verdict required green CI for its frozen candidate.
-		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 })
+		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 }, nil)
 	}
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -977,7 +977,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		return err
 	}
 	if repo.MergePolicy == "manual" {
-		return e.readyForApproval(ctx, task, nil)
+		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
 }

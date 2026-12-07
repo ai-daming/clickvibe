@@ -111,6 +111,7 @@ type Repo struct {
 	GHConfigDir               string   `json:"gh_config_dir,omitempty"`
 	BaseBranch                string   `json:"base_branch"`
 	MergePolicy               string   `json:"merge_policy"`
+	ProtectedPaths            []string `json:"protected_paths,omitempty"`
 	Enabled                   bool     `json:"enabled"`
 	MaxWorkersPerTask         int      `json:"max_workers_per_task"`
 	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
@@ -158,6 +159,7 @@ type defaultsDoc struct {
 	GHConfigDir               string   `json:"gh_config_dir,omitempty"`
 	BaseBranch                string   `json:"base_branch,omitempty"`
 	MergePolicy               string   `json:"merge_policy,omitempty"`
+	ProtectedPaths            []string `json:"protected_paths,omitempty"`
 	Enabled                   *bool    `json:"enabled,omitempty"`
 	MaxWorkersPerTask         *int     `json:"max_workers_per_task,omitempty"`
 	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
@@ -202,23 +204,26 @@ type rawDoc struct {
 	Repos              []json.RawMessage `json:"repos"`
 }
 
-// ReloadCapacity reads only the SIGHUP hot-reloadable node field
-// (max_concurrent_tasks) from the config file at path. When the key is
-// omitted from a valid JSON object, the startup default (3) applies; any
-// invalid input returns an error so the active configuration is preserved.
-// Returned errors are self-contained (path, size or JSON syntax cause) and
-// never include file contents or resolved credentials, so they are safe to
-// log verbatim.
+// ReloadCapacity validates protected_paths and returns the only SIGHUP
+// hot-reloadable setting, max_concurrent_tasks. When that key is omitted,
+// the startup default (3) applies. A validation error leaves the active
+// configuration in place. Errors never include file contents or resolved
+// credentials and can be logged verbatim.
 func ReloadCapacity(path string) (int, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	var doc struct {
-		MaxConcurrentTasks *int `json:"max_concurrent_tasks"`
+		MaxConcurrentTasks *int            `json:"max_concurrent_tasks"`
+		Defaults           json.RawMessage `json:"defaults"`
+		Repos              json.RawMessage `json:"repos"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return 0, fmt.Errorf("config: parse json (%d bytes): %w", len(data), err)
+	}
+	if err := validateReloadProtectedPaths(doc.Defaults, doc.Repos); err != nil {
+		return 0, err
 	}
 	if doc.MaxConcurrentTasks == nil {
 		return 3, nil
@@ -294,7 +299,10 @@ func Parse(data []byte) (Config, error) {
 
 	def := resolveDefaults(raw.Defaults)
 
-	// Validate defaults even if every repo supplies its own thresholds.
+	// Validate defaults even if every repo supplies an override.
+	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
+		return Config{}, fmt.Errorf("config: defaults.%w", err)
+	}
 	if def.MaxConsecutiveDesignTrips < 0 {
 		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
 	}
@@ -403,6 +411,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MergePolicy != "" {
 		dst.MergePolicy = strings.TrimSpace(ov.MergePolicy)
+	}
+	if ov.ProtectedPaths != nil {
+		dst.ProtectedPaths = ov.ProtectedPaths
 	}
 	if ov.Enabled != nil {
 		dst.Enabled = *ov.Enabled
@@ -565,6 +576,9 @@ func validateRepo(r Repo) error {
 	}
 	if !validMergePolicies[strings.TrimSpace(r.MergePolicy)] {
 		return fmt.Errorf("merge_policy %q must be one of manual, auto-if-green", r.MergePolicy)
+	}
+	if err := validateProtectedPaths(r.ProtectedPaths); err != nil {
+		return err
 	}
 	if r.MaxWorkersPerTask <= 0 {
 		return fmt.Errorf("max_workers_per_task must be > 0")

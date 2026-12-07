@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -221,5 +223,59 @@ func TestRepoHotOverridesPreserveEmptyLabelAndCredentialIdentity(t *testing.T) {
 	if err != nil || got.Enabled || got.GHConfigDir != "/test/company" || got.GitHubCommentFeedback ||
 		got.RequiredLabel != "" || newTag == initialTag {
 		t.Fatalf("unexpected effective config after reopening: %+v tag=%v err=%v", got, newTag, err)
+	}
+}
+
+func TestRepoHotOverridesPreserveProtectedPathsFileConfig(t *testing.T) {
+	ctx := t.Context()
+	const name = "acme/example"
+	load := func(pattern string) config.Config {
+		t.Helper()
+		cfg, err := config.Parse(fmt.Appendf(nil, `{
+			"node_id":"test", "state_dir":"/tmp/clickvibe",
+			"repos":[{"repo":%q,"protected_paths":[%q]}]
+		}`, name, pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repos := Repos{Config: load("core/**"), Store: db}
+	_, tag, err := repos.Get(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(etag, payload string) error {
+		return db.Change(ctx, func(tx *store.Tx) error {
+			_, _, err := repos.Update(ctx, tx, name, etag, []byte(payload))
+			return err
+		})
+	}
+	if err := update(tag, `{"merge_policy":"auto-if-green"}`); err != nil {
+		t.Fatal(err)
+	}
+	got, next, err := repos.Get(ctx, name)
+	if err != nil || !slices.Equal(got.ProtectedPaths, []string{"core/**"}) || got.MergePolicy != "auto-if-green" {
+		t.Fatalf("hot patch lost effective policy: %+v, %v", got, err)
+	}
+	if err := update(next, `{"protected_paths":[]}`); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unexpected hot patch result: %v", err)
+	}
+	persisted, err := db.Override(ctx, name)
+	if err != nil || strings.Contains(string(persisted.Payload), "protected_paths") {
+		t.Fatalf("protected paths reached the persisted hot payload: %+v, %v", persisted, err)
+	}
+	// A restart sees the new file setting alongside the persisted override.
+	restarted := Repos{Config: load("release/**"), Store: db}
+	got, readTag, err := restarted.Get(ctx, name)
+	if err != nil || !slices.Equal(got.ProtectedPaths, []string{"release/**"}) ||
+		got.MergePolicy != "auto-if-green" || readTag != next {
+		t.Fatalf("restart did not preserve the applied settings: %+v, %v", got, err)
 	}
 }

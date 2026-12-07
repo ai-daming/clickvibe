@@ -113,6 +113,10 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 			"话题与任务状态暂时不一致，请稍后再试或联系管理员核对。", "mismatch")
 	}
 
+	if fields := strings.Fields(msg.Text); len(fields) > 0 && strings.EqualFold(fields[0], approvalPathsCommand) {
+		return s.replyApprovalPaths(ctx, binding, msg, client, detail, fields[1:])
+	}
+
 	switch detail.State {
 	case stateRunning, stateReviewing:
 		return s.handleRunningReply(ctx, binding, route, msg, client, detail)

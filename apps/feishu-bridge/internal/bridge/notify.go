@@ -190,6 +190,9 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 
 const needsInputIntro = "任务想跟你确认几个问题："
 
+// Keep in sync with the daemon HITL ready_to_merge prompt's first-line prefix.
+const protectedPathsApprovalPrefix = "保护路径审批 · "
+
 // Review-pause display copy (issue #300): a daemon-generated review pause
 // replaces the generic needs_input intro with a phase-specific trusted
 // intro and names the one in-thread recovery action valid for the phase.
@@ -216,7 +219,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	if scoped {
 		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
 	}
-	var core, appendix string
+	var core, appendix, policyReason string
 	// cardPhase is the display phase stored with the card: the attention
 	// kind by default, upgraded only for a daemon-generated review pause.
 	// Routing, mentions and the outbox key stay keyed on the kind.
@@ -254,6 +257,19 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			instructions = mergeReadyApprovalPrefix + instructions
 		}
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
+		line, _, _ := strings.Cut(attention.PromptText, "\n")
+		if reason, ok := strings.CutPrefix(line, protectedPathsApprovalPrefix); ok {
+			if strings.HasPrefix(reason, "命中受保护路径") && attention.ProtectedPaths == nil {
+				legacy := protectedPathEscapes.Replace(s.redactRecoveryCredentials(reason))
+				// A legacy match line may already have been clipped before storage.
+				policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+legacy, 540) + "\n历史审批的路径列表可能不完整。"
+			} else if attention.ProtectedPaths == nil {
+				safe := s.recoveryDiagnostic(reason, 512)
+				if safe != "" {
+					policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+safe, 540)
+				}
+			}
+		}
 	case kindReconcile:
 		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
 		// Split before redacting and flattening the diagnostic, so each block
@@ -271,11 +287,18 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			instructions = recoveryNotice("", route, binding, &detail, nil)
 		}
 	}
+	coreLimit := feishu.AttentionCoreRunes
+	var policyBlock string
+	if policyReason != "" {
+		// The policy line is literal even when a Git filename contains markup.
+		policyBlock = "\n\n```\n" + policyReason + "\n```"
+		coreLimit -= len([]rune(policyBlock))
+	}
 	if reviewPause {
 		core = boundReviewPauseCore(prefix, core)
 		appendix = dedupeReviewAppendix(core, appendix)
 	} else {
-		core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
+		core = feishu.AttentionMarkdown(core, coreLimit)
 	}
 	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 
@@ -287,7 +310,15 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	}
 
-	body, cardCore := prefix, prefix
+	if attention.Kind == kindReadyToMerge && attention.ProtectedPaths != nil && attention.ProtectedPaths.Total > 0 {
+		payload := s.protectedApprovalPayload(attention, prefix, core, appendix, strings.TrimSpace(instructions), link, mentions)
+		return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
+	}
+
+	body, cardCore := prefix, prefix+policyBlock
+	if policyReason != "" {
+		body += "\n" + policyReason
+	}
 	if core != "" {
 		cardCore += "\n\n" + core
 		if attention.Kind == kindReconcile {

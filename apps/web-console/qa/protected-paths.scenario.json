@@ -1,0 +1,13 @@
+{
+  "path": "/qa/harness-protected-paths.html",
+  "service": {
+    "command": ["node", "apps/web-console/qa/server.mjs"],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#verify-overflow" },
+    { "action": "expect_text", "selector": "#overflow-result", "text": "Cookie sign-in, safe failure, authenticated retry and literal wrapped paths passed" },
+    { "action": "click", "selector": "#verify-revision" },
+    { "action": "expect_text", "selector": "#revision-result", "text": "Revision-scoped requests, stale evidence and complete single match passed" }
+  ]
+}

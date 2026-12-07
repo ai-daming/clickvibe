@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -157,6 +159,46 @@ func (tx *Tx) NewReconcileAttention(task Task, prompt string, refs map[string]st
 	return tx.newAttention(task, AttentionReconcile, prompt, refs)
 }
 
+// protectedPathsRef stores the redacted list in the attention transaction.
+const (
+	protectedPathsRef     = "protected_paths_v1"
+	AttentionReadyToMerge = "ready_to_merge"
+)
+
+func (tx *Tx) NewProtectedPathsAttention(task Task, prompt string, paths []string) error {
+	if task.State != ReadyToMerge || len(paths) == 0 {
+		return errors.New("protected paths require a merge approval with matching evidence")
+	}
+	raw, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	return tx.newAttention(task, AttentionReadyToMerge, prompt, map[string]string{protectedPathsRef: string(raw)})
+}
+
+func (a Attention) ProtectedPaths() []string {
+	var paths []string
+	if a.Kind == AttentionReadyToMerge && json.Unmarshal([]byte(a.ExternalRefs[protectedPathsRef]), &paths) == nil {
+		return paths
+	}
+	return nil
+}
+
+// WithoutProtectedPaths omits the full evidence from ordinary attention payloads.
+func (a Attention) WithoutProtectedPaths() Attention {
+	if _, ok := a.ExternalRefs[protectedPathsRef]; ok {
+		a.ExternalRefs = maps.Clone(a.ExternalRefs)
+		delete(a.ExternalRefs, protectedPathsRef)
+	}
+	return a
+}
+
+func (s *Store) ApprovalAttention(ctx context.Context, taskID string, revision int64) (Attention, error) {
+	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? AND revision=? AND kind=? ORDER BY id DESC LIMIT 1",
+		taskID, revision, AttentionReadyToMerge))
+}
+
 // NewReviewerCIAttention binds the attention to the exact frozen reviewer handoff.
 func (tx *Tx) NewReviewerCIAttention(task Task, prompt, handoff string) error {
 	return tx.newAttention(task, NeedsInput, prompt, map[string]string{reviewerHandoffRef: handoff})
@@ -180,7 +222,7 @@ func (tx *Tx) newAttention(task Task, kind, prompt string, refs map[string]strin
 	if err != nil {
 		return err
 	}
-	return tx.Event("attention.changed", task.ID, attention)
+	return tx.Event("attention.changed", task.ID, attention.WithoutProtectedPaths())
 }
 
 func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error {
@@ -195,7 +237,7 @@ func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error
 	}
 	attention.Status, attention.ResolvedByChannel, attention.Response = "resolved", channel, reply
 	attention.ResolvedAt = &now
-	return tx.Event("attention.changed", attention.TaskID, attention)
+	return tx.Event("attention.changed", attention.TaskID, attention.WithoutProtectedPaths())
 }
 
 // ReviewerCIAttention finds the exact attention independently of later task updates.
@@ -217,10 +259,8 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef || key == AttentionCauseRef {
-		// Reserved immutable refs: the reviewer handoff is settled at
-		// creation and the pause cause is bound only inside the creating
-		// pause transaction; neither is ever rewritten afterwards.
+	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef {
+		// Evidence and handoff refs are immutable after creation.
 		return ErrConflict
 	}
 	return s.Change(ctx, func(tx *Tx) error {
