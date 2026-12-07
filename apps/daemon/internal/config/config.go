@@ -265,6 +265,10 @@ func readReloadDoc(path string) (reloadDoc, int, error) {
 	}
 	var doc *reloadDoc
 	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return reloadDoc{}, 0, fmt.Errorf("config: invalid JSON syntax at byte offset %d", syntaxErr.Offset)
+		}
 		return reloadDoc{}, 0, fmt.Errorf("config: expected a valid JSON object (%d bytes)", len(data))
 	}
 	capacity := defaultMaxConcurrentTasks

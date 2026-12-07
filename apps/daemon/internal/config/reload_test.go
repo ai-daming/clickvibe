@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,16 +29,12 @@ func TestReloadSettingsParsesHotFields(t *testing.T) {
 
 func TestReloadSettingsRejectsCapsWithBoundedErrors(t *testing.T) {
 	const marker = "reload-secret-marker"
-	for _, test := range []struct {
-		name, value string
-		want        error
-	}{
-		{"negative", "-1", ErrInvalidMaxActiveTasks},
-		{"null", "null", ErrInvalidMaxActiveTasks},
-		{"fraction", "0.5", ErrInvalidMaxActiveTasks},
-		{"oversized", strings.Repeat("9", 500), ErrInvalidMaxActiveTasks},
-		{"secret", `"` + strings.Repeat(marker, 100) + `"`, ErrInvalidMaxActiveTasks},
-		{"syntax", "!" + marker, nil},
+	for _, test := range []struct{ name, value string }{
+		{"negative", "-1"},
+		{"null", "null"},
+		{"fraction", "0.5"},
+		{"oversized", strings.Repeat("9", 500)},
+		{"secret", `"` + strings.Repeat(marker, 100) + `"`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := writeTempConfig(t, `{"max_concurrent_tasks":7,"repos":[
@@ -45,8 +43,9 @@ func TestReloadSettingsRejectsCapsWithBoundedErrors(t *testing.T) {
 			if err == nil || got.Capacity != 0 || got.RepoCaps != nil {
 				t.Fatalf("invalid reload returned %+v, err = %v", got, err)
 			}
-			if test.want != nil && !errors.Is(err, test.want) {
-				t.Fatalf("ReloadSettings error = %v, want %v", err, test.want)
+			const want = "config: repos[0]: max_active_tasks must be a nonnegative integer"
+			if !errors.Is(err, ErrInvalidMaxActiveTasks) || err.Error() != want {
+				t.Fatalf("ReloadSettings error = %q, want %q", err, want)
 			}
 			if detail := err.Error(); len(detail) > 200 || strings.Contains(detail, marker) || strings.Contains(detail, "\n") {
 				t.Fatalf("expected a bounded, sanitized cause, got %q", detail)
@@ -55,12 +54,21 @@ func TestReloadSettingsRejectsCapsWithBoundedErrors(t *testing.T) {
 	}
 }
 
-func TestReloadSettingsRejectsNullDocument(t *testing.T) {
-	path := writeTempConfig(t, " \nnull\t")
-	got, err := ReloadSettings(path)
-	const want = "config: expected a valid JSON object (7 bytes)"
-	if got.Capacity != 0 || got.RepoCaps != nil || err == nil || err.Error() != want {
-		t.Fatalf("ReloadSettings = %+v, err = %v, want empty settings and %q", got, err, want)
+func TestReloadSettingsRejectsNonObjectDocument(t *testing.T) {
+	for _, test := range []struct{ name, body string }{
+		{"null", " \nnull\t"},
+		{"array", `["reload-secret-marker"]`},
+		{"string", `"reload-secret-marker"`},
+		{"number", "42"},
+		{"boolean", "true"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := ReloadSettings(writeTempConfig(t, test.body))
+			want := fmt.Sprintf("config: expected a valid JSON object (%d bytes)", len(test.body))
+			if got.Capacity != 0 || got.RepoCaps != nil || err == nil || err.Error() != want {
+				t.Fatalf("ReloadSettings = %+v, err = %v, want empty settings and %q", got, err, want)
+			}
+		})
 	}
 }
 
@@ -93,23 +101,39 @@ func TestReloadCapacityOmittedKeyUsesStartupDefault(t *testing.T) {
 }
 
 func TestReloadCapacityRejectsInvalid(t *testing.T) {
-	for _, spec := range []struct{ name, body string }{
-		{"zero", `{"max_concurrent_tasks":0}`},
-		{"negative", `{"max_concurrent_tasks":-1}`},
-		{"wrong type", `{"max_concurrent_tasks":"3"}`},
-		{"broken json", `{"max_concurrent_tasks":`},
-		{"trailing garbage", `{"max_concurrent_tasks":6} oops`},
+	const invalidCapacity = "config: max_concurrent_tasks must be a positive integer"
+	for _, spec := range []struct{ name, body, want string }{
+		{"zero", `{"max_concurrent_tasks":0}`, invalidCapacity},
+		{"negative", `{"max_concurrent_tasks":-1}`, invalidCapacity},
+		{"wrong type", `{"max_concurrent_tasks":"3"}`, invalidCapacity},
+		{"broken json", `{"max_concurrent_tasks":`, "config: invalid JSON syntax at byte offset 24"},
+		{"trailing garbage", `{"max_concurrent_tasks":6} oops`, "config: invalid JSON syntax at byte offset 28"},
 	} {
 		path := writeTempConfig(t, spec.body)
 		capacity, err := ReloadCapacity(path)
-		if err == nil {
-			t.Fatalf("%s: expected error, got capacity %d", spec.name, capacity)
-		}
-		if strings.Contains(err.Error(), spec.body) {
-			t.Fatalf("%s: error must not quote file contents: %v", spec.name, err)
+		if capacity != 0 || err == nil || err.Error() != spec.want {
+			t.Fatalf("%s: capacity = %d, err = %v, want zero capacity and %q", spec.name, capacity, err, spec.want)
 		}
 	}
 	if _, err := ReloadCapacity(filepath.Join(t.TempDir(), "absent.json")); err == nil {
 		t.Fatal("missing file must error")
+	}
+}
+
+func TestReloadSettingsRejectsMalformedJSON(t *testing.T) {
+	const marker = "reload-secret-marker"
+	path := writeTempConfig(t, "!"+marker)
+	got, err := ReloadSettings(path)
+	const want = "config: invalid JSON syntax at byte offset 1"
+	if got.Capacity != 0 || got.RepoCaps != nil || err == nil || err.Error() != want {
+		t.Fatalf("ReloadSettings = %+v, err = %v, want empty settings and %q", got, err, want)
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		t.Fatalf("error must not wrap raw json.SyntaxError: %v", err)
+	}
+	if detail := err.Error(); len(detail) > 200 || strings.Contains(detail, "\n") ||
+		strings.Contains(detail, marker) || strings.Contains(detail, path) {
+		t.Fatalf("expected a bounded, single-line, marker- and path-free cause, got %q", detail)
 	}
 }
