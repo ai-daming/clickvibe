@@ -7,6 +7,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 func TestSafeAttentionReportPreservesFullContentAndStripsControlChars(t *testing.T) {
@@ -46,6 +48,34 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing no_changes guidance %q", want)
 		}
+	}
+}
+
+func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
+	pr := merge.PullRequest{
+		HeadSHA: "head-sha", BaseSHA: "base-sha", ChecksGreen: true,
+		Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+	}
+	issue := discovery.Issue{Repo: "test/prompts", Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "diff")), " ")
+	for _, want := range []string{
+		// The frozen candidate binding and its rendered passing job stay attached.
+		"Frozen base SHA: base-sha",
+		"Frozen head SHA: head-sha",
+		`"name":"apps-daemon"`,
+		// CI evidence policy: reuse covered checks, verify remaining gaps in scope,
+		// and keep required CI gates authoritative over local runs.
+		"instead of rerunning it",
+		"run targeted checks only for",
+		"never satisfy required CI gates",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("reviewer prompt is missing CI evidence guidance %q", want)
+		}
+	}
+	if strings.Contains(prompt, "tests directly") || strings.Contains(prompt, "Run the repository's build") {
+		t.Fatal("reviewer prompt reintroduced the blanket build/typecheck/test rerun directive")
 	}
 }
 

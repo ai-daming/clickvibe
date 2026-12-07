@@ -2,7 +2,7 @@
 
 报告分两层：先给维护者一眼能懂的决策简报，再给可复核的技术附录。同一个事实只写一次；后文用 Finding ID、Invariant ID 或表格行号引用，不要换一种说法重复。
 
-按实际触发条件选择下列内容，不要求机械填满所有章节。始终保留精确 base/head、最终回读、证据边界、发现、验证和下一步。复审保留旧 head、delta、关闭账本、不变量/熔断预检与范围审计结论；架构、详细审计矩阵、复现包和 GitHub 预览按需展开。仓库要求的检查即使未执行也不能省略；写“未执行”及原因，不得伪装成“不适用”。
+按实际触发条件选择下列内容，不要求机械填满所有章节。始终保留精确 base/head、证据边界、发现、验证和下一步；最终回读仅适用于 standalone，Daemon 调用引用其冻结快照，verdict 后的最终重校验归 Daemon。复审保留旧 head、delta、关闭账本、不变量/熔断预检与范围审计结论；架构、详细审计矩阵、复现包和 GitHub 预览按需展开。仓库要求的检查即使未执行也不能省略；写“未执行”及原因，不得伪装成“不适用”。
 
 简单 PR 可用短报告完整表达适用证据。复审的关闭状态在 B3 只记录一次，简报只提未关闭项与账本链接；不重复制作两张关闭表。人话 finding 可与 B5 技术证据合并在同一位置，其他位置引用它。
 
@@ -12,7 +12,7 @@
 > **PR**: {owner/repo}#{number} — {url}
 > **审查基线**: `{headRefOid}` against `{baseRefOid}`
 > **身份 / 模式**: Review Agent / {first-review | re-review}
-> **本轮触发**: {explicit PR | contextual 重新 review | equivalent；已重新调用 skill 并刷新 live facts}
+> **本轮触发**: {explicit PR | contextual 重新 review | equivalent；已重新调用 skill，standalone 刷新 live facts，Daemon 调用核验其同基线快照}
 > **源码**: {matching-local-worktree | isolated-clone | diff-only} — {path / unavailable}
 > **分析时间**: {timestamp}
 
@@ -26,7 +26,7 @@
 
 {两到四句人话：这个 PR 要改变什么；正常什么场景会出错或为什么可以通过；谁会看到什么后果。不要先写内部状态码。}
 
-- **当前 head**: `{headRefOid}`，最终回读 {未变化 | 已变化}
+- **当前 head**: `{headRefOid}`，最终回读 {未变化 | 已变化；standalone live 回读，Daemon 引用冻结快照，最终重校验由本 verdict 后的 Daemon 执行}
 - **GitHub 门禁**: {draft / merge / CI / review decision 的一句话结果}
 - **架构准入**: {READY 等状态 + 人话解释；不适用则写不适用}
 - **熔断**: {先写人话，再附 NORMAL / DESIGN_TRIPPED / EVIDENCE_TRIPPED / RELEASED}
@@ -67,10 +67,10 @@
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
-| PR 状态 / draft | ... | live GitHub readback |
+| PR 状态 / draft | ... | live GitHub readback / Daemon 同基线快照 |
 | Base SHA | `{baseRefOid}` | ... |
 | Head SHA | `{headRefOid}` | ... |
-| 最终 head 回读 | ... | timestamp + source |
+| 最终 head 回读 / 快照引用 | ... | timestamp + source（standalone live 回读；Daemon 引用冻结快照，不声称本轮已完成最终重校验） |
 | Mergeable / merge state | ... | ... |
 | Required checks | ... | 不把 pending/UNSTABLE/BLOCKED/UNKNOWN 写成绿 |
 | Review decision | ... | formal review 与 ordinary comment 分开 |
@@ -162,6 +162,8 @@
 | 命令或 CI check | 结果 | 归因 |
 |---|---|---|
 | ... | pass/fail/pending/not run | PR / base / unknown |
+
+CI 行以实际 check/workflow 证据为准：注明结果所属候选/base 修订、覆盖的验收标准或剩余缺口；整体绿色只是门禁状态，绿色 job 名本身既不证明可选步骤已执行，也不证明覆盖达标。
 
 | Claim | 真实判定公式 | 负向样例会失败 | 测量窗口 | Exact head / dirty / tool identity | 结果 |
 |---|---|---|---|---|---|
