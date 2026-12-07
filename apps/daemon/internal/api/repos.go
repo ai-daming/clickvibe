@@ -74,5 +74,5 @@ func (s *server) handlePutRepoConfig(w http.ResponseWriter, r *http.Request) {
 			"etag":   etag,
 			"config": sanitizeConfig(cfg),
 		})
-	}, nil)
+	}, s.wakeScheduler)
 }

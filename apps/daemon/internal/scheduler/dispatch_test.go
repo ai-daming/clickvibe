@@ -13,6 +13,48 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+func TestDispatchOwnedRefreshesRepoCapBetweenClaims(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "org/repo"
+	now := time.Now()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now},
+		{Repo: repo, IssueKey: repo + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	reads := 0
+	DispatchOwned(ctx, ctx, db, 3, func(context.Context) ([]store.RepoAdmission, error) {
+		reads++
+		capacity := 1
+		if reads == 1 {
+			capacity = 3
+		}
+		if reads == 3 {
+			stop()
+		}
+		return []store.RepoAdmission{{Repo: repo, MaxActiveTasks: capacity}}, nil
+	}, func(ctx context.Context, _ store.Task) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}, nil, nil)
+
+	queued, _, err := db.Tasks(t.Context(), store.Filter{Repo: repo, State: store.Queued})
+	if err != nil || len(queued) != 1 || queued[0].IssueNumber != 2 {
+		t.Fatalf("task #2 must stay queued after the cap drops between claims: %+v (%v)", queued, err)
+	}
+}
+
 func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -419,7 +461,7 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 // the Store-owned synchronized task hold: a committed detached Reviewer CI
 // handoff whose verified teardown failed holds exactly its own task out of
 // admission — irrespective of process liveness — while unrelated tasks stay
-// claimable through DispatchOwned's ClaimExcluding loop. The hold may exist
+// claimable through DispatchOwned's ClaimReposExcluding loop. The hold may exist
 // before the dispatch starts (startup rebuild after a failed restart settle)
 // or appear while the dispatch runs (runtime deferral), and releasing it
 // after the verified cleanup restores ordinary admission without a restart.
@@ -487,7 +529,7 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 				releaseClaims = make(chan struct{})
 			}
 			var announced bool // dispatcher-local first-call guard
-			enabledRepos := func(admissionCtx context.Context) ([]string, error) {
+			enabledRepos := func(admissionCtx context.Context) ([]store.RepoAdmission, error) {
 				if enteredRepos != nil && !announced {
 					announced = true
 					close(enteredRepos)
@@ -497,7 +539,7 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 						return nil, admissionCtx.Err()
 					}
 				}
-				return []string{repo}, nil
+				return []store.RepoAdmission{{Repo: repo}}, nil
 			}
 			go func() {
 				defer close(dispatchDone)

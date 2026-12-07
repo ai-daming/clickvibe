@@ -1,22 +1,18 @@
 package main
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// TestReloadOnSignalValidatesBeforePersisting covers the SIGHUP handler:
-// invalid files keep the active config, valid files durably replace the
-// capacity override and wake the scheduler, and a persistence failure keeps
-// the active config too.
 func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	db, err := store.Open(filepath.Join(dir, "state.db"), 100)
@@ -25,74 +21,68 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	}
 	defer db.Close()
 
-	wakes := make(chan struct{}, 4)
-	hup := make(chan os.Signal, 4)
-	ctx, cancel := context.WithCancel(context.Background())
-	joined := make(chan struct{})
-	go func() {
-		defer close(joined)
-		reloadOnSignal(ctx, hup, path, db, func() { wakes <- struct{}{} })
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-joined
-	})
-
-	signalReload := func() {
+	repos := service.NewRepos(config.Config{Repos: []config.Repo{
+		{Repo: "Acme/Managed", MaxActiveTasks: 2},
+	}}, db)
+	reader := repos
+	run := func(body string, wantWake bool) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hup := make(chan os.Signal, 1)
 		hup <- syscall.SIGHUP
-		time.Sleep(50 * time.Millisecond) // let the handler settle
+		close(hup)
+		wakes := 0
+		reloadOnSignal(ctx, hup, path, repos, func() { wakes++ })
+		if wakes > 1 || (wakes == 1) != wantWake {
+			t.Fatalf("wake count = %d, want wake = %v", wakes, wantWake)
+		}
+	}
+	check := func(wantNode, wantRepo int, wantVersion string) string {
+		t.Helper()
+		settings, err := db.NodeSettings(ctx, 3)
+		if err != nil || settings.Capacity != wantNode || (wantVersion != "" && settings.ETag != wantVersion) {
+			t.Fatalf("node settings = %+v, err = %v; want capacity %d, version %q", settings, err, wantNode, wantVersion)
+		}
+		all, err := reader.All(ctx)
+		if err != nil || len(all) != 1 || all[0].Repo != "Acme/Managed" || all[0].MaxActiveTasks != wantRepo {
+			t.Fatalf("effective repos = %+v, err = %v; want startup repo with cap %d", all, err, wantRepo)
+		}
+		return settings.ETag
 	}
 
-	// Invalid file: override must stay unset.
-	if err := os.WriteFile(path, []byte(`{"max_concurrent_tasks":0}`), 0o600); err != nil {
+	run(`{"max_concurrent_tasks":0,"repos":[{"repo":"acme/managed","max_active_tasks":4}]}`, false)
+	check(3, 2, "")
+	run(`{"max_concurrent_tasks":6,"repos":[{"repo":"acme/managed","max_active_tasks":4},
+		{"repo":"acme/new","max_active_tasks":7}]}`, true)
+	version := check(6, 4, "")
+	if version == "" {
+		t.Fatal("valid reload did not persist node settings")
+	}
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","max_active_tasks":7},
+		{"repo":"acme/new","max_active_tasks":-1}]}`, false)
+	check(6, 4, version)
+
+	// Force a write failure while both the old node settings and repo caps remain readable.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER block_capacity BEFORE UPDATE ON node_overrides
+			BEGIN SELECT RAISE(ABORT, 'test capacity write failure'); END`)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	signalReload()
-	settings, err := db.NodeSettings(ctx, 3)
-	if err != nil || settings.Capacity != 3 {
-		t.Fatalf("invalid reload changed capacity: %d, err = %v", settings.Capacity, err)
-	}
-	select {
-	case <-wakes:
-		t.Fatal("invalid reload must not wake the scheduler")
-	default:
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","max_active_tasks":7}]}`, false)
+	check(6, 4, version)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("DROP TRIGGER block_capacity")
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	// Missing field: still rejected.
-	if err := os.WriteFile(path, []byte(`{"node_id":"n"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	signalReload()
-	settings, _ = db.NodeSettings(ctx, 3)
-	if settings.Capacity != 3 {
-		t.Fatalf("fieldless reload changed capacity: %d", settings.Capacity)
-	}
-
-	// Valid file: durable override plus wake.
-	if err := os.WriteFile(path, []byte(`{"max_concurrent_tasks":6}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	signalReload()
-	select {
-	case <-wakes:
-	default:
-		t.Fatal("valid reload must wake the scheduler")
-	}
-	settings, err = db.NodeSettings(ctx, 3)
-	if err != nil || settings.Capacity != 6 {
-		t.Fatalf("valid reload capacity = %d, err = %v, want 6", settings.Capacity, err)
-	}
-
-	// Persistence failure: closed store keeps the previously active config.
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`{"max_concurrent_tasks":9}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	signalReload()
-	settings, err = db.NodeSettings(ctx, 3)
-	if err == nil {
-		t.Fatalf("expected read error from closed store, got settings %+v", settings)
-	}
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","enabled":true}]}`, true)
+	check(9, 0, "")
+	run(`{"node_id":"ignored"}`, true)
+	check(3, 0, "")
 }
