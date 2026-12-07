@@ -107,6 +107,124 @@ func TestProxyApplyEnv(t *testing.T) {
 	}
 }
 
+func loginProxyJSON(lp string) []byte {
+	return []byte(strings.Replace(baseConfigJSON(), `"listen":`, `"login_proxy":`+lp+`,"listen":`, 1))
+}
+
+func TestParseLoginProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, wantSocket, wantProvider string
+		wantNil                             bool
+	}{
+		{name: "caddy", raw: `{"socket":"/run/clickvibe/login.sock","provider":"caddy"}`,
+			wantSocket: "/run/clickvibe/login.sock", wantProvider: LoginProxyCaddy},
+		{name: "cloudflare", raw: `{"socket":"/var/run/clickvibe/login.sock","provider":"cloudflare"}`,
+			wantSocket: "/var/run/clickvibe/login.sock", wantProvider: LoginProxyCloudflare},
+		{name: "omitted", wantNil: true},
+		{name: "null", raw: "null", wantNil: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(baseConfigJSON())
+			if tc.raw != "" {
+				data = loginProxyJSON(tc.raw)
+			}
+			cfg, err := Parse(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantNil {
+				if cfg.LoginProxy != nil {
+					t.Fatalf("expected nil LoginProxy, got %+v", cfg.LoginProxy)
+				}
+			} else if cfg.LoginProxy == nil || cfg.LoginProxy.Socket != tc.wantSocket || cfg.LoginProxy.Provider != tc.wantProvider {
+				t.Fatalf("parsed login proxy did not match: %+v", cfg.LoginProxy)
+			}
+			out, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(out), `"login_proxy"`) || strings.Contains(string(out), "login.sock") {
+				t.Fatal("login_proxy configuration was serialized")
+			}
+		})
+	}
+}
+
+func TestParseLoginProxyRejectsInvalid(t *testing.T) {
+	for _, tc := range []struct{ name, raw, reason string }{
+		{"string", `"caddy"`, "login_proxy"},
+		{"array", `[]`, "login_proxy"},
+		{"unknown field", `{"socket":"/run/login.sock","provider":"caddy","port":8080}`, "unknown field"},
+		{"missing socket", `{"provider":"caddy"}`, "socket is required"},
+		{"empty socket", `{"socket":"","provider":"caddy"}`, "socket is required"},
+		{"missing provider", `{"socket":"/run/login.sock"}`, "provider"},
+		{"relative socket", `{"socket":"run/clickvibe/login.sock","provider":"caddy"}`, "absolute"},
+		{"surrounding whitespace", `{"socket":" /run/login.sock","provider":"caddy"}`, "surrounding whitespace"},
+		{"nul byte", `{"socket":"/run/\u0000login.sock","provider":"caddy"}`, "control characters"},
+		{"newline", `{"socket":"/run/login.sock\n","provider":"caddy"}`, "control characters"},
+		{"root path", `{"socket":"/","provider":"caddy"}`, "clean path"},
+		{"trailing slash", `{"socket":"/run/login.sock/","provider":"caddy"}`, "clean path"},
+		{"double slash", `{"socket":"/run//login.sock","provider":"caddy"}`, "clean path"},
+		{"dot component", `{"socket":"/run/./login.sock","provider":"caddy"}`, "clean path"},
+		{"dotdot traversal", `{"socket":"/run/other/../login.sock","provider":"caddy"}`, "clean path"},
+		{"unknown provider", `{"socket":"/run/login.sock","provider":"nginx"}`, "provider"},
+		{"provider case", `{"socket":"/run/login.sock","provider":"Caddy"}`, "provider"},
+		{"provider whitespace", `{"socket":"/run/login.sock","provider":"caddy "}`, "provider"},
+		{"socket wrong type", `{"socket":7,"provider":"caddy"}`, "login_proxy"},
+		{"provider wrong type", `{"socket":"/run/login.sock","provider":true}`, "login_proxy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(loginProxyJSON(tc.raw))
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("expected login_proxy error containing %q, got %v", tc.reason, err)
+			}
+		})
+	}
+}
+
+func TestValidateStartupValidatesLoginProxy(t *testing.T) {
+	missing := Config{ControlToken: ""}
+	if err := missing.ValidateStartup(); err == nil || !strings.Contains(err.Error(), ControlTokenEnv) {
+		t.Fatalf("expected missing-token error, got %v", err)
+	}
+	valid := Config{ControlToken: "startup-token", LoginProxy: &LoginProxy{Socket: "/run/clickvibe/login.sock", Provider: LoginProxyCloudflare}}
+	if err := valid.ValidateStartup(); err != nil {
+		t.Fatalf("valid login proxy rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		lp     *LoginProxy
+		reason string
+	}{
+		{"relative socket", &LoginProxy{Socket: "run/login.sock", Provider: LoginProxyCaddy}, "absolute"},
+		{"nul socket", &LoginProxy{Socket: "/run/\x00sock", Provider: LoginProxyCaddy}, "control characters"},
+		{"unclean socket", &LoginProxy{Socket: "/run//sock", Provider: LoginProxyCaddy}, "clean path"},
+		{"empty socket", &LoginProxy{Socket: "", Provider: LoginProxyCaddy}, "socket is required"},
+		{"unknown provider", &LoginProxy{Socket: "/run/sock", Provider: "traefik"}, "provider"},
+		{"provider case", &LoginProxy{Socket: "/run/sock", Provider: "Cloudflare"}, "provider"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ControlToken: "startup-token", LoginProxy: tc.lp}
+			err := cfg.ValidateStartup()
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("expected error containing %q, got %v", tc.reason, err)
+			}
+		})
+	}
+}
+
+func TestReloadCapacityIgnoresLoginProxy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	doc := loginProxyJSON(`{"socket":"/run/clickvibe/login.sock","provider":"caddy"}`)
+	if err := os.WriteFile(path, doc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReloadCapacity(path)
+	if err != nil || got != 4 {
+		t.Fatalf("ReloadCapacity = %d, %v; want 4, nil", got, err)
+	}
+}
+
 func baseConfigJSON() string {
 	return `{
   "node_id": "test-node",

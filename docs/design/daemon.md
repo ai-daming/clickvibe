@@ -131,6 +131,14 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
+独立 Caddy 或 Cloudflare Tunnel 可以通过可选的代理专用 Unix 监听器接入整个控制站点（Web、API 和 SSE）。例如，在 `daemon.json` 顶层加入 `"login_proxy": {"socket": "/run/clickvibe-proxy/control.sock", "provider": "caddy"}`。Cloudflare Tunnel 使用 `"provider": "cloudflare"`。该字段只在 Daemon 启动时生效。省略该字段时只监听 TCP。启用后，现有 TCP 地址继续服务直连和 Feishu Bridge。
+
+1. 创建专用代理组，只允许受信的代理服务账号加入。将套接字的父目录预先建为 Daemon 账号所有、代理组所属、权限 `2750`。路径必须为绝对路径且各级目录均为实际目录，由 root 或 Daemon 账号所有。确保上级目录允许代理服务遍历，且没有额外的 ACL 授权（含可继承 ACL）扩大套接字访问权限。例如，以管理员身份运行 `install -d -o clickvibe -g clickvibe-proxy -m 2750 /run/clickvibe-proxy`。如果目录位于 `/run`，安排系统在每次开机后、Daemon 启动前创建它。
+2. 写入配置后重启 Daemon。Daemon 校验目录权限并创建 `0660` 套接字，组从 setgid 目录继承。若为代理账号新加了组，重启对应服务以加载组成员身份。
+3. 确认套接字就绪后，把独立 Caddy 的整个站点上游改为 `unix//run/clickvibe-proxy/control.sock`，并按 [Caddy 示例](../../apps/daemon/deploy/Caddyfile.example) 覆写 `X-Forwarded-For` 为 Caddy 直连对端 IP。使用 Cloudflare Tunnel 时，将公开主机名的源服务改为 `unix:/run/clickvibe-proxy/control.sock`，保留 Cloudflare 边缘提供的 `CF-Connecting-IP`。边缘路由和同区域 Worker 须由受信方管理，以保持该头的来源。示例见 [cloudflared 配置](../../apps/daemon/deploy/cloudflared.example.yml) 和 [Cloudflare 请求头文档](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip)。
+
+Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
+
 升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
 
 ### 3.2 五层硬隔离与公平调度
@@ -313,10 +321,19 @@ stateDiagram-v2
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 
 ### 8.2 Control HTTP API & SSE 契约
-契约维护在 [docs/contracts/daemon-api.openapi.yaml](../contracts/daemon-api.openapi.yaml)。全部端点要求 Bearer Token 鉴权、默认监听 `127.0.0.1:7857`、写端点支持 `Idempotency-Key`：
+默认监听 `127.0.0.1:7857`。控制端点（含 SSE）接受机器 `Authorization: Bearer <CLICKVIBE_DAEMON_TOKEN>` 或 Web 会话 Cookie。显式 Bearer 优先，凭据无效时继续返回 `401 unauthorized` 和 `WWW-Authenticate: Bearer`。有效的机器凭据直接通过鉴权。控制写端点支持 `Idempotency-Key`。契约见 [OpenAPI](../contracts/daemon-api.openapi.yaml)。
+
+Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: same-origin` 或合法且匹配的 `Origin`。协议取自 TLS 或 `X-Forwarded-Proto: https`，主机取自请求的 Host，比较时忽略大小写并统一默认端口。任一头明确跨源或格式无效即返回 `403 csrf_rejected`。初始化和登录仅接收 `application/json`，两个来源头都缺失时允许非浏览器客户端调用。
+
+`clickvibe_session` 设置 `HttpOnly`、`SameSite=Lax` 和 `Path=/`。TLS 或大小写不敏感的 `X-Forwarded-Proto: https` 启用 `Secure`。随机会话凭据为 32 字节，数据库持久保存其 SHA-256 摘要。会话有效期为 30 天，距上次刷新超过 24 小时后，在通过适用的 CSRF 检查后续期。认证端点设有 `Cache-Control: no-store`，错误使用脱敏 JSON。无效、过期、注销或已禁用账号的会话无法访问受保护端点。
 
 | 分组 | 端点 | 说明 |
 |---|---|---|
+| **Web 认证** | `GET /api/v1/auth/status` | 无需凭据，返回 `initialized`、`authenticated`，有效 Cookie 会话附带公开的 `user`（`id`、`username`、`role`）。 |
+| | `POST /api/v1/auth/setup` | 以 `{username,password}` 初始化首个管理员及会话，无需令牌。返回 `201` 和公开用户对象，重复初始化返回 `409 already_initialized`。 |
+| | `POST /api/v1/auth/login` | 接收同样的 JSON，返回 `200` 和公开用户对象。不存在、已禁用或密码错误统一返回 `401 invalid_credentials`。TCP 按连接远端 IP 计数，代理专用 Unix 监听器按所选代理提供的 IP 计数。连续失败 10 次后冷却一分钟，返回 `429 rate_limited` 和 `Retry-After`。登录成功重置该来源的连续失败计数。 |
+| | `POST /api/v1/auth/logout` | 需要有效 Cookie 和同源证据。撤销当前会话，清除 Cookie，返回 `204`。 |
+| | `POST /api/v1/auth/password` | 需要有效 Cookie 和同源证据。接收 `{current_password,new_password}`，更新密码并原子撤销其他会话，保留当前会话，返回 `204`。 |
 | **节点状态** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、Drain 状态、活跃执行数、托管 Repo、可用后端探测 |
 | **节点容量** | `PUT /api/v1/node/config` | 设置运行中的 `max_concurrent_tasks` 并持久化。调低容量后，已开始的任务继续执行 |
 | **节点排空** | `POST /api/v1/node/drain`、`POST /api/v1/node/undrain` | 开始或结束排空。默认 `stage`，也可用 `{"mode":"task"}` |

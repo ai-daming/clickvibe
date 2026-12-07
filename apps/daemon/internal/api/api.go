@@ -1,6 +1,8 @@
 // Package api implements the local control HTTP API and SSE stream for the
-// clickvibe daemon. All routes require bearer-token auth (constant-time
-// comparison), and mutating endpoints support durable idempotency keys.
+// clickvibe daemon. Control routes accept a bearer token (constant-time
+// comparison) or a web session cookie, the /api/v1/auth endpoints manage web
+// setup, login and sessions without bearer credentials, and mutating
+// endpoints support durable idempotency keys.
 package api
 
 import (
@@ -31,6 +33,10 @@ type Options struct {
 	MaxConcurrentTasks int
 	LogRoot            string
 
+	// Now optionally overrides the wall clock used for web session expiry,
+	// renewal and login rate limiting. Nil means time.Now.
+	Now func() time.Time
+
 	// Wake is invoked after a successful node-level mutation commits so the
 	// scheduler performs an immediate admission pass. It must never block.
 	Wake func()
@@ -49,8 +55,9 @@ type Options struct {
 }
 
 type server struct {
-	opts  Options
-	store *store.Store
+	opts        Options
+	store       *store.Store
+	loginLimits loginLimiter
 }
 
 // New builds the control API http.Handler.
@@ -61,54 +68,98 @@ func New(opts Options) http.Handler {
 	paths := http.NewServeMux()
 	registeredPaths := make(map[string]struct{})
 	register := func(pattern string, handler http.HandlerFunc) {
-		mux.HandleFunc(pattern, s.auth(handler))
+		mux.HandleFunc(pattern, handler)
 		_, path, _ := strings.Cut(pattern, " ")
 		if _, exists := registeredPaths[path]; !exists {
 			paths.HandleFunc(path, http.NotFound)
 			registeredPaths[path] = struct{}{}
 		}
 	}
-	register("GET /api/v1/node/info", s.handleNodeInfo)
-	register("PUT /api/v1/node/config", s.handlePutNodeConfig)
-	register("POST /api/v1/node/drain", s.handleNodeDrain)
-	register("POST /api/v1/node/undrain", s.handleNodeUndrain)
-	register("POST /api/v1/node/shutdown", s.handleNodeShutdown)
-	register("GET /api/v1/repos/{owner}/{repo}/config", s.handleGetRepoConfig)
-	register("PUT /api/v1/repos/{owner}/{repo}/config", s.handlePutRepoConfig)
-	register("POST /api/v1/discovery/scan", s.handleDiscoveryScan)
-	register("GET /api/v1/tasks", s.handleListTasks)
-	register("GET /api/v1/tasks/{id}", s.handleGetTask)
-	register("GET /api/v1/tasks/{id}/actors", s.handleTaskActors)
-	register("GET /api/v1/tasks/{id}/runs", s.handleGetTaskRuns)
-	register("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.handleRunLogs)
-	register("POST /api/v1/tasks/{id}/reply", s.taskAction("reply"))
-	register("POST /api/v1/tasks/{id}/steer", s.taskAction("steer"))
-	register("POST /api/v1/tasks/{id}/actions/{action}", s.handleTaskAction)
-	register("GET /api/v1/events/stream", s.handleEventsStream)
-	register("GET /api/v1/stats", s.handleStats)
+	registerControl := func(pattern string, handler http.HandlerFunc) {
+		register(pattern, s.auth(handler))
+	}
+	registerControl("GET /api/v1/node/info", s.handleNodeInfo)
+	registerControl("PUT /api/v1/node/config", s.handlePutNodeConfig)
+	registerControl("POST /api/v1/node/drain", s.handleNodeDrain)
+	registerControl("POST /api/v1/node/undrain", s.handleNodeUndrain)
+	registerControl("POST /api/v1/node/shutdown", s.handleNodeShutdown)
+	registerControl("GET /api/v1/repos/{owner}/{repo}/config", s.handleGetRepoConfig)
+	registerControl("PUT /api/v1/repos/{owner}/{repo}/config", s.handlePutRepoConfig)
+	registerControl("POST /api/v1/discovery/scan", s.handleDiscoveryScan)
+	registerControl("GET /api/v1/tasks", s.handleListTasks)
+	registerControl("GET /api/v1/tasks/{id}", s.handleGetTask)
+	registerControl("GET /api/v1/tasks/{id}/actors", s.handleTaskActors)
+	registerControl("GET /api/v1/tasks/{id}/runs", s.handleGetTaskRuns)
+	registerControl("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.handleRunLogs)
+	registerControl("POST /api/v1/tasks/{id}/reply", s.taskAction("reply"))
+	registerControl("POST /api/v1/tasks/{id}/steer", s.taskAction("steer"))
+	registerControl("POST /api/v1/tasks/{id}/actions/{action}", s.handleTaskAction)
+	registerControl("GET /api/v1/events/stream", s.handleEventsStream)
+	registerControl("GET /api/v1/stats", s.handleStats)
+
+	register("GET /api/v1/auth/status", s.handleAuthStatus)
+	register("POST /api/v1/auth/setup", s.handleAuthSetup)
+	register("POST /api/v1/auth/login", s.handleAuthLogin)
+	register("POST /api/v1/auth/logout", s.handleAuthLogout)
+	register("POST /api/v1/auth/password", s.handleAuthPassword)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The path-only lookup distinguishes unknown paths from method
 		// mismatches. The main mux still owns dispatch, Allow headers and HEAD.
-		if _, pattern := paths.Handler(r); pattern == "" {
+		_, pattern := paths.Handler(r)
+		if pattern == "" {
 			writeError(w, http.StatusNotFound, "not_found", "resource not found")
 			return
+		}
+		// Auth responses (including mux-generated 405s on these paths) must
+		// never be cached.
+		if strings.HasPrefix(pattern, "/api/v1/auth/") {
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
-// auth enforces bearer-token authentication with constant-time comparison.
+// auth gives explicit bearer credentials precedence over web session cookies.
 func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := bearerToken(r)
-		if !constantTimeEqual(tok, s.opts.Token) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+		if token, explicit := bearerAuth(r); explicit {
+			if !constantTimeEqual(token, s.opts.Token) {
+				writeBearerChallenge(w)
+				return
+			}
+			next(w, r)
+			return
+		}
+		now := s.now()
+		session, err := s.lookupSession(r, now)
+		if err != nil {
+			writeControlAuthError(w, err)
+			return
+		}
+		if isCookieWrite(r.Method) && !csrfAllowed(r, false) {
+			writeCSRFRejected(w)
+			return
+		}
+		if err := s.renewSession(w, r, &session, now); err != nil {
+			writeControlAuthError(w, err)
 			return
 		}
 		next(w, r)
 	}
+}
+
+func writeControlAuthError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeBearerChallenge(w)
+	} else {
+		writeAuthInternal(w)
+	}
+}
+
+func writeBearerChallenge(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 }
 
 // constantTimeEqual compares secrets by hashing both sides first, so the
@@ -139,13 +190,24 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 	}
 }
 
-func bearerToken(r *http.Request) string {
-	h := r.Header.Get("Authorization")
+// bearerAuth distinguishes an absent bearer credential from a malformed one.
+func bearerAuth(r *http.Request) (string, bool) {
 	const prefix = "Bearer "
-	if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
-		return strings.TrimSpace(h[len(prefix):])
+	values := r.Header.Values("Authorization")
+	for _, value := range values {
+		scheme := strings.TrimLeft(value, " \t")
+		if end := strings.IndexAny(scheme, " \t,"); end >= 0 {
+			scheme = scheme[:end]
+		}
+		if !strings.EqualFold(scheme, "Bearer") {
+			continue
+		}
+		if len(values) != 1 || len(value) <= len(prefix) || !strings.EqualFold(value[:len(prefix)], prefix) {
+			return "", true
+		}
+		return strings.TrimSpace(value[len(prefix):]), true
 	}
-	return ""
+	return "", false
 }
 
 func hashPayload(b []byte) string {
