@@ -512,9 +512,16 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 	defer cancel()
 	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
 	backoff := [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
+	var lastDiagnostic string
 	for attempt := 0; ; attempt++ {
 		stderr, err := runIntakeGit(ctx, ghConfigDir, args...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
+				return fmt.Errorf("%w: %s", ctxErr, detail)
+			}
+			if lastDiagnostic != "" {
+				return fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
+			}
 			return ctxErr
 		}
 		if err == nil {
@@ -523,10 +530,14 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 		if attempt == len(backoff) || !transientGitFetchFailure(stderr, err) {
 			return errors.New(gitCommandCause(stderr, err))
 		}
+		lastDiagnostic = gitStderrDiagnostic(stderr, false)
 		timer := time.NewTimer(backoff[attempt])
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if lastDiagnostic != "" {
+				return fmt.Errorf("retry backoff: %w: %s", ctx.Err(), lastDiagnostic)
+			}
 			return fmt.Errorf("retry backoff: %w", ctx.Err())
 		case <-timer.C:
 		}
@@ -534,9 +545,9 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 }
 
 var (
-	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$))`)
+	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$)|fatal: unable to access .*?: CONNECT tunnel failed, response 50[234]\r?$)`)
 	gitTransientNetwork = regexp.MustCompile(`(?mi)^fatal: unable to access .*?: (?:connection reset by peer|recv failure: connection reset by peer|temporary failure in name resolution|(?:operation|connection) timed out\b[^\r\n]*)$`)
-	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b`)
+	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b|CONNECT tunnel failed, response (?:401|403|404|407)\b`)
 )
 
 func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
@@ -560,15 +571,20 @@ func runIntakeGit(ctx context.Context, ghConfigDir string, args ...string) (limi
 }
 
 func gitCommandCause(stderr limitedBuffer, err error) string {
-	detail := stderr.String()
-	if stderr.limitExceeded {
-		end := strings.LastIndexByte(detail, '\n')
-		detail = detail[:end+1]
-	}
-	if detail := ghDiagnostic(sanitizeGitDiagnostic(detail)); detail != "" {
+	if detail := gitStderrDiagnostic(stderr, false); detail != "" {
 		return detail
 	}
 	return errKind(err)
+}
+
+func gitStderrDiagnostic(stderr limitedBuffer, interrupted bool) string {
+	detail := stderr.String()
+	if interrupted || stderr.limitExceeded {
+		// A killed subprocess or a full buffer can leave a partial credential.
+		end := strings.LastIndexByte(detail, '\n')
+		detail = detail[:end+1]
+	}
+	return ghDiagnostic(sanitizeGitDiagnostic(detail))
 }
 
 func branchExists(bare, branch string) bool {

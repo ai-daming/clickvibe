@@ -3,10 +3,14 @@ package intake
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -256,12 +260,12 @@ exec "${0%/*}/real-git" "$@"
 		if err == nil || snap != "" {
 			t.Fatalf("expected timeout failure, got snap=%q err=%v", snap, err)
 		}
-		requireBranchPreparationFailure(t, err, "v2")
+		branchErr := requireBranchPreparationFailure(t, err, "v2")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("timeout must stay classifiable through Unwrap: %v", err)
 		}
-		if !strings.Contains(err.Error(), "git fetch failed") {
-			t.Errorf("fetch cause not preserved: %v", err)
+		if got := branchErr.cause.Error(); got != "pi: git fetch failed; refusing stale cache: context deadline exceeded" {
+			t.Errorf("fetch deadline without output = %q", got)
 		}
 	})
 }
@@ -310,18 +314,80 @@ exec "${0%/*}/real-git" "$@"
 	t.Log("first fetch returned HTTP 503, second fetch produced the snapshot")
 }
 
+func TestPrepareFetchProxyConnect(t *testing.T) {
+	requireGit(t)
+	for _, tc := range []struct {
+		status, attempts int
+	}{
+		{http.StatusServiceUnavailable, 3},
+		{http.StatusProxyAuthRequired, 1},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			const host = "git-fixture.invalid"
+			var connects atomic.Int32
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect || r.Host != host+":443" {
+					t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				connects.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			defer proxy.Close()
+			for _, name := range []string{
+				"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+				"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+			} {
+				t.Setenv(name, "")
+			}
+			t.Setenv("https_proxy", proxy.URL)
+			t.Setenv("LANG", "C")
+			root := t.TempDir()
+			t.Setenv("TMPDIR", root)
+			p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(root, "cache"), Timeout: 5 * time.Second})
+			p.githubRepo = func(string) string { return "https://" + host + "/acme/app" }
+
+			snap, cleanup, err := p.prepare(t.Context(), "acme/app", "v2", "")
+			if cleanup != nil {
+				cleanup()
+				t.Error("failed fetch returned a snapshot cleanup function")
+			}
+			if err == nil || !strings.Contains(err.Error(), "git fetch failed; refusing stale cache") ||
+				!strings.Contains(err.Error(), "CONNECT tunnel failed, response "+strconv.Itoa(tc.status)) ||
+				strings.Contains(err.Error(), host) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 512 {
+				t.Fatalf("unexpected fetch error: %v", err)
+			}
+			if got := connects.Load(); got != int32(tc.attempts) {
+				t.Errorf("CONNECT attempts = %d, want %d", got, tc.attempts)
+			}
+			if snap != "" || len(p.lastFetch) != 0 {
+				t.Errorf("failed fetch returned snapshot %q or recorded a timestamp: %v", snap, p.lastFetch)
+			}
+			leftovers, globErr := filepath.Glob(filepath.Join(root, "clickvibe-snap-*"))
+			if globErr != nil || len(leftovers) != 0 {
+				t.Fatalf("snapshot leftovers = %v (error %v)", leftovers, globErr)
+			}
+			t.Logf("observed %d CONNECT attempts, no timestamp or snapshot", connects.Load())
+		})
+	}
+}
+
 func TestPrepareFetchFailureKeepsCacheClosed(t *testing.T) {
 	requireGit(t)
 	for _, tc := range []struct {
-		name             string
-		explicit, cancel bool
-		stderr, want     string
-		attempts         int
+		name         string
+		explicit     bool
+		stderr, want string
+		attempts     int
+		contextErr   error
 	}{
-		{"stale_default_exhaustion", false, false, "The requested URL returned error: 503", "503", 3},
-		{"warm_explicit_exhaustion", true, false, "The requested URL returned error: 503", "503", 3},
-		{"authentication", true, false, "The requested URL returned error: 503\nAuthentication failed", "Authentication failed", 1},
-		{"cancel_backoff", true, true, "The requested URL returned error: 503", "retry backoff: context canceled", 1},
+		{"stale_default_exhaustion", false, "The requested URL returned error: 503", "503", 3, nil},
+		{"warm_explicit_exhaustion", true, "The requested URL returned error: 503", "503", 3, nil},
+		{"authentication", true, "The requested URL returned error: 503\nAuthentication failed", "Authentication failed", 1, nil},
+		{"proxy_authentication", true, "The requested URL returned error: 503\nfatal: unable to access https://example.test: CONNECT tunnel failed, response 407", "response 407", 1, nil},
+		{"cancel_backoff", true, "The requested URL returned error: 503", "retry backoff: context canceled", 1, context.Canceled},
+		{"deadline_in_fetch", true, "proxy transport stalled\nghp_fixtureonly1234567890\nproxy http://fixture-user:fixture-pass@127.0.0.1:9", "proxy transport stalled", 1, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origin := initOrigin(t)
@@ -343,6 +409,12 @@ func TestPrepareFetchFailureKeepsCacheClosed(t *testing.T) {
 			if err := os.Symlink(git, filepath.Join(root, "real-git")); err != nil {
 				t.Fatal(err)
 			}
+			finish := "exit 128"
+			if tc.contextErr == context.DeadlineExceeded {
+				p.timeout = time.Second
+				t.Setenv("GH_TOKEN", "partialFixtureValueWithUncapturedSuffix")
+				finish = "printf '%s' partialFixtureValue >&2\n\texec sleep 30"
+			}
 			script := `#!/bin/sh
 if [ "$7" = fetch ]; then
 	if [ "$1" != "-c" ] || [ "$2" != "credential.helper=" ] ||
@@ -353,7 +425,7 @@ if [ "$7" = fetch ]; then
 	fi
 	printf 'fetch\n' >> "${0%/*}/calls"
 	printf '%s\n' '` + tc.stderr + `' "temporary cache $6" 'Authorization: Basic Zml4dHVyZTpwYXNz' >&2
-	exit 128
+	` + finish + `
 fi
 printf '%s\n' "$1" >> "${0%/*}/calls"
 exec "${0%/*}/real-git" "$@"
@@ -364,7 +436,7 @@ exec "${0%/*}/real-git" "$@"
 			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.cancel {
+			if tc.contextErr == context.Canceled {
 				done := make(chan struct{})
 				defer func() {
 					cancel()
@@ -404,11 +476,20 @@ exec "${0%/*}/real-git" "$@"
 			}
 			if !strings.Contains(err.Error(), "git fetch failed") || !strings.Contains(err.Error(), tc.want) ||
 				strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "Zml4dHVyZTpwYXNz") ||
+				strings.Contains(err.Error(), "ghp_fixtureonly") || strings.Contains(err.Error(), "fixture-user") ||
+				strings.Contains(err.Error(), "fixture-pass") || strings.Contains(err.Error(), "partialFixtureValue") ||
 				strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 512 {
 				t.Fatalf("unsafe or missing fetch failure cause: %v", err)
 			}
-			if tc.cancel && !errors.Is(err, context.Canceled) {
-				t.Fatalf("cancellation lost through wrapping: %v", err)
+			if tc.contextErr != nil && !errors.Is(err, tc.contextErr) {
+				t.Fatalf("context error identity lost through wrapping: %v", err)
+			}
+			if tc.contextErr == context.Canceled && !strings.Contains(err.Error(), tc.stderr) {
+				t.Fatalf("diagnostic lost during backoff: %v", err)
+			}
+			if tc.contextErr == context.DeadlineExceeded &&
+				!strings.Contains(err.Error(), "[REDACTED] proxy [URL] temporary cache [PATH] [REDACTED]") {
+				t.Fatalf("expected deadline redactions missing: %v", err)
 			}
 			calls, err := os.ReadFile(filepath.Join(root, "calls"))
 			if err != nil || string(calls) != "check-ref-format\n"+strings.Repeat("fetch\n", tc.attempts) {
