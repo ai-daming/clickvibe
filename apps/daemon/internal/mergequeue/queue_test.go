@@ -708,18 +708,21 @@ func relayTunnel(client net.Conn, clientIn io.Reader, upstream net.Conn) {
 
 func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
 	t.Run("http-407-quiet-prefix", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "http", "", true)
+		testMergeQueueProxyRecovery(t, "http", "", true, false)
 	})
 	t.Run("http-407-after-oversized-build-output", func(t *testing.T) {
 		testMergeQueueProxyRecovery(t, "http",
-			`awk 'BEGIN { for (i=0; i<400; i++) print "integration check preparing dependency cache and build configuration" }'`, false)
+			`awk 'BEGIN { for (i=0; i<400; i++) print "integration check preparing dependency cache and build configuration" }'`, false, false)
+	})
+	t.Run("http-407-without-final-newline", func(t *testing.T) {
+		testMergeQueueProxyRecovery(t, "http", "", false, true)
 	})
 	t.Run("socks5h-auth-rejected-then-accepted", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "socks5h", "", false)
+		testMergeQueueProxyRecovery(t, "socks5h", "", false, false)
 	})
 }
 
-func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, cleanPrefix bool) {
+func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, cleanPrefix, stripNewline bool) {
 	t.Helper()
 	git, remote, seed := newFixture(t)
 	q, _, _ := testQueue(t)
@@ -796,15 +799,23 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	}
 	reviewed.Remote, reviewed.Branch = remote, "dev"
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
+	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
+	if stripNewline {
+		dependencyCheck = `output=$(` + dependencyCheck + ` 2>&1)
+		status=$?
+		printf '%s' "$output" >&2
+		exit "$status"`
+	}
 	reviewed.CheckCommand = `if test -f independently-reviewed.txt; then
 		printf 'check\n' >> "$REVIEW_CHECK_LOG" || exit
 		` + buildOutput + `
-		git -c http.sslVerify=false ls-remote https://dependency.invalid/
+		` + dependencyCheck + `
 	fi`
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
 	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) || requests.Load() == 0 ||
-		!strings.Contains(err.Error(), expectedCause) || strings.Contains(err.Error(), "cv-review-") {
+		!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), "exit status 128") ||
+		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
 		t.Fatalf("expected rejected %s with a redacted infrastructure cause, got %v (%d requests)", scheme, err, requests.Load())
 	}
 	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\n" {

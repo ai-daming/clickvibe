@@ -710,7 +710,17 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		{name: "oversized ordinary record", output: strings.Repeat("x", checkOutputLimit+1), want: ErrCheckFailed},
 		{name: "oversized record starting with diagnostic", output: tunnel + strings.Repeat(" ", checkOutputLimit-len(tunnel)) + "excess", want: ErrCheckFailed},
 		{name: "diagnostic fragments across records", output: "fatal: unable to access 'https://dependency.invalid/': CONNECT\ntunnel failed, response 407\ncurl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms:\nCould not connect to server\n", want: ErrCheckFailed},
-		{name: "unterminated proxy line", output: tunnel, unterminated: true, want: ErrCheckFailed},
+		{name: "bounded diagnostic at EOF", output: tunnel, unterminated: true, want: errCheckProxy,
+			wantDetail: "CONNECT tunnel failed, response 407"},
+		{name: "diagnostic at the capture limit at EOF", output: tunnel + strings.Repeat(" ", checkOutputLimit-len(tunnel)),
+			unterminated: true, want: errCheckProxy, wantDetail: "CONNECT tunnel failed, response 407"},
+		{name: "diagnostic at EOF after noisy output", output: noisy + tunnel, unterminated: true,
+			want: errCheckProxy, wantDetail: "CONNECT tunnel failed, response 407"},
+		{name: "oversized diagnostic at EOF", output: tunnel + strings.Repeat(" ", checkOutputLimit-len(tunnel)+1),
+			unterminated: true, want: ErrCheckFailed, wantDetail: "[check output exceeded capture limit]"},
+		{name: "ordinary diagnostic at EOF", output: "curl: (22) The requested URL returned error: 407",
+			unterminated: true, want: ErrCheckFailed, wantDetail: "The requested URL returned error: 407"},
+		{name: "zero value proxy at EOF", output: tunnel, disabled: true, unterminated: true, want: ErrCheckFailed},
 		{name: "zero value proxy", output: tunnel, disabled: true, want: ErrCheckFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -722,8 +732,6 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			if tc.disabled {
 				g.Proxy = config.Proxy{}
 			}
-			// proxyScan only ever sees newline-terminated records; the
-			// unterminated variant emits the same diagnostic without one.
 			command := `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" "${https_proxy:+$https_proxy}" >&2; exit 19`
 			if tc.unterminated {
 				command = `printf '%s' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 19`
@@ -738,15 +746,14 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 				t.Fatalf("unsafe or missing operation cause: %q", detail)
 			}
 			if tc.wantDetail != "" && !strings.Contains(err.Error(), tc.wantDetail) {
-				t.Fatalf("proxy cause lost actionable detail %q: %q", tc.wantDetail, err.Error())
+				t.Fatalf("check cause lost actionable detail %q: %q", tc.wantDetail, err.Error())
 			}
 		})
 	}
 
-	// The first complete matching record wins even when a different proxy
-	// diagnostic follows it.
+	// The first complete match wins over a diagnostic completed at EOF.
 	t.Setenv("QUEUE_TEST_DIAGNOSTIC", "curl: (5) Could not resolve proxy: proxy.invalid\n"+tunnel)
-	err := (Git{Proxy: httpProxy}).Check(t.Context(), c, `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 19`)
+	err := (Git{Proxy: httpProxy}).Check(t.Context(), c, `printf '%s' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 19`)
 	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrCheckFailed) {
 		t.Fatalf("precedence check lost its proxy classification: %v", err)
 	}
@@ -801,5 +808,28 @@ func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 	write("\n")
 	if scan.detail != cause {
 		t.Fatalf("complete record split across writes lost its cause: %q", scan.detail)
+	}
+}
+
+func TestCheckScannerKeepsStreamsSeparateAtEOF(t *testing.T) {
+	const cause = "CONNECT tunnel failed, response 407"
+	var output checkOutput
+	match := proxyDiagMatcher("http://proxy.invalid:3128")
+	stdout := checkOutputStream{out: &output, scan: proxyScan{match: match}}
+	stderr := checkOutputStream{out: &output, scan: proxyScan{match: match}}
+
+	_, _ = io.WriteString(&stdout, "curl: (56) CONNECT tunnel ")
+	_, _ = io.WriteString(&stderr, "failed, response 407")
+	if output.detail != "" || stdout.scan.endRecord() != "" || stderr.scan.endRecord() != "" {
+		t.Fatal("joined fragments from stdout and stderr into a proxy diagnostic")
+	}
+
+	_, _ = io.WriteString(&stderr, "unfinished progress")
+	_, _ = io.WriteString(&stdout, "curl: (56) "+cause)
+	if output.detail != "" || stderr.scan.endRecord() != "" {
+		t.Fatal("recognized a diagnostic before its stream boundary")
+	}
+	if got := stdout.scan.endRecord(); got != cause {
+		t.Fatalf("lost stdout diagnostic at EOF: %q", got)
 	}
 }

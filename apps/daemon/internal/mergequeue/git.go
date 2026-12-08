@@ -12,13 +12,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -569,20 +569,31 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	}
 
 	cmd := g.command(ctx, c.Dir, "/bin/sh", "-c", command)
-	var out boundedBuffer
-	scan := proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}
-	combined := io.MultiWriter(&out, &scan)
-	cmd.Stdout = combined
-	cmd.Stderr = combined
+	var out checkOutput
+	match := proxyDiagMatcher(g.Proxy.URL)
+	stdout := checkOutputStream{out: &out, scan: proxyScan{match: match}}
+	stderr := checkOutputStream{out: &out, scan: proxyScan{match: match}}
+	cmd.Stdout, cmd.Stderr = &out.capture, &out.capture
+	if match != nil {
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	}
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			// Canceled shell: report the context error, not a check failure.
 			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 		}
-		if detail := scan.detail; detail != "" {
-			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(err.Error(), detail))
+		// Run has finished copying both streams. Complete matches take
+		// precedence over records that only become complete at EOF.
+		if out.detail == "" {
+			out.detail = stderr.scan.endRecord()
 		}
-		cause := g.commandCause(err.Error(), out.String())
+		if out.detail == "" {
+			out.detail = stdout.scan.endRecord()
+		}
+		if out.detail != "" {
+			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(err.Error(), out.detail))
+		}
+		cause := g.commandCause(err.Error(), out.capture.String())
 		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, cause)
 	}
 
@@ -657,9 +668,31 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 	}
 }
 
-// proxyScan finds the first matching complete line in the combined output.
-// It discards oversized lines through their newline and ignores an
-// unterminated line at EOF.
+// checkOutput shares the fallback capture and first complete match between
+// streams. Each stream frames its own records.
+type checkOutput struct {
+	mu      sync.Mutex
+	capture boundedBuffer
+	detail  string
+}
+
+type checkOutputStream struct {
+	out  *checkOutput
+	scan proxyScan
+}
+
+func (s *checkOutputStream) Write(p []byte) (int, error) {
+	s.out.mu.Lock()
+	defer s.out.mu.Unlock()
+	if s.out.detail == "" {
+		_, _ = s.scan.Write(p)
+		s.out.detail = s.scan.detail
+	}
+	return s.out.capture.Write(p)
+}
+
+// proxyScan finds the first matching bounded record in one stream.
+// Oversized records are discarded through their next boundary.
 type proxyScan struct {
 	match     func(string) string
 	line      []byte
@@ -685,17 +718,23 @@ func (s *proxyScan) Write(p []byte) (int, error) {
 		if !complete {
 			break
 		}
-		if !s.oversized {
-			s.detail = s.match(strings.TrimSpace(string(s.line)))
-			if s.detail != "" {
-				break
-			}
+		s.endRecord()
+		if s.detail != "" {
+			break
 		}
-		s.line = s.line[:0]
-		s.oversized = false
 		p = rest
 	}
 	return n, nil
+}
+
+// endRecord handles a newline or EOF, dropping any oversized record.
+func (s *proxyScan) endRecord() string {
+	if s.detail == "" && s.match != nil && !s.oversized && len(s.line) != 0 {
+		s.detail = s.match(strings.TrimSpace(string(s.line)))
+	}
+	s.line = s.line[:0]
+	s.oversized = false
+	return s.detail
 }
 
 // boundedBuffer captures a command's stdout and stderr, keeping only the
