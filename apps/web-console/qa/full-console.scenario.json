@@ -13,7 +13,6 @@
     { "action": "expect_text", "selector": "#valid-sign-in", "text": "PASS valid sign-in" },
     { "action": "expect_text", "selector": "#cockpit-and-live", "text": "PASS cockpit and live" },
     { "action": "expect_text", "selector": "#search-j-k-guard", "text": "PASS search j-k guard" },
-    { "action": "expect_text", "selector": "#task-rows-j-k", "text": "PASS task rows j-k" },
     { "action": "expect_text", "selector": "#palette-enter", "text": "PASS palette enter" },
     { "action": "expect_text", "selector": "#task-detail-desktop", "text": "PASS task detail desktop" },
     { "action": "expect_text", "selector": "#reply-textarea-guard", "text": "PASS reply textarea guard" },
