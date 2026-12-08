@@ -14,6 +14,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -79,11 +80,19 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
+	var liveIssue issue.Issue
 	if repo.GitMergeQueue == nil {
-		// The reviewer protocol requires live green gates at the frozen baseline.
-		// Wait for CI here so its pending status does not trigger Lead rework.
-		// Stage drain may yield only here: the verdict is not yet recorded.
-		pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
+		// Read the Issue after CI converges. The authoritative base check
+		// must follow both reads and precede the green CI reset.
+		pr, err = e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, head, frozen, true,
+			func(readCtx context.Context) error {
+				snapshot, err := e.GitHub.GetIssue(readCtx, repo, task.IssueKey)
+				if err != nil {
+					return boundedPhaseCause(fmt.Errorf("review entry: read Issue: %w", err))
+				}
+				liveIssue = snapshot
+				return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+			})
 		if err != nil {
 			switch {
 			case errors.Is(err, baseDriftHandled):
@@ -93,15 +102,16 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			}
 			return err
 		}
-	}
-	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
-	if err != nil {
-		return err
+	} else {
+		liveIssue, err = e.GitHub.GetIssue(ctx, repo, task.IssueKey)
+		if err != nil {
+			return err
+		}
 	}
 	// A natural reply can send work to Lead, but the same frozen
 	// candidate still belongs to the authorized takeover.
-	issueDigest := issueReviewDigest(issue.Body)
-	requirements := redactReviewRequirements(review.Requirements(issue.Body))
+	issueDigest := issueReviewDigest(liveIssue.Body)
+	requirements := redactReviewRequirements(review.Requirements(liveIssue.Body))
 	binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen,
 		BaseBranch: repo.BaseBranch, IssueDigest: issueDigest}
 	previous, err := e.Store.PreviousReviewTakeover(ctx, task.ID, binding)
@@ -144,7 +154,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
-	prompt := queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen)
+	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, diff, frozen)
 	hasManual := slices.ContainsFunc(requirements, func(r review.Requirement) bool { return r.Kind == review.Manual })
 	if hasManual {
 		prompt += "\n\nFor each manual verification requirement, provide a `manual_evidence` entry in the verdict with name, candidate_sha, the actual executed command, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Match a declared Manual command exactly."
@@ -264,6 +274,11 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 			return fmt.Errorf("PR title or body changed while verifying required checks")
 		}
 		latest = checked
+	} else if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen); err != nil {
+		if errors.Is(err, baseDriftHandled) {
+			return nil
+		}
+		return err
 	}
 	requirements = redactReviewRequirements(requirements)
 	verification := review.EvaluateRequirements(requirements, head, latest.HeadSHA, latest.SuccessfulJobs(), verdict.ManualEvidence)
@@ -1080,6 +1095,15 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 		if err != nil || !proceed {
 			return err
 		}
+		if task.ReviewedIssueDigest != "" {
+			// Bound approval can read both the live Issue and PR evidence.
+			if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, task.ReviewedBaseSHA); err != nil {
+				if errors.Is(err, baseDriftHandled) {
+					return nil
+				}
+				return err
+			}
+		}
 		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 }, nil)
 	}
 	pr, err := e.readReviewPR(ctx, task, repo, task.ReviewedSHA)
@@ -1115,7 +1139,10 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		}
 		return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
 	}
-	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
+	if _, err := e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
+		func(readCtx context.Context) error {
+			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, task.ReviewedBaseSHA)
+		}); err != nil {
 		switch {
 		case errors.Is(err, baseDriftHandled):
 			return nil

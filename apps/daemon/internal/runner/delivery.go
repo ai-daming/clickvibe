@@ -797,12 +797,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if !proceed {
 				return errReviewContractRedirected
 			}
-			if task.ReviewedIssueDigest != "" {
-				// Issue and evidence reads may take time. Confirm the
-				// authoritative target once more before journaling the PUT.
-				if _, err := merge.CheckBase(waitCtx, task.ReviewedBaseSHA, fetchBase); err != nil {
-					return fmt.Errorf("merge review evidence: refresh target base after checking the contract: %w", err)
-				}
+			// Contract validation reads the Issue even for legacy outcomes.
+			// Confirm the authoritative target before journaling the PUT.
+			if _, err := merge.CheckBase(waitCtx, task.ReviewedBaseSHA, fetchBase); err != nil {
+				return fmt.Errorf("merge review evidence: refresh target base after checking the contract: %w", err)
 			}
 
 			// Carry the same admission into issue closure, which may continue

@@ -182,6 +182,16 @@ func (e *Engine) enterExplicitReview(ctx context.Context, task *store.Task, repo
 	if _, err := e.convergeOpenPR(ctx, task, repo, pr, head, false, e.GitHub.GetPRLifecycle); err != nil {
 		return fmt.Errorf("explicit review: %w", err)
 	}
+	// A differing recorded head required fresh remote evidence during
+	// convergence. Confirm the ancestry-proved tip before freezing it.
+	if pr.HeadSHA != head {
+		if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, latest); err != nil {
+			if errors.Is(err, baseDriftHandled) {
+				return nil
+			}
+			return err
+		}
+	}
 	err = e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
