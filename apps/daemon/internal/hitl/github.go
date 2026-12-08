@@ -420,6 +420,8 @@ func reconcileInstructions(task store.Task) string {
 	case effect.Allows(reconcile.ResolveUnmerged):
 		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
 			"After verifying the merge did not land and the matching PR is still open, reply with `" + reconcile.RetryMergeCommand + "` to retry the merge. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.UpdateGitHubMetadata:
+		return "Reply with `/resume` to check the recorded GitHub update. If the update is confirmed absent and the same authorized edit should continue, reply with `/resume --confirm`. You can also reply with `/cancel`."
 	case effect.Kind == reconcile.Push || effect.Kind == reconcile.CreatePR || effect.Kind == reconcile.UpdatePRBody:
 		return "Once prior runs are reconciled, reply with `/resume` to check the recorded result in the paused " + stage + " stage and continue delivery when the checks pass. You can also reply with `/cancel`."
 	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):

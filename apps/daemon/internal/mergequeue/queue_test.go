@@ -470,3 +470,24 @@ func TestMergeQueuePreservesEntriesAfterTemporaryFetchFailure(t *testing.T) {
 		t.Fatalf("valid delivery should resume after the remote recovers: %v", err)
 	}
 }
+
+func TestManagedQueueChecksIssueContractBeforeFirstPublish(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req := testRequest(1)
+	entry := store.MergeQueueEntry{Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head, Managed: true}
+	blocked := errors.New("fixture issue contract changed since review")
+	var checked string
+	q.BeforeManagedPublish = func(_ context.Context, received store.MergeQueueEntry) error {
+		checked = received.TaskID
+		return blocked
+	}
+	candidate, err := git.Prepare(t.Context(), req.Remote, req.Branch, git.tip, changesOf([]store.MergeQueueEntry{entry}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Close()
+	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, true)
+	if !errors.Is(err, blocked) || checked != entry.TaskID || git.publishCalls != 0 {
+		t.Fatalf("before publish: checked=%q writes=%d err=%v", checked, git.publishCalls, err)
+	}
+}

@@ -7,6 +7,9 @@ import (
 	"unicode/utf8"
 )
 
+// LeadReplyHeading marks review WAIT notices whose natural-language replies return to Lead.
+const LeadReplyHeading = "审查暂停。请回复情况，Lead 会核对后决定是否复审。"
+
 var (
 	unsafeAction = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./-])/(?:approve|merge|rework|resume|cancel|steer|retry[-_]merge|resolve[-_][a-z0-9_-]+)\b|(?:回复|发送|输入)\s*[「『“](?:批准|同意合并|合并)[」』”]`)
 	clauseEnd    = regexp.MustCompile(`[。！？；;]|[.!?](?:[ \t]+|$)`)

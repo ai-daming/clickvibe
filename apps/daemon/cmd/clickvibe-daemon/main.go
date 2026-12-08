@@ -247,6 +247,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	gitQueue := mergequeue.New(db, mergequeue.Git{Root: filepath.Join(cfg.StateDir, "git-integrations")}, cfg.GitMergeQueueMaxChecks)
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
+	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
 	engine.MergeQueue = gitQueue
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, Publisher: publisher,

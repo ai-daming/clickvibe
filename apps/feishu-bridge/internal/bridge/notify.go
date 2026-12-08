@@ -441,7 +441,7 @@ func reconcileDiagnostic(reason string) string {
 // phase, so they carry the same stage note as a recorded merge.
 func reconcileStageNote(pendingEffect string) string {
 	switch reconcile.Parse(pendingEffect).Kind {
-	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody, reconcile.UpdateGitHubMetadata:
 		return "（开发执行阶段）"
 	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
 		return "（合并交付阶段）"

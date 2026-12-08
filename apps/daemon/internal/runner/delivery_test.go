@@ -236,7 +236,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
-		{name: "review-wait-resumes-review-without-lead", mode: "auto-if-green", reviewWait: true},
+		{name: "review-wait-returns-to-lead-before-review", mode: "auto-if-green", reviewWait: true},
 		{name: "pr-description-only-rework", mode: "auto-if-green", bodyOnly: true},
 		{name: "reconcile-lost-pr-body-edit-response", mode: "auto-if-green", bodyOnly: true, lostBodyEdit: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
@@ -420,6 +420,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 							patch = "CI repaired\n"
 							remote.pr.ChecksGreen = true
 						}
+						if scenario.reviewWait && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, "External test service restored") {
+								return Result{}, errors.New("review WAIT reply did not reach the Lead")
+							}
+							return Result{Text: `{"status":"review","summary":"Verified that the external test service recovered"}`}, nil
+						}
 						if reviews > 0 {
 							patch = "fixed\n"
 							if !strings.Contains(req.Prompt, "review verdict") {
@@ -559,9 +565,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 				if scenario.reviewWait {
 					attention, err := db.OpenAttention(ctx, final.ID)
 					if err != nil || !strings.Contains(attention.Prompt, "Restore the external test service") ||
-						final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewRounds != 0 ||
+						final.State != store.NeedsInput || final.ReviewRounds != 0 ||
 						leadCalls != 1 || reviews != 1 || remote.merged != 0 {
-						t.Fatalf("WAIT did not pause for a direct review retry: %+v, attention: %+v (%v)", final, attention, err)
+						t.Fatalf("WAIT did not pause for a human reply: %+v, attention: %+v (%v)", final, attention, err)
 					}
 					action, payload = "reply", []byte(`{"text":"External test service restored"}`)
 				} else if final.State != store.Reconcile || !strings.HasPrefix(final.PendingEffect, "update_pr_body:") ||
@@ -750,8 +756,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 			wantRounds, wantText := 2, "fixed"
 			if scenario.reviewWait {
 				wantRounds, wantText = 1, "draft"
-				if leadCalls != 1 || reviews != 2 {
-					t.Fatalf("WAIT restarted the Lead or skipped a review: %d Lead calls, %d reviews", leadCalls, reviews)
+				if leadCalls != 2 || reviews != 2 {
+					t.Fatalf("WAIT did not route through the Lead before the second review: %d Lead calls, %d reviews", leadCalls, reviews)
 				}
 			}
 			if scenario.bodyOnly {

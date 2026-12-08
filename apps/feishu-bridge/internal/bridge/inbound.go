@@ -134,7 +134,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	}
 }
 
-// handleRunningReply accepts explicit steering while the task is executing.
+// handleRunningReply routes discussion and explicit steering to the active task.
 func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -153,11 +153,8 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	text := "任务正在执行中，进展会在本话题同步。"
-	if detail.State == stateReviewing {
-		text = "任务正在审查中，进展会在本话题同步。"
-	}
-	return s.enqueueRecovery(ctx, binding, route, msg, &detail, text, "phase-guidance")
+	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{Text: msg.Text}, replyDiscussion)
+	return err
 }
 
 // handleNeedsInputReply routes both ordinary text and explicit replies to
@@ -187,12 +184,18 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 	return err
 }
 
-// handleReadyToMergeReply accepts exact approval words and explicit rework.
-// Discussion, including questions, receives guidance for the open attention.
+// handleReadyToMergeReply preserves explicit approvals and sends other valid
+// discussion to the Lead against the current approval attention.
 func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if isApprovalWord(msg.Text) && !hasGuardDisqualifier(msg) {
-		return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
+	if isApprovalWord(msg.Text) {
+		if hasGuardDisqualifier(msg) && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+				"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
+		}
+		if !hasGuardDisqualifier(msg) {
+			return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
+		}
 	}
 	if payload, ok := slashPayload(msg.Text, "/reply"); ok {
 		if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
@@ -213,8 +216,10 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	return s.enqueueRecovery(ctx, binding, route, msg, &detail,
-		"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
+	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
+		Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
+	}, replyDiscussion)
+	return err
 }
 
 // approveReadyToMerge is the deterministic approval path for exact
@@ -612,6 +617,8 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		text = "已收到，修改意见已转达给 Lead。"
 	case actReply:
 		switch {
+		case plan.ReplyKind == replyDiscussion:
+			text = "已收到，Lead 会判断下一步如何处理。"
 		case plan.ReplyKind == replyRework && queuedResult:
 			text = "已安排返工，任务已重新排队处理你的修改意见。"
 		case plan.ReplyKind == replyRework:

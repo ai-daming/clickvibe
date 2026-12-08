@@ -49,11 +49,12 @@ type repository interface {
 }
 
 type Queue struct {
-	store        *store.Store
-	git          repository
-	lanes        sync.Map // lane to channel semaphore
-	checkSlots   chan struct{}
-	BeginPublish func(context.Context) (context.Context, func(), error)
+	store                *store.Store
+	git                  repository
+	lanes                sync.Map // lane to channel semaphore
+	checkSlots           chan struct{}
+	BeginPublish         func(context.Context) (context.Context, func(), error)
+	BeforeManagedPublish func(context.Context, store.MergeQueueEntry) error
 }
 
 func New(s *store.Store, git Git, checkLimit int) *Queue {
@@ -405,6 +406,15 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		}
 	}
 	if claim {
+		if q.BeforeManagedPublish != nil {
+			for _, entry := range entries {
+				if entry.Managed {
+					if err := q.BeforeManagedPublish(ctx, entry); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if err := q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
 			return err
 		}

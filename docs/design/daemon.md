@@ -204,17 +204,17 @@ stateDiagram-v2
   running --> merged: 已知 PR 核对确认已合入 (启动预检 / ErrNoChanges 重查 / no_changes 结单核对 · 仅 PRNumber>0 · 严格 PR 身份核对 · 清理过期 reconcile/pending 元数据)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
   running --> needs_input: done 后 ErrNoChanges 重查确认无已合并 PR (查询成功 · 人工给具体修改请求或显式结单 · 不盲重试 reconcile；查询失败保留双诊断同样停 needs_input)
-  needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
+  needs_input --> queued: 收到自然语言答复 (持久化并交给 Lead · 领单后由 Lead 决定后续)
 
   running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
   queued --> reviewing: 领单恢复审查 (占 1 槽位)
-  reviewing --> running: CHANGES_REQUIRED (有返工轮次)、CI 失败且有自动修复额度，或严格基线校验发现 base_branch 推进
+  reviewing --> running: CHANGES_REQUIRED、可自动修复的 CI 失败、基线推进，或需要 Lead 处理自然语言回复
   reviewing --> needs_input: WAIT、返工达审查上限、连续设计熔断、连续基线漂移达上限，或 CI 修复禁用或耗尽
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
   reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
   ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
-  ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
+  ready_to_merge --> running: 收到自然语言回复，由 Lead 判断是否返工
   merging --> queued: 基线推进时排队恢复 Lead 同步，审查失效时排队恢复 Review
   merging --> ready_to_merge: 命中受保护路径或无法核实变更文件 (发 HITL / 释放槽位)
   merging --> merged: 合并守卫通过并合并成功
@@ -354,8 +354,8 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
 - **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
-  - `needs_input` 态：任意非空回复作为答复并继续；
-  - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
+  - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
+  - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
   - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
   - 对 `push`、`create_pr` 和 `update_pr_body`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
@@ -364,6 +364,10 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先遮蔽凭据（包括显式私钥赋值和 PEM 私钥块），再折叠为单行，最长 120 个 Unicode 码点（含省略号）。Attention 和执行上下文保留原始答复。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 - 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
+
+#### Lead 协调已授权的 GitHub 更新
+
+Lead 负责理解任务意图并决定 GitHub 上需要同步的已确认内容。Worker 实现实质性代码和测试改动，Lead 核对并集成。Daemon 将写入限定在任务绑定的 Issue、PR 和已授权字段，执行写前核对、意图记录、写入与回读。结果不明时先对账；部分成功时保留已确认结果，只恢复尚未结算的操作。Reviewer 使用当前验收契约与实际候选的快照独立审查。要求修改验收语义的回复先由 Lead 处理并落实，已失效的审查结果不得用于合并。
 
 #### GitHub 审计里程碑
 

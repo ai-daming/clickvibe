@@ -41,6 +41,7 @@ type ControllerConfig struct {
 	LeadPrompt string
 	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
 	LeadIssueUnavailable bool
+	LeadReplyContext     func(context.Context) string
 	LeadSessionDir       string
 	LeadEnv              map[string]string
 	LogRoot              string
@@ -49,6 +50,11 @@ type ControllerConfig struct {
 	RemoveWorker         func(context.Context, store.Actor) error
 	WorkerChanges        func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
 	NeedsInput           func(*store.Tx, leadResult) error
+	// Answer routes an explicit Lead answer verdict inside the same
+	// turn-finish transaction. It may transition the task out of Running
+	// (restoring a paused, reviewing or merge-approval phase); when it does,
+	// the controller ends its control round instead of reporting Done.
+	Answer func(*store.Tx, leadResult) error
 	// DrainMode optionally reports the node drain mode: "" when not
 	// draining, otherwise "stage" or "task".
 	DrainMode func(context.Context) (string, error)
@@ -363,6 +369,23 @@ func (c *TaskController) initialize() error {
 		if err != nil {
 			return c.initFailure(err)
 		}
+		// A legacy HITL transaction can leave an idle Lead placeholder with a
+		// blank setup. Hydrate that same row in place — never a replacement —
+		// so its mailbox and identity are preserved, binding the configured
+		// backend, model, session directory, worktree and base.
+		if actor.Role == roleLead && actor.State == store.ActorIdle && actor.Backend == "" &&
+			actor.WorktreePath == "" && actor.SessionID == "" && len(turns) == 0 {
+			hydrated := newLeadActor(c.task.ID, c.config.Repo, c.config.LeadSessionDir, c.config.Workspace)
+			if hydrated.Backend == "" {
+				return c.initFailure(errors.New("lead placeholder hydration refused: no Lead backend is configured"))
+			}
+			if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+				return tx.HydrateLeadActor(&hydrated)
+			}); err != nil {
+				return c.initFailure(err)
+			}
+			actor = hydrated
+		}
 		rt := &controllerActor{actor: actor, mailDirty: true}
 		rt.blocked = actor.State == store.ActorFailed && (actor.LastAction == "worker_aborted" || actor.LastAction == "worker_stalled")
 		if len(turns) > 0 {
@@ -440,6 +463,12 @@ func (c *TaskController) initialize() error {
 		messages, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, c.leadID)
 		if err != nil {
 			return err
+		}
+		if !c.config.LeadIssueUnavailable && hasHumanReply(messages) {
+			// A newly admitted Lead phase has fresh GitHub context. Supply
+			// it alongside the queued reply even when the last turn was an
+			// answer that restored a waiting phase.
+			c.seedLead = true
 		}
 		if len(messages) == 0 {
 			if err := c.enqueue(c.ctx, c.leadID, "", "system_nudge", false, map[string]string{
@@ -720,6 +749,87 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 				"running_workers": running,
 			})
 		})
+	case verdict.Status == "review" && len(running) == 0:
+		event.Text = shortActorSummary(verdict.Summary)
+		id := rt.turn.ID
+		err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
+			task, err := tx.Task(c.task.ID)
+			if err != nil {
+				return err
+			}
+			c.task = task
+			if task.State != store.Running {
+				return store.ErrConflict
+			}
+			pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
+			if err != nil {
+				return err
+			}
+			if len(pending) > 0 {
+				return errUndeliveredLeadInput
+			}
+			// The task row stays untouched: PRBody, review report and all
+			// phase evidence are owned by the engine's explicit-review path.
+			return nil
+		})
+		if errors.Is(err, errUndeliveredLeadInput) {
+			return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+		}
+		if err != nil {
+			return err
+		}
+		c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
+		return nil
+	case verdict.Status == "review":
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
+				"message":         "The review request was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before requesting review.",
+				"running_workers": running,
+			})
+		})
+	case verdict.Status == "answer":
+		event.Text = shortActorSummary(verdict.Summary)
+		if c.config.Answer == nil {
+			return errors.New("answer callback is unavailable")
+		}
+		if err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			err := c.config.Answer(tx, verdict)
+			if errors.Is(err, store.ErrConflict) {
+				if task, readErr := tx.Task(c.task.ID); readErr == nil {
+					c.task = task
+				}
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := c.reloadTask(); err != nil {
+			return err
+		}
+		if c.task.State == store.NeedsInput {
+			// Preserve any Worker worktree that this controller still owns
+			// while the task waits for a further decision.
+			for _, actor := range c.actors {
+				if actor.actor.Role == "worker" && actor.actor.State != store.ActorClosed {
+					return nil
+				}
+			}
+		}
+		if c.task.State != store.Running {
+			// The answer restored a paused, reviewing or merge-approval phase:
+			// end this control round so the engine hands the task to that
+			// phase driver instead of reporting Done.
+			c.result = &ControllerResult{Verdict: verdict, LeadTurnID: rt.latest.ID}
+			return nil
+		}
+		if len(c.runningWorkerIDs()) == 0 {
+			if err := c.enqueue(c.ctx, c.leadID, "", "system_nudge", false, map[string]string{
+				"message": "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete.",
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	case verdict.Status == "needs_input":
 		event.Text = github.RedactDiagnostic(verdict.Question)
 		if c.config.NeedsInput == nil {
@@ -791,9 +901,20 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 		if len(pending) > 0 {
 			return errUndeliveredLeadInput
 		}
-		task.PRBody = verdict.PRBody
-		if strings.TrimSpace(task.PRBody) == "" {
-			task.PRBody = strings.TrimSpace(verdict.Summary)
+		if err := persistLeadGitHubEdits(tx, task, verdict.GitHubEdits); err != nil {
+			return err
+		}
+		// A title-only delivery can retain the same approval if the
+		// reviewed commit and Issue acceptance still match. Other delivery
+		// outcomes supersede prior approval and its PR evidence.
+		titleOnly := verdict.GitHubEdits != nil && verdict.GitHubEdits.IssueBody == nil &&
+			task.ReviewedSHA != "" && strings.TrimSpace(verdict.PRBody) == ""
+		if !titleOnly {
+			task.ReviewedSHA, task.ApprovedSHA = "", ""
+			task.PRBody = verdict.PRBody
+			if strings.TrimSpace(task.PRBody) == "" {
+				task.PRBody = strings.TrimSpace(verdict.Summary)
+			}
 		}
 		return tx.SaveTask(&task)
 	})
@@ -801,6 +922,18 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 		// The remaining Worker results or human input can race the Lead's
 		// verdict. Preserve artifacts until the Lead gets that information.
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	}
+	if errors.Is(err, errInvalidLeadGitHubEdits) {
+		c.noProgress++
+		if c.noProgress >= 3 {
+			return err
+		}
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
+				"message": "GitHub metadata delivery was rejected. " + summarizeExecutionError(err.Error()) +
+					" Adjust the proposal to the confirmed scope or explain the specific decision needed.",
+			})
+		})
 	}
 	if err != nil {
 		return err

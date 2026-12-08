@@ -17,7 +17,12 @@ const (
 	Push         Kind = "push"
 	CreatePR     Kind = "create_pr"
 	UpdatePRBody Kind = "update_pr_body"
-	Merge        Kind = "merge"
+	// UpdateGitHubMetadata journals the narrow Lead-interpreted GitHub
+	// metadata delivery (source issue body, PR title). Its recovery is a
+	// reconcile-first read of the exact field before any write, and it binds
+	// only to the confirmed pushed candidate.
+	UpdateGitHubMetadata Kind = "update_github_metadata"
+	Merge                Kind = "merge"
 	// Known-merged inspection phases journaled after an acknowledged merge:
 	// verifying the exact merged commit (verify_merge) and closing the source
 	// issue (close_issue). They permit resume and cancel only — never the
@@ -64,7 +69,7 @@ func Parse(record string) Effect {
 	kind, identity, found := strings.Cut(record, ":")
 	if found && strings.TrimSpace(identity) != "" {
 		switch Kind(kind) {
-		case Push, CreatePR, UpdatePRBody, Merge, VerifyMerge, CloseIssue:
+		case Push, CreatePR, UpdatePRBody, UpdateGitHubMetadata, Merge, VerifyMerge, CloseIssue:
 			return Effect{Kind: Kind(kind), Identity: identity}
 		}
 	}
@@ -92,7 +97,7 @@ func (e Effect) Allows(action string) bool {
 		return e.Kind != Invalid
 	case ResumeConfirm:
 		switch e.Kind {
-		case Push, CreatePR, UpdatePRBody:
+		case Push, CreatePR, UpdatePRBody, UpdateGitHubMetadata:
 			return true
 		}
 		return false
@@ -111,7 +116,7 @@ func (e Effect) Allows(action string) bool {
 // explicit form: plain /resume replays their inspection-only finalization.
 func (e Effect) ConfirmCommand() string {
 	switch e.Kind {
-	case Push, CreatePR, UpdatePRBody:
+	case Push, CreatePR, UpdatePRBody, UpdateGitHubMetadata:
 		return ConfirmCommandText
 	case Merge:
 		return ResolveCommand
@@ -130,7 +135,7 @@ func (e Effect) ConfirmCommand() string {
 // different operation.
 func (e Effect) ConfirmAction() string {
 	switch e.Kind {
-	case Push, CreatePR, UpdatePRBody:
+	case Push, CreatePR, UpdatePRBody, UpdateGitHubMetadata:
 		return ResumeConfirm + ":" + e.Record()
 	}
 	return ""

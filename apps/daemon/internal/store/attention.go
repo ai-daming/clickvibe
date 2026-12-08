@@ -56,6 +56,17 @@ func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
 		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
 }
 
+// LatestLeadGitHubAttention returns the task's newest natural human-reply
+// attention (needs_input or ready_to_merge), regardless of status: a newer
+// unresolved attention supersedes (and rejects) the earlier authorization,
+// while the newest resolved one is the actual reply the Lead interpreted.
+// It deliberately ignores reconcile_required records, which would otherwise
+// hide the original authorized reply behind a /resume bookkeeping row.
+func (tx *Tx) LatestLeadGitHubAttention(taskID string) (Attention, error) {
+	return readAttention(tx.QueryRow("SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? AND kind IN ('needs_input','ready_to_merge') ORDER BY id DESC LIMIT 1", taskID))
+}
+
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
 	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+
 		" FROM attentions WHERE task_id=? AND status='open'", id))
@@ -78,9 +89,27 @@ func scanResolvedReplies(rows *sql.Rows, err error) ([]string, error) {
 	return replies, rows.Err()
 }
 
-const resolvedRepliesQuery = `SELECT response_text FROM attentions
-	WHERE task_id=? AND status='resolved' AND response_text<>''
-	ORDER BY id DESC LIMIT ?`
+// resolvedRepliesQuery unions the resolved attention responses with the
+// durable mailbox-only human replies on the task's Lead mailbox so the audit
+// privacy envelope also redacts natural replies that never touched an
+// attention (typed LeadReply payloads with a phase, no attention_id, and a
+// non-empty message). Legacy untyped mailbox entries and attention-linked
+// replies are already represented by the attention branch, so the mailbox
+// conditions exclude them and cannot duplicate. Newest timestamp first
+// (attention resolved_at / mailbox created_at), stable tie by row IDs,
+// bounded by the trailing limit parameter.
+const resolvedRepliesQuery = `SELECT reply FROM (
+	SELECT response_text AS reply, resolved_at AS ts, id, 0 AS mbox FROM attentions
+		WHERE task_id=? AND status='resolved' AND response_text<>''
+	UNION ALL
+	SELECT json_extract(m.payload_json,'$.message') AS reply, m.created_at AS ts, m.id, 1 AS mbox
+		FROM actor_mailbox m
+		WHERE m.task_id=? AND m.to_actor_id=m.task_id||':lead' AND m.kind='human_reply'
+			AND json_extract(m.payload_json,'$.message')<>''
+			AND json_extract(m.payload_json,'$.phase') IS NOT NULL
+			AND json_extract(m.payload_json,'$.attention_id') IS NULL
+	)
+	ORDER BY ts DESC, id DESC, mbox DESC LIMIT ?`
 
 // ResolvedReplies is the transaction-scoped read backing the outbound audit
 // privacy envelope: a pause producer loads the latest task and this reply
@@ -95,7 +124,7 @@ func (tx *Tx) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]
 	// The context is part of the envelope's ReplySource signature; the
 	// transaction's own lifetime governs the statement.
 	_ = ctx
-	return scanResolvedReplies(tx.Query(resolvedRepliesQuery, taskID, limit))
+	return scanResolvedReplies(tx.Query(resolvedRepliesQuery, taskID, taskID, limit))
 }
 
 // ResolvedReplies returns the response texts recorded on the task's resolved
@@ -111,7 +140,7 @@ func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) (
 	if limit <= 0 {
 		return nil, nil
 	}
-	return scanResolvedReplies(s.db.QueryContext(ctx, resolvedRepliesQuery, taskID, limit))
+	return scanResolvedReplies(s.db.QueryContext(ctx, resolvedRepliesQuery, taskID, taskID, limit))
 }
 
 func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {

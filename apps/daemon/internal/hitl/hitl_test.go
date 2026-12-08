@@ -432,7 +432,7 @@ func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 	got, err := db.Task(ctx, task.ID)
 	if err != nil || got.State != store.Queued || got.ResumeState != store.Running ||
 		got.LeadSessionID != task.LeadSessionID || got.PRNumber != task.PRNumber ||
-		got.Branch != task.Branch || got.ReviewedSHA != "" || got.ApprovedSHA != "" ||
+		got.Branch != task.Branch || got.ReviewedSHA != "old-head" || got.ApprovedSHA != "" ||
 		len(got.Steering) != 1 || got.Steering[0] != "Update the wording." {
 		t.Fatalf("unexpected rework: %+v err=%v", got, err)
 	}
@@ -765,8 +765,7 @@ func TestNeedsInputReplyRunningClearsConsecutiveDesignTrips(t *testing.T) {
 
 	// Defensive coverage: the runner zeroes the streak when it records a
 	// review WAIT pause, so a live NeedsInput/Reviewing record would carry a
-	// zero streak. This deliberately seeds a nonzero streak to verify that a
-	// reply resuming into Reviewing itself never clears it.
+	// zero streak. Preserve a legacy streak while handing that reply to Lead.
 	ctx, db, task = fixture(t, store.NeedsInput)
 	task = seedTrip(t, db, ctx, task)
 	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
@@ -779,8 +778,8 @@ func TestNeedsInputReplyRunningClearsConsecutiveDesignTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = apply(t, db, ctx, task.ID, "reply", `{"text":"credentials rotated"}`)
-	if got.ConsecutiveDesignTrips != 2 || got.State != store.Queued || got.ResumeState != store.Reviewing {
-		t.Fatalf("review resume must not clear the design-trip streak: %+v", got)
+	if got.ConsecutiveDesignTrips != 2 || got.State != store.Queued || got.ResumeState != store.Running {
+		t.Fatalf("review reply must resume Lead and retain the design-trip streak: %+v", got)
 	}
 
 	// approve_merge is not human recovery: the streak is untouched.
@@ -882,7 +881,7 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 	}
 	got = apply(t, db, ctx, task.ID, "reply", `{"text":"split the change in two"}`)
 	if got.BaseDriftRounds != 0 || got.State != store.Queued || got.ResumeState != store.Running ||
-		len(got.Steering) != 1 || got.ReviewedSHA != "" {
+		len(got.Steering) != 1 || got.ReviewedSHA != "approved-head" {
 		t.Fatalf("ready_to_merge rework did not clear the drift streak: %+v", got)
 	}
 

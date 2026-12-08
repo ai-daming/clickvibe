@@ -184,11 +184,6 @@ func TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate(t *testing.T) {
 		shape     []func(*Message)
 	}{
 		{
-			name: "natural approve in question form", state: "ready_to_merge",
-			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "可以合并吗？",
-		},
-		{
 			name: "natural approval word with mention disqualifier", state: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
 			text: "批准", shape: []func(*Message){mentionOthers},
@@ -443,12 +438,6 @@ func TestBoundNaturalPhaseGuidanceUsesScopedTaskDetail(t *testing.T) {
 		shape                     func(*Message)
 		runs                      string
 	}{
-		{name: "running steer-like", state: stateRunning, sender: testOther, text: "把标题改短", phrase: "正在执行", commands: []string{"/steer"}},
-		{name: "reviewing question", state: stateReviewing, sender: testOther, text: "改了什么？", phrase: "正在审查", commands: []string{"/steer"}},
-		{name: "fuzzy approval", state: stateReadyMerge, sender: testApprover, text: "我认为可以合入主分支", phrase: "等待合并确认", commands: []string{"/reply", "/approve"}},
-		{name: "merge question", state: stateReadyMerge, sender: testApprover, text: "合并？", phrase: "等待合并确认", commands: []string{"/reply"}},
-		{name: "rework-like", state: stateReadyMerge, sender: testOther, text: "请再改下标题", phrase: "等待合并确认", commands: []string{"/reply"}},
-		{name: "stale approval discussion", state: stateReadyMerge, sender: testApprover, text: "看起来可以合并", phrase: "等待合并确认", commands: []string{"/reply"}, shape: func(m *Message) { m.CreatedAt = staleMsgAt }},
 		{name: "queued cancel-like", state: stateQueued, sender: testRequester, text: "取消它", phrase: "正在排队"},
 		{name: "dependency wait", state: stateWaitingDeps, sender: testApprover, text: "何时开始？", phrase: "等待依赖"},
 		{name: "reconcile merge", state: stateReconcile, sender: testApprover, text: "请按未合并收尾", phrase: "等待核对", effect: "merge:pr/12", commands: []string{"/resume", "/retry-merge", "/cancel"}},

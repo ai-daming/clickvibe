@@ -219,6 +219,8 @@ sequenceDiagram
 
 ### 5.2 核心调度规则（无歧义契约）
 
+Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启动后负责理解意图、安排和验收 Worker 工作、集成候选并提交独立审查。任务的自然语言回复优先交给 Lead，即使回复的来源是 Reviewer 发出的阻断提示。Lead 利用既有任务上下文判断下一步。确认外部阻断时先核实事实，确认需要返工时继续安排 Worker，仅询问现状时可保留仍有效的审查。已授权的 GitHub 更新由 Daemon 执行并回读，相关结果进入任务记录。
+
 1. **单 Actor 防重入与事件合并（Coalescing）**：
    - 任何 Actor 在任意时刻最多只有 **1 个 `running` turn**。
    - 当 Actor 处于 `idle` 且 Mailbox 有 `pending` 消息时：一次性取出当前所有 `pending` 消息（按 `id` 升序打包成一条结构化输入），标记为 `delivered`，启动下一轮 turn。

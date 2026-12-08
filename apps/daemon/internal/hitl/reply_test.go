@@ -245,3 +245,55 @@ func TestInvalidReplyAndOtherActionsOmitReplyMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveReviewRepliesReachStableLeadInOrder(t *testing.T) {
+	ctx, db, task := fixture(t, store.Reviewing)
+	for _, input := range []struct{ action, text string }{
+		{"reply", "How is review going?"},
+		{"steer", "Apply the confirmed scope to tests."},
+	} {
+		body, err := json.Marshal(map[string]string{"text": input.text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			got, err := Apply(ctx, tx, task.ID, input.action, ChannelControlAPI, body)
+			if err == nil && got.State != store.Reviewing {
+				t.Fatalf("an active review must settle safely before routing to Lead: %+v", got)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	leadID := store.LeadActorID(task.ID)
+	messages, err := db.PendingActorMessages(ctx, task.ID, leadID)
+	if err != nil || len(messages) != 2 {
+		t.Fatalf("pending Lead mailbox: %+v (%v)", messages, err)
+	}
+	for n, want := range []string{"How is review going?", "Apply the confirmed scope to tests."} {
+		var payload store.LeadReply
+		message := messages[n]
+		if err := json.Unmarshal(message.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if message.Kind != store.MailboxHumanReply || payload.Phase != store.Reviewing ||
+			payload.Message != want || payload.AttentionID != nil {
+			t.Fatalf("unexpected Lead message %d: %+v %+v", n, message, payload)
+		}
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		routed, err := tx.RoutePendingLeadReply(&current)
+		if err == nil && (!routed || current.State != store.Running || current.ResumeState != store.Reviewing) {
+			t.Fatalf("reply did not route to Lead after the review boundary: %+v", current)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

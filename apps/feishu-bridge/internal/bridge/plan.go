@@ -34,8 +34,9 @@ const actionJournalVersion = "1"
 
 // Reply kinds for actReply plans.
 const (
-	replyAnswer = "answer"
-	replyRework = "rework"
+	replyAnswer     = "answer"
+	replyRework     = "rework"
+	replyDiscussion = "discussion"
 )
 
 // planAction loads the saved plan for this message or builds and saves a new
