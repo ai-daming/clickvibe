@@ -46,7 +46,8 @@ type Task struct {
 	ReconcileAction        string    `json:"-"`
 	SetupComplete          bool      `json:"-"`
 
-	ExternalMerge *ExternalMerge `json:"external_merge,omitempty"`
+	ExternalMerge        *ExternalMerge        `json:"external_merge,omitempty"`
+	ReviewerVerification *ReviewerVerification `json:"-"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
@@ -55,7 +56,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
-	reviewed_issue_digest, external_merge_json`
+	reviewed_issue_digest, external_merge_json, reviewer_verification_json`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -64,7 +65,7 @@ type rowScanner interface {
 func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
-	var dependencies, steering, externalMerge string
+	var dependencies, steering, externalMerge, reviewerVerification string
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
 		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &task.CIRepairRounds,
@@ -73,7 +74,7 @@ func readTask(row rowScanner) (Task, error) {
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
-		&task.ReviewedIssueDigest, &externalMerge)
+		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -86,6 +87,11 @@ func readTask(row rowScanner) (Task, error) {
 	}
 	if externalMerge != "" {
 		if err := decode("external merge", externalMerge, &task.ExternalMerge); err != nil {
+			return Task{}, err
+		}
+	}
+	if reviewerVerification != "" {
+		if err := decode("reviewer verification", reviewerVerification, &task.ReviewerVerification); err != nil {
 			return Task{}, err
 		}
 	}
@@ -256,18 +262,25 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 			return err
 		}
 	}
+	reviewerVerification := ""
+	if task.ReviewerVerification != nil {
+		reviewerVerification, err = encode(task.ReviewerVerification)
+		if err != nil {
+			return err
+		}
+	}
 	err = tx.QueryRow(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
-		reviewed_issue_digest=?,external_merge_json=? WHERE id=? AND revision=?
+		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=? WHERE id=? AND revision=?
 		RETURNING base_branch, base_branch_error, effective_base_branch`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
-		task.ReviewedIssueDigest, externalMerge, task.ID, task.Revision).
+		task.ReviewedIssueDigest, externalMerge, reviewerVerification, task.ID, task.Revision).
 		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict

@@ -18,8 +18,9 @@ func TestExternalMergeReviewerEvidenceUsesFrozenCandidate(t *testing.T) {
 		name, actual, wantReview, wantAcceptance string
 		verification, legacy                     bool
 	}{
-		{"exact approved head", head, store.MergeEvidenceSatisfied, store.MergeEvidenceSatisfied, false, false},
-		{"legacy approval", head, store.MergeEvidenceUnknown, store.MergeEvidenceUnknown, false, true},
+		{"exact pre-snapshot bound approval", head, store.MergeEvidenceSatisfied, store.MergeEvidenceSatisfied, false, false},
+		{"newer head after pre-snapshot approval", strings.Repeat("c", 40), store.MergeEvidenceMissing, store.MergeEvidenceUnknown, false, false},
+		{"unbound legacy approval", head, store.MergeEvidenceUnknown, store.MergeEvidenceUnknown, false, true},
 		{"verification pause", head, store.MergeEvidenceSatisfied, store.MergeEvidenceMissing, true, false},
 		{"newer head after verification pause", strings.Repeat("c", 40), store.MergeEvidenceMissing, store.MergeEvidenceMissing, true, false},
 	} {
@@ -58,6 +59,72 @@ func TestExternalMergeReviewerEvidenceUsesFrozenCandidate(t *testing.T) {
 			if got == nil || got.IndependentReview != test.wantReview || got.AcceptanceEvidence != test.wantAcceptance ||
 				(test.verification && (len(got.Requirements) != 1 || got.Requirements[0].Complete)) {
 				t.Fatalf("actual candidate evidence=%+v", got)
+			}
+		})
+	}
+}
+
+func TestExternalMergeActiveReviewEvidenceOverridesHistoricalReviewer(t *testing.T) {
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, source := range []string{"takeover", "verification", "updated contract without attention"} {
+		t.Run(source, func(t *testing.T) {
+			db := openRunnerStore(t)
+			task := newReconTask(t, db, "ck/task-7", nil)
+			oldBinding := store.ReviewBinding{PRNumber: 2, CandidateSHA: head, BaseSHA: base, BaseBranch: "main", IssueDigest: "old-contract"}
+			currentBinding := oldBinding
+			currentBinding.IssueDigest = "current-contract"
+			oldRequirement := review.RequirementStatus{Requirement: review.Requirement{Kind: review.NamedCI, Name: "old-build"}, Complete: true}
+			currentRequirements := review.EvaluateRequirements(
+				[]review.Requirement{{Kind: review.Manual, Name: "current-browser", Command: "browser fixture"}}, head, head, nil, nil)
+			err := db.Change(t.Context(), func(tx *store.Tx) error {
+				task.State, task.ResumeState = store.NeedsInput, store.Reviewing
+				task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, task.ReviewedIssueDigest = 2, head, base, oldBinding.IssueDigest
+				if source == "updated contract without attention" {
+					task.ReviewedIssueDigest = currentBinding.IssueDigest
+				}
+				task.ReviewReport = fmt.Sprintf(`{"decision":%q,"baseline":%q,"summary":"approved","breakerState":"NORMAL","scopeAudit":"COMPLETE"}`, review.Approve, head)
+				task.ReviewerVerification = &store.ReviewerVerification{
+					ReviewVerification: store.ReviewVerification{ReviewBinding: oldBinding, Requirements: []review.RequirementStatus{oldRequirement}},
+					PRDigest:           "old-pr-digest",
+				}
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				switch source {
+				case "takeover":
+					if err := tx.NewReviewTakeover(task, store.ReviewTakeover{
+						ReviewBinding: currentBinding, Requirements: currentRequirements,
+					}); err != nil {
+						return err
+					}
+				case "verification":
+					if err := tx.NewReviewVerificationAttention(task, "Missing verification", store.ReviewVerification{
+						ReviewBinding: currentBinding, Requirements: currentRequirements,
+					}); err != nil {
+						return err
+					}
+				}
+				return settleExternalMergeEvidence(tx, &task, config.Repo{BaseBranch: "main"}, merge.PullRequest{
+					Number: 2, HeadSHA: head, MergeCommitOID: strings.Repeat("d", 40),
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := task.ExternalMerge
+			if got == nil || got.IndependentReview != store.MergeEvidenceMissing {
+				t.Fatalf("historical approval transferred to current contract: %+v", got)
+			}
+			if source == "updated contract without attention" {
+				if got.AcceptanceEvidence != store.MergeEvidenceUnknown || len(got.Requirements) != 0 {
+					t.Fatalf("new contract inherited historical verification: %+v", got)
+				}
+			} else if got.AcceptanceEvidence != store.MergeEvidenceMissing ||
+				len(got.Requirements) != 1 || got.Requirements[0] != currentRequirements[0] {
+				t.Fatalf("current %s evidence=%+v, want %+v", source, got, currentRequirements)
+			}
+			if task.ReviewerVerification.Requirements[0] != oldRequirement {
+				t.Fatalf("historical evidence changed: %+v", task.ReviewerVerification)
 			}
 		})
 	}

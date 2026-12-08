@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 )
 
 func TestActorMigrationRemovesRetiredRepoLimits(t *testing.T) {
@@ -1565,6 +1567,7 @@ func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 	if err := db.Change(ctx, func(tx *Tx) error {
 		_, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,pr_number,reviewed_sha,created_at,updated_at)
 			VALUES('legacy','fixture/migration#1','fixture/migration',1,'legacy delivery','merged',17,'old-reviewed',1,1);
+			ALTER TABLE tasks DROP COLUMN reviewer_verification_json;
 			ALTER TABLE tasks DROP COLUMN external_merge_json;
 			PRAGMA user_version=14;`)
 		return err
@@ -1581,11 +1584,63 @@ func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 	}
 	defer db.Close()
 	task, err := db.Task(ctx, "legacy")
-	if err != nil || task.ExternalMerge != nil || task.State != Merged || task.PRNumber != 17 || task.ReviewedSHA != "old-reviewed" {
+	if err != nil || task.ExternalMerge != nil || task.ReviewerVerification != nil || task.State != Merged || task.PRNumber != 17 || task.ReviewedSHA != "old-reviewed" {
 		t.Fatalf("migrated legacy task=%+v, error=%v", task, err)
 	}
 	tasks, err := db.ExternalMergeCandidates(ctx)
 	if err != nil || len(tasks) != 0 {
 		t.Fatalf("legacy terminal candidates=%+v, error=%v", tasks, err)
+	}
+}
+
+func TestReviewerVerificationMigrationPreservesV15Evidence(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,pr_number,reviewed_sha,review_report,external_merge_json,created_at,updated_at)
+			VALUES('legacy','fixture/migration#1','fixture/migration',1,'legacy delivery','merged',17,'old-reviewed','retained report',
+				'{"source":"github_external","candidate_sha":"new-head","acceptance_evidence":"unknown","requirements":[]}',1,1);
+			ALTER TABLE tasks DROP COLUMN reviewer_verification_json;
+			PRAGMA user_version=15;`)
+		return err
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.Task(ctx, "legacy")
+	if err != nil || task.ReviewerVerification != nil || task.ReviewedSHA != "old-reviewed" || task.ReviewReport != "retained report" ||
+		task.ExternalMerge == nil || task.ExternalMerge.CandidateSHA != "new-head" ||
+		task.ExternalMerge.AcceptanceEvidence != MergeEvidenceUnknown {
+		t.Fatalf("migrated v15 task=%+v, error=%v", task, err)
+	}
+
+	binding := ReviewBinding{PRNumber: 17, CandidateSHA: "old-reviewed", BaseSHA: "frozen-base", BaseBranch: "dev", IssueDigest: "issue-digest"}
+	_, err = db.UpdateTask(ctx, task.ID, Merged, func(row *Task) error {
+		row.ReviewerVerification = &ReviewerVerification{
+			ReviewVerification: ReviewVerification{ReviewBinding: binding, Requirements: []review.RequirementStatus{}},
+			PRDigest:           "pr-digest",
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = db.Task(ctx, task.ID)
+	got := task.ReviewerVerification
+	if err != nil || got == nil || got.ReviewBinding != binding || got.PRDigest != "pr-digest" ||
+		got.Requirements == nil || len(got.Requirements) != 0 {
+		t.Fatalf("known empty verification=%+v, error=%v", got, err)
 	}
 }

@@ -85,12 +85,16 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	verification := attention.ReviewVerification()
-	if takeover := attention.ReviewTakeover(); takeover != nil {
-		currentScope, requirements = takeover.ReviewBinding, takeover.Requirements
-	}
-	if verification != nil {
+	verification, takeover := attention.ReviewVerification(), attention.ReviewTakeover()
+	snapshot := task.ReviewerVerification
+	snapshotRecorded := snapshot != nil && snapshot.PRDigest != "" && task.ReviewReport != ""
+	switch {
+	case verification != nil:
 		currentScope, requirements = verification.ReviewBinding, verification.Requirements
+	case takeover != nil:
+		currentScope, requirements = takeover.ReviewBinding, takeover.Requirements
+	case snapshotRecorded && snapshot.ReviewBinding == reviewed && reviewed.BaseSHA != "" && reviewed.IssueDigest != "":
+		requirements = snapshot.Requirements
 	}
 	// The lifecycle response's base ref can have advanced after landing. Use
 	// the frozen base in the local binding, along with the verified base name.
@@ -110,25 +114,33 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 			detail.IndependentReview = store.MergeEvidenceSatisfied
 		}
 	}
-	if requirements == nil && human != nil && human.PRNumber == pr.Number && human.BaseBranch == repo.BaseBranch {
-		// A prior review can supply declarations, but its evidence is bound
-		// to its historical candidate and contract.
+	if requirements == nil && human != nil && human.PRNumber == pr.Number && human.BaseBranch == repo.BaseBranch &&
+		(currentScope.IssueDigest != "" && human.IssueDigest == currentScope.IssueDigest ||
+			currentScope.IssueDigest == "" && len(human.Requirements) > 0) {
+		// A prior human review can name deficits. An empty declaration set
+		// only establishes acceptance if its Issue contract is still applicable.
 		requirements = human.Requirements
 		exactRequirements = false
 	}
-	if verdict, parseErr := review.Parse(task.ReviewReport); parseErr == nil &&
-		verdict.Decision == review.Approve && verdict.Baseline == pr.HeadSHA {
-		switch {
-		case bound && reviewed == currentScope:
-			detail.IndependentReview = store.MergeEvidenceSatisfied
-			// A bound Reviewer approval writes ReviewedSHA only after the
-			// frozen Issue's verification gate has passed for that head.
-			detail.AcceptanceEvidence = store.MergeEvidenceSatisfied
-		case bound && verification != nil &&
-			task.ReviewedIssueDigest == currentScope.IssueDigest && task.ReviewedBaseSHA == currentScope.BaseSHA:
-			detail.IndependentReview = store.MergeEvidenceSatisfied
-		case task.ReviewedSHA == pr.HeadSHA && task.ReviewedIssueDigest == "":
-			detail.IndependentReview = store.MergeEvidenceUnknown
+	if bound && snapshotRecorded && snapshot.ReviewBinding == currentScope && (reviewed == currentScope || verification != nil) {
+		// The snapshot is committed from the validated approval alongside the report.
+		detail.IndependentReview = store.MergeEvidenceSatisfied
+	} else if snapshot == nil {
+		if verdict, parseErr := review.Parse(task.ReviewReport); parseErr == nil &&
+			verdict.Decision == review.Approve && verdict.Baseline == pr.HeadSHA {
+			switch {
+			case bound && reviewed == currentScope:
+				detail.IndependentReview = store.MergeEvidenceSatisfied
+				// Before snapshots, a bound ReviewedSHA already proved that
+				// the approval passed the original verification gate.
+				detail.AcceptanceEvidence = store.MergeEvidenceSatisfied
+			case bound && verification != nil &&
+				task.ReviewedIssueDigest == currentScope.IssueDigest && task.ReviewedBaseSHA == currentScope.BaseSHA:
+				detail.IndependentReview = store.MergeEvidenceSatisfied
+			case verification == nil && takeover == nil && detail.IndependentReview == store.MergeEvidenceMissing &&
+				task.ReviewedSHA == pr.HeadSHA && task.ReviewedIssueDigest == "":
+				detail.IndependentReview = store.MergeEvidenceUnknown
+			}
 		}
 	}
 	if requirements != nil && (exactRequirements || detail.AcceptanceEvidence != store.MergeEvidenceSatisfied) {
@@ -139,7 +151,7 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 		switch {
 		case !review.RequirementsComplete(requirements):
 			detail.AcceptanceEvidence = store.MergeEvidenceMissing
-		case exactRequirements:
+		default:
 			detail.AcceptanceEvidence = store.MergeEvidenceSatisfied
 		}
 	}

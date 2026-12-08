@@ -190,6 +190,13 @@ type ReviewVerification struct {
 	Requirements []review.RequirementStatus `json:"requirements"`
 }
 
+// ReviewerVerification records the Issue's evaluated requirements for an
+// ordinary Reviewer verdict and the digest of the frozen PR title and body.
+type ReviewerVerification struct {
+	ReviewVerification
+	PRDigest string `json:"pr_digest"`
+}
+
 func (a Attention) ReviewVerification() *ReviewVerification {
 	var detail ReviewVerification
 	if json.Unmarshal([]byte(a.ExternalRefs[reviewVerificationRef]), &detail) != nil {
