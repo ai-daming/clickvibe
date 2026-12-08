@@ -35,7 +35,7 @@ function FrozenReview({ binding, prUrl }: { binding: ReviewBinding; prUrl: strin
 function Requirements({ items }: { items: ReviewRequirement[] | null }) {
   return items?.length ? (
     <ul className="space-y-1 text-xs">
-      {items.map(({ kind, name, command, complete, deficit }) => (
+      {items.map(({ kind, name, command, description, complete, deficit }) => (
         <li key={JSON.stringify([kind, name, command])} className="wrap-anywhere">
           <span className="font-medium">
             {complete ? '已完成' : '待完成'} · {name}
@@ -48,6 +48,7 @@ function Requirements({ items }: { items: ReviewRequirement[] | null }) {
               · <code>{command}</code>
             </>
           )}
+          {description && <p className="whitespace-pre-wrap">{description}</p>}
           {!complete && deficit && <p>{deficit}</p>}
         </li>
       ))}

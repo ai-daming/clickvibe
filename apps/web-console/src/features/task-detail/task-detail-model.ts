@@ -233,6 +233,8 @@ export interface ReviewRequirement {
   kind: string
   name: string
   command?: string
+  command_from_evidence?: boolean
+  description?: string
   complete: boolean
   deficit?: string
 }
@@ -703,6 +705,7 @@ export interface ReviewDraft {
   verdict: ReviewVerdict
   summary: string
   links: Record<string, string>
+  commands?: Record<string, string>
 }
 
 const initialReviewDraft: ReviewDraft = { verdict: 'insufficient_evidence', summary: '', links: {} }
@@ -725,19 +728,32 @@ export function validateActionText(
 ): { ok: true; value: string } | { ok: false; reason: string } {
   const value = raw.trim()
   if (plan.id === 'review_takeover') {
-    const { verdict, summary, links } = readReviewDraft(value)
+    const { verdict, summary, links, commands } = readReviewDraft(value)
     if (!['pass', 'changes_requested', 'insufficient_evidence'].includes(verdict)) {
       return { ok: false, reason: '请选择审查结论' }
     }
     if (new TextEncoder().encode(summary).length > 2048) {
       return { ok: false, reason: '结论说明不能超过 2048 字节' }
     }
+    if (
+      Object.values(commands ?? {}).some(
+        (command) => /[\r\n\0]/.test(command) || new TextEncoder().encode(command).length > 2048,
+      )
+    ) {
+      return { ok: false, reason: '实际执行的命令必须为单行且不能超过 2048 字节' }
+    }
     const urls = Object.values(links)
       .map((link) => link.trim())
       .filter(Boolean)
     if (
       urls.length > 32 ||
-      urls.some((url) => !httpsReviewLink(url) || /[\r\n\0]/.test(url) || new TextEncoder().encode(url).length > 2048)
+      urls.some(
+        (url) =>
+          !/^https:\/\/[^/?#@\\]+(?:[/?#]|$)/i.test(url) ||
+          !httpsReviewLink(url) ||
+          /[\r\n\0]/.test(url) ||
+          new TextEncoder().encode(url).length > 2048,
+      )
     ) {
       return { ok: false, reason: '请提供有效的 HTTPS 证据链接（最多 32 条）' }
     }
@@ -775,11 +791,13 @@ export function buildActionRequest(
   }
   const review = snapshot.attention?.review_takeover
   if (plan.id === 'review_takeover' && review) {
-    const { verdict, summary, links } = readReviewDraft(text)
+    const { verdict, summary, links, commands } = readReviewDraft(text)
     const { pr_number, candidate_sha, base_sha, base_branch, issue_digest } = review
-    const manual_evidence = (review.requirements ?? []).flatMap(({ kind, name, command }, index) => {
+    const manual_evidence = (review.requirements ?? []).flatMap((requirement, index) => {
+      const { kind, name, command_from_evidence } = requirement
+      const command = command_from_evidence ? commands?.[index] : requirement.command
       const evidence_url = links[index]?.trim()
-      return kind === 'manual' && command && evidence_url
+      return kind === 'manual' && command?.trim() && evidence_url
         ? [{ name, candidate_sha, command, result: 'pass', evidence_url }]
         : []
     })

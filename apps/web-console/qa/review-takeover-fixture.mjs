@@ -11,8 +11,20 @@ const requirements = [
   { kind: 'manual', name: 'Browser QA', command: 'pnpm test', complete: false, deficit: 'Missing manual evidence' },
 ]
 const evidenceURL = 'https://example.com/browser-report'
+export const freeTextDescription = '- Measure startup time and record the result.\n- Attach the measurement report.'
+export const measuredCommand = './measure --startup'
+export const measurementURL = 'https://example.com/measurement-report'
+const freeTextRequirement = {
+  kind: 'manual',
+  name: 'free-text-verification-2',
+  command_from_evidence: true,
+  description: freeTextDescription,
+  complete: false,
+  deficit: 'Requires the actual command and a passing result with an HTTPS artifact',
+}
 
-export function createReviewTakeoverFixture() {
+export function createReviewTakeoverFixture({ freeText = false } = {}) {
+  let checks = freeText ? [...requirements, freeTextRequirement] : requirements
   let revision = 11
   let state = 'needs_input'
   let audit
@@ -36,7 +48,7 @@ export function createReviewTakeoverFixture() {
                 revision,
                 kind: 'review_takeover',
                 prompt_text: 'Review interrupted. Reply to Lead or take over.',
-                review_takeover: { ...binding, run_id: 20, reason: 'Reviewer process stopped', requirements },
+                review_takeover: { ...binding, run_id: 20, reason: 'Reviewer process stopped', requirements: checks },
               }
             : null,
       }
@@ -59,18 +71,28 @@ export function createReviewTakeoverFixture() {
         return [403, { error: { code: 'review_forbidden', message: 'Sign in with an administrator account' } }]
       }
       const { verdict, manual_evidence: evidence = [] } = input
-      const passed =
-        verdict === 'pass' &&
-        evidence.length === 1 &&
-        evidence[0].name === 'Browser QA' &&
-        evidence[0].candidate_sha === binding.candidate_sha &&
-        evidence[0].command === 'pnpm test' &&
-        evidence[0].result === 'pass' &&
-        evidence[0].evidence_url === evidenceURL
+      const expected = [['Browser QA', 'pnpm test', evidenceURL]]
+      if (freeText) expected.push([freeTextRequirement.name, measuredCommand, measurementURL])
+      const matches = evidence.every((item, index) => {
+        const [name, command, evidenceURL] = expected[index] ?? []
+        return (
+          name !== undefined &&
+          item.name === name &&
+          item.command === command &&
+          item.candidate_sha === binding.candidate_sha &&
+          item.result === 'pass' &&
+          item.evidence_url === evidenceURL
+        )
+      })
+      const passed = verdict === 'pass' && matches && evidence.length === expected.length
       const allowed = ['pass', 'insufficient_evidence', 'changes_requested']
-      if (!allowed.includes(verdict) || (!passed && evidence.length > 0)) {
+      const partial = freeText && verdict === 'pass' && matches && evidence.length === 1
+      if (!allowed.includes(verdict) || (!passed && !partial && evidence.length > 0)) {
         return [400, { error: { code: 'fixture_verdict', message: 'Unexpected verdict or manual evidence' } }]
       }
+      checks = checks.map((check, index) =>
+        passed || (partial && index === 1) ? { ...check, complete: true, deficit: undefined } : check,
+      )
       audit = {
         ...binding,
         attention_id: input.attention_id,
@@ -80,9 +102,7 @@ export function createReviewTakeoverFixture() {
         accepted: passed,
         submitter_id: 1,
         manual_evidence: evidence,
-        requirements: passed
-          ? [requirements[0], { ...requirements[1], complete: true, deficit: undefined }]
-          : requirements,
+        requirements: checks,
       }
       revision += 1
       if (passed || verdict === 'changes_requested') {

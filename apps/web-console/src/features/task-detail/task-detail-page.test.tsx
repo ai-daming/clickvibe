@@ -873,6 +873,13 @@ it('renders ordinary verification deficits, legacy pending binding and safe save
   const requirements = [
     { kind: 'ci', name: 'console-ci', complete: false, deficit: 'Matching check required' },
     { kind: 'manual', name: '<script>Browser QA</script>', command: 'pnpm test', complete: false },
+    {
+      kind: 'manual',
+      name: 'free-text-verification-2',
+      command_from_evidence: true,
+      description: 'Measure startup time.\nSave the <report>.',
+      complete: false,
+    },
   ]
   const markup = renderWithDetail({
     pr_url: 'javascript:alert(1)',
@@ -906,6 +913,7 @@ it('renders ordinary verification deficits, legacy pending binding and safe save
   })
   expect(markup).toContain('Matching check required')
   expect(markup).toContain('&lt;script&gt;Browser QA&lt;/script&gt;')
+  expect(markup).toContain('Measure startup time.\nSave the &lt;report&gt;.')
   expect(markup).toContain('等待重新验证')
   expect(markup).toContain('要求修改')
   expect(markup).toContain('href="https://example.com/result"')

@@ -1,0 +1,67 @@
+{
+  "path": "/qa/harness-review-takeover.html?free-text",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs",
+      "review-takeover-free-text"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "click",
+      "selector": "#open"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "open passed"
+    },
+    {
+      "action": "click",
+      "selector": "#login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "login passed"
+    },
+    {
+      "action": "click",
+      "selector": "#initial"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "initial passed"
+    },
+    {
+      "action": "click",
+      "selector": "#held"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "held passed"
+    },
+    {
+      "action": "click",
+      "selector": "#pass"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "pass passed"
+    },
+    {
+      "action": "click",
+      "selector": "#reload"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#result",
+      "text": "reload passed"
+    }
+  ]
+}

@@ -174,7 +174,25 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   const canReview = reviewAdmin && !takeoverForbidden && staleTakeoverRevision !== detail?.attention?.revision
   const snapshot = useMemo(() => (detail !== null ? toControlSnapshot(detail, canReview) : null), [detail, canReview])
   const takeover = detail?.attention?.review_takeover
-  const reviewScope = takeover ? JSON.stringify([detail?.attention?.id, detail?.attention?.revision, takeover]) : ''
+  // A held verdict opens fresh attention on the same review. Keep proof
+  // drafts for those requirements while submit uses the current attention.
+  const reviewScope = takeover
+    ? JSON.stringify([
+        takeover.pr_number,
+        takeover.candidate_sha,
+        takeover.base_branch,
+        takeover.base_sha,
+        takeover.issue_digest,
+        takeover.run_id,
+        takeover.requirements?.map(({ kind, name, command, command_from_evidence, description }) => [
+          kind,
+          name,
+          command,
+          command_from_evidence,
+          description,
+        ]),
+      ])
+    : ''
   const actionDrafts = useMemo<ActionDrafts>(
     () => ({
       ...drafts,

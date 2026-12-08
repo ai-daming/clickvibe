@@ -548,7 +548,9 @@ function serveConsole(res, pathname) {
 }
 
 const mode = process.argv[2]
-const reviewTakeover = mode?.startsWith('review-takeover') ? createReviewTakeoverFixture() : null
+const reviewTakeover = mode?.startsWith('review-takeover')
+  ? createReviewTakeoverFixture({ freeText: mode === 'review-takeover-free-text' })
+  : null
 const auth = createAuthFixture({ blank: mode === 'auth', sendJSON })
 const handleM2 = mode === 'm2' ? createM2Fixture(NODE_INFO, auth.metadata, sendJSON) : null
 

@@ -309,27 +309,39 @@ function ReviewVerdictFields({
           onChange={(event) => onChange(JSON.stringify({ ...value, summary: event.target.value }))}
         />
       </label>
-      {(takeover.requirements ?? []).map(({ kind, name, command }, index) =>
-        kind === 'manual' && command ? (
-          <label key={JSON.stringify([kind, name, command])} className="block space-y-1 wrap-anywhere">
-            {name} · 通过证据（HTTPS）
-            <input
-              type="url"
-              className={inputClass}
-              maxLength={2048}
-              placeholder="https://"
-              data-testid={`review-evidence-url-${index}`}
-              value={value.links[index] ?? ''}
-              onChange={(event) =>
-                onChange(
-                  JSON.stringify({
-                    ...value,
-                    links: { ...value.links, [index]: event.target.value },
-                  }),
-                )
-              }
-            />
-          </label>
+      {(takeover.requirements ?? []).map(({ kind, name, command, command_from_evidence }, index) =>
+        kind === 'manual' && (command_from_evidence || command) ? (
+          <fieldset key={JSON.stringify([kind, name, command])} className="space-y-1 wrap-anywhere">
+            <legend>{name}</legend>
+            <label className="block space-y-1">
+              {command_from_evidence ? '实际执行的命令' : '指定命令'}
+              <input
+                type="text"
+                className={inputClass}
+                maxLength={2048}
+                data-testid={`review-evidence-command-${index}`}
+                value={command_from_evidence ? (value.commands?.[index] ?? '') : command}
+                readOnly={!command_from_evidence}
+                onChange={(event) =>
+                  onChange(JSON.stringify({ ...value, commands: { ...value.commands, [index]: event.target.value } }))
+                }
+              />
+            </label>
+            <label className="block space-y-1">
+              通过证据（HTTPS）
+              <input
+                type="url"
+                className={inputClass}
+                maxLength={2048}
+                placeholder="https://"
+                data-testid={`review-evidence-url-${index}`}
+                value={value.links[index] ?? ''}
+                onChange={(event) =>
+                  onChange(JSON.stringify({ ...value, links: { ...value.links, [index]: event.target.value } }))
+                }
+              />
+            </label>
+          </fieldset>
         ) : null,
       )}
     </fieldset>

@@ -1,5 +1,7 @@
 import { FIXTURE_PASSWORD, FIXTURE_USERNAME, fillAuthInput, hasSession } from './auth-helpers.mjs'
+import { freeTextDescription, measuredCommand, measurementURL } from './review-takeover-fixture.mjs'
 
+const freeText = new URLSearchParams(location.search).has('free-text')
 const frame = document.querySelector('iframe')
 const result = document.querySelector('#result')
 const query = (selector) => frame.contentDocument.querySelector(selector)
@@ -43,6 +45,13 @@ async function checkInitial() {
     assert(panel.textContent.includes(value), 'Missing evidence: ' + value)
   assert(panel.querySelector('a').href === 'https://github.com/ai-daming/clickvibe/pull/299', 'Unexpected PR link')
   assert(test('action-reply') && !test('action-approve_merge'), 'Wrong controls for takeover')
+  if (freeText) {
+    assert(panel.textContent.includes(freeTextDescription), 'Missing Verification prose')
+    const editable = test('review-evidence-command-2')
+    const declared = test('review-evidence-command-1')
+    assert(editable && !editable.readOnly && editable.value === '', 'Actual command is not editable and empty')
+    assert(declared?.readOnly && declared.value === 'pnpm test', 'Declared command is not read-only and exact')
+  }
   click(panel.querySelector('button'))
   await waitFor(
     () => test('run-log-rows')?.textContent.includes('Reviewing the diff against the issue contract.'),
@@ -98,16 +107,37 @@ const flows = {
   },
   async held() {
     selectVerdict('pass')
+    if (freeText) {
+      fillAuthInput(frame, 'review-evidence-url-1', 'https://example.com/browser-report')
+      fillAuthInput(frame, 'review-evidence-command-2', measuredCommand)
+      fillAuthInput(frame, 'review-evidence-url-2', 'http://example.com/invalid')
+      await waitFor(() => action()?.disabled, 'Insecure artifact URL did not disable submission')
+      fillAuthInput(frame, 'review-evidence-url-2', '')
+    }
     await submit()
     await waitFor(() => test('attention-card')?.textContent.includes('rev 12') && audit(), 'New held attention missing')
     assert(
       audit().textContent.includes('证据不足') && audit().textContent.includes('提交结论 · pass') && action(),
       'Held verdict or controls missing',
     )
+    if (freeText) {
+      assert(evidence().textContent.includes(freeTextDescription), 'Fresh attention lost Verification prose')
+      assert(test('review-evidence-command-2')?.value === measuredCommand, 'Fresh attention lost the entered command')
+      assert(
+        test('review-evidence-url-1')?.value === 'https://example.com/browser-report',
+        'Fresh attention lost the declared proof URL',
+      )
+      assert(
+        evidence().textContent.includes('已完成 · Browser QA'),
+        'Fresh attention lost completed requirement status',
+      )
+      assert(test('action-reply') && !test('action-approve_merge'), 'Wrong controls for held pass')
+    }
   },
   async pass() {
     selectVerdict('pass')
-    fillAuthInput(frame, 'review-evidence-url-1', 'https://example.com/browser-report')
+    if (freeText) fillAuthInput(frame, 'review-evidence-url-2', measurementURL)
+    else fillAuthInput(frame, 'review-evidence-url-1', 'https://example.com/browser-report')
     await submit()
     await waitFor(
       () => audit()?.textContent.includes('已通过') && !action(),
@@ -120,6 +150,14 @@ const flows = {
     assert(writes.length === 2 && writes.every(hasSession), 'Expected two distinct cookie-authenticated writes')
     assert(new Set(writes.map((write) => write.idempotencyKey)).size === 2, 'Expected unique write keys')
     assert(writes.map(({ body }) => JSON.parse(body).revision).join() === '11,12', 'Wrong write revisions')
+    if (freeText) {
+      const [held, completed] = writes.map(({ body }) => JSON.parse(body))
+      assert(
+        held.manual_evidence.length === 1 && held.manual_evidence[0].name === 'Browser QA' && held.verdict === 'pass',
+        'Held pass should submit only the complete declared proof',
+      )
+      assert(completed.manual_evidence.length === 2, 'Expected free-text and declared command evidence')
+    }
   },
   async changes() {
     selectVerdict('changes_requested')
@@ -139,6 +177,11 @@ const flows = {
       audit().textContent.includes('审查人 #1') && audit().textContent.includes('已完成 · Browser QA'),
       'Audit provenance or requirement missing',
     )
+    if (freeText) {
+      assert(audit().textContent.includes(freeTextDescription), 'Audit lost Verification prose')
+      assert(audit().textContent.includes(measuredCommand), 'Audit lost the actual command')
+      assert(audit().querySelector(`a[href="${measurementURL}"]`), 'Audit lost the measurement artifact')
+    }
   },
 }
 
