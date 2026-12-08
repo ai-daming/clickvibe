@@ -123,10 +123,11 @@ type Service struct {
 	be   Backend
 
 	// mu guards all per-service mutable state (in-flight intakes and the
-	// failure backoff) with ONE lock; there is no global lock anywhere.
+	// retry failure counts and deadlines) with one lock.
 	mu             sync.Mutex
 	inflight       map[string]bool
 	failureBackoff map[string]time.Time
+	failureCount   map[string]int
 }
 
 // New returns a Service without touching the network or spawning
@@ -146,6 +147,7 @@ func New(opts Options) *Service {
 		be:             opts.backend,
 		inflight:       map[string]bool{},
 		failureBackoff: map[string]time.Time{},
+		failureCount:   map[string]int{},
 	}
 }
 

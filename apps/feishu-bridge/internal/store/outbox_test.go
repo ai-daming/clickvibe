@@ -1702,3 +1702,46 @@ func TestCompleteOutboxRecordsOnlyConfirmedPlainScopeDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestIntakeRetryClaimWaitsForSameTargetReconciliation(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	const root, target = "om_topic_root", "om_card_target"
+	const firstBeat = intakeTestAnchor + "/update/1"
+	const nextBeat = intakeTestAnchor + "/update/attempt/2/0"
+	payload, err := json.Marshal(OutboundPayload{
+		ReplyTo: root, IntakeCard: &IntakeCard{Anchor: intakeTestAnchor, Phase: "intake"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{intakeTestAnchor, firstBeat, nextBeat} {
+		if inserted, err := db.EnqueueOutbox(ctx, Outbox{
+			Key: key, Bot: "main-bot", ChatID: "oc_group", RootMessageID: root, Payload: payload,
+		}); err != nil || !inserted {
+			t.Fatalf("enqueue %s: %v %v", key, inserted, err)
+		}
+	}
+	if err := db.CompleteOutbox(ctx, intakeTestAnchor, target); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := db.BeginExecutionCardPatch(ctx, firstBeat, target); !claimed || err != nil {
+		t.Fatalf("first claim: %v %v", claimed, err)
+	}
+	// A pending journal is already evidence even before the sender can
+	// acknowledge or park it. No independent dispatch is admitted.
+	if claimed, err := db.BeginExecutionCardPatch(ctx, nextBeat, target); claimed || !errors.Is(err, ErrOutboxSuperseded) {
+		t.Fatalf("competing claim: %v %v", claimed, err)
+	}
+	if marker := claimedMarker(t, db, nextBeat); marker != "" {
+		t.Fatalf("competing row has a PATCH checkpoint: %q", marker)
+	}
+	// Explicit receipt reconciles the original write. An un-dispatched
+	// independent update can now obtain its first claim.
+	if err := db.CompleteOutbox(ctx, firstBeat, target); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := db.BeginExecutionCardPatch(ctx, nextBeat, target); !claimed || err != nil {
+		t.Fatalf("claim after reconciliation: %v %v", claimed, err)
+	}
+}
