@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -159,6 +160,7 @@ var (
 	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
 	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
 	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
+	checkSOCKSReject  = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
 )
 
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
@@ -568,18 +570,19 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 
 	cmd := g.command(ctx, c.Dir, "/bin/sh", "-c", command)
 	var out boundedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	scan := proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}
+	combined := io.MultiWriter(&out, &scan)
+	cmd.Stdout = combined
+	cmd.Stderr = combined
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			// Canceled shell: report the context error, not a check failure.
 			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 		}
-		output := out.String()
-		cause := g.commandCause(err.Error(), output)
-		if g.Proxy.Enabled() && checkProxyFailure(g.Proxy.URL, output) {
-			return fmt.Errorf("%w: %s", errCheckProxy, cause)
+		if detail := scan.detail; detail != "" {
+			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(err.Error(), detail))
 		}
+		cause := g.commandCause(err.Error(), out.String())
 		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, cause)
 	}
 
@@ -607,13 +610,14 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	return nil
 }
 
-// checkProxyFailure recognizes Git/libcurl diagnostics in shell output. A
-// generic connect error only qualifies when it names the configured endpoint.
-func checkProxyFailure(proxyURL, output string) bool {
+// proxyDiagMatcher extracts a concrete proxy cause from a Git/libcurl line.
+// Generic connection failures must name the configured endpoint.
+func proxyDiagMatcher(proxyURL string) func(string) string {
 	proxy, err := url.Parse(proxyURL)
 	if err != nil || proxy.Hostname() == "" {
-		return false
+		return nil
 	}
+	host := proxy.Hostname()
 	port := proxy.Port()
 	if port == "" {
 		switch proxy.Scheme {
@@ -625,8 +629,8 @@ func checkProxyFailure(proxyURL, output string) bool {
 			port = "1080"
 		}
 	}
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
+	socks := proxy.Scheme == "socks5" || proxy.Scheme == "socks5h"
+	return func(line string) string {
 		var detail string
 		if rest, ok := strings.CutPrefix(line, "fatal: unable to access '"); ok {
 			_, detail, _ = strings.Cut(rest, "': ")
@@ -636,18 +640,62 @@ func checkProxyFailure(proxyURL, output string) bool {
 		switch detail {
 		case "CONNECT tunnel failed, response 407", "Received HTTP code 407 from proxy after CONNECT",
 			"Proxy CONNECT aborted", "Proxy CONNECT timed out", "Proxy CONNECT aborted due to timeout":
-			return true
+			return detail
 		}
-		if host, ok := strings.CutPrefix(detail, "Could not resolve proxy: "); ok &&
-			strings.EqualFold(host, proxy.Hostname()) {
-			return true
+		if unresolvedHost, ok := strings.CutPrefix(detail, "Could not resolve proxy: "); ok &&
+			strings.EqualFold(unresolvedHost, host) {
+			return detail
 		}
 		if match := checkConnectError.FindStringSubmatch(detail); match != nil &&
-			strings.EqualFold(strings.Trim(match[1], "[]"), proxy.Hostname()) && match[2] == port {
-			return true
+			strings.EqualFold(strings.Trim(match[1], "[]"), host) && match[2] == port {
+			return detail
 		}
+		if socks && checkSOCKSReject.MatchString(detail) {
+			return detail
+		}
+		return ""
 	}
-	return false
+}
+
+// proxyScan finds the first matching complete line in the combined output.
+// It discards oversized lines through their newline and ignores an
+// unterminated line at EOF.
+type proxyScan struct {
+	match     func(string) string
+	line      []byte
+	oversized bool
+	detail    string
+}
+
+func (s *proxyScan) Write(p []byte) (int, error) {
+	n := len(p)
+	if s.match == nil || s.detail != "" {
+		return n, nil
+	}
+	for len(p) > 0 {
+		part, rest, complete := bytes.Cut(p, []byte{'\n'})
+		if !s.oversized {
+			if len(part) > checkOutputLimit-len(s.line) {
+				s.oversized = true
+				s.line = s.line[:0]
+			} else {
+				s.line = append(s.line, part...)
+			}
+		}
+		if !complete {
+			break
+		}
+		if !s.oversized {
+			s.detail = s.match(strings.TrimSpace(string(s.line)))
+			if s.detail != "" {
+				break
+			}
+		}
+		s.line = s.line[:0]
+		s.oversized = false
+		p = rest
+	}
+	return n, nil
 }
 
 // boundedBuffer captures a command's stdout and stderr, keeping only the
