@@ -1019,3 +1019,283 @@ func TestIntakeRunnerSameCardRetryRounds(t *testing.T) {
 		})
 	}
 }
+
+type retryExitAgent struct {
+	fakeAgent
+	runs       int
+	result     Result
+	err        error
+	beforeExit func() error
+}
+
+func (a *retryExitAgent) Intake(_ context.Context, req Request) (Result, error) {
+	a.runs++
+	req.reportProgress(progressAnalyzing)
+	time.Sleep(21 * time.Second)
+	if a.beforeExit != nil {
+		if err := a.beforeExit(); err != nil {
+			return Result{}, err
+		}
+	}
+	return a.result, a.err
+}
+
+func TestIntakeRetryBatchExitSQLite(t *testing.T) {
+	for _, mode := range []string{"supplement", "branch_failure", "scope_replay", "hold", "silent", "dedupe", "claim", "durable_final", "superseded", "cancelled", "handled"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				db, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				in := store.Intake{
+					ID: "in_244", Bot: "main-bot", ChatID: "oc_chat", RootMessageID: "om_root",
+					Repo: "1b-coach/mr-1b", RequesterOpenID: "ou_req", State: StateCollecting,
+				}
+				const through = "om_user"
+				const target = "om_intake_card"
+				const supplement = "还需要确认登录按钮的位置。"
+				anchor := intakeCardKey(in.ID, through)
+				first := intakeAnalysisRoundKey(in.ID, through, 1)
+				beat := anchor + "/update/attempt/2/0"
+				reply := "notice:intake:" + in.ID + ":reply:" + through
+				final, rejected, wantText := reply, reply, supplement
+				input := "调整登录按钮，目标分支 release"
+				agent := &retryExitAgent{result: Result{Intent: IntentSupplement, Reply: supplement}}
+				gh := &fakeGH{}
+				switch mode {
+				case "branch_failure":
+					agent.err = &branchPreparationError{branch: "release", cause: errors.New("reference could not be checked")}
+					wantText = targetBranchCorrection
+				case "scope_replay":
+					agent.result.ScopeRestatement = "只调整登录按钮。"
+					final, rejected, wantText = anchor+"/scope", "notice:intake:"+in.ID+":scope:"+through, ""
+				case "hold", "handled":
+					agent.result = Result{Intent: IntentHold}
+					final, rejected, wantText = anchor+"/hold", anchor+"/hold", "已暂停这轮讨论。"
+				case "silent":
+					agent.result = Result{Intent: IntentUnclear}
+					final, rejected, wantText = anchor+"/silent", anchor+"/silent", ""
+				case "dedupe", "claim":
+					input = "请新建 Issue：修复登录按钮无效"
+					agent.result = Result{
+						Intent:            IntentComplete,
+						Draft:             &Draft{Title: "t", Goal: "g", ProblemEvidence: "The login button fails", NonGoals: "Other buttons", AcceptanceCriteria: "The login button works"},
+						DecisionMessageID: through, DecisionSenderOpenID: in.RequesterOpenID,
+					}
+					agent.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
+						return DedupeResult{}, errors.New("dedupe unavailable")
+					}
+					if mode == "dedupe" {
+						gh.issues = []IssueRef{{Number: 7, Title: "similar"}}
+						rejected = anchor + "/dedupe-retry"
+					}
+					wantText = "建单摘要需要补充信息"
+				case "durable_final":
+					rejected = anchor + "/unused"
+				}
+				if _, err := db.CreateIntake(ctx, in); err != nil {
+					t.Fatal(err)
+				}
+				addUser := func(id, text string) error {
+					_, err := db.AddMessage(ctx, store.Message{
+						IntakeID: in.ID, MessageID: id, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+						Text: text, CreatedAt: time.Now().Add(-time.Minute),
+					})
+					return err
+				}
+				if err := addUser(through, input); err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "superseded":
+					agent.beforeExit = func() error { return addUser("om_newer", "补充最新范围") }
+				case "cancelled":
+					agent.beforeExit = func() error {
+						return db.TransitionIntake(ctx, in.ID, StateCollecting, StateCancelled)
+					}
+				}
+				svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: gh})
+				svc.opts.Debounce = 0
+				for key, card := range map[string]store.IntakeCard{
+					anchor: {Anchor: anchor, Phase: "intake"},
+					first:  {Anchor: anchor, Finished: true},
+				} {
+					if err := svc.enqueueIntakeCard(ctx, &in, key, "", card); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.CompleteOutbox(ctx, key, target); err != nil {
+						t.Fatal(err)
+					}
+				}
+				execSQL := func(sql string) {
+					t.Helper()
+					if err := db.Change(ctx, func(tx *store.Tx) error {
+						_, err := tx.Exec(sql)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				const secret = "retry-reply-sqlite-secret"
+				execSQL("CREATE TRIGGER reject_retry_exit BEFORE INSERT ON outbox WHEN NEW.key='" +
+					rejected + "' BEGIN SELECT RAISE(ABORT, 'retry exit insert failed\r\nAuthorization: Bearer " +
+					secret + "\n" + strings.Repeat("driver detail ", 100) + "'); END")
+				if mode == "claim" {
+					execSQL("CREATE TRIGGER reject_retry_claim BEFORE UPDATE OF state ON intakes WHEN NEW.state='promoting' " +
+						"BEGIN SELECT RAISE(ABORT, 'retry claim update failed'); END")
+				}
+				if mode == "hold" || mode == "silent" || mode == "durable_final" {
+					execSQL("CREATE TRIGGER reject_retry_watermark BEFORE UPDATE OF handled ON intake_messages " +
+						"BEGIN SELECT RAISE(ABORT, 'retry watermark update failed'); END")
+				}
+				var logs bytes.Buffer
+				previous := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+				defer slog.SetDefault(previous)
+
+				checkMissing := func(key string) {
+					t.Helper()
+					if _, err := db.OutboxItem(ctx, key); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("expected no %s row, got %v", key, err)
+					}
+				}
+				checkCard := func(key, text string, finished bool) {
+					t.Helper()
+					row, err := db.OutboxItem(ctx, key)
+					var p store.OutboundPayload
+					if err != nil || row.Status != store.OutboxPending || row.RootMessageID != in.RootMessageID ||
+						json.Unmarshal(row.Payload, &p) != nil || p.ReplyTo != in.RootMessageID ||
+						p.IntakeCard == nil || p.IntakeCard.Anchor != anchor || p.IntakeCard.Finished != finished ||
+						!strings.Contains(p.Text, text) {
+						t.Fatalf("card %s = %s %s, err=%v", key, row.Status, row.Payload, err)
+					}
+					if key == beat || key == reply {
+						elapsed := "已用时 20 秒"
+						if finished {
+							elapsed = "已用时 21 秒"
+						}
+						if !slices.Contains(p.IntakeCard.Timeline, "第 2 轮分析") ||
+							!slices.Contains(p.IntakeCard.Timeline, elapsed) {
+							t.Fatalf("retry timeline lost: %+v", p.IntakeCard.Timeline)
+						}
+					}
+				}
+				unhandled := func() []store.Message {
+					t.Helper()
+					rows, err := db.Messages(ctx, in.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return unhandledUserRows(rows)
+				}
+				checkBackoff := func() {
+					t.Helper()
+					remaining := time.Until(svc.failureBackoff[in.ID])
+					if remaining <= 0 || remaining > backoffMax {
+						t.Fatalf("inactive or unbounded backoff: %v", remaining)
+					}
+					pending := unhandled()
+					if len(pending) != 1 || pending[0].MessageID != through {
+						t.Fatalf("pending batch = %+v", pending)
+					}
+				}
+
+				svc.processIntake(ctx, in)
+				checkCard(beat, "", false)
+				checkMissing(rejected)
+				if agent.runs != 1 {
+					t.Fatalf("agent calls after injected failure = %d", agent.runs)
+				}
+				if mode == "superseded" || mode == "cancelled" || mode == "handled" {
+					if mode != "handled" && !svc.failureBackoff[in.ID].After(time.Now()) {
+						t.Fatal("expected a local enqueue failure before abandoning the batch")
+					}
+					checkCard(anchor+"/recovery-close", "", true)
+					if mode == "handled" && len(unhandled()) != 0 {
+						t.Fatal("handled hold did not advance its watermark")
+					}
+					return
+				}
+				checkBackoff()
+				checkMissing(anchor + "/recovery-close")
+				if mode == "supplement" || mode == "branch_failure" {
+					count := 0
+					for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+						var entry struct{ Phase, Error string }
+						if err := json.Unmarshal(line, &entry); err != nil {
+							t.Fatal(err)
+						}
+						if entry.Phase != "intake:reply" {
+							continue
+						}
+						count++
+						if !strings.Contains(entry.Error, "retry exit insert failed") ||
+							!strings.Contains(entry.Error, "[REDACTED]") || strings.Contains(entry.Error, secret) ||
+							strings.ContainsAny(entry.Error, "\r\n") || utf8.RuneCountInString(entry.Error) > 241 {
+							t.Fatal("unsafe or missing reply INSERT diagnostic")
+						}
+					}
+					if count != 1 {
+						t.Fatalf("reply enqueue diagnostics = %d, want 1", count)
+					}
+				}
+				if mode == "durable_final" {
+					checkCard(final, wantText, true)
+				}
+				if mode == "scope_replay" {
+					// A second local failure is reached via the persisted
+					// scope replay, before the normal round selection.
+					time.Sleep(time.Until(svc.failureBackoff[in.ID]))
+					svc.processIntake(ctx, in)
+					checkBackoff()
+					checkMissing(anchor + "/recovery-close")
+					checkMissing(rejected)
+				}
+				execSQL("DROP TRIGGER reject_retry_exit")
+				if mode == "hold" || mode == "silent" || mode == "durable_final" {
+					execSQL("DROP TRIGGER reject_retry_watermark")
+				}
+				if mode == "claim" {
+					execSQL("DROP TRIGGER reject_retry_claim")
+					checkMissing(anchor + "/superseded")
+				}
+				if mode == "dedupe" || mode == "claim" {
+					agent.result = Result{Intent: IntentUnclear, Reply: supplement}
+				}
+				time.Sleep(time.Until(svc.failureBackoff[in.ID]))
+				svc.processIntake(ctx, in)
+				wantCalls := 2
+				if mode == "scope_replay" {
+					wantCalls = 1
+					if row, err := db.OutboxItem(ctx, rejected); err != nil || row.Status != store.OutboxPending {
+						t.Fatalf("scope delivery not durably staged: %+v, %v", row, err)
+					}
+				}
+				if agent.runs != wantCalls || len(unhandled()) != 0 || gh.createCount() != 0 {
+					t.Fatalf("after recovery: agent calls=%d (want %d), unhandled=%d, writes=%d", agent.runs, wantCalls, len(unhandled()), gh.createCount())
+				}
+				checkCard(final, wantText, true)
+				checkMissing(anchor + "/recovery-close")
+				checkMissing(anchor + "/superseded")
+				due, err := db.PendingOutbox(ctx, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				finals := 0
+				for _, item := range due {
+					var p store.OutboundPayload
+					if json.Unmarshal(item.Payload, &p) == nil && p.IntakeCard != nil &&
+						p.IntakeCard.Anchor == anchor && p.IntakeCard.Finished {
+						finals++
+					}
+				}
+				if finals != 1 {
+					t.Fatalf("effective terminal rows after recovery = %d, want 1", finals)
+				}
+			})
+		})
+	}
+}

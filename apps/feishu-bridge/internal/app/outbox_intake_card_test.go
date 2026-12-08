@@ -1819,6 +1819,26 @@ const (
 )
 
 func TestIntakeSameCardRetryDelivery(t *testing.T) {
+	checkIntakeRetryTerminalDelivery(t, intakeRetryFinal, "需求澄清：第二轮分析未完成。请补充信息或重新发送需求。", "已用时 20 秒")
+}
+
+func TestIntakeRecoveredReplyDelivery(t *testing.T) {
+	// Match noticeAndAdvance and TestIntakeRetryBatchExitSQLite: the
+	// terminal uses the reply key, with the original anchor and no phase.
+	const replyKey = "notice:intake:in_244:reply:om_user"
+	t.Run("supplement", func(t *testing.T) {
+		checkIntakeRetryTerminalDelivery(t, replyKey, "还需要确认登录按钮的位置。", "已用时 21 秒")
+	})
+	t.Run("branch_failure", func(t *testing.T) {
+		checkIntakeRetryTerminalDelivery(t, replyKey,
+			"建单目标分支校验失败（pi: target branch preparation failed: reference could not be checked (explicit branch \"release\")）。"+
+				"请需求提出人发送 /base-branch <分支名> 修正目标，或发送 /base-branch --default 使用仓库默认分支。",
+			"已用时 21 秒")
+	})
+}
+
+func checkIntakeRetryTerminalDelivery(t *testing.T, terminalKey, retryResult, terminalElapsed string) {
+	t.Helper()
 	fx := &intakeCardFixture{}
 	h := newIntakeCardHarness(t, fx)
 	ctx := t.Context()
@@ -1829,12 +1849,12 @@ func TestIntakeSameCardRetryDelivery(t *testing.T) {
 	h.pollOutbox(t, ctx)
 	reopenStoreForTest(t, h)
 
-	const retryResult = "需求澄清：第二轮分析未完成。请补充信息或重新发送需求。"
 	lines := []string{"正在准备需求上下文", "正在分析这条需求", "第 2 轮分析", "已用时 20 秒"}
 	queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "",
 		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake", Timeline: lines})
 	h.pollOutbox(t, ctx)
-	queueIntakeCardRow(t, ctx, h, intakeRetryFinal, retryResult,
+	lines[3] = terminalElapsed
+	queueIntakeCardRow(t, ctx, h, terminalKey, retryResult,
 		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, Timeline: lines})
 	h.pollOutbox(t, ctx)
 	reopenStoreForTest(t, h)
@@ -1843,7 +1863,7 @@ func TestIntakeSameCardRetryDelivery(t *testing.T) {
 	}
 	h.pollOutbox(t, ctx)
 
-	for _, key := range []string{intakeCardAnchor, intakeFirstFailure, intakeRetryBeat, intakeRetryFinal} {
+	for _, key := range []string{intakeCardAnchor, intakeFirstFailure, intakeRetryBeat, terminalKey} {
 		status, receipt, target := intakeCardRowState(t, ctx, h, key)
 		wantTarget := intakeCardMessage
 		if key == intakeCardAnchor {
@@ -1870,7 +1890,7 @@ func TestIntakeSameCardRetryDelivery(t *testing.T) {
 	for i, want := range [][]string{
 		{"本轮处理结束", "第一轮分析未完成。"},
 		{"点点正在分析需求", "第 2 轮分析", "已用时 20 秒"},
-		{"本轮处理结束", retryResult, "第 2 轮分析", "已用时 20 秒"},
+		{"本轮处理结束", retryResult, "第 2 轮分析", terminalElapsed},
 	} {
 		var envelope struct{ Content string }
 		wire := fx.patchBodies[i]
@@ -1878,7 +1898,11 @@ func TestIntakeSameCardRetryDelivery(t *testing.T) {
 			t.Fatalf("PATCH %d malformed: %s (%v)", i, wire, err)
 		}
 		for _, part := range want {
-			if !strings.Contains(envelope.Content, part) {
+			encoded, err := json.Marshal(part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(envelope.Content, string(encoded[1:len(encoded)-1])) {
 				t.Errorf("PATCH %d missing %q: %s", i, part, envelope.Content)
 			}
 		}
