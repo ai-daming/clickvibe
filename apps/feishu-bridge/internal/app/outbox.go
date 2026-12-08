@@ -84,7 +84,7 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	// keeping the checkpoint visible. Only a definite rejection observed on
 	// a live gated PATCH call may ever convert such a row to text.
 	if p.IntakeCard != nil && p.ExecutionCardPatchMessageID != "" {
-		a.parkCardPatch(item, p.ExecutionCardPatchMessageID, p.IntakeCard.Phase,
+		a.parkCardPatch(item, p.ExecutionCardPatchMessageID, cardDeliveryPhase(p.IntakeCard, item.Key),
 			"dispatch checkpoint journaled by a prior process",
 			cardPatchWording(strings.HasPrefix(p.IntakeCard.Anchor, "execution-card:")))
 		return
@@ -128,9 +128,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
 	if err != nil {
-		if p.IntakeCard != nil && p.IntakeCard.Phase == "intake" && p.IntakeCard.Anchor == item.Key {
+		if card := p.IntakeCard; card != nil && strings.HasPrefix(card.Anchor, "notice:intake:") &&
+			!store.IsPreflightNoticeKey(item.Key) && !store.IsPreflightRecoveryKey(item.Key) {
+			phase := cardDeliveryPhase(card, item.Key)
+			if card.Anchor == item.Key {
+				phase = "intake:anchor"
+			}
 			a.logger().Error("begin Intake card outbox failed", "key", item.Key,
-				"phase", "intake:anchor", "cause", store.RootReactionPersistenceCause(err))
+				"phase", phase, "cause", store.RootReactionPersistenceCause(err))
 		} else {
 			a.logger().Error("begin outbox failed", "key", item.Key)
 		}
@@ -248,6 +253,14 @@ func anchorIssueKey(anchor string) string {
 	return key
 }
 
+func cardDeliveryPhase(card *store.IntakeCard, key string) string {
+	if card.Phase == "" && card.Finished && strings.HasPrefix(card.Anchor, "notice:intake:") &&
+		!store.IsPreflightNoticeKey(key) && !store.IsPreflightRecoveryKey(key) {
+		return "intake:finalize"
+	}
+	return card.Phase
+}
+
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
 // The payload pointer lets the definite-rejection and superseded conversion
@@ -257,6 +270,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
 	phrases := cardPatchWording(execution)
+	phase := cardDeliveryPhase(card, item.Key)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
 	// execution row falls back to its effective root (PendingOutbox filled a
 	// blank raw root from the binding).
@@ -264,7 +278,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key,
-				"phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
+				"phase", phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -325,6 +339,10 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	}
 	anchor, err := a.Store.OutboxItem(ctx, card.Anchor)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if !execution && !store.IsPreflightNoticeKey(item.Key) && !store.IsPreflightRecoveryKey(item.Key) && ctx.Err() == nil {
+			a.logger().Warn("read Intake card anchor failed; kept pending",
+				"key", item.Key, "phase", phase, "cause", store.RootReactionPersistenceCause(err))
+		}
 		return true
 	}
 	if anchor.Status == store.OutboxPending {
@@ -335,7 +353,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			a.logger().Warn("hydrate finish card history failed; kept pending",
-				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
+				"key", item.Key, "phase", phase, "cause", store.RootReactionPersistenceCause(err))
 			return true
 		}
 		var progress store.OutboundPayload
@@ -483,6 +501,7 @@ var errCardPatchClaimBlocked = errors.New("card patch already claimed for this t
 // or injected content can reach a log line through the wrapped cause.
 func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p *store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string), phrases cardPatchPhrases, fallback string) bool {
 	claimed := false
+	phase := cardDeliveryPhase(card, item.Key)
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
@@ -515,7 +534,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		if card.Phase == "intake:close" {
 			warning = "remote Intake card closure unconfirmed after PATCH rejection"
 		}
-		a.logger().Warn(warning, "key", item.Key, "phase", card.Phase, "error", err)
+		a.logger().Warn(warning, "key", item.Key, "phase", phase, "error", err)
 		if cardPatchTextBearing(card, p) {
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and
@@ -528,7 +547,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			if ferr := a.Store.PrepareCardPatchTextFallback(ctx, item.Key, messageID, fallback); ferr != nil {
 				if ctx.Err() == nil {
 					a.logger().Warn("card patch text fallback not prepared; claimed row stays pending",
-						"key", item.Key, "phase", card.Phase, "cause", err.Error(),
+						"key", item.Key, "phase", phase, "cause", err.Error(),
 						"persist_cause", store.RootReactionPersistenceCause(ferr))
 				}
 				return true
@@ -553,7 +572,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			// PATCH/claim path.
 			if ctx.Err() == nil {
 				a.logger().Warn("stale card patch superseded; keeping durable text fallback",
-					"key", item.Key, "phase", card.Phase, "cause", err.Error())
+					"key", item.Key, "phase", phase, "cause", err.Error())
 			}
 			p.Text = fallback
 			return false
@@ -563,32 +582,32 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// with its durable supersession evidence.
 		if cerr := a.Store.CompleteOutbox(ctx, item.Key, ""); cerr != nil && ctx.Err() == nil {
 			a.logger().Warn("complete superseded card patch failed; row stays pending",
-				"key", item.Key, "phase", card.Phase, "cause", err.Error(),
+				"key", item.Key, "phase", phase, "cause", err.Error(),
 				"persist_cause", store.RootReactionPersistenceCause(cerr))
 			return true
 		}
 		if ctx.Err() == nil {
 			a.logger().Warn("stale card patch superseded; resolved locally without a receipt",
-				"key", item.Key, "phase", card.Phase, "cause", err.Error())
+				"key", item.Key, "phase", phase, "cause", err.Error())
 		}
 		return true
 	case errors.Is(err, errCardPatchClaimBlocked):
 		// This attempt sent nothing, but the earlier claimant may already
 		// have dispatched: the row is ambiguous, so park it like any other
 		// claimed row.
-		a.parkCardPatch(item, messageID, card.Phase, err.Error(), phrases)
+		a.parkCardPatch(item, messageID, phase, err.Error(), phrases)
 	case claimed:
 		// Dispatched but not acknowledged: the write may have landed (a
 		// cancellation after dispatch obscures the receipt too). Park for
 		// human verification.
-		a.parkCardPatch(item, messageID, card.Phase, err.Error(), phrases)
+		a.parkCardPatch(item, messageID, phase, err.Error(), phrases)
 	default:
 		// Failed before any dispatch (auth, cancellation, claim store
 		// error): nothing was sent and the row stayed unclaimed and
 		// pending, so a later poll can attempt its first PATCH.
 		if ctx.Err() == nil {
 			a.logger().Warn(phrases.blocked(),
-				"key", item.Key, "phase", card.Phase, "error", err)
+				"key", item.Key, "phase", phase, "error", err)
 		}
 	}
 	return true

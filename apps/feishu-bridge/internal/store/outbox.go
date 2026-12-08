@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -729,6 +730,45 @@ const intakePatchAmbiguous = `f.status IN ('pending','parked') AND
 const intakeFinalDelivery = `((` + intakeFinalPending + `) OR (` + intakeFinalConfirmed +
 	`) OR (` + intakeFinishedCard + ` AND ` + intakePatchAmbiguous + `))`
 
+// A confirmed ordinary analysis failure closes its round. The key carries
+// the round so existing receipts can remain immutable when analysis retries.
+const intakeFailureBase = `(substr(a.key,1,instr(a.key,':card:')-1)||':analysis-retry:'||
+	substr(a.key,instr(a.key,':card:')+6))`
+const intakeFailureRoundText = `substr(f.key,length(` + intakeFailureBase + `)+10)`
+const intakeFailureRound = `CASE WHEN json_valid(f.payload) THEN
+	CASE WHEN json_extract(f.payload,'$.intake_card.finished')=1 AND
+		json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+		coalesce(json_extract(f.payload,'$.intake_card.phase'),'')='' AND
+		coalesce(json_extract(f.payload,'$.intake_card.card_only'),0)=0 AND
+		coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),a.message_id) IN ('',a.message_id) THEN
+		CASE WHEN f.key=` + intakeFailureBase + ` THEN 1
+			WHEN substr(f.key,1,length(` + intakeFailureBase + `)+9)=` + intakeFailureBase + `||'/attempt/'
+				AND ` + intakeFailureRoundText + `=CAST(CAST(` + intakeFailureRoundText + ` AS INTEGER) AS TEXT)
+				AND CAST(` + intakeFailureRoundText + ` AS INTEGER)>=2
+			THEN CAST(` + intakeFailureRoundText + ` AS INTEGER)
+			ELSE 0 END
+		ELSE 0 END ELSE 0 END`
+
+// An unclaimed retry snapshot or one with a real delivery/checkpoint keeps
+// a reopened card visible to the startup/abandonment sweep.
+const intakeRetryUpdateSuffix = `substr(r.key,length(a.key)+17)`
+const intakeRetryUpdateRound = `substr(` + intakeRetryUpdateSuffix + `,1,instr(` + intakeRetryUpdateSuffix + `,'/')-1)`
+const intakeReopenedAfterFinal = `(` + intakeFinalConfirmed + ` AND ` + intakeFailureRound + `>0 AND EXISTS (
+	SELECT 1 FROM outbox r WHERE r.id>f.id AND r.bot=a.bot AND r.chat_id=a.chat_id
+	AND r.key>=a.key||'/update/attempt/' AND r.key<a.key||'/update/attempt0'
+	AND ` + intakeRetryUpdateRound + `=CAST(CAST(` + intakeRetryUpdateRound + ` AS INTEGER) AS TEXT)
+	AND CAST(` + intakeRetryUpdateRound + ` AS INTEGER)>` + intakeFailureRound + `
+	AND CASE WHEN json_valid(r.payload) THEN
+		json_extract(r.payload,'$.intake_card.anchor')=a.key AND
+		json_extract(r.payload,'$.reply_to')=a.root_message_id AND
+		json_extract(r.payload,'$.intake_card.phase')='intake' AND
+		coalesce(json_extract(r.payload,'$.intake_card.finished'),0)=0 AND
+		coalesce(json_extract(r.payload,'$.intake_card.waiting_for_input'),0)=0 AND
+		(r.status='pending' OR (a.message_id<>'' AND
+			((r.status='sent' AND r.message_id=a.message_id) OR
+			 (r.status='parked' AND json_extract(r.payload,'$.execution_card_patch_message_id')=a.message_id))))
+	END))`
+
 // A finished recovery payload consumes the automatic closure opportunity
 // even after local completion with an empty receipt. The phase identifies
 // legacy recovery rows that share the /superseded suffix with business finals.
@@ -761,7 +801,7 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
 			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
 			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+
-			" AND ("+intakeFinalDelivery+" OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
+			" AND (("+intakeFinalDelivery+" AND NOT "+intakeReopenedAfterFinal+") OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
 			prefix, prefix[:len(prefix)-1]+";", keep)
 		if err != nil {
 			return err
@@ -843,6 +883,80 @@ func recognizedIntakeAnchor(anchor string) bool {
 	}
 	id, through, ok := strings.Cut(rest, ":card:")
 	return ok && id != "" && through != ""
+}
+
+func intakeRetryRound(key, anchor string) (int, bool) {
+	if suffix, ok := strings.CutPrefix(key, anchor+"/update/attempt/"); ok {
+		round, seq, ok := strings.Cut(suffix, "/")
+		if n, err := strconv.Atoi(round); ok && err == nil && n >= 2 && strconv.Itoa(n) == round {
+			if update, err := strconv.Atoi(seq); err == nil && update >= 0 && strconv.Itoa(update) == seq {
+				return n, true
+			}
+		}
+	}
+	id, through, _ := strings.Cut(anchor, ":card:")
+	suffix, ok := strings.CutPrefix(key, id+":analysis-retry:"+through+"/attempt/")
+	if n, err := strconv.Atoi(suffix); ok && err == nil && n >= 2 && strconv.Itoa(n) == suffix {
+		return n, false
+	}
+	return 0, false
+}
+
+func intakePatchSuperseded(tx *Tx, item Outbox, p OutboundPayload) (string, bool, error) {
+	card := p.IntakeCard
+	if !recognizedIntakeAnchor(card.Anchor) {
+		return "", false, nil
+	}
+	round, retryProgress := intakeRetryRound(item.Key, card.Anchor)
+	// Pending or parked claims can still be in flight. A competing Intake
+	// snapshot cannot PATCH this target even if its outbox ID is greater.
+	// Preflight has its own delivery and parked-proof contract.
+	if !isPreflightDeliveryKey(item.Key) {
+		hit, err := intakeAnchorEvidenceExists(tx, item, p, "f.key<>? AND "+intakePatchAmbiguous, item.Key)
+		if err != nil || hit {
+			return "an earlier Intake PATCH needs verification", hit, err
+		}
+	}
+	switch {
+	case intakeProgress(p):
+		condition := "(f.id<? OR CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.phase')=? END)"
+		args := []any{item.ID, intakeCardClosurePhase}
+		if retryProgress {
+			condition += " AND NOT (" + intakeFinalConfirmed + " AND " + intakeFailureRound + " BETWEEN 1 AND ?)"
+			args = append(args, round-1)
+		}
+		hit, err := intakeAnchorFinalExists(tx, item, p, condition, args...)
+		return "locally finalized Intake card", hit, err
+	case card.Phase == intakeCardClosurePhase:
+		hit, err := intakeAnchorEvidenceExists(tx, item, p,
+			"f.key<>? AND "+intakeFinalConfirmed+" AND NOT "+intakeReopenedAfterFinal, item.Key)
+		if err != nil || hit {
+			return "Intake closure already confirmed", hit, err
+		}
+		pending, err := intakeAnchorEvidenceExists(tx, item, p, "f.key<>? AND "+intakeFinalPending, item.Key)
+		if err == nil && pending {
+			err = ErrIntakeClosureDeferred
+		}
+		return "", false, err
+	case card.Finished:
+		condition := "f.id<? AND " + intakeFinalConfirmed
+		args := []any{item.ID}
+		id, through, _ := strings.Cut(card.Anchor, ":card:")
+		if isPreflightDeliveryKey(item.Key) {
+			condition = "f.id<? AND ((" + intakeFinalConfirmed + ") OR (" + intakeFinishedCard + " AND " + intakePatchAmbiguous + "))"
+		} else if round > 0 {
+			condition = "((" + condition + " AND NOT (" + intakeFailureRound + " BETWEEN 1 AND ?)) OR (f.id<? AND (" + intakeRecoveryCloseRow + ")))"
+			args = append(args, round-1, item.ID)
+		} else if !strings.HasPrefix(item.Key, id+":analysis-retry:"+through) {
+			// A successful business final can settle a retry even when
+			// analysis completed before a retry heartbeat was due.
+			condition += " AND " + intakeFailureRound + "=0"
+		}
+		hit, err := intakeAnchorEvidenceExists(tx, item, p, condition, args...)
+		return "earlier Intake final already handled this card", hit, err
+	default:
+		return "", false, nil
+	}
 }
 
 // decodeCardPatchUpdate decodes the row's payload and verifies it is a
@@ -931,41 +1045,12 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			if err != nil {
 				return err
 			}
-			if !hit && intakeProgress(p) {
-				hit, err = intakeAnchorFinalExists(tx, item, p,
-					"(f.id<? OR CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.phase')=? END)",
-					item.ID, intakeCardClosurePhase)
-				if err != nil {
-					return err
-				}
-				evidence = "locally finalized Intake card"
-			}
 			card := p.IntakeCard
-			if !hit && card.Phase == intakeCardClosurePhase && recognizedIntakeAnchor(card.Anchor) {
-				hit, err = intakeAnchorEvidenceExists(tx, item, p,
-					"f.key<>? AND (("+intakeFinalConfirmed+") OR ("+intakePatchAmbiguous+"))", item.Key)
+			if !hit {
+				evidence, hit, err = intakePatchSuperseded(tx, item, p)
 				if err != nil {
 					return err
 				}
-				evidence = "Intake closure confirmed or an Intake PATCH needs verification"
-				if !hit {
-					pending, err := intakeAnchorEvidenceExists(tx, item, p,
-						"f.key<>? AND "+intakeFinalPending, item.Key)
-					if err != nil {
-						return err
-					}
-					if pending {
-						return ErrIntakeClosureDeferred
-					}
-				}
-			} else if !hit && card.Finished && recognizedIntakeAnchor(card.Anchor) {
-				hit, err = intakeAnchorEvidenceExists(tx, item, p,
-					"f.id<? AND (("+intakeFinalConfirmed+") OR ("+intakeFinishedCard+" AND "+
-						intakePatchAmbiguous+"))", item.ID)
-				if err != nil {
-					return err
-				}
-				evidence = "earlier Intake final already handled this card"
 			}
 			if hit {
 				if card.Finished && !card.CardOnly && p.Text != "" {
