@@ -766,7 +766,10 @@ func seedReviewFixture(t *testing.T, state string, approved bool) (*reviewFixtur
 // ---------------------------------------------------------------------------
 
 func TestReviewHotUpgradeLiveTakeover(t *testing.T) {
-	fx, seed, daemon := seedReviewFixture(t, store.Reviewing, false)
+	fx := newReviewFixture(t, false)
+	fx.freeTextVerification = true
+	seed := fx.seedTask(t, store.Reviewing, false)
+	daemon := startReviewDaemon(t, fx)
 
 	// Wait until the detached reviewer turn is anchored: shim meta published,
 	// agent started marker written with its real PID, child verified alive.
@@ -849,6 +852,10 @@ func TestReviewHotUpgradeLiveTakeover(t *testing.T) {
 	}
 	if n := countPrompts(t, fx); n != 1 {
 		t.Fatalf("reviewer prompt count = %d, want 1", n)
+	}
+	prompt, err := os.ReadFile(fx.promptLog)
+	if err != nil || !bytes.Contains(prompt, []byte("运行 ./measure 并保留报告")) || bytes.Contains(prompt, []byte("free-text-verification")) {
+		t.Fatalf("reviewer prompt did not keep the Issue guidance as prose: %v", err)
 	}
 	tasks, _, err := db.Tasks(ctx, store.Filter{})
 	if err != nil {

@@ -148,14 +148,10 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		})
 	}
 	prompt := queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen)
+	prompt += "\n\nRecord the checks and actual outcomes for free-text Verification guidance in the normal `verification` field. Free-text guidance requires no evidence link. If you must WAIT, name the missing item and any known accessible place to inspect or provide it."
 	hasManual := slices.ContainsFunc(requirements, func(r review.Requirement) bool { return r.Kind == review.Manual })
 	if hasManual {
-		prompt += "\n\nFor each manual verification requirement, provide a `manual_evidence` entry in the verdict with name, candidate_sha, the actual executed command, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Match a declared Manual command exactly."
-	}
-	for _, requirement := range requirements {
-		if requirement.CommandFromEvidence {
-			prompt += fmt.Sprintf("\nUse name %q for the free-text Verification. Provide one record covering the free-text instructions, and keep its measured output at the evidence URL. Only report commands actually executed on the frozen candidate.", requirement.Name)
-		}
+		prompt += "\n\nFor each explicit Manual declaration, provide a `manual_evidence` entry with name, candidate_sha, the executed command matching the declaration, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Use an existing PR comment, CI result, or authenticated Web Console run log that contains the evidence."
 	}
 	if e.Detached != nil {
 		// The detached path owns the scratch checkout until the post-review
@@ -294,11 +290,15 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
 			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
 	case evidenceMissing:
-		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reviewVerificationPrompt, store.Reviewing
-		pause = reviewVerificationPause{store.ReviewVerification{
+		detail := store.ReviewVerification{
 			ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen, BaseBranch: repo.BaseBranch, IssueDigest: issueDigest},
 			Requirements:  verification,
-		}}
+		}
+		// The pause reason names the phase, the outstanding requirements and
+		// the legal recovery action; the structured deficit rides alongside.
+		reason := reviewVerificationPauseReason(reviewPhaseLabel, detail)
+		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reason, store.Reviewing
+		pause = reviewVerificationPause{reason: reason, detail: detail}
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:

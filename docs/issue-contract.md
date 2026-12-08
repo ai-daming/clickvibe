@@ -59,14 +59,14 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ### 验收证据
 
-在 `## Verification` 区块中，可以用下面的列表项声明机器门禁要求：
+`## Verification` 中的普通自由文本是写给独立 Reviewer 的指引。Reviewer 实际执行的检查与结果记录在审查判定的 `verification` 字段中，自由文本不产生机器证据门禁，也不触发 HTTPS 取证请求。只有下面的显式列表声明进入机器验证。
 
 - `- CI: build` 要求当前候选 HEAD 上名为 `build` 的 GitHub 作业成功。
-- `- Manual: latency | ./measure-latency` 明确允许实测证据。独立审查者或授权接手人提交 `manual_evidence`，每项包含 `name`、`candidate_sha`、`command`、`result`（通过为 `pass`）和 HTTPS `evidence_url`。命令须与声明完全匹配。
+- `- Manual: latency | ./measure-latency` 明确允许实测证据。独立审查者或授权接手人提交 `manual_evidence`，每项包含 `name`、`candidate_sha`、`command`、`result`（通过为 `pass`）和 HTTPS `evidence_url`。命令须与声明完全匹配，`candidate_sha` 须等于当前冻结的候选 HEAD。
 
-自由文本仍可写在 `## Verification` 中，也可与显式声明混用。其余验证说明合为一项手工要求，名称默认为 `free-text-verification`（重名时追加数字后缀）。提交者填写在冻结候选上实际执行的命令，并提交一项覆盖这些说明的通过记录和 HTTPS 报告链接。Daemon 不从说明猜测命令或 CI 作业，叙述性结论也不能替代记录。审查接手时在 Web Console 提交结构化记录，自动 Reviewer 则通过判定中的 `manual_evidence` 提交。
+`- Manual:` 的 HTTPS `evidence_url` 须指向已保留的实际证据，可引用 PR 评论中的实测记录、CI 作业结果，或 Console 以 HTTPS 运行时现有的已认证 Web Console 运行日志地址（`GET /api/v1/tasks/{id}/runs/{run_id}/logs`，支持可选 `offset` 与 `limit` 分页查询）。
 
-所有要求随 Issue 审查摘要和候选 HEAD 冻结。Daemon 在独立审查判定和实际合入前检查证据。
+显式声明随 Issue 审查摘要和候选 HEAD 冻结。Daemon 在独立审查判定和实际合入前检查这些声明的证据。审查接手时在 Web Console 提交结构化记录，自动 Reviewer 则通过判定中的 `manual_evidence` 提交。
 
 ## 3. Daemon 调度与准入约定
 
@@ -139,7 +139,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 - [ ] <客观可验证的验收条件 2>
 
 ## Verification
-- <必跑验证命令，例如 `cd apps/daemon && go test ./...`，以及需覆盖的关键边界场景>
+- <写给独立 Reviewer 的验证指引，例如必跑 `cd apps/daemon && go test ./...`，以及需覆盖的关键边界场景>
+<!-- 可选。需要机器证据门禁时用 `- CI: build` 或 `- Manual: <名称> | <命令>` 显式声明 -->
 
 ## Dependencies
 - None
