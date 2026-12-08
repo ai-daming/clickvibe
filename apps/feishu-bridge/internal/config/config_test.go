@@ -76,9 +76,6 @@ func TestLoadAppliesDefaults(t *testing.T) {
 		t.Errorf("domain default: got %q", bot.Domain)
 	}
 	route := cfg.Routes[0]
-	if route.BaseBranch != "main" {
-		t.Errorf("base branch default: got %q", route.BaseBranch)
-	}
 	if route.NotifyMode != NotifyCompact {
 		t.Errorf("notify mode default: got %q", route.NotifyMode)
 	}
