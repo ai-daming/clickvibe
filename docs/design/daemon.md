@@ -409,6 +409,10 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
 
+仓库配置 PUT 可提交非空的 Git 短分支名 `base_branch`，在进程内校验与 Intake 和分支高亮兼容的名称语法。先前保存的分支名仍可读取，可携带当前 ETag 提交有效名称替换。显式值作为仓库默认目标分支持久化到 SQLite，并在后续省略该字段的 PUT 和重启后保留。未设置分支覆盖的仓库（包括旧的覆盖记录）沿用当前加载的文件配置，其他字段的 PUT 不会固化继承值。仓库配置 GET 返回生效的 `config.base_branch`，分支变化会更新 ETag。PUT 使用 `If-Match` 做乐观锁比较，带幂等键的成功更新与响应记录在同一事务提交，原样重放返回已保存的响应。GET 读取到无效的已保存覆盖或遇到存储错误时，分别返回固定的 `invalid_saved_repo_override` 或 `repo_config_storage_unavailable` 原因。Intake 在当前话题提示联系管理员，Bridge 对存储故障执行限时的读取重试。
+
+任务列表、任务详情和携带任务快照的 `task.updated` 事件在任务对象顶层返回字符串 `default_base_branch`。读取任务或发送事件时，Daemon 使用仓库配置接口的同一生效配置（含运行时覆写）。历史任务和重放事件也使用读取时的配置。仓库已移除或配置无法读取时，该字段为空字符串，任务仍可读取。列表和每批 SSE 事件按仓库复用本地配置读取结果。事件游标和其他字段沿用持久化事件，任务已绑定的目标仍由 `effective_base_branch` 表示。
+
 维护预览和创建接收最多 1 MiB 的 JSON 请求，包含 `repo`、`playbook_id`、`target_scope` 和可选的 `non_goals`、`extra_constraints` 字符串数组。仓库名最多 140 字节，目标范围最多 200 字节，两个数组各最多 10 项、每项最多 500 字节。范围和条目遵守 OpenAPI 中的单行 UTF-8 规则。格式与字段错误返回 `400`，未托管的仓库返回 `404`，请求体超限返回 `413`。
 
 维护创建端点强制要求一个 `Idempotency-Key` 值，由 1–128 个 ASCII 字母、数字、点、下划线、连字符或冒号组成。SQLite 日志的键与其他控制写端点共享，记录跨重启保留且无自动过期。相同方法、路径、原始请求体和 `If-Match` 重放已保存的 `201` 或 `502`，并附 `Idempotent-Replay: true`。不同请求复用键，或相同请求仍待确认，均返回 `409`。GitHub 写入在待确认记录提交之后单次执行。断线、崩溃或结果落库失败可能留下待确认记录，Daemon 保留该记录，发起任何新创建前应先检查 GitHub。结果落库无法确认时，响应附 `Idempotency-Status: unconfirmed` 并保留已知远端结果。GitHub 创建失败时返回 `502` 和单行、脱敏、有界的阶段原因，远端结果可能不确定。

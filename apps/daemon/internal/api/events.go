@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,10 +91,19 @@ func (s *server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		var branches map[string]string
 		if len(events) > 0 {
+			branches = make(map[string]string)
 			_ = controller.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
 		}
 		for _, ev := range events {
+			if ctx.Err() != nil {
+				return
+			}
+			ev.Payload = s.projectTaskEvent(ctx, ev, branches)
+			if ctx.Err() != nil {
+				return
+			}
 			if err := writeSSEEvent(w, ev); err != nil {
 				return
 			}
@@ -122,6 +132,30 @@ func (s *server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(ssePollInterval):
 		}
 	}
+}
+
+// Project the current repo default onto the event's own task snapshot.
+// Keep historical fields, including optional event-only fields, from the event.
+func (s *server) projectTaskEvent(ctx context.Context, ev store.Event, branches map[string]string) json.RawMessage {
+	if ev.Type != "task.updated" || ev.TaskID == "" {
+		return ev.Payload
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(ev.Payload, &fields); err != nil {
+		return ev.Payload
+	}
+	var id, repo string
+	if json.Unmarshal(fields["id"], &id) != nil || id != ev.TaskID ||
+		json.Unmarshal(fields["repo"], &repo) != nil || repo == "" {
+		return ev.Payload
+	}
+	branch, _ := json.Marshal(s.taskDefaultBaseBranch(ctx, repo, branches))
+	fields["default_base_branch"] = branch
+	payload, err := json.Marshal(fields)
+	if err != nil {
+		return ev.Payload
+	}
+	return payload
 }
 
 func flushSSE(controller *http.ResponseController) error {
