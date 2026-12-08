@@ -1,14 +1,97 @@
 package intake
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestCodexTerminalSummaryAfterClarificationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, cause, guidance string
+		err                          error
+	}{
+		{"provider", summaryProviderAuthRetryPhase, "HTTP 401", "检查 Codex 服务密钥", errCodexProviderAuth},
+		{"snapshot", summarySnapshotRetryPhase, "407", "检查代理认证", &codexSnapshotFailure{
+			phase: "snapshot", cause: "proxy authentication failed (407)", proxyAuth: true,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				fs, gh := newFakeStore(), &fakeGH{}
+				in := pfSeedIntake(t, fs, "codex-terminal-round")
+				generic := &retryExitAgent{err: errors.New("generic clarification failure")}
+				s, _, _ := newTestService(t, scopeDeliveryReadFailure{fs}, generic, gh)
+				pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, "修复导出按钮", false)
+				s.recordScopeReply(ctx, &in, "修复导出按钮。请回复确认建单。", "scope", scopeIntent)
+				deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
+				addConfirmation := func(id string) {
+					t.Helper()
+					at := time.Now().Add(-time.Second)
+					if _, err := fs.AddMessage(ctx, store.Message{
+						IntakeID: in.ID, MessageID: id, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+						Text: confirmIssueText, SentAt: at, CreatedAt: at,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				const decision, receipt = "confirmation", "om_intake_card"
+				addConfirmation(decision)
+				s.processIntake(ctx, in)
+				anchor := intakeCardKey(in.ID, decision)
+				first := intakeAnalysisRoundKey(in.ID, decision, 1)
+				setRetryTestReceipt(t, ctx, fs, anchor, store.OutboxSent, receipt)
+				setRetryTestReceipt(t, ctx, fs, first, store.OutboxSent, receipt)
+				prior, err := fs.OutboxItem(ctx, first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal := &summaryFailureAgent{err: tc.err}
+				// Once the delivered-scope read recovers, the same decision can authorize a summary.
+				s, _, _ = newTestService(t, fs, terminal, gh)
+				s.processIntake(ctx, in)
+				if generic.runs != 1 || terminal.callCount() != 1 || terminal.calls[0].phase != phaseSummary {
+					t.Fatalf("round 2 did not reach authorized summary: calls=%+v", terminal.calls)
+				}
+				final, err := fs.OutboxItem(ctx, intakeAnalysisRoundKey(in.ID, decision, 2))
+				var p store.OutboundPayload
+				if err != nil || json.Unmarshal(final.Payload, &p) != nil || p.IntakeCard == nil ||
+					p.IntakeCard.Phase != tc.phase || !p.IntakeCard.Finished || p.IntakeCard.Anchor != anchor ||
+					!strings.Contains(p.Text, "建单摘要") || !strings.Contains(p.Text, tc.cause) ||
+					!strings.Contains(p.Text, tc.guidance) || !strings.Contains(p.Text, "需求提出人原样重发刚才的确认消息") ||
+					strings.ContainsAny(p.Text, "\r\n") || strings.Contains(p.Text, "点点会重试") {
+					t.Errorf("round 2 terminal notice: %s, %v", final.Payload, err)
+				}
+				if current, err := fs.OutboxItem(ctx, first); err != nil ||
+					current.Status != prior.Status || current.MessageID != prior.MessageID || !bytes.Equal(current.Payload, prior.Payload) {
+					t.Errorf("round 1 receipt changed: %+v, %v", current, err)
+				}
+				s, _, _ = newTestService(t, fs, terminal, gh)
+				s.processIntake(ctx, in)
+				if terminal.callCount() != 1 || gh.createCount() != 0 || len(gh.cfgDirs) != 0 {
+					t.Errorf("terminal failure replay: calls=%d, creates=%d, GitHub=%v", terminal.callCount(), gh.createCount(), gh.cfgDirs)
+				}
+				addConfirmation("repeat")
+				restored := &summaryFailureAgent{res: completeResult("repeat")}
+				restored.res.DecisionSenderOpenID = in.RequesterOpenID
+				s, _, _ = newTestService(t, fs, restored, gh)
+				s.processIntake(ctx, in)
+				if restored.callCount() != 1 || restored.calls[0].phase != phaseSummary ||
+					restored.calls[0].authority.messageID != "repeat" || gh.createCount() != 1 {
+					t.Errorf("exact repeat failed to recover authorization: calls=%+v creates=%d", restored.calls, gh.createCount())
+				}
+			})
+		})
+	}
+}
 
 type summaryFailureAgent struct {
 	fakeAgent

@@ -452,7 +452,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 				if scopeConfirmation(last.Text) {
 					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
 				}
-				s.recordAnalysisFailure(ctx, &in, last.MessageID, failure+guide, summaryProviderAuthRetryPhase)
+				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, summaryProviderAuthRetryPhase, round, retryTimeline)
 			case req.phase == phaseSummary:
 				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+summaryScopeRecovery(pendingPreflight))
 			case pendingPreflight:
@@ -486,7 +486,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 				if scopeConfirmation(last.Text) {
 					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
 				}
-				s.recordAnalysisFailure(ctx, &in, last.MessageID, failure+guide, summarySnapshotRetryPhase)
+				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, summarySnapshotRetryPhase, round, retryTimeline)
 			case req.phase == phaseSummary:
 				guide := "恢复后，请重新核对建单范围，再由需求提出人确认。"
 				if pendingPreflight {
@@ -1543,32 +1543,43 @@ func intakeAnalysisRoundKey(id, through string, round int) string {
 // retain their existing wait-for-input behavior. A missing terminal key
 // reuses the unfinished round even after the process restarts.
 func (s *Service) intakeAnalysisRound(ctx context.Context, in store.Intake, through string) (int, error) {
+	round, _, err := s.intakeAnalysisOutcome(ctx, in, through, true)
+	return round, err
+}
+
+// Requester repeats can use a recorded terminal outcome even after its card
+// has closed. Running another round on the same batch requires an open card.
+func (s *Service) intakeAnalysisOutcome(ctx context.Context, in store.Intake, through string, requireOpen bool) (int, string, error) {
 	anchorKey := intakeCardKey(in.ID, through)
 	var anchor store.Outbox
 	for round := 1; ; round++ {
 		row, err := s.be.OutboxItem(ctx, intakeAnalysisRoundKey(in.ID, through, round))
 		if errors.Is(err, store.ErrNotFound) {
-			return round, nil
+			return round, "", nil
 		}
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		var p store.OutboundPayload
-		if row.Status != store.OutboxSent || row.MessageID == "" ||
-			row.Bot != in.Bot || row.ChatID != in.ChatID ||
+		if row.Bot != in.Bot || row.ChatID != in.ChatID ||
 			json.Unmarshal(row.Payload, &p) != nil || p.ReplyTo != in.RootMessageID ||
-			p.IntakeCard == nil || p.IntakeCard.Anchor != anchorKey || !p.IntakeCard.Finished ||
-			p.IntakeCard.CardOnly || p.IntakeCard.Phase != "" ||
+			p.IntakeCard == nil || p.IntakeCard.Anchor != anchorKey || !p.IntakeCard.Finished {
+			return 0, "", nil
+		}
+		if p.IntakeCard.Phase != "" {
+			return 0, p.IntakeCard.Phase, nil
+		}
+		if row.Status != store.OutboxSent || row.MessageID == "" || p.IntakeCard.CardOnly ||
 			(p.ExecutionCardPatchMessageID != "" && p.ExecutionCardPatchMessageID != row.MessageID) {
-			return 0, nil
+			return 0, "", nil
 		}
 		if round == 1 {
 			anchor, err = s.be.OutboxItem(ctx, anchorKey)
 			if errors.Is(err, store.ErrNotFound) {
-				return 0, nil
+				return 0, "", nil
 			}
 			if err != nil {
-				return 0, err
+				return 0, "", err
 			}
 			var ap store.OutboundPayload
 			if anchor.Status != store.OutboxSent || anchor.Bot != in.Bot || anchor.ChatID != in.ChatID ||
@@ -1576,24 +1587,26 @@ func (s *Service) intakeAnalysisRound(ctx context.Context, in store.Intake, thro
 				json.Unmarshal(anchor.Payload, &ap) != nil || ap.ReplyTo != in.RootMessageID ||
 				ap.IntakeCard == nil || ap.IntakeCard.Anchor != anchorKey || ap.IntakeCard.Finished ||
 				ap.IntakeCard.WaitingForInput || ap.IntakeCreateSkipped {
-				return 0, nil
+				return 0, "", nil
 			}
-			for _, suffix := range []string{"/recovery-close", "/superseded"} {
-				closure, err := s.be.OutboxItem(ctx, anchorKey+suffix)
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					return 0, err
-				}
-				var cp store.OutboundPayload
-				if err == nil && closure.Bot == in.Bot && closure.ChatID == in.ChatID &&
-					json.Unmarshal(closure.Payload, &cp) == nil && cp.ReplyTo == in.RootMessageID &&
-					cp.IntakeCard != nil && cp.IntakeCard.Anchor == anchorKey &&
-					cp.IntakeCard.Finished && cp.IntakeCard.Phase == "intake:close" {
-					return 0, nil
+			if requireOpen {
+				for _, suffix := range []string{"/recovery-close", "/superseded"} {
+					closure, err := s.be.OutboxItem(ctx, anchorKey+suffix)
+					if err != nil && !errors.Is(err, store.ErrNotFound) {
+						return 0, "", err
+					}
+					var cp store.OutboundPayload
+					if err == nil && closure.Bot == in.Bot && closure.ChatID == in.ChatID &&
+						json.Unmarshal(closure.Payload, &cp) == nil && cp.ReplyTo == in.RootMessageID &&
+						cp.IntakeCard != nil && cp.IntakeCard.Anchor == anchorKey &&
+						cp.IntakeCard.Finished && cp.IntakeCard.Phase == "intake:close" {
+						return 0, "", nil
+					}
 				}
 			}
 		}
 		if anchor.MessageID != row.MessageID {
-			return 0, nil
+			return 0, "", nil
 		}
 	}
 }
@@ -1601,11 +1614,7 @@ func (s *Service) intakeAnalysisRound(ctx context.Context, in store.Intake, thro
 // analysisFailure keeps history and attachments and reports a bounded
 // diagnostic even when analysis failed before the progress card appeared.
 func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through, text string) {
-	s.recordAnalysisFailure(ctx, in, through, text, "")
-}
-
-func (s *Service) recordAnalysisFailure(ctx context.Context, in *store.Intake, through, text, phase string) {
-	s.recordAnalysisRoundFailure(ctx, in, through, text, phase, 1, nil)
+	s.recordAnalysisRoundFailure(ctx, in, through, text, "", 1, nil)
 }
 
 func (s *Service) recordAnalysisRoundFailure(ctx context.Context, in *store.Intake, through, text, phase string, round int, timeline []string) {

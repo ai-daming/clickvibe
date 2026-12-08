@@ -2,7 +2,6 @@ package intake
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"slices"
@@ -138,25 +137,12 @@ func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, re
 }
 
 func (s *Service) summaryFailureCardPhase(ctx context.Context, in store.Intake, through string) (string, error) {
-	item, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, through))
-	if errors.Is(err, store.ErrNotFound) {
-		return "", nil
+	_, phase, err := s.intakeAnalysisOutcome(ctx, in, through, false)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("could not read summary retry outcome", "intake", in.ID,
+			"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
 	}
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("could not read summary retry outcome", "intake", in.ID,
-				"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
-		}
-		return "", err
-	}
-	var payload store.OutboundPayload
-	if item.Bot == in.Bot && item.ChatID == in.ChatID &&
-		json.Unmarshal(item.Payload, &payload) == nil && payload.ReplyTo == in.RootMessageID &&
-		payload.IntakeCard != nil && payload.IntakeCard.Anchor == intakeCardKey(in.ID, through) &&
-		payload.IntakeCard.Finished {
-		return payload.IntakeCard.Phase, nil
-	}
-	return "", nil
+	return phase, err
 }
 
 // Discussion has its own wire format so draft and duplicate fields are
