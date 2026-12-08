@@ -644,13 +644,14 @@ type Diagnostic interface {
 // keeps the context identity (Unwrap), the last known exit status, and the
 // latest bounded redacted stderr as local detail.
 type cliFailure struct {
-	mode    string
-	attempt int
-	cancel  error // context.Canceled or context.DeadlineExceeded
-	exit    int   // last attempt's exit status when exited
-	exited  bool
-	capture ProcessCapture // intact bounded-complete stderr capture
-	summary string         // bounded redacted stderr of the last attempt or capture
+	mode        string
+	attempt     int
+	cancel      error // context.Canceled or context.DeadlineExceeded
+	exit        int   // last attempt's exit status when exited
+	exited      bool
+	capture     ProcessCapture // intact bounded-complete stderr capture
+	summary     string         // bounded redacted stderr of the attributed attempt
+	priorDetail string         // bounded redacted summary of an earlier attempt
 }
 
 func (e *cliFailure) Error() string {
@@ -663,6 +664,8 @@ func (e *cliFailure) Error() string {
 		text += ")"
 	} else if e.summary != "" {
 		text += " (captured stderr: " + e.summary + ")"
+	} else if e.priorDetail != "" {
+		text += " (previous attempt stderr: " + e.priorDetail + ")"
 	}
 	return text
 }
