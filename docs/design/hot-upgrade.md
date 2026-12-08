@@ -113,7 +113,9 @@ Shim 仅暴露 5 个极简原语：
 
 ### 5.5 为什么选 Raw Frame Shim 而非协议下沉？
 - **Shim 零业务逻辑**：以后修改 `driver_codex.go`、`driver_pi.go`、`driver_claude.go`、`driver_acp.go` 的解析规则，**不需要重启或兼容多版本协议 Shim**。
-- **确定性状态重建**：`stdioDriver` 的 `driverTurn` 内存状态完全由当前 turn 的原始帧流决定。新 Daemon Re-attach 时，从 `meta.json` 记录的当前 turn 起始 `seq` 重放 `raw.ndjson`（通常几十到几百 KB，耗时数毫秒），即可 100% 还原 `parseState` 与 `chunks`，同时不重复对外广播已经落库过的旧 SSE 事件（通过 `last_emitted_seq` 去重）。
+- **确定性状态重建**：`stdioDriver` 的 `driverTurn` 内存状态完全由当前 turn 的原始帧流决定。新 Daemon Re-attach 时，从 `meta.json` 记录的当前 turn 起始 `seq` 重放 `raw.ndjson`（通常几十到几百 KB，耗时数毫秒），还原 `parseState` 与 `chunks`。SQLite 将帧进度游标与对应的状态更新和 SSE 事件一同提交，重放时按游标去重。
+- **接管时的运行日志**：Lead、Worker 和 Reviewer 继续从当前 turn 的起点重放 Shim 帧。打开原有运行日志时，Daemon 逐行读取已完整落盘的 NDJSON，只在内存中保留当前 turn 或 run 的 `(source_seq, source_index)` 集合。同一帧解析出的多条记录分别保留。重放命中已有记录时跳过追加，仍交由独立的 SQLite 游标处理公开进度或私有检查点，补齐文件已追加而事务尚未提交的情况。
+- **兼容与损坏边界**：保留所有完整旧记录，包括已有的重复记录。缺少非零 `source_seq` 的记录无法确认帧身份，仍逐次追加。接管方仅清理末尾缺少换行的未完成记录。恢复沿用运行日志读取器的 16 MiB 单行上限。遇到损坏的完整记录或超限行时停止打开并保留文件。扫描成本随文件长度增长，索引内存随当前日志的唯一帧记录数增长。此机制依赖接管时只有一个写入方。
 - **双工会话全接管**：
   - 若 Lead / Worker 正在跑 turn：重放当前 turn 帧 → 接管实时流 → 等待 `turn_finished`；
   - 若 Lead / Worker 处于已启动的空闲态（等待下一条 Mailbox 消息）：重连 `shim.sock` 后直接复原为 `ActorIdle` 活会话，下一轮直接 `write_stdin`，无需冷重启 CLI；
