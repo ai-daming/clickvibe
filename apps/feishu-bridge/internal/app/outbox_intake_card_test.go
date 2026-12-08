@@ -1318,7 +1318,7 @@ func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
 			}
 			gh := &receiptCreateRecorder{}
 			svc := intake.New(intake.Options{Store: h.db, Routes: h.app.Config.Routes,
-				Agent: &oversizedReceiptAgent{}, GitHub: gh, AttachmentDir: t.TempDir(),
+				Agent: &oversizedReceiptAgent{}, GitHub: gh, DefaultBranch: fixtureDefaultBranch, AttachmentDir: t.TempDir(),
 				Download: func(context.Context, string, string, feishu.Resource, string, int64) (feishu.Attachment, error) {
 					return feishu.Attachment{}, fmt.Errorf("unexpected download")
 				}})

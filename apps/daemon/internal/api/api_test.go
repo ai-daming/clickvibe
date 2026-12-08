@@ -301,7 +301,11 @@ func TestRepoConfigETagPreconditions(t *testing.T) {
 
 	legacyPayload := `{"required_label":"legacy"}`
 	if err := db.Change(ctx, func(tx *store.Tx) error {
-		return tx.PutOverride("acme/example", putTag, store.Override{Payload: []byte(legacyPayload), ETag: `W/"legacy"`})
+		current, err := tx.Override("acme/example")
+		if err != nil {
+			return err
+		}
+		return tx.PutOverride("acme/example", current.ETag, store.Override{Payload: []byte(legacyPayload), ETag: `W/"legacy"`})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -356,9 +360,12 @@ func TestRepoConfigETagPreconditions(t *testing.T) {
 	if fixed == repaired {
 		t.Fatalf("repair PUT reused fallback ETag %q", repaired)
 	}
-	if row, err = db.Override(ctx, "acme/example"); err != nil || row.ETag != fixed ||
+	if row, err = db.Override(ctx, "acme/example"); err != nil || row.ETag == `W/"legacy"` ||
 		!strings.Contains(string(row.Payload), "repaired") {
-		t.Fatalf("persisted override row %+v err=%v lacks the repaired tag", row, err)
+		t.Fatalf("persisted override row %+v err=%v lacks the repaired policy", row, err)
+	}
+	if got := requireRepoConfig(request(h, "GET", path, "", auth), "repaired"); got != fixed {
+		t.Fatalf("GET ETag = %q, want repaired PUT ETag %q", got, fixed)
 	}
 }
 

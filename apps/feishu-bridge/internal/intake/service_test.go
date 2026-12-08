@@ -566,7 +566,7 @@ func newTestService(t *testing.T, be Backend, ag Agent, gh GitHub) (*Service, *f
 	svc := New(Options{
 		Routes: []config.Route{{
 			Bot: "main-bot", ChatID: "oc_chat", Repo: "1b-coach/mr-1b",
-			BaseBranch: "main", GHConfigDir: "/etc/clickvibe/gh-1b",
+			GHConfigDir: "/etc/clickvibe/gh-1b",
 			AllowIntake: true, MergeApprovers: []string{"ou_admin"},
 		}},
 		AttachmentDir:      attDir,
@@ -574,6 +574,7 @@ func newTestService(t *testing.T, be Backend, ag Agent, gh GitHub) (*Service, *f
 		Debounce:           250 * time.Millisecond,
 		Agent:              ag,
 		GitHub:             gh,
+		DefaultBranch:      fixtureDefaultBranch,
 		Download:           download,
 		backend:            be,
 		pollInterval:       10 * time.Millisecond,
@@ -593,7 +594,7 @@ func runUntil2(cond func() bool) {
 
 var testRoute = config.Route{
 	Bot: "main-bot", ChatID: "oc_chat", Repo: "1b-coach/mr-1b",
-	BaseBranch: "main", GHConfigDir: "/etc/clickvibe/gh-1b",
+	GHConfigDir: "/etc/clickvibe/gh-1b",
 	AllowIntake: true, MergeApprovers: []string{"ou_admin"},
 }
 
@@ -720,9 +721,8 @@ func TestMalformedScopeRestatementQueuesSafeRetry(t *testing.T) {
 	agent.githubRepo = func(string) string { return bare }
 	fs, gh := newFakeStore(), &fakeGH{}
 	route := testRoute
-	route.BaseBranch = "v2"
 	route.GHConfigDir = ""
-	svc := New(Options{Routes: []config.Route{route}, Agent: agent, GitHub: gh, backend: fs})
+	svc := New(Options{Routes: []config.Route{route}, Agent: agent, GitHub: gh, DefaultBranch: func(context.Context, string) (string, error) { return "v2", nil }, backend: fs})
 
 	ctx := t.Context()
 	in := store.Intake{
@@ -1001,7 +1001,7 @@ func TestNegativeCases(t *testing.T) {
 	svc := New(Options{
 		Routes:        []config.Route{testRoute},
 		AttachmentDir: attDir, MaxAttachmentBytes: 10,
-		Debounce: 50 * time.Millisecond, Agent: ag, GitHub: gh,
+		Debounce: 50 * time.Millisecond, Agent: ag, GitHub: gh, DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			mu.Lock()
 			dests = append(dests, dest)
@@ -1154,7 +1154,7 @@ func TestTransientSecondAttachmentStillDownloadsBoth(t *testing.T) {
 	svc := New(Options{
 		Routes:        []config.Route{testRoute},
 		AttachmentDir: attDir, MaxAttachmentBytes: 1 << 20,
-		Debounce: 50 * time.Millisecond, Agent: ag, GitHub: gh,
+		Debounce: 50 * time.Millisecond, Agent: ag, GitHub: gh, DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			mu.Lock()
 			attempts++
@@ -1277,7 +1277,7 @@ func TestSQLiteSubmitHoldConsumes(t *testing.T) {
 	svc := New(Options{
 		Routes:        []config.Route{testRoute},
 		AttachmentDir: attDir, MaxAttachmentBytes: 1 << 20,
-		Debounce: 40 * time.Millisecond, Agent: ag, GitHub: gh,
+		Debounce: 40 * time.Millisecond, Agent: ag, GitHub: gh, DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, nil
 		},
@@ -1333,3 +1333,5 @@ func intakeIDForRoot(t *testing.T, db *store.Store) string {
 	}
 	return ins[0].ID
 }
+
+func fixtureDefaultBranch(context.Context, string) (string, error) { return "main", nil }

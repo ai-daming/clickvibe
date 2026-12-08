@@ -1206,7 +1206,7 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	attDir := t.TempDir()
 	svc := New(Options{
 		Routes: []config.Route{testRoute}, AttachmentDir: attDir,
-		Debounce: 0, Agent: ag, GitHub: gh,
+		Debounce: 0, Agent: ag, GitHub: gh, DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, nil
 		},
