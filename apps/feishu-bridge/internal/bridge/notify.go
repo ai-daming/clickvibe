@@ -40,7 +40,7 @@ func requiresAttention(state string) bool {
 	return state == stateNeedsInput || state == stateReadyMerge || state == stateReconcile
 }
 
-// attentionKindFor maps a task state to its expected open attention kind.
+// attentionKindFor returns the ordinary attention kind for a task state.
 func attentionKindFor(state string) string {
 	switch state {
 	case stateNeedsInput:
@@ -156,7 +156,7 @@ func (s *Service) notifyAttentionState(ctx context.Context, route config.Route, 
 }
 
 func (s *Service) recordAttentionNotification(ctx context.Context, binding *store.Binding, detail daemonclient.TaskDetail) error {
-	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
+	if !validStateAttention(detail.Attention, detail.ID, detail.State) {
 		// Attention already resolved (raced event): record baseline only.
 		return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, 0, store.Outbox{})
 	}
@@ -190,6 +190,12 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 	return s.notification(binding, task, notifyKey(task.IssueKey, "merged", ""),
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
+
+const (
+	reviewTakeoverIntro               = "独立审查暂停，等待人工接手。"
+	reviewTakeoverVerdictInstructions = "有权限的人员请在 Web Console 提交结构化独立审查结论。"
+	reviewTakeoverPromptSuffix        = " Submit an independent verdict in the Web Console or reply to the Lead."
+)
 
 const needsInputIntro = "任务想跟你确认几个问题："
 
@@ -229,6 +235,15 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	cardPhase := attention.Kind
 	reviewPause := false
 	switch attention.Kind {
+	case kindReviewTakeover:
+		cardPhase = feishu.PhaseReviewWait
+		prefix = reviewTakeoverIntro
+		instructions = reviewTakeoverVerdictInstructions + " 可在本话题直接回复或使用 /reply 将意见转达给 Lead。"
+		reason := strings.TrimSuffix(strings.TrimSpace(attention.PromptText), reviewTakeoverPromptSuffix)
+		core = reconcileDiagnostic(s.recoveryDiagnostic(reason, recoveryCauseBudget))
+		if core == "" {
+			core = "暂无可用的审查暂停原因。"
+		}
 	case kindNeedsInput:
 		if phase, body := detectReviewPause(attention.PromptText); phase == feishu.PhaseReviewWait || phase == feishu.PhaseReviewRoundLimit {
 			// Review pause: phase-specific trusted intro plus the single
@@ -529,7 +544,7 @@ func mentionList(ids ...string) []string {
 
 func attentionMentions(kind, requester string, approvers []string) []string {
 	switch kind {
-	case kindNeedsInput, kindReconcile:
+	case kindNeedsInput, kindReviewTakeover, kindReconcile:
 		if ids := feishu.ValidMentionOpenIDs([]string{requester}); len(ids) != 0 {
 			return ids
 		}

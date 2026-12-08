@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Independent review takeover QA</title></head>
+<body>
+  <button id="open" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('open'))">open</button>
+  <button id="login" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('login'))">login</button>
+  <button id="initial" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('initial'))">initial</button>
+  <button id="stale" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('stale'))">stale</button>
+  <button id="forbidden" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('forbidden'))">forbidden</button>
+  <button id="held" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('held'))">held</button>
+  <button id="pass" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('pass'))">pass</button>
+  <button id="changes" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('changes'))">changes</button>
+  <button id="reload" type="button" onclick="import('/qa/harness-review-takeover.mjs').then(m => m.run('reload'))">reload</button>
+  <output id="result">Ready</output>
+  <iframe title="Web Console task detail" style="width:100%;height:82vh"></iframe>
+</body>
+</html>

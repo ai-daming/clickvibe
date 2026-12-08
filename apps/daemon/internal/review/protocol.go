@@ -39,7 +39,8 @@ type Verdict struct {
 	// missing or invalid optional location data keep the zero location.
 	FindingLocations []FindingLocation `json:"-"`
 	// Verification carries optional command or CI check results.
-	Verification []string `json:"verification,omitempty"`
+	Verification   []string         `json:"verification,omitempty"`
+	ManualEvidence []ManualEvidence `json:"manual_evidence,omitempty"`
 }
 
 type reviewFinding struct {

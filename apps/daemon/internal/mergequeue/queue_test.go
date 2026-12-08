@@ -491,3 +491,27 @@ func TestManagedQueueChecksIssueContractBeforeFirstPublish(t *testing.T) {
 		t.Fatalf("before publish: checked=%q writes=%d err=%v", checked, git.publishCalls, err)
 	}
 }
+
+func TestManagedQueueRechecksEvidenceBeforeReplayingPublish(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req := testRequest(1)
+	entry := store.MergeQueueEntry{Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head,
+		Managed: true, State: store.MergePublishing}
+	candidate, err := git.Prepare(t.Context(), req.Remote, req.Branch, git.tip, changesOf([]store.MergeQueueEntry{entry}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Close()
+	var calls int
+	q.BeforeManagedPublish = func(_ context.Context, proof store.MergeQueueEntry) error {
+		calls++
+		if proof.Base != candidate.Base || proof.State != store.MergePublishing {
+			t.Fatalf("incorrect replay proof: %+v", proof)
+		}
+		return errors.New("frozen contract changed")
+	}
+	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, false)
+	if !errors.Is(err, ErrPublishUnknown) || calls != 1 || git.publishCalls != 0 {
+		t.Fatalf("replay calls=%d writes=%d error=%v", calls, git.publishCalls, err)
+	}
+}

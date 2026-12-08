@@ -56,15 +56,14 @@ func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
 		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
 }
 
-// LatestLeadGitHubAttention returns the task's newest natural human-reply
-// attention (needs_input or ready_to_merge), regardless of status: a newer
-// unresolved attention supersedes (and rejects) the earlier authorization,
-// while the newest resolved one is the actual reply the Lead interpreted.
-// It deliberately ignores reconcile_required records, which would otherwise
-// hide the original authorized reply behind a /resume bookkeeping row.
+// LatestLeadGitHubAttention returns the newest attention relevant to Lead
+// metadata authorization. Newer open attentions and structured takeover
+// verdicts supersede earlier replies. Recovery bookkeeping is skipped so
+// /resume can reconcile a write under its original authorization.
 func (tx *Tx) LatestLeadGitHubAttention(taskID string) (Attention, error) {
 	return readAttention(tx.QueryRow("SELECT "+attentionFields+
-		" FROM attentions WHERE task_id=? AND kind IN ('needs_input','ready_to_merge') ORDER BY id DESC LIMIT 1", taskID))
+		" FROM attentions WHERE task_id=? AND kind IN (?,?,?) ORDER BY id DESC LIMIT 1",
+		taskID, NeedsInput, AttentionReadyToMerge, AttentionReviewTakeover))
 }
 
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
@@ -299,7 +298,7 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
+	if key == reviewTakeoverRef || key == reviewVerificationRef || key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
 		// Evidence and handoff refs are immutable after creation.
 		return ErrConflict
 	}
