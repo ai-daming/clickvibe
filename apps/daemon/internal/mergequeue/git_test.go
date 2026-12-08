@@ -383,24 +383,47 @@ exit 1
 }
 
 func TestCheckCompilerCauseAfterVerboseOutput(t *testing.T) {
-	mq, remote, seed := newFixture(t)
-	head := pushChange(t, seed, "task-a", "a.txt")
-	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: head}})
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	defer cand.Close()
-	for name, contents := range map[string]string{
-		"go.mod":    "module broken.test/pkg\n\ngo 1.22\n",
-		"broken.go": "package broken\n\nvar _ = missingSymbol\n",
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		cause  string
+		rollup string
+	}{
+		{
+			name: "undefined symbol",
+			files: map[string]string{
+				"go.mod":    "module broken.test/pkg\n\ngo 1.22\n",
+				"broken.go": "package broken\n\nvar _ = missingSymbol\n",
+			},
+			cause:  "broken.go:3:9: undefined: missingSymbol",
+			rollup: "FAIL broken.test/pkg [build failed]",
+		},
+		{
+			name: "missing import",
+			files: map[string]string{
+				"go.mod":     "module broken.test/pkg\n\ngo 1.22\n",
+				"missing.go": "package broken\n\nimport _ \"example.invalid/missing\"\n",
+			},
+			cause:  "missing.go:3:8: no required module provides package example.invalid/missing; to add it:",
+			rollup: "FAIL broken.test/pkg [setup failed]",
+		},
 	} {
-		if err := os.WriteFile(filepath.Join(cand.Dir, name), []byte(contents), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+		t.Run(tc.name, func(t *testing.T) {
+			mq, remote, seed := newFixture(t)
+			head := pushChange(t, seed, "task-a", "a.txt")
+			cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: head}})
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer cand.Close()
+			for name, contents := range tc.files {
+				if err := os.WriteFile(filepath.Join(cand.Dir, name), []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	// Each success line is 16 bytes, so the prologue exceeds the capture capacity.
-	err = mq.Check(t.Context(), cand, fmt.Sprintf(`
+			// Each success line is 16 bytes, so the prologue exceeds the capture capacity.
+			err = mq.Check(t.Context(), cand, fmt.Sprintf(`
 i=0
 while [ "$i" -lt %d ]; do
 	printf 'ok build %%06d\n' "$i"
@@ -408,19 +431,20 @@ while [ "$i" -lt %d ]; do
 done
 GOWORK=off GOFLAGS= GOPROXY=off GOTOOLCHAIN=local go test ./...
 `, checkOutputLimit/16+100))
-	const cause = "broken.go:3:9: undefined: missingSymbol"
-	var failure *checkFailure
-	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
-		t.Fatalf("integration check misclassified: %v", err)
-	}
-	if !strings.Contains(failure.tail, cause) || !strings.Contains(failure.tail, "FAIL broken.test/pkg [build failed]") {
-		t.Fatal("captured tail lost the compiler diagnostic or build rollup")
-	}
-	if strings.Contains(failure.tail, "ok build 000000") || len(failure.tail) > checkOutputLimit {
-		t.Fatalf("prologue not clipped: tail has %d bytes", len(failure.tail))
-	}
-	if strings.TrimPrefix(failure.summary, "./") != cause {
-		t.Fatalf("summary = %q, want compiler cause %q", failure.summary, cause)
+			var failure *checkFailure
+			if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+				t.Fatalf("integration check misclassified: %v", err)
+			}
+			if !strings.Contains(failure.tail, tc.cause) || !strings.Contains(failure.tail, tc.rollup) {
+				t.Fatal("captured tail lost the compiler diagnostic or build rollup")
+			}
+			if strings.Contains(failure.tail, "ok build 000000") || len(failure.tail) > checkOutputLimit {
+				t.Fatalf("prologue not clipped: tail has %d bytes", len(failure.tail))
+			}
+			if strings.TrimPrefix(failure.summary, "./") != tc.cause {
+				t.Fatalf("summary = %q, want compiler cause %q", failure.summary, tc.cause)
+			}
+		})
 	}
 }
 

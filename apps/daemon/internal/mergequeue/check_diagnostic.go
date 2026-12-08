@@ -197,10 +197,10 @@ var failureWord = regexp.MustCompile(`(?i)\b(?:fail(?:ed|ure)?|error|fatal|panic
 // "expected 5, actual 3" (either word order).
 var assertionDetail = regexp.MustCompile(`(?i)\bgot\b.*\bwant\b|\bwant\b.*\bgot\b|\bexpected\b.*\bactual\b|\bactual\b.*\bexpected\b`)
 
-// Aggregate status lines (a timed per-package FAIL, a build-failed package
-// rollup, or a bare "tests failed") name the failing suite without saying
-// which case or why.
-var aggregateStatus = regexp.MustCompile(`(?i)^(?:tests?\s+failed|fail\s+\S+\s+(?:[0-9]+(?:\.[0-9]+)?s|\[build failed\]))$`)
+// Aggregate status lines summarize the failing suite. A bracketed outcome
+// contains only "failed" and an optional single-word qualifier. Brackets
+// with additional detail, such as "[setup failed: exit 1]", can carry a cause.
+var aggregateStatus = regexp.MustCompile(`(?i)^(?:tests?\s+failed|fail\s+\S+\s+(?:[0-9]+(?:\.[0-9]+)?s|\[(?:[\w-]+ )?failed\]))$`)
 var genericFailure = regexp.MustCompile(`(?i)^[\s-]*(?:fail(?:ed|ure)?|error)[\s:!.\-]*(?:unknown)?$`)
 
 // Require a file-like prefix, line and optional column, and a message.

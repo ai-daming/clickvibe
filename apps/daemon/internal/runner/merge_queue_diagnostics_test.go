@@ -20,9 +20,15 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 	const secret = "fixture-sensitive-value"
 	const compilerError = "broken.go:3:9: undefined: missingSymbol"
 	const compilerBuild = "FAIL example.test/pkg [build failed]"
-	hasFailureDetail := func(compiler bool, text string) bool {
-		if compiler {
+	const missingImport = "missing.go:3:8: no required module provides package example.invalid/missing; to add it:"
+	const missingHint = "\tgo get example.invalid/missing"
+	const missingSetup = "FAIL broken.test/pkg [setup failed]"
+	hasFailureDetail := func(mode, text string) bool {
+		switch mode {
+		case "compiler":
 			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+compilerError)
+		case "missing":
+			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+missingImport)
 		}
 		return strings.Contains(text, failedCase) || strings.Contains(text, assertion)
 	}
@@ -31,7 +37,7 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 		exhausted  bool
 		failWrite  bool
 		removeFile bool
-		compiler   bool
+		mode       string
 	}{
 		{name: "mailbox"},
 		{name: "mailbox write failure", failWrite: true},
@@ -39,12 +45,18 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 		{name: "exhausted", exhausted: true},
 		{name: "exhausted write failure", exhausted: true, failWrite: true},
 		{name: "exhausted missing file", exhausted: true, removeFile: true},
-		{name: "compiler mailbox", compiler: true},
-		{name: "compiler mailbox write failure", compiler: true, failWrite: true},
-		{name: "compiler mailbox missing file", compiler: true, removeFile: true},
-		{name: "compiler exhausted", compiler: true, exhausted: true},
-		{name: "compiler exhausted write failure", compiler: true, exhausted: true, failWrite: true},
-		{name: "compiler exhausted missing file", compiler: true, exhausted: true, removeFile: true},
+		{name: "compiler mailbox", mode: "compiler"},
+		{name: "compiler mailbox write failure", mode: "compiler", failWrite: true},
+		{name: "compiler mailbox missing file", mode: "compiler", removeFile: true},
+		{name: "compiler exhausted", mode: "compiler", exhausted: true},
+		{name: "compiler exhausted write failure", mode: "compiler", exhausted: true, failWrite: true},
+		{name: "compiler exhausted missing file", mode: "compiler", exhausted: true, removeFile: true},
+		{name: "missing import mailbox", mode: "missing"},
+		{name: "missing import mailbox write failure", mode: "missing", failWrite: true},
+		{name: "missing import mailbox missing file", mode: "missing", removeFile: true},
+		{name: "missing import exhausted", mode: "missing", exhausted: true},
+		{name: "missing import exhausted write failure", mode: "missing", exhausted: true, failWrite: true},
+		{name: "missing import exhausted missing file", mode: "missing", exhausted: true, removeFile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CHECK_PASSWORD", secret)
@@ -106,10 +118,15 @@ done
 if test -e speculative.txt; then printf 'error: speculative batch only\n'; exit 9; fi
 printf 'Authorization: Bearer %s\n' "$CHECK_PASSWORD"
 `
-			if tc.compiler {
+			switch tc.mode {
+			case "compiler":
 				// Match the compiler and package lines from the Git.Check regression.
 				check += "printf '%s\\n' '" + compilerError + "' '" + compilerBuild + "'\n"
-			} else {
+			case "missing":
+				// Match the missing import diagnostic, its tab-indented hint, and
+				// the package rollup from the Git.Check regression.
+				check += "printf '%s\\n' '" + missingImport + "' '" + missingHint + "' '" + missingSetup + "'\n"
+			default:
 				check += `
 printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
 printf 'FAIL\texample.test/pkg\t0.010s\n'
@@ -147,7 +164,7 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 			}
 			row, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID)
 			if err != nil || row.State != store.MergeRepair || row.Head != req.Head ||
-				!hasFailureDetail(tc.compiler, row.Reason) || strings.Contains(row.Reason, secret) ||
+				!hasFailureDetail(tc.mode, row.Reason) || strings.Contains(row.Reason, secret) ||
 				strings.ContainsAny(row.Reason, "\r\n") {
 				t.Fatalf("unexpected repair row: %+v, %v", row, err)
 			}
@@ -160,8 +177,11 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 				output, err := os.ReadFile(path)
 				log := string(output)
 				failureLine, statusLine := failedCase, assertion
-				if tc.compiler {
+				switch tc.mode {
+				case "compiler":
 					failureLine, statusLine = compilerError, compilerBuild
+				case "missing":
+					failureLine, statusLine = missingImport, missingSetup
 				}
 				if err != nil || len(output) > runlog.MergeCheckDiagnosticLimit ||
 					!strings.Contains(log, failureLine) || !strings.Contains(log, statusLine) ||
@@ -189,7 +209,7 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 			}
 			if tc.exhausted {
 				attention, err := f.db.OpenAttention(f.ctx, task.ID)
-				if err != nil || task.State != store.NeedsInput || !hasFailureDetail(tc.compiler, attention.Prompt) ||
+				if err != nil || task.State != store.NeedsInput || !hasFailureDetail(tc.mode, attention.Prompt) ||
 					strings.Contains(attention.Prompt, secret) {
 					t.Fatalf("unexpected exhausted repair Attention: %+v, %v", attention, err)
 				}
@@ -214,7 +234,7 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 				if err := json.Unmarshal(msgs[0].Payload, &event); err != nil {
 					return err
 				}
-				if !hasFailureDetail(tc.compiler, event.Summary) || strings.Contains(event.Summary, secret) ||
+				if !hasFailureDetail(tc.mode, event.Summary) || strings.Contains(event.Summary, secret) ||
 					event.Lane != req.Lane || event.Ref != req.Ref || event.Head != req.Head {
 					t.Fatalf("wrong repair event: %+v", event)
 				}

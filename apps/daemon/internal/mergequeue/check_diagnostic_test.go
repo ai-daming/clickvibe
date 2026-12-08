@@ -117,6 +117,13 @@ func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
 		absoluteSource = "/home/ci/src/net/dial.go:88:12: cannot use nil as int value"
 		windowsSource  = `C:\src\pkg\broken.cs:3:9: cannot convert string to int`
 		lineOnlySource = "lint.py:7: unexpected indent"
+		setupRollup    = "FAIL example.test/pkg [setup failed]"
+		teardownRollup = "FAIL example.test/pkg [teardown failed]"
+		lintRollup     = "FAIL example.test/pkg [lint failed]"
+		hyphenRollup   = "FAIL example.test/pkg [pre-build failed]"
+		failedRollup   = "FAIL example.test/pkg [failed]"
+		causedRollup   = "FAIL example.test/pkg [setup failed: exit 12]"
+		explicitCause  = `error: cannot find package "mod/pkg"`
 	)
 	for _, tc := range []struct {
 		name  string
@@ -144,6 +151,20 @@ func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
 		{"source diagnostic before rollup", []string{relativeSource, rollup, "teardown complete"}, relativeSource},
 		{"build rollup fallback", []string{"starting build", rollup, "teardown complete"}, rollup},
 		{"newest build rollup", []string{"FAIL other.test/pkg 0.020s", aggregate, rollup}, rollup},
+		{"setup rollup loses to case", []string{caseMarker, setupRollup}, caseMarker},
+		{"setup rollup loses to source diagnostic", []string{relativeSource, setupRollup}, relativeSource},
+		{"teardown rollup loses to assertion", []string{assertion, teardownRollup}, assertion},
+		{"lint rollup loses to source diagnostic", []string{bareSource, lintRollup}, bareSource},
+		{"hyphenated phase rollup loses to case", []string{caseMarker, hyphenRollup}, caseMarker},
+		{"uppercase phase rollup loses to case", []string{caseMarker, "FAIL example.test/pkg [SETUP FAILED]"}, caseMarker},
+		{"latest phase rollup among aggregates", []string{aggregate, setupRollup}, setupRollup},
+		{"explicit cause before setup rollup", []string{explicitCause, setupRollup}, explicitCause},
+		{"explicit cause before detailed bracketed cause", []string{"fatal: cache corrupted", causedRollup}, "fatal: cache corrupted"},
+		{"detailed bracketed cause beats later aggregate", []string{causedRollup, aggregate}, causedRollup},
+		{"explicit bracketed cause beats later case", []string{"FAIL suite [permission denied]", caseMarker, setupRollup}, "FAIL suite [permission denied]"},
+		{"failure with trailing cause beats later aggregate", []string{"FAIL suite 0.010s: dependency unavailable", setupRollup}, "FAIL suite 0.010s: dependency unavailable"},
+		{"setup rollup fallback", []string{"starting check", setupRollup, "teardown complete"}, setupRollup},
+		{"bare failed rollup fallback", []string{"starting check", failedRollup, "teardown complete"}, failedRollup},
 		{"source cause survives later chatter", []string{absoluteSource,
 			"https://ci.example.test/runs/main.go:3:9: cached", "12:34:56: complete",
 			"0.010s:42: elapsed", "hint: see main.go:3:9: cached", "main.go:3:9:", "error:"}, absoluteSource},
