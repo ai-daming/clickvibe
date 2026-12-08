@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
@@ -610,4 +612,75 @@ func TestQueueProtectedBranchRequiresExactApproval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
+	// Inject the check's Git diagnostic. The mergequeue fixture exercises
+	// the actual CONNECT failure, while this test drives the runner and HITL.
+	t.Setenv("QUEUE_PROXY_READY", filepath.Join(t.TempDir(), "ready"))
+	f := newQueueEndToEndFixture(t, `if test ! -f "$QUEUE_PROXY_READY"; then
+		printf '%s\n' "fatal: unable to access 'https://dependency.invalid/repo.git/': CONNECT tunnel failed, response 407" "$https_proxy" >&2
+		exit 128
+	fi`)
+	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
+	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{
+		Root:  filepath.Join(f.root, "integrations"),
+		Proxy: config.Proxy{URL: "http://queue-fixture-user:queue-fixture-password@127.0.0.1:1"},
+	}, 2)
+	head := f.commitCandidate("already reviewed")
+	base := f.originBase()
+	f.seedPR17()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.ResumeState = strictIssueBranch, 17, store.Merging
+		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedBaseSHA = head, head, base
+		task.CIRepairRounds = 1
+	})
+	admitted := f.claimMerging()
+	if err := f.engine.Run(f.ctx, admitted); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := f.db.Task(f.ctx, admitted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused.State != store.Reconcile || paused.ResumeState != store.Merging ||
+		paused.ReviewedSHA != head || paused.ApprovedSHA != head || paused.ReviewedBaseSHA != base ||
+		paused.Branch != admitted.Branch || paused.PRNumber != admitted.PRNumber ||
+		paused.CIRepairRounds != admitted.CIRepairRounds || paused.PendingEffect != admitted.PendingEffect ||
+		paused.PendingEffect != "" || paused.ReconcileAction != "" {
+		t.Fatalf("proxy failure disturbed reviewed delivery: %+v", paused)
+	}
+	attention, err := f.db.OpenAttention(f.ctx, admitted.ID)
+	if err != nil || attention.Kind != hitl.KindReconcileRequired ||
+		attention.Prompt != paused.ReconcileReason || !strings.Contains(attention.Prompt, "合并交付") ||
+		!strings.Contains(attention.Prompt, "CONNECT tunnel failed, response 407") ||
+		strings.Contains(attention.Prompt, "queue-fixture-") || strings.ContainsAny(attention.Prompt, "\r\n") {
+		t.Fatalf("unexpected reconcile attention: %+v (%v)", attention, err)
+	}
+	req := queueRequest(f.repo, &admitted)
+	entry, err := f.db.MergeQueueEntry(f.ctx, req.Lane, admitted.ID)
+	if err != nil || entry.State != store.MergeQueued || entry.Head != head || entry.Ref != req.Ref ||
+		entry.Candidate != "" || f.originBase() != base || f.host.issueCloseCalls != 0 ||
+		f.leadCalls != 0 || f.reviews != 0 {
+		t.Fatalf("delivery changed before recovery: entry=%+v err=%v Lead=%d reviews=%d closes=%d",
+			entry, err, f.leadCalls, f.reviews, f.host.issueCloseCalls)
+	}
+
+	if err := os.WriteFile(os.Getenv("QUEUE_PROXY_READY"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	resumed := resumeProofTask(t, f)
+	if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.CIRepairRounds != admitted.CIRepairRounds {
+		t.Fatalf("resume re-admitted a different delivery: %+v", resumed)
+	}
+	if err := f.engine.Run(f.ctx, resumed); err != nil {
+		t.Fatal(err)
+	}
+	final, err := f.db.Task(f.ctx, admitted.ID)
+	if err != nil || final.State != store.Merged || final.ReviewedSHA != head || final.PendingEffect != "" ||
+		f.leadCalls != 0 || f.reviews != 0 || f.host.issueCloseCalls != 1 || f.host.mergeCalls != 0 {
+		t.Fatalf("original delivery did not land: task=%+v err=%v Lead=%d reviews=%d closes=%d",
+			final, err, f.leadCalls, f.reviews, f.host.issueCloseCalls)
+	}
+	f.git(f.origin, "merge-base", "--is-ancestor", head, f.originBase())
 }

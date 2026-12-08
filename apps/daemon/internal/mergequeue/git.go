@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -55,6 +56,9 @@ var (
 	// ErrCheckFailed reports a failed integration check, or a check that
 	// mutated tracked state or HEAD in the candidate worktree.
 	ErrCheckFailed = errors.New("mergequeue: integration check failed")
+
+	// errCheckProxy indicates a recognized proxy failure during Check.
+	errCheckProxy = errors.New("mergequeue: check blocked by proxy failure")
 )
 
 // ConflictError reports a merge conflict at the zero-based change index.
@@ -152,7 +156,9 @@ var (
 	oidPattern = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z|\A[0-9a-fA-F]{64}\z`)
 	// matches the machine-readable porcelain rejection line:
 	// "!\t<old>:<new>\t[rejected] (stale info)"
-	staleInfoPattern = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
+	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
+	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
+	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
 )
 
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
@@ -547,8 +553,8 @@ func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
 // Check runs the shell command inside the candidate worktree and fails on
 // canceled checks, failed checks, tracked changes to the index or worktree,
 // or a HEAD mutation. Untracked build output is allowed. Check failures
-// wrap ErrCheckFailed; context cancellation is reported separately so a
-// coordinator splits batches only for genuine check errors.
+// wrap ErrCheckFailed. Recognized proxy failures and context cancellation
+// are reported separately so the coordinator can preserve the queued change.
 func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
 		return errors.New("mergequeue: candidate not created by Prepare")
@@ -569,7 +575,12 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 			// Canceled shell: report the context error, not a check failure.
 			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 		}
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, g.commandCause(err.Error(), out.String()))
+		output := out.String()
+		cause := g.commandCause(err.Error(), output)
+		if g.Proxy.Enabled() && checkProxyFailure(g.Proxy.URL, output) {
+			return fmt.Errorf("%w: %s", errCheckProxy, cause)
+		}
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, cause)
 	}
 
 	out2, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
@@ -594,6 +605,49 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", g.diagnostic(first), ErrCheckFailed)
 	}
 	return nil
+}
+
+// checkProxyFailure recognizes Git/libcurl diagnostics in shell output. A
+// generic connect error only qualifies when it names the configured endpoint.
+func checkProxyFailure(proxyURL, output string) bool {
+	proxy, err := url.Parse(proxyURL)
+	if err != nil || proxy.Hostname() == "" {
+		return false
+	}
+	port := proxy.Port()
+	if port == "" {
+		switch proxy.Scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		}
+	}
+	for line := range strings.SplitSeq(output, "\n") {
+		line = strings.TrimSpace(line)
+		var detail string
+		if rest, ok := strings.CutPrefix(line, "fatal: unable to access '"); ok {
+			_, detail, _ = strings.Cut(rest, "': ")
+		} else if prefix := checkCurlError.FindString(line); prefix != "" {
+			detail = strings.TrimPrefix(line, prefix)
+		}
+		switch detail {
+		case "CONNECT tunnel failed, response 407", "Received HTTP code 407 from proxy after CONNECT",
+			"Proxy CONNECT aborted", "Proxy CONNECT timed out", "Proxy CONNECT aborted due to timeout":
+			return true
+		}
+		if host, ok := strings.CutPrefix(detail, "Could not resolve proxy: "); ok &&
+			strings.EqualFold(host, proxy.Hostname()) {
+			return true
+		}
+		if match := checkConnectError.FindStringSubmatch(detail); match != nil &&
+			strings.EqualFold(strings.Trim(match[1], "[]"), proxy.Hostname()) && match[2] == port {
+			return true
+		}
+	}
+	return false
 }
 
 // boundedBuffer captures a command's stdout and stderr, keeping only the

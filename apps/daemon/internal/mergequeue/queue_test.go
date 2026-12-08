@@ -5,14 +5,20 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -590,5 +596,124 @@ func TestManagedQueueRechecksEvidenceBeforeReplayingPublish(t *testing.T) {
 	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, false)
 	if !errors.Is(err, ErrPublishUnknown) || calls != 1 || git.publishCalls != 0 {
 		t.Fatalf("replay calls=%d writes=%d error=%v", calls, git.publishCalls, err)
+	}
+}
+
+func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
+	git, remote, seed := newFixture(t)
+	q, _, _ := testQueue(t)
+	first, reviewed := testRequest(0), testRequest(1)
+	first.Head = pushChange(t, seed, first.TaskID, "first.txt")
+	reviewed.Head = pushChange(t, seed, reviewed.TaskID, "independently-reviewed.txt")
+	sh(t, remote, "update-server-info")
+	dependency := httptest.NewTLSServer(http.FileServer(http.Dir(remote)))
+	t.Cleanup(dependency.Close)
+
+	var ready atomic.Bool
+	var requests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "dependency.invalid:443" {
+			http.Error(w, "unexpected proxy request", http.StatusBadRequest)
+			return
+		}
+		requests.Add(1)
+		if !ready.Load() {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="review-fixture"`)
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
+		}
+		upstream, err := net.DialTimeout("tcp", dependency.Listener.Addr().String(), time.Second)
+		if err != nil {
+			http.Error(w, "test TLS server unavailable", http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		client, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack CONNECT: %v", err)
+			return
+		}
+		defer client.Close()
+		_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = upstream.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		if err := rw.Flush(); err != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = io.Copy(upstream, rw)
+			_ = upstream.(*net.TCPConn).CloseWrite()
+		}()
+		_, _ = io.Copy(client, upstream)
+		_ = client.Close()
+		<-done
+	}))
+	t.Cleanup(proxy.Close)
+	git.Proxy = config.Proxy{URL: strings.Replace(proxy.URL, "http://", "http://cv-review-user:cv-review-password@", 1)}
+	q.git = *git
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	checkLog := filepath.Join(t.TempDir(), "checks")
+	t.Setenv("REVIEW_CHECK_LOG", checkLog)
+
+	// Queue a clean prefix first. Only the later cumulative prefix needs
+	// the dependency, so the first prefix can land while the second pauses.
+	if _, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: first.Lane, TaskID: first.TaskID, Ref: first.Ref, Head: first.Head,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reviewed.Remote, reviewed.Branch = remote, "dev"
+	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
+	reviewed.CheckCommand = `if test -f independently-reviewed.txt; then
+		printf 'check\n' >> "$REVIEW_CHECK_LOG" || exit
+		git -c http.sslVerify=false ls-remote https://dependency.invalid/
+	fi`
+	_, err := q.Submit(t.Context(), reviewed)
+	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) || requests.Load() == 0 ||
+		!strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "cv-review-") {
+		t.Fatalf("expected rejected CONNECT with a redacted infrastructure cause, got %v (%d requests)", err, requests.Load())
+	}
+	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\n" {
+		t.Fatalf("proxy failure reran the later prefix: %q, %v", checks, err)
+	}
+	paused, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
+	if err != nil || paused.State != store.MergeQueued || paused.Head != reviewed.Head ||
+		paused.Ref != reviewed.Ref || paused.Candidate != "" {
+		t.Fatalf("original delivery was disturbed: %+v, %v", paused, err)
+	}
+	tip := sh(t, remote, "rev-parse", "refs/heads/dev")
+	sh(t, remote, "merge-base", "--is-ancestor", first.Head, tip)
+	if files := sh(t, remote, "ls-tree", "-r", "--name-only", tip); strings.Contains(files, "independently-reviewed.txt") {
+		t.Fatal("the failed prefix reached the target")
+	}
+
+	ready.Store(true)
+	rejectedRequests := requests.Load()
+	result, err := q.Submit(t.Context(), reviewed)
+	if err != nil || requests.Load() <= rejectedRequests || result.Candidate != sh(t, remote, "rev-parse", "refs/heads/dev") {
+		t.Fatalf("original Submit did not land through the working proxy: %+v, %v", result, err)
+	}
+	sh(t, remote, "merge-base", "--is-ancestor", reviewed.Head, result.Candidate)
+	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\ncheck\n" {
+		t.Fatalf("expected one check per explicit submission: %q, %v", checks, err)
+	}
+
+	failing := reviewed
+	failing.TaskID = "ordinary-check-failure"
+	failing.Ref = "refs/heads/" + failing.TaskID
+	sh(t, seed, "fetch", "origin", "dev")
+	failing.Head = pushChange(t, seed, failing.TaskID, "broken.txt")
+	failing.CheckCommand = `printf '%s\n' 'application test expected 200, got 407'; exit 1`
+	if _, err := q.Submit(t.Context(), failing); !errors.Is(err, ErrNeedsRepair) || !strings.Contains(err.Error(), "expected 200, got 407") {
+		t.Fatalf("ordinary candidate failure lost its repair route: %v", err)
+	}
+	failed, err := q.store.MergeQueueEntry(t.Context(), failing.Lane, failing.TaskID)
+	if err != nil || failed.State != store.MergeRepair || sh(t, remote, "rev-parse", "refs/heads/dev") != result.Candidate {
+		t.Fatalf("ordinary candidate failure modified the target or skipped repair: %+v, %v", failed, err)
 	}
 }

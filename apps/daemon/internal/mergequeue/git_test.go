@@ -658,3 +658,52 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 		t.Fatal("oversized Check output must retain its real exit status without partial raw output")
 	}
 }
+
+func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
+	t.Setenv("https_proxy", "")
+	const tunnel = "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 407"
+	proxy := config.Proxy{URL: "http://fixture-user:fixture-password@proxy.invalid:3128"}
+	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	for _, tc := range []struct {
+		name, output string
+		disabled     bool
+		want         error
+	}{
+		{name: "Git CONNECT authentication", output: tunnel, want: errCheckProxy},
+		{name: "older libcurl authentication", output: "curl: (56) Received HTTP code 407 from proxy after CONNECT", want: errCheckProxy},
+		{name: "proxy name resolution", output: "curl: (5) Could not resolve proxy: proxy.invalid", want: errCheckProxy},
+		{name: "proxy connection refused", output: "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", want: errCheckProxy},
+		{name: "proxy connection timeout", output: "fatal: unable to access 'https://dependency.invalid/': Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached", want: errCheckProxy},
+		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy},
+		{name: "application HTTP 407", output: "curl: (22) The requested URL returned error: 407", want: ErrCheckFailed},
+		{name: "plain application message", output: "application test expected CONNECT tunnel failed, response 407", want: ErrCheckFailed},
+		{name: "generic timeout", output: "curl: (28) Connection timed out after 100 milliseconds", want: ErrCheckFailed},
+		{name: "different host", output: "curl: (7) Failed to connect to dependency.invalid port 3128 after 0 ms: Could not connect to server", want: ErrCheckFailed},
+		{name: "different port", output: "curl: (7) Failed to connect to proxy.invalid port 8080 after 0 ms: Could not connect to server", want: ErrCheckFailed},
+		{name: "zero value proxy", output: tunnel, disabled: true, want: ErrCheckFailed},
+		{name: "oversized output", output: tunnel + "\n" + strings.Repeat("x", checkOutputLimit), want: ErrCheckFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.output)
+			g := Git{Proxy: proxy}
+			if tc.disabled {
+				g.Proxy = config.Proxy{}
+			}
+			err := g.Check(t.Context(), c, `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" "${https_proxy:+$https_proxy}" >&2; exit 19`)
+			if !errors.Is(err, tc.want) || (errors.Is(err, ErrCheckFailed) == errors.Is(err, errCheckProxy)) {
+				t.Fatalf("wrong Check classification: %v", err)
+			}
+			if detail := err.Error(); strings.ContainsAny(detail, "\r\n") ||
+				strings.Contains(detail, "fixture-user") || strings.Contains(detail, "fixture-password") ||
+				!strings.Contains(detail, "exit status 19") {
+				t.Fatalf("unsafe or missing operation cause: %q", detail)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := (Git{Proxy: proxy}).Check(ctx, c, "exit 19")
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errCheckProxy) || errors.Is(err, ErrCheckFailed) {
+		t.Fatalf("cancellation lost its identity: %v", err)
+	}
+}

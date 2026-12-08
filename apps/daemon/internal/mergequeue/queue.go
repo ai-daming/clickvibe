@@ -305,6 +305,11 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 				_ = outcome.candidate.Close()
 			}
 			stopChecks()
+			if errors.Is(outcome.err, errCheckProxy) {
+				// Proxy failures leave the current batch queued, including
+				// when an earlier prefix has already landed.
+				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
+			}
 			if start > 0 {
 				// A cumulative prefix may have failed on a source ref
 				// that has since landed. Test only these entries on the
