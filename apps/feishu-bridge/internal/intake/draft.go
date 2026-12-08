@@ -132,14 +132,16 @@ func acceptanceItems(criteria string) []string {
 	return items
 }
 
-// buildIssueBody owns Markdown structure. The draft supplies the contents,
-// and the same renderer handles legacy and current drafts.
-func buildIssueBody(in *store.Intake, d *Draft) string {
+// buildIssueBody renders drafts and optionally prepends server-owned metadata.
+func buildIssueBody(in *store.Intake, d *Draft, overrideBranch ...string) string {
+	var b strings.Builder
+	if len(overrideBranch) > 0 && overrideBranch[0] != "" {
+		fmt.Fprintf(&b, "Base Branch: %s\n\n", overrideBranch[0])
+	}
 	problem := strings.TrimSpace(d.ProblemEvidence)
 	if problem == "" {
 		problem = d.Background
 	}
-	var b strings.Builder
 	fmt.Fprintf(&b, "## Problem & Evidence\n\n%s\n\n## Goal\n\n%s\n\n## Non-goals\n\n%s\n",
 		draftProse(orUnknown(problem)), draftProse(strings.TrimSpace(d.Goal)), draftProse(orUnknown(d.NonGoals)))
 	fmt.Fprintf(&b, "\n## Architecture & Technical Constraints\n\n- **Architecture impact**: %s\n", draftProse(orUnknown(d.ArchitectureImpact)))
@@ -178,10 +180,16 @@ func buildIssueBody(in *store.Intake, d *Draft) string {
 	return b.String()
 }
 
-// Keep scheduling directives quoted in prose from being applied by Daemon.
+// Match the whitespace Daemon trims before recognizing a metadata label.
+var baseBranchProseLabel = regexp.MustCompile(`(?im)^([\p{Z}\t\v\f\r\x{85}]*base)[ \t]+(branch)\b`)
+
+// Escape scheduling directives in prose. Comment delimiters are escaped so
+// stripping a comment cannot expose or reconstruct a Base Branch label.
 func draftProse(text string) string {
 	text = dependencyDirective.ReplaceAllString(text, `${1}\:`)
-	return strings.ReplaceAll(text, "<!-- clickvibe:ignore -->", "&lt;!-- clickvibe:ignore --&gt;")
+	text = strings.ReplaceAll(text, "<!--", "&lt;!--")
+	text = strings.ReplaceAll(text, "-->", "--&gt;")
+	return baseBranchProseLabel.ReplaceAllString(text, `${1}&#32;${2}`)
 }
 
 // draftListItems renders structured checkup items (anchors/constraints) as

@@ -14,6 +14,7 @@ Use Grill for lightweight product and business clarification during Feishu Intak
 - Use the available context to answer what you can. Ask a short question in everyday language only when a material business ambiguity remains, such as what users should observe or what should happen in an important exception.
 - Ask one blocking question at a time. Offer real options and explain their observable consequences when the requester faces a choice. Respect requests to wait.
 - Other participants can provide context. The original requester controls authorization to create the Issue and cancellation.
+- Base branch selection is server-owned. Do not infer, ask about, or default a base branch, and never render a branch target in model-generated material such as replies, scope restatements, or Issue draft contents; the server attaches its own branch metadata to the Issue.
 
 ## Restate the scope and wait for authorization
 

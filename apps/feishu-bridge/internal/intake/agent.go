@@ -90,8 +90,10 @@ type Request struct {
 	PendingPreflight bool
 	phase            intakePhase
 	checkRepo        bool
-	authority        summaryAuthority
-	reportProgress   func(agentProgress)
+	// explicitBranch requires a fresh remote ref before using the snapshot.
+	explicitBranch bool
+	authority      summaryAuthority
+	reportProgress func(agentProgress)
 }
 
 type intakePhase uint8
@@ -322,6 +324,12 @@ func preflightCitation(res Result, req Request) error {
 	diff := strings.TrimSpace(res.PreflightDifference)
 	if !strings.Contains(cited.Text, diff) {
 		return errors.New("pending complete difference must be copied verbatim from the cited requester message")
+	}
+	if _, selected, _ := parseTargetBranch(cited.Text); selected {
+		line, _, _ := strings.Cut(strings.TrimSpace(cited.Text), "\n")
+		if strings.Contains(line, diff) {
+			return errors.New("target branch selection is only an Intake instruction")
+		}
 	}
 	if scopeConfirmation(cited.Text) || isGenericAuthorizationExcerpt(diff) {
 		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")

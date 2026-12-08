@@ -34,6 +34,20 @@ type Snapshot struct {
 	Cursor string `json:"stream_cursor"`
 }
 
+// TaskBranch is an optional display hint. A malformed field leaves the
+// rest of the task available for routing, lifecycle updates and approval.
+type TaskBranch string
+
+func (b *TaskBranch) UnmarshalJSON(data []byte) error {
+	var value string
+	if json.Unmarshal(data, &value) == nil {
+		*b = TaskBranch(value)
+	} else {
+		*b = ""
+	}
+	return nil
+}
+
 // Task is the minimum typed view of the contract Task schema.
 type Task struct {
 	ID              string    `json:"id"`
@@ -50,6 +64,11 @@ type Task struct {
 	Revision        int64     `json:"revision"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+
+	// BaseBranch is the Issue declaration. EffectiveBaseBranch is the target
+	// the daemon has validated and bound to the task.
+	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
+	EffectiveBaseBranch TaskBranch `json:"effective_base_branch,omitempty"`
 
 	// Required-by-contract fields the bridge needs for routing/summaries.
 	DependsOn []string `json:"depends_on"`

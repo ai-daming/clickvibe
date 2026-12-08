@@ -141,8 +141,12 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 		}
 	}
 	auth := summaryAuthority{messageID: last.MessageID}
+	expectedPrefix := ""
+	if req.explicitBranch {
+		expectedPrefix = targetBranchScopePrefix(req.BaseBranch)
+	}
 	repeat := s.repeatSummaryDecision(ctx, in, req, rows, batch)
-	if in.DuplicateIssueKey == "" && directCreate(last.Text) &&
+	if expectedPrefix == "" && in.DuplicateIssueKey == "" && directCreate(last.Text) &&
 		((userCount == 1 && len(batch) == 1) || (repeat && userCount == len(batch))) {
 		return auth
 	}
@@ -200,6 +204,9 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 			continue
 		}
 		if row.Role != RoleAssistant || row.Intent != wantIntent {
+			break
+		}
+		if expectedPrefix != "" && !strings.HasPrefix(row.Text, expectedPrefix) {
 			break
 		}
 		through, ok := strings.CutPrefix(row.MessageID, "assistant:")

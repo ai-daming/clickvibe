@@ -267,6 +267,10 @@ func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Mes
 		return err
 	}
 
+	_, selectsBranch, _ := parseTargetBranch(msg.Text)
+	selectsBranch = selectsBranch && msg.SenderOpenID == in.RequesterOpenID &&
+		(msg.Kind == "text" || msg.Kind == "") && !msg.MentionsOthers
+
 	ok, err := s.be.AddMessage(ctx, store.Message{
 		IntakeID:     in.ID,
 		MessageID:    msg.MessageID,
@@ -277,7 +281,8 @@ func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Mes
 		// SentAt carries the sender-side Feishu CreateTime (zero when
 		// missing or malformed, persisting as unknown); the store bounds it
 		// against the local admission time on both write and read.
-		SentAt: msg.CreatedAt,
+		SentAt:                msg.CreatedAt,
+		TargetBranchSelection: selectsBranch,
 	})
 	if err != nil {
 		return fmt.Errorf("intake: add message: %w", err)

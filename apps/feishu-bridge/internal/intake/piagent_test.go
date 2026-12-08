@@ -1255,15 +1255,41 @@ func TestGitAuthArgsAndEnv(t *testing.T) {
 
 func TestValidateBranch(t *testing.T) {
 	requireGit(t)
-	for _, ok := range []string{"main", "v2", "feature/x-1"} {
-		if err := validateBranch(ok); err != nil {
+	for _, ok := range []string{"main", "v2", "feature/x-1", "release-2.1", "@dash-not-shorthand"} {
+		if err := validateBranch(t.Context(), ok); err != nil {
 			t.Errorf("branch %q rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "-x", "../x", "a b", "a..b", "HEAD~1"} {
-		if err := validateBranch(bad); err == nil {
+	// Full refs and Git shorthand are rejected outright, on top of the
+	// classic invalid shapes.
+	for _, bad := range []string{"", "-x", "../x", "a b", "a..b", "HEAD~1",
+		"refs/heads/main", "refs/heads/a/b", "REFS/heads/x", "refs/x",
+		"HEAD", "@", "@{-1}", "@{u}", "foo@{1}"} {
+		if err := validateBranch(t.Context(), bad); err == nil {
 			t.Errorf("branch %q accepted", bad)
 		}
+	}
+}
+
+// TestValidateBranchErrorsNeverEchoRawName keeps the raw, possibly
+// untrusted branch string out of every validation failure; a canceled
+// context surfaces the timeout category instead.
+func TestValidateBranchErrorsNeverEchoRawName(t *testing.T) {
+	requireGit(t)
+	for _, bad := range []string{"refs/heads/secret-branch", "../escape", "HEAD~1", "a..b"} {
+		err := validateBranch(t.Context(), bad)
+		if err == nil {
+			t.Fatalf("branch %q accepted", bad)
+		}
+		if strings.Contains(err.Error(), bad) {
+			t.Errorf("validation error echoes raw name %q: %v", bad, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validateBranch(ctx, "main"); err == nil ||
+		!strings.Contains(err.Error(), "branch validation timed out") {
+		t.Fatalf("canceled context must fail as timeout, got %v", err)
 	}
 }
 
