@@ -62,6 +62,15 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return err
 	}
 	if pr.BaseSHA == "" || (pr.BaseSHA != frozen && repo.GitMergeQueue == nil) {
+		// A non-Draft mismatch can mean the target moved during the PR read.
+		if pr.BaseSHA != "" && !pr.IsDraft {
+			if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen); err != nil {
+				if errors.Is(err, baseDriftHandled) {
+					return nil
+				}
+				return err
+			}
+		}
 		return reviewBaseMismatch(pr, frozen)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {

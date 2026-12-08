@@ -1407,13 +1407,131 @@ func TestIssue375ReviewEntryBoundary(t *testing.T) {
 type finalFetchFailureWorktrees struct {
 	WorktreeManager
 	failure error
+	fetches int
 }
 
 func (w *finalFetchFailureWorktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	w.fetches++
 	if w.failure != nil {
 		return "", w.failure
 	}
 	return w.WorktreeManager.FetchBase(ctx, repo, ws)
+}
+
+type reviewEntrySnapshotHost struct {
+	*strictPRHost
+	read func(context.Context, config.Repo, int) (merge.PullRequest, error)
+}
+
+func (h reviewEntrySnapshotHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.read(ctx, repo, number)
+}
+
+func TestIssue375ReviewEntrySnapshotMismatch(t *testing.T) {
+	const secret = "ghp_issue375EntryFixtureSecret"
+	cause := errors.New("connection reset during review entry base fetch")
+	fetchErr := fmt.Errorf("%w\r\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+	for _, tc := range []struct {
+		name                     string
+		advance, draft, missing  bool
+		mismatch, conflict, fail bool
+		wantFetches              int
+	}{
+		{name: "fresh snapshot after target advances", advance: true, wantFetches: 2},
+		{name: "Git still matches frozen base", mismatch: true, wantFetches: 2},
+		{name: "Git refresh fails", mismatch: true, fail: true, wantFetches: 2},
+		{name: "Draft mismatch", advance: true, draft: true, wantFetches: 1},
+		{name: "missing base", advance: true, missing: true, wantFetches: 1},
+		{name: "real conflict on frozen base", conflict: true, wantFetches: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			frozen := f.originBase()
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+				task.CIRepairRounds = 1
+			})
+			task := f.claimQueued()
+			before := task
+			worktrees := &finalFetchFailureWorktrees{WorktreeManager: f.engine.Worktrees}
+			f.engine.Worktrees = worktrees
+			var observed merge.PullRequest
+			prReads := 0
+			f.engine.GitHub = reviewEntrySnapshotHost{strictPRHost: f.host,
+				read: func(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+					prReads++
+					if number != before.PRNumber || prReads != 1 || worktrees.fetches != 1 {
+						t.Fatalf("PR #%d read %d after %d base checks", number, prReads, worktrees.fetches)
+					}
+					if tc.advance {
+						f.host.advanceOriginDirect("entry-pr-read")
+					}
+					pr, err := f.host.GetPR(ctx, repo, number)
+					pr.IsDraft, pr.Conflicting = tc.draft, tc.conflict
+					if tc.mismatch {
+						pr.BaseSHA = head
+					}
+					if tc.missing {
+						pr.BaseSHA = ""
+					}
+					if tc.fail {
+						worktrees.failure = fetchErr
+					}
+					observed = pr
+					return pr, err
+				},
+			}
+
+			err := f.engine.review(f.ctx, &task, f.repo)
+			writes := f.host.published + f.host.bodyEdits + f.host.mergeCalls + f.host.issueCloseCalls + len(f.host.deletedBranches)
+			t.Logf("base checks=%d PR reads=%d Issue reads=%d branch reads=%d host writes=%d Reviewer calls=%d",
+				worktrees.fetches, prReads, f.host.issueReads, f.host.branchReads, writes, f.reviews)
+			if worktrees.fetches != tc.wantFetches || prReads != 1 || f.host.issueReads != 0 ||
+				f.host.branchReads != 0 || f.host.finds != 0 || f.host.commitReads != 0 || writes != 0 || f.reviews != 0 {
+				t.Fatalf("unexpected review-entry calls, want %d base checks, one PR read and zero other host calls or reviewers", tc.wantFetches)
+			}
+
+			switch {
+			case tc.advance && !tc.draft && !tc.missing:
+				if err != nil || observed.BaseSHA != f.originBase() || observed.BaseSHA == frozen {
+					t.Fatalf("review returned %v using PR base %s, frozen %s", err, observed.BaseSHA, frozen)
+				}
+				f.requireBoundaryDrift(before, frozen, store.Running)
+				t.Logf("Lead base_branch_stale=1 frozen=%s latest=%s review rounds=%d drift rounds=%d (+1)",
+					frozen, observed.BaseSHA, task.ReviewRounds, task.BaseDriftRounds)
+				return
+			case tc.fail:
+				if !errors.Is(err, cause) || !errors.Is(err, merge.ErrFetchBase) || !strings.Contains(err.Error(), cause.Error()) ||
+					strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300 {
+					t.Fatalf("recheck lost bounded and redacted cause: %v", err)
+				}
+				t.Logf("recheck diagnostic retained original cause, length=%d", len(err.Error()))
+			case tc.conflict:
+				if err == nil || err.Error() != "the PR is no longer eligible for review or merge" {
+					t.Fatalf("real conflict returned %v", err)
+				}
+			default:
+				want := reviewBaseMismatch(observed, frozen)
+				if !errors.Is(err, merge.ErrStaleReview) || err.Error() != want.Error() {
+					t.Fatalf("review returned %v, want %v", err, want)
+				}
+			}
+			current, readErr := f.db.Task(f.ctx, before.ID)
+			if readErr != nil || current.Revision != before.Revision || current.State != store.Reviewing ||
+				current.ReviewRounds != before.ReviewRounds || current.BaseDriftRounds != before.BaseDriftRounds ||
+				current.ReviewedBaseSHA != frozen || current.CIRepairRounds != before.CIRepairRounds || current.PendingEffect != "" {
+				t.Fatalf("rejected review changed task=%+v (%v)", current, readErr)
+			}
+			mail, readErr := f.db.PendingActorMessages(f.ctx, before.ID, store.LeadActorID(before.ID))
+			if readErr != nil || len(mail) != 0 {
+				t.Fatalf("rejected review enqueued Lead mail: %+v (%v)", mail, readErr)
+			}
+			t.Log("Lead messages=0 and task revision unchanged")
+		})
+	}
 }
 
 func TestIssue375ReviewEntryFinalFetchFailure(t *testing.T) {
