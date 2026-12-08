@@ -211,6 +211,7 @@ export interface TaskSnapshot {
   lead_session_id?: string
   pending_effect?: string
   reviewed_base_sha?: string
+  effective_base_branch?: string
   review_report?: string
 }
 
@@ -218,6 +219,52 @@ export interface TaskSnapshot {
 export interface ApprovalPaths {
   paths: string[]
   total: number
+}
+
+export interface ReviewBinding {
+  pr_number: number
+  candidate_sha: string
+  base_sha: string
+  base_branch: string
+  issue_digest: string
+}
+
+export interface ReviewRequirement {
+  kind: string
+  name: string
+  command?: string
+  complete: boolean
+  deficit?: string
+}
+
+export interface ReviewVerification extends ReviewBinding {
+  requirements: ReviewRequirement[] | null
+}
+
+export interface ReviewTakeover extends ReviewVerification {
+  run_id: number
+  reason: string
+}
+
+export type ReviewVerdict = 'pass' | 'changes_requested' | 'insufficient_evidence'
+
+export interface ManualReviewEvidence {
+  name: string
+  candidate_sha: string
+  command: string
+  result: string
+  evidence_url: string
+}
+
+export interface HumanReview extends ReviewVerification {
+  attention_id: number
+  revision: number
+  submitter_id: number
+  verdict: ReviewVerdict
+  requested_verdict?: ReviewVerdict
+  accepted: boolean
+  summary?: string
+  manual_evidence: ManualReviewEvidence[] | null
 }
 
 /** `store.Attention` JSON projection. */
@@ -235,6 +282,8 @@ export interface TaskAttention {
   response_text?: string
   /** Optional evidence validated separately from the approval snapshot. */
   protected_paths?: unknown
+  review_takeover?: ReviewTakeover
+  review_verification?: ReviewVerification
 }
 
 /**
@@ -275,6 +324,8 @@ export interface TaskRun {
 }
 
 export interface TaskDetailData extends TaskSnapshot {
+  human_review?: HumanReview
+  review_verification_pending?: boolean
   runs: TaskRun[]
   attention: TaskAttention | null
 }
@@ -317,15 +368,21 @@ export function activeRunCount(runs: readonly TaskRun[]): number {
 }
 
 /** Project a full task detail payload onto the control-policy snapshot. */
-export function toControlSnapshot(detail: {
-  id: string
-  state: string
-  revision: number
-  pending_effect?: string
-  reviewed_sha?: string
-  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
-  runs: readonly TaskRun[]
-}): ControlSnapshot {
+export function toControlSnapshot(
+  detail: {
+    id: string
+    state: string
+    revision: number
+    pending_effect?: string
+    reviewed_sha?: string
+    attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status' | 'review_takeover'> | null
+    runs: readonly TaskRun[]
+    pr_number?: number
+    reviewed_base_sha?: string
+    effective_base_branch?: string
+  },
+  reviewAdmin = false,
+): ControlSnapshot {
   return {
     task: {
       id: detail.id,
@@ -333,8 +390,12 @@ export function toControlSnapshot(detail: {
       revision: detail.revision,
       pending_effect: detail.pending_effect ?? '',
       reviewed_sha: detail.reviewed_sha ?? '',
+      pr_number: detail.pr_number ?? 0,
+      reviewed_base_sha: detail.reviewed_base_sha ?? '',
+      effective_base_branch: detail.effective_base_branch ?? '',
     },
     attention: detail.attention,
+    reviewAdmin,
     activeRuns: activeRunCount(detail.runs),
   }
 }
@@ -343,10 +404,24 @@ export function toControlSnapshot(detail: {
 // Control policy (mirrors hitl.Apply's action switch)
 // ---------------------------------------------------------------------------
 
-export type TaskActionId = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
+export type TaskActionId =
+  | 'reply'
+  | 'steer'
+  | 'approve_merge'
+  | 'resume'
+  | 'resolve_unmerged'
+  | 'cancel'
+  | 'review_takeover'
 
 /** Wire endpoint segment: reply/steer are direct, everything else /actions/. */
-export type ActionEndpoint = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
+export type ActionEndpoint =
+  | 'reply'
+  | 'steer'
+  | 'approve_merge'
+  | 'resume'
+  | 'resolve_unmerged'
+  | 'cancel'
+  | 'review_takeover'
 
 export interface PlannedAction {
   id: TaskActionId
@@ -364,9 +439,20 @@ export interface PlannedAction {
 
 /** The snapshot slice the control policy reads. */
 export interface ControlSnapshot {
-  task: Pick<TaskSnapshot, 'id' | 'state' | 'revision' | 'pending_effect' | 'reviewed_sha'>
+  task: Pick<
+    TaskSnapshot,
+    | 'id'
+    | 'state'
+    | 'revision'
+    | 'pending_effect'
+    | 'reviewed_sha'
+    | 'pr_number'
+    | 'reviewed_base_sha'
+    | 'effective_base_branch'
+  >
+  reviewAdmin?: boolean
   /** Live open attention wire fields: the plan checks owner, status, kind, revision. */
-  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
+  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status' | 'review_takeover'> | null
   /** Runs with status starting/running (`tx.ActiveRuns` semantics). */
   activeRuns: number
 }
@@ -379,7 +465,7 @@ const NOT_LIVE = 'The recorded attention is no longer open for this task; refres
  * embeds only the open attention, so a stale snapshot can carry a resolved
  * or foreign row that the daemon would refuse to resolve again.
  */
-type AttentionKind = 'needs_input' | 'ready_to_merge' | 'reconcile_required'
+type AttentionKind = 'review_takeover' | 'needs_input' | 'ready_to_merge' | 'reconcile_required'
 
 function liveAttentionFor(snapshot: ControlSnapshot, kind: AttentionKind): boolean {
   const attention = snapshot.attention
@@ -410,8 +496,27 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
 
   switch (task.state as TaskState) {
     case 'needs_input': {
-      const bound = liveAttentionFor(snapshot, 'needs_input')
+      const takeover = liveAttentionFor(snapshot, 'review_takeover')
+      const bound = takeover || liveAttentionFor(snapshot, 'needs_input')
       const reason = bound ? null : attentionReason(snapshot)
+      const review = snapshot.attention?.review_takeover
+      const canReview =
+        takeover &&
+        snapshot.reviewAdmin &&
+        review &&
+        Number.isSafeInteger(review.pr_number) &&
+        review.pr_number > 0 &&
+        review.candidate_sha &&
+        review.base_sha &&
+        review.base_branch &&
+        review.issue_digest &&
+        task.pr_number === review.pr_number &&
+        task.revision === snapshot.attention?.revision &&
+        task.reviewed_base_sha === review.base_sha &&
+        !task.reviewed_sha &&
+        !task.pending_effect &&
+        noActiveRuns &&
+        (!task.effective_base_branch || task.effective_base_branch === review.base_branch)
       return [
         {
           id: 'reply',
@@ -433,6 +538,20 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           enabled: reason === null,
           disabledReason: reason,
         },
+        ...(canReview
+          ? [
+              {
+                id: 'review_takeover' as const,
+                endpoint: 'review_takeover' as const,
+                label: '提交独立审查结论',
+                hint: '',
+                requiresText: true,
+                binding: true,
+                enabled: true,
+                disabledReason: null,
+              },
+            ]
+          : []),
       ]
     }
     case 'ready_to_merge': {
@@ -570,6 +689,32 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
   }
 }
 
+export function httpsReviewLink(value: string | undefined): string | undefined {
+  if (!value) return undefined
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href
+  } catch {
+    return undefined
+  }
+}
+
+export interface ReviewDraft {
+  verdict: ReviewVerdict
+  summary: string
+  links: Record<string, string>
+}
+
+const initialReviewDraft: ReviewDraft = { verdict: 'insufficient_evidence', summary: '', links: {} }
+
+export function readReviewDraft(raw: string): ReviewDraft {
+  try {
+    return raw ? (JSON.parse(raw) as ReviewDraft) : initialReviewDraft
+  } catch {
+    return initialReviewDraft
+  }
+}
+
 /**
  * Client-side text validation mirroring the daemon's Interpret/trim rules so
  * invalid submissions never reach the wire.
@@ -579,6 +724,25 @@ export function validateActionText(
   raw: string,
 ): { ok: true; value: string } | { ok: false; reason: string } {
   const value = raw.trim()
+  if (plan.id === 'review_takeover') {
+    const { verdict, summary, links } = readReviewDraft(value)
+    if (!['pass', 'changes_requested', 'insufficient_evidence'].includes(verdict)) {
+      return { ok: false, reason: '请选择审查结论' }
+    }
+    if (new TextEncoder().encode(summary).length > 2048) {
+      return { ok: false, reason: '结论说明不能超过 2048 字节' }
+    }
+    const urls = Object.values(links)
+      .map((link) => link.trim())
+      .filter(Boolean)
+    if (
+      urls.length > 32 ||
+      urls.some((url) => !httpsReviewLink(url) || /[\r\n\0]/.test(url) || new TextEncoder().encode(url).length > 2048)
+    ) {
+      return { ok: false, reason: '请提供有效的 HTTPS 证据链接（最多 32 条）' }
+    }
+    return { ok: true, value }
+  }
   if (plan.requiresText) {
     return value !== '' ? { ok: true, value } : { ok: false, reason: 'Enter a non-empty message' }
   }
@@ -608,6 +772,20 @@ export function buildActionRequest(
   if (plan.id === 'reply' || plan.id === 'steer') {
     // Reply carries text first; steer sends the task revision as a hint.
     body = { ...body, ...(plan.id === 'reply' ? { text } : { text, revision: snapshot.task.revision }) }
+  }
+  const review = snapshot.attention?.review_takeover
+  if (plan.id === 'review_takeover' && review) {
+    const { verdict, summary, links } = readReviewDraft(text)
+    const { pr_number, candidate_sha, base_sha, base_branch, issue_digest } = review
+    const manual_evidence = (review.requirements ?? []).flatMap(({ kind, name, command }, index) => {
+      const evidence_url = links[index]?.trim()
+      return kind === 'manual' && command && evidence_url
+        ? [{ name, candidate_sha, command, result: 'pass', evidence_url }]
+        : []
+    })
+    body = { ...body, pr_number, candidate_sha, base_sha, base_branch, issue_digest, verdict }
+    if (summary.trim()) body.summary = summary.trim()
+    if (manual_evidence.length) body.manual_evidence = manual_evidence
   }
   return { endpoint: plan.endpoint, body: JSON.stringify(body) }
 }

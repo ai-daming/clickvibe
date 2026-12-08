@@ -26,6 +26,7 @@ import {
   installMaintenanceFailure,
   REPO as MAINTENANCE_REPO,
 } from './maintenance-fixture.mjs'
+import { createReviewTakeoverFixture } from './review-takeover-fixture.mjs'
 import {
   ATTENTION_ID,
   createTaskFixture,
@@ -315,7 +316,7 @@ function startEventStream(req, res) {
   const client = { res, nextId: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, keepAlive: null }
   // One unrelated initial frame: the app must not refresh anything for it.
   writeSseFrame(client, 'task.updated', { task_id: OTHER_TASK_ID })
-  if (mode === 'shell' || mode === 'maintenance') {
+  if (mode === 'shell' || mode === 'maintenance' || reviewTakeover) {
     res.end()
     return
   }
@@ -363,7 +364,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
         protectedTaskDetail(protectedRevision, { paths: paths.slice(0, previewSize), total: paths.length }),
       )
     } else if (taskId !== TASK_ID) notFound(res, 'task not found')
-    else sendJSON(res, 200, fixture.taskDetail())
+    else sendJSON(res, 200, reviewTakeover?.detail(fixture.taskDetail()) ?? fixture.taskDetail())
     return
   }
   if (rest === '/actors') {
@@ -403,7 +404,9 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     res.end(reply.body)
     return
   }
-  const writeMatch = /^\/(actions\/)?(reply|steer|approve_merge|resume|resolve_unmerged|cancel)$/.exec(rest)
+  const writeMatch = /^\/(actions\/)?(reply|steer|approve_merge|resume|resolve_unmerged|cancel|review_takeover)$/.exec(
+    rest,
+  )
   if (writeMatch) {
     if (req.method !== 'POST') {
       sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'POST only' } })
@@ -444,6 +447,15 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     const action = writeMatch[2]
+    if (action === 'review_takeover') {
+      if (!reviewTakeover) {
+        notFound(res, 'fixture action not found')
+        return
+      }
+      const [status, error] = reviewTakeover.submit(parsed, idempotencyKey, mode === 'review-takeover-stale')
+      sendJSON(res, status, error ?? { task: reviewTakeover.detail(fixture.taskDetail()) })
+      return
+    }
     if (action === 'reply') {
       const text = typeof parsed.text === 'string' ? parsed.text : ''
       if (text === '') {
@@ -499,7 +511,7 @@ function serveFile(res, filePath, cacheable) {
     res.end('not found')
     return
   }
-  if ((mode === 'shell' || mode === 'maintenance') && filePath === CONSOLE_INDEX) {
+  if ((mode === 'shell' || mode === 'maintenance' || reviewTakeover) && filePath === CONSOLE_INDEX) {
     const charset = '<meta charset="UTF-8" />'
     const index = data.toString('utf8')
     if (!index.includes(charset)) {
@@ -536,6 +548,7 @@ function serveConsole(res, pathname) {
 }
 
 const mode = process.argv[2]
+const reviewTakeover = mode?.startsWith('review-takeover') ? createReviewTakeoverFixture() : null
 const auth = createAuthFixture({ blank: mode === 'auth', sendJSON })
 const handleM2 = mode === 'm2' ? createM2Fixture(NODE_INFO, auth.metadata, sendJSON) : null
 
