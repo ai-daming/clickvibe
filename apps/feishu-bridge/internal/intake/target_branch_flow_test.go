@@ -423,18 +423,26 @@ func TestCodexSnapshotFailureNotice(t *testing.T) {
 
 const codexProviderRetry401 = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}},"message":"Reconnecting... 1/5","additionalDetails":"PRIVATE-fixture-never-report"}}}`
 
+// Terminal failed turn/completed emitted by the pinned CLI (codex-cli
+// 0.174.0) when the model provider answers HTTP 5xx: codexErrorInfo carries
+// the internalServerError enum variant, while message and additionalDetails
+// hold provider-controlled text that must never reach Feishu.
+const codexProviderServerFailedTurn = `{"method":"turn/completed","params":{"threadId":"thread","turnId":"turn","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":"internalServerError","message":"POST https://user:` + codexSecretFixture + `@provider.example.invalid/v1/responses returned 503 server-details-fixture","additionalDetails":"` + codexSecretFixture + ` server-body-fixture"}}}}`
+
 func TestCodexProviderAuthPersistsFeishuNotice(t *testing.T) {
 	for _, tt := range []struct {
-		name, phase string
-		summary     bool
+		name, phase, events, cause, advice, action, cardPhase string
+		summary                                               bool
 	}{
-		{"clarification", "需求澄清", false},
-		{"authorized summary", "建单摘要", true},
+		{"clarification", "需求澄清", codexProviderRetry401, "HTTP 401", "请联系管理员检查 Codex 服务密钥", "恢复后，请重新发送需求。", "", false},
+		{"authorized summary", "建单摘要", codexProviderRetry401, "HTTP 401", "请联系管理员检查 Codex 服务密钥", "需求提出人原样重发刚才的确认消息", summaryProviderAuthRetryPhase, true},
+		{"server clarification", "需求澄清", codexProviderServerFailedTurn, "Codex model provider server error (HTTP 500-599)", "", "恢复后，请重新发送需求。", "", false},
+		{"server authorized summary", "建单摘要", codexProviderServerFailedTurn, "Codex model provider server error (HTTP 500-599)", "", "需求提出人原样重发刚才的确认消息", summaryProviderServerRetryPhase, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newPromotionEnv(t)
 			e.svc.opts.Debounce = 0
-			agent, dir := newFakeCodex(t, "provider-events", codexProviderRetry401)
+			agent, dir := newFakeCodex(t, "provider-events", tt.events)
 			codexTestRepo(t, agent, dir)
 			ctx := t.Context()
 			submitBranchTestTurn(t, e, "m1", "/base-branch v2\n修复登录跳转", attRequester, "text")
@@ -460,13 +468,18 @@ func TestCodexProviderAuthPersistsFeishuNotice(t *testing.T) {
 			if err := json.Unmarshal(item.Payload, &payload); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(payload.Text, tt.phase) || !strings.Contains(payload.Text, "HTTP 401") ||
-				!strings.Contains(payload.Text, "请联系管理员检查 Codex 服务密钥") ||
-				strings.Contains(payload.Text, codexSecretFixture) || strings.ContainsAny(payload.Text, "\r\n") {
+			if !strings.Contains(payload.Text, tt.phase) || !strings.Contains(payload.Text, tt.cause) ||
+				(tt.advice != "" && !strings.Contains(payload.Text, tt.advice)) ||
+				(tt.advice == "" && strings.Contains(payload.Text, "服务密钥")) ||
+				!strings.Contains(payload.Text, tt.action) ||
+				strings.Contains(payload.Text, codexSecretFixture) ||
+				strings.Contains(payload.Text, "provider.example.invalid") ||
+				strings.Contains(payload.Text, "server-details-fixture") ||
+				strings.Contains(payload.Text, "server-body-fixture") ||
+				strings.ContainsAny(payload.Text, "\r\n") {
 				t.Fatalf("unexpected persisted Feishu notice: %q", payload.Text)
 			}
-			if tt.summary && (!strings.Contains(payload.Text, "需求提出人原样重发刚才的确认消息") ||
-				payload.IntakeCard == nil || payload.IntakeCard.Phase != summaryProviderAuthRetryPhase) {
+			if tt.summary && (payload.IntakeCard == nil || payload.IntakeCard.Phase != tt.cardPhase) {
 				t.Fatalf("summary did not preserve the exact requester recovery path: %s", item.Payload)
 			}
 			// Reprocessing the persisted failure must not run the agent again.
@@ -474,7 +487,7 @@ func TestCodexProviderAuthPersistsFeishuNotice(t *testing.T) {
 			e.svc.processIntake(ctx, e.intake)
 			fresh, err := e.db.IntakeByID(ctx, e.intake.ID)
 			if err != nil || fresh.State != StateCollecting || e.gh.attempts != 0 || len(e.gh.cfgDirs) != 0 {
-				t.Fatalf("auth failure reached GitHub or promotion: state=%+v err=%v GitHub=%v creates=%d",
+				t.Fatalf("provider failure reached GitHub or promotion: state=%+v err=%v GitHub=%v creates=%d",
 					fresh, err, e.gh.cfgDirs, e.gh.attempts)
 			}
 		})

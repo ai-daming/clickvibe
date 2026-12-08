@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	summaryTimeoutPhase           = "intake-summary-timeout"
-	summarySnapshotRetryPhase     = "intake-summary-snapshot-retry"
-	summaryProviderAuthRetryPhase = "intake-summary-provider-auth-retry"
-	summaryFailureIntent          = "intake-summary-failure"
-	summaryFailurePrefix          = "summary-failure:"
-	documentedScopeConfirmation   = "按刚才说的范围建 issue"
+	summaryTimeoutPhase             = "intake-summary-timeout"
+	summarySnapshotRetryPhase       = "intake-summary-snapshot-retry"
+	summaryProviderAuthRetryPhase   = "intake-summary-provider-auth-retry"
+	summaryProviderServerRetryPhase = "intake-summary-provider-server-retry"
+	summaryFailureIntent            = "intake-summary-failure"
+	summaryFailurePrefix            = "summary-failure:"
+	documentedScopeConfirmation     = "按刚才说的范围建 issue"
 )
 
 // scopeConfirmation matches the canonical and documented whole replies only.
@@ -93,7 +94,7 @@ func (s *Service) deliverSummaryFailure(ctx context.Context, in *store.Intake, t
 }
 
 // A retry only carries forward the preceding exact decision after a
-// recorded pre-write timeout, snapshot failure, or provider auth failure. All pending user messages
+// recorded pre-write timeout, snapshot failure, or provider failure. All pending user messages
 // must be copies of that decision.
 // The initial direct request may have files. A repeat cannot introduce any.
 func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, req Request, rows, batch []store.Message) bool {
@@ -133,7 +134,8 @@ func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, re
 		}
 	}
 	phase, _ := s.summaryFailureCardPhase(ctx, in, batch[len(batch)-2].MessageID)
-	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase
+	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase ||
+		phase == summaryProviderAuthRetryPhase || phase == summaryProviderServerRetryPhase
 }
 
 func (s *Service) summaryFailureCardPhase(ctx context.Context, in store.Intake, through string) (string, error) {

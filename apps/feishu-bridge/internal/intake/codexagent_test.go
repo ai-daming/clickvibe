@@ -401,7 +401,7 @@ func TestCodexFailures(t *testing.T) {
 
 func TestCodexProviderAuthProtocol(t *testing.T) {
 	failed := `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}},"message":"PRIVATE-fixture-never-report"}}}}`
-	genericFailure := `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":500}},"message":"unexpected status 401 Unauthorized: PRIVATE-fixture-never-report"}}}}`
+	genericFailure := `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":404}},"message":"unexpected status 401 Unauthorized: PRIVATE-fixture-never-report"}}}}`
 	for _, tc := range []struct {
 		name, events string
 		auth         bool
@@ -432,6 +432,76 @@ func TestCodexProviderAuthProtocol(t *testing.T) {
 	}
 }
 
+// Sanitized Codex 0.174.0 wire shapes for the provider 5xx category. The
+// terminal failure carries no reliable numeric status; the transient retry
+// notification and provider-controlled message text must never classify.
+const codexProviderRetryStream404 = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":404}}},"message":"Reconnecting... 1/5"}}`
+
+const codexProviderRetryTerminalUnit = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":false,"error":{"codexErrorInfo":"internalServerError"},"message":"PRIVATE-fixture-never-report"}}`
+
+func codexProviderFailedTurn(info string) string {
+	return `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":` + info + `}}}}`
+}
+
+func TestCodexProviderServerErrorProtocol(t *testing.T) {
+	const (
+		retryStream500 = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":500}}},"message":"Reconnecting... 1/5"}}`
+		done           = `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","phase":"final_answer","text":"done"}}}` + "\n" +
+			`{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}`
+		serverFailure = "codex clarification: Codex model provider server error (HTTP 500-599)"
+		turnFailed    = "codex clarification: CLI turn failed"
+	)
+	for _, tc := range []struct {
+		name, events, want string
+		status             int // expected codexProviderServerFailure status, -1 when unclassified
+		out                string
+	}{
+		{"baseline terminal unit", strings.Join([]string{codexProviderRetryStream404, codexProviderRetryTerminalUnit, codexProviderFailedTurn(`"internalServerError"`)}, "\n"), serverFailure, 0, ""},
+		{"terminal unit alone", codexProviderFailedTurn(`"internalServerError"`), serverFailure, 0, ""},
+		{"numeric stream disconnect", codexProviderFailedTurn(`{"responseStreamDisconnected":{"httpStatusCode":503}}`), "codex clarification: Codex model provider server error (HTTP 503)", 503, ""},
+		{"numeric connection failed", codexProviderFailedTurn(`{"httpConnectionFailed":{"httpStatusCode":500}}`), "codex clarification: Codex model provider server error (HTTP 500)", 500, ""},
+		{"numeric upper bound", codexProviderFailedTurn(`{"responseStreamDisconnected":{"httpStatusCode":599}}`), "codex clarification: Codex model provider server error (HTTP 599)", 599, ""},
+		{"null status", codexProviderFailedTurn(`{"responseStreamDisconnected":{"httpStatusCode":null}}`), turnFailed, -1, ""},
+		{"below range", codexProviderFailedTurn(`{"httpConnectionFailed":{"httpStatusCode":499}}`), turnFailed, -1, ""},
+		{"above range", codexProviderFailedTurn(`{"responseStreamDisconnected":{"httpStatusCode":600}}`), turnFailed, -1, ""},
+		{"string status", codexProviderFailedTurn(`{"httpConnectionFailed":{"httpStatusCode":"500"}}`), turnFailed, -1, ""},
+		{"malformed status", codexProviderFailedTurn(`{"responseStreamDisconnected":{"httpStatusCode":500.0}}`), turnFailed, -1, ""},
+		{"untrusted variant", codexProviderFailedTurn(`{"otherProviderCode":{"httpStatusCode":500}}`), turnFailed, -1, ""},
+		{"free-text fake code", codexProviderFailedTurn(`{"responseStreamDisconnected":"HTTP/1.1 500 PRIVATE-fixture-never-report"}`), turnFailed, -1, ""},
+		{"free-text message and body", strings.Replace(codexProviderFailedTurn(`"other"`), `"codexErrorInfo"`, `"message":"unexpected status 500","additionalDetails":"PRIVATE-fixture-never-report","codexErrorInfo"`, 1), turnFailed, -1, ""},
+		{"nonterminal unit followed by unrelated failure", strings.Replace(codexProviderRetryTerminalUnit, `"willRetry":false`, `"willRetry":true`, 1) + "\n" + codexProviderFailedTurn(`"other"`), turnFailed, -1, ""},
+		{"mixed variants", codexProviderFailedTurn(`{"internalServerError":null,"responseStreamDisconnected":{"httpStatusCode":500}}`), turnFailed, -1, ""},
+		{"success after transient", retryStream500 + "\n" + done, "", -1, "done"},
+		{"unrelated failure after transient", retryStream500 + "\n" + codexProviderFailedTurn(`{"httpConnectionFailed":{"httpStatusCode":404}}`), turnFailed, -1, ""},
+		{"wrong thread", strings.Replace(codexProviderFailedTurn(`"internalServerError"`), `"threadId":"thread"`, `"threadId":"other"`, 1), "codex clarification: invalid CLI turn event", -1, ""},
+		{"wrong turn", strings.Replace(codexProviderFailedTurn(`"internalServerError"`), `"id":"turn"`, `"id":"other"`, 1), turnFailed, -1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, _ := newFakeCodex(t, "provider-events", tc.events)
+			out, err := agent.invoke(t.Context(), "clarification", t.TempDir(), nil, func(*codexScope) []codexInput {
+				return []codexInput{{Type: "text", Text: "fixture"}}
+			})
+			var failure *codexProviderServerFailure
+			classified := err != nil && errors.As(err, &failure)
+			if classified != (tc.status >= 0) || (classified && failure.status != tc.status) {
+				t.Fatalf("unexpected provider server classification: bytes=%d err=%v", len(out), err)
+			}
+			if tc.want == "" {
+				if err != nil || string(out) != tc.out {
+					t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
+				}
+				return
+			}
+			if len(out) != 0 || err == nil || err.Error() != tc.want || errors.Is(err, errCodexProviderAuth) {
+				t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
+			}
+		})
+	}
+}
+
+// Opt in to exercising the installed CLI against loopback provider failures:
+// the auth 401 regression and the Codex 0.174.0 baseline where a provider
+// 500 surfaces as the structured internalServerError terminal unit.
 func TestCodexRealCLIProviderAuth(t *testing.T) {
 	bin := os.Getenv("CLICKVIBE_TEST_CODEX_BIN")
 	if bin == "" {
@@ -443,43 +513,71 @@ func TestCodexRealCLIProviderAuth(t *testing.T) {
 	}
 	t.Setenv("OPENAI_API_KEY", "offline-only")
 	t.Setenv("CODEX_API_KEY", "")
-	var posts, upgrades, other atomic.Int32
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/responses" {
-			if r.URL.Path == "/responses" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-				upgrades.Add(1)
-			} else {
-				other.Add(1)
-			}
-			http.NotFound(w, r)
-			return
-		}
-		posts.Add(1)
-		if r.Header.Get("Authorization") != "Bearer offline-only" {
-			t.Error("expected the fixture service key")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		fmt.Fprint(w, `{"error":{"message":"PRIVATE-fixture-never-report","type":"invalid_request_error","code":"invalid_api_key"}}`)
-	}))
-	defer provider.Close()
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+		auth             bool
+	}{
+		{
+			name: "auth 401", status: http.StatusUnauthorized, auth: true,
+			body: `{"error":{"message":"PRIVATE-fixture-never-report","type":"invalid_request_error","code":"invalid_api_key"}}`,
+			want: "codex clarification: Codex model provider authentication failed (HTTP 401)",
+		},
+		{
+			name: "server 500", status: http.StatusInternalServerError,
+			body: `{"error":{"message":"PRIVATE-fixture-never-report","type":"server_error","code":"server_error"}}`,
+			want: "codex clarification: Codex model provider server error (HTTP 500-599)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, upgrades, other atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+					if r.URL.Path == "/responses" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+						upgrades.Add(1)
+					} else {
+						other.Add(1)
+					}
+					http.NotFound(w, r)
+					return
+				}
+				posts.Add(1)
+				if r.Header.Get("Authorization") != "Bearer offline-only" {
+					t.Error("expected the fixture service key")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer provider.Close()
 
-	wrapper := filepath.Join(t.TempDir(), "codex-loopback")
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
-		shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex("openai_base_url="+jsonString(provider.URL)) + "\n"
-	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	agent := NewCodexAgent(PiOptions{Model: "gpt-5.4", Timeout: 25 * time.Second}, "")
-	agent.bin = wrapper
-	out, err := agent.invoke(t.Context(), "clarification", t.TempDir(), nil, func(*codexScope) []codexInput {
-		return []codexInput{{Type: "text", Text: "provider auth fixture"}}
-	})
-	t.Logf("loopback Responses POSTs=%d, Responses WebSocket upgrade attempts=%d, other requests=%d",
-		posts.Load(), upgrades.Load(), other.Load())
-	if posts.Load() != 1 || len(out) != 0 || !errors.Is(err, errCodexProviderAuth) ||
-		err.Error() != "codex clarification: Codex model provider authentication failed (HTTP 401)" {
-		t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
+			wrapper := filepath.Join(t.TempDir(), "codex-loopback")
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
+				shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex("openai_base_url="+jsonString(provider.URL)) + "\n"
+			if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			agent := NewCodexAgent(PiOptions{Model: "gpt-5.4", Timeout: 60 * time.Second}, "")
+			agent.bin = wrapper
+			out, err := agent.invoke(t.Context(), "clarification", t.TempDir(), nil, func(*codexScope) []codexInput {
+				return []codexInput{{Type: "text", Text: "provider auth fixture"}}
+			})
+			t.Logf("loopback Responses POSTs=%d, Responses WebSocket upgrade attempts=%d, other requests=%d",
+				posts.Load(), upgrades.Load(), other.Load())
+			// The Bridge stops the CLI at the first structured 401.
+			if posts.Load() < 1 || (tc.auth && posts.Load() != 1) {
+				t.Fatalf("unexpected provider traffic: POSTs=%d", posts.Load())
+			}
+			var failure *codexProviderServerFailure
+			classified := err != nil && errors.As(err, &failure)
+			if len(out) != 0 || err == nil || err.Error() != tc.want ||
+				errors.Is(err, errCodexProviderAuth) != tc.auth || classified == tc.auth {
+				t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
+			}
+			if classified && (failure.status != 0 && (failure.status < 500 || failure.status > 599)) {
+				t.Fatalf("server failure carried a non-5xx status: %d", failure.status)
+			}
+		})
 	}
 }
 

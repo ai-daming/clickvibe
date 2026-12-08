@@ -143,6 +143,18 @@ const codexProviderAuthCause = "Codex model provider authentication failed (HTTP
 
 var errCodexProviderAuth = errors.New(codexProviderAuthCause)
 
+// codexProviderServerFailure marks the Codex model provider 5xx category.
+// A zero status represents the pinned CLI's terminal category without an
+// upstream numeric status.
+type codexProviderServerFailure struct{ status int }
+
+func (e *codexProviderServerFailure) Error() string {
+	if e.status >= 500 && e.status <= 599 {
+		return fmt.Sprintf("Codex model provider server error (HTTP %d)", e.status)
+	}
+	return "Codex model provider server error (HTTP 500-599)"
+}
+
 type codexSnapshotFailure struct {
 	phase      string
 	cause      string
@@ -604,30 +616,29 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		out: bufio.NewScanner(outR),
 	}
 	wire.out.Buffer(make([]byte, 4096), codexEventLimit+1)
-	out, cause := wire.turn(scope, a.model, phase != "dedupe", inputs, report)
+	out, turnErr := wire.turn(scope, a.model, phase != "dedupe", inputs, report)
 	if err := contextFailure(); err != nil {
 		return nil, err
 	}
-	if cause == codexProviderAuthCause {
-		return nil, fmt.Errorf("codex %s: %w", phase, errCodexProviderAuth)
+	if turnErr == nil {
+		return out, nil
 	}
-	if cause == "CLI event stream ended" {
-		select {
-		case err := <-exited:
-			exited = nil
-			if err != nil {
-				cause = codexExitCause("CLI exited unsuccessfully", err)
-			}
-		case <-ctx.Done():
-			return nil, contextFailure()
-		case <-time.After(time.Second):
-			cause = "CLI event stream closed before completion"
+	if turnErr.Error() != "CLI event stream ended" {
+		return nil, fmt.Errorf("codex %s: %w", phase, turnErr)
+	}
+	cause := turnErr.Error()
+	select {
+	case err := <-exited:
+		exited = nil
+		if err != nil {
+			cause = codexExitCause("CLI exited unsuccessfully", err)
 		}
+	case <-ctx.Done():
+		return nil, contextFailure()
+	case <-time.After(time.Second):
+		cause = "CLI event stream closed before completion"
 	}
-	if cause != "" {
-		return nil, codexFailure(phase, cause)
-	}
-	return out, nil
+	return nil, codexFailure(phase, cause)
 }
 
 func codexExitCause(cause string, err error) string {
@@ -707,22 +718,22 @@ func (w *codexWire) request(id int, method string, params any, result any) strin
 	}
 }
 
-func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []codexInput, report func(agentProgress)) ([]byte, string) {
+func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []codexInput, report func(agentProgress)) ([]byte, error) {
 	var initialized struct{ CodexHome string }
 	if cause := w.request(1, "initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "clickvibe-feishu-intake", "version": "1"},
 		"capabilities": map[string]bool{"experimentalApi": true},
 	}, &initialized); cause != "" {
-		return nil, cause
+		return nil, errors.New(cause)
 	}
 	if initialized.CodexHome != filepath.Join(scope.private, "home") {
-		return nil, "CLI did not confirm its private home"
+		return nil, errors.New("CLI did not confirm its private home")
 	}
 	if w.in.Encode(map[string]any{"method": "initialized"}) != nil {
-		return nil, "CLI event stream ended"
+		return nil, errors.New("CLI event stream ended")
 	}
 	if cause := w.verifyPolicy(scope.repo.Name()); cause != "" {
-		return nil, cause
+		return nil, errors.New(cause)
 	}
 	params := map[string]any{
 		"cwd": scope.repo.Name(), "ephemeral": true, "approvalPolicy": "never", "permissions": "intake",
@@ -749,22 +760,22 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 		InstructionSources []string
 	}
 	if cause := w.request(2, "thread/start", params, &thread); cause != "" {
-		return nil, cause
+		return nil, errors.New(cause)
 	}
 	if thread.Thread.ID == "" || thread.Cwd != scope.repo.Name() || thread.ApprovalPolicy != "never" || thread.ActivePermissionProfile.ID != "intake" ||
 		thread.ActivePermissionProfile.Extends != "" || thread.Sandbox.Type != "readOnly" ||
 		thread.Sandbox.NetworkAccess == nil || *thread.Sandbox.NetworkAccess || len(thread.InstructionSources) != 0 {
-		return nil, "CLI did not confirm the read-only policy"
+		return nil, errors.New("CLI did not confirm the read-only policy")
 	}
 	if report != nil {
 		report(progressAnalyzing)
 	}
 	var start struct{ Turn struct{ ID string } }
 	if cause := w.request(3, "turn/start", map[string]any{"threadId": thread.Thread.ID, "input": input}, &start); cause != "" {
-		return nil, cause
+		return nil, errors.New(cause)
 	}
 	if start.Turn.ID == "" {
-		return nil, "CLI omitted the turn identity"
+		return nil, errors.New("CLI omitted the turn identity")
 	}
 	return w.finish(scope, thread.Thread.ID, start.Turn.ID, tools, report)
 }
@@ -831,35 +842,52 @@ func codexToolSpec(name, description string) map[string]any {
 	}
 }
 
-func codexProviderAuthFailed(turnError json.RawMessage) bool {
-	// These are the status-bearing variants emitted by the pinned CLI
-	// for this provider failure. Message and additionalDetails can contain
-	// provider-controlled body text.
+func codexProviderFailure(turnError json.RawMessage, terminal bool) error {
+	// The pinned CLI reports exhausted provider 5xx responses as the
+	// terminal internalServerError variant without an upstream status.
+	// Message and additionalDetails may contain provider-controlled text.
 	var failure struct {
-		Info map[string]json.RawMessage `json:"codexErrorInfo"`
+		Info json.RawMessage `json:"codexErrorInfo"`
 	}
-	if json.Unmarshal(turnError, &failure) != nil || len(failure.Info) != 1 {
-		return false
+	if json.Unmarshal(turnError, &failure) != nil {
+		return nil
+	}
+	if terminal {
+		var category string
+		if json.Unmarshal(failure.Info, &category) == nil && category == "internalServerError" {
+			return &codexProviderServerFailure{}
+		}
+	}
+	var variants map[string]json.RawMessage
+	if json.Unmarshal(failure.Info, &variants) != nil || len(variants) != 1 {
+		return nil
 	}
 	for _, variant := range []string{"responseStreamDisconnected", "httpConnectionFailed"} {
 		var detail struct{ HTTPStatusCode int }
-		if json.Unmarshal(failure.Info[variant], &detail) == nil && detail.HTTPStatusCode == 401 {
-			return true
+		if json.Unmarshal(variants[variant], &detail) != nil {
+			continue
+		}
+		status := detail.HTTPStatusCode
+		switch {
+		case status == 401:
+			return errCodexProviderAuth
+		case terminal && status >= 500 && status <= 599:
+			return &codexProviderServerFailure{status: status}
 		}
 	}
-	return false
+	return nil
 }
 
-func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress)) ([]byte, string) {
+func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress)) ([]byte, error) {
 	var output string
 	calls := 0
 	for {
 		frame, cause := w.read()
 		if cause != "" {
-			return nil, cause
+			return nil, errors.New(cause)
 		}
 		if len(frame.ID) != 0 && frame.Method != "item/tool/call" {
-			return nil, "unexpected CLI server request"
+			return nil, errors.New("unexpected CLI server request")
 		}
 		switch frame.Method {
 		case "error":
@@ -867,15 +895,15 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 				ThreadID, TurnID string
 				Error            json.RawMessage
 			}
-			if json.Unmarshal(frame.Params, &event) == nil && event.ThreadID == threadID && event.TurnID == turnID &&
-				codexProviderAuthFailed(event.Error) {
-				// The CLI can schedule a reconnect after a structured 401.
-				// Return immediately so invoke shuts down the subprocess.
-				return nil, codexProviderAuthCause
+			if json.Unmarshal(frame.Params, &event) == nil && event.ThreadID == threadID && event.TurnID == turnID {
+				// A structured 401 stops the CLI before it reconnects.
+				if err := codexProviderFailure(event.Error, false); err != nil {
+					return nil, err
+				}
 			}
 		case "item/tool/call":
 			if !tools || len(frame.ID) == 0 || calls >= 64 {
-				return nil, "unexpected CLI tool request or tool budget exhausted"
+				return nil, errors.New("unexpected CLI tool request or tool budget exhausted")
 			}
 			var call struct {
 				ThreadID, TurnID, Tool string
@@ -884,7 +912,7 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 			}
 			if json.Unmarshal(frame.Params, &call) != nil || call.ThreadID != threadID || call.TurnID != turnID || call.Namespace != nil ||
 				(call.Tool != "read" && call.Tool != "ls") {
-				return nil, "invalid CLI tool request"
+				return nil, errors.New("invalid CLI tool request")
 			}
 			calls++
 			if report != nil {
@@ -895,7 +923,7 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 				"id":     frame.ID,
 				"result": map[string]any{"success": ok, "contentItems": []map[string]string{{"type": "inputText", "text": result}}},
 			}) != nil {
-				return nil, "CLI event stream ended"
+				return nil, errors.New("CLI event stream ended")
 			}
 		case "item/completed", "turn/completed":
 			var event struct {
@@ -907,23 +935,25 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 				}
 			}
 			if json.Unmarshal(frame.Params, &event) != nil || event.ThreadID != threadID {
-				return nil, "invalid CLI turn event"
+				return nil, errors.New("invalid CLI turn event")
 			}
 			if frame.Method == "turn/completed" {
-				if event.Turn.ID == turnID && event.Turn.Status == "failed" && codexProviderAuthFailed(event.Turn.Error) {
-					return nil, codexProviderAuthCause
+				if event.Turn.ID == turnID && event.Turn.Status == "failed" {
+					if err := codexProviderFailure(event.Turn.Error, true); err != nil {
+						return nil, err
+					}
 				}
 				if event.Turn.ID != turnID || event.Turn.Status != "completed" {
-					return nil, "CLI turn failed"
+					return nil, errors.New("CLI turn failed")
 				}
-				return []byte(output), ""
+				return []byte(output), nil
 			}
 			if event.TurnID != turnID {
-				return nil, "invalid CLI turn identity"
+				return nil, errors.New("invalid CLI turn identity")
 			}
 			if event.Item.Type == "agentMessage" && (event.Item.Phase == "" || event.Item.Phase == "final_answer") {
 				if len(event.Item.Text) > codexOutputLimit {
-					return nil, "model result exceeded limit"
+					return nil, errors.New("model result exceeded limit")
 				}
 				output = event.Item.Text
 				if report != nil {

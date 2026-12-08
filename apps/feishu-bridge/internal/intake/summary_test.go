@@ -19,6 +19,7 @@ func TestCodexTerminalSummaryAfterClarificationRetry(t *testing.T) {
 		err                          error
 	}{
 		{"provider", summaryProviderAuthRetryPhase, "HTTP 401", "检查 Codex 服务密钥", errCodexProviderAuth},
+		{"server", summaryProviderServerRetryPhase, "HTTP 500", "", &codexProviderServerFailure{status: 500}},
 		{"snapshot", summarySnapshotRetryPhase, "407", "检查代理认证", &codexSnapshotFailure{
 			phase: "snapshot", cause: "proxy authentication failed (407)", proxyAuth: true,
 		}},
@@ -67,6 +68,7 @@ func TestCodexTerminalSummaryAfterClarificationRetry(t *testing.T) {
 					p.IntakeCard.Phase != tc.phase || !p.IntakeCard.Finished || p.IntakeCard.Anchor != anchor ||
 					!strings.Contains(p.Text, "建单摘要") || !strings.Contains(p.Text, tc.cause) ||
 					!strings.Contains(p.Text, tc.guidance) || !strings.Contains(p.Text, "需求提出人原样重发刚才的确认消息") ||
+					(tc.guidance == "" && strings.Contains(p.Text, "服务密钥")) ||
 					strings.ContainsAny(p.Text, "\r\n") || strings.Contains(p.Text, "点点会重试") {
 					t.Errorf("round 2 terminal notice: %s, %v", final.Payload, err)
 				}
@@ -229,69 +231,78 @@ func (a *summaryFailureAgent) Intake(_ context.Context, req Request) (Result, er
 }
 
 func TestCodexProviderAuthPreflightAndDedupeNotices(t *testing.T) {
-	for _, name := range []string{"preflight delivery pending", "preflight authorized summary", "dedupe"} {
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			fs, gh := newFakeStore(), &fakeGH{}
-			be := &failedSummaryNoticeStore{fakeStore: fs}
-			agent := &summaryFailureAgent{err: errCodexProviderAuth}
-			s, _, _ := newTestService(t, be, agent, gh)
-			in := pfSeedIntake(t, fs, "provider-auth")
-			decision, phase, guidance := confirmIssueText, "需求澄清", "等待预检结果通知送达"
-			var dedupeCalls int
-			wantPhase, wantReads := phaseDiscussion, 0
-			if name != "dedupe" {
-				pfAddUser(t, fs, in.ID, "original", in.RequesterOpenID, "请支持导出", true)
-				pfAddMarker(t, fs, in.ID, "original", "已核对：支持 UTF-8 导出")
-			}
-			switch name {
-			case "preflight authorized summary":
-				pfSeedDeliveredNotice(t, fs, in.ID, "original")
-				pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, "还要支持 GBK 编码的导出", false)
-				s.recordScopeReply(ctx, &in, "还要支持 GBK 编码的导出。请回复确认建单。", "scope", scopeIntent)
-				deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
-				phase, guidance, wantPhase = "建单摘要", "差异", phaseSummary
-			case "dedupe":
-				phase, guidance, wantPhase, wantReads = "相似 Issue 核对", "范围", phaseSummary, 1
-				decision = "请新建 Issue：修复导出按钮坏了"
-				agent.err = nil
-				agent.res = Result{Intent: IntentComplete, DecisionMessageID: "decision",
-					DecisionSenderOpenID: in.RequesterOpenID, Draft: pfValidDraft("修复导出按钮")}
-				agent.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
-					dedupeCalls++
-					return DedupeResult{}, errCodexProviderAuth
+	for _, pf := range []struct {
+		name, status, keyAdvice string
+		err                     error
+	}{
+		{"auth", "HTTP 401", "请联系管理员检查 Codex 服务密钥", errCodexProviderAuth},
+		{"server500", "HTTP 500", "", &codexProviderServerFailure{status: 500}},
+	} {
+		for _, name := range []string{"preflight delivery pending", "preflight authorized summary", "dedupe"} {
+			t.Run(pf.name+"/"+name, func(t *testing.T) {
+				ctx := t.Context()
+				fs, gh := newFakeStore(), &fakeGH{}
+				be := &failedSummaryNoticeStore{fakeStore: fs}
+				agent := &summaryFailureAgent{err: pf.err}
+				s, _, _ := newTestService(t, be, agent, gh)
+				in := pfSeedIntake(t, fs, "provider-"+pf.name)
+				decision, phase, guidance := confirmIssueText, "需求澄清", "等待预检结果通知送达"
+				var dedupeCalls int
+				wantPhase, wantReads := phaseDiscussion, 0
+				if name != "dedupe" {
+					pfAddUser(t, fs, in.ID, "original", in.RequesterOpenID, "请支持导出", true)
+					pfAddMarker(t, fs, in.ID, "original", "已核对：支持 UTF-8 导出")
 				}
-				gh.issues = []IssueRef{{Number: 1, Title: "导出"}}
-				be.failOnce = true
-			}
-			pfAddUser(t, fs, in.ID, "decision", in.RequesterOpenID, decision, false)
-			s.processIntake(ctx, in)
-			if name == "dedupe" {
-				if _, err := fs.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, "decision")); !errors.Is(err, store.ErrNotFound) {
-					t.Fatalf("expected injected notice enqueue failure: %v", err)
+				switch name {
+				case "preflight authorized summary":
+					pfSeedDeliveredNotice(t, fs, in.ID, "original")
+					pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, "还要支持 GBK 编码的导出", false)
+					s.recordScopeReply(ctx, &in, "还要支持 GBK 编码的导出。请回复确认建单。", "scope", scopeIntent)
+					deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
+					phase, guidance, wantPhase = "建单摘要", "差异", phaseSummary
+				case "dedupe":
+					phase, guidance, wantPhase, wantReads = "相似 Issue 核对", "范围", phaseSummary, 1
+					decision = "请新建 Issue：修复导出按钮坏了"
+					agent.err = nil
+					agent.res = Result{Intent: IntentComplete, DecisionMessageID: "decision",
+						DecisionSenderOpenID: in.RequesterOpenID, Draft: pfValidDraft("修复导出按钮")}
+					agent.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
+						dedupeCalls++
+						return DedupeResult{}, pf.err
+					}
+					gh.issues = []IssueRef{{Number: 1, Title: "导出"}}
+					be.failOnce = true
 				}
-			}
-			s, _, _ = newTestService(t, be, agent, gh)
-			s.processIntake(ctx, in)
-			notices := fs.noticeTexts()
-			if len(notices) == 0 {
-				t.Fatal("missing persisted auth notice")
-			}
-			notice := notices[len(notices)-1]
-			if !strings.Contains(notice, phase) || !strings.Contains(notice, guidance) ||
-				!strings.Contains(notice, "请联系管理员检查 Codex 服务密钥") ||
-				!strings.Contains(notice, "HTTP 401") || strings.Contains(notice, "点点会重试") ||
-				(name == "preflight delivery pending" && strings.Contains(notice, confirmIssueText)) {
-				t.Fatalf("unexpected persisted guidance: %q", notice)
-			}
-			fresh, err := fs.IntakeByID(ctx, in.ID)
-			if err != nil || fresh.State != StateCollecting || fresh.DuplicateIssueKey != "" ||
-				agent.callCount() != 1 || agent.calls[0].phase != wantPhase ||
-				len(gh.cfgDirs) != wantReads || gh.createCount() != 0 || dedupeCalls != wantReads {
-				t.Fatalf("unexpected replay or promotion: state=%+v err=%v turns=%+v dedupe=%d GitHub=%v creates=%d",
-					fresh, err, agent.calls, dedupeCalls, gh.cfgDirs, gh.createCount())
-			}
-		})
+				pfAddUser(t, fs, in.ID, "decision", in.RequesterOpenID, decision, false)
+				s.processIntake(ctx, in)
+				if name == "dedupe" {
+					if _, err := fs.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, "decision")); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("expected injected notice enqueue failure: %v", err)
+					}
+				}
+				s, _, _ = newTestService(t, be, agent, gh)
+				s.processIntake(ctx, in)
+				notices := fs.noticeTexts()
+				if len(notices) == 0 {
+					t.Fatal("missing persisted provider notice")
+				}
+				notice := notices[len(notices)-1]
+				if !strings.Contains(notice, phase) || !strings.Contains(notice, guidance) ||
+					!strings.Contains(notice, pf.keyAdvice) || !strings.Contains(notice, pf.status) ||
+					(pf.keyAdvice == "" && strings.Contains(notice, "服务密钥")) ||
+					strings.Contains(notice, "点点会重试") ||
+					(name == "preflight delivery pending" && strings.Contains(notice, confirmIssueText)) {
+					t.Fatalf("unexpected persisted guidance: %q", notice)
+				}
+				fresh, err := fs.IntakeByID(ctx, in.ID)
+				if err != nil || fresh.State != StateCollecting || fresh.DuplicateIssueKey != "" ||
+					agent.callCount() != 1 || agent.calls[0].phase != wantPhase ||
+					len(gh.cfgDirs) != wantReads || gh.createCount() != 0 || dedupeCalls != wantReads {
+					t.Fatalf("unexpected replay or promotion: state=%+v err=%v turns=%+v dedupe=%d GitHub=%v creates=%d",
+						fresh, err, agent.calls, dedupeCalls, gh.cfgDirs, gh.createCount())
+				}
+			})
+		}
 	}
 }
 

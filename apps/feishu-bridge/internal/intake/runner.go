@@ -399,7 +399,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.deferFailure(in.ID)
 			return
 		}
-		if phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase {
+		if phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase ||
+			phase == summaryProviderServerRetryPhase {
 			return
 		}
 	}
@@ -442,8 +443,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
 		}
-		if errors.Is(aerr, errCodexProviderAuth) {
-			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, codexProviderAuthCause, codexProviderAuthGuidance)
+		if providerCause, guidance, retryPhase := codexProviderRecovery(aerr); providerCause != "" {
+			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, providerCause, guidance)
 			switch {
 			case pendingPreflight && noticeState != preflightNoticeProven:
 				s.noticeAndAdvance(ctx, &in, failure+"请先等待预检结果通知送达。", last.MessageID)
@@ -452,7 +453,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 				if scopeConfirmation(last.Text) {
 					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
 				}
-				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, summaryProviderAuthRetryPhase, round, retryTimeline)
+				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, retryPhase, round, retryTimeline)
 			case req.phase == phaseSummary:
 				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+summaryScopeRecovery(pendingPreflight))
 			case pendingPreflight:
@@ -745,6 +746,17 @@ func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, throug
 
 const codexProviderAuthGuidance = "请联系管理员检查 Codex 服务密钥。"
 
+func codexProviderRecovery(err error) (cause, guidance, retryPhase string) {
+	if errors.Is(err, errCodexProviderAuth) {
+		return codexProviderAuthCause, codexProviderAuthGuidance, summaryProviderAuthRetryPhase
+	}
+	var serverErr *codexProviderServerFailure
+	if errors.As(err, &serverErr) {
+		return serverErr.Error(), "", summaryProviderServerRetryPhase
+	}
+	return "", "", ""
+}
+
 func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string, pendingPreflight bool) {
 	if in.DuplicateIssueKey == "" {
 		issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
@@ -763,10 +775,10 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				Candidates: issues,
 			})
 			if derr != nil {
-				if errors.Is(derr, errCodexProviderAuth) {
-					slog.Warn("intake dedupe failed", "intake", in.ID, "phase", "相似 Issue 核对", "error", codexProviderAuthCause)
-					s.recordSummaryFailure(ctx, in, through, "相似 Issue 核对未完成（"+codexProviderAuthCause+"）。"+
-						codexProviderAuthGuidance+summaryScopeRecovery(pendingPreflight))
+				if cause, guidance, _ := codexProviderRecovery(derr); cause != "" {
+					slog.Warn("intake dedupe failed", "intake", in.ID, "phase", "相似 Issue 核对", "error", cause)
+					s.recordSummaryFailure(ctx, in, through, "相似 Issue 核对未完成（"+cause+"）。"+
+						guidance+summaryScopeRecovery(pendingPreflight))
 					return
 				}
 				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成（"+ghDiagnostic(derr.Error())+"），点点会重试。")
