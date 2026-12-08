@@ -343,24 +343,42 @@ func TestCheckFailureAfterVerboseOutput(t *testing.T) {
 	// actionable failure, a generic FAIL marker and trailing chatter. The
 	// actionable cause must survive into the check error even when it is
 	// buried under a wall of success output.
-	script := fmt.Sprintf(`
+	prologue := fmt.Sprintf(`
 i=0
 while [ "$i" -lt %d ]; do
 	printf 'ok build %%06d\n' "$i"
 	printf 'ok test %%06d\n' "$i" >&2
 	i=$((i+1))
 done
+`, checkOutputLimit/16+100)
+	script := prologue + `
 echo "error: link failed: unresolved symbol mergequeue.Check" >&2
 echo "--- FAIL: unknown"
 echo "teardown: coverage data written"
 exit 3
-`, checkOutputLimit/16+100)
+`
 	err = mq.Check(t.Context(), cand, script)
 	if !errors.Is(err, ErrCheckFailed) {
 		t.Fatalf("failing check after verbose output: got %v, want ErrCheckFailed", err)
 	}
 	if msg := err.Error(); !strings.Contains(msg, "link failed") {
 		t.Fatalf("diagnostic must keep the actionable cause after verbose output, got %q", msg)
+	}
+
+	err = mq.Check(t.Context(), cand, prologue+`
+printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
+printf 'FAIL\texample.test/pkg\t0.010s\n'
+exit 1
+`)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("wrong failure kind: %v", err)
+	}
+	if !strings.Contains(failure.tail, "TestExample") || !strings.Contains(failure.tail, "got 0, want 1") {
+		t.Fatal("captured tail lost the failing case or its assertion")
+	}
+	if !strings.Contains(failure.summary, "got 0, want 1") {
+		t.Fatalf("summary lost the assertion: %q", failure.summary)
 	}
 }
 

@@ -15,10 +15,26 @@ import (
 )
 
 func TestNativeQueueCheckDiagnostic(t *testing.T) {
-	const failure = "error: unresolved integration dependency"
+	const failedCase = "TestExample"
+	const assertion = "got 0, want 1"
 	const secret = "fixture-sensitive-value"
-	for _, mode := range []string{"mailbox", "exhausted", "disk failure", "missing file"} {
-		t.Run(mode, func(t *testing.T) {
+	hasFailureDetail := func(text string) bool {
+		return strings.Contains(text, failedCase) || strings.Contains(text, assertion)
+	}
+	for _, tc := range []struct {
+		name       string
+		exhausted  bool
+		failWrite  bool
+		removeFile bool
+	}{
+		{name: "mailbox"},
+		{name: "mailbox write failure", failWrite: true},
+		{name: "mailbox missing file", removeFile: true},
+		{name: "exhausted", exhausted: true},
+		{name: "exhausted write failure", exhausted: true, failWrite: true},
+		{name: "exhausted missing file", exhausted: true, removeFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CHECK_PASSWORD", secret)
 			f := newQueueFixture(t, "auto-if-green")
 			f.repo.MaxCIRepairRounds = 1
@@ -57,7 +73,7 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 			var err error
 			task, err = f.db.UpdateTask(f.ctx, task.ID, store.Merging, func(current *store.Task) error {
 				current.ReviewedSHA, current.ApprovedSHA, current.ReviewedBaseSHA = head, head, base
-				if mode == "exhausted" {
+				if tc.exhausted {
 					current.CIRepairRounds = f.repo.MaxCIRepairRounds
 				}
 				return nil
@@ -68,6 +84,7 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 			f.repo.GitMergeQueue.Remote = source
 			f.repo.GitMergeQueue.ParallelChecks = 1
 			f.repo.GitMergeQueue.CheckCommand = `
+printf '%s\n' 'check prologue begins'
 i=0
 while [ "$i" -lt 2500 ]; do
 	printf 'ok dependency %s\n' "$i"
@@ -75,10 +92,10 @@ while [ "$i" -lt 2500 ]; do
 done
 if test -e speculative.txt; then printf 'error: speculative batch only\n'; exit 9; fi
 printf 'Authorization: Bearer %s\n' "$CHECK_PASSWORD"
-printf 'error: unresolved integration dependency\n' >&2
-printf '%s\n' 'FAIL' 'teardown complete'
+printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
+printf 'FAIL\texample.test/pkg\t0.010s\n'
 exit 3`
-			if mode == "disk failure" {
+			if tc.failWrite {
 				// A file in place of a directory fails even as root.
 				if err := os.WriteFile(logs, nil, 0600); err != nil {
 					t.Fatal(err)
@@ -109,20 +126,23 @@ exit 3`
 			}
 			row, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID)
 			if err != nil || row.State != store.MergeRepair || row.Head != req.Head ||
-				!strings.Contains(row.Reason, failure) || strings.Contains(row.Reason, secret) ||
+				!hasFailureDetail(row.Reason) || strings.Contains(row.Reason, secret) ||
 				strings.ContainsAny(row.Reason, "\r\n") {
 				t.Fatalf("unexpected repair row: %+v, %v", row, err)
 			}
 			path := runlog.MergeCheckDiagnosticPath(logs, task.ID, row.DiagnosticID)
-			if mode == "disk failure" {
+			if tc.failWrite {
 				if path != "" || row.DiagnosticID != "" {
 					t.Fatalf("unusable diagnostic persisted: %+v", row)
 				}
 			} else {
 				output, err := os.ReadFile(path)
+				log := string(output)
 				if err != nil || len(output) > runlog.MergeCheckDiagnosticLimit ||
-					!strings.Contains(string(output), failure) || !strings.Contains(string(output), "[REDACTED]") ||
-					strings.Contains(string(output), secret) || strings.Contains(string(output), "speculative batch only") {
+					!strings.Contains(log, failedCase) || !strings.Contains(log, assertion) ||
+					!strings.Contains(log, "[REDACTED]") ||
+					strings.Contains(log, secret) || strings.Contains(log, "speculative batch only") ||
+					strings.Contains(log, "check prologue begins") {
 					t.Fatalf("unexpected check log: %d bytes, %v", len(output), err)
 				}
 				files, err := os.ReadDir(filepath.Dir(path))
@@ -130,7 +150,7 @@ exit 3`
 					t.Fatalf("speculative batch allocated a file: %v, %v", files, err)
 				}
 			}
-			if mode == "missing file" {
+			if tc.removeFile {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
@@ -142,11 +162,15 @@ exit 3`
 			if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "exhausted" {
+			if tc.exhausted {
 				attention, err := f.db.OpenAttention(f.ctx, task.ID)
-				if err != nil || task.State != store.NeedsInput || !strings.Contains(attention.Prompt, failure) ||
-					!strings.Contains(attention.Prompt, path) || strings.Contains(attention.Prompt, secret) {
+				if err != nil || task.State != store.NeedsInput || !hasFailureDetail(attention.Prompt) ||
+					strings.Contains(attention.Prompt, secret) {
 					t.Fatalf("unexpected exhausted repair Attention: %+v, %v", attention, err)
+				}
+				if (path == "" && strings.Contains(attention.Prompt, "检查日志：")) ||
+					(path != "" && !strings.Contains(attention.Prompt, path)) {
+					t.Fatalf("wrong optional Attention diagnostic: %q, want path %q", attention.Prompt, path)
 				}
 				return
 			}
@@ -165,7 +189,7 @@ exit 3`
 				if err := json.Unmarshal(msgs[0].Payload, &event); err != nil {
 					return err
 				}
-				if !strings.Contains(event.Summary, failure) || strings.Contains(event.Summary, secret) ||
+				if !hasFailureDetail(event.Summary) || strings.Contains(event.Summary, secret) ||
 					event.Lane != req.Lane || event.Ref != req.Ref || event.Head != req.Head {
 					t.Fatalf("wrong repair event: %+v", event)
 				}

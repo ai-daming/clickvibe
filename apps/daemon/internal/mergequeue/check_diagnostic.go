@@ -192,11 +192,23 @@ func (r checkRedactor) redactValues(raw string) string {
 
 var explicitFailure = regexp.MustCompile(`(?i)\b(?:error|fatal|panic|exception)\s*:|\b(?:undefined reference|permission denied|command not found)\b`)
 var failureWord = regexp.MustCompile(`(?i)\b(?:fail(?:ed|ure)?|error|fatal|panic|exception|assertion)\b`)
+
+// Plain complementary assertion pairs such as "got 0, want 1" or
+// "expected 5, actual 3" (either word order).
+var assertionDetail = regexp.MustCompile(`(?i)\bgot\b.*\bwant\b|\bwant\b.*\bgot\b|\bexpected\b.*\bactual\b|\bactual\b.*\bexpected\b`)
+
+// Aggregate status lines (a timed per-package FAIL or a bare "tests failed")
+// name the failing suite without saying which case or why.
+var aggregateStatus = regexp.MustCompile(`(?i)^(?:tests?\s+failed|fail\s+\S+\s+[0-9]+(?:\.[0-9]+)?s)$`)
 var genericFailure = regexp.MustCompile(`(?i)^[\s-]*(?:fail(?:ed|ure)?|error)[\s:!.\-]*(?:unknown)?$`)
 
+// checkFailureSummary scans the tail in reverse so the latest evidence wins
+// within each tier: explicit strong errors return immediately, then failure
+// words and assertion pairs, then aggregate status lines ahead of ordinary
+// text in the fallback.
 func checkFailureSummary(tail string) string {
 	lines := strings.Split(tail, "\n")
-	var fallback, failure string
+	var fallback, aggregate, failure string
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.Join(strings.Fields(lines[i]), " ")
 		if line == "" || genericFailure.MatchString(line) {
@@ -205,7 +217,13 @@ func checkFailureSummary(tail string) string {
 		if explicitFailure.MatchString(line) {
 			return boundCheckSummary(line)
 		}
-		if failure == "" && failureWord.MatchString(line) {
+		if aggregateStatus.MatchString(line) {
+			if aggregate == "" {
+				aggregate = line
+			}
+			continue
+		}
+		if failure == "" && (failureWord.MatchString(line) || assertionDetail.MatchString(line)) {
 			failure = line
 		}
 		if fallback == "" {
@@ -214,6 +232,9 @@ func checkFailureSummary(tail string) string {
 	}
 	if failure != "" {
 		return boundCheckSummary(failure)
+	}
+	if aggregate != "" {
+		return boundCheckSummary(aggregate)
 	}
 	return boundCheckSummary(fallback)
 }

@@ -104,3 +104,31 @@ func TestCheckSummaryBoundsMultibyteLine(t *testing.T) {
 		t.Fatalf("unexpected long-line summary %q", summary)
 	}
 }
+
+func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
+	const aggregate = "FAIL example.test/pkg 0.010s"
+	const caseMarker = "--- FAIL: TestExample (0.00s)"
+	const assertion = "got 0, want 1"
+	const strong = "error: missing dependency"
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		{"case before aggregate", []string{caseMarker, aggregate}, caseMarker},
+		{"plain assertion before chatter", []string{assertion, aggregate, "teardown complete"}, assertion},
+		{"plain assertion before status", []string{assertion, "tests failed"}, assertion},
+		{"latest detail", []string{caseMarker, assertion, aggregate}, assertion},
+		{"latest case", []string{assertion, caseMarker, aggregate}, caseMarker},
+		{"strong error first", []string{strong, caseMarker, assertion, aggregate}, strong},
+		{"latest strong error", []string{"fatal: earlier error", strong, aggregate}, strong},
+		{"aggregate fallback", []string{"ok dependency", "FAIL other.test/pkg 0.020s", aggregate, "teardown complete"}, aggregate},
+		{"plain fallback", []string{"starting check", "dependency is missing"}, "dependency is missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkFailureSummary(strings.Join(tc.lines, "\n")); got != tc.want {
+				t.Fatalf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
