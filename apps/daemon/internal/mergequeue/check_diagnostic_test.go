@@ -1,0 +1,106 @@
+package mergequeue
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"unicode"
+	"unicode/utf8"
+)
+
+func TestCheckOutputWritesAndClippedCredentials(t *testing.T) {
+	const failure = "error: unresolved dependency"
+	var tail checkOutput
+	write := func(s string) {
+		t.Helper()
+		if n, err := tail.Write([]byte(s)); n != len(s) || err != nil {
+			t.Fatalf("Write returned %d/%d, %v", n, len(s), err)
+		}
+	}
+	write("old message\n")
+	write("Authorization: Bearer " + strings.Repeat("sensitive-fragment", checkOutputLimit))
+	if got := tail.completeLines(); got != "" {
+		t.Fatal("retained a credential fragment from an oversized line")
+	}
+	write("\n" + failure + "\n")
+	if got := tail.completeLines(); got != failure+"\n" {
+		t.Fatalf("tail lacks the full last line: %q", got)
+	}
+
+	tail = checkOutput{}
+	write("-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("AAAAAAAAAAAAAAAAAAAA\n", checkOutputLimit) +
+		"BBBBBBBBBBBBBBBBBBBB\n-----END PRIVATE KEY-----\n" + failure)
+	if got := strings.TrimSpace(tail.completeLines()); got != failure {
+		t.Fatalf("clipped private key leaked or tail was lost: len=%d", len(got))
+	}
+}
+
+func TestCheckFailureSanitizesAndBoundsDiagnostic(t *testing.T) {
+	t.Setenv("BUILD_PASSWORD", "known-environment-value")
+	t.Setenv("GIT_CONFIG_VALUE_0", "Authorization: Bearer known-header-value")
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev",
+		remote: "https://remote-user:remote%3Apassword@fixture.test/path?api_key=remote-query-value",
+	}
+	command := `
+	i=0
+	while [ "$i" -lt 1200 ]; do
+		printf 'Bearer x\n'
+		i=$((i+1))
+	done
+	printf 'Authorization: Bea\000rer custom-bearer-value\n'
+	printf 'https://other-user:other-password@fixture.test/path\n'
+	printf 'SCRIPT_SECRET=whole secret with spaces\n'
+	printf 'SCALAR_PASS\000WORD=control-obscured-value\n'
+	printf 'known-environ\033[31mment-value\033[0m\n'
+	printf 'from env: %s\n' "$BUILD_PASSWORD"
+	printf 'known-header-value remote-user remote:password remote%3Apassword remote-query-value\n'
+	printf 'error: assertion failed \033\000\r still useful\n'
+	printf 'FAIL\nteardown complete\n'
+	exit 18`
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("wrong error classification: %v", err)
+	}
+	for _, secret := range []string{"custom-bearer-value", "other-user", "other-password", "whole secret",
+		"with spaces", "control-obscured-value", "known-environment-value", "known-header-value", "remote-user", "remote:password",
+		"remote%3Apassword", "remote-query-value"} {
+		if strings.Contains(failure.tail, secret) || strings.Contains(err.Error(), secret) {
+			t.Errorf("disclosed %q", secret)
+		}
+	}
+	if len(failure.tail) != checkOutputLimit || !utf8.ValidString(failure.tail) || len(failure.summary) > checkSummaryLimit {
+		t.Errorf("invalid diagnostic lengths %d and %d", len(failure.tail), len(failure.summary))
+	}
+	for _, output := range []string{failure.tail, failure.summary} {
+		if strings.ContainsFunc(output, func(r rune) bool { return r != '\n' && unicode.IsControl(r) }) ||
+			!strings.Contains(output, "assertion failed") {
+			t.Error("diagnostic lost the actionable line or contains controls")
+		}
+	}
+	if strings.Contains(failure.summary, "\n") {
+		t.Error("summary is multiline")
+	}
+}
+
+func TestCheckFailureEmptyOutputRetainsPhaseAndExit(t *testing.T) {
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	err := (Git{}).Check(t.Context(), candidate, "exit 38 # internal command marker")
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) || failure.tail != "" ||
+		!strings.Contains(err.Error(), "integration check failed: command exited with status 38 (no usable output)") ||
+		strings.Contains(err.Error(), "internal command marker") {
+		t.Fatalf("empty output check failure: %v", err)
+	}
+}
+
+func TestCheckSummaryBoundsMultibyteLine(t *testing.T) {
+	summary := checkFailureSummary("error: " + strings.Repeat("界", 200) + " missing dependency\nFAIL\nteardown")
+	if len(summary) > checkSummaryLimit || !utf8.ValidString(summary) ||
+		!strings.HasPrefix(summary, "error: ") || !strings.HasSuffix(summary, "missing dependency") {
+		t.Fatalf("unexpected long-line summary %q", summary)
+	}
+}

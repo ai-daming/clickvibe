@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 14
+const schemaVersion = 15
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -714,6 +714,12 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 13:
 			if err := migrateV14(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 14:
+			if _, err := tx.Exec(`ALTER TABLE merge_queue ADD COLUMN diagnostic_id TEXT NOT NULL DEFAULT '';
+				PRAGMA user_version = 15;`); err != nil {
 				return err
 			}
 			fallthrough

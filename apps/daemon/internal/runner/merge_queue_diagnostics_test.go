@@ -1,0 +1,190 @@
+package runner
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func TestNativeQueueCheckDiagnostic(t *testing.T) {
+	const failure = "error: unresolved integration dependency"
+	const secret = "fixture-sensitive-value"
+	for _, mode := range []string{"mailbox", "exhausted", "disk failure", "missing file"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("CHECK_PASSWORD", secret)
+			f := newQueueFixture(t, "auto-if-green")
+			f.repo.MaxCIRepairRounds = 1
+			root := t.TempDir()
+			source := filepath.Join(root, "source")
+			logs := filepath.Join(root, "logs")
+			scratch := filepath.Join(root, "candidates")
+			task := f.seedMergingTask(true)
+			f.seedLeadActor(task)
+
+			git := func(args ...string) string {
+				t.Helper()
+				cmd := exec.CommandContext(f.ctx, "git", args...)
+				cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v: %v\n%s", args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			git("init", "-q", "-b", "main", source)
+			commit := func(message string) string {
+				t.Helper()
+				git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", message, "--allow-empty")
+				return git("-C", source, "rev-parse", "HEAD")
+			}
+			base := commit("base")
+			git("-C", source, "switch", "-qc", task.Branch)
+			head := commit("reviewed change")
+			git("-C", source, "switch", "-qc", "speculative", "main")
+			if err := os.WriteFile(filepath.Join(source, "speculative.txt"), []byte("other change"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			git("-C", source, "add", "speculative.txt")
+			speculative := commit("second change")
+			var err error
+			task, err = f.db.UpdateTask(f.ctx, task.ID, store.Merging, func(current *store.Task) error {
+				current.ReviewedSHA, current.ApprovedSHA, current.ReviewedBaseSHA = head, head, base
+				if mode == "exhausted" {
+					current.CIRepairRounds = f.repo.MaxCIRepairRounds
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.repo.GitMergeQueue.Remote = source
+			f.repo.GitMergeQueue.ParallelChecks = 1
+			f.repo.GitMergeQueue.CheckCommand = `
+i=0
+while [ "$i" -lt 2500 ]; do
+	printf 'ok dependency %s\n' "$i"
+	i=$((i+1))
+done
+if test -e speculative.txt; then printf 'error: speculative batch only\n'; exit 9; fi
+printf 'Authorization: Bearer %s\n' "$CHECK_PASSWORD"
+printf 'error: unresolved integration dependency\n' >&2
+printf '%s\n' 'FAIL' 'teardown complete'
+exit 3`
+			if mode == "disk failure" {
+				// A file in place of a directory fails even as root.
+				if err := os.WriteFile(logs, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.engine.LogRoot = logs
+			newQueue := func() *mergequeue.Queue {
+				queue := mergequeue.New(f.db, mergequeue.Git{Root: scratch}, 1)
+				queue.LogRoot = logs
+				return queue
+			}
+			req := queueRequest(f.repo, &task)
+			if _, err := f.db.EnqueueMerge(f.ctx, store.MergeQueueEntry{
+				Lane: req.Lane, TaskID: task.ID, Ref: req.Ref, Head: req.Head, Managed: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.EnqueueMerge(f.ctx, store.MergeQueueEntry{
+				Lane: req.Lane, TaskID: "standalone", Ref: "refs/heads/speculative", Head: speculative,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newQueue().Submit(f.ctx, req); !errors.Is(err, mergequeue.ErrNeedsRepair) {
+				t.Fatalf("isolated check failure: %v", err)
+			}
+			if dirs, err := os.ReadDir(scratch); err != nil || len(dirs) != 0 {
+				t.Fatalf("candidate scratch remains: %v, %v", dirs, err)
+			}
+			row, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID)
+			if err != nil || row.State != store.MergeRepair || row.Head != req.Head ||
+				!strings.Contains(row.Reason, failure) || strings.Contains(row.Reason, secret) ||
+				strings.ContainsAny(row.Reason, "\r\n") {
+				t.Fatalf("unexpected repair row: %+v, %v", row, err)
+			}
+			path := runlog.MergeCheckDiagnosticPath(logs, task.ID, row.DiagnosticID)
+			if mode == "disk failure" {
+				if path != "" || row.DiagnosticID != "" {
+					t.Fatalf("unusable diagnostic persisted: %+v", row)
+				}
+			} else {
+				output, err := os.ReadFile(path)
+				if err != nil || len(output) > runlog.MergeCheckDiagnosticLimit ||
+					!strings.Contains(string(output), failure) || !strings.Contains(string(output), "[REDACTED]") ||
+					strings.Contains(string(output), secret) || strings.Contains(string(output), "speculative batch only") {
+					t.Fatalf("unexpected check log: %d bytes, %v", len(output), err)
+				}
+				files, err := os.ReadDir(filepath.Dir(path))
+				if err != nil || len(files) != 1 {
+					t.Fatalf("speculative batch allocated a file: %v, %v", files, err)
+				}
+			}
+			if mode == "missing file" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				path = ""
+			}
+			// A new coordinator reads the committed row and routes through
+			// the same engine entry point as a resumed merge.
+			f.engine.MergeQueue = newQueue()
+			if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "exhausted" {
+				attention, err := f.db.OpenAttention(f.ctx, task.ID)
+				if err != nil || task.State != store.NeedsInput || !strings.Contains(attention.Prompt, failure) ||
+					!strings.Contains(attention.Prompt, path) || strings.Contains(attention.Prompt, secret) {
+					t.Fatalf("unexpected exhausted repair Attention: %+v, %v", attention, err)
+				}
+				return
+			}
+			if task.State != store.Queued || task.ResumeState != store.Running {
+				t.Fatalf("repair did not requeue the Lead: %+v", task)
+			}
+			err = f.db.Change(f.ctx, func(tx *store.Tx) error {
+				msgs, err := tx.PendingActorMessages(task.ID, store.LeadActorID(task.ID))
+				if err != nil {
+					return err
+				}
+				if len(msgs) != 1 || msgs[0].Kind != mailboxGitQueueRepair {
+					t.Fatalf("expected one repair event, got %+v", msgs)
+				}
+				var event gitQueueRepairEvent
+				if err := json.Unmarshal(msgs[0].Payload, &event); err != nil {
+					return err
+				}
+				if !strings.Contains(event.Summary, failure) || strings.Contains(event.Summary, secret) ||
+					event.Lane != req.Lane || event.Ref != req.Ref || event.Head != req.Head {
+					t.Fatalf("wrong repair event: %+v", event)
+				}
+				if (path == "" && event.Diagnostic != nil) || (path != "" && (event.Diagnostic == nil || event.Diagnostic.Path != path)) {
+					t.Fatalf("wrong optional mailbox diagnostic: %+v, want %q", event.Diagnostic, path)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestGitQueueRepairEventDecodesLegacyPayload(t *testing.T) {
+	var event gitQueueRepairEvent
+	if err := json.Unmarshal([]byte(`{"lane":"lane","summary":"legacy failure"}`), &event); err != nil ||
+		event.Lane != "lane" || event.Summary != "legacy failure" || event.Diagnostic != nil {
+		t.Fatalf("legacy event: %+v, %v", event, err)
+	}
+}

@@ -562,63 +562,55 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	cmd := queueCommand(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = c.Dir
 	cmd.Env = append(checkEnv(), gitIdentEnv()...)
-	var out boundedBuffer
+	var out checkOutput
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			// Canceled shell: report the context error, not a check failure.
-			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
+	runErr := cmd.Run()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", err)
+	}
+	failed := func(cause string) error {
+		redactor := newCheckRedactor(cmd.Env, c.remote)
+		// Select the summary from the sanitized capture before applying the
+		// file's byte budget, since replacements can expand dense output.
+		safe := redactor.redact(out.completeLines())
+		if cause == "" {
+			cause = checkFailureSummary(safe)
+			if cause == "" {
+				cause = redactor.redact(checkProcessCause(runErr) + " (no usable output)")
+			}
+		} else {
+			cause = redactor.redact(cause)
 		}
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, github.SummarizeDiagnostic(out.String()))
+		cause = boundCheckSummary(strings.Join(strings.Fields(cause), " "))
+		return &checkFailure{summary: cause, tail: utf8Tail(safe, checkOutputLimit)}
+	}
+	if runErr != nil {
+		return failed("")
 	}
 
-	out2, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
-	if err != nil {
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+	head, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
+	if ctx.Err() != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 	}
-	if !strings.EqualFold(strings.TrimSpace(out2), c.Head) {
-		return fmt.Errorf("mergequeue: check mutated HEAD from %s to %s: %w", c.Head, strings.TrimSpace(out2), ErrCheckFailed)
+	if err != nil {
+		return failed("verify HEAD: " + checkGitCause(err))
+	}
+	if !strings.EqualFold(strings.TrimSpace(head), c.Head) {
+		return failed(fmt.Sprintf("check mutated HEAD from %s to %s", c.Head, strings.TrimSpace(head)))
 	}
 	status, err := g.git(ctx, c.Dir, "status", "--porcelain", "--untracked-files=no")
+	if ctx.Err() != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
+	}
 	if err != nil {
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+		return failed("verify tracked state: " + checkGitCause(err))
 	}
 	if strings.TrimSpace(status) != "" {
-		first := strings.SplitN(strings.TrimRight(status, "\n"), "\n", 2)[0]
-		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", first, ErrCheckFailed)
+		first, _, _ := strings.Cut(status, "\n")
+		return failed("check modified tracked state: " + first)
 	}
 	return nil
-}
-
-// boundedBuffer captures a command's stdout and stderr, keeping only the
-// first checkOutputLimit bytes plus a truncation marker.
-type boundedBuffer struct {
-	buf       bytes.Buffer
-	truncated bool
-}
-
-const checkOutputLimit = 16 << 10
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if room := checkOutputLimit - b.buf.Len(); room > 0 {
-		if room < len(p) {
-			b.truncated = true
-			p = p[:room]
-		}
-		b.buf.Write(p)
-	} else if len(p) > 0 {
-		b.truncated = true
-	}
-	return len(p), nil
-}
-
-func (b *boundedBuffer) String() string {
-	s := b.buf.String()
-	if b.truncated {
-		s += "\n[truncated]"
-	}
-	return s
 }
 
 // internal helpers -----------------------------------------------------------

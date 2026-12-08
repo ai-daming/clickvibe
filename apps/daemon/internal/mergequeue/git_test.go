@@ -3,6 +3,7 @@ package mergequeue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,13 +289,13 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 
 	// Tracked mutation fails with ErrCheckFailed.
 	err = mq.Check(t.Context(), cand, "echo tampered >> a.txt")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "modified tracked state") {
 		t.Fatalf("tracked mutation: got %v, want ErrCheckFailed", err)
 	}
 
 	// HEAD mutation fails.
 	err = mq.Check(t.Context(), cand, "git commit -qam x")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "mutated HEAD") {
 		t.Fatalf("HEAD mutation: got %v, want ErrCheckFailed", err)
 	}
 
@@ -324,6 +325,42 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 	err = mq.Check(ctx, cand, "sleep 30 & wait")
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Fatalf("check with child process did not stop at its deadline: %v after %s", err, time.Since(start))
+	}
+}
+
+func TestCheckFailureAfterVerboseOutput(t *testing.T) {
+	mq, remote, seed := newFixture(t)
+	headA := pushChange(t, seed, "task-a", "a.txt")
+	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: headA}})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer cand.Close()
+
+	// Verbose successful-looking output on both streams, well past the
+	// check buffer capacity (two lines of 16 and 15 bytes per iteration,
+	// so the loop emits over twice that capacity), then the real
+	// actionable failure, a generic FAIL marker and trailing chatter. The
+	// actionable cause must survive into the check error even when it is
+	// buried under a wall of success output.
+	script := fmt.Sprintf(`
+i=0
+while [ "$i" -lt %d ]; do
+	printf 'ok build %%06d\n' "$i"
+	printf 'ok test %%06d\n' "$i" >&2
+	i=$((i+1))
+done
+echo "error: link failed: unresolved symbol mergequeue.Check" >&2
+echo "--- FAIL: unknown"
+echo "teardown: coverage data written"
+exit 3
+`, checkOutputLimit/16+100)
+	err = mq.Check(t.Context(), cand, script)
+	if !errors.Is(err, ErrCheckFailed) {
+		t.Fatalf("failing check after verbose output: got %v, want ErrCheckFailed", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "link failed") {
+		t.Fatalf("diagnostic must keep the actionable cause after verbose output, got %q", msg)
 	}
 }
 
