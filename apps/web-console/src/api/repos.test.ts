@@ -16,6 +16,37 @@ function etagResponse(body: Record<string, unknown>, header?: string): Response 
 }
 
 describe('repository hot overrides', () => {
+  it('retains usable config and ETags with old or malformed branch metadata', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(etagResponse({ config, etag: '"old"' }))
+      .mockResolvedValueOnce(
+        etagResponse({
+          config: { ...config, base_branch: 'bad..name', protected_branches: ['release/**', null, '', 7, 'main'] },
+          etag: '"mixed"',
+        }),
+      )
+      .mockResolvedValueOnce(
+        etagResponse({
+          config: { ...config, base_branch: 'integration', protected_branches: { main: true } },
+          etag: '"saved"',
+        }),
+      )
+    const options = { repo, fetchImpl }
+    const old = await fetchRepoConfig(options)
+    const mixed = await fetchRepoConfig(options)
+    const saved = await saveRepoConfig(options, { enabled: false }, mixed.etag)
+
+    expect(old).toEqual({ config, etag: '"old"' })
+    expect(mixed).toEqual({ config: { ...config, protected_branches: ['release/**', 'main'] }, etag: '"mixed"' })
+    expect(saved).toEqual({ config: { ...config, base_branch: 'integration' }, etag: '"saved"' })
+    expect(fetchImpl.mock.calls.map(([, init]) => [init?.method, init?.body])).toEqual([
+      ['GET', undefined],
+      ['GET', undefined],
+      ['PUT', '{"enabled":false}'],
+    ])
+  })
+
   it('prefers the strong ETag header over a mismatching body tag and feeds each result to the next write', async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()

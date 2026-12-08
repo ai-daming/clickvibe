@@ -164,6 +164,46 @@ const FULL_ATTENTION_FRAME = {
 }
 let fullTasksEnabled = false
 
+function branchTargetDetail(malformed = false) {
+  const detail = mergeTaskDetail()
+  if (malformed) {
+    return {
+      ...detail,
+      id: PROTECTED_TASK_ID,
+      title: 'Malformed branch metadata',
+      base_branch: { name: 'release/legacy' },
+      effective_base_branch: 'integration',
+      attention: {
+        ...detail.attention,
+        task_id: PROTECTED_TASK_ID,
+        external_refs: { protected_branch: ['integration'] },
+      },
+    }
+  }
+  return {
+    ...detail,
+    title: 'Explicit release target',
+    base_branch: 'release/v2',
+    effective_base_branch: 'release/v2',
+    attention: {
+      ...detail.attention,
+      prompt_text: 'Saved approval prompt for the release branch.',
+      external_refs: { protected_branch: 'release/v2' },
+      protected_paths: { paths: ['infra/deploy.yml'], total: 1 },
+    },
+  }
+}
+
+function branchTargetTasks() {
+  return {
+    tasks: [
+      ...[branchTargetDetail(), branchTargetDetail(true)].map(({ attention, runs, ...task }) => task),
+      { ...FULL_TASKS[1], title: 'Default target task', base_branch: '', effective_base_branch: 'integration' },
+    ],
+    stream_cursor: '0',
+  }
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -353,7 +393,9 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
-    else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
+    else if (mode === 'branch-targets' && (taskId === MERGE_TASK_ID || taskId === PROTECTED_TASK_ID)) {
+      sendJSON(res, 200, branchTargetDetail(taskId === PROTECTED_TASK_ID))
+    } else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
     else if (taskId === PROTECTED_TASK_ID) {
       const paths = protectedPathsByRevision[protectedRevision]
       const previewSize = protectedRevision === PROTECTED_FIRST_REVISION ? 0 : 1
@@ -698,14 +740,19 @@ async function handleRequest(req, res) {
       return
     }
     if (pathname === '/api/v1/tasks') {
-      sendJSON(res, 200, fullTasksEnabled ? { tasks: FULL_TASKS, stream_cursor: '0' } : TASKS_SNAPSHOT)
+      if (mode === 'branch-targets') sendJSON(res, 200, branchTargetTasks())
+      else sendJSON(res, 200, fullTasksEnabled ? { tasks: FULL_TASKS, stream_cursor: '0' } : TASKS_SNAPSHOT)
     } else if (pathname === '/api/v1/stats') {
       const range = url.searchParams.get('range')
       if (range === '7d' || range === '30d') sendJSON(res, 200, statsSnapshot(range))
       else sendJSON(res, 400, { error: { code: 'invalid_range', message: 'range must be 7d or 30d' } })
     } else {
       res.setHeader('ETag', REPO_CONFIG_ETAG)
-      sendJSON(res, 200, { config: { required_label: 'qa' }, etag: REPO_CONFIG_ETAG })
+      const config = { required_label: 'qa' }
+      if (mode === 'branch-targets') {
+        Object.assign(config, { base_branch: 'integration', protected_branches: ['release/**', 'main'] })
+      }
+      sendJSON(res, 200, { config, etag: REPO_CONFIG_ETAG })
     }
     return
   }

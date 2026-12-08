@@ -1,5 +1,6 @@
 import type { ApiFailure } from '@/lib/api-error'
 import { getJson } from '@/lib/http'
+import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
 
 export const TASKS_PATH = '/api/v1/tasks'
 const TASKS_TIMEOUT_MS = 30_000
@@ -23,7 +24,18 @@ export interface TaskRecord {
   issue_number: number
   title: string
   state: string
+  /** Head branch the task works on; '' when unbound or absent on the wire. */
   branch: string
+  /**
+   * Issue-declared base branch override; '' (or absent) means no valid
+   * declaration, never a specific branch. Rendering prefers the persisted
+   * effective_base_branch when present.
+   */
+  base_branch?: string | undefined
+  /** Fixed safe reason set when the declaration was malformed; '' otherwise. */
+  base_branch_error?: string | undefined
+  /** Persisted, validated target branch. */
+  effective_base_branch?: string | undefined
   pr_number: number
   pr_url: string
   created_at: string
@@ -37,6 +49,7 @@ export interface AttentionRecord {
   kind: string
   status: 'open' | 'resolved'
   prompt_text: string
+  external_refs?: Record<string, string> | undefined
   /** Task revision the attention was created at (guards replay order). */
   revision: number
 }
@@ -126,7 +139,7 @@ function isTaskRecord(value: unknown): value is TaskRecord {
   )
 }
 
-export function isAttentionRecord(value: unknown): value is AttentionRecord {
+function isAttentionRecord(value: unknown): value is AttentionRecord {
   if (typeof value !== 'object' || value === null) return false
   const attention = value as Record<string, unknown>
   return (
@@ -144,8 +157,14 @@ export function isAttentionRecord(value: unknown): value is AttentionRecord {
   )
 }
 
+export function parseAttentionRecord(value: unknown): AttentionRecord | undefined {
+  if (!isAttentionRecord(value)) return undefined
+  return { ...value, external_refs: readAttentionRefs(value.external_refs) }
+}
+
 export function parseTaskRecord(value: unknown): TaskRecord | undefined {
   if (!isTaskRecord(value)) return undefined
+  const branches = readTaskBranches(value)
   return {
     id: value.id,
     issue_key: value.issue_key,
@@ -153,7 +172,8 @@ export function parseTaskRecord(value: unknown): TaskRecord | undefined {
     issue_number: value.issue_number,
     title: value.title,
     state: value.state,
-    branch: typeof value.branch === 'string' ? value.branch : '',
+    ...branches,
+    branch: branches.branch ?? '',
     pr_number: Number.isSafeInteger(value.pr_number) ? value.pr_number : 0,
     pr_url: typeof value.pr_url === 'string' ? value.pr_url : '',
     created_at: value.created_at,
@@ -189,10 +209,11 @@ export function parseTaskDetail(body: unknown): TaskDetail {
   if (!('attention' in (body as Record<string, unknown>))) {
     throw malformed('The task detail was missing its attention field.')
   }
-  const attention = (body as { attention?: unknown }).attention
-  if (attention === null) return { task, attention: null }
+  const rawAttention = (body as { attention?: unknown }).attention
+  if (rawAttention === null) return { task, attention: null }
+  const attention = parseAttentionRecord(rawAttention)
   if (
-    !isAttentionRecord(attention) ||
+    attention === undefined ||
     attention.status !== 'open' ||
     attention.task_id !== task.id ||
     attention.revision > task.revision

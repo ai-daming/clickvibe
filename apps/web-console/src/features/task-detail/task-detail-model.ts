@@ -191,7 +191,10 @@ export interface TaskSnapshot {
   title: string
   state: string
   depends_on: string[]
-  branch?: string
+  branch?: string | undefined
+  base_branch?: string | undefined
+  effective_base_branch?: string | undefined
+  base_branch_error?: string | undefined
   pr_number?: number
   pr_url?: string
   reviewed_sha?: string

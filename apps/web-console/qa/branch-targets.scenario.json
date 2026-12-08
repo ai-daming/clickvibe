@@ -1,0 +1,14 @@
+{
+  "path": "/qa/harness-branch-targets.html",
+  "service": {
+    "command": ["node", "apps/web-console/qa/server.mjs", "branch-targets"],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#verify" },
+    { "action": "expect_text", "selector": "#cockpit", "text": "PASS explicit target badge and quiet default and malformed tasks" },
+    { "action": "expect_text", "selector": "#approval", "text": "PASS bound target, saved approval evidence and target-specific action" },
+    { "action": "expect_text", "selector": "#malformed", "text": "PASS malformed metadata preserves the reviewed approval without warnings" },
+    { "action": "expect_text", "selector": "#settings", "text": "PASS default and read-only rules with no extra reads or writes" }
+  ]
+}

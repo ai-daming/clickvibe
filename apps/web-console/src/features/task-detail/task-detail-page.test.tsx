@@ -697,6 +697,42 @@ describe('TaskDetailPage protected-path approval evidence', () => {
     expect(button).not.toContain(' disabled=')
   }
 
+  it('shows the bound target in the summary and action and keeps both saved approval reasons', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: 'release/requested',
+        effective_base_branch: 'release/<bound>',
+        state: 'ready_to_merge',
+        attention: {
+          ...attention,
+          external_refs: { protected_branch: 'release/[REDACTED]' },
+          protected_paths: { paths: ['deploy/current.yaml'], total: 1 },
+        },
+      }),
+    )
+
+    expect(html).toContain('clickvibe/issue-270 → release/&lt;bound&gt;')
+    expect(html).toContain('Approve merge into release/&lt;bound&gt;')
+    expect(html).toMatch(/Protected branch/i)
+    expect(html).toMatch(/Explicit target/i)
+    expect(html).toContain('Confirm the merge.')
+    expect(html).toContain('deploy/current.yaml')
+    expectEnabledApproval(html)
+  })
+
+  it.each([{ status: 'resolved' }, { kind: 'needs_input' }, { task_id: 'foreign' }, { revision: DETAIL.revision + 1 }])(
+    'withholds branch warnings from mismatched approval evidence %j',
+    (overrides) => {
+      const html = renderWithDetail({
+        base_branch: 'release/requested',
+        effective_base_branch: 'release/bound',
+        state: 'ready_to_merge',
+        attention: { ...attention, external_refs: { protected_branch: 'release/bound' }, ...overrides },
+      })
+      expect(html).not.toMatch(/Protected branch|Explicit target|Approve merge into/i)
+    },
+  )
+
   it('renders a complete single path as literal text with its exact spaces and no read control', () => {
     const html = approval({ protected_paths: { paths: ['deploy/[policy]  <rules>.yaml'], total: 1 } })
     const evidence = /data-testid="protected-paths"[^>]*>(.*?)<\/section>/s.exec(textOf(html))?.[1] ?? ''
@@ -740,8 +776,13 @@ describe('TaskDetailPage protected-path approval evidence', () => {
     const key = taskDetailKey(DETAIL.id)
     cache.setQueryData(key, {
       ...DETAIL,
+      effective_base_branch: 'release/next',
       state: 'ready_to_merge',
-      attention: { ...attention, protected_paths: { paths: ['deploy/first.yaml'], total: 2 } },
+      attention: {
+        ...attention,
+        external_refs: { protected_branch: 'release/next' },
+        protected_paths: { paths: ['deploy/first.yaml'], total: 2 },
+      },
     })
     await cache.invalidateQueries({ queryKey: key })
     await expect(
@@ -756,6 +797,7 @@ describe('TaskDetailPage protected-path approval evidence', () => {
     expect(html).toContain('data-testid="task-refresh-error"')
     expect(html).toContain('deploy/first.yaml')
     expect(html).not.toContain('Read full saved list')
+    expect(html).not.toMatch(/Protected branch|Approve merge into/i)
     expect(/<button[^>]*data-testid="action-approve_merge"[^>]*>/.exec(html)?.[0]).toContain(' disabled=')
   })
 })

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Branch targets Browser QA</title>
+  <style>
+    body { font: 14px system-ui; }
+    iframe { display: block; width: 100%; height: 720px; border: 1px solid #999; }
+    output { display: block; }
+  </style>
+</head>
+<body>
+  <h1>Branch targets Browser QA</h1>
+  <button id="verify">Verify branch targets</button>
+  <output id="cockpit">Pending</output>
+  <output id="approval">Pending</output>
+  <output id="malformed">Pending</output>
+  <output id="settings">Pending</output>
+  <iframe id="console" title="Web Console"></iframe>
+  <script type="module" src="./harness-branch-targets.mjs"></script>
+</body>
+</html>

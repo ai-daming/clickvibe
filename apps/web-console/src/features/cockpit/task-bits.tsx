@@ -93,6 +93,7 @@ function handleTaskListKeyDown(event: ReactKeyboardEvent<HTMLUListElement>) {
 }
 
 function TaskListItem({ task, attention }: { task: TaskRecord; attention: AttentionRecord | undefined }) {
+  const explicitTarget = task.base_branch ? task.effective_base_branch || task.base_branch : undefined
   return (
     <li>
       <Link
@@ -107,6 +108,16 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
         <p className="mt-1 truncate text-xs text-muted-foreground">
           {task.repo} · #{task.issue_number} · updated {shortTimestamp(task.updated_at)}
         </p>
+        {explicitTarget && (
+          <span
+            className={cn(
+              'mt-1 inline-flex max-w-full wrap-anywhere rounded-full border px-1.5 py-px text-xs',
+              ATTENTION_BADGE_CLASS,
+            )}
+          >
+            Explicit target {explicitTarget}
+          </span>
+        )}
         {attention?.status === 'open' && (
           <p
             className="mt-1 truncate text-xs text-amber-800 dark:text-amber-300"

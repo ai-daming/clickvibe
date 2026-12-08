@@ -73,6 +73,25 @@ describe('parseTasksSnapshot', () => {
     expect(snapshot.tasks[0]).toMatchObject({ id: 't-abc', revision: 12, branch: '', pr_url: '' })
   })
 
+  it('keeps a valid bound branch without promoting invalid or omitted declarations', () => {
+    const tasks = [null, ['release/v1'], ' ', 'release//v1', 'refs/heads/release', 'bad..name', undefined, ''].map(
+      (base_branch) => ({ ...TASK, base_branch, effective_base_branch: 'release/v2' }),
+    )
+    const snapshot = parseTasksSnapshot({ tasks, stream_cursor: '12' })
+    expect(snapshot.tasks.map((task) => task.effective_base_branch)).toEqual(tasks.map(() => 'release/v2'))
+    expect(snapshot.tasks.map((task) => task.base_branch)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      '',
+    ])
+    expect(snapshot.tasks.every((task) => task.id === TASK.id && task.state === TASK.state)).toBe(true)
+  })
+
   it('normalizes a null tasks array (Go nil slice) to an empty list', () => {
     const snapshot = parseTasksSnapshot({ tasks: null, stream_cursor: '0' })
     expect(snapshot.tasks).toEqual([])
@@ -194,6 +213,34 @@ describe('flattened task detail (attention recovery source)', () => {
     expect(detail.task).toMatchObject({ id: 't-abc', state: 'needs_input', revision: 12 })
     expect(detail.attention).toMatchObject({ id: 3, status: 'open', prompt_text: 'Choose the target branch' })
     expect(taskDetailPath('t/x y')).toBe('/api/v1/tasks/t%2Fx%20y')
+  })
+
+  it('retains approval prompts and normalizes optional protected branch evidence', async () => {
+    for (const protected_branch of ['release/[REDACTED]', '', ['release/v2'], undefined]) {
+      const detail = await fetchTaskDetail(
+        TASK.id,
+        okFetch({
+          ...TASK,
+          state: 'ready_to_merge',
+          branch: 'work/269',
+          base_branch: null,
+          effective_base_branch: 'release/v2',
+          attention: {
+            ...ATTENTION,
+            kind: 'ready_to_merge',
+            prompt_text: 'Persisted approval reason',
+            external_refs: { protected_branch, prior_ref: 'saved', broken: 1 },
+          },
+        }),
+      )
+      expect(detail.task).toMatchObject({ branch: 'work/269', effective_base_branch: 'release/v2' })
+      expect(detail.task.base_branch).toBeUndefined()
+      expect(detail.attention?.prompt_text).toBe('Persisted approval reason')
+      expect(detail.attention?.external_refs).toEqual({
+        prior_ref: 'saved',
+        ...(protected_branch === 'release/[REDACTED]' && { protected_branch }),
+      })
+    }
   })
 
   it('treats an explicit null attention as none and rejects malformed payloads', () => {

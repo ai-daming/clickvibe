@@ -14,7 +14,7 @@ import {
   taskActorsKey,
   taskDetailKey,
 } from './task-detail-api'
-import type { TaskDetailData } from './task-detail-model'
+import { planTaskActions, type TaskDetailData, toControlSnapshot } from './task-detail-model'
 
 const TOKEN = 'secret-token-value'
 
@@ -108,6 +108,48 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('fetchTaskDetail', () => {
+  it.each([
+    {
+      branch: 'work/270',
+      base_branch: 'release/requested',
+      effective_base_branch: 'release/v2',
+      marker: 'release/[REDACTED]',
+    },
+    { branch: null, base_branch: { name: 'release/requested' }, effective_base_branch: 'release/v2', marker: false },
+    { branch: undefined, base_branch: undefined, effective_base_branch: undefined, marker: undefined },
+  ])('retains approval actions and preserves valid branch evidence for %j', async ({ marker, ...branches }) => {
+    const paths = { paths: ['deploy/config.yaml'], total: 1 }
+    const { fetchImpl, calls } = fetchOnce(
+      jsonResponse(200, {
+        ...DETAIL,
+        ...branches,
+        state: 'ready_to_merge',
+        reviewed_sha: 'reviewed-commit',
+        attention: {
+          ...DETAIL.attention,
+          kind: 'ready_to_merge',
+          prompt_text: 'Persisted approval reason',
+          external_refs: { protected_branch: marker },
+          protected_paths: paths,
+        },
+      }),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+
+    expect(detail.branch).toBe(branches.branch ?? undefined)
+    expect(detail.base_branch).toBe(typeof branches.base_branch === 'string' ? branches.base_branch : undefined)
+    expect(detail.effective_base_branch).toBe(branches.effective_base_branch)
+    expect(detail.attention?.external_refs).toEqual(marker ? { protected_branch: marker } : {})
+    expect(detail.attention?.prompt_text).toBe('Persisted approval reason')
+    expect(detail.attention?.protected_paths).toEqual(paths)
+    expect(planTaskActions(toControlSnapshot(detail)).map(({ id, enabled }) => [id, enabled])).toEqual([
+      ['reply', true],
+      ['approve_merge', true],
+      ['cancel', true],
+    ])
+    expect(calls).toHaveLength(1)
+  })
+
   it('GETs the absolute task path over the same-origin cookie transport', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
     const detail = await fetchTaskDetail('t-abc', fetchImpl)

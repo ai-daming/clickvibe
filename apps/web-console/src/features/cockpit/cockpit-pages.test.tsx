@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
 import { queryClient } from '@/api/query-client'
-import { TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
+import { parseTaskRecord, TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
 import { AttentionPage } from '@/features/cockpit/attention-page'
 import { useCockpitStore } from '@/features/cockpit/event-cache'
 import { AttentionRecoveryNotice, TasksErrorCard } from '@/features/cockpit/task-bits'
@@ -76,6 +76,24 @@ beforeEach(() => {
 })
 
 describe('TasksPage markup', () => {
+  it('badges valid explicit targets using the bound branch and keeps normal and malformed tasks quiet', () => {
+    const tasks = [
+      { ...task({ id: 'explicit' }), base_branch: 'release/requested', effective_base_branch: 'release/<bound>' },
+      { ...task({ id: 'default' }), base_branch: '', effective_base_branch: 'integration' },
+      { ...task({ id: 'legacy' }), effective_base_branch: 'integration' },
+      { ...task({ id: 'malformed' }), base_branch: ['release/broken'], effective_base_branch: 'integration' },
+    ].map(parseTaskRecord)
+    seed(tasks.filter((entry) => entry !== undefined))
+    const markup = render(<TasksPage />)
+    const row = (id: string) => new RegExp(`data-testid="task-item-${id}"[^>]*>(.*?)</a>`).exec(markup)?.[1]
+    expect(row('explicit')).toMatch(/Explicit target.*release\/&lt;bound&gt;/)
+    expect(row('explicit')).not.toContain('release/requested')
+    for (const id of ['default', 'legacy', 'malformed']) {
+      expect(row(id)).toContain('Task cockpit')
+      expect(row(id)).not.toContain('Explicit target')
+    }
+  })
+
   /** Extract the class attribute of the element carrying `testId`. */
   function classAttr(markup: string, testId: string): string {
     const marker = `data-testid="${testId}"`

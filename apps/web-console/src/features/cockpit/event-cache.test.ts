@@ -123,6 +123,52 @@ beforeEach(() => {
 })
 
 describe('snapshot commit and live updates', () => {
+  it('applies live branch metadata updates and keeps task and attention when later metadata is malformed', () => {
+    commitSnapshot({ tasks: [task({ state: 'ready_to_merge' })], streamCursor: '5' })
+    ingestStreamEvent(
+      event('6', 'task.updated', {
+        ...task({ revision: 6, state: 'ready_to_merge' }),
+        base_branch: 'release/requested',
+        effective_base_branch: 'release/bound',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ base_branch: 'release/requested', effective_base_branch: 'release/bound' })
+    const attention = {
+      id: 1,
+      task_id: 't-abc',
+      kind: 'ready_to_merge',
+      prompt_text: 'Persisted branch approval',
+      revision: 6,
+      status: 'open',
+    }
+    ingestStreamEvent(
+      event('7', 'attention.changed', { ...attention, external_refs: { protected_branch: 'release/[REDACTED]' } }),
+    )
+    expect(getTaskAttention('t-abc')).toMatchObject({
+      ...attention,
+      external_refs: { protected_branch: 'release/[REDACTED]' },
+    })
+
+    ingestStreamEvent(
+      event('8', 'task.updated', {
+        ...task({ revision: 7, state: 'ready_to_merge' }),
+        base_branch: 'release/*',
+        effective_base_branch: 'release/bound',
+      }),
+    )
+    ingestStreamEvent(
+      event('9', 'attention.changed', {
+        ...attention,
+        id: 2,
+        revision: 7,
+        external_refs: { protected_branch: { target: 'release/bound' } },
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7, effective_base_branch: 'release/bound' })
+    expect(cachedTasks()[0]?.base_branch).toBeUndefined()
+    expect(getTaskAttention('t-abc')).toMatchObject({ id: 2, prompt_text: attention.prompt_text, external_refs: {} })
+  })
+
   it('commits a snapshot (null tasks normalized) and applies newer task events live', () => {
     commitSnapshot({ tasks: [], streamCursor: '5' })
     expect(cachedTasks()).toEqual([])
