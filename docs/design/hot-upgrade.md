@@ -212,6 +212,17 @@ sequenceDiagram
 
 ---
 
+### 9.1 Lead 决策与答复的升级及回滚
+
+Daemon SQLite 从 v14 逐级迁移到 v17。v15 新增 `lead_turn_inputs`、`lead_decisions` 和 Attention 评论回执。v16 为 `lead_github_edits` 增加授权 turn 与 repo，并新增任务评论回执。v17 新增 `lead_public_replies`，保存 `turn_id`、`task_id`、`status`、`text` 和 `accepted_at`，按任务索引，只从仍保留的匹配公开事件回填。Feishu Bridge 仍使用 v2，沿用现有绑定、游标和 outbox。旧 Daemon 拒绝较新 schema。
+
+1. 暂停新入站操作和派单，排空正在发出的远端操作及 Bridge 发送。记录剩余待核对操作和投递状态。若保留活跃 shim，用受支持的 detach 流程保存进程身份、会话、worktree、候选 HEAD 和帧游标。按一致切换点保留 Daemon 和 Bridge 数据库快照以及匹配的状态文件。SQLite 使用一致性快照，自动迁移备份只覆盖该实例的数据库。
+2. 原进程停写并释放实例锁后启动接管方。核对原任务、队列、Attention、绑定及游标。完成会话接管和已有副作用核对后再开放领单和入站。任一时点同一任务只有一个控制面所有者。
+3. 回滚先停止新版本领单和入站，排空并冻结其数据库及状态文件，保留副本作为切换后发生事项的证据。对照旧快照核对 GitHub 更新、已建 PR、合并、关闭、审查与飞书发送。根据具体任务及目标身份读回，记录已确认效果以及待核对项。已确认和不确定效果禁止从旧快照静默重放。
+4. 用旧二进制与匹配的一致快照恢复。复核接管的 actor、shim 帧游标、邮箱消费、审查和队列检查点。核对 Bridge SSE 游标、绑定、已发送或不确定的 outbox 键与 Feishu UUID。禁止把新 SSE 游标直接套到旧历史。无法用旧版本支持的方式核对并衔接游标或副作用时，继续停写和停发，保留新版本状态用于对账，待可证明安全后再恢复旧版本的执行。
+
+---
+
 ## 10. 宿主机服务配置与部署契约
 
 ### Linux（`systemd`）

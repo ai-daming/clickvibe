@@ -31,7 +31,8 @@ func TestLeadDecisionUpgradeFromV14(t *testing.T) {
 			return err
 		}
 		// Keep only v14 structures before opening with the new binary.
-		_, err = tx.Exec(`DROP TABLE github_task_comment_receipts;
+		_, err = tx.Exec(`DROP TABLE lead_public_replies;
+            DROP TABLE github_task_comment_receipts;
 			ALTER TABLE lead_github_edits DROP COLUMN authorization_turn_id;
 			ALTER TABLE lead_github_edits DROP COLUMN repo;
 			DROP TABLE attention_comment_receipts;

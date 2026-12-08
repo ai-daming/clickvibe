@@ -122,6 +122,8 @@ CREATE INDEX idx_mailbox_pending ON actor_mailbox (to_actor_id, status, id);
 
 ---
 
+已接受的 Lead 决策按 turn 唯一。邮箱消息 ID 与 turn 的关联记录消费边界，私有决策 JSON 保留执行参数。事务同时写入公开答复和接受时间，供 SSE 与任务快照使用。恢复沿用既有 Actor、回合、会话和 shim 帧游标。较新输入可淘汰还未发出的受影响动作，已发出的操作按待确认记录先读回。
+
 ## 4. Runner 层：全双工 `SessionDriver` 协议
 
 彻底替换 `apps/daemon/internal/runner/agent.go` 中“一次性写入 stdin + EOF”的进程模型，统一抽象为全双工 `SessionDriver`。

@@ -57,6 +57,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ---
 
+涉及 Lead 对话和通知的 Issue 应定义公开答复的持久化、客户端重连读回、原任务与话题绑定以及投递去重。验收需覆盖事件淘汰、任务进入终态、投递回执丢失及重启，并分别记录实际发送、已接受答复和 Attention 数量。升级证据需注明版本、排空和单所有者交接，回滚证据需涵盖快照之后的远端效果与游标核对。
+
 ## 3. Daemon 调度与准入约定
 
 以下是直接影响 `clickvibe-daemon` 领单与执行的契约元数据。修改它们属于 `contractAffecting`。详见 [Daemon 准入规则](./design/daemon.md#4-issue-发现与-opt-out-准入规则)。

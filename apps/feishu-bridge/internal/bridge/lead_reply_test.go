@@ -3,6 +3,8 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -56,21 +58,38 @@ func TestAcceptedLeadReplyDelivery(t *testing.T) {
 }
 
 func TestLeadReplyResyncRepairsOnlyOriginallyBoundTask(t *testing.T) {
+	for _, name := range []string{"expired cursor", "cold bootstrap", "terminal snapshot"} {
+		t.Run(name, func(t *testing.T) { testLeadReplyBackfill(t, name) })
+	}
+}
+
+func testLeadReplyBackfill(t *testing.T, mode string) {
 	svc, st := newTestService(t, testRoute("quiet"))
-	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	snapshotState := stateRunning
+	if mode == "terminal snapshot" {
+		snapshotState = stateCancelled
+	}
+	binding := seedBinding(t, st, testIssue, testRequester, snapshotState)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetCursor(ctx, testNode, "10"); err != nil {
-		t.Fatal(err)
+	if mode != "cold bootstrap" {
+		if err := st.SetCursor(ctx, testNode, "10"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	daemon := newMockDaemon()
 	t.Cleanup(daemon.close)
-	task := testTask(stateRunning)
-	daemon.setTask(task, nil)
+	task := testTask(snapshotState)
 	daemon.setSnapshot([]daemonclient.Task{task}, "50")
+	// Task detail can be newer than the task list when cancellation commits
+	// between those reads. The accepted reply belongs to the same binding.
+	current := task
+	current.State = stateCancelled
+	current.Revision++
+	daemon.setTask(current, nil)
 	recovered := daemonclient.LeadReply{TaskID: task.ID, TurnID: 3, DecisionID: 3,
 		Status: "answer", Text: "Recovered public reply", AcceptedAt: binding.CreatedAt.Add(time.Second)}
 	older := recovered
@@ -90,13 +109,18 @@ func TestLeadReplyResyncRepairsOnlyOriginallyBoundTask(t *testing.T) {
 			t.Error("node stream did not stop")
 		}
 	}()
-	if err := daemon.sendFrame("event: resync\ndata: {}\n\n"); err != nil {
-		t.Fatal(err)
+	if mode != "cold bootstrap" {
+		if err := daemon.sendFrame("event: resync\ndata: {}\n\n"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	waitFor(t, st, func() bool {
 		cursor, _ := st.Cursor(ctx, testNode)
 		return cursor == "50"
 	}, "resync cursor after accepted reply recovery")
+	if got := countKeys(t, st, "lead-reply:"); got != 1 {
+		t.Errorf("snapshot-only outbox replies = %d, want 1", got)
+	}
 	if err := daemon.sendEvent("51", "task.lead_reply", recovered); err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +133,73 @@ func TestLeadReplyResyncRepairsOnlyOriginallyBoundTask(t *testing.T) {
 	}
 	if got := countKeys(t, st, "notify:"); got != 0 {
 		t.Fatalf("resync changed quiet notification count: %d", got)
+	}
+	t.Log("reply outbox rows=1 after SSE duplicate, attention notification rows=0")
+}
+
+func TestLeadReplyBackfillFailureLeavesCursorForRetry(t *testing.T) {
+	ctx := t.Context()
+	svc, st := newTestService(t, testRoute("quiet"))
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCursor(ctx, testNode, "10"); err != nil {
+		t.Fatal(err)
+	}
+	daemon := newMockDaemon()
+	task := testTask(stateRunning)
+	daemon.setSnapshot([]daemonclient.Task{task}, "50")
+	daemon.setTask(task, nil)
+	daemon.leadReplies = []daemonclient.LeadReply{{
+		TaskID: task.ID, TurnID: 3, DecisionID: 3, Status: "answer",
+		Text: "Recovered public reply", AcceptedAt: binding.CreatedAt.Add(time.Second),
+	}}
+	attempts := 0
+	client := daemonclient.New(testNode, "http://in-memory", "fixture-token", &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/v1/tasks/t1" {
+				attempts++
+				if attempts == 1 {
+					rec := httptest.NewRecorder()
+					writeJSON(rec, http.StatusServiceUnavailable, errBody("unavailable", "fixture-token\nupstream busy"))
+					return rec.Result(), nil
+				}
+			}
+			return daemon.transport(nil).RoundTrip(r)
+		}),
+	})
+	svc.Owners[testRepo] = client
+	work := make(chan nodeWork)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for item := range work {
+			item.done <- item.run(ctx)
+		}
+	}()
+	defer func() { close(work); <-done }()
+	node := &nodeState{client: client, resynced: true}
+	if err := svc.bootstrap(ctx, node, work); err == nil {
+		t.Fatal("expected task read failure")
+	} else if summary := client.ErrorSummary(err); !strings.Contains(summary, "Lead reply backfill") ||
+		strings.ContainsAny(summary, "\r\n") || strings.Contains(summary, "fixture-token") {
+		t.Fatalf("unsafe or unscoped cause: %q", summary)
+	}
+	if cursor, err := st.Cursor(ctx, testNode); cursor != "10" || err != nil {
+		t.Fatalf("failed backfill advanced cursor to %q (%v)", cursor, err)
+	}
+	if got := countKeys(t, st, "lead-reply:"); got != 0 {
+		t.Fatalf("failed backfill enqueued %d replies", got)
+	}
+	if err := svc.bootstrap(ctx, node, work); err != nil {
+		t.Fatal(err)
+	}
+	if cursor, err := st.Cursor(ctx, testNode); cursor != "50" || err != nil {
+		t.Fatalf("settled backfill cursor = %q (%v)", cursor, err)
+	}
+	if replies, notifications := countKeys(t, st, "lead-reply:"), countKeys(t, st, "notify:"); attempts != 2 || replies != 1 || notifications != 0 {
+		t.Fatalf("detail attempts=%d reply outbox=%d attention notifications=%d", attempts, replies, notifications)
 	}
 }
 

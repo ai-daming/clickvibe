@@ -170,7 +170,9 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	defer cancel()
 
 	log := a.logger()
-	if store.IsPreflightRecoveryKey(item.Key) {
+	if p.LeadReply != nil {
+		log = log.With("phase", "lead-reply:send")
+	} else if store.IsPreflightRecoveryKey(item.Key) {
 		log = log.With("phase", "preflight:recovery-text")
 	}
 	var sent feishu.SentMessage

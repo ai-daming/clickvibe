@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 16
+const schemaVersion = 17
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -683,6 +683,37 @@ PRAGMA user_version = 16;
 	return err
 }
 
+// Recover only the verbatim public projection still in the SSE window.
+const migrationV17 = `
+CREATE TABLE lead_public_replies (
+ turn_id INTEGER PRIMARY KEY REFERENCES lead_decisions(turn_id),
+ task_id TEXT NOT NULL REFERENCES tasks(id),
+ status TEXT NOT NULL,
+ text TEXT NOT NULL,
+ accepted_at INTEGER NOT NULL
+);
+WITH events AS (
+ SELECT id, task_id, run_id, created_at,
+        CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload
+ FROM api_events WHERE type='task.lead_reply'
+)
+INSERT INTO lead_public_replies(turn_id,task_id,status,text,accepted_at)
+SELECT d.turn_id,d.task_id,d.action,json_extract(e.payload,'$.text'),e.created_at
+FROM events e JOIN lead_decisions d ON d.task_id=e.task_id AND d.turn_id=e.run_id
+WHERE json_extract(e.payload,'$.task_id')=d.task_id
+ AND json_type(e.payload,'$.turn_id')='integer'
+ AND json_extract(e.payload,'$.turn_id')=d.turn_id
+ AND json_type(e.payload,'$.decision_id')='integer'
+ AND json_extract(e.payload,'$.decision_id')=d.turn_id
+ AND json_extract(e.payload,'$.status')=d.action
+ AND json_type(e.payload,'$.text')='text'
+ AND e.created_at>0
+ORDER BY e.id
+ON CONFLICT(turn_id) DO NOTHING;
+CREATE INDEX lead_public_replies_by_task ON lead_public_replies(task_id,accepted_at,turn_id);
+PRAGMA user_version = 17;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -781,6 +812,9 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 16:
+			_, err := tx.Exec(migrationV17)
+			return err
 		case schemaVersion:
 			return nil
 		default:

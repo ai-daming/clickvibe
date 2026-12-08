@@ -60,6 +60,8 @@ type intakeCardFixture struct {
 	patchStatus      int    // nonzero: respond with this refusal status
 	patchBody        string // body for patchStatus
 	failNextText     int    // first N text replies answer 500
+	dropFirstText    bool   // accept the first text reply and disconnect before acknowledgement
+	textReceipts     map[string]bool
 
 	mu          sync.Mutex
 	patchBodies []string // raw JSON per PATCH attempt
@@ -128,6 +130,24 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		if fx.textFailDue() {
 			http.Error(w, "busy", http.StatusInternalServerError)
 			return
+		}
+		if fx.dropFirstText {
+			fx.mu.Lock()
+			if fx.textReceipts == nil {
+				fx.textReceipts = make(map[string]bool)
+			}
+			first := len(fx.textReceipts) == 0
+			fx.textReceipts[body.UUID] = true
+			fx.mu.Unlock()
+			if first {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
 		}
 		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_fallback_reply","root_id":"om_root"}}`)
 	})

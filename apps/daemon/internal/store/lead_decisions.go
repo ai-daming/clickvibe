@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
+	"time"
 )
 
 const (
@@ -72,6 +74,37 @@ type LeadReplyEvent struct {
 	Text       string `json:"text"`
 }
 
+type AcceptedLeadReply struct {
+	LeadReplyEvent
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+// AcceptedLeadReplies reads the latest public replies for a single task, in
+// chronological order. The decision and mailbox payloads stay private.
+func (tx *Tx) AcceptedLeadReplies(taskID string) ([]AcceptedLeadReply, error) {
+	rows, err := tx.Query(`SELECT turn_id,status,text,accepted_at FROM lead_public_replies
+     WHERE task_id=? ORDER BY accepted_at DESC,turn_id DESC LIMIT 250`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var replies []AcceptedLeadReply
+	for rows.Next() {
+		var reply AcceptedLeadReply
+		var acceptedAt int64
+		if err := rows.Scan(&reply.TurnID, &reply.Status, &reply.Text, &acceptedAt); err != nil {
+			return nil, err
+		}
+		reply.TaskID, reply.DecisionID, reply.AcceptedAt = taskID, reply.TurnID, fromNS(acceptedAt)
+		replies = append(replies, reply)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(replies)
+	return replies, nil
+}
+
 // AcceptLeadDecision is called from the transaction that finishes the Lead
 // turn. Only one decision and one public reply can commit for that turn.
 func (tx *Tx) AcceptLeadDecision(decision LeadDecision, publicText string) error {
@@ -87,9 +120,14 @@ func (tx *Tx) AcceptLeadDecision(decision LeadDecision, publicText string) error
 	if err := requireOne(result); err != nil {
 		return err
 	}
-	if err := tx.RunEvent("task.lead_reply", decision.TaskID, decision.TurnID, LeadReplyEvent{
+	acceptedAt := time.Now().UTC()
+	if _, err := tx.Exec(`INSERT INTO lead_public_replies(turn_id,task_id,status,text,accepted_at) VALUES (?,?,?,?,?)`,
+		decision.TurnID, decision.TaskID, decision.Action, publicText, ns(acceptedAt)); err != nil {
+		return err
+	}
+	if err := tx.insertEventAt("task.lead_reply", decision.TaskID, &decision.TurnID, LeadReplyEvent{
 		TaskID: decision.TaskID, TurnID: decision.TurnID, DecisionID: decision.TurnID, Status: decision.Action, Text: publicText,
-	}); err != nil {
+	}, acceptedAt); err != nil {
 		return err
 	}
 	if decision.Status == LeadDecisionCompleted {

@@ -48,8 +48,9 @@ func (s *Service) deliverLeadReply(ctx context.Context, st *nodeState, reply dae
 	return err
 }
 
-// Recover the retained public journal for existing bindings before the
-// snapshot cursor advances. A failed read or enqueue leaves resync pending.
+// Recover public replies for existing bindings before the snapshot cursor
+// advances. Task identity survives terminal transitions between snapshot and
+// detail reads. A failed read or enqueue leaves the cursor unadvanced.
 func (s *Service) recoverLeadReplies(ctx context.Context, st *nodeState, task *daemonclient.Task) error {
 	if !validTask(task) || !s.ownedByThisNode(st, task) {
 		return nil

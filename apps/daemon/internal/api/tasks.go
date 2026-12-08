@@ -36,11 +36,11 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
 	store.Task
-	Runs             []store.Run     `json:"runs"`
-	RunTree          []store.RunNode `json:"run_tree"`
-	Attention        *taskAttention  `json:"attention"`
-	LeadReplies      []taskLeadReply `json:"lead_replies,omitempty"`
-	LeadConversation bool            `json:"lead_conversation,omitempty"`
+	Runs             []store.Run               `json:"runs"`
+	RunTree          []store.RunNode           `json:"run_tree"`
+	Attention        *taskAttention            `json:"attention"`
+	LeadReplies      []store.AcceptedLeadReply `json:"lead_replies,omitempty"`
+	LeadConversation bool                      `json:"lead_conversation,omitempty"`
 }
 
 type taskAttention struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +144,94 @@ func TestTaskConversationAuthorizationAndAcceptedHistory(t *testing.T) {
 				t.Fatalf("SSE action did not correlate to public reply: %s (%v)", actions[i], err)
 			}
 		})
+	}
+}
+
+func TestTaskConversationSurvivesEventExpiryAndRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "daemon.db")
+	db, err := store.Open(path, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	const repo = "example/project"
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	seed := store.Task{State: store.Running, Repo: repo, IssueNumber: 1, IssueKey: repo + "#1", CreatedAt: now}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{seed}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repo})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("tasks = %v (%v)", tasks, err)
+	}
+	task := tasks[0]
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		lead := store.LeadActorID(task.ID)
+		if err := tx.CreateActor(&store.Actor{TaskID: task.ID, ID: lead, Role: "lead", State: store.ActorIdle}); err != nil {
+			return err
+		}
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: lead, TriggerKind: "human_input"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		actor, err := tx.Actor(task.ID, lead)
+		if err != nil {
+			return err
+		}
+		turn.Status, actor.State = store.TurnDone, store.ActorIdle
+		if err := tx.FinishActorTurn(&turn, actor); err != nil {
+			return err
+		}
+		return tx.AcceptLeadDecision(store.LeadDecision{TaskID: task.ID, TurnID: turn.ID, Action: "answer",
+			Status: store.LeadDecisionCompleted, Decision: json.RawMessage(`{"raw":"private verdict"}`)}, "Exact safe reply")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() []store.AcceptedLeadReply {
+		h := New(Options{Store: db, Token: "test-token"})
+		rec := authHTTP(h, "GET", "/api/v1/tasks/"+task.ID, "", nil, "Authorization", "Bearer test-token")
+		requireCode(t, rec, http.StatusOK)
+		var detail taskDetail
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(rec.Body.String(), "private verdict") {
+			t.Fatal("private verdict reached readback")
+		}
+		return detail.LeadReplies
+	}
+	before := read()
+	if len(before) != 1 || before[0].Text != "Exact safe reply" || before[0].AcceptedAt.IsZero() {
+		t.Fatalf("before expiry retained replies = %v", before)
+	}
+	for range 8 {
+		if err := db.AppendEvent(ctx, "fixture.expire", task.ID, struct{}{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var events, attentions int
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.QueryRow("SELECT COUNT(*) FROM api_events WHERE type='task.lead_reply' AND task_id=?", task.ID).Scan(&events); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT COUNT(*) FROM attentions WHERE task_id=?", task.ID).Scan(&attentions)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(path, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := read()
+	t.Logf("retained SSE replies=%d durable snapshot replies=%d attentions=%d", events, len(after), attentions)
+	if events != 0 || attentions != 0 || len(after) != 1 || after[0] != before[0] {
+		t.Fatalf("after expiry and restart replies = %v, want %v", after, before)
 	}
 }

@@ -33,12 +33,16 @@ func (tx *Tx) RunEvent(eventType, taskID string, runID int64, payload any) error
 }
 
 func (tx *Tx) insertEvent(eventType, taskID string, runID *int64, payload any) error {
+	return tx.insertEventAt(eventType, taskID, runID, payload, time.Now().UTC())
+}
+
+func (tx *Tx) insertEventAt(eventType, taskID string, runID *int64, payload any, createdAt time.Time) error {
 	data, err := encode(payload)
 	if err != nil {
 		return err
 	}
 	result, err := tx.Exec("INSERT INTO api_events(type, task_id, run_id, payload_json, created_at) VALUES (?,?,?,?,?)",
-		eventType, taskID, runID, data, ns(time.Now().UTC()))
+		eventType, taskID, runID, data, ns(createdAt))
 	if err != nil {
 		return err
 	}

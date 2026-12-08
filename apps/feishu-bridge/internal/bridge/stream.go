@@ -162,7 +162,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				s.logger().Warn("snapshot resync failed; retrying", "node", st.client.ID(), "err", err)
+				s.logger().Warn("snapshot resync failed; retrying", "node", st.client.ID(), "cause", st.client.ErrorSummary(err))
 				s.sleep(ctx, defaultReconnectBackoff)
 				continue
 			}
@@ -174,7 +174,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				s.logger().Warn("snapshot bootstrap failed; retrying", "node", st.client.ID(), "err", err)
+				s.logger().Warn("snapshot bootstrap failed; retrying", "node", st.client.ID(), "cause", st.client.ErrorSummary(err))
 				s.sleep(ctx, defaultReconnectBackoff)
 				continue
 			}
@@ -275,10 +275,8 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 		st.progress = make(map[string]*progressWindow)
 		st.revs = make(map[string]int64)
 		for i := range snap.Tasks {
-			if st.resynced {
-				if err := s.recoverLeadReplies(ctx, st, &snap.Tasks[i]); err != nil {
-					return err
-				}
+			if err := s.recoverLeadReplies(ctx, st, &snap.Tasks[i]); err != nil {
+				return fmt.Errorf("Lead reply backfill: %w", err)
 			}
 			if err := s.processSnapshotTask(ctx, st, &snap.Tasks[i]); err != nil {
 				if isPromotionPending(err) {
