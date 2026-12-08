@@ -45,6 +45,7 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 		{name: "conflict and mismatch share a fetch", conflict: true, mismatch: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "snapshot mismatch alone detects drift", mismatch: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "snapshot mismatch without drift", mismatch: true, wantFetches: 1, wantErr: merge.ErrStaleReview},
+		{name: "conflict_and_mismatch_without_drift", conflict: true, mismatch: true, wantFetches: 1, wantMessage: eligibilityError},
 		{name: "conflict on current base", conflict: true, wantFetches: 1, wantMessage: eligibilityError},
 		{name: "draft", draft: true, wantMessage: eligibilityError},
 		{name: "draft with mismatch", draft: true, conflict: true, mismatch: true, latest: advancedBase, wantMessage: eligibilityError},

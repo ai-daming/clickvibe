@@ -1150,7 +1150,7 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 				}
 				return merge.PullRequest{}, baseDriftHandled
 			}
-			if pr.BaseSHA != base {
+			if pr.BaseSHA != base && !pr.Conflicting {
 				return merge.PullRequest{}, merge.ErrStaleReview
 			}
 		}
