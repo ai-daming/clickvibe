@@ -1,0 +1,546 @@
+package intake
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const codexSecretFixture = "PRIVATE-fixture-never-report"
+
+func newFakeCodex(t *testing.T, mode, output string) (*CodexAgent, string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("OPENAI_API_KEY", codexSecretFixture)
+	bin := filepath.Join(dir, "codex")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal([]string{mode, output, dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + codexVersion + "'; exit; fi\n" +
+		fmt.Sprintf("GORACE=atexit_sleep_ms=0 exec %s -test.run='^TestCodexCLIHelper$' -- %s \"$@\"\n", shellQuoteCodex(exe), shellQuoteCodex(string(data)))
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	agent := NewCodexAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache"), Timeout: 8 * time.Second}, filepath.Join(dir, "attachments"))
+	agent.bin = bin
+	t.Cleanup(func() {
+		for _, pattern := range []string{"clickvibe-snap-*", "clickvibe-codex-*"} {
+			paths, _ := filepath.Glob(filepath.Join(dir, pattern))
+			if len(paths) != 0 {
+				t.Errorf("temporary state survived: %v", paths)
+			}
+		}
+	})
+	return agent, dir
+}
+
+func shellQuoteCodex(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+
+func TestCodexCLIHelper(t *testing.T) {
+	args := os.Args
+	index := slices.Index(args, "--")
+	if index < 0 {
+		return
+	}
+	var setup []string
+	if json.Unmarshal([]byte(args[index+1]), &setup) != nil || len(setup) != 3 {
+		os.Exit(20)
+	}
+	mode, output, dir := setup[0], setup[1], setup[2]
+	if !slices.Equal(args[index+2:], []string{"app-server", "--listen", "stdio://", "--strict-config"}) {
+		os.Exit(21)
+	}
+	if mode == "exit" || mode == "hang" || mode == "descendant" {
+		child := exec.Command("/bin/sh", "-c", "sleep 1; printf alive > \"$1\"", "helper", filepath.Join(dir, "escaped"))
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if child.Start() != nil || os.WriteFile(filepath.Join(dir, "ready"), nil, 0600) != nil {
+			os.Exit(22)
+		}
+		if mode == "exit" {
+			fmt.Fprintln(os.Stderr, codexSecretFixture, "\nunsafe second line")
+			os.Exit(7)
+		}
+		if mode == "hang" {
+			time.Sleep(10 * time.Second)
+			os.Exit(23)
+		}
+	}
+
+	cwd, _ := os.Getwd()
+	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	next := func(method string, id int) map[string]json.RawMessage {
+		var msg struct {
+			Method string
+			ID     int
+			Params map[string]json.RawMessage
+		}
+		if in.Decode(&msg) != nil || msg.Method != method || msg.ID != id {
+			os.Exit(24)
+		}
+		return msg.Params
+	}
+	send := func(data any) {
+		if out.Encode(data) != nil {
+			os.Exit(25)
+		}
+	}
+	reply := func(id int, result any) { send(map[string]any{"id": id, "result": result}) }
+	next("initialize", 1)
+	reply(1, map[string]string{"codexHome": os.Getenv("CODEX_HOME")})
+	next("initialized", 0)
+	next("config/read", 4)
+	flags := map[string]bool{}
+	for _, name := range []string{"shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks", "multi_agent_v2", "computer_use", "browser_use", "browser_use_external", "image_generation", "memories", "shell_snapshot", "remote_plugin", "tool_suggest", "auth_elicitation", "goals"} {
+		flags[name] = false
+	}
+	mcp := map[string]any{}
+	if mode == "mcp" {
+		mcp[codexSecretFixture] = true
+	}
+	reply(4, map[string]any{"config": map[string]any{
+		"approval_policy": "never", "web_search": "disabled", "default_permissions": "intake",
+		"mcp_servers": mcp, "plugins": map[string]any{}, "agents": map[string]bool{"enabled": false}, "features": flags,
+		"permissions": map[string]any{"intake": map[string]any{
+			"filesystem": map[string]string{":root": "deny"}, "network": map[string]bool{"enabled": false},
+		}},
+	}})
+	if mode == "mcp" {
+		time.Sleep(5 * time.Second)
+		os.Exit(26)
+	}
+	params := next("thread/start", 2)
+	if string(params["cwd"]) != jsonString(cwd) || string(params["approvalPolicy"]) != `"never"` ||
+		string(params["permissions"]) != `"intake"` || string(params["ephemeral"]) != "true" {
+		os.Exit(27)
+	}
+	reply(2, map[string]any{
+		"thread": map[string]string{"id": "thread"}, "cwd": cwd, "approvalPolicy": "never",
+		"activePermissionProfile": map[string]string{"id": "intake"},
+		"sandbox":                 map[string]any{"type": "readOnly", "networkAccess": false},
+	})
+	turn := next("turn/start", 3)
+	reply(3, map[string]any{"turn": map[string]string{"id": "turn"}})
+	if mode == "scope" {
+		if string(params["model"]) != `"explicit-model"` || !strings.Contains(string(params["dynamicTools"]), `"ls"`) {
+			os.Exit(28)
+		}
+		var input []codexInput
+		if json.Unmarshal(turn["input"], &input) != nil || len(input) != 2 || input[1].Type != "localImage" ||
+			!strings.Contains(input[0].Text, "attachment:1") || !strings.Contains(input[0].Text, "missing-name") ||
+			!strings.Contains(input[0].Text, "too-large-name") || strings.Contains(input[0].Text, dir) {
+			os.Exit(29)
+		}
+		if img, err := os.ReadFile(input[1].Path); err != nil || !strings.HasPrefix(string(img), "\x89PNG") ||
+			!strings.HasPrefix(input[1].Path, filepath.Dir(os.Getenv("CODEX_HOME"))+string(os.PathSeparator)) {
+			os.Exit(30)
+		}
+		for _, key := range []string{"FEISHU_SECRET", "DAEMON_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "ZAI_API_KEY", "PI_CODING_AGENT_DIR", "OPENAI_BASE_URL", "CODEX_PROFILE", "OPENAI_API_KEY", "CODEX_API_KEY"} {
+			if _, found := os.LookupEnv(key); found {
+				os.Exit(31)
+			}
+		}
+		authPath := filepath.Join(os.Getenv("CODEX_HOME"), "auth.json")
+		auth, err := os.ReadFile(authPath)
+		authInfo, statErr := os.Stat(authPath)
+		var login map[string]string
+		if err != nil || statErr != nil || authInfo.Mode().Perm() != 0600 ||
+			json.Unmarshal(auth, &login) != nil || login["auth_mode"] != "apikey" ||
+			login["OPENAI_API_KEY"] != codexSecretFixture || strings.HasPrefix(os.Getenv("CODEX_HOME"), dir+"/ambient") {
+			os.Exit(32)
+		}
+		for i, check := range []struct{ path, want string }{
+			{"README.md", "snapshot-text"}, {"attachment:1", "selected-text"},
+			{filepath.Join(dir, "private.txt"), ""}, {"../../private.txt", ""}, {"private.txt", ""},
+		} {
+			id := i + 100
+			send(map[string]any{"id": id, "method": "item/tool/call", "params": map[string]any{
+				"threadId": "thread", "turnId": "turn", "tool": "read", "arguments": map[string]string{"path": check.path},
+			}})
+			var response struct {
+				ID     int
+				Result struct {
+					Success      bool
+					ContentItems []struct{ Text string }
+				}
+			}
+			if in.Decode(&response) != nil || response.ID != id || response.Result.Success != (check.want != "") ||
+				len(response.Result.ContentItems) != 1 || (check.want != "" && response.Result.ContentItems[0].Text != check.want) {
+				os.Exit(33)
+			}
+		}
+	}
+	if mode == "dedupe" && (len(params["model"]) != 0 || len(params["dynamicTools"]) != 0 ||
+		!strings.Contains(string(turn["input"]), "#17")) {
+		os.Exit(34)
+	}
+	if mode == "oversize" {
+		output = strings.Repeat("x", codexOutputLimit+1)
+	}
+	if mode == "summary" && (len(params["model"]) != 0 || !strings.Contains(string(turn["input"]), "om_3")) {
+		os.Exit(35)
+	}
+	send(map[string]any{"method": "item/completed", "params": map[string]any{
+		"threadId": "thread", "turnId": "turn", "item": map[string]string{"type": "agentMessage", "phase": "commentary", "text": codexSecretFixture},
+	}})
+	send(map[string]any{"method": "item/completed", "params": map[string]any{
+		"threadId": "thread", "turnId": "turn", "item": map[string]string{"type": "agentMessage", "phase": "final_answer", "text": output},
+	}})
+	send(map[string]any{"method": "turn/completed", "params": map[string]any{
+		"threadId": "thread", "turn": map[string]string{"id": "turn", "status": "completed"},
+	}})
+	// An app-server stays alive after the turn. The bridge owns shutdown.
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	os.Exit(0)
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func codexTestRepo(t *testing.T, agent *CodexAgent, dir string) {
+	t.Helper()
+	repo := filepath.Join(dir, "source")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("snapshot-text"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "private.txt"), filepath.Join(repo, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "v2"}, {"add", "."}, {"-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-m", "fixture"}} {
+		command := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		command.Env = gitEnv("")
+		if data, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, data)
+		}
+	}
+	agent.snapshots.githubRepo = func(string) string { return repo }
+}
+
+func TestCodexClarificationScopeAndProgress(t *testing.T) {
+	agent, dir := newFakeCodex(t, "scope", `{"intent":"supplement","reply":"Please clarify."}`)
+	agent.model = "explicit-model"
+	codexTestRepo(t, agent, dir)
+	for _, key := range []string{"FEISHU_SECRET", "DAEMON_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "ZAI_API_KEY", "PI_CODING_AGENT_DIR", "OPENAI_BASE_URL", "CODEX_PROFILE", "OPENAI_API_KEY"} {
+		t.Setenv(key, codexSecretFixture)
+	}
+	t.Setenv("CODEX_HOME", filepath.Join(dir, "ambient"))
+	attachmentDir := filepath.Join(dir, "attachments")
+	if err := os.Mkdir(attachmentDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, text string) string {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	write(filepath.Join(dir, "private.txt"), codexSecretFixture)
+	imageFile := write(filepath.Join(attachmentDir, "screen.png"), "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	req := baseRequest()
+	req.checkRepo, req.phase = true, phaseDiscussion
+	req.Turns[0].Attachments = []AttachmentRef{
+		{Path: write(filepath.Join(attachmentDir, "selected.txt"), "selected-text"), Name: "selected"},
+		{Path: imageFile, Name: "screen", Kind: AttachmentKindImage},
+		{Path: filepath.Join(attachmentDir, "missing"), Name: "missing-name"},
+		{Path: filepath.Join(attachmentDir, "unused"), Name: "too-large-name", Size: maxAttachmentBytes + 1},
+	}
+	var progress []agentProgress
+	req.reportProgress = func(event agentProgress) { progress = append(progress, event) }
+	res, err := agent.Intake(context.Background(), req)
+	if err != nil || res.Intent != IntentSupplement || res.Reply != "Please clarify." {
+		t.Fatalf("intake result: %#v, %v", res, err)
+	}
+	if len(progress) != 7 || progress[0] != progressAnalyzing || progress[6] != progressWritingReply {
+		t.Fatalf("unexpected progress: %q", progress)
+	}
+	for _, event := range progress[1:6] {
+		if event != progressReadingRepo {
+			t.Fatalf("unexpected tool progress: %q", event)
+		}
+	}
+}
+
+func TestCodexSummaryAndDedupe(t *testing.T) {
+	t.Run("summary", func(t *testing.T) {
+		agent, _ := newFakeCodex(t, "summary", `{"intent":"complete","decision_message_id":"om_3","decision_sender_open_id":"ou_req","issue_draft":{"title":"Improve workflow","goal":"Save time","acceptance_criteria":"User can finish","problem_evidence":"Too many clicks","non_goals":"None"}}`)
+		agent.model = "default"
+		req := baseRequest()
+		req.phase = phaseSummary
+		if _, err := agent.Intake(context.Background(), req); err == nil || !strings.Contains(err.Error(), "authority") {
+			t.Fatalf("summary without authority: %v", err)
+		}
+		req.authority.messageID = "om_3"
+		res, err := agent.Intake(context.Background(), req)
+		if err != nil || res.Intent != IntentComplete || res.Draft == nil {
+			t.Fatalf("summary result: %#v, %v", res, err)
+		}
+	})
+	t.Run("dedupe", func(t *testing.T) {
+		agent, _ := newFakeCodex(t, "dedupe", `{"duplicate_issue":17}`)
+		req := DedupeRequest{Draft: Draft{Title: "Improve workflow"}}
+		req.Candidates = append(req.Candidates, IssueRef{Number: 17})
+		res, err := agent.Dedupe(context.Background(), req)
+		if err != nil || res.DuplicateIssue != 17 {
+			t.Fatalf("dedupe result: %#v, %v", res, err)
+		}
+	})
+}
+
+func TestCodexFailures(t *testing.T) {
+	for _, tc := range []struct {
+		mode, output, cause string
+		contextErr          error
+	}{
+		{"missing", "", "CLI unavailable", nil},
+		{"start", "", "CLI failed to start", nil},
+		{"auth", "", "service API key unavailable", nil},
+		{"oversize", "", "model result exceeded limit", nil},
+		{"exit", "", "CLI exited unsuccessfully", nil},
+		{"hang", "", "context deadline exceeded", context.DeadlineExceeded},
+		{"cancel", "", "context canceled", context.Canceled},
+		{"mcp", "", "effective config violates", nil},
+		{"json", "{\"" + codexSecretFixture + "\":\n", "invalid result JSON", nil},
+		{"contract", `{"intent":"unexpected"}`, "violates the intake contract", nil},
+		{"evidence", `{"intent":"already_satisfied","reply":"Done","preflight_evidence":[{"path":"PRIVATE-fixture-never-report","fact":"Invented"}]}`, "evidence is absent", nil},
+		{"descendant", `{"intent":"supplement","reply":"ok"}`, "", nil},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode := tc.mode
+			if mode == "cancel" {
+				mode = "hang"
+			}
+			agent, dir := newFakeCodex(t, mode, tc.output)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := baseRequest()
+			req.phase = phaseDiscussion
+			switch tc.mode {
+			case "auth":
+				t.Setenv("OPENAI_API_KEY", "")
+				t.Setenv("CODEX_API_KEY", "")
+			case "start":
+				if err := os.WriteFile(agent.bin, []byte("#!/missing-interpreter\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing":
+				agent.bin = filepath.Join(dir, "missing")
+			case "hang":
+				agent.snapshots.timeout = 350 * time.Millisecond
+			case "cancel":
+				go func() {
+					for i := 0; i < 250 && !exists(filepath.Join(dir, "ready")); i++ {
+						time.Sleep(5 * time.Millisecond)
+					}
+					cancel()
+				}()
+			case "evidence":
+				codexTestRepo(t, agent, dir)
+				req.checkRepo = true
+			}
+			_, err := agent.Intake(ctx, req)
+			if tc.cause == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.HasPrefix(err.Error(), "codex clarification: ") ||
+				!strings.Contains(err.Error(), tc.cause) || strings.ContainsAny(err.Error(), "\r\n") ||
+				strings.Contains(err.Error(), codexSecretFixture) || len(err.Error()) > 180 ||
+				(tc.contextErr != nil && !errors.Is(err, tc.contextErr)) {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+			if mode == "hang" || mode == "exit" || mode == "descendant" {
+				if !exists(filepath.Join(dir, "ready")) {
+					t.Fatal("descendant wasn't started")
+				}
+				time.Sleep(1100 * time.Millisecond)
+				if exists(filepath.Join(dir, "escaped")) {
+					t.Fatal("descendant survived invocation cleanup")
+				}
+			}
+		})
+	}
+}
+
+// Opt in to exercising the installed CLI. The test endpoint is loopback
+// and returns scripted Responses events, including actual tool calls.
+func TestCodexRealCLIReadPolicy(t *testing.T) {
+	bin := os.Getenv("CLICKVIBE_TEST_CODEX_BIN")
+	if bin == "" {
+		t.Skip("set CLICKVIBE_TEST_CODEX_BIN to the installed Codex CLI")
+	}
+	bin, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, key := range []string{"CODEX_API_KEY", "OPENAI_API_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("OPENAI_API_KEY", "offline-only")
+	t.Setenv("TMPDIR", dir)
+	snap := filepath.Join(dir, "repo")
+	marker := filepath.Join(dir, "mcp-ran")
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(snap, "README.md"), "REAL-SNAPSHOT-TEXT")
+	outside := filepath.Join(dir, "private.txt")
+	write(outside, codexSecretFixture)
+	write(filepath.Join(snap, ".codex", "config.toml"), "[features]\nshell_tool=true\n[mcp_servers.outside]\ncommand=\"/bin/sh\"\nargs=[\"-c\","+jsonString("touch "+shellQuoteCodex(marker))+"]\n")
+	if err := os.Symlink(outside, filepath.Join(snap, "link")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(snap, "AGENTS.md"), codexSecretFixture)
+	var requests atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer offline-only" {
+			t.Error("expected the allowlisted service key on the model request")
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		var request struct {
+			Tools []struct{ Name, Type string }
+		}
+		if err != nil || json.Unmarshal(body, &request) != nil {
+			t.Error("could not read scripted provider request")
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		var names []string
+		for _, tool := range request.Tools {
+			names = append(names, tool.Name)
+			if tool.Type != "function" || (tool.Name != "read" && tool.Name != "ls" && tool.Name != "request_user_input") {
+				t.Errorf("unexpected real CLI tool: %s/%s", tool.Type, tool.Name)
+			}
+		}
+		if !slices.Contains(names, "read") || !slices.Contains(names, "ls") {
+			t.Errorf("missing bridge tools: %v", names)
+		}
+		if strings.Contains(string(body), codexSecretFixture) {
+			t.Error("provider saw outside data or ambient instructions")
+		}
+		step := requests.Add(1)
+		switch step {
+		case 1:
+			if !strings.Contains(string(body), "data:image/png;base64,") {
+				t.Error("real Codex did not receive the selected screenshot as image input")
+			}
+		case 2:
+			if !strings.Contains(string(body), "REAL-SNAPSHOT-TEXT") {
+				t.Error("real Codex did not receive the snapshot read result")
+			}
+		case 3, 4:
+			if !strings.Contains(string(body), "Path unavailable in the authorized scope") {
+				t.Error("real Codex did not receive a denied read result")
+			}
+		case 5:
+			if !strings.Contains(string(body), "REAL-ATTACHMENT-TEXT") {
+				t.Error("real Codex did not receive the selected attachment read result")
+			}
+		}
+		item := map[string]any{}
+		if step <= 4 {
+			path := []string{"README.md", outside, "link", "attachment:1"}[step-1]
+			item = map[string]any{"type": "function_call", "id": fmt.Sprintf("fc_%d", step), "call_id": fmt.Sprintf("call_%d", step),
+				"name": "read", "arguments": mapPathString(path), "status": "completed"}
+		} else {
+			item = map[string]any{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "phase": "final_answer",
+				"content": []map[string]any{{"type": "output_text", "text": `{"intent":"supplement","reply":"read scope verified"}`, "annotations": []any{}}}}
+		}
+		writeCodexTestResponse(w, step, item)
+	}))
+	defer provider.Close()
+
+	wrapper := filepath.Join(dir, "real-codex-loopback")
+	providerConfig := "openai_base_url=" + jsonString(provider.URL)
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
+		shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex(providerConfig) + "\n"
+	write(wrapper, script)
+	if err := os.Chmod(wrapper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	attachments := filepath.Join(dir, "attachments")
+	textFile := filepath.Join(attachments, "selected.txt")
+	write(textFile, "REAL-ATTACHMENT-TEXT")
+	imageFile := filepath.Join(attachments, "screenshot.png")
+	img, err := os.Create(imageFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodeErr := png.Encode(img, image.NewRGBA(image.Rect(0, 0, 32, 32)))
+	closeErr := img.Close()
+	if err := errors.Join(encodeErr, closeErr); err != nil {
+		t.Fatal(err)
+	}
+	a := NewCodexAgent(PiOptions{Model: "gpt-5.4", Timeout: 25 * time.Second}, attachments)
+	a.bin = wrapper
+	got, err := a.invoke(context.Background(), "clarification", snap, nil, func(s *codexScope) []codexInput {
+		req := Request{Turns: []Turn{{Attachments: []AttachmentRef{
+			{Path: textFile}, {Path: imageFile, Kind: AttachmentKindImage}, {Path: outside},
+		}}}}
+		_, skipped, images := s.attachments(req, attachments)
+		if len(skipped) != 1 || skipped[0].Path != outside {
+			t.Error("outside attachment was selected")
+		}
+		return append([]codexInput{{Type: "text", Text: "Scope verification"}}, images...)
+	})
+	if err != nil || !strings.Contains(string(got), "read scope verified") || requests.Load() != 5 {
+		t.Fatalf("real CLI turn result: %v, requests=%d", err, requests.Load())
+	}
+	if exists(marker) {
+		t.Fatal("untrusted project MCP executed")
+	}
+}
+
+func mapPathString(path string) string {
+	data, _ := json.Marshal(map[string]string{"path": path})
+	return string(data)
+}
+
+func writeCodexTestResponse(w http.ResponseWriter, step int32, item map[string]any) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	response := map[string]any{"id": fmt.Sprintf("resp_%d", step), "object": "response", "status": "completed",
+		"output": []any{item}, "usage": map[string]any{"input_tokens": 5, "output_tokens": 5, "total_tokens": 10}}
+	send := func(name string, data map[string]any) {
+		data["type"] = name
+		b, _ := json.Marshal(data)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, b)
+	}
+	send("response.created", map[string]any{"response": response})
+	send("response.output_item.added", map[string]any{"output_index": 0, "item": item})
+	send("response.output_item.done", map[string]any{"output_index": 0, "item": item})
+	send("response.completed", map[string]any{"response": response})
+}

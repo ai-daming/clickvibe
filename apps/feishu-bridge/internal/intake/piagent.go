@@ -232,6 +232,25 @@ func (p *PiAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, 
 	defer os.RemoveAll(tmp)
 	_ = os.Chmod(tmp, 0o700)
 
+	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), buildDedupePrompt(req), nil, nil, nil)
+	if err != nil {
+		return DedupeResult{}, err
+	}
+	var res DedupeResult
+	if err := parseBoundedJSON(out, &res); err != nil {
+		return DedupeResult{}, fmt.Errorf("pi dedupe: %w", err)
+	}
+	if res.DuplicateIssue < 0 {
+		// Static category: the model-controlled number is never echoed.
+		return DedupeResult{}, errors.New("pi dedupe: negative duplicate_issue")
+	}
+	return res, nil
+}
+
+// buildDedupePrompt renders the narrow duplicate-detection prompt shared by
+// both backends: the draft, the candidate list, and nothing else. Candidates
+// outside the list do not exist; the model must never invent issue numbers.
+func buildDedupePrompt(req DedupeRequest) string {
 	var b strings.Builder
 	b.WriteString("你在判断一个新需求草稿是否与仓库已有 Open Issue 重复。候选清单之外的信息一律不存在，不要臆测编号。只输出 JSON。\n\n")
 	b.WriteString("草稿标题：" + req.Draft.Title + "\n目标：" + req.Draft.Goal + "\n\n候选 Issue：\n")
@@ -249,19 +268,7 @@ func (p *PiAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, 
 		}
 	}
 	b.WriteString(`只依据上面给出的候选判断。输出且只输出：{"duplicate_issue": <编号，无重复则为 0>}`)
-	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), b.String(), nil, nil, nil)
-	if err != nil {
-		return DedupeResult{}, err
-	}
-	var res DedupeResult
-	if err := parseBoundedJSON(out, &res); err != nil {
-		return DedupeResult{}, fmt.Errorf("pi dedupe: %w", err)
-	}
-	if res.DuplicateIssue < 0 {
-		// Static category: the model-controlled number is never echoed.
-		return DedupeResult{}, errors.New("pi dedupe: negative duplicate_issue")
-	}
-	return res, nil
+	return b.String()
 }
 
 // bodyExcerpt normalizes a raw issue body (whitespace collapsed) and caps
@@ -286,17 +293,22 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 }
 
 type branchPreparationError struct {
-	branch string // Set only after ref validation.
-	cause  error
+	backend string // Empty for Pi.
+	branch  string // Set only after ref validation.
+	cause   error
 }
 
 func (e *branchPreparationError) Error() string {
-	cause := ghDiagnostic(strings.TrimPrefix(e.cause.Error(), "pi: "))
+	backend := e.backend
+	if backend == "" {
+		backend = "pi"
+	}
+	cause := ghDiagnostic(strings.TrimPrefix(e.cause.Error(), backend+": "))
 	if e.branch == "" {
-		return "pi: target branch preparation failed: " + cause
+		return backend + ": target branch preparation failed: " + cause
 	}
 	// Keep the cause ahead of the branch when the notice bounds the message.
-	return "pi: target branch preparation failed: " + cause +
+	return backend + ": target branch preparation failed: " + cause +
 		" (explicit branch " + strconv.Quote(ghDiagnostic(e.branch)) + ")"
 }
 

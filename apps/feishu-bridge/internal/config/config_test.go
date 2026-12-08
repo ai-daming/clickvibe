@@ -358,6 +358,86 @@ func TestConfigHardeningRegressions(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// intake_agent.backend (issue #358): codex joins pi. The omitted backend
+// keeps the Pi defaults; an explicitly selected codex backend with an
+// omitted model resolves to the Codex CLI default sentinel instead.
+// ---------------------------------------------------------------------------
+
+// withIntakeAgent injects an intake_agent object literal into the base
+// config document, before the daemons section.
+func withIntakeAgent(agent string) string {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	return strings.Replace(fill, `"daemons"`, agent+`, "daemons"`, 1)
+}
+
+// TestLoadIntakeBackendPiSemanticsRetained pins the Pi path: an explicit
+// "pi" backend behaves exactly like the omitted key — model defaults to the
+// provider-qualified Pi default, and an explicit model is kept verbatim.
+func TestLoadIntakeBackendPiSemanticsRetained(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "pi"}`)))
+	if err != nil {
+		t.Fatalf("explicit pi backend must load: %v", err)
+	}
+	if cfg.IntakeAgent.Backend != IntakeBackendPi || cfg.IntakeAgent.Model != DefaultIntakeModel {
+		t.Fatalf("pi defaults: got backend=%q model=%q", cfg.IntakeAgent.Backend, cfg.IntakeAgent.Model)
+	}
+	const explicit = "zai/glm-4.6"
+	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "pi", "model": "`+explicit+`"}`)))
+	if err != nil {
+		t.Fatalf("pi with explicit model must load: %v", err)
+	}
+	if cfg.IntakeAgent.Model != explicit {
+		t.Fatalf("pi explicit model must be kept verbatim, got %q", cfg.IntakeAgent.Model)
+	}
+}
+
+// TestLoadIntakeBackendCodexExplicitAndDefault covers the codex backend
+// (issue #358): an explicit model name is preserved verbatim, the literal
+// "default" stays "default", and an omitted model resolves to the Codex
+// default sentinel rather than the Pi default model.
+func TestLoadIntakeBackendCodexExplicitAndDefault(t *testing.T) {
+	const explicit = "gpt-5.2-codex"
+	cfg, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex", "model": "`+explicit+`"}`)))
+	if err != nil {
+		t.Fatalf("codex with explicit model must load: %v", err)
+	}
+	if cfg.IntakeAgent.Backend != IntakeBackendCodex || cfg.IntakeAgent.Model != explicit {
+		t.Fatalf("codex explicit model: got backend=%q model=%q", cfg.IntakeAgent.Backend, cfg.IntakeAgent.Model)
+	}
+
+	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex", "model": "default"}`)))
+	if err != nil {
+		t.Fatalf("codex with literal default model must load: %v", err)
+	}
+	if cfg.IntakeAgent.Model != DefaultCodexIntakeModel {
+		t.Fatalf("codex literal default model: got %q", cfg.IntakeAgent.Model)
+	}
+
+	cfg, err = Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "codex"}`)))
+	if err != nil {
+		t.Fatalf("codex with omitted model must load: %v", err)
+	}
+	if cfg.IntakeAgent.Model != DefaultCodexIntakeModel {
+		t.Fatalf("codex omitted model must use %q, got %q", DefaultCodexIntakeModel, cfg.IntakeAgent.Model)
+	}
+}
+
+// TestLoadRejectsUnknownIntakeBackendNamesSupported covers the rejection
+// path: an unknown backend still fails through Load, and the bounded error
+// names both supported backends.
+func TestLoadRejectsUnknownIntakeBackendNamesSupported(t *testing.T) {
+	_, err := Load(writeTempConfig(t, withIntakeAgent(`"intake_agent": {"backend": "claude"}`)))
+	if err == nil {
+		t.Fatal("unknown backend must be rejected")
+	}
+	for _, want := range []string{"intake_agent.backend", strconv.Quote(IntakeBackendPi), strconv.Quote(IntakeBackendCodex)} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q must mention %s", err, want)
+		}
+	}
+}
+
 func TestValidateBaseURLRejectsCredentialsQueryFragment(t *testing.T) {
 	cases := map[string]string{
 		"userinfo":   "https://user:secret@example.com",
