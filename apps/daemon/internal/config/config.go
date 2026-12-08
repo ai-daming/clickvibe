@@ -226,15 +226,16 @@ type repoDoc struct {
 // hotOverrideDoc is the only set of members accepted in an HTTP override
 // payload. Identity, credentials, and other startup-only settings are excluded.
 type hotOverrideDoc struct {
-	Enabled                   *bool          `json:"enabled,omitempty"`
-	MergePolicy               *string        `json:"merge_policy,omitempty"`
-	MaxWorkersPerTask         *int           `json:"max_workers_per_task,omitempty"`
-	MaxActiveTasks            activeTasksCap `json:"max_active_tasks"`
-	WorkerTurnTimeoutMinutes  *int           `json:"worker_turn_timeout_minutes,omitempty"`
-	MaxConsecutiveDesignTrips *int           `json:"max_consecutive_design_trips,omitempty"`
-	RequiredLabel             *string        `json:"required_label,omitempty"`
-	GitHubCommentFeedback     *bool          `json:"github_comment_feedback,omitempty"`
-	Roles                     *Roles         `json:"roles,omitempty"`
+	BaseBranch                json.RawMessage `json:"base_branch,omitempty"`
+	Enabled                   *bool           `json:"enabled,omitempty"`
+	MergePolicy               *string         `json:"merge_policy,omitempty"`
+	MaxWorkersPerTask         *int            `json:"max_workers_per_task,omitempty"`
+	MaxActiveTasks            activeTasksCap  `json:"max_active_tasks"`
+	WorkerTurnTimeoutMinutes  *int            `json:"worker_turn_timeout_minutes,omitempty"`
+	MaxConsecutiveDesignTrips *int            `json:"max_consecutive_design_trips,omitempty"`
+	RequiredLabel             *string         `json:"required_label,omitempty"`
+	GitHubCommentFeedback     *bool           `json:"github_comment_feedback,omitempty"`
+	Roles                     *Roles          `json:"roles,omitempty"`
 }
 
 // rawDoc is the raw JSON document shape used during parsing.
@@ -831,25 +832,39 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 // (persisted HTTP overrides, sections 3.2 and 8). Only settings in
 // hotOverrideDoc are accepted. Non-object payloads and unknown keys are rejected.
 func (r Repo) WithOverride(data []byte) (Repo, error) {
-	repo, _, err := r.WithOverrideAndCap(data)
+	repo, _, err := r.WithOverrideFields(data)
 	return repo, err
 }
 
-// WithOverrideAndCap also returns the cap explicitly supplied by the override,
-// which the repository service needs to preserve file inheritance in storage.
-func (r Repo) WithOverrideAndCap(data []byte) (Repo, *int, error) {
+// RepoOverrideFields tracks explicitly supplied values for settings that
+// continue to inherit from the file when omitted from storage.
+type RepoOverrideFields struct {
+	BaseBranch     string
+	MaxActiveTasks *int
+}
+
+// WithOverrideFields also reports the values that must be persisted sparsely.
+func (r Repo) WithOverrideFields(data []byte) (Repo, RepoOverrideFields, error) {
+	var supplied RepoOverrideFields
 	if len(data) == 0 {
-		return r, nil, nil
+		return r, supplied, nil
 	}
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
-		return r, nil, fmt.Errorf("config: repo override must be a JSON object")
+		return r, supplied, fmt.Errorf("config: repo override must be a JSON object")
 	}
 	var ov hotOverrideDoc
 	if err := decodeConfig(data, &ov); err != nil {
-		return r, nil, fmt.Errorf("config: parse repo override: %w", err)
+		return r, supplied, fmt.Errorf("config: parse repo override: %w", err)
 	}
 	out := r
+	var branch string
+	if ov.BaseBranch != nil {
+		if err := json.Unmarshal(ov.BaseBranch, &branch); err != nil || !validShortGitBranch(branch) {
+			return r, supplied, fmt.Errorf("config: repo override base_branch must be a nonempty short Git branch name")
+		}
+		out.BaseBranch = branch
+	}
 	if ov.Enabled != nil {
 		out.Enabled = *ov.Enabled
 	}
@@ -878,9 +893,27 @@ func (r Repo) WithOverrideAndCap(data []byte) (Repo, *int, error) {
 		applyRolesOverlay(&out.Roles, ov.Roles)
 	}
 	if err := validateRepo(out); err != nil {
-		return r, nil, fmt.Errorf("config: %w", err)
+		return r, supplied, fmt.Errorf("config: %w", err)
 	}
-	return out, ov.MaxActiveTasks.value, nil
+	return out, RepoOverrideFields{BaseBranch: branch, MaxActiveTasks: ov.MaxActiveTasks.value}, nil
+}
+
+// Apply Git's refname rules for refs/heads/<branch> and require a short
+// target name. Keep validation in-process for persisted override reads.
+func validShortGitBranch(branch string) bool {
+	if branch == "" || branch == "HEAD" || strings.HasPrefix(branch, "-") ||
+		strings.HasPrefix(branch, "refs/") || strings.HasSuffix(branch, ".") ||
+		strings.Contains(branch, "..") || strings.Contains(branch, "@{") ||
+		strings.ContainsAny(branch, "~^:?*[\\") ||
+		strings.ContainsFunc(branch, func(r rune) bool { return r < ' ' || r == 0x7f || unicode.IsSpace(r) }) {
+		return false
+	}
+	for part := range strings.SplitSeq(branch, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 // FindRepo looks up a repo by name, case-insensitively on "owner/name".

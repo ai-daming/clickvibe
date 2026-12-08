@@ -303,7 +303,11 @@ paths:
     put:
       tags: [repos]
       summary: 更新仓库策略覆盖
-      description: 未提供的字段沿用当前仓库配置。
+      description: >-
+        未提供的字段沿用现有覆盖或继续继承。`base_branch` 仅在本地校验 Git 分支名语法。
+        生效默认分支变化会更新 ETag，已绑定的任务目标保持原值。
+        带幂等键的成功更新和响应在同一事务提交。相同键、方法、路径、请求体和 If-Match
+        重放已保存的响应，复用同一键提交不同请求返回 409。
       operationId: putRepoConfig
       parameters:
         - $ref: '#/components/parameters/Owner'
@@ -311,7 +315,7 @@ paths:
         - name: If-Match
           in: header
           required: true
-          description: 必填；与当前 ETag 匹配，否则 409
+          description: 单个强 ETag。新提交必须与当前 ETag 匹配，否则返回 409。
           schema: { type: string }
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1116,6 +1120,10 @@ components:
       description: 只接受可热编辑的字段。protected_branches 由 daemon.json 在启动时加载，PUT 请求包含该字段时返回 400。
       additionalProperties: false
       properties:
+        base_branch:
+          type: string
+          minLength: 1
+          description: 非空的 Git 短分支名，例如 release/next。显式值持久化为仓库默认目标分支，省略时保留已有覆盖或继续继承 daemon.json。
         merge_policy: { type: string, enum: [manual, auto-if-green] }
         roles:
           type: object

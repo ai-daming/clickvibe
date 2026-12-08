@@ -252,6 +252,11 @@ func TestProtectedBranchAttentionAPI(t *testing.T) {
 
 func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType string) []json.RawMessage {
 	t.Helper()
+	return readBranchEventsAfter(t, handler, count, eventType, 0, nil)
+}
+
+func readBranchEventsAfter(t *testing.T, handler http.Handler, count int, eventType string, after int64, connected func()) []json.RawMessage {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -261,6 +266,9 @@ func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType s
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", authHeader)
+	if after > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(after, 10))
+	}
 	res, err := server.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -268,6 +276,9 @@ func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType s
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("stream status = %d, headers = %v", res.StatusCode, res.Header)
+	}
+	if connected != nil {
+		connected()
 	}
 	scanner := bufio.NewScanner(res.Body)
 	events := make([]json.RawMessage, 0, count)
