@@ -269,7 +269,11 @@ func (s *Service) recordScopeReply(ctx context.Context, in *store.Intake, text, 
 
 func (s *Service) deliverScopeReply(ctx context.Context, in *store.Intake, through, text string) {
 	if err := s.enqueueNotice(ctx, in, "scope:"+through, text, in.RootMessageID); err != nil {
-		s.analysisFailure(ctx, in, through, "需求确认回复未排入发送队列（"+ghDiagnostic(err.Error())+"），点点会重试。")
+		cause := ghDiagnostic(err.Error())
+		if ctx.Err() == nil {
+			slog.Warn("could not enqueue intake scope reply", "intake", in.ID, "phase", "需求确认", "error", cause)
+		}
+		s.analysisFailure(ctx, in, through, "需求确认回复未排入发送队列（"+cause+"），点点会重试。")
 		return
 	}
 	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
