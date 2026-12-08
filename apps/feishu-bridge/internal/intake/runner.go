@@ -336,15 +336,13 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		turns = append(turns, turn)
 	}
 
-	routeDefault := s.baseBranchFor(in)
-	override, malformedTarget := activeTargetBranch(all, in.RequesterOpenID, routeDefault)
+	target, malformedTarget := activeTargetBranch(all, in.RequesterOpenID)
 	var pendingQ string
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
 	req := Request{
 		Repo:             in.Repo,
-		BaseBranch:       routeDefault,
 		Turns:            turns,
 		PendingQuestion:  pendingQ,
 		GHConfigDir:      s.ghConfigDirFor(in),
@@ -358,18 +356,36 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	switch {
 	case veto:
 		req.checkRepo = false
-	case cancelRequested && (override != "" || malformedTarget):
+	case cancelRequested:
 		req.checkRepo = false
 	case malformedTarget:
 		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（需要一个有效的短分支名）。"+targetBranchCorrection, last.MessageID)
 		return
 	default:
-		if override != "" {
-			req.BaseBranch = override
-			req.explicitBranch = true
-			req.checkRepo = true
+		// A selected target can change which scope the requester must confirm,
+		// so resolve the default before authorizing a summary for that target.
+		if target == "" {
+			req.authority = s.authorizeSummary(ctx, in, req, all, batch)
 		}
-		req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+		if req.checkRepo || target != "" || req.authority.messageID != "" {
+			branch, err := s.resolveDefaultBranch(ctx, in.Repo)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.noticeAndAdvance(ctx, &in, "读取仓库默认分支失败（"+ghDiagnostic(err.Error())+
+						"）。请联系管理员检查 Daemon 仓库配置，恢复后在当前话题继续提交需求。", last.MessageID)
+				}
+				return
+			}
+			req.BaseBranch = branch
+			if target != "" {
+				if target != branch {
+					req.BaseBranch = target
+					req.explicitBranch = true
+					req.checkRepo = true
+				}
+				req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+			}
+		}
 	}
 	if req.authority.messageID != "" {
 		req.phase = phaseSummary
@@ -443,6 +459,10 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		res = Result{Intent: IntentUnclear, Reply: "请需求提出人明确确认是否取消这条需求。"}
 	}
 
+	var override string
+	if req.explicitBranch {
+		override = req.BaseBranch
+	}
 	through := last.MessageID
 	switch res.Intent {
 	case IntentHold:
@@ -1003,11 +1023,21 @@ func (s *Service) recordAssistantAndAdvance(ctx context.Context, in *store.Intak
 	return true
 }
 
-func (s *Service) baseBranchFor(in store.Intake) string {
-	if r, ok := s.routeFor(in.Bot, in.ChatID); ok && r.BaseBranch != "" {
-		return r.BaseBranch
+func (s *Service) resolveDefaultBranch(ctx context.Context, repo string) (string, error) {
+	if s.opts.DefaultBranch == nil {
+		return "", errors.New("Daemon 仓库配置读取未配置")
 	}
-	return "main"
+	branch, err := s.opts.DefaultBranch(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	if branch == "" {
+		return "", errors.New("Daemon 仓库配置缺少 base_branch")
+	}
+	if err := validateBranch(ctx, branch); err != nil {
+		return "", err
+	}
+	return branch, nil
 }
 
 func (s *Service) ghConfigDirFor(in store.Intake) string {

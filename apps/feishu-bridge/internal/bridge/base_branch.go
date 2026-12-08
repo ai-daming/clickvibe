@@ -3,8 +3,8 @@ package bridge
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 )
 
@@ -13,8 +13,8 @@ const branchDisplayBudget = 120
 // validTaskTarget screens display data locally. The daemon owns validation,
 // remote existence checks and binding.
 func validTaskTarget(branch string) bool {
-	if branch == "" || strings.HasPrefix(branch, "-") ||
-		strings.HasPrefix(branch, "refs/") || strings.HasSuffix(branch, ".") ||
+	if branch == "" || branch == "@" || !utf8.ValidString(branch) || strings.HasPrefix(branch, "-") ||
+		strings.HasPrefix(strings.ToLower(branch), "refs/") || strings.HasSuffix(branch, ".") ||
 		strings.Contains(branch, "..") || strings.Contains(branch, "@{") ||
 		strings.ContainsAny(branch, "~^:?*[\\") ||
 		strings.ContainsFunc(branch, func(r rune) bool {
@@ -30,12 +30,13 @@ func validTaskTarget(branch string) bool {
 	return true
 }
 
-func (s *Service) taskBranchHighlight(route config.Route, task daemonclient.Task) string {
+func (s *Service) taskBranchHighlight(task daemonclient.Task) string {
 	branch, label := string(task.EffectiveBaseBranch), "🎯 非默认目标分支"
-	if branch == "" {
+	if !task.HasBranchBinding() {
 		branch, label = string(task.BaseBranch), "🎯 声明的非默认目标分支（待验证）"
 	}
-	if route.BaseBranch == "" || branch == route.BaseBranch || !validTaskTarget(branch) {
+	defaultBranch := string(task.DefaultBaseBranch)
+	if branch == defaultBranch || !validTaskTarget(defaultBranch) || !validTaskTarget(branch) {
 		return ""
 	}
 	return label + "：" + s.recoveryDiagnostic(branch, branchDisplayBudget)

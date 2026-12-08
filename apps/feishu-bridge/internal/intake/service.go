@@ -101,6 +101,9 @@ type Options struct {
 	Agent              Agent
 	GitHub             GitHub
 
+	// DefaultBranch reads the repository default from its owning Daemon.
+	DefaultBranch func(ctx context.Context, repo string) (string, error)
+
 	// Download is the Feishu resource downloader provided by the transport
 	// owner. Required.
 	Download Download

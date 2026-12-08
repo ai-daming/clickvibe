@@ -677,7 +677,7 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 		}
 		return s.attentionOutbox(&placeholder, detail, *detail.Attention), true, nil
 	default:
-		return s.startOutbox(route, &placeholder, *task), true, nil
+		return s.startOutbox(&placeholder, *task), true, nil
 	}
 }
 
@@ -748,7 +748,7 @@ func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Bi
 
 func (s *Service) executionTaskRef(route config.Route, binding *store.Binding, task *daemonclient.Task) taskRef {
 	ref := boundTaskRef(route, binding, task)
-	ref.branchHighlight = s.taskBranchHighlight(route, *task)
+	ref.branchHighlight = s.taskBranchHighlight(*task)
 	return ref
 }
 

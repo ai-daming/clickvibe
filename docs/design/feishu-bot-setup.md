@@ -61,4 +61,4 @@
 3. **拉群与绑定路由**：
    - 将机器人拉入目标项目群（支持多个项目共用同一个 Bot，1 个群对应 1 个 GitHub Repo）；
    - 通过 `GET /open-apis/im/v1/chats` 与 `/members` 获取群 `chat_id`（`oc_xxx`）和管理员 `open_id`（`ou_xxx`）；
-   - 在 `feishu-bridge.json` 的 `routes` 与 `daemon.json` 的 `repos` 中配置相同的 `repo` 和 `base_branch`，重启服务即可生效。
+   - 在 `feishu-bridge.json` 的 `routes` 与 `daemon.json` 的 `repos` 中配置相同的 `repo`。在 Daemon 中设置 `base_branch`，升级时删除 Bridge 配置中的 `routes[].base_branch`，保留 `gh_config_dir`。先启动支持仓库配置读取接口和任务 `default_base_branch` 字段的 Daemon，再启动 Bridge。
