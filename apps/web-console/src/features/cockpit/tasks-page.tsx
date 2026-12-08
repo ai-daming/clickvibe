@@ -149,7 +149,7 @@ export function TasksPage() {
             <TaskList tasks={filtered} attentions={attentions} />
           ) : (
             <Board tasks={filtered} attentions={attentions} />
-          )}{' '}
+          )}
         </>
       )}
 
@@ -177,31 +177,23 @@ function Board({
   const columns = other.length > 0 ? [...grouped, { key: 'other', heading: 'Other', items: other }] : grouped
 
   return (
-    <div data-testid="tasks-board-wrap">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
-        {columns.map((column) => (
-          <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
-            <h3
-              id={`board-${column.key}`}
-              className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
-            >
-              {column.heading}
-              <span className="tabular-nums">({column.items.length})</span>
-            </h3>
-            {column.items.length === 0 ? (
-              <p className="text-xs text-muted-foreground">Empty</p>
-            ) : (
-              <TaskList tasks={column.items} attentions={attentions} hint={false} />
-            )}
-          </section>
-        ))}
-      </div>
-      {tasks.length > 0 && (
-        <p className="mt-1 text-xs text-muted-foreground" data-testid="task-list-shortcut-hint">
-          <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move ·{' '}
-          <kbd className="font-mono">↵</kbd> open
-        </p>
-      )}
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
+      {columns.map((column) => (
+        <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
+          <h3
+            id={`board-${column.key}`}
+            className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+          >
+            {column.heading}
+            <span className="tabular-nums">({column.items.length})</span>
+          </h3>
+          {column.items.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Empty</p>
+          ) : (
+            <TaskList tasks={column.items} attentions={attentions} />
+          )}
+        </section>
+      ))}
     </div>
   )
 }

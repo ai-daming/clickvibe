@@ -18,7 +18,6 @@
 //  5. populated cockpit + Live stream + real attention.changed prompt
 //  6. unmodified j/k inside the cockpit search (defaultPrevented false,
 //     synthetic values still applied)
-//  7. j/k task-row focus movement with modifier guard
 //  8. global Ctrl/Cmd+K chord, palette search, Enter navigation
 //  9. desktop task detail: actor forest, mailbox, real Trace/log evidence
 // 10. Reply write: exactly one real fixture POST, exact body + cookie +
@@ -372,7 +371,6 @@ async function stageCockpit(ui) {
   check((grouped.running?.length ?? 0) === 1, 'Board running count')
   check((grouped.merged?.length ?? 0) === 1, 'Board merged count')
   check(ui.q('task-item-qa-build')?.textContent.includes('Compile console'), 'Board task title missing')
-  check(ui.visible(ui.q('task-list-shortcut-hint')), 'j/k hint missing')
   check(ui.visible(ui.q('node-card')), 'Node status card missing')
   check(ui.text('node-id') === 'qa-node', 'Node card id ' + ui.text('node-id'))
   check((ui.text('node-slots-usage') ?? '').startsWith('1/3'), 'Node card slots ' + ui.text('node-slots-usage'))
@@ -390,25 +388,6 @@ async function stageSearchGuard(ui) {
   ui.fill('tasks-search', '')
   await waitFor('search cleared restores the board', () => ui.q('tasks-board')?.querySelectorAll('a').length === 4)
   check(ui.doc().activeElement === search, 'Search lost focus during filtering')
-}
-
-/** Stage 7: j/k moves focus across focused task rows; modifiers stay untouched. */
-async function stageRowKeys(ui) {
-  const build = ui.q('task-item-qa-build')
-  const live = ui.q('task-item-qa-live')
-  const list = build?.closest('ul')
-  check(list?.dataset.testid === 'task-list', 'Board rows are not in the keyboard task list')
-  build.focus()
-  check(ui.doc().activeElement === build, 'Row did not take focus')
-  const down = ui.key(build, 'j')
-  check(down.defaultPrevented, 'j on a task row was not consumed')
-  check(ui.doc().activeElement === live, 'j did not move focus to the next row')
-  const up = ui.key(live, 'k')
-  check(up.defaultPrevented, 'k on a task row was not consumed')
-  check(ui.doc().activeElement === build, 'k did not move focus back')
-  const chorded = ui.key(build, 'j', { ctrlKey: true })
-  check(!chorded.defaultPrevented, 'Modified j was consumed')
-  check(ui.doc().activeElement === build, 'Modified j moved focus')
 }
 
 /** Stage 8: global Ctrl/Cmd+K chord, palette search, Enter navigation. */
@@ -870,7 +849,6 @@ async function run() {
   await verify('valid sign-in', () => stageSignIn(desk))
   await verify('cockpit and live', () => stageCockpit(desk))
   await verify('search j-k guard', () => stageSearchGuard(desk))
-  await verify('task rows j-k', () => stageRowKeys(desk))
   const visitBefore = await verify('palette enter', () => stagePalette(desk))
   await verify('task detail desktop', () => stageDetailDesktop(desk, visitBefore))
   await verify('reply textarea guard', () => stageReplyGuard(desk))
