@@ -542,6 +542,11 @@ func (c *TaskController) dispatch() error {
 			}
 		}
 		if err := c.deliver(rt, pending, initial, nil); err != nil {
+			if errors.Is(err, errUndeliveredLeadInput) {
+				// Keep admitted Worker mail queued while the Lead catches up.
+				rt.mailDirty = true
+				continue
+			}
 			if errors.Is(err, errStageDrain) {
 				// A committed stage drain is a safe paused condition: restore
 				// the mailbox flag so the input is retried after undrain.
@@ -597,6 +602,11 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		}
 		if settings.Draining && settings.DrainMode == store.DrainStage {
 			return errStageDrain
+		}
+		if rt.actor.Role == "worker" {
+			if err := checkWorkerAdmission(tx, task); err != nil {
+				return fmt.Errorf("Worker turn admission: %w", err)
+			}
 		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {

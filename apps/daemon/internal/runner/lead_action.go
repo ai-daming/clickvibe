@@ -22,19 +22,26 @@ type sameHeadDelivery struct {
 	verdict leadResult
 }
 
-// Check new input in the same transaction that claims the next operation.
-// An already-issued write uses its journal for read-back before this check.
-func checkLeadDeliveryAdmission(ctx context.Context, tx *store.Tx, task store.Task) (int64, error) {
-	turnID, _ := ctx.Value(leadEffectTurnKey{}).(int64)
-	pending, err := tx.PendingActorMessages(task.ID, store.LeadActorID(task.ID))
+func checkPendingLeadInput(tx *store.Tx, taskID string) error {
+	pending, err := tx.PendingActorMessages(taskID, store.LeadActorID(taskID))
 	if err != nil {
-		return 0, err
+		return err
 	}
 	for _, msg := range pending {
 		if msg.Kind == store.MailboxHumanReply || msg.Kind == "steer" {
-			return 0, errUndeliveredLeadInput
+			return errUndeliveredLeadInput
 		}
 	}
+	return nil
+}
+
+// Check new input in the same transaction that claims the next operation.
+// An already-issued write uses its journal for read-back before this check.
+func checkLeadDeliveryAdmission(ctx context.Context, tx *store.Tx, task store.Task) (int64, error) {
+	if err := checkPendingLeadInput(tx, task.ID); err != nil {
+		return 0, err
+	}
+	turnID, _ := ctx.Value(leadEffectTurnKey{}).(int64)
 	if turnID == 0 {
 		return 0, nil
 	}

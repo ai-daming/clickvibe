@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/google/uuid"
@@ -62,6 +63,10 @@ func (c *TaskController) Spawn(ctx context.Context, spec WorkerSpec) (WorkerStat
 
 func (c *TaskController) Send(ctx context.Context, id, message string, interrupt bool) (WorkerStatus, error) {
 	result := c.callWorker(ctx, workerCall{action: "send", id: id, message: message, interrupt: interrupt})
+	if result.status.WorkerID != "" && errors.Is(result.err, errUndeliveredLeadInput) {
+		// The interrupt was admitted. Its replacement turn is waiting in the mailbox.
+		result.status.Delivery, result.err = "queued", nil
+	}
 	return result.status, result.err
 }
 
@@ -249,6 +254,13 @@ func (c *TaskController) reportReplyRecap(turnID int64, message string) error {
 	return nil
 }
 
+func checkWorkerAdmission(tx *store.Tx, task store.Task) error {
+	if task.State != store.Running && task.State != store.NeedsInput {
+		return store.ErrConflict
+	}
+	return checkPendingLeadInput(tx, task.ID)
+}
+
 func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) {
 	if strings.TrimSpace(spec.Prompt) == "" || strings.TrimSpace(spec.Label) == "" {
 		return nil, errors.New("worker label and assignment are required")
@@ -258,6 +270,11 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 	}
 	if err := c.canRunWorker("", spec.TargetFiles); err != nil {
 		return nil, err
+	}
+	if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		return checkPendingLeadInput(tx, c.task.ID)
+	}); err != nil {
+		return nil, fmt.Errorf("Worker spawn admission: %w", err)
 	}
 	id := "w-" + uuid.NewString()
 	ws, err := c.config.CreateWorker(c.ctx, id)
@@ -275,13 +292,16 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		prompt = fmt.Sprintf("Task target branch: %s.\n\n%s", c.config.Repo.BaseBranch, prompt)
 	}
 	if err := c.beginTurn(rt, "initial", &prompt, true, false); err != nil {
+		if errors.Is(err, errStageDrain) {
+			err = errors.New("task is draining; new Worker spawn is paused")
+		}
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
 			defer cancel()
-			err = errors.Join(err, c.config.RemoveWorker(cleanup, rt.actor))
-		}
-		if errors.Is(err, errStageDrain) {
-			return nil, errors.New("task is draining; new Worker spawn is paused")
+			if cleanupErr := c.config.RemoveWorker(cleanup, rt.actor); cleanupErr != nil {
+				err = fmt.Errorf("%w (prepared Worker worktree cleanup failed: %s)", err,
+					summarizeExecutionError(github.RedactDiagnostic(cleanupErr.Error())))
+			}
 		}
 		return nil, err
 	}
@@ -305,8 +325,17 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 			return err
 		}
 	}
-	if err := c.enqueue(c.ctx, rt.actor.ID, c.leadID, "steer", call.interrupt, map[string]string{"message": call.message}); err != nil {
-		return err
+	if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkWorkerAdmission(tx, task); err != nil {
+			return err
+		}
+		return c.enqueueTx(tx, rt.actor.ID, c.leadID, "steer", call.interrupt, map[string]string{"message": call.message})
+	}); err != nil {
+		return fmt.Errorf("Worker send admission: %w", err)
 	}
 	rt.blocked = false
 	if rt.operation != nil || rt.stop != nil {
@@ -319,9 +348,8 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 	}
 	wasIdle := rt.turn == nil
 	if err := c.deliver(rt, pending, false, call.reply); err != nil {
-		if errors.Is(err, errStageDrain) {
-			// The steer message is already persisted; report it as queued and
-			// keep the mailbox dirty so dispatch retries after undrain.
+		if errors.Is(err, errStageDrain) || errors.Is(err, errUndeliveredLeadInput) {
+			// The steer message was admitted before the turn was blocked.
 			rt.mailDirty = true
 			answerWorker(call.reply, workerResponse{status: rt.status("queued")})
 			return nil
@@ -491,6 +519,10 @@ func (c *TaskController) enqueueWorkerResult(tx *store.Tx, kind string, payload 
 }
 
 func (c *TaskController) replacementCouldNotStart(rt *controllerActor, cause error) error {
+	if errors.Is(cause, errUndeliveredLeadInput) {
+		rt.mailDirty = true
+		return nil
+	}
 	actor := rt.actor
 	actor.State, actor.LastAction = store.ActorFailed, "worker_failed"
 	actor.LastSummary = shortActorSummary("Replacement turn could not start: " + cause.Error())

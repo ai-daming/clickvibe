@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -336,5 +339,170 @@ func TestLateReplyStopsUnjournaledLeadDelivery(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type leadBodyReadbackHost struct {
+	*reconHost
+	read func(context.Context) (merge.PullRequest, error)
+	edit func(context.Context, config.Repo, int, string) error
+}
+
+func (h leadBodyReadbackHost) GetPRDelivery(ctx context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
+	return h.read(ctx)
+}
+
+func (h leadBodyReadbackHost) UpdatePRBody(ctx context.Context, repo config.Repo, number int, body string) error {
+	return h.edit(ctx, repo, number, body)
+}
+
+func TestRunnerReturnsBodyReadbackStopToLead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		landed  bool
+		outcome string
+	}{
+		{name: "body unchanged", outcome: store.LeadDecisionSuperseded},
+		{name: "write landed", landed: true, outcome: store.LeadDecisionCompleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const originalBody = "Original PR body"
+			const proposedBody = "Proposed PR body"
+			const stop = "Stop further delivery and show me the result."
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			db, task, repo, root := newDetachedStore(t)
+			w := newWorktrees(t, newOriginRepo(t))
+			repo.BaseBranch = "main"
+			ws, err := w.Prepare(ctx, repo, task.IssueNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ws.Dir, "candidate.txt"), []byte("candidate"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			head, err := w.Commit(ctx, ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := `{"baseline":"` + head + `","decision":"APPROVE"}`
+			task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+				task.Branch, task.PRNumber, task.PRBody = ws.Branch, 61, originalBody
+				task.ReviewedBaseSHA, task.ReviewReport = ws.BaseSHA, report
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr := merge.PullRequest{Number: task.PRNumber, URL: "https://example.test/pr/61", State: "open",
+				HeadBranch: ws.Branch, BaseBranch: repo.BaseBranch, HeadSHA: head, Body: originalBody}
+			ghDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte("#!/bin/sh\necho 'HTTP 503' >&2\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", ghDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			client := github.New(nil)
+			intent := "update_pr_body:" + head
+			var writes, reads int
+			host := leadBodyReadbackHost{
+				reconHost: &reconHost{t: t, pr: pr, branchSHA: func(string) (string, bool, error) { return head, true, nil }},
+				read: func(ctx context.Context) (merge.PullRequest, error) {
+					reads++
+					if reads == 2 && !tc.landed {
+						if err := dialogueReply(ctx, db, task.ID, stop); err != nil {
+							return merge.PullRequest{}, err
+						}
+					}
+					return pr, nil
+				},
+				edit: func(ctx context.Context, repo config.Repo, number int, body string) error {
+					writes++
+					current, err := db.Task(ctx, task.ID)
+					if err != nil || current.PendingEffect != intent || number != task.PRNumber {
+						t.Errorf("write did not use the journaled PR: %+v (%v)", current, err)
+					}
+					if tc.landed {
+						pr.Body = body
+						if err := dialogueReply(ctx, db, task.ID, stop); err != nil {
+							return err
+						}
+					}
+					return client.UpdatePRBody(ctx, repo, number, body)
+				},
+			}
+			sessions := make(chan *mockSession, 2)
+			engine := Engine{Store: db, GitHub: host, Worktrees: w, LogRoot: root,
+				ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+				NewDriver: func(config.Role) (SessionDriver, error) {
+					session := newMockSession()
+					sessions <- session
+					return session, nil
+				},
+			}
+			done := make(chan error, 1)
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				done <- engine.Run(ctx, task)
+			}()
+			defer func() {
+				cancel()
+				<-exited
+			}()
+			first := nextValue(t, ctx, sessions)
+			nextValue(t, ctx, first.initial)
+			turn, err := db.ActiveActorTurn(ctx, task.ID, store.LeadActorID(task.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			first.finish(t, `{"status":"done","summary":"Ready","pr_body":"Proposed PR body"}`)
+			var second *mockSession
+			select {
+			case second = <-sessions:
+			case err := <-done:
+				current, readErr := db.Task(ctx, task.ID)
+				t.Fatalf("runner exited before returning to Lead: %v, state=%s, reason=%q, writes=%d reads=%d (task read: %v)",
+					err, current.State, current.ReconcileReason, writes, reads, readErr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if prompt := nextValue(t, ctx, second.initial); !strings.Contains(prompt, stop) {
+				t.Fatalf("next Lead turn did not receive the reply: %q", prompt)
+			}
+			current, err := db.Task(ctx, task.ID)
+			if err != nil || current.State != store.Running || current.PendingEffect != "" ||
+				current.ReconcileAction != "" || current.ReconcileReason != "" || current.ReviewReport != report ||
+				current.ReviewedBaseSHA != ws.BaseSHA || current.PRNumber != pr.Number || current.PRURL != pr.URL {
+				t.Fatalf("unexpected task after delivery handoff: %+v (%v)", current, err)
+			}
+			wantBody := originalBody
+			if tc.landed {
+				expected := current
+				expected.PRBody = proposedBody
+				wantBody = buildPRBody(&expected)
+			}
+			if writes != 1 || reads != 2 || pr.Body != wantBody {
+				t.Fatalf("writes=%d reads=%d body=%q, want 1 write, 2 reads, body=%q", writes, reads, pr.Body, wantBody)
+			}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				decision, err := tx.LeadDecision(task.ID, turn.ID)
+				if err == nil && (decision.Status != tc.outcome || decision.Effect != intent ||
+					!strings.Contains(string(decision.Decision), proposedBody)) {
+					t.Fatalf("unexpected settled delivery decision: %+v", decision)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				_, err := hitl.Apply(ctx, tx, task.ID, "cancel", hitl.ChannelControlAPI, nil)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := nextValue(t, ctx, done); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

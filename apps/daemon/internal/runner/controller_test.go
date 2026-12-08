@@ -226,6 +226,8 @@ func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewRepo
 			h.c.config.WorkerChanges = v
 		case func(context.Context) (string, error):
 			h.c.config.DrainMode = v
+		case func(*controllerHarness):
+			v(h)
 		}
 	}
 	go func() { result, err := h.c.Run(ctx); h.exit <- controllerExit{result, err} }()

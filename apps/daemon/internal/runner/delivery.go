@@ -95,6 +95,7 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 		return err
 	}
 	defer leave()
+	ctx = context.WithValue(ctx, downstreamDeliveryKey{}, true)
 	// Journaling a new operation always invalidates any earlier queued
 	// recovery authorization: each write binds only to its own record.
 	if err := e.updateDelivery(ctx, task, func(t *store.Task) {
@@ -110,7 +111,8 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 // updatePRBody performs the journaled PR body write with reconcile-first
 // retry. Only a transient, uncertain outcome (network fault or HTTP
 // 499/5xx) may be retried, and only after an authoritative read of the
-// same matching open PR proves the desired body is still absent. Permanent
+// matching open PR proves the desired body is absent and Lead still has
+// authority to issue the write. Permanent
 // failures return immediately carrying the original redacted, bounded CLI
 // cause; every retry delay is bounded and ctx-aware.
 func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
@@ -151,6 +153,27 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 		}
 		if deliveredBodyMatches(pr.Body, body) {
 			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		// Readback proved the requested change absent. Recheck the journal
+		// and Lead input together before admitting another write.
+		err := e.Store.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if !sameDeliverySnapshot(current, *task) {
+				return store.ErrConflict
+			}
+			_, err = checkLeadDeliveryAdmission(ctx, tx, current)
+			return err
+		})
+		if errors.Is(err, errUndeliveredLeadInput) {
+			if releaseErr := e.releaseObservedDelivery(ctx, task, "update_pr_body:"+head, err); releaseErr != nil {
+				return releaseErr
+			}
+		}
+		if err != nil {
+			return err
 		}
 		if attempt == maxAttempts {
 			return writeErr
@@ -256,12 +279,7 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 		if err != nil {
 			return err
 		}
-		if current.State != task.State || current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
-			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
-			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
-			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.ReviewedIssueDigest != task.ReviewedIssueDigest ||
-			current.EffectiveBaseBranch != task.EffectiveBaseBranch ||
-			(task.ReconcileAction != "" && current.Revision != task.Revision) {
+		if !sameDeliverySnapshot(current, *task) {
 			return store.ErrConflict
 		}
 		var turnID int64
@@ -306,6 +324,16 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 		*task = updated
 	}
 	return err
+}
+
+func sameDeliverySnapshot(current, expected store.Task) bool {
+	return current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
+		current.ReconcileAction == expected.ReconcileAction && current.Branch == expected.Branch &&
+		current.PRNumber == expected.PRNumber && current.PRBody == expected.PRBody &&
+		current.ReviewedSHA == expected.ReviewedSHA && current.ApprovedSHA == expected.ApprovedSHA &&
+		current.ReviewedBaseSHA == expected.ReviewedBaseSHA && current.ReviewedIssueDigest == expected.ReviewedIssueDigest &&
+		current.EffectiveBaseBranch == expected.EffectiveBaseBranch &&
+		(expected.ReconcileAction == "" || current.Revision == expected.Revision)
 }
 
 // recoveryConflict marks a lost recovery CAS so the stale snapshot never
@@ -683,7 +711,7 @@ func (e *Engine) releaseObservedDelivery(ctx context.Context, task *store.Task, 
 			return err
 		}
 		if current.State != store.Running || current.PendingEffect != effect ||
-			current.ReconcileAction != task.ReconcileAction {
+			!sameDeliverySnapshot(current, *task) {
 			return store.ErrConflict
 		}
 		if _, err := tx.RetireUnsentLeadGitHubEdits(task.ID); err != nil {
