@@ -16,6 +16,8 @@ type Requirement struct {
 	Kind    string `json:"kind"`
 	Name    string `json:"name"`
 	Command string `json:"command,omitempty"`
+	// DeclarationWithheld distinguishes suppressed text from an empty declaration.
+	DeclarationWithheld bool `json:"-"`
 	// CommandFromEvidence and Description are kept only so requirements
 	// persisted while free-text Verification created synthetic manual
 	// requirements still decode with their original JSON shape.
@@ -102,6 +104,8 @@ func EvaluateRequirements(requirements []Requirement, head, checkedHead string, 
 	for _, requirement := range requirements {
 		item := RequirementStatus{Requirement: requirement}
 		switch {
+		case requirement.DeclarationWithheld:
+			item.Deficit = "Verification declaration was withheld. Use a short plain-text name and, for Manual, a short command without credentials in the Issue."
 		case requirement.Name == "" || (requirement.Kind == Manual && requirement.Command == ""):
 			item.Deficit = "correct the malformed Verification requirement in the Issue"
 		case requirement.Kind == NamedCI:

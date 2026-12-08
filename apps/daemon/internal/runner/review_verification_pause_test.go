@@ -13,10 +13,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// verificationPauseIssue declares a named CI job, a manual command item and a
-// credential-bearing manual name: the first two exercise the outstanding
-// deficits, the last one proves unusable names never reach the pause text.
-const verificationPauseIssueBody = "## Verification\n- CI: build\n- Manual: latency | ./measure\n- Manual: token=secret-value | ./leak\n"
+var verificationPauseIssueBody = "## Verification\n- CI: build\n- Manual: latency | ./measure\n" +
+	"- Manual: credentials | ./leak --token=secret-value\n" +
+	"- Manual: oversized | ./too-long " + strings.Repeat("x", 2048) + "\n" +
+	"- Manual: missing-command\n"
 
 // wrongCandidateEvidence points the manual proof at another commit; the
 // credential-bearing malformed-URL evidence keeps everything else valid. Both
@@ -57,6 +57,17 @@ func assertVerificationPause(t *testing.T, engine *Engine, task store.Task, phas
 		detail.BaseSHA != reviewFrozenBase {
 		t.Fatalf("verification detail lost the candidate binding: %+v", detail)
 	}
+	if len(detail.Requirements) != 5 {
+		t.Fatalf("expected five recorded requirements, got %d", len(detail.Requirements))
+	}
+	for i, item := range detail.Requirements[2:4] {
+		if item.Complete || item.Name != "" || item.Command != "" || !strings.Contains(item.Deficit, "declaration was withheld") {
+			t.Errorf("requirement %d should be blocked with a withholding deficit and without its name or command", i+2)
+		}
+	}
+	if malformed := detail.Requirements[4]; malformed.Complete || !strings.Contains(malformed.Deficit, "malformed") {
+		t.Errorf("missing command should still be reported as malformed: %+v", malformed)
+	}
 	outstanding := 0
 	for _, item := range detail.Requirements {
 		if !item.Complete {
@@ -77,10 +88,10 @@ func assertVerificationPause(t *testing.T, engine *Engine, task store.Task, phas
 		t.Fatalf("no outstanding requirement recorded: %+v", detail.Requirements)
 	}
 	if !strings.Contains(attention.Prompt, "- `build`") || !strings.Contains(attention.Prompt, "`latency`") ||
-		strings.Contains(attention.Prompt, "`token") {
+		strings.Contains(attention.Prompt, "`credentials`") || strings.Contains(attention.Prompt, "`oversized`") {
 		t.Errorf("pause text lost the requirement names or leaked the unusable one: %q", attention.Prompt)
 	}
-	for _, banned := range []string{"./measure", "./leak", "insecure.example", "user:", "secret-value",
+	for _, banned := range []string{"./measure", "./leak", "./too-long", "insecure.example", "user:", "secret-value",
 		"https://bench.example/report", reviewCandidateHEAD,
 		"4444444444444444444444444444444444444444", "/approve", "/cancel", "/resume", "报告"} {
 		if strings.Contains(attention.Prompt, banned) {

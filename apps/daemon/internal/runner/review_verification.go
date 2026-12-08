@@ -82,6 +82,7 @@ func redactReviewRequirements(requirements []review.Requirement) []review.Requir
 		command := github.RedactDiagnostic(requirement.Command)
 		if name != requirement.Name || command != requirement.Command || len(command) > 2048 {
 			requirements[i].Name, requirements[i].Command = "", ""
+			requirements[i].DeclarationWithheld = true
 		}
 		requirements[i].Description = github.SummarizeDiagnostic(requirement.Description)
 	}
