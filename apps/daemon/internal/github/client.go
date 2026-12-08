@@ -154,17 +154,18 @@ func mapControlsToSpace(detail string) string {
 // error text. Spawn failures stay untyped local errors without an egress
 // diagnostic: no gh process ran, so there is no CLI evidence to hand off.
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
-	return c.command(ctx, repo, ModeSingle, 1, executable, args...)
-}
-
-func (c *Client) command(ctx context.Context, repo config.Repo, mode string, attempt int, executable string, args ...string) ([]byte, error) {
-	return c.commandWithResult(ctx, repo, mode, attempt, nil, executable, args...)
+	return c.commandWithResult(ctx, repo, ModeSingle, 1, nil, executable, args...)
 }
 
 // commandWithResult lets an operation consume an expected nonzero result
-// before it is reported as a diagnostic. Cancellation and other exit
-// statuses retain the ordinary command handling.
+// before it is reported as a diagnostic.
 func (c *Client) commandWithResult(ctx context.Context, repo config.Repo, mode string, attempt int, acceptResponse func([]byte) bool, executable string, args ...string) ([]byte, error) {
+	return c.command(ctx, repo, mode, attempt, acceptResponse, "", executable, args...)
+}
+
+// command runs one invocation. Prior detail is an already sanitized summary
+// used only when cancellation leaves this invocation without a summary.
+func (c *Client) command(ctx context.Context, repo config.Repo, mode string, attempt int, acceptResponse func([]byte) bool, priorDetail string, executable string, args ...string) ([]byte, error) {
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
 	}
@@ -184,6 +185,9 @@ func (c *Client) commandWithResult(ctx context.Context, repo config.Repo, mode s
 				mode: mode, attempt: attempt, cancel: ctxErr,
 				summary: sanitizeCLIError(stderr.Output()),
 				capture: stderr.Capture(true),
+			}
+			if failure.summary == "" {
+				failure.priorDetail = priorDetail
 			}
 			c.report(ctx, failure)
 			return nil, failure
@@ -236,7 +240,7 @@ func (c *Client) Environment(repo config.Repo) []string {
 }
 
 func (c *Client) run(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
-	return c.command(ctx, repo, ModeSingle, 1, "gh", args...)
+	return c.Command(ctx, repo, "gh", args...)
 }
 
 func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
@@ -269,7 +273,11 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 			c.report(ctx, abort)
 			return nil, abort
 		}
-		out, err := c.command(ctx, repo, ModeRead, attempt+1, "gh", args...)
+		priorDetail := ""
+		if last != nil {
+			priorDetail = last.detail
+		}
+		out, err := c.command(ctx, repo, ModeRead, attempt+1, nil, priorDetail, "gh", args...)
 		var exit *commandError
 		if errors.As(err, &exit) {
 			last = exit

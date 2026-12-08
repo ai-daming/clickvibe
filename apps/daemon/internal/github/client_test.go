@@ -988,6 +988,73 @@ func TestViewPRTransientGraphQLFailure(t *testing.T) {
 	}
 }
 
+func TestViewPRCancellationDuringGraphQLRetry(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	ready := counter + ".ready"
+	t.Setenv("RETRY_READY", ready)
+	countingGH(t, counter, `
+if [ "$n" -eq 1 ]; then
+  printf 'GraphQL: Something went wrong\r\n while executing\t your query (request ID ABCD:1234)\nAuthorization: Bearer ghs_GRAPHQLFIXTURE\n%0300d\n' 0 >&2
+  exit 1
+fi
+: > "$RETRY_READY"
+exec sleep 20
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(ready); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	var cancellations []Diagnostic
+	var publishedDetail string
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+		if d.Cancelled() != nil {
+			cancellations = append(cancellations, d)
+			publishedDetail = d.Error()
+		}
+	}
+	_, err := c.viewPR(ctx, config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 2 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation after two invocations, got %d invocations and %v", calls, err)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Cancelled() != context.Canceled {
+		t.Fatalf("missing typed cancellation: %v", err)
+	}
+	if len(cancellations) != 1 || cancellations[0] != d || publishedDetail != d.Error() {
+		t.Fatalf("want one cancellation event matching the returned diagnostic, got %v for %v", cancellations, err)
+	}
+	if label := d.PersistLabel(); label != "gh mode=read attempt=2 cancel=canceled exit=none stderr=unavailable" {
+		t.Fatalf("unexpected interrupted attempt metadata: %s", label)
+	}
+	if src, complete := d.Stderr(); src != "" || complete {
+		t.Fatal("interrupted attempt should have no stderr source")
+	}
+	const prefix = "GraphQL: Something went wrong while executing your query (request ID ABCD:1234) Authorization: Bearer [REDACTED] "
+	wantSummary := prefix + strings.Repeat("0", stderrSummaryLimit-len(prefix)) + "..."
+	if !strings.Contains(publishedDetail, wantSummary) ||
+		strings.ContainsAny(publishedDetail, "\r\n\t") ||
+		strings.Contains(publishedDetail, "ghs_GRAPHQLFIXTURE") ||
+		len([]rune(publishedDetail)) > stderrSummaryLimit+128 {
+		t.Fatal("cancellation lost the bounded, redacted single-line GraphQL cause")
+	}
+}
+
 func TestViewPRGraphQLHTTP4xxDoesNotRetry(t *testing.T) {
 	for _, status := range []string{"401", "403", "422", "429", "499"} {
 		t.Run(status, func(t *testing.T) {
