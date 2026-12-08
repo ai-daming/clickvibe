@@ -105,6 +105,11 @@ var (
 	ErrReviewForbidden = errors.New("sign in with a Web Console administrator account to submit an independent verdict")
 	ErrReviewStale     = fmt.Errorf("%w: refresh task details and verify the live PR, target base and Issue before resubmitting", ErrConflict)
 	ErrReviewPayload   = errors.New("provide the current attention ID, revision, candidate binding and a supported verdict")
+	// ErrReviewChecksNotGreen rejects a human pass while required hosted checks
+	// on the candidate are pending or failing; changes_requested stays accepted
+	// so code feedback remains early. Wraps ErrConflict, mapping to the
+	// existing 409 class without a wire-level change.
+	ErrReviewChecksNotGreen = fmt.Errorf("%w: required hosted CI checks are pending or failing on this candidate; wait for checks to go green before submitting pass, or submit changes_requested", ErrConflict)
 )
 
 type ReviewSubmission struct {
@@ -161,6 +166,10 @@ type ReviewObservation struct {
 	Head         string
 	Jobs         []string
 	Requirements []review.Requirement
+	// HostedChecksNotGreen reports pending or failing required hosted checks
+	// on the live candidate (!ChecksGreen || ChecksPending). Only the
+	// non-queue runner sets it; the native queue leaves it false.
+	HostedChecksNotGreen bool
 }
 
 // WithReviewObservation carries a live read for this action into its write

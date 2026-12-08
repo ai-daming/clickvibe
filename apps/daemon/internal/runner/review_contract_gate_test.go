@@ -6,8 +6,10 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"time"
 )
 
 // contractGateGitHub wraps the detached-review fixture GitHub and pins the
@@ -143,6 +145,97 @@ func TestReviewContractGateDefersApproveToPendingHumanReply(t *testing.T) {
 	}
 	if stored.State == store.ReadyToMerge {
 		t.Error("pending human reply must not release a ReadyToMerge attention")
+	}
+}
+
+// gateSequenceGitHub replays a pending→green GetPR sequence and enqueues a
+// natural Lead reply on the second Issue read, i.e. after the post-wait
+// rechecks confirmed green, racing the verdict transaction.
+type gateSequenceGitHub struct {
+	fakeReviewGitHub
+	pendingPR     merge.PullRequest
+	prCalls       int
+	issueBody     string
+	issueReads    int
+	onSecondIssue func()
+}
+
+func (f *gateSequenceGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	f.prCalls++
+	if f.prCalls == 1 {
+		return f.pendingPR, nil
+	}
+	return f.pr, nil
+}
+
+func (f *gateSequenceGitHub) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
+	f.issueReads++
+	if f.issueReads == 2 && f.onSecondIssue != nil {
+		f.onSecondIssue()
+	}
+	return issue.Issue{Repo: "testorg/project", Number: 7, State: "open", Body: f.issueBody}, nil
+}
+
+func TestReviewContractGateLeadStopAfterWaitKeepsProvisionalApprovalUnapplied(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	pending := engine.GitHub.(*fakeReviewGitHub).pr
+	pending.ChecksGreen, pending.ChecksPending = false, true
+	leadID := store.LeadActorID(task.ID)
+	seq := &gateSequenceGitHub{
+		fakeReviewGitHub: fakeReviewGitHub{pr: engine.GitHub.(*fakeReviewGitHub).pr},
+		pendingPR:        pending,
+		issueBody:        contractTickedACBody,
+	}
+	seq.onSecondIssue = func() {
+		err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+			if err := tx.CreateActor(&store.Actor{ID: leadID, TaskID: task.ID, Role: "lead"}); err != nil {
+				return err
+			}
+			_, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID:    task.ID,
+				ToActorID: leadID,
+				Kind:      store.MailboxHumanReply,
+				Payload:   []byte(`{"message":"lead replied while the checks settled"}`),
+			})
+			return err
+		})
+		if err != nil {
+			t.Errorf("enqueue lead reply: %v", err)
+		}
+	}
+	engine.GitHub = seq
+	engine.CIPollInterval = time.Millisecond
+
+	if _, err := engine.Store.UpdateTask(t.Context(), task.ID, store.Reviewing, func(t *store.Task) error {
+		t.ReviewRounds = 1
+		t.CIRepairRounds = 2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verdict := approvingVerdict(t)
+	frozenDigest := issueReviewDigest(contractACBody)
+
+	if err := engine.completeReviewBound(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, frozenDigest, verdict, "approved"); err != nil {
+		t.Fatalf("racing lead stop after the wait must defer benignly: %v", err)
+	}
+	stored, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Running || stored.ResumeState != store.Reviewing {
+		t.Errorf("state = %s ResumeState = %s, want Running with Reviewing resume for Lead adjudication",
+			stored.State, stored.ResumeState)
+	}
+	if stored.ReviewRounds != 1 {
+		t.Errorf("ReviewRounds = %d, want 1 (stale verdict not applied)", stored.ReviewRounds)
+	}
+	if stored.CIRepairRounds != 2 {
+		t.Errorf("CIRepairRounds = %d, want 2 (stale reset not applied)", stored.CIRepairRounds)
+	}
+	if stored.ReviewedSHA != "" || stored.ApprovedSHA != "" {
+		t.Errorf("ReviewedSHA = %q ApprovedSHA = %q, want both empty", stored.ReviewedSHA, stored.ApprovedSHA)
 	}
 }
 

@@ -137,6 +137,17 @@ type controllerActor struct {
 	// durable session identity inside the turn-start transaction.
 	resetSession bool
 	replyRecap   replyRecapState
+	// timing accumulates controller hot-path timings for the active turn.
+	// It is nil for adopted turns started before this build and reset by
+	// beginTurn; all methods are nil-safe.
+	timing *turnTiming
+	// lastTimedWorkerResultID is the highest worker_finished/worker_failed
+	// mailbox message ID already correlated into a Lead wake measurement;
+	// it prevents the same durable item from being timed twice.
+	lastTimedWorkerResultID int64
+	// traceCtx is c.ctx wrapped once per turn with the runlog trace timing
+	// observer; used for all runlog writes of the active turn.
+	traceCtx context.Context
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -534,6 +545,7 @@ func (c *TaskController) dispatch() error {
 			continue
 		}
 		rt.mailDirty = false
+		dispatchAt := time.Now()
 		pending, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, id)
 		if err != nil {
 			return err
@@ -561,6 +573,15 @@ func (c *TaskController) dispatch() error {
 				return nil
 			}
 			return err
+		}
+		if id == c.leadID && rt.timing != nil {
+			// Observable lead wake: correlated once per actual
+			// worker_finished/worker_failed mailbox dispatch, measured only
+			// after the delivery succeeded so an idle Lead wake is captured.
+			if msg, ok := newestWorkerResultAfter(pending, rt.lastTimedWorkerResultID); ok {
+				rt.timing.markLeadWake(dispatchAt, msg.CreatedAt, msg.ID)
+				rt.lastTimedWorkerResultID = msg.ID
+			}
 		}
 	}
 	return nil
@@ -672,6 +693,12 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		c.task = *clearedTask
 	}
 	rt.turn, rt.latest, rt.log, rt.replyRecap = &turn, &turn, log, replyRecapNone
+	rt.timing = newTurnTiming(c.task.ID, rt.actor.ID, turn.ID, rt.actor.Backend, rt.actor.Role, trigger)
+	// Turn-start windows are anchored on the durable ActorTurn.StartedAt.
+	rt.timing.TurnStartedAt = turn.StartedAt
+	// The wrapped context is cached per active turn so per-event trace
+	// writes reuse one observer attachment instead of allocating per event.
+	rt.traceCtx = runlog.WithTraceObserver(c.ctx, rt.timing.observeTrace)
 	if recap {
 		rt.replyRecap = replyRecapPending
 	}

@@ -168,6 +168,7 @@ type deliveryAgent struct {
 	workers  map[string]string
 	repaired bool
 	rework   bool
+	reviews  int
 }
 
 func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runner.Hooks) (runner.Result, error) {
@@ -182,12 +183,34 @@ func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runn
 	if err != nil || branch != "HEAD" {
 		return runner.Result{}, fmt.Errorf("review requires a detached worktree, got %q (%v)", branch, err)
 	}
-	for _, evidence := range []string{
-		"Frozen head SHA: " + sha, "mergeStateStatus=CLEAN", `"name":"daemon"`, `"conclusion":"SUCCESS"`,
+	base := []string{
+		"Frozen head SHA: " + sha,
 		`"role":"worker","model":"fixture-worker","status":"done"`,
-	} {
-		if !strings.Contains(req.Prompt, evidence) {
-			return runner.Result{}, fmt.Errorf("reviewer missing evidence %q", evidence)
+	}
+	a.reviews++
+	var evidence []string
+	if a.reviews == 1 {
+		// #380: the first review starts while required CI is still pending, so
+		// its prompt must carry the pending premise and the UNSTABLE/IN_PROGRESS
+		// snapshot, never the legacy green-CI premise.
+		evidence = append(base,
+			"mergeStateStatus=UNSTABLE", "requiredChecksGreen=false", "requiredChecksPending=true",
+			`"name":"daemon","context":"","status":"IN_PROGRESS"`,
+			"the daemon started this review while the hosted CI runs",
+			"stays provisional until then")
+		for _, banned := range []string{"mergeStateStatus=CLEAN", `"conclusion":"SUCCESS"`, "only after the required checks for"} {
+			if strings.Contains(req.Prompt, banned) {
+				return runner.Result{}, fmt.Errorf("initial reviewer saw consumed checks despite pending CI: %q", banned)
+			}
+		}
+	} else {
+		// After the pending checks were consumed, later reviews must only see
+		// the exact green snapshot the daemon finalized against.
+		evidence = append(base, "mergeStateStatus=CLEAN", `"name":"daemon"`, `"conclusion":"SUCCESS"`)
+	}
+	for _, item := range evidence {
+		if !strings.Contains(req.Prompt, item) {
+			return runner.Result{}, fmt.Errorf("reviewer missing evidence %q", item)
 		}
 	}
 	return runner.Result{Text: fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
