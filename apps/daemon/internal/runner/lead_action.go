@@ -14,29 +14,58 @@ import (
 
 type leadEffectTurnKey struct{}
 
-// Same-head delivery prepares its plan before the GitHub reads. Recheck the
-// inbox in the transaction that journals its first outbound write (or admits
-// the result to Review). An existing journal owns its readback.
-func firstLeadDeliveryEffect(ctx context.Context, tx *store.Tx, task store.Task) (int64, error) {
+type sameHeadDeliveryKey struct{}
+
+type sameHeadDelivery struct {
+	base    string
+	body    string
+	verdict leadResult
+}
+
+// Check new input in the same transaction that claims the next operation.
+// An already-issued write uses its journal for read-back before this check.
+func checkLeadDeliveryAdmission(ctx context.Context, tx *store.Tx, task store.Task) (int64, error) {
 	turnID, _ := ctx.Value(leadEffectTurnKey{}).(int64)
-	if turnID == 0 || task.PendingEffect != "" {
+	pending, err := tx.PendingActorMessages(task.ID, store.LeadActorID(task.ID))
+	if err != nil {
+		return 0, err
+	}
+	for _, msg := range pending {
+		if msg.Kind == store.MailboxHumanReply || msg.Kind == "steer" {
+			return 0, errUndeliveredLeadInput
+		}
+	}
+	if turnID == 0 {
 		return 0, nil
 	}
 	decision, err := tx.LeadDecision(task.ID, turnID)
 	if err != nil {
 		return 0, err
 	}
-	if decision.Status != store.LeadDecisionStarted || decision.Effect != "" {
+	if decision.Status != store.LeadDecisionStarted {
 		return 0, store.ErrConflict
 	}
-	pending, err := tx.PendingActorMessages(task.ID, store.LeadActorID(task.ID))
-	if err != nil {
-		return 0, err
-	}
-	if len(pending) != 0 {
-		return 0, errUndeliveredLeadInput
+	if decision.Effect != "" {
+		return 0, nil
 	}
 	return turnID, nil
+}
+
+func applyLeadDoneEvidence(task *store.Task, verdict leadResult, body, base string) {
+	if verdict.GitHubEdits == nil || task.ReviewedBaseSHA != base || body != task.PRBody {
+		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedIssueDigest = "", "", ""
+	}
+	task.PRBody, task.ReviewedBaseSHA = body, base
+}
+
+func leadDoneBody(task store.Task, verdict leadResult) string {
+	if strings.TrimSpace(verdict.PRBody) != "" {
+		return verdict.PRBody
+	}
+	if verdict.GitHubEdits != nil {
+		return task.PRBody
+	}
+	return strings.TrimSpace(verdict.Summary)
 }
 
 // claimLeadDecision checks input again at action admission. A push journals
@@ -99,17 +128,13 @@ func (e *Engine) claimLeadDecision(ctx context.Context, task *store.Task, decisi
 			if err := checkLeadGitHubEdits(tx, current, verdict.GitHubEdits, stored.TurnID, true); err != nil {
 				return err
 			}
-			if err := tx.RetireLeadBlocker(task.ID); err != nil {
-				return err
-			}
-			titleOnly := verdict.GitHubEdits != nil && verdict.GitHubEdits.IssueBody == nil &&
-				current.ReviewedSHA != "" && strings.TrimSpace(verdict.PRBody) == ""
-			if !titleOnly {
-				current.ReviewedSHA, current.ApprovedSHA = "", ""
-				current.PRBody = verdict.PRBody
-				if strings.TrimSpace(current.PRBody) == "" {
-					current.PRBody = strings.TrimSpace(verdict.Summary)
+			if _, deferred := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); !deferred {
+				if verdict.GitHubEdits == nil {
+					if err := tx.RetireLeadBlocker(task.ID); err != nil {
+						return err
+					}
 				}
+				applyLeadDoneEvidence(&current, verdict, leadDoneBody(current, verdict), current.ReviewedBaseSHA)
 			}
 		}
 		if prepare != nil {
@@ -215,6 +240,13 @@ func (e *Engine) settleLeadAction(ctx context.Context, task *store.Task, turnID 
 			return nil
 		}
 		status, outcome := store.LeadDecisionCompleted, current.State
+		if errors.Is(cause, errUndeliveredLeadInput) && reconcile.Parse(current.PendingEffect).Kind == reconcile.Push {
+			// The downstream boundary runs only after proving the branch tip.
+			current.PendingEffect, current.ReconcileAction = "", ""
+			if err := tx.SaveTask(&current); err != nil {
+				return err
+			}
+		}
 		switch {
 		case current.PendingEffect != "":
 			status, outcome = store.LeadDecisionUncertain, "pending_effect"
@@ -265,6 +297,18 @@ func (e *Engine) reconcileLeadAction(ctx context.Context, task *store.Task, jour
 		outcome = "recovery_released"
 	}
 	return e.Store.Change(ctx, func(tx *store.Tx) error {
+		if !journalSettled && decision.Action == "done" {
+			retired, err := tx.RetireUnsentLeadGitHubEdits(task.ID)
+			if err != nil {
+				return err
+			}
+			if retired {
+				if err := enqueueLeadMetadataFact(tx, task.ID,
+					"GitHub metadata delivery was interrupted before the remaining writes were issued.", "", ""); err != nil {
+					return err
+				}
+			}
+		}
 		return tx.MoveLeadDecision(task.ID, decision.TurnID, decision.Status, store.LeadDecisionCompleted, outcome)
 	})
 }

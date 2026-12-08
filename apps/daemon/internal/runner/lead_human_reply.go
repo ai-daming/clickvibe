@@ -33,9 +33,11 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		if err != nil {
 			return err
 		}
-		if attention.ID != *reply.AttentionID || attention.Kind != reply.Phase ||
-			(reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "") {
+		if attention.ID != *reply.AttentionID || attention.Kind != reply.Phase {
 			return store.ErrConflict
+		}
+		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
+			return tx.RetireLeadBlocker(task.ID)
 		}
 		if attention.Status != "open" {
 			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {
@@ -192,14 +194,8 @@ func (e *Engine) enterExplicitReview(ctx context.Context, task *store.Task, repo
 		if current.State != store.Running || current.PendingEffect != "" {
 			return store.ErrConflict
 		}
-		pending, err := tx.HasPendingLeadReply(task.ID)
-		if err != nil {
+		if _, err := checkLeadDeliveryAdmission(ctx, tx, current); err != nil {
 			return err
-		}
-		if pending {
-			// Leave the task running so the engine dispatches the new reply
-			// to Lead, rather than treating an ordinary race as a failure.
-			return errUndeliveredLeadInput
 		}
 		if current.Revision != task.Revision {
 			return store.ErrConflict

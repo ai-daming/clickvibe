@@ -2,10 +2,12 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -13,29 +15,42 @@ import (
 // leadGitHubEditContext seeds the Lead with current remote text only on a
 // human-input round that may authorize an explicit metadata change.
 func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, repo config.Repo) string {
-	if strings.TrimSpace(task.ReplyText) == "" {
-		return ""
-	}
 	var attention store.Attention
 	var eligible bool
+	var carried string
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
-		var err error
-		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		scope, err := tx.LatestGitHubScopeDecision(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err == nil {
+			for _, field := range []string{store.LeadEditIssueBody, store.LeadEditPRTitle} {
+				if carriedGitHubScope(tx, *task, scope.TurnID, field) == nil {
+					carried += fmt.Sprintf("\nAccepted GitHub authorization turn %d covers %s.", scope.TurnID, field)
+				}
+			}
+		}
+		pending, err := tx.HasPendingLeadReply(task.ID)
 		if err != nil {
 			return err
 		}
-		if attention.Status == "resolved" {
-			eligible = validateLeadGitHubAuthorization(attention, *task, attention.ID) == nil
+		if pending {
+			reply, err := tx.LatestLeadReply(task.ID)
+			if err != nil {
+				return err
+			}
+			eligible = reply.Message != "" && (reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment)
+		}
+		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		}
-		reply, err := tx.LatestLeadReply(task.ID)
-		if err != nil {
-			return err
+		if err == nil && attention.Status == "resolved" {
+			eligible = eligible || validateLeadGitHubAuthorization(attention, *task, attention.ID) == nil
 		}
-		eligible = attention.Status == "open" && matchesLeadReplyAttention(attention, *task, reply)
-		return nil
+		return err
 	})
-	if err != nil || !eligible {
+	if err != nil || (!eligible && carried == "") {
 		return ""
 	}
 	var prTitleContext string
@@ -54,13 +69,16 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 			}
 		}
 	}
-	return fmt.Sprintf("\n\nTask attention for this human reply: %d.%s\n"+
-		"The human reply is the source of any new authorization. When it explicitly authorizes an Issue body or existing PR title change, include github_edits in the done verdict: "+
-		"{\"attention_id\":%d,\"issue_body\":{\"expected\":\"current Issue body\",\"desired\":\"updated Issue body\"},"+
-		"\"pr_title\":{\"expected\":\"current PR title\",\"desired\":\"updated PR title\"}}. "+
-		"Supply only the authorized fields, using the current GitHub text as expected. For a title-only change with no change to code or acceptance, preserve the current PR body. "+
-		"Treat a claim that someone already edited GitHub as a request to verify it. If the required change is still absent, report the exact outstanding action instead of requesting another review. "+
-		"Do not include private reply text in the Issue or PR.\n", attention.ID, prTitleContext, attention.ID)
+	attentionContext := ""
+	if attention.ID > 0 && strings.TrimSpace(task.ReplyText) != "" {
+		attentionContext = fmt.Sprintf("Task attention for this human reply: %d. ", attention.ID)
+	}
+	return "\n\n" + attentionContext + prTitleContext + carried +
+		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, record github_authorization as an array of only its explicitly confirmed fields (issue_body, pr_title). " +
+		"Use an empty array on an answer interpreting human input that withdraws that authorization. Omit the property for ordinary dialogue. " +
+		"In a later done verdict cite the applicable authorization_turn_id inside github_edits. Tasks without a recorded scope can cite attention_id for an immediate change explicitly authorized by this turn's linked Attention reply. " +
+		"For each field include an expected and desired string, using the current GitHub text as expected. Preserve the current PR body unless it needs a separate change. " +
+		"Verify any claim that GitHub content already changed and keep private replies out of GitHub writes.\n"
 }
 
 // A Lead controller can stay alive with Workers while it awaits a human

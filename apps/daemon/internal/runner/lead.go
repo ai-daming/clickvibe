@@ -27,13 +27,14 @@ const (
 )
 
 type leadResult struct {
-	Status      string           `json:"status"`
-	Summary     string           `json:"summary"`
-	PRBody      string           `json:"pr_body"`
-	Question    string           `json:"question"`
-	Options     []string         `json:"options"`
-	GitHubEdits *leadGitHubEdits `json:"github_edits,omitempty"`
-	turnID      int64
+	Status              string           `json:"status"`
+	Summary             string           `json:"summary"`
+	PRBody              string           `json:"pr_body"`
+	Question            string           `json:"question"`
+	Options             []string         `json:"options"`
+	GitHubEdits         *leadGitHubEdits `json:"github_edits,omitempty"`
+	GitHubAuthorization *[]string        `json:"github_authorization,omitempty"`
+	turnID              int64
 }
 
 // errTaskParked signals that the controller parked the task for a drain at
@@ -373,18 +374,31 @@ func (e *Engine) deliverLeadDone(ctx context.Context, task *store.Task, repo con
 			return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 		}
 	}
-	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
-		// Same-HEAD bypass requires a prior freeze. CI routing clears the
-		// freeze, so a historical report alone follows normal delivery.
-		if err := e.claimLeadDecision(ctx, task, decision, func(current *store.Task) {
-			if current.ReviewedBaseSHA != latest {
-				current.ReviewedBaseSHA = latest
-				current.ReviewedSHA, current.ApprovedSHA = "", ""
-			}
-		}); err != nil {
+	plan, err := decodeLeadDecision(decision)
+	if err != nil {
+		return err
+	}
+	sameHead := task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head
+	if !sameHead && plan.Verdict.GitHubEdits != nil && task.PRNumber > 0 && head == before {
+		// An older task may have no review freeze. A matching open PR and
+		// its remote branch can prove the unchanged candidate directly.
+		pr, err := e.readDeliveryPR(ctx, repo, task.PRNumber)
+		if err != nil {
 			return err
 		}
-		deliveryCtx := context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID)
+		if !matchesTaskPR(task, repo, pr, head) || !pr.SameRepositoryHead || pr.State != "open" {
+			return errors.New("GitHub metadata delivery could not verify the recorded PR on the unchanged candidate")
+		}
+		sameHead = true
+	}
+	if sameHead {
+		deliveryCtx := context.WithValue(ctx, sameHeadDeliveryKey{}, sameHeadDelivery{
+			base: latest, body: leadDoneBody(*task, plan.Verdict), verdict: plan.Verdict,
+		})
+		deliveryCtx = context.WithValue(deliveryCtx, leadEffectTurnKey{}, decision.TurnID)
+		if err := e.claimLeadDecision(deliveryCtx, task, decision, nil); err != nil {
+			return err
+		}
 		if err := e.afterPush(deliveryCtx, task, repo, head); err != nil {
 			return err
 		}

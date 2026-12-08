@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
@@ -15,8 +16,9 @@ var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an a
 // leadDecisionPlan is the private payload of the accepted actor turn. Before
 // is the workspace HEAD recorded at controller entry, including on takeover.
 type leadDecisionPlan struct {
-	Verdict leadResult `json:"verdict"`
-	Before  string     `json:"before,omitempty"`
+	Verdict     leadResult       `json:"verdict"`
+	Before      string           `json:"before,omitempty"`
+	GitHubScope *leadGitHubScope `json:"github_scope,omitempty"`
 }
 
 func publicLeadReply(ctx context.Context, source audit.ReplySource, task store.Task, summary string) string {
@@ -26,10 +28,7 @@ func publicLeadReply(ctx context.Context, source audit.ReplySource, task store.T
 
 func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEvent, verdict leadResult) error {
 	verdict.turnID = rt.turn.ID
-	plan, err := json.Marshal(leadDecisionPlan{Verdict: verdict, Before: c.config.LeadBefore})
-	if err != nil {
-		return err
-	}
+	plan := leadDecisionPlan{Verdict: verdict, Before: c.config.LeadBefore}
 	summary := verdict.Summary
 	if strings.TrimSpace(summary) == "" {
 		summary = "A human decision is required."
@@ -41,7 +40,7 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		disposition, actorAction = store.LeadDecisionCompleted, leadWaiting
 	}
 	var settledState string
-	err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, actorAction, func(tx *store.Tx) error {
+	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, actorAction, func(tx *store.Tx) error {
 		task, err := tx.Task(c.task.ID)
 		if err != nil {
 			return err
@@ -56,6 +55,13 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		}
 		if len(pending) > 0 {
 			return errUndeliveredLeadInput
+		}
+		if verdict.GitHubAuthorization != nil {
+			scope, err := captureGitHubScope(tx, task, verdict)
+			if err != nil {
+				return err
+			}
+			plan.GitHubScope = scope
 		}
 		switch verdict.Status {
 		case "answer":
@@ -76,8 +82,12 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		if err != nil {
 			return err
 		}
+		raw, err := json.Marshal(plan)
+		if err != nil {
+			return err
+		}
 		accepted := store.LeadDecision{
-			TaskID: task.ID, TurnID: verdict.turnID, Action: verdict.Status, Decision: plan, Status: disposition,
+			TaskID: task.ID, TurnID: verdict.turnID, Action: verdict.Status, Decision: raw, Status: disposition,
 		}
 		if disposition == store.LeadDecisionCompleted {
 			current, err := tx.Task(task.ID)
@@ -91,9 +101,11 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 			return err
 		}
 		if verdict.Status == "answer" && settledState == store.Running && len(c.runningWorkerIDs()) == 0 {
-			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
-				"message": "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete.",
-			})
+			message := "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete."
+			if plan.GitHubScope != nil {
+				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
+			}
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{"message": message})
 		}
 		return nil
 	})

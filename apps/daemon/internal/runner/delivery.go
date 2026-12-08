@@ -20,14 +20,18 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
+type downstreamDeliveryKey struct{}
+type settledPRDeliveryKey struct{}
+
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	ctx = context.WithValue(ctx, downstreamDeliveryKey{}, true)
 	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
 	}
 	if err := e.deliverLeadGitHubEdits(ctx, task, repo, head, false); err != nil {
-		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) {
+		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) || errors.Is(err, errUndeliveredLeadInput) {
 			routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, head, err)
-			if routed {
+			if routed && !errors.Is(err, errUndeliveredLeadInput) {
 				return nil
 			}
 			return errors.Join(err, routeErr)
@@ -72,7 +76,11 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+	desired := *task
+	if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok {
+		desired.PRBody = staged.body
+	}
+	if desired.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(&desired)) {
 		return e.confirmPR(ctx, task, repo, pr, head)
 	}
 	// A replayed body edit is a new write: before re-journaling it under a
@@ -185,9 +193,14 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+	desired := *task
+	if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok {
+		desired.PRBody = staged.body
+	}
+	if desired.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(&desired)) {
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
+	ctx = context.WithValue(ctx, settledPRDeliveryKey{}, true)
 	return e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
 		t.ApprovedSHA, t.ReconcileReason = "", ""
@@ -251,11 +264,33 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 			(task.ReconcileAction != "" && current.Revision != task.Revision) {
 			return store.ErrConflict
 		}
-		turnID, err := firstLeadDeliveryEffect(ctx, tx, current)
-		if err != nil {
-			return err
+		var turnID int64
+		var heldReview bool
+		_, decisionDelivery := ctx.Value(leadEffectTurnKey{}).(int64)
+		_, downstream := ctx.Value(downstreamDeliveryKey{}).(bool)
+		_, confirmedPR := ctx.Value(settledPRDeliveryKey{}).(bool)
+		if decisionDelivery || downstream || confirmedPR {
+			turnID, err = checkLeadDeliveryAdmission(ctx, tx, current)
+			if err != nil {
+				effect := reconcile.Parse(current.PendingEffect).Kind
+				if !errors.Is(err, errUndeliveredLeadInput) || !confirmedPR ||
+					(effect != reconcile.CreatePR && effect != reconcile.UpdatePRBody) {
+					return err
+				}
+				heldReview = true
+			}
+		}
+		if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok && !heldReview {
+			applyLeadDoneEvidence(&current, staged.verdict, staged.body, staged.base)
 		}
 		fn(&current)
+		if confirmedPR {
+			if heldReview {
+				current.State = store.Running
+			} else if err := tx.RetireLeadBlocker(current.ID); err != nil {
+				return err
+			}
+		}
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
@@ -363,9 +398,16 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 				return err
 			}
 			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true); err != nil {
-				return err
+				if !errors.Is(err, errUndeliveredLeadInput) && !errors.Is(err, errLeadMetadataConflict) {
+					return err
+				}
+				routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, effect.Identity, err)
+				if routed {
+					return nil
+				}
+				return errors.Join(err, routeErr)
 			}
-			return e.afterPush(ctx, task, repo, effect.Identity)
+			return e.continueRecoveredPush(ctx, task, repo, effect.Identity)
 		default:
 			return fmt.Errorf("the interrupted external operation has no valid recovery authorization")
 		}
@@ -456,7 +498,8 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			return e.settleRecoveredPR(ctx, task, repo, pr, head)
 		}
 		// Prove the exact remote branch before journaling the authorized create.
-		return e.afterPush(ctx, task, repo, head)
+		err = e.afterPush(ctx, task, repo, head)
+		return e.releaseObservedDelivery(ctx, task, effect.Record(), err)
 	case reconcile.UpdatePRBody:
 		if associated.Number <= 0 || task.PRBody == "" {
 			return fmt.Errorf("recorded PR body update is missing its PR or intended body")
@@ -477,7 +520,9 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		case "closed":
 			return closedRecoveryPR(pr.Number)
 		}
-		return e.syncPRBody(ctx, task, repo, pr, head)
+		writeCtx := context.WithValue(ctx, downstreamDeliveryKey{}, true)
+		err = e.syncPRBody(writeCtx, task, repo, pr, head)
+		return e.releaseObservedDelivery(ctx, task, effect.Record(), err)
 	case reconcile.Merge:
 		if task.PRNumber <= 0 || task.ReviewedSHA != head {
 			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
@@ -563,7 +608,7 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	if exists && got == head {
 		// The push is confirmed. Proceed with normal delivery and journal
 		// any subsequent write as a separate operation.
-		return e.afterPush(ctx, task, repo, head)
+		return e.continueRecoveredPush(ctx, task, repo, head)
 	}
 	if exists {
 		// After a rejected or manually reopened review ReviewedSHA is cleared.
@@ -592,13 +637,69 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	}
 	defer leave()
 	// Consume authorization immediately before the push. The journal persists.
-	if err := e.updateDelivery(ctx, task, func(t *store.Task) { t.ReconcileAction = "" }); err != nil {
-		return err
+	writeCtx := context.WithValue(ctx, downstreamDeliveryKey{}, true)
+	if err := e.updateDelivery(writeCtx, task, func(t *store.Task) { t.ReconcileAction = "" }); err != nil {
+		return e.releaseObservedDelivery(ctx, task, "push:"+head, err)
 	}
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
 		return err
 	}
-	return e.afterPush(ctx, task, repo, head)
+	return e.continueRecoveredPush(ctx, task, repo, head)
+}
+
+// continueRecoveredPush has read back the exact candidate. A newer reply
+// can stop further delivery while the completed push is settled.
+func (e *Engine) continueRecoveredPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	decision, err := e.Store.UnsettledLeadDecision(ctx, task.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err == nil && decision.Action == "done" && decision.Status != store.LeadDecisionPending {
+		plan, err := decodeLeadDecision(decision)
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, sameHeadDeliveryKey{}, sameHeadDelivery{
+			base: task.ReviewedBaseSHA, body: leadDoneBody(*task, plan.Verdict), verdict: plan.Verdict,
+		})
+	}
+	err = e.afterPush(ctx, task, repo, head)
+	return e.releaseObservedDelivery(ctx, task, "push:"+head, err)
+}
+
+// The remote state was read before admission lost to newer input. Settle
+// that operation and let Lead consider the pending reply before more work.
+func (e *Engine) releaseObservedDelivery(ctx context.Context, task *store.Task, effect string, cause error) error {
+	if !errors.Is(cause, errUndeliveredLeadInput) {
+		return cause
+	}
+	if task.PendingEffect == "" {
+		return nil
+	}
+	var updated store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.Running || current.PendingEffect != effect ||
+			current.ReconcileAction != task.ReconcileAction {
+			return store.ErrConflict
+		}
+		if _, err := tx.RetireUnsentLeadGitHubEdits(task.ID); err != nil {
+			return err
+		}
+		current.PendingEffect, current.ReconcileAction = "", ""
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
 }
 
 // checkDeliveryReplayBase applies the Done gate to the journaled HEAD

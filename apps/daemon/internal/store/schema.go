@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 15
+const schemaVersion = 16
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -655,6 +655,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS lead_unsettled_decision ON lead_decisions(task
 PRAGMA user_version = 15;
 `
 
+func migrateV16(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"authorization_turn_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"repo", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM pragma_table_info('lead_github_edits') WHERE name=?
+		)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE lead_github_edits ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS github_task_comment_receipts (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (task_id, comment_id)
+);
+PRAGMA user_version = 16;
+`)
+	return err
+}
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -745,6 +773,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 14:
 			if _, err := tx.Exec(migrationV15); err != nil {
+				return err
+			}
+			fallthrough
+		case 15:
+			if err := migrateV16(tx); err != nil {
 				return err
 			}
 			fallthrough

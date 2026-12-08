@@ -284,6 +284,8 @@ func TestLateReplyStopsUnjournaledLeadDelivery(t *testing.T) {
 	defer cancel()
 	task, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
 		task.Branch, task.PRNumber = "fixture-branch", 7
+		task.PRBody = "old body"
+		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedIssueDigest = "fixture-head", "fixture-head", "fixture-digest"
 		return nil
 	})
 	if err != nil {
@@ -306,13 +308,14 @@ func TestLateReplyStopsUnjournaledLeadDelivery(t *testing.T) {
 		HeadBranch: task.Branch, BaseBranch: repo.BaseBranch, HeadSHA: "fixture-head", Body: "old body"}
 	host := &strictPRHost{pr: pr}
 	engine := Engine{Store: db, GitHub: host}
-	if err := engine.claimLeadDecision(ctx, &task, decision, nil); err != nil {
+	actionCtx := context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID)
+	actionCtx = context.WithValue(actionCtx, sameHeadDeliveryKey{}, sameHeadDelivery{body: "proposed body"})
+	if err := engine.claimLeadDecision(actionCtx, &task, decision, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := dialogueReply(ctx, db, task.ID, "Keep the current PR body."); err != nil {
 		t.Fatal(err)
 	}
-	actionCtx := context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID)
 	err = engine.syncPRBody(actionCtx, &task, repo, pr, pr.HeadSHA)
 	if !errors.Is(err, errUndeliveredLeadInput) || host.bodyEdits != 0 {
 		t.Fatalf("late reply crossed the first write boundary: writes=%d err=%v", host.bodyEdits, err)
@@ -320,7 +323,9 @@ func TestLateReplyStopsUnjournaledLeadDelivery(t *testing.T) {
 	if err := engine.settleLeadAction(ctx, &task, decision.TurnID, err); err != nil {
 		t.Fatal(err)
 	}
-	if task.State != store.Running || task.PendingEffect != "" || host.pr.Body != "old body" {
+	if task.State != store.Running || task.PendingEffect != "" || host.pr.Body != "old body" ||
+		task.PRBody != "old body" || task.ReviewedSHA != "fixture-head" || task.ApprovedSHA != "fixture-head" ||
+		task.ReviewedIssueDigest != "fixture-digest" {
 		t.Fatalf("unsent action modified the remote body or advanced Review: %+v", task)
 	}
 	if err := db.Change(ctx, func(tx *store.Tx) error {

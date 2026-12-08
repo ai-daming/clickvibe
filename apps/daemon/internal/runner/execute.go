@@ -14,6 +14,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 	"modernc.org/sqlite"
 )
 
@@ -287,10 +288,20 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	// summarizer); this final pass folds any remaining multi-line cause into
 	// the single persisted diagnostic line with the shared placeholder.
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
-	err := e.setAttentionWithCause(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
+	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
+	}, nil, nil, func(tx *store.Tx, task *store.Task) (bool, error) {
+		var metadataErr leadMetadataDeliveryError
+		if !errors.As(cause, &metadataErr) {
+			return false, nil
+		}
+		if err := tx.RetireLeadBlocker(task.ID); err != nil {
+			return false, err
+		}
+		return false, enqueueLeadMetadataFact(tx, task.ID, publicLeadReply(ctx, tx, *task, metadataErr.Error()), metadataErr.field,
+			reconcile.Parse(task.PendingEffect).Identity)
 	})
 	if err != nil {
 		return errors.Join(cause, err)

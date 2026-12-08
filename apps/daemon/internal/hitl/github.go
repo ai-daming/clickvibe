@@ -67,7 +67,78 @@ func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {
 			responses = append(responses, *response)
 		}
 	}
+	active, err := p.Store.GitHubActiveFeedbackTasks(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, task := range active {
+		response, err := p.pollActiveTask(ctx, task)
+		if err != nil {
+			privacyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			privacy, _ := audit.LoadPrivacy(privacyCtx, p.Store, task)
+			cancel()
+			errs = append(errs, safeReconcileError("GitHub active task feedback", privacy, err))
+		} else if response != nil {
+			responses = append(responses, *response)
+		}
+	}
 	return responses, errors.Join(errs...)
+}
+
+// Poll only the task's source Issue. A command requiring an Attention
+// still follows the Attention path, including its trusted marker and revision.
+func (p *Poller) pollActiveTask(ctx context.Context, task store.Task) (*HumanResponse, error) {
+	if p.GitHub == nil {
+		return nil, nil
+	}
+	repo, err := p.Resolve(ctx, task.Repo)
+	if err != nil || !repo.Enabled || !repo.GitHubCommentFeedback || !strings.EqualFold(repo.Repo, task.Repo) {
+		return nil, err
+	}
+	bot, err := p.GitHub.Actor(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	if bot == "" {
+		return nil, errors.New("GitHub comment actor is not known")
+	}
+	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return nil, err
+	}
+	receipts, err := p.Store.GitHubTaskCommentReceipts(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
+	for _, comment := range comments {
+		if _, seen := receipts[comment.ID]; seen || comment.ID <= 0 || !comment.CreatedAt.After(task.CreatedAt) ||
+			!authorized(comment.Author, bot, repo.AuthorizedResponders) {
+			continue
+		}
+		text := strings.TrimSpace(comment.Body)
+		if strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix) {
+			continue
+		}
+		action := "reply"
+		switch {
+		case text == "/cancel":
+			if task.State != store.Running || task.PendingEffect != "" {
+				continue
+			}
+			action = reconcile.Cancel
+		case strings.HasPrefix(text, "/steer "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/steer "))
+		case strings.HasPrefix(text, "/reply "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
+		case strings.HasPrefix(text, "/"):
+			continue
+		}
+		if text != "" {
+			return &HumanResponse{TaskID: task.ID, Action: action, Text: text, commentID: comment.ID}, nil
+		}
+	}
+	return nil, nil
 }
 
 func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (*HumanResponse, error) {
@@ -135,7 +206,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		receipts, err := p.Store.AttentionCommentReceipts(ctx, attention.ID)
+		receipts, err := p.Store.GitHubTaskCommentReceipts(ctx, task.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -389,7 +460,10 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 			continue
 		}
 		action := commandFor(attention.Kind, text, pendingEffect)
-		if action != "" {
+		if action == "reply" && strings.HasPrefix(text, "/reply ") {
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
+		}
+		if action != "" && text != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text, commentID: comment.ID}
 		}
@@ -413,6 +487,8 @@ func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
 		return reconcile.Cancel
+	case (kind == KindNeedsInput || kind == KindReadyToMerge) && strings.HasPrefix(text, "/reply "):
+		return "reply"
 	case text == reconcile.RetryMergeCommand && kind != KindReconcileRequired:
 		return ""
 	case kind == KindNeedsInput:

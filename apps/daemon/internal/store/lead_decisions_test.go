@@ -31,7 +31,10 @@ func TestLeadDecisionUpgradeFromV14(t *testing.T) {
 			return err
 		}
 		// Keep only v14 structures before opening with the new binary.
-		_, err = tx.Exec(`DROP TABLE attention_comment_receipts;
+		_, err = tx.Exec(`DROP TABLE github_task_comment_receipts;
+			ALTER TABLE lead_github_edits DROP COLUMN authorization_turn_id;
+			ALTER TABLE lead_github_edits DROP COLUMN repo;
+			DROP TABLE attention_comment_receipts;
 			DROP TABLE lead_turn_inputs;
 			DROP TABLE lead_decisions;
 			PRAGMA user_version=14;`)
@@ -50,7 +53,7 @@ func TestLeadDecisionUpgradeFromV14(t *testing.T) {
 		t.Fatalf("legacy settlement was inferred as an active decision: %v", err)
 	}
 	var version int
-	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 15 {
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("migrated version=%d (%v)", version, err)
 	}
 	turn := ActorTurn{TaskID: task.ID, ActorID: leadID, TriggerKind: "human_input"}

@@ -152,3 +152,19 @@ func (tx *Tx) BindLeadDecisionEffect(taskID string, turnID int64, effect string)
 	}
 	return requireOne(result)
 }
+
+// LatestGitHubScopeDecision finds the most recent completed interpretation
+// of GitHub authorization. Ordinary dialogue leaves its scope untouched.
+func (tx *Tx) LatestGitHubScopeDecision(taskID string) (LeadDecision, error) {
+	return readLeadDecision(tx.QueryRow("SELECT "+leadDecisionFields+` FROM lead_decisions
+		WHERE task_id=? AND status='completed' AND action='answer'
+		AND json_type(decision_json,'$.github_scope')='object'
+		ORDER BY turn_id DESC LIMIT 1`, taskID))
+}
+
+func (tx *Tx) UnsettledLeadTurnID(taskID string) (int64, error) {
+	var turnID int64
+	err := tx.QueryRow(`SELECT COALESCE(MAX(turn_id),0) FROM lead_decisions
+		WHERE task_id=? AND status IN ('started','uncertain')`, taskID).Scan(&turnID)
+	return turnID, err
+}

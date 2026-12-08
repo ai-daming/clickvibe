@@ -83,5 +83,5 @@ func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo c
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
 		return err
 	}
-	return e.afterPush(ctx, task, repo, head)
+	return e.afterPush(context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID), task, repo, head)
 }
