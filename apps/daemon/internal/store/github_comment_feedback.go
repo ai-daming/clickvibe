@@ -1,6 +1,9 @@
 package store
 
-import "context"
+import (
+	"context"
+	"database/sql"
+)
 
 // GitHubActiveFeedbackTasks lists the tasks eligible to consume GitHub
 // comment feedback: an active lifecycle state (running or reviewing), a
@@ -18,16 +21,16 @@ func (s *Store) GitHubActiveFeedbackTasks(ctx context.Context) ([]Task, error) {
 	return collectTasks(rows)
 }
 
-// GitHubTaskCommentReceipts returns every comment id already consumed as
-// feedback for one task: the historical per-attention receipts joined
-// through attentions.task_id, combined with the task-scoped receipts, as a
-// set for dedupe checks. A task without any receipts returns an empty map,
-// not an error.
-func (s *Store) GitHubTaskCommentReceipts(ctx context.Context, taskID string) (map[int64]struct{}, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT comment_id FROM attention_comment_receipts
-		WHERE attention_id IN (SELECT id FROM attentions WHERE task_id=?)
-		UNION
-		SELECT comment_id FROM github_task_comment_receipts WHERE task_id=?`, taskID, taskID)
+// githubTaskCommentReceiptsQuery unions the historical per-attention
+// receipts joined through attentions.task_id with the task-scoped receipts.
+const githubTaskCommentReceiptsQuery = `SELECT comment_id FROM attention_comment_receipts
+	WHERE attention_id IN (SELECT id FROM attentions WHERE task_id=?)
+	UNION
+	SELECT comment_id FROM github_task_comment_receipts WHERE task_id=?`
+
+// scanCommentReceipts drains the union rows into a set for dedupe checks.
+// A task without any receipts returns an empty map, not an error.
+func scanCommentReceipts(rows *sql.Rows, err error) (map[int64]struct{}, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -41,6 +44,44 @@ func (s *Store) GitHubTaskCommentReceipts(ctx context.Context, taskID string) (m
 		receipts[id] = struct{}{}
 	}
 	return receipts, rows.Err()
+}
+
+// GitHubTaskCommentReceipts returns every comment id already consumed as
+// feedback for one task, as a set for dedupe checks.
+func (s *Store) GitHubTaskCommentReceipts(ctx context.Context, taskID string) (map[int64]struct{}, error) {
+	return scanCommentReceipts(s.db.QueryContext(ctx, githubTaskCommentReceiptsQuery, taskID, taskID))
+}
+
+// GitHubTaskCommentReceipts is the transaction-scoped read backing the
+// legacy v14 backfill: the same union as the Store variant, taken inside a
+// Store.Change so the listing and the receipts it settles are bound in one
+// atomic commit.
+func (tx *Tx) GitHubTaskCommentReceipts(taskID string) (map[int64]struct{}, error) {
+	return scanCommentReceipts(tx.Query(githubTaskCommentReceiptsQuery, taskID, taskID))
+}
+
+// LegacyGitHubCommentAttentions lists stored GitHub resolutions that have
+// no comment receipt, including blockers reopened for Lead dialogue. The
+// caller can reconstruct receipt IDs in the same transaction.
+func (tx *Tx) LegacyGitHubCommentAttentions(taskID, channel string) ([]Attention, error) {
+	rows, err := tx.Query("SELECT "+attentionFields+` FROM attentions
+		WHERE task_id=? AND resolved_by_channel=? AND status IN ('resolved','open') AND
+		response_text<>'' AND resolved_at>0 AND
+		NOT EXISTS (SELECT 1 FROM attention_comment_receipts WHERE attention_id=attentions.id)
+		ORDER BY resolved_at,id`, taskID, channel)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Attention
+	for rows.Next() {
+		attention, err := readAttention(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, attention)
+	}
+	return result, rows.Err()
 }
 
 // RecordGitHubTaskComment deduplicates a GitHub comment across the whole
