@@ -413,7 +413,10 @@ func (tx *Tx) eventSteering(taskID, steering string) ([]string, error) {
 	rows, err := tx.Query(`SELECT s.value FROM json_each(?) s
 		WHERE s.value NOT IN (SELECT response_text FROM attentions WHERE task_id=? AND kind=?
 			AND status='resolved' AND response_text<>'')
-		ORDER BY s.key`, steering, taskID, ReadyToMerge)
+		AND s.value NOT IN (SELECT json_extract(payload_json,'$.message') FROM actor_mailbox
+			WHERE task_id=? AND to_actor_id=? AND kind=? AND json_extract(payload_json,'$.phase')=?
+			AND json_extract(payload_json,'$.message') IS NOT NULL)
+		ORDER BY s.key`, steering, taskID, ReadyToMerge, taskID, LeadActorID(taskID), MailboxHumanReply, ReadyToMerge)
 	if err != nil {
 		return nil, err
 	}

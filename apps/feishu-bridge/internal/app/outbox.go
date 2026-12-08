@@ -104,9 +104,26 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 	// Route guard: rows left behind by an older bot/chat configuration must
 	// never be delivered into a group that is no longer routed.
-	if _, ok := a.Config.Route(item.Bot, item.ChatID); !ok {
+	route, ok := a.Config.Route(item.Bot, item.ChatID)
+	if !ok {
 		a.logger().Error("outbox item has no matching configured route; left pending", "key", item.Key, "bot", item.Bot)
 		return
+	}
+
+	if target := p.LeadReply; target != nil {
+		binding, err := a.Store.BindingByDaemonTask(ctx, target.NodeID, target.TaskID)
+		if err != nil {
+			a.logger().Warn("Lead reply delivery could not verify binding", "key", item.Key,
+				"cause", store.RootReactionPersistenceCause(err))
+			return
+		}
+		repo, _, _ := strings.Cut(target.IssueKey, "#")
+		if binding.IssueKey != target.IssueKey || !strings.EqualFold(strings.TrimSpace(route.Repo), repo) ||
+			item.Root || item.RootMessageID == "" || p.ReplyTo != "" ||
+			item.Bot != binding.Bot || item.ChatID != binding.ChatID || item.RootMessageID != binding.RootMessageID {
+			a.logger().Warn("Lead reply delivery binding changed; item kept pending", "key", item.Key)
+			return
+		}
 	}
 
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
@@ -158,7 +175,9 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	defer cancel()
 
 	log := a.logger()
-	if store.IsPreflightRecoveryKey(item.Key) {
+	if p.LeadReply != nil {
+		log = log.With("phase", "lead-reply:send")
+	} else if store.IsPreflightRecoveryKey(item.Key) {
 		log = log.With("phase", "preflight:recovery-text")
 	}
 	var sent feishu.SentMessage

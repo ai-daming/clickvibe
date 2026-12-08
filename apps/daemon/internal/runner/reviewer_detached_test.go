@@ -644,16 +644,14 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				routed = applyReviewerCIHumanAction(t, engine.Store, routed, tc.action, tc.stripRef, tc.wrongReply)
 				wantState = store.Queued
 				wantResume, wantReply := store.Running, "retry after billing was restored"
-				wantDrift, wantTrips := 0, 0
+				wantDrift, wantTrips := planned.BaseDriftRounds, planned.ConsecutiveDesignTrips
 				if tc.worker {
 					wantState, wantResume = store.Running, ""
 				}
 				if tc.action == "cancel" {
 					wantState, wantRounds = store.Cancelled, 0
 					if tc.repliedFirst {
-						// The earlier reply stays preserved across the cancel;
-						// the reply already cleared the drift streak.
-						wantDrift, wantTrips = 0, 0
+						// Keep the earlier reply and its original counters.
 					} else {
 						wantReply, wantDrift, wantTrips = "", 2, 3
 					}
@@ -800,18 +798,25 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				if err != nil || !reflect.DeepEqual(final, routed) {
 					t.Fatalf("reviewer changed the HITL successor: %+v (%v), reply=%q", final, err, final.ReplyText)
 				}
-				if _, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
-					t.Fatalf("reviewer should leave attention resolved: %v", err)
+				if attention, err := engine.Store.OpenAttention(ctx, task.ID); err != nil || attention.Kind != store.NeedsInput {
+					t.Fatalf("reviewer should preserve the original blocker: %+v (%v)", attention, err)
 				}
 				afterMailbox, err := engine.Store.PendingActorMessages(ctx, task.ID, leadID)
 				wantMailbox := 1
+				replyIndex := 0
+				if tc.autoApproval {
+					wantMailbox++
+					replyIndex++
+				}
 				if tc.steer {
 					// The accepted reply is preserved; the later legal steer is
 					// delivered next to it without disturbing either.
-					wantMailbox = 2
+					wantMailbox++
 				}
 				if err != nil || !reflect.DeepEqual(beforeMailbox, afterMailbox) ||
-					tc.action == "reply" && (len(afterMailbox) != wantMailbox || afterMailbox[0].Kind != "human_reply") {
+					tc.action == "reply" && (len(afterMailbox) != wantMailbox ||
+						afterMailbox[replyIndex].Kind != store.MailboxHumanReply ||
+						tc.autoApproval && afterMailbox[0].Kind != store.MailboxReviewOutcome) {
 					t.Fatalf("unexpected mailbox: before=%+v after=%+v (%v)", beforeMailbox, afterMailbox, err)
 				}
 			}
@@ -870,8 +875,7 @@ func applyReviewerCIHumanAction(t *testing.T, db *store.Store, task store.Task, 
 		reply = "retry after billing was restored"
 	}
 	payload := map[string]any{"text": reply}
-	// Cancel after a reply has no open attention left: the payload must not
-	// pin one, mirroring the real control-channel shape.
+	// Use the exact live Attention from the control-channel request.
 	if attention, err := db.OpenAttention(ctx, task.ID); err == nil {
 		payload["attention_id"], payload["revision"] = attention.ID, attention.Revision
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -887,17 +891,15 @@ func applyReviewerCIHumanAction(t *testing.T, db *store.Store, task store.Task, 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Corrupt the durable evidence instead of the presentation copy: either
-	// the run correlation ref disappears, or the attention resolves to a
-	// different text than the successor carries.
+	// Corrupt the durable correlation or the linked dialogue evidence.
 	if stripRef || wrongResponse {
-		column, value := "external_refs_json", "{}"
-		if wrongResponse {
-			column, value = "response_text", "an unrelated human answer"
-		}
 		if err := db.Change(ctx, func(tx *store.Tx) error {
-			_, err := tx.Exec("UPDATE attentions SET "+column+"=? WHERE task_id=? AND kind='needs_input'",
-				value, task.ID)
+			if wrongResponse {
+				_, err := tx.Exec(`UPDATE actor_mailbox SET payload_json=json_set(payload_json,'$.message',?)
+					WHERE task_id=? AND to_actor_id=? AND kind=?`, "an unrelated human answer", task.ID, store.LeadActorID(task.ID), store.MailboxHumanReply)
+				return err
+			}
+			_, err := tx.Exec("UPDATE attentions SET external_refs_json='{}' WHERE task_id=? AND kind='needs_input'", task.ID)
 			return err
 		}); err != nil {
 			t.Fatal(err)

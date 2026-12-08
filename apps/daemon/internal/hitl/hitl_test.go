@@ -346,16 +346,22 @@ func TestGitHubFeedbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 	if err != nil || got.State != store.Queued || got.ReplyText != "accepted answer" {
 		t.Fatalf("unexpected response: %+v, %v", got, err)
 	}
-	var channel, ref string
-	if err := db.Change(ctx, func(tx *store.Tx) error {
-		return tx.QueryRow(`SELECT resolved_by_channel,json_extract(external_refs_json,'$.github_comment')
-			FROM attentions WHERE id=? AND status='resolved'`, attention.ID).Scan(&channel, &ref)
-	}); err != nil || channel != ChannelGitHubComment || ref != "10" {
-		t.Fatalf("missing settlement facts: channel=%q ref=%q error=%v", channel, ref, err)
+	current, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || current.ID != attention.ID || current.ExternalRefs[commentRef] != "10" {
+		t.Fatalf("missing retained attention and recovered comment: %+v (%v)", current, err)
+	}
+	for range 2 {
+		if err := poller.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	messages, err := db.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(messages) != 1 || fake.posts != 1 {
+		t.Fatalf("repeat comment: mailbox=%+v posts=%d (%v)", messages, fake.posts, err)
 	}
 }
 
-func TestGitHubAndControlAPIRaceThroughSingleAttention(t *testing.T) {
+func TestGitHubAndControlAPIQueueBothRepliesThroughSingleAttention(t *testing.T) {
 	ctx, db, task := fixture(t, store.Running)
 	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Which option?"}, task); err != nil {
 		t.Fatal(err)
@@ -393,19 +399,20 @@ func TestGitHubAndControlAPIRaceThroughSingleAttention(t *testing.T) {
 	}()
 	close(barrier)
 	wg.Wait()
-	if (apiErr != nil && !errors.Is(apiErr, store.ErrConflict)) || ghErr != nil {
+	if apiErr != nil || ghErr != nil {
 		t.Fatalf("unexpected race errors: api=%v github=%v", apiErr, ghErr)
 	}
 	got, err := db.Task(ctx, task.ID)
-	if err != nil || got.State != store.Queued || got.Revision != 3 {
-		t.Fatalf("expected one advancement: %+v, %v", got, err)
+	if err != nil || got.State != store.Queued || got.Revision != 4 {
+		t.Fatalf("expected two mailbox admissions and one phase change: %+v, %v", got, err)
 	}
-	if (apiErr == nil && got.ReplyText != "api answer") || (apiErr != nil && got.ReplyText != "github answer") {
-		t.Fatalf("task reply does not match first transaction: answer=%q api=%v", got.ReplyText, apiErr)
+	messages, err := db.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(messages) != 2 || messages[0].ID >= messages[1].ID {
+		t.Fatalf("two ordered messages expected: %+v (%v)", messages, err)
 	}
 }
 
-func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
+func TestGitHubFeedbackRetainsApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 	ctx, db, task := fixture(t, store.Reviewing)
 	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
 		task.PRNumber, task.Branch = 17, "clickvibe/issue-6"
@@ -432,12 +439,12 @@ func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 	got, err := db.Task(ctx, task.ID)
 	if err != nil || got.State != store.Queued || got.ResumeState != store.Running ||
 		got.LeadSessionID != task.LeadSessionID || got.PRNumber != task.PRNumber ||
-		got.Branch != task.Branch || got.ReviewedSHA != "old-head" || got.ApprovedSHA != "" ||
+		got.Branch != task.Branch || got.ReviewedSHA != "old-head" || got.ApprovedSHA != "old-head" ||
 		len(got.Steering) != 1 || got.Steering[0] != "Update the wording." {
 		t.Fatalf("unexpected rework: %+v err=%v", got, err)
 	}
-	if _, err := db.OpenAttention(ctx, got.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("old approval attention is still active: %v", err)
+	if attention, err := db.OpenAttention(ctx, got.ID); err != nil || attention.Kind != KindReadyToMerge {
+		t.Fatalf("old approval attention is missing: %+v (%v)", attention, err)
 	}
 }
 
@@ -718,10 +725,8 @@ func TestManualCancelClearsReconcileBookkeepingAndKeepsGuards(t *testing.T) {
 	}
 }
 
-// A human reply that sends a needs_input task back to Running (directly or
-// through the queued/resume mechanism) starts the consecutive design-trip
-// streak over, while the review report and round budget stay untouched.
-func TestNeedsInputReplyRunningClearsConsecutiveDesignTrips(t *testing.T) {
+// Dialogue retains the review report, round budget and consecutive streak.
+func TestNeedsInputReplyKeepsConsecutiveDesignTrips(t *testing.T) {
 	apply := func(t *testing.T, db *store.Store, ctx context.Context, id, action, raw string) store.Task {
 		t.Helper()
 		var got store.Task
@@ -748,16 +753,15 @@ func TestNeedsInputReplyRunningClearsConsecutiveDesignTrips(t *testing.T) {
 		return updated
 	}
 
-	// Reply with an empty resume state resumes via queued -> running: the
-	// design-trip streak clears, the review evidence and budget survive.
+	// The temporary queue admission preserves the existing review evidence.
 	ctx, db, task := fixture(t, store.NeedsInput)
 	task = seedTrip(t, db, ctx, task)
 	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Design reset required."}, task); err != nil {
 		t.Fatal(err)
 	}
 	got := apply(t, db, ctx, task.ID, "reply", `{"text":"redesign the module boundary"}`)
-	if got.ConsecutiveDesignTrips != 0 || got.State != store.Queued || got.ResumeState != store.Running {
-		t.Fatalf("needs_input reply running did not clear the design-trip streak: %+v", got)
+	if got.ConsecutiveDesignTrips != 2 || got.State != store.Queued || got.ResumeState != store.Running {
+		t.Fatalf("needs_input dialogue changed the design-trip streak: %+v", got)
 	}
 	if got.ReviewRounds != 2 || got.ReviewReport != "second design trip" {
 		t.Fatalf("needs_input reply lost review report or rounds: %+v", got)
@@ -834,17 +838,16 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 		return updated
 	}
 
-	// reply on needs_input (drift-limit pause, WAIT, review limits) is human
-	// recovery: the consecutive-drift streak starts over (daemon.md §6.3).
+	// The Lead still has to decide whether the reply clears the blocker.
 	ctx, db, task := fixture(t, store.NeedsInput)
 	task = bumpDrift(t, db, ctx, task, 3)
 	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Drift limit reached."}, task); err != nil {
 		t.Fatal(err)
 	}
 	got = apply(t, db, ctx, task.ID, "reply", `{"text":"resync on dev and continue"}`)
-	if got.BaseDriftRounds != 0 || got.State != store.Queued || got.ResumeState != store.Running ||
+	if got.BaseDriftRounds != 3 || got.State != store.Queued || got.ResumeState != store.Running ||
 		got.ReplyText != "resync on dev and continue" {
-		t.Fatalf("needs_input reply did not clear the drift streak: %+v", got)
+		t.Fatalf("needs_input dialogue changed the drift streak: %+v", got)
 	}
 
 	// approve_merge keeps the counter: it is not recovery from drift, clearing
@@ -866,8 +869,7 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 		t.Fatalf("approve_merge must not reset the drift streak: %+v", got)
 	}
 
-	// A human rework reply from the merge queue restarts the delivery loop:
-	// that is human intervention, so the streak clears.
+	// Approval feedback reaches Lead with the current drift streak.
 	ctx, db, task = fixture(t, store.ReadyToMerge)
 	task = bumpDrift(t, db, ctx, task, 2)
 	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
@@ -880,9 +882,9 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = apply(t, db, ctx, task.ID, "reply", `{"text":"split the change in two"}`)
-	if got.BaseDriftRounds != 0 || got.State != store.Queued || got.ResumeState != store.Running ||
+	if got.BaseDriftRounds != 2 || got.State != store.Queued || got.ResumeState != store.Running ||
 		len(got.Steering) != 1 || got.ReviewedSHA != "approved-head" {
-		t.Fatalf("ready_to_merge rework did not clear the drift streak: %+v", got)
+		t.Fatalf("ready_to_merge dialogue changed the drift streak: %+v", got)
 	}
 
 	// Reconcile resume/resolve_unmerged is human recovery as well: the task

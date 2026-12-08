@@ -52,8 +52,7 @@ func TestControlAPIReplySourceIsEventOnly(t *testing.T) {
 		}
 	}
 	events, _, _, err := db.Events(ctx, cursor)
-	if err != nil || len(events) != 2 || events[0].Type != "attention.changed" ||
-		events[1].Type != "task.updated" || !strings.Contains(string(events[1].Payload), `"human_reply":{"source":"feishu","summary":"continue"}`) {
+	if err != nil || len(events) != 1 || events[0].Type != "task.updated" || !strings.Contains(string(events[0].Payload), `"human_reply":{"source":"feishu","summary":"continue"}`) {
 		t.Fatalf("expected one accepted-reply update, events = %v, err = %v", events, err)
 	}
 }
@@ -115,15 +114,12 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			events, _, _, err := db.Events(ctx, cursor)
-			if err != nil || len(events) != 2 || events[0].Type != "attention.changed" || events[1].Type != "task.updated" {
+			if err != nil || len(events) != 1 || events[0].Type != "task.updated" {
 				t.Fatalf("reply events = %v, err = %v", events, err)
 			}
-			var attention store.Attention
-			if err := json.Unmarshal(events[0].Payload, &attention); err != nil {
-				t.Fatal(err)
-			}
-			if attention.ResolvedByChannel != tc.channel || attention.Response != strings.TrimSpace(tc.reply) {
-				t.Fatalf("attention lost original transport or response: %+v", attention)
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil || attention.Status != "open" || attention.Response != "" {
+				t.Fatalf("dialogue changed its attention: %+v (%v)", attention, err)
 			}
 			var event struct {
 				store.Task
@@ -132,7 +128,7 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 					Summary string `json:"summary"`
 				} `json:"human_reply"`
 			}
-			if err := json.Unmarshal(events[1].Payload, &event); err != nil {
+			if err := json.Unmarshal(events[0].Payload, &event); err != nil {
 				t.Fatal(err)
 			}
 			wantState := store.Queued
@@ -141,7 +137,7 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 			}
 			if event.State != wantState || event.ID != task.ID || event.Revision != updated.Revision ||
 				event.HumanReply == nil || event.HumanReply.Source != tc.source {
-				t.Fatalf("unexpected task event: %s", events[1].Payload)
+				t.Fatalf("unexpected task event: %s", events[0].Payload)
 			}
 			summary := event.HumanReply.Summary
 			if tc.retain {
@@ -154,8 +150,8 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 			}
 			if strings.ContainsFunc(summary, func(r rune) bool {
 				return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ')
-			}) || strings.Contains(string(events[1].Payload), secret) {
-				t.Fatalf("unsafe task.updated event: %s", events[1].Payload)
+			}) || strings.Contains(string(events[0].Payload), secret) {
+				t.Fatalf("unsafe task.updated event: %s", events[0].Payload)
 			}
 			got, err := db.Task(ctx, task.ID)
 			if err != nil {
@@ -175,7 +171,7 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 				if _, claimed, err := db.Claim(ctx, 1, []string{task.Repo}); err != nil || !claimed {
 					t.Fatalf("claim rework: claimed = %v, err = %v", claimed, err)
 				}
-				events, _, _, err := db.Events(ctx, events[1].ID)
+				events, _, _, err := db.Events(ctx, events[0].ID)
 				if err != nil || len(events) != 1 || events[0].Type != "task.updated" ||
 					strings.Contains(string(events[0].Payload), secret) || strings.Contains(string(events[0].Payload), "human_reply") {
 					t.Fatalf("unexpected follow-up events = %v, err = %v", events, err)

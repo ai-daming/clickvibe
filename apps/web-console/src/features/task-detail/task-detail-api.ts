@@ -61,7 +61,7 @@ export async function fetchTaskDetail(
     fetchImpl,
     signal,
   })
-  if (!isTaskDetail(data)) {
+  if (!isTaskDetail(data) || data.id !== taskId) {
     throw {
       kind: 'malformed',
       status: 200,

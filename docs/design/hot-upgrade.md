@@ -113,7 +113,9 @@ Shim 仅暴露 5 个极简原语：
 
 ### 5.5 为什么选 Raw Frame Shim 而非协议下沉？
 - **Shim 零业务逻辑**：以后修改 `driver_codex.go`、`driver_pi.go`、`driver_claude.go`、`driver_acp.go` 的解析规则，**不需要重启或兼容多版本协议 Shim**。
-- **确定性状态重建**：`stdioDriver` 的 `driverTurn` 内存状态完全由当前 turn 的原始帧流决定。新 Daemon Re-attach 时，从 `meta.json` 记录的当前 turn 起始 `seq` 重放 `raw.ndjson`（通常几十到几百 KB，耗时数毫秒），即可 100% 还原 `parseState` 与 `chunks`，同时不重复对外广播已经落库过的旧 SSE 事件（通过 `last_emitted_seq` 去重）。
+- **确定性状态重建**：`stdioDriver` 的 `driverTurn` 内存状态完全由当前 turn 的原始帧流决定。新 Daemon Re-attach 时，从 `meta.json` 记录的当前 turn 起始 `seq` 重放 `raw.ndjson`（通常几十到几百 KB，耗时数毫秒），还原 `parseState` 与 `chunks`。SQLite 将帧进度游标与对应的状态更新和 SSE 事件一同提交，重放时按游标去重。
+- **接管时的运行日志**：Lead、Worker 和 Reviewer 继续从当前 turn 的起点重放 Shim 帧。打开原有运行日志时，Daemon 逐行读取已完整落盘的 NDJSON，只在内存中保留当前 turn 或 run 的 `(source_seq, source_index)` 集合。同一帧解析出的多条记录分别保留。重放命中已有记录时跳过追加，仍交由独立的 SQLite 游标处理公开进度或私有检查点，补齐文件已追加而事务尚未提交的情况。
+- **兼容与损坏边界**：保留所有完整旧记录，包括已有的重复记录。缺少非零 `source_seq` 的记录无法确认帧身份，仍逐次追加。接管方仅清理末尾缺少换行的未完成记录。恢复沿用运行日志读取器的 16 MiB 单行上限。遇到损坏的完整记录或超限行时停止打开并保留文件。扫描成本随文件长度增长，索引内存随当前日志的唯一帧记录数增长。此机制依赖接管时只有一个写入方。
 - **双工会话全接管**：
   - 若 Lead / Worker 正在跑 turn：重放当前 turn 帧 → 接管实时流 → 等待 `turn_finished`；
   - 若 Lead / Worker 处于已启动的空闲态（等待下一条 Mailbox 消息）：重连 `shim.sock` 后直接复原为 `ActorIdle` 活会话，下一轮直接 `write_stdin`，无需冷重启 CLI；
@@ -209,6 +211,18 @@ sequenceDiagram
 3. **Feishu Bridge 优雅切换**：
    - `SIGTERM` 时停止接收新飞书入站事件并等待正在处理的建单/卡片请求排空（`TimeoutStopSec=30`）；
    - 重启后凭本地持久化的 Daemon SSE `Last-Event-ID` 自动续订并补齐 1 秒断连期间错过的状态变更，飞书侧进度卡与回复无感恢复。
+
+---
+
+### 9.1 Lead 决策与答复的升级及回滚
+
+Daemon SQLite 从 v14 逐级迁移到 v17。v15 新增 `lead_turn_inputs`、`lead_decisions` 和 Attention 评论回执。v16 为 `lead_github_edits` 增加授权 turn 与 repo，并新增任务评论回执。v17 新增 `lead_public_replies`，保存 `turn_id`、`task_id`、`status`、`text` 和 `accepted_at`，按任务索引，只从仍保留的匹配公开事件回填。Feishu Bridge 仍使用 v2，沿用现有绑定、游标和 outbox。旧 Daemon 拒绝较新 schema。
+
+1. 暂停新入站操作和派单，排空正在发出的远端操作及 Bridge 发送。记录剩余待核对操作和投递状态。若保留活跃 shim，用受支持的 detach 流程保存进程身份、会话、worktree、候选 HEAD 和帧游标。按一致切换点保留 Daemon 和 Bridge 数据库快照以及匹配的状态文件。SQLite 使用一致性快照，自动迁移备份只覆盖该实例的数据库。
+2. 原进程停写并释放实例锁后启动接管方。核对原任务、队列、Attention、绑定及游标。完成会话接管和已有副作用核对后再开放领单和入站。任一时点同一任务只有一个控制面所有者。
+3. 回滚先停止新版本领单和入站，排空并冻结其数据库及状态文件，保留副本作为切换后发生事项的证据。对照旧快照核对 GitHub 更新、已建 PR、合并、关闭、审查与飞书发送。根据具体任务及目标身份读回，记录已确认效果以及待核对项。已确认和不确定效果禁止从旧快照静默重放。
+4. 用旧二进制与匹配的一致快照恢复。复核接管的 actor、shim 帧游标、邮箱消费、审查和队列检查点。核对 Bridge SSE 游标、绑定、已发送或不确定的 outbox 键与 Feishu UUID。禁止把新 SSE 游标直接套到旧历史。无法用旧版本支持的方式核对并衔接游标或副作用时，继续停写和停发，保留新版本状态用于对账，待可证明安全后再恢复旧版本的执行。
+5. 已验证的 Issue 关闭回滚路径要求旧快照在首次 Issue PATCH 前已持久化 `reconcile` 状态和 `close_issue:<reviewed-head>` 待核对项。候选版本开始该操作前排空并停止 Bridge。恢复前保持入站、通知和其他任务派单暂停，使用只读操作核对仓库、PR、head 与 base 分支及 SHA、合并提交的两个有序父提交（先 reviewed base，再 reviewed head），以及源 Issue 的编号和状态。确认同一 Issue 已关闭后，使用匹配的旧 Daemon 快照离线执行 `--resume <task_id>`。旧 Daemon 启动后再次读回并完成交付。核对旧 Bridge 快照中的绑定、outbox 键、Feishu UUID 与消息和表情回执，再从该快照的 `Last-Event-ID` 接回旧 Daemon 历史。外部事实无法确认、旧快照缺少待核对项，或快照后的发送和表情变更无法用旧版受支持的方式对齐时，保持受影响流程暂停并保留冻结的候选状态用于对账。禁止手工将候选数据库中的行移入旧库。
 
 ---
 

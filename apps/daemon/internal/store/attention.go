@@ -24,6 +24,18 @@ type Attention struct {
 	ResolvedAt        *time.Time        `json:"resolved_at,omitempty"`
 }
 
+// LeadReplyPhase maps a dialogue blocker to the originating task phase.
+func (a Attention) LeadReplyPhase() string {
+	switch a.Kind {
+	case NeedsInput, AttentionReviewTakeover:
+		return NeedsInput
+	case AttentionReadyToMerge:
+		return ReadyToMerge
+	default:
+		return ""
+	}
+}
+
 const attentionFields = `id,task_id,kind,revision,prompt_text,status,resolved_by_channel,response_text,
 	external_refs_json,created_at,resolved_at`
 
@@ -88,15 +100,10 @@ func scanResolvedReplies(rows *sql.Rows, err error) ([]string, error) {
 	return replies, rows.Err()
 }
 
-// resolvedRepliesQuery unions the resolved attention responses with the
-// durable mailbox-only human replies on the task's Lead mailbox so the audit
-// privacy envelope also redacts natural replies that never touched an
-// attention (typed LeadReply payloads with a phase, no attention_id, and a
-// non-empty message). Legacy untyped mailbox entries and attention-linked
-// replies are already represented by the attention branch, so the mailbox
-// conditions exclude them and cannot duplicate. Newest timestamp first
-// (attention resolved_at / mailbox created_at), stable tie by row IDs,
-// bounded by the trailing limit parameter.
+// resolvedRepliesQuery includes both resolved replies and typed dialogue
+// linked to a retained blocker. Legacy duplicates with identical response
+// text are represented by the Attention row. The result is newest-first
+// with a stable tie-break and a trailing limit.
 const resolvedRepliesQuery = `SELECT reply FROM (
 	SELECT response_text AS reply, resolved_at AS ts, id, 0 AS mbox FROM attentions
 		WHERE task_id=? AND status='resolved' AND response_text<>''
@@ -106,7 +113,9 @@ const resolvedRepliesQuery = `SELECT reply FROM (
 		WHERE m.task_id=? AND m.to_actor_id=m.task_id||':lead' AND m.kind='human_reply'
 			AND json_extract(m.payload_json,'$.message')<>''
 			AND json_extract(m.payload_json,'$.phase') IS NOT NULL
-			AND json_extract(m.payload_json,'$.attention_id') IS NULL
+			AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.task_id=m.task_id
+				AND a.id=json_extract(m.payload_json,'$.attention_id') AND a.status='resolved'
+				AND a.response_text=json_extract(m.payload_json,'$.message'))
 	)
 	ORDER BY ts DESC, id DESC, mbox DESC LIMIT ?`
 
@@ -225,6 +234,11 @@ func (a Attention) ProtectedPaths() []string {
 
 // WithoutProtectedPaths omits the full evidence from ordinary attention payloads.
 func (a Attention) WithoutProtectedPaths() Attention {
+	if a.Status == "open" {
+		// Reopened legacy dialogue blockers keep their private resolution
+		// provenance for deduplication without exposing it on the open card.
+		a.Response, a.ResolvedByChannel, a.ResolvedAt = "", "", nil
+	}
 	if _, ok := a.ExternalRefs[protectedPathsRef]; ok {
 		a.ExternalRefs = maps.Clone(a.ExternalRefs)
 		delete(a.ExternalRefs, protectedPathsRef)
@@ -265,6 +279,16 @@ func (tx *Tx) newAttention(task Task, kind, prompt string, refs map[string]strin
 }
 
 func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error {
+	return tx.resolveAttention(attention, channel, reply, true)
+}
+
+// ResolveLeadDecisionAttention keeps the selected reply as private evidence
+// for the existing delivery gate while publishing only the blocker change.
+func (tx *Tx) ResolveLeadDecisionAttention(attention Attention, channel, reply string) error {
+	return tx.resolveAttention(attention, channel, reply, false)
+}
+
+func (tx *Tx) resolveAttention(attention Attention, channel, reply string, publishReply bool) error {
 	now := time.Now().UTC()
 	result, err := tx.Exec(`UPDATE attentions SET status='resolved',resolved_by_channel=?,response_text=?,
 		resolved_at=? WHERE id=? AND status='open'`, channel, reply, ns(now), attention.ID)
@@ -274,9 +298,63 @@ func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error
 	if err := requireOne(result); err != nil {
 		return err
 	}
-	attention.Status, attention.ResolvedByChannel, attention.Response = "resolved", channel, reply
+	attention.Status, attention.ResolvedByChannel = "resolved", channel
+	attention.Response = ""
+	if publishReply {
+		attention.Response = reply
+	}
 	attention.ResolvedAt = &now
 	return tx.Event("attention.changed", attention.TaskID, attention.WithoutProtectedPaths())
+}
+
+// ReopenLeadReplyAttention repairs a legacy reply that closed its blocker
+// on delivery. The original row and refs are kept, and no prompt is republished.
+func (tx *Tx) ReopenLeadReplyAttention(attention Attention, reply LeadReply) error {
+	if reply.AttentionID == nil || *reply.AttentionID != attention.ID ||
+		reply.Phase != attention.LeadReplyPhase() || attention.Status != "resolved" ||
+		attention.ResolvedAt == nil || attention.Response != reply.Message {
+		return ErrConflict
+	}
+	result, err := tx.Exec(`UPDATE attentions SET status='open'
+		WHERE id=? AND task_id=? AND status='resolved'
+		AND NOT EXISTS (SELECT 1 FROM attentions WHERE task_id=? AND status='open')`,
+		attention.ID, attention.TaskID, attention.TaskID)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
+// RefreshReviewTakeoverRevision preserves the frozen evidence and the original
+// attention ID while invalidating submissions from before the Lead dialogue.
+// The task update already prompts clients to refresh the detail snapshot.
+func (tx *Tx) RefreshReviewTakeoverRevision(task Task, attention Attention) error {
+	if task.ID != attention.TaskID || task.State != NeedsInput || task.ResumeState != Reviewing ||
+		attention.Kind != AttentionReviewTakeover || task.Revision <= attention.Revision {
+		return ErrConflict
+	}
+	result, err := tx.Exec(`UPDATE attentions SET revision=? WHERE id=? AND task_id=? AND revision=? AND status='open'`,
+		task.Revision, attention.ID, task.ID, attention.Revision)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
+// RetireLeadBlocker settles an open dialogue blocker when the task commits a
+// substantive transition. Its resolution carries no human authorization.
+func (tx *Tx) RetireLeadBlocker(taskID string) error {
+	attention, err := tx.OpenAttention(taskID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if attention.LeadReplyPhase() == "" {
+		return ErrConflict
+	}
+	return tx.ResolveAttention(attention, "", "")
 }
 
 // ReviewerCIAttention finds the exact attention independently of later task updates.
@@ -424,4 +502,33 @@ func (tx *Tx) PutOverride(repo, expectedTag string, override Override) error {
 		ON CONFLICT(repo) DO UPDATE SET config_json=excluded.config_json,etag=excluded.etag,updated_at=excluded.updated_at`,
 		repo, override.Payload, override.ETag, ns(time.Now().UTC()))
 	return err
+}
+
+// RecordAttentionComment deduplicates GitHub's source identity in the same
+// transaction as HITL admission. A rejected action does not consume it.
+func (tx *Tx) RecordAttentionComment(attentionID, commentID int64) (bool, error) {
+	result, err := tx.Exec(`INSERT INTO attention_comment_receipts(attention_id,comment_id)
+		VALUES (?,?) ON CONFLICT(attention_id,comment_id) DO NOTHING`, attentionID, commentID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (s *Store) AttentionCommentReceipts(ctx context.Context, attentionID int64) (map[int64]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT comment_id FROM attention_comment_receipts WHERE attention_id=?", attentionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	receipts := make(map[int64]struct{})
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		receipts[id] = struct{}{}
+	}
+	return receipts, rows.Err()
 }

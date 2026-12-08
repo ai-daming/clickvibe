@@ -67,6 +67,7 @@ import {
   type TaskDetailData,
   type TaskRun,
   type TaskState,
+  taskLeadReplies,
   taskStateTone,
   toControlSnapshot,
   validateActionText,
@@ -551,7 +552,15 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                         if (actionId === 'review_takeover') setReviewDraft({ scope: reviewScope, value })
                         else setDrafts((previous) => updateDraft(previous, actionId, value))
                       }}
-                      onSubmit={(action, text) => void submit(action, text, detail)}
+                      onSubmit={(action, text) => {
+                        void submit(action, text, detail).then((accepted) => {
+                          if (accepted && action.requiresText && action.id !== 'review_takeover') {
+                            setDrafts((previous) =>
+                              previous[action.id] === text ? updateDraft(previous, action.id, '') : previous,
+                            )
+                          }
+                        })
+                      }}
                       onDismissFailure={dismissFailure}
                     />
                   )
@@ -603,6 +612,7 @@ function TaskOverview({
   Markdown: ComponentType<{ children: string }>
   controls: ReactNode | null
 }) {
+  const replies = taskLeadReplies(detail.lead_replies, detail.id)
   const prLink = httpsReviewLink(detail.pr_url)
   const externalMerge =
     detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
@@ -696,6 +706,20 @@ function TaskOverview({
       {/* Controls sit above the (unbounded) run history so actions stay
           reachable without scrolling past every run. */}
       {controls}
+      {replies.length > 0 && (
+        <section aria-label="Lead replies" aria-live="polite" className="flex min-w-0 flex-col gap-2">
+          <h2 className="text-sm font-semibold">Lead replies</h2>
+          {replies.map((reply) => (
+            <p
+              key={reply.decision_id}
+              className="wrap-anywhere rounded-lg border bg-background p-2 text-sm"
+              data-testid="lead-reply"
+            >
+              {reply.text}
+            </p>
+          ))}
+        </section>
+      )}
 
       <section className="flex min-w-0 flex-col gap-1.5" aria-label="Runs" data-testid="runs-section">
         <h2 className="text-sm font-semibold">

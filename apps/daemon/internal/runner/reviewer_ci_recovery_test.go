@@ -851,17 +851,16 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 					t.Fatalf("the deferred queued successor row was mutated: %+v", routed)
 				}
 			}
-			if tc.repair == 1 || tc.replyWhen == "before" {
+			if tc.repair == 1 {
 				if _, aerr := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(aerr, store.ErrNotFound) {
 					t.Fatalf("the deferred outcome must not open attention over the committed route: %v", aerr)
 				}
 			} else {
 				// The pre-reply needs_input route keeps exactly its correlated
 				// attention; no reconcile attention was added.
-				attentions, aerr := engine.Store.OpenAttentions(ctx)
-				if aerr != nil || len(attentions) != 1 || attentions[0].TaskID != task.ID ||
-					attentions[0].Kind != store.NeedsInput || !attentions[0].HasReviewerCIHandoff() {
-					t.Fatalf("the deferred outcome changed the open attention: %+v (%v)", attentions, aerr)
+				attention, aerr := engine.Store.OpenAttention(ctx, task.ID)
+				if aerr != nil || attention.Kind != store.NeedsInput || !attention.HasReviewerCIHandoff() {
+					t.Fatalf("the deferred outcome changed the open attention: %+v (%v)", attention, aerr)
 				}
 			}
 			if worktrees.cleanups != 0 {

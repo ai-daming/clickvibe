@@ -203,7 +203,7 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 			t.Fatalf("reply %q returned %s, expected %s: %v", text, updated.State, wantState, err)
 		}
 	}
-	needInput()
+	attentionID := needInput()
 	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
 		t.Fatalf("running Worker should hold the only slot: count=%d, %v", active, err)
 	}
@@ -219,7 +219,13 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	attentionID := needInput()
+	// A Lead answer can restore the paused phase with the same blocker.
+	if _, err := db.UpdateTask(ctx, first.ID, store.Running, func(task *store.Task) error {
+		task.State = store.NeedsInput
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	worker.State, turn.Status = store.ActorIdle, store.TurnDone
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.FinishActorTurn(&turn, worker); err != nil {

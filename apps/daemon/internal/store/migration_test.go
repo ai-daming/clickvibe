@@ -1565,10 +1565,18 @@ func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.Change(ctx, func(tx *Tx) error {
+		// Keep only v14 structures before opening with the new binary.
 		_, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,pr_number,reviewed_sha,created_at,updated_at)
 			VALUES('legacy','fixture/migration#1','fixture/migration',1,'legacy delivery','merged',17,'old-reviewed',1,1);
 			ALTER TABLE tasks DROP COLUMN reviewer_verification_json;
 			ALTER TABLE tasks DROP COLUMN external_merge_json;
+			DROP TABLE lead_public_replies;
+			DROP TABLE github_task_comment_receipts;
+			ALTER TABLE lead_github_edits DROP COLUMN authorization_turn_id;
+			ALTER TABLE lead_github_edits DROP COLUMN repo;
+			DROP TABLE attention_comment_receipts;
+			DROP TABLE lead_turn_inputs;
+			DROP TABLE lead_decisions;
 			PRAGMA user_version=14;`)
 		return err
 	}); err != nil {
@@ -1593,19 +1601,80 @@ func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 	}
 }
 
-func TestReviewerVerificationMigrationPreservesV15Evidence(t *testing.T) {
+// TestMergeColumnsMigrationFromDevV17 starts with the dev v17 schema:
+// the Lead reply tables already exist and tasks lack both merge columns, so
+// the guarded v18/v19 migrations must add empty columns without disturbing
+// the task, its persisted Lead public reply, or later populated values.
+func TestMergeColumnsMigrationFromDevV17(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")
 	db, err := Open(path, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
+	task := seedLeadMailboxTask(t, db, "fixture/migration")
+	var replyTurn int64
 	if err := db.Change(ctx, func(tx *Tx) error {
-		_, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,pr_number,reviewed_sha,review_report,external_merge_json,created_at,updated_at)
-			VALUES('legacy','fixture/migration#1','fixture/migration',1,'legacy delivery','merged',17,'old-reviewed','retained report',
-				'{"source":"github_external","candidate_sha":"new-head","acceptance_evidence":"unknown","requirements":[]}',1,1);
+		turn, err := acceptFixtureReply(tx, task.ID, "Verbatim public reply")
+		if err != nil {
+			return err
+		}
+		replyTurn = turn
+		// Strip only the merge columns: a dev v17 database predates both.
+		_, err = tx.Exec(`ALTER TABLE tasks DROP COLUMN external_merge_json;
 			ALTER TABLE tasks DROP COLUMN reviewer_verification_json;
-			PRAGMA user_version=15;`)
+			PRAGMA user_version=17;`)
+		return err
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		_ = db.Close()
+		t.Fatalf("migrated version=%d (%v)", version, err)
+	}
+	migrated, err := db.Task(ctx, task.ID)
+	if err != nil || migrated.ID != task.ID || migrated.State != Reviewing ||
+		migrated.ExternalMerge != nil || migrated.ReviewerVerification != nil {
+		_ = db.Close()
+		t.Fatalf("migrated v17 task=%+v, error=%v", migrated, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		replies, err := tx.AcceptedLeadReplies(task.ID)
+		if err != nil || len(replies) != 1 || replies[0].TurnID != replyTurn ||
+			replies[0].TaskID != task.ID || replies[0].Status != "answer" || replies[0].Text != "Verbatim public reply" {
+			t.Fatalf("migrated v17 replies=%+v turn=%d (%v)", replies, replyTurn, err)
+		}
+		return nil
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+
+	binding := ReviewBinding{PRNumber: 17, CandidateSHA: "new-head", BaseSHA: "frozen-base", BaseBranch: "dev", IssueDigest: "issue-digest"}
+	if _, err := db.UpdateTask(ctx, task.ID, Reviewing, func(row *Task) error {
+		row.ExternalMerge = &ExternalMerge{Source: ExternalMergeSource, CandidateSHA: "new-head", AcceptanceEvidence: MergeEvidenceUnknown, Requirements: []review.RequirementStatus{}}
+		row.ReviewerVerification = &ReviewerVerification{
+			ReviewVerification: ReviewVerification{ReviewBinding: binding, Requirements: []review.RequirementStatus{}},
+			PRDigest:           "pr-digest",
+		}
+		return nil
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	// Rewind to the same boundary so the guarded v18/v19 column migrations
+	// run again as explicit no-ops over the populated row.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("PRAGMA user_version=17")
 		return err
 	}); err != nil {
 		_ = db.Close()
@@ -1619,28 +1688,12 @@ func TestReviewerVerificationMigrationPreservesV15Evidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	task, err := db.Task(ctx, "legacy")
-	if err != nil || task.ReviewerVerification != nil || task.ReviewedSHA != "old-reviewed" || task.ReviewReport != "retained report" ||
-		task.ExternalMerge == nil || task.ExternalMerge.CandidateSHA != "new-head" ||
-		task.ExternalMerge.AcceptanceEvidence != MergeEvidenceUnknown {
-		t.Fatalf("migrated v15 task=%+v, error=%v", task, err)
-	}
-
-	binding := ReviewBinding{PRNumber: 17, CandidateSHA: "old-reviewed", BaseSHA: "frozen-base", BaseBranch: "dev", IssueDigest: "issue-digest"}
-	_, err = db.UpdateTask(ctx, task.ID, Merged, func(row *Task) error {
-		row.ReviewerVerification = &ReviewerVerification{
-			ReviewVerification: ReviewVerification{ReviewBinding: binding, Requirements: []review.RequirementStatus{}},
-			PRDigest:           "pr-digest",
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	task, err = db.Task(ctx, task.ID)
 	got := task.ReviewerVerification
-	if err != nil || got == nil || got.ReviewBinding != binding || got.PRDigest != "pr-digest" ||
+	if err != nil || task.ExternalMerge == nil || task.ExternalMerge.Source != ExternalMergeSource ||
+		task.ExternalMerge.CandidateSHA != "new-head" || task.ExternalMerge.AcceptanceEvidence != MergeEvidenceUnknown ||
+		got == nil || got.ReviewBinding != binding || got.PRDigest != "pr-digest" ||
 		got.Requirements == nil || len(got.Requirements) != 0 {
-		t.Fatalf("known empty verification=%+v, error=%v", got, err)
+		t.Fatalf("guarded no-op upgrade kept task=%+v verification=%+v, error=%v", task, got, err)
 	}
 }

@@ -99,10 +99,11 @@ func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 	task := seedPublisherTask(t, db)
 	const legacyBody = "Legacy rendered notes: ghp_F16SyntheticPublisherFixture at /home/f16/.config/clickvibe"
 	const attemptedBody = "Already attempted: ghp_F16SyntheticAttemptedFixture"
-	// Reuse the shared task schema and journal, and replace the current outbox
-	// with the #224 v7 outbox shape so Store.Open runs the real migration.
+	// Reuse the shared task schema and journal. Restore the v7 outbox and
+	// remove the later reply table so Store.Open can run the migrations.
 	requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
 		if _, err := tx.Exec(`DROP TABLE audit_events;
+			DROP TABLE lead_public_replies;
 			CREATE TABLE audit_pending (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				task_id TEXT NOT NULL REFERENCES tasks(id),
