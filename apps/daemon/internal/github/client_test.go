@@ -934,6 +934,201 @@ exit 31
 	}
 }
 
+func TestViewPRRetriesTransientGraphQLThenRecovers(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `[ "$1 $2 $3" = "pr view 17" ] || exit 31
+if [ "$n" -eq 1 ]; then
+  printf 'GraphQL: Something went wrong\n while executing\t your query (request ID ABCD:1234)\n' >&2
+  exit 1
+fi
+printf '%s\n' '{"number":17,"url":"https://github.com/testorg/project/pull/17","headRefName":"candidate","headRefOid":"headsha","baseRefName":"main","baseRefOid":"basesha"}'
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	pr, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 2 || err != nil || pr.HeadRefOid != "headsha" {
+		t.Fatalf("viewPR after %d calls returned head %q and error %v; want recovery on call 2", calls, pr.HeadRefOid, err)
+	}
+}
+
+func TestViewPRTransientGraphQLFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cancelAt int
+		calls    int
+	}{
+		{name: "exhaustion", calls: 3},
+		{name: "cancel on second attempt", cancelAt: 2, calls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			countingGraphQLFailureGH(t, counter, "pr view 17 --repo testorg/project --json "+prLifecycleFields)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := New(nil)
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+				// Cancel when a retried command has produced its exit evidence.
+				if d.Attempt() == tc.cancelAt && d.Cancelled() == nil {
+					cancel()
+				}
+			}
+			_, err := c.viewPR(ctx, config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+			if calls := callCount(t, counter); calls != tc.calls {
+				t.Fatalf("pr view ran %d times, want %d (err=%v)", calls, tc.calls, err)
+			}
+			if errors.Is(err, context.Canceled) != (tc.cancelAt > 0) {
+				t.Fatalf("unexpected cancellation identity: %v", err)
+			}
+			if err == nil || !strings.HasPrefix(err.Error(), "read PR #17: ") {
+				t.Fatalf("missing PR read phase: %v", err)
+			}
+			assertGraphQLFailure(t, err, ModeRead, tc.calls)
+		})
+	}
+}
+
+func TestViewPRCancellationDuringGraphQLRetry(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	ready := counter + ".ready"
+	t.Setenv("RETRY_READY", ready)
+	countingGH(t, counter, `
+if [ "$n" -eq 1 ]; then
+  printf 'GraphQL: Something went wrong\r\n while executing\t your query (request ID ABCD:1234)\nAuthorization: Bearer ghs_GRAPHQLFIXTURE\n%0300d\n' 0 >&2
+  exit 1
+fi
+: > "$RETRY_READY"
+exec sleep 20
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(ready); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	var cancellations []Diagnostic
+	var publishedDetail string
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+		if d.Cancelled() != nil {
+			cancellations = append(cancellations, d)
+			publishedDetail = d.Error()
+		}
+	}
+	_, err := c.viewPR(ctx, config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 2 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation after two invocations, got %d invocations and %v", calls, err)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Cancelled() != context.Canceled {
+		t.Fatalf("missing typed cancellation: %v", err)
+	}
+	if len(cancellations) != 1 || cancellations[0] != d || publishedDetail != d.Error() {
+		t.Fatalf("want one cancellation event matching the returned diagnostic, got %v for %v", cancellations, err)
+	}
+	if label := d.PersistLabel(); label != "gh mode=read attempt=2 cancel=canceled exit=none stderr=unavailable" {
+		t.Fatalf("unexpected interrupted attempt metadata: %s", label)
+	}
+	if src, complete := d.Stderr(); src != "" || complete {
+		t.Fatal("interrupted attempt should have no stderr source")
+	}
+	const prefix = "GraphQL: Something went wrong while executing your query (request ID ABCD:1234) Authorization: Bearer [REDACTED] "
+	wantSummary := prefix + strings.Repeat("0", stderrSummaryLimit-len(prefix)) + "..."
+	if !strings.Contains(publishedDetail, wantSummary) ||
+		strings.ContainsAny(publishedDetail, "\r\n\t") ||
+		strings.Contains(publishedDetail, "ghs_GRAPHQLFIXTURE") ||
+		len([]rune(publishedDetail)) > stderrSummaryLimit+128 {
+		t.Fatal("cancellation lost the bounded, redacted single-line GraphQL cause")
+	}
+}
+
+func TestViewPRGraphQLHTTP4xxDoesNotRetry(t *testing.T) {
+	for _, status := range []string{"401", "403", "422", "429", "499"} {
+		t.Run(status, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("GRAPHQL_HTTP_STATUS", status)
+			countingGH(t, counter, `printf 'GraphQL: Something went wrong while executing your query\n(HTTP\t%s)\n' "$GRAPHQL_HTTP_STATUS" >&2
+exit 1
+`)
+			c := New(nil)
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			_, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+			if calls := callCount(t, counter); calls != 1 || err == nil || !strings.Contains(err.Error(), "HTTP "+status) {
+				t.Fatalf("HTTP %s after %d calls: %v, want an error after one call", status, calls, err)
+			}
+		})
+	}
+}
+
+func TestGraphQLServerErrorDoesNotRetryWrites(t *testing.T) {
+	repo := config.Repo{Repo: "testorg/project"}
+	for _, tc := range []struct {
+		name, command string
+		write         func(*Client) error
+	}{
+		{"MergePR", "api --hostname github.com repos/testorg/project/pulls/17/merge --method PUT", func(c *Client) error {
+			return c.MergePR(t.Context(), repo, 17, "reviewed-head")
+		}},
+		{"CloseIssue", "api --hostname github.com repos/testorg/project/issues/17 --method PATCH", func(c *Client) error {
+			return c.CloseIssue(t.Context(), repo, 17)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			countingGraphQLFailureGH(t, counter, tc.command)
+			c := New(nil)
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			err := tc.write(c)
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("write ran %d times, want 1", calls)
+			}
+			assertGraphQLFailure(t, err, ModeSingle, 1)
+		})
+	}
+}
+
+func countingGraphQLFailureGH(t *testing.T, counter, command string) {
+	t.Helper()
+	t.Setenv("GRAPHQL_TEST_COMMAND", command)
+	countingGH(t, counter, `case "$*" in
+  "$GRAPHQL_TEST_COMMAND"|"$GRAPHQL_TEST_COMMAND "*) ;;
+  *) exit 31;;
+esac
+printf 'GraphQL: Something went wrong\r\n while executing\t your query (request ID ABCD:000%s)\nAuthorization: Bearer ghs_GRAPHQLFIXTURE\n%0300d\n' "$n" 0 >&2
+exit 1
+`)
+}
+
+func assertGraphQLFailure(t *testing.T, err error, mode string, attempt int) {
+	t.Helper()
+	var diagnostic Diagnostic
+	if !errors.As(err, &diagnostic) || diagnostic.Mode() != mode || diagnostic.Attempt() != attempt {
+		t.Fatalf("want a %s diagnostic from attempt %d, got %v", mode, attempt, err)
+	}
+	if code, ok := diagnostic.ExitCode(); !ok || code != 1 {
+		t.Fatalf("want exit status 1, got %d (available=%v)", code, ok)
+	}
+	prefix := fmt.Sprintf("GraphQL: Something went wrong while executing your query (request ID ABCD:000%d) Authorization: Bearer [REDACTED] ", attempt)
+	wantSummary := prefix + strings.Repeat("0", stderrSummaryLimit-len(prefix)) + "..."
+	msg := err.Error()
+	if !strings.Contains(msg, wantSummary) || strings.ContainsAny(msg, "\r\n\t") || strings.Contains(msg, "ghs_GRAPHQLFIXTURE") {
+		t.Fatalf("missing bounded, redacted GraphQL cause: %q", msg)
+	}
+}
+
 func TestReadOnlyRetriesTransientNetworkThenRecovers(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	countingGH(t, counter, `if [ "$n" -eq 1 ]; then
@@ -1098,6 +1293,15 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"temporary failure", "dial tcp: lookup api.github.com: Temporary failure in name resolution", true},
 		{"could not resolve host", "curl: (6) Could not resolve host: api.github.com", true},
 		{"folded whitespace still classifies", "gh: server error\t(HTTP\n503)", true},
+		{"GraphQL server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)", true},
+		{"GraphQL folded whitespace", "GraphQL:\nSomething went  wrong\twhile executing your query", true},
+		{"GraphQL schema", "GraphQL: Field 'feature' doesn't exist on type 'PullRequest'", false},
+		{"GraphQL permission", "GraphQL: Resource not accessible by integration", false},
+		{"GraphQL syntax", "GraphQL: Expected NAME, actual: RCURLY", false},
+		{"GraphQL argument", "GraphQL: Field 'repository' is missing required arguments: owner", false},
+		{"GraphQL business rule", "GraphQL: Pull Request is not mergeable", false},
+		{"GraphQL near match", "GraphQL: Something went wrong while executing your queryPlan", false},
+		{"GraphQL and network signals yield to other 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query", false},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
 		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
 		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
@@ -1666,6 +1870,9 @@ func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
 		{"not found (HTTP 404)", false},
 		{"unprocessable (HTTP 422)", false},
 		{"rate limited (HTTP 429) after EOF", false},
+		{"GraphQL: Something went wrong while executing your query", false},
+		{"GraphQL: Something went wrong while executing your query (HTTP 499)", true},
+		{"GraphQL: Something went wrong while executing your query (HTTP 499) (HTTP 429)", false},
 	} {
 		t.Run(tc.stderr, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "count")
