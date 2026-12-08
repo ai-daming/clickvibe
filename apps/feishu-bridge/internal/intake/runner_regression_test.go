@@ -1,9 +1,11 @@
 package intake
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -557,5 +559,124 @@ func TestIntakeTerminalPathsRetireCurrentAndHistoricalCards(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRetryBackoffExpiredDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeStore()
+		svc := New(Options{backend: fs})
+		ctx := t.Context()
+		in := store.Intake{ID: "intake-backoff", State: StateCollecting}
+		if _, err := fs.CreateIntake(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		const through = "om_latest"
+		if _, err := fs.AddMessage(ctx, store.Message{
+			IntakeID: in.ID, MessageID: through, Role: RoleUser,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantSeconds := []int{5, 10, 20, 40, 60, 60}
+		for i, seconds := range wantSeconds {
+			svc.deferFailure(in.ID)
+			if got, want := time.Until(svc.failureBackoff[in.ID]), time.Duration(seconds)*time.Second; got != want {
+				t.Errorf("failure %d: backoff = %v, want %v", i+1, got, want)
+			}
+			svc.failureBackoff[in.ID] = time.Now().Add(-time.Second)
+		}
+		svc.deferFailure("different-intake")
+		if got := time.Until(svc.failureBackoff["different-intake"]); got != 5*time.Second {
+			t.Errorf("unrelated intake's first backoff = %v, want 5s", got)
+		}
+		if !svc.recordAssistantAndAdvance(ctx, &in, "", through) {
+			t.Fatal("watermark did not advance")
+		}
+		if _, ok := svc.failureBackoff[in.ID]; ok {
+			t.Fatal("watermark advancement left a retry deadline")
+		}
+		svc.deferFailure(in.ID)
+		if got := time.Until(svc.failureBackoff[in.ID]); got != 5*time.Second {
+			t.Errorf("first backoff after watermark advancement = %v, want 5s", got)
+		}
+	})
+}
+
+type failingRetryFinalStore struct {
+	*fakeStore
+	failKey  string
+	failures int
+}
+
+func (f *failingRetryFinalStore) EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error) {
+	if item.Key == f.failKey {
+		f.failures++
+		return false, errors.New("insert failed\nAuthorization: Bearer final-secret-fixture\r\n" + strings.Repeat("driver detail ", 100))
+	}
+	return f.fakeStore.EnqueueOutbox(ctx, item)
+}
+
+func TestRetryFinalEnqueueDiagnostic(t *testing.T) {
+	const through = "om_done"
+	in := store.Intake{
+		ID: "final-enqueue", Bot: "main-bot", ChatID: "oc_chat", RootMessageID: "om_root",
+		Repo: "1b-coach/mr-1b", RequesterOpenID: "ou_req", State: StateCollecting,
+	}
+	anchor := intakeCardKey(in.ID, through)
+	fs := &failingRetryFinalStore{fakeStore: newFakeStore(), failKey: anchor + "/dedupe-retry"}
+	ag := &fakeAgent{results: []Result{{
+		Intent:            IntentComplete,
+		Draft:             &Draft{Title: "t", Goal: "g", ProblemEvidence: "Requester reported the current behavior", NonGoals: "No changes outside the requested behavior", AcceptanceCriteria: "a"},
+		DecisionMessageID: through, DecisionSenderOpenID: in.RequesterOpenID,
+	}}, dedupeFn: func(DedupeRequest) (DedupeResult, error) {
+		return DedupeResult{}, errors.New("dedupe unavailable")
+	}}
+	gh := &fakeGH{issues: []IssueRef{{Number: 7, Title: "similar"}}}
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	ctx := t.Context()
+	if _, err := fs.CreateIntake(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	pfAddUser(t, fs.fakeStore, in.ID, through, in.RequesterOpenID, "请新建 Issue：修复登录按钮无效", false)
+	if err := svc.enqueueIntakeCard(ctx, &in, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	svc.processIntake(ctx, in)
+
+	current, err := fs.IntakeByID(ctx, in.ID)
+	if err != nil || current == nil || current.State != StateCollecting {
+		t.Fatalf("intake = %+v, err=%v, want collecting", current, err)
+	}
+	rows, err := fs.Messages(ctx, in.ID)
+	batch := unhandledUserRows(rows)
+	if err != nil || len(batch) != 1 || batch[0].MessageID != through || gh.createCount() != 0 || fs.failures != 1 {
+		t.Fatalf("batch=%+v err=%v creates=%d failed enqueues=%d", batch, err, gh.createCount(), fs.failures)
+	}
+	svc.mu.Lock()
+	deadline := svc.failureBackoff[in.ID]
+	svc.mu.Unlock()
+	if !deadline.After(time.Now()) {
+		t.Fatal("retry deadline is inactive")
+	}
+	if _, err := fs.OutboxItem(ctx, fs.failKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed final exists: %v", err)
+	}
+	var entry struct {
+		Phase string
+		Cause string
+	}
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+		t.Fatalf("expected one structured log entry: %v", err)
+	}
+	if entry.Phase != "intake:finalize" || entry.Cause != "unknown persistence failure" ||
+		bytes.Count(logs.Bytes(), []byte("\n")) != 1 ||
+		strings.Contains(logs.String(), "final-secret-fixture") || strings.Contains(logs.String(), "driver detail") {
+		t.Fatalf("unsafe final enqueue diagnostic: phase=%q cause=%q log bytes=%d",
+			entry.Phase, entry.Cause, logs.Len())
 	}
 }

@@ -139,15 +139,14 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 }
 
 // deferFailure records a bounded backoff after an agent/store failure so
-// polling does not chatter. A failure that already backed off escalates to
-// the max window.
+// polling slows as consecutive failures accumulate, even after each deadline expires.
 func (s *Service) deferFailure(intakeID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur := s.failureBackoff[intakeID]
+	s.failureCount[intakeID]++
 	next := backoffStep
-	if !cur.IsZero() && time.Now().Before(cur) {
-		next = backoffMax
+	for failure := 1; failure < s.failureCount[intakeID] && next < backoffMax; failure++ {
+		next = min(next*2, backoffMax)
 	}
 	s.failureBackoff[intakeID] = time.Now().Add(next)
 }
@@ -155,6 +154,7 @@ func (s *Service) deferFailure(intakeID string) {
 func (s *Service) clearFailure(intakeID string) {
 	s.mu.Lock()
 	delete(s.failureBackoff, intakeID)
+	delete(s.failureCount, intakeID)
 	s.mu.Unlock()
 }
 
@@ -589,14 +589,16 @@ func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, throug
 	anchor := intakeCardKey(in.ID, through)
 	if _, err := s.be.OutboxItem(ctx, anchor); err != nil {
 		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
-			slog.Warn("could not look up intake progress card", "intake", in.ID, "error", err)
+			slog.Warn("could not look up intake progress card", "intake", in.ID, "phase", "intake:finalize",
+				"cause", store.RootReactionPersistenceCause(err))
 		}
 		return
 	}
 	if err := s.enqueueIntakeCard(ctx, in, anchor+"/"+suffix, text, store.IntakeCard{
 		Anchor: anchor, Finished: true, CardOnly: true,
 	}); err != nil && ctx.Err() == nil {
-		slog.Warn("could not finalize intake card", "intake", in.ID, "error", err)
+		slog.Warn("could not finalize intake card", "intake", in.ID, "phase", "intake:finalize",
+			"cause", store.RootReactionPersistenceCause(err))
 	}
 }
 
