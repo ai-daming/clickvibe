@@ -965,6 +965,7 @@ func newHarness(t *testing.T) *harness {
 		Debounce:      20 * time.Millisecond,
 		Agent:         agent,
 		GitHub:        fakeGH{},
+		DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, fmt.Errorf("no downloads expected in offline test")
 		},
@@ -1566,3 +1567,5 @@ func TestRunStartsWithLegacyFrontDeskReportDirs(t *testing.T) {
 		t.Fatal("bridge did not stop after cancellation")
 	}
 }
+
+func fixtureDefaultBranch(context.Context, string) (string, error) { return "main", nil }

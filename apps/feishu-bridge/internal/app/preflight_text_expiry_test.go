@@ -156,7 +156,7 @@ func reviewPreflightOriginalTextExpiry(t *testing.T, expire bool) {
 	}
 	agent := &expiryCancelAgent{}
 	svc := intake.New(intake.Options{Store: h.db, Routes: h.app.Config.Routes, Agent: agent,
-		GitHub: fakeGH{}, AttachmentDir: t.TempDir(),
+		GitHub: fakeGH{}, DefaultBranch: fixtureDefaultBranch, AttachmentDir: t.TempDir(),
 		Download: func(context.Context, string, string, feishu.Resource, string, int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, errors.New("no attachments")
 		}, Debounce: time.Millisecond})

@@ -299,11 +299,26 @@ paths:
                 $ref: '#/components/schemas/RepoConfigEnvelope'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/Internal' }
+        '500':
+          description: 已保存的配置覆盖无效（invalid_saved_repo_override）或仓库配置存储不可用（repo_config_storage_unavailable）。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                invalidOverride:
+                  value:
+                    error: { code: invalid_saved_repo_override, message: saved repository override is invalid }
+                storageUnavailable:
+                  value:
+                    error: { code: repo_config_storage_unavailable, message: repository configuration storage is unavailable }
     put:
       tags: [repos]
       summary: 更新仓库策略覆盖
-      description: 未提供的字段沿用当前仓库配置。
+      description: >-
+        未提供的字段沿用现有覆盖或继续继承。`base_branch` 使用与 Intake 和分支高亮兼容的短分支名语法，在进程内校验。
+        生效默认分支变化会更新 ETag，已绑定的任务目标保持原值。
+        带幂等键的成功更新和响应在同一事务提交。相同键、方法、路径、请求体和 If-Match
+        重放已保存的响应，复用同一键提交不同请求返回 409。
       operationId: putRepoConfig
       parameters:
         - $ref: '#/components/parameters/Owner'
@@ -311,7 +326,7 @@ paths:
         - name: If-Match
           in: header
           required: true
-          description: 必填；与当前 ETag 匹配，否则 409
+          description: 单个强 ETag。新提交必须与当前 ETag 匹配，否则返回 409。
           schema: { type: string }
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -539,7 +554,7 @@ paths:
                 properties:
                   tasks:
                     type: array
-                    items: { $ref: '#/components/schemas/Task' }
+                    items: { $ref: '#/components/schemas/TaskSnapshot' }
                   stream_cursor:
                     type: string
                     description: 非负 int64 十进制字符串
@@ -1116,6 +1131,10 @@ components:
       description: 只接受可热编辑的字段。protected_branches 由 daemon.json 在启动时加载，PUT 请求包含该字段时返回 400。
       additionalProperties: false
       properties:
+        base_branch:
+          type: string
+          minLength: 1
+          description: 非空的 Git 短分支名，例如 release/next。显式值持久化为仓库默认目标分支，省略时保留已有覆盖或继续继承 daemon.json。
         merge_policy: { type: string, enum: [manual, auto-if-green] }
         roles:
           type: object
@@ -1225,12 +1244,23 @@ components:
         pending_effect: { type: string }
         review_report: { type: string }
 
-    TaskUpdatedEvent:
+    TaskSnapshot:
       allOf:
         - $ref: '#/components/schemas/Task'
         - type: object
+          required: [default_base_branch]
+          properties:
+            default_base_branch:
+              type: string
+              description: 读取时生效的仓库默认目标分支，与仓库配置接口的 config.base_branch 一致。仓库已移除或配置无法读取时为空字符串。
+
+    TaskUpdatedEvent:
+      allOf:
+        - $ref: '#/components/schemas/TaskSnapshot'
+        - type: object
           description: |
-            事件按持久化时的内容重放。历史事件可能缺少部分或全部目标分支字段，重放时保留当时的字段。
+            发送及重放任务事件时，default_base_branch 使用当前仓库配置。游标及其余字段沿用持久化事件。
+            历史事件可能缺少部分或全部任务目标分支字段。
             human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。
             SSE 的 steering 省略已通过合并队列回复提交的返工原文。
           properties:
@@ -1248,7 +1278,7 @@ components:
 
     TaskDetail:
       allOf:
-        - $ref: '#/components/schemas/Task'
+        - $ref: '#/components/schemas/TaskSnapshot'
         - type: object
           required: [runs, run_tree, attention]
           properties:

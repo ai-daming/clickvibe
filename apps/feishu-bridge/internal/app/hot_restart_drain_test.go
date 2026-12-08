@@ -191,6 +191,7 @@ func drainHarness(t *testing.T, gh *blockingGH, fe *cardGateFake) *harness {
 		Debounce:      20 * time.Millisecond,
 		Agent:         agent,
 		GitHub:        gh,
+		DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, errors.New("no downloads expected in hot-restart drain tests")
 		},
@@ -225,6 +226,7 @@ func swapIntakeGH(t *testing.T, h *harness, gh *blockingGH) {
 		Debounce:      20 * time.Millisecond,
 		Agent:         h.agent,
 		GitHub:        gh,
+		DefaultBranch: fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, errors.New("no downloads expected in hot-restart drain tests")
 		},
