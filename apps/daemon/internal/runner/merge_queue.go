@@ -61,14 +61,14 @@ func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQu
 	if !admitted || task.ReviewedSHA != entry.Head {
 		return store.ErrConflict
 	}
-	if task.ReviewedIssueDigest == "" {
-		return nil
-	}
 	repo, err := e.ResolveRepo(ctx, task.Repo)
 	if err != nil {
 		return err
 	}
-	proceed, err := e.validateMergeReviewContract(ctx, &task, repo)
+	if task.EffectiveBaseBranch != "" {
+		repo.BaseBranch = task.EffectiveBaseBranch
+	}
+	proceed, err := e.validateLandingReview(ctx, &task, repo, nil, entry.Base, entry.State == store.MergePublishing)
 	if err != nil {
 		return err
 	}
@@ -143,6 +143,10 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
+		if err != nil || !proceed {
+			return err
+		}
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {

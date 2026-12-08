@@ -67,9 +67,10 @@ type reviewContinuation struct {
 	PRDigest         string `json:"pr_digest"`
 	// Optional frozen Issue contract digest (#350). Absent on sidecars from
 	// before the digest existed, which keeps continuationVersion at 1.
-	IssueDigest string              `json:"issue_digest,omitempty"`
-	Result      *reviewerTurnResult `json:"result,omitempty"`
-	CIRoute     *detachedCIRoute    `json:"ci_route,omitempty"`
+	IssueDigest  string                     `json:"issue_digest,omitempty"`
+	Requirements []review.RequirementStatus `json:"requirements,omitempty"`
+	Result       *reviewerTurnResult        `json:"result,omitempty"`
+	CIRoute      *detachedCIRoute           `json:"ci_route,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -293,7 +294,7 @@ func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo conf
 // reviewDetachedBound carries the frozen Issue contract digest into the
 // continuation sidecar; an empty digest keeps the legacy unbound behavior.
 func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
-	head, frozen, digest string, record store.Run, prompt, issueDigest string,
+	head, frozen, digest string, record store.Run, prompt, issueDigest string, requirements ...review.RequirementStatus,
 ) error {
 	scratch, err := e.Worktrees.PrepareReview(ctx, ws, head)
 	if err != nil {
@@ -323,7 +324,7 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 		Version: continuationVersion, RunID: run.ID, TaskID: task.ID, Repo: task.Repo, PRNumber: task.PRNumber,
 		CandidateHEAD: head, FrozenBase: frozen, TaskWorkspace: ws.Dir, ScratchWorkspace: scratch.Dir,
 		Backend: record.Backend, ConfiguredModel: record.Model, PRDigest: digest,
-		IssueDigest: issueDigest,
+		IssueDigest: issueDigest, Requirements: requirements,
 	}
 	if err := saveReviewContinuation(run, binding); err != nil {
 		err = fmt.Errorf("persist detached reviewer continuation: %w", err)
@@ -368,8 +369,12 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 		if !hotDetach(ctx, err) {
 			cause = errors.Join(cause, e.saveReviewerModel(ctx, &run, session.SessionID(), reportedSessionModel(session.DetachableSession)))
 		}
-		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch,
-			cause)
+		if strings.Contains(err.Error(), "cyberPolicy") && !hotDetach(ctx, err) {
+			if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, terminalTurnError{cause}); handled {
+				return takeoverErr
+			}
+		}
+		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch, cause)
 	}
 	verdict, result, err := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
 	if err != nil {
@@ -378,6 +383,9 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 			// without finalizing; the active run, scratch and frozen
 			// continuation stay for the next owner.
 			return ErrHotDetach
+		}
+		if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, err); handled {
+			return takeoverErr
 		}
 		// Determinate turn failure: finish the failed run durably before
 		// closing the driver; Engine.Run routes the redacted cause into
@@ -591,7 +599,7 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 	}
 	parsed, err := review.Parse(res.Text)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, terminalTurnError{err}
 	}
 	local, err := e.Worktrees.Head(ctx, scratch)
 	if err != nil {
@@ -643,7 +651,7 @@ func parseStoredReviewerResult(binding reviewContinuation) (*review.Verdict, err
 // binding outcome: the review report matches the stored result byte for byte
 // and the frozen candidate/base metadata match. Any mismatch fails closed —
 // the task is never advanced from a tampered binding.
-func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review.Verdict) bool {
+func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review.Verdict, verificationHeld bool) bool {
 	if binding.Result == nil || task.ReviewReport != binding.Result.Text ||
 		task.ReviewedBaseSHA != binding.FrozenBase {
 		return false
@@ -656,7 +664,7 @@ func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review
 	}
 	switch parsed.Decision {
 	case review.Approve:
-		return task.ReviewedSHA == binding.CandidateHEAD
+		return task.ReviewedSHA == binding.CandidateHEAD || verificationHeld
 	case review.Wait:
 		return task.ReviewedSHA == "" && task.ResumeState == store.Reviewing
 	default:
@@ -737,7 +745,20 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	// applied task metadata continues the remaining gates or finalizes only —
 	// never a new review turn and never a second round increment. It is
 	// gated behind the local worktree proof and a verified Attach below.
-	applied := perr == nil && outcomeApplied(&task, binding, parsed) && appliedRoundsMatch(&task, run, binding, parsed)
+	verificationHeld := false
+	if perr == nil && parsed.Decision == review.Approve && task.State == store.NeedsInput &&
+		task.ResumeState == store.Reviewing && task.ReviewedSHA == "" {
+		attention, err := e.Store.OpenAttention(ctx, task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if detail := attention.ReviewVerification(); detail != nil {
+			verificationHeld = attention.Revision == task.Revision && detail.PRNumber == binding.PRNumber &&
+				detail.CandidateSHA == binding.CandidateHEAD && detail.BaseSHA == binding.FrozenBase &&
+				detail.IssueDigest == binding.IssueDigest && !review.RequirementsComplete(detail.Requirements)
+		}
+	}
+	applied := perr == nil && outcomeApplied(&task, binding, parsed, verificationHeld) && appliedRoundsMatch(&task, run, binding, parsed)
 	if !ciRouted && (task.State == store.Cancelled ||
 		!applied && (task.State != store.Reviewing || run.Status != "starting" && run.Status != "running")) {
 		return fmt.Errorf("runner: shim %s does not belong to the reviewing task %s", meta.ShimID, task.ID)
@@ -868,6 +889,12 @@ func (e *Engine) resumeLiveReviewer(ctx context.Context, task store.Task, repo c
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
 			}
+			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
+				if takeoverErr == nil {
+					notify()
+				}
+				return takeoverErr
+			}
 			// Determinate turn failure: settle the task failure FIRST, then
 			// finish the failed run durably (checked), then close the
 			// driver and clean the scratch. A failed e.fail or finish keeps
@@ -918,6 +945,13 @@ func (e *Engine) resumeOfflineReviewer(ctx context.Context, task store.Task, rep
 		if err != nil {
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
+			}
+
+			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
+				if takeoverErr == nil {
+					notify()
+				}
+				return takeoverErr
 			}
 			if ferr := e.fail(ctx, task, err); ferr != nil {
 				return errors.Join(err, ferr)

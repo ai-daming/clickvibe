@@ -93,7 +93,7 @@ func resumeProofTask(t *testing.T, f *strictFixture) store.Task {
 	return f.claimMerging()
 }
 
-func requireProofReconcile(t *testing.T, f *strictFixture, stored store.Task, wantEffect, cause string) {
+func requireProofReconcile(t *testing.T, f *strictFixture, stored store.Task, wantEffect, cause string, contractReads ...int) {
 	t.Helper()
 	if stored.State != store.Reconcile || stored.ResumeState != store.Merging {
 		t.Fatalf("unproven merge did not park for reconciliation: state=%s resume=%s", stored.State, stored.ResumeState)
@@ -113,8 +113,12 @@ func requireProofReconcile(t *testing.T, f *strictFixture, stored store.Task, wa
 	if !strings.Contains(attention.Prompt, cause) {
 		t.Fatalf("reconcile prompt lacks the actionable cause %q: %s", cause, attention.Prompt)
 	}
-	if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 || len(f.host.deletedBranches) != 0 {
-		t.Fatalf("cleanup or issue I/O ran before the merge was proven: reads=%d closes=%d deletes=%v",
+	wantReads := 0
+	if len(contractReads) != 0 {
+		wantReads = contractReads[0]
+	}
+	if f.host.issueReads != wantReads || f.host.issueCloseCalls != 0 || len(f.host.deletedBranches) != 0 {
+		t.Fatalf("unexpected Issue read or cleanup before merge proof: reads=%d closes=%d deletes=%v",
 			f.host.issueReads, f.host.issueCloseCalls, f.host.deletedBranches)
 	}
 	if f.agentRuns != 0 || f.host.bodyEdits != 0 {
@@ -172,7 +176,7 @@ func TestMergeProofGateGuardedSuccess(t *testing.T) {
 		if f.host.commitReads != 1 {
 			t.Fatalf("finalization fetched the merged commit %d times, want exactly 1", f.host.commitReads)
 		}
-		if f.host.issueReads != 2 || f.host.issueCloseCalls != 1 || !f.host.issueClosed {
+		if f.host.issueReads != 3 || f.host.issueCloseCalls != 1 || !f.host.issueClosed {
 			t.Fatalf("source issue closure did not inspect, close and read back: reads=%d closes=%d", f.host.issueReads, f.host.issueCloseCalls)
 		}
 		if !slices.Equal(f.host.deletedBranches, []string{strictIssueBranch}) {
@@ -329,7 +333,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if base == frozen {
 			t.Fatalf("fixture did not really drift the merge base: %s", base)
 		}
-		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order", 1)
 		// Verification-only resume: the proof fails again without any new
 		// merge PUT or Issue I/O, and the marker survives the second park.
 		f.host.mergeCalls, f.host.commitReads = 0, 0
@@ -344,7 +348,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if f.host.mergeCalls != 0 {
 			t.Fatalf("resume issued %d new merge PUTs, want 0", f.host.mergeCalls)
 		}
-		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base", 1)
 	})
 	t.Run("already-merged-admission-with-drifted-base", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
@@ -394,9 +398,9 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "indeterminate merge outcome")
-		if f.host.issueReads != 0 {
-			t.Fatalf("issue I/O ran before the merge was proven: %d", f.host.issueReads)
+		requireProofReconcile(t, f, stored, "merge:"+head, "indeterminate merge outcome", 1)
+		if f.host.issueReads != 1 {
+			t.Fatalf("expected just the pre-merge Issue contract read: %d", f.host.issueReads)
 		}
 		// /resume re-enters verification only: the proof now passes against
 		// the real merge commit and the delivery completes.
@@ -441,7 +445,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		}
 		// The original failure persists the merge intent with the lost
 		// response cause, and reads no proof evidence before the resume.
-		requireProofReconcile(t, f, stored, "merge:"+head, "fixture lost the acknowledged merge response")
+		requireProofReconcile(t, f, stored, "merge:"+head, "fixture lost the acknowledged merge response", 1)
 		if f.host.commitReads != 0 {
 			t.Fatalf("the lost-PUT reconcile fetched commit evidence %d times before resume", f.host.commitReads)
 		}
@@ -786,7 +790,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503", 1)
 	// The parked cause is a folded single line: the upstream final pass
 	// replaces the CLI's intermediate redaction with its placeholder while
 	// retaining the bounded 240-rune CLI summary, closed by its truncation
@@ -864,11 +868,11 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.host.mergeCalls != 1 || f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+	if f.host.mergeCalls != 1 || f.host.issueReads != 1 || f.host.issueCloseCalls != 0 {
 		t.Fatalf("the outage recheck was not inspection-only: PUTs=%d reads=%d closes=%d",
 			f.host.mergeCalls, f.host.issueReads, f.host.issueCloseCalls)
 	}
-	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503", 1)
 	attempts = 0
 	for range readAttempts() {
 		attempts++

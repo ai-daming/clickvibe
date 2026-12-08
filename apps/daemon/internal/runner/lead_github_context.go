@@ -19,11 +19,20 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 	var attention store.Attention
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		var err error
-		attention, err = tx.LatestAttention(task.ID)
-		return err
+		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.ReplyText != task.ReplyText || current.PRNumber != task.PRNumber {
+			return store.ErrConflict
+		}
+		return validateLeadGitHubAuthorization(tx, attention, current, attention.ID)
 	})
-	if err != nil || attention.Status != "resolved" || (attention.Kind != store.NeedsInput && attention.Kind != store.AttentionReadyToMerge) ||
-		attention.Response != task.ReplyText {
+	if err != nil {
 		return ""
 	}
 	var prTitleContext string

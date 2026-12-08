@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 )
 
 type codexProtocol struct {
@@ -425,6 +426,7 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 	}
 	traceType, action := "turn", frame.Method
 	var summary string
+	var turnFailure error
 	switch frame.Method {
 	case "item/started", "item/completed":
 		switch ev.Item.Type {
@@ -477,6 +479,8 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 			traceType, action = "transport_notice", codexReconnectAction(ev.Error)
 		} else {
 			turn.parse.lastError = terminalErrorMessage(ev.Error)
+			cause := turn.parse.executionError(github.RedactDiagnostic(turn.parse.lastError))
+			raw = codexFailureTrace(raw, turn.parse.lastError, cause)
 		}
 	case "warning":
 		if fallback := codexFallbackAction(ev.Message); fallback != "" {
@@ -484,6 +488,14 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		}
 	case "turn/completed":
 		traceType = "result"
+		if ev.Turn.Status != "completed" && ev.Turn.Status != "interrupted" {
+			detail := terminalErrorMessage(ev.Turn.Error)
+			if detail == "" {
+				detail = turn.parse.lastError
+			}
+			turnFailure = turn.parse.executionError(github.RedactDiagnostic(detail))
+			raw = codexFailureTrace(raw, detail, turnFailure)
+		}
 	}
 	d.activity(turn, traceType, action, raw, summary)
 	if frame.Method == "turn/completed" {
@@ -495,11 +507,17 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		case "interrupted":
 			d.finish(turn, true, nil)
 		default:
-			detail := terminalErrorMessage(ev.Turn.Error)
-			if detail == "" {
-				detail = turn.parse.lastError
-			}
-			d.finish(turn, false, turn.parse.executionError(detail))
+			d.finish(turn, false, turnFailure)
 		}
 	}
+}
+
+func codexFailureTrace(raw json.RawMessage, detail string, cause error) json.RawMessage {
+	if !agentErrorSecret.MatchString(detail) && github.RedactDiagnostic(detail) == detail &&
+		github.RedactDiagnostic(string(raw)) == string(raw) {
+		return raw
+	}
+	// The native error can contain credentials in nested provider details.
+	safe, _ := json.Marshal(map[string]string{"error": github.SummarizeDiagnostic(cause.Error())})
+	return safe
 }

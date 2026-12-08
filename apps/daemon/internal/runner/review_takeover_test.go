@@ -1,0 +1,309 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+type takeoverWorktrees struct {
+	*fakeReviewWorktrees
+	dir string
+}
+
+func (w takeoverWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+	return Workspace{Dir: w.dir, BaseSHA: reviewFrozenBase}, nil
+}
+func (w takeoverWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
+	return true, nil
+}
+func (w takeoverWorktrees) Diff(context.Context, Workspace) (string, error) {
+	return "fixture diff", nil
+}
+
+type takeoverGitHub struct {
+	*fakeReviewGitHub
+	issue issue.Issue
+}
+
+func (g *takeoverGitHub) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
+	return g.issue, nil
+}
+
+func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	body := "## Verification\n- CI: build\n- Manual: latency | ./measure"
+	host := &takeoverGitHub{
+		fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue:            issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: body},
+	}
+	engine.GitHub = host
+	engine.Worktrees = takeoverWorktrees{worktrees, wsDir}
+	session := &fakeDetachable{events: make(chan SessionEvent, 1)}
+	session.events <- SessionEvent{Kind: SessionExited, Err: errors.New("cyberPolicy: review stopped\nAuthorization: Bearer fixture-secret-value")}
+	close(session.events)
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
+	ctx := t.Context()
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+
+	readAttention := func() (store.Task, store.Attention) {
+		t.Helper()
+		current, runs, attention, err := engine.Store.TaskDetails(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.State != store.NeedsInput || attention == nil || attention.Kind != store.AttentionReviewTakeover {
+			t.Fatalf("state = %s, attention = %+v", current.State, attention)
+		}
+		if !strings.Contains(attention.Prompt, "cyberPolicy") || strings.Contains(attention.Prompt, "fixture-secret-value") {
+			t.Fatalf("unsafe or incomplete failure reason: %q", attention.Prompt)
+		}
+		if len(runs) != 1 || runs[0].Status != "failed" || len(session.sent) != 1 || session.closes != 1 {
+			t.Fatalf("runs = %+v, sends = %d, closes = %d", runs, len(session.sent), session.closes)
+		}
+		if _, err := os.Stat(runs[0].LogPath); err != nil {
+			t.Fatal(err)
+		}
+		return current, *attention
+	}
+	_, attention := readAttention()
+	prior, err := engine.Store.PreviousReviewTakeover(ctx, task.ID, attention.ReviewTakeover().ReviewBinding)
+	if err != nil || prior == nil || prior.RunID != attention.ReviewTakeover().RunID {
+		t.Fatalf("same-candidate takeover recovery = %+v (%v)", prior, err)
+	}
+	if active, err := engine.Store.ActiveCount(ctx); err != nil || active != 0 {
+		t.Fatalf("active slots = %d (%v)", active, err)
+	}
+
+	handler := api.New(api.Options{
+		Store: engine.Store, Token: "test-control-token", CheckReviewTakeover: engine.CheckReviewTakeover,
+		ApplyAction: func(ctx context.Context, tx *store.Tx, id, action string, raw []byte) (store.Task, error) {
+			return hitl.Apply(ctx, tx, id, action, hitl.ChannelControlAPI, raw)
+		},
+	})
+	var cookie *http.Cookie
+	request := func(method, path, raw, key string, bearer bool) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(raw)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		if bearer {
+			req.Header.Set("Authorization", "Bearer test-control-token")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	setup := request("POST", "/api/v1/auth/setup", `{"username":"admin","password":"fixture password 123"}`, "", false)
+	if setup.Code != 201 || len(setup.Result().Cookies()) != 1 {
+		t.Fatalf("auth setup = %d %s", setup.Code, setup.Body)
+	}
+	cookie = setup.Result().Cookies()[0]
+	path := "/api/v1/tasks/" + task.ID
+	submitPath := path + "/actions/review_takeover"
+	submit := func(attention store.Attention, manual []review.ManualEvidence, key string, bearer bool) *httptest.ResponseRecorder {
+		t.Helper()
+		binding := attention.ReviewTakeover().ReviewBinding
+		raw, err := json.Marshal(store.ReviewSubmission{ReviewBinding: binding, AttentionID: attention.ID,
+			Revision: attention.Revision, Verdict: "pass", Evidence: manual})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request("POST", submitPath, string(raw), key, bearer)
+	}
+	if rec := submit(attention, nil, "", true); rec.Code != 403 {
+		t.Fatalf("bearer submission = %d %s", rec.Code, rec.Body)
+	}
+	evidence := []review.ManualEvidence{{Name: "latency", CandidateSHA: reviewCandidateHEAD,
+		Command: "./measure", Result: "pass", EvidenceURL: "https://example.org/run/1"}}
+	original := host.pr
+	for _, drift := range []string{"head", "base", "issue"} {
+		switch drift {
+		case "head":
+			host.pr.HeadSHA = strings.Repeat("b", 40)
+		case "base":
+			// PR base remains frozen to show that the authoritative base is read.
+			worktrees.fetchSHA = strings.Repeat("c", 40)
+		case "issue":
+			host.issue.Body += "\n- CI: integration"
+		}
+		if rec := submit(attention, evidence, "", false); rec.Code != 409 {
+			t.Fatalf("%s drift = %d %s", drift, rec.Code, rec.Body)
+		}
+		_, current := readAttention()
+		if current.ID != attention.ID || current.Revision != attention.Revision {
+			t.Fatalf("%s drift changed attention: %+v", drift, current)
+		}
+		host.pr, worktrees.fetchSHA, host.issue.Body = original, "", body
+	}
+	if rec := submit(attention, evidence, "missing", false); rec.Code != 200 {
+		t.Fatalf("missing named check = %d %s", rec.Code, rec.Body)
+	}
+	_, outstanding := readAttention()
+	items := outstanding.ReviewTakeover().Requirements
+	if outstanding.ID == attention.ID || items[0].Complete || !items[1].Complete {
+		t.Fatalf("missing named job or completed manual proof lost: %+v", outstanding)
+	}
+	if rec := request("GET", path, "", "", false); rec.Code != 200 ||
+		!strings.Contains(rec.Body.String(), `"human_review"`) || !strings.Contains(rec.Body.String(), items[0].Deficit) {
+		t.Fatalf("refresh = %d %s", rec.Code, rec.Body)
+	}
+	if rec := submit(attention, evidence, "missing", false); rec.Code != 200 || rec.Header().Get("Idempotent-Replay") != "true" {
+		t.Fatalf("exact replay = %d %s", rec.Code, rec.Body)
+	}
+	if rec := submit(attention, evidence, "different", false); rec.Code != 409 {
+		t.Fatalf("stale attention replay = %d %s", rec.Code, rec.Body)
+	}
+	host.pr.Checks = []merge.CheckEvidence{{Name: "build", Status: "COMPLETED", Conclusion: "SUCCESS"}}
+	if rec := submit(outstanding, nil, "missing-manual", false); rec.Code != 200 {
+		t.Fatalf("incomplete manual evidence = %d %s", rec.Code, rec.Body)
+	}
+	_, outstanding = readAttention()
+	if items := outstanding.ReviewTakeover().Requirements; !items[0].Complete || items[1].Complete {
+		t.Fatalf("manual deficit = %+v", items)
+	}
+	if rec := submit(outstanding, evidence, "pass", false); rec.Code != 200 {
+		t.Fatalf("complete pass = %d %s", rec.Code, rec.Body)
+	}
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || current.State != store.Queued || current.ResumeState != store.Merging || current.ApprovedSHA != "" ||
+		current.ReviewedSHA != reviewCandidateHEAD || current.ReviewReport != "" {
+		t.Fatalf("independent pass disposition = %+v (%v)", current, err)
+	}
+	audit, err := engine.Store.LatestHumanReview(ctx, task.ID)
+	if err != nil || audit == nil || !audit.Accepted || audit.SubmitterID != 1 || len(audit.Evidence) != 1 {
+		t.Fatalf("audit verdict = %+v (%v)", audit, err)
+	}
+	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !ok || claimed.State != store.Merging {
+		t.Fatalf("claim approved review = %+v/%t/%v", claimed, ok, err)
+	}
+	if err := engine.Run(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	if current, err = engine.Store.Task(ctx, task.ID); err != nil || current.State != store.ReadyToMerge || current.ApprovedSHA != "" {
+		t.Fatalf("manual merge approval was not preserved: %+v (%v)", current, err)
+	}
+	if rec := request("POST", path+"/actions/approve_merge", "", "", true); rec.Code != 200 {
+		t.Fatalf("normal merge approval = %d %s", rec.Code, rec.Body)
+	}
+	entry := store.MergeQueueEntry{TaskID: task.ID, Head: reviewCandidateHEAD, Base: reviewFrozenBase,
+		State: store.MergePublishing}
+	if err := engine.CheckQueuedReviewIssue(ctx, entry); err != nil {
+		t.Fatalf("current recorded queue candidate rejected: %v", err)
+	}
+	host.issue.Body += "\n- CI: integration"
+	if err := engine.CheckQueuedReviewIssue(ctx, entry); err == nil {
+		t.Fatal("queue replay accepted a stale Issue contract")
+	}
+	host.issue.Body = body
+	entry.Base = strings.Repeat("f", 40)
+	if err := engine.CheckQueuedReviewIssue(ctx, entry); err == nil {
+		t.Fatal("queue replay accepted a different target base")
+	}
+	entry.Base = reviewFrozenBase
+	host.pr.HeadSHA = strings.Repeat("e", 40)
+	if err := engine.CheckQueuedReviewIssue(ctx, entry); err == nil {
+		t.Fatal("queue replay accepted a moved PR head")
+	}
+	host.pr.HeadSHA = reviewCandidateHEAD
+	if current, err = engine.Store.Task(ctx, task.ID); err != nil || current.State != store.Queued || current.ApprovedSHA != reviewCandidateHEAD {
+		t.Fatalf("uncertain queue replay modified the authorization: %+v (%v)", current, err)
+	}
+	host.pr.Checks = nil
+	entry.State = store.MergeQueued
+	if err := engine.CheckQueuedReviewIssue(ctx, entry); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("fresh queue publication with missing named job = %v", err)
+	}
+	if attention, err := engine.Store.OpenAttention(ctx, task.ID); err != nil || attention.ReviewVerification() == nil {
+		t.Fatalf("merge evidence deficit is not visible: %+v (%v)", attention, err)
+	}
+
+	reopenedHandler := api.New(api.Options{Store: engine.Store, Token: "test-control-token"})
+	handler = reopenedHandler
+	if rec := submit(outstanding, evidence, "pass", false); rec.Code != 200 || rec.Header().Get("Idempotent-Replay") != "true" {
+		t.Fatalf("replay after handler restart = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestIndependentApproveHoldsForExplicitVerification(t *testing.T) {
+	engine, task, repo, _, dir := newReviewerFixture(t)
+	host := &takeoverGitHub{
+		fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open",
+			Body: "## Verification\n- CI: build\n- Manual: latency | ./measure"},
+	}
+	engine.GitHub = host
+	host.pr.MergeStatus = "CLEAN"
+	verdict := &review.Verdict{Decision: review.Approve, Baseline: reviewCandidateHEAD, Summary: "fixture approval"}
+	if err := engine.completeReviewBound(t.Context(), &task, repo, Workspace{Dir: dir}, reviewCandidateHEAD, reviewFrozenBase,
+		prDigest(host.pr.Title, host.pr.Body), issueReviewDigest(host.issue.Body), verdict, "fixture verdict"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := engine.Store.OpenAttention(t.Context(), task.ID)
+	if err != nil || task.State != store.NeedsInput || task.ReviewedSHA != "" || a.ReviewVerification() == nil ||
+		review.RequirementsComplete(a.ReviewVerification().Requirements) {
+		t.Fatalf("ordinary independent APPROVE passed with missing explicit evidence: %+v, %+v (%v)", task, a, err)
+	}
+}
+
+func TestOfflineTerminalReviewerLeavesTakeover(t *testing.T) {
+	engine, task, repo, _, dir := newReviewerFixture(t)
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, dir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding.IssueDigest = issueReviewDigest("fixture")
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	metaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(metaDir, "exit.json"),
+		[]byte(`{"exit_code":1,"finished_at":"2026-01-01T00:00:00Z","last_seq":9}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	offline := &fakeDetachable{events: make(chan SessionEvent, 1)}
+	offline.events <- SessionEvent{Kind: SessionTurnFinished, Text: "I have started reviewing the diff.", Err: errors.New("cyberPolicy")}
+	close(offline.events)
+	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return offline, nil
+	}
+	probe := resumeProbe{}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+		RunID: strconv.FormatInt(run.ID, 10), ChildPID: 42, ChildStartTime: "start-42", Dir: metaDir}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatal(err)
+	}
+	attention, err := engine.Store.OpenAttention(t.Context(), task.ID)
+	if err != nil || attention.ReviewTakeover() == nil || attention.ReviewTakeover().RunID != run.ID ||
+		probe.calls != 1 || probe.err != nil || offline.closes != 1 || len(offline.sent) != 0 {
+		t.Fatalf("offline handoff = %+v (%v), readiness = %+v, close=%d sends=%d",
+			attention, err, probe, offline.closes, len(offline.sent))
+	}
+}

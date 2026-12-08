@@ -917,6 +917,12 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 // waitSingleTurn drains one turn's events until it finishes (or the
 // session exits). It is usable both after Send on a fresh session and
 // after attaching to a live one whose turn is already running.
+// terminalTurnError identifies a settled turn with no usable result. Caller-side
+// persistence, cancellation and transport errors keep their own recovery paths.
+type terminalTurnError struct{ error }
+
+func (e terminalTurnError) Unwrap() error { return e.error }
+
 func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Result, error) {
 	var model string
 	for {
@@ -958,13 +964,18 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 			case SessionTurnFinished:
 				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage, Model: model}
 				if event.Err != nil {
-					return res, event.Err
+					if event.Aborted {
+						return res, event.Err
+					}
+					// Providers can fail after emitting an ordinary assistant
+					// message. A failed turn cannot deliver a final result.
+					return res, terminalTurnError{event.Err}
 				}
 				if event.Aborted {
 					return res, errors.New("agent turn aborted")
 				}
 				if strings.TrimSpace(res.Text) == "" {
-					return res, errors.New("agent did not return a final result")
+					return res, terminalTurnError{errors.New("agent did not return a final result")}
 				}
 				if hooks.Trace != nil {
 					entry := runlog.Entry{
@@ -981,9 +992,9 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 				return res, nil
 			case SessionExited:
 				if event.Err == nil {
-					return Result{}, errors.New("agent session exited cleanly before the awaited turn produced a result; no process error was reported — inspect the session journal and re-send the turn")
+					return Result{}, terminalTurnError{errors.New("agent session exited cleanly before producing a result")}
 				}
-				return Result{}, event.Err
+				return Result{}, terminalTurnError{event.Err}
 			}
 		}
 	}

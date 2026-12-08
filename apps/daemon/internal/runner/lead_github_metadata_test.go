@@ -9,6 +9,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strconv"
@@ -330,6 +331,82 @@ func TestLeadGitHubMetadataNewerUnresolvedReplySupersedes(t *testing.T) {
 	err = engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false)
 	if !errors.Is(err, errInvalidLeadGitHubEdits) {
 		t.Fatalf("newer unresolved attention: got %v", err)
+	}
+}
+
+func TestLeadGitHubMetadataTakeoverAuthorizationStaysCurrent(t *testing.T) {
+	const reply = "Please update the title."
+	for _, scenario := range []string{"system resolution", "new open takeover", "new identical unbound reply"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			engine, host, task, repo, head := metadataFixture(t, reply)
+			raw, err := json.Marshal(map[string]string{"text": reply})
+			if err != nil {
+				t.Fatal(err)
+			}
+			detail := store.ReviewTakeover{
+				ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head,
+					BaseBranch: repo.BaseBranch, IssueDigest: issueReviewDigest(host.issue.Body)},
+				Reason: "Reviewing: fixture interruption",
+			}
+			var edits leadGitHubEdits
+			if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+				task.State, task.ResumeState = store.NeedsInput, store.Reviewing
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				if err := tx.NewReviewTakeover(task, detail); err != nil {
+					return err
+				}
+				attention, err := tx.OpenAttention(task.ID)
+				if err != nil {
+					return err
+				}
+				edits = leadGitHubEdits{AttentionID: attention.ID,
+					PRTitle: &githubTextEdit{Expected: "old title", Desired: "new title"}}
+				if scenario == "system resolution" {
+					return tx.ResolveAttention(attention, "system", reply)
+				}
+				task, err = hitl.Apply(ctx, tx, task.ID, "reply", hitl.ChannelControlAPI, raw)
+				if err != nil {
+					return err
+				}
+				task.State, task.ResumeState = store.Running, ""
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				if err := persistLeadGitHubEdits(tx, task, &edits); err != nil {
+					return err
+				}
+				if scenario == "new open takeover" {
+					task.State, task.ResumeState = store.NeedsInput, store.Reviewing
+					if err := tx.SaveTask(&task); err != nil {
+						return err
+					}
+					return tx.NewReviewTakeover(task, detail)
+				}
+				task, err = hitl.Apply(ctx, tx, task.ID, "reply", hitl.ChannelControlAPI, raw)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if prompt := engine.leadGitHubEditContext(ctx, &task, repo); prompt != "" {
+				t.Fatalf("stale or system resolution appeared in Lead metadata context: %q", prompt)
+			}
+			err = engine.Store.Change(ctx, func(tx *store.Tx) error {
+				return persistLeadGitHubEdits(tx, task, &edits)
+			})
+			if !errors.Is(err, errInvalidLeadGitHubEdits) {
+				t.Fatalf("expected metadata authorization rejection, got %v", err)
+			}
+			if scenario == "new identical unbound reply" {
+				err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+				if !errors.Is(err, errInvalidLeadGitHubEdits) || host.titleEdits != 0 || host.prMeta.Title != "old title" {
+					t.Fatalf("stale accepted journal reached write: writes=%d title=%q err=%v",
+						host.titleEdits, host.prMeta.Title, err)
+				}
+			}
+		})
 	}
 }
 

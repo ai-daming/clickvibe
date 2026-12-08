@@ -30,6 +30,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{state: stateRunning, want: []string{"/steer"}},
 		{state: stateReviewing, want: []string{"/steer"}},
 		{state: stateNeedsInput, attentionKind: kindNeedsInput, want: []string{"/reply"}},
+		{state: stateNeedsInput, attentionKind: kindReviewTakeover, want: []string{"/reply"}},
 		{state: stateReadyMerge, attentionKind: kindReadyToMerge, want: []string{"/approve", "/reply"}},
 		{state: stateQueued},
 		{state: stateWaitingDeps},
@@ -216,6 +217,16 @@ func TestLegacyActionWithoutProvenanceDoesNotPostAgain(t *testing.T) {
 }
 
 func TestNeedsInputReplyFailureGuidance(t *testing.T) {
+	t.Run(kindNeedsInput, func(t *testing.T) {
+		testNeedsInputReplyFailureGuidance(t, kindNeedsInput, needsInputFailurePhase)
+	})
+	t.Run(kindReviewTakeover, func(t *testing.T) {
+		testNeedsInputReplyFailureGuidance(t, kindReviewTakeover, reviewTakeoverFailurePhase)
+	})
+}
+
+func testNeedsInputReplyFailureGuidance(t *testing.T, kind, phase string) {
+	t.Helper()
 	const zaiKey = "configured-zai-fixture-value"
 	const zaiCodingKey = "configured-coding-fixture-value"
 	const ghToken = "configured-github-fixture-value"
@@ -249,7 +260,7 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 		{name: "unknown write result", status: 503, wantReads: 1, uncertain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kindNeedsInput, 7, 3))
+			svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kind, 7, 3))
 			svc.Config.Daemons = []config.Daemon{{Token: daemonToken}}
 			svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: feishuSecret}}
 			daemon.setFailureBody("/t1/reply", tc.status, string(body))
@@ -261,9 +272,9 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 						case "phase":
 							daemon.setTask(testTask(stateReadyMerge), testAttention(kindReadyToMerge, 10, 4))
 						case "attention":
-							daemon.setTask(testTask(stateNeedsInput), testAttention(kindNeedsInput, 7, 4))
+							daemon.setTask(testTask(stateNeedsInput), testAttention(kind, 7, 4))
 						case "closed":
-							daemon.setTask(testTask(stateNeedsInput), closedAttention(kindNeedsInput, 7, 3))
+							daemon.setTask(testTask(stateNeedsInput), closedAttention(kind, 7, 3))
 						case "binding":
 							err := st.Change(r.Context(), func(tx *store.Tx) error {
 								_, err := tx.Exec("UPDATE thread_bindings SET task_id=? WHERE issue_key=?", "replacement-task", testIssue)
@@ -292,7 +303,7 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 								rec := httptest.NewRecorder()
 								task := testTask(stateNeedsInput)
 								task.ID = "another-task"
-								writeJSON(rec, http.StatusOK, daemonclient.TaskDetail{Task: task, Attention: testAttention(kindNeedsInput, 7, 3)})
+								writeJSON(rec, http.StatusOK, daemonclient.TaskDetail{Task: task, Attention: testAttention(kind, 7, 3)})
 								return rec.Result(), nil
 							}
 						}
@@ -309,7 +320,7 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 			}
 
 			hint := outboxText(t, st, testActKey)
-			if strings.ContainsAny(hint, "\r\n") || !strings.HasPrefix(hint, needsInputFailurePhase) ||
+			if strings.ContainsAny(hint, "\r\n") || !strings.HasPrefix(hint, phase) ||
 				!strings.Contains(hint, "reply_fixture") || !strings.Contains(hint, "answer rejected") ||
 				!strings.Contains(hint, "[REDACTED]") {
 				t.Fatalf("phase or safe cause missing from notice %q", hint)
@@ -319,7 +330,7 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 					t.Fatalf("configured credential leaked: %q", hint)
 				}
 			}
-			_, afterOpen, _ := strings.Cut(strings.TrimPrefix(hint, needsInputFailurePhase), "（")
+			_, afterOpen, _ := strings.Cut(strings.TrimPrefix(hint, phase), "（")
 			cause, _, _ := strings.Cut(afterOpen, "）")
 			if utf8.RuneCountInString(cause) > recoveryCauseBudget+1 || !strings.HasSuffix(cause, "…") {
 				t.Fatalf("cause exceeds bound or lost truncation marker: %q", cause)
@@ -342,7 +353,17 @@ func TestNeedsInputReplyFailureGuidance(t *testing.T) {
 }
 
 func TestNeedsInputAttemptReplayDoesNotOfferResend(t *testing.T) {
-	svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kindNeedsInput, 7, 3))
+	t.Run(kindNeedsInput, func(t *testing.T) {
+		testNeedsInputAttemptReplayDoesNotOfferResend(t, kindNeedsInput, needsInputFailurePhase)
+	})
+	t.Run(kindReviewTakeover, func(t *testing.T) {
+		testNeedsInputAttemptReplayDoesNotOfferResend(t, kindReviewTakeover, reviewTakeoverFailurePhase)
+	})
+}
+
+func testNeedsInputAttemptReplayDoesNotOfferResend(t *testing.T, kind, phase string) {
+	t.Helper()
+	svc, st, daemon := boundRoutingHarness(t, stateNeedsInput, testAttention(kind, 7, 3))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reads := 0
@@ -368,7 +389,7 @@ func TestNeedsInputAttemptReplayDoesNotOfferResend(t *testing.T) {
 	}
 	hint := outboxText(t, st, testActKey)
 	if calls := daemon.recorded(); len(calls) != 1 || reads != 2 || len(guidanceCommandPattern.FindAllString(hint, -1)) != 0 ||
-		!strings.HasPrefix(hint, needsInputFailurePhase) || !strings.Contains(hint, "暂勿重复发送") ||
+		!strings.HasPrefix(hint, phase) || !strings.Contains(hint, "暂勿重复发送") ||
 		!strings.Contains(hint, "缺少可核对的响应") {
 		t.Fatalf("reads=%d, calls=%+v, hint=%q", reads, calls, hint)
 	}

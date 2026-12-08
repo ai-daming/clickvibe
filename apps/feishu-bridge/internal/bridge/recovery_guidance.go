@@ -30,6 +30,15 @@ func taskMatchesBinding(task *daemonclient.Task, binding *store.Binding, route c
 
 const needsInputFailurePhase = "等待答复阶段（needs_input）："
 
+const reviewTakeoverFailurePhase = "等待人工接手独立审查阶段（review_takeover）："
+
+func replyFailurePhase(plan *actionPlan) string {
+	if plan.AttentionKind == kindReviewTakeover {
+		return reviewTakeoverFailurePhase
+	}
+	return needsInputFailurePhase
+}
+
 func isNeedsInputPlan(plan *actionPlan) bool {
 	return plan.Kind == actReply && plan.ReplyKind == replyAnswer
 }
@@ -39,10 +48,10 @@ func (s *Service) recordReplyFailure(ctx context.Context, binding *store.Binding
 	if apiErr == nil || apiErr.Status < 400 || apiErr.Status >= 500 || apiErr.Status == http.StatusRequestTimeout {
 		s.logger().Warn("reply outcome uncertain", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
 		return s.recordActionOutcome(ctx, binding, msg, plan,
-			needsInputFailurePhase+uncertainActionHint(actReply, cause))
+			replyFailurePhase(plan)+uncertainActionHint(actReply, cause))
 	}
 	s.logger().Warn("reply refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
-	text := needsInputFailurePhase + "回复未被接受（" + cause + "）。请查看话题内最新进展。"
+	text := replyFailurePhase(plan) + "回复未被接受（" + cause + "）。请查看话题内最新进展。"
 	// Only an input rejection can lead to a corrected reply. Conflicts,
 	// including CAS and idempotency conflicts, close this path.
 	if apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity {
@@ -68,11 +77,16 @@ func (s *Service) refreshReplyAttention(ctx context.Context, client *daemonclien
 	if err != nil {
 		return nil, err
 	}
+	kind := plan.AttentionKind
+	if kind == "" {
+		kind = kindNeedsInput // Older answer plans stored only a reply kind.
+	}
 	expected := daemonclient.Attention{
-		TaskID: plan.TaskID, Kind: kindNeedsInput, ID: plan.Command.AttentionID, Revision: plan.Command.Revision,
+		TaskID: plan.TaskID, Kind: kind, ID: plan.Command.AttentionID, Revision: plan.Command.Revision,
 	}
 	if !taskMatchesBinding(&current.Task, binding, route, client.ID()) ||
-		current.State != stateNeedsInput || !sameOpenAttention(current.Attention, &expected) {
+		current.State != stateNeedsInput || !validStateAttention(current.Attention, current.ID, current.State) ||
+		!sameOpenAttention(current.Attention, &expected) {
 		return nil, nil
 	}
 	live, err := s.Store.BindingByThread(ctx, binding.Bot, binding.ChatID, binding.RootMessageID, binding.ThreadID)
@@ -102,7 +116,7 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 	if detail == nil {
 		return nil
 	}
-	if kind := attentionKindFor(detail.State); kind != "" && !validAttention(detail.Attention, detail.ID, kind) {
+	if requiresAttention(detail.State) && !validStateAttention(detail.Attention, detail.ID, detail.State) {
 		return nil
 	}
 	if msg == nil && detail.State != stateReconcile {
@@ -200,6 +214,9 @@ func recoveryNotice(text string, route config.Route, binding *store.Binding, det
 		case reconcile.Invalid:
 			text += " 待确认的操作记录无效，请人工检查。"
 		}
+	}
+	if detail != nil && detail.State == stateNeedsInput && validAttention(detail.Attention, detail.ID, kindReviewTakeover) {
+		text += " " + reviewTakeoverVerdictInstructions
 	}
 	commands := recoveryCommands(route, binding, detail, msg)
 	if len(commands) == 0 {

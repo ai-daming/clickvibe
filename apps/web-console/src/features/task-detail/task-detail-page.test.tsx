@@ -861,3 +861,63 @@ describe('TaskDetailRoute adapter', () => {
     expect(html).toContain('data-testid="back-link"')
   })
 })
+
+it('renders ordinary verification deficits, legacy pending binding and safe saved review provenance', () => {
+  const binding = {
+    pr_number: 279,
+    candidate_sha: 'frozen-head',
+    base_sha: 'frozen-base',
+    base_branch: 'dev',
+    issue_digest: 'issue-digest',
+  }
+  const requirements = [
+    { kind: 'ci', name: 'console-ci', complete: false, deficit: 'Matching check required' },
+    { kind: 'manual', name: '<script>Browser QA</script>', command: 'pnpm test', complete: false },
+    {
+      kind: 'manual',
+      name: 'free-text-verification-2',
+      command_from_evidence: true,
+      description: 'Measure startup time.\nSave the <report>.',
+      complete: false,
+    },
+  ]
+  const markup = renderWithDetail({
+    pr_url: 'javascript:alert(1)',
+    review_verification_pending: true,
+    attention: { ...DETAIL.attention!, review_verification: { ...binding, requirements } },
+    human_review: {
+      ...binding,
+      attention_id: 6,
+      revision: 9,
+      submitter_id: 7,
+      verdict: 'changes_requested',
+      accepted: false,
+      requirements: null,
+      manual_evidence: [
+        {
+          name: 'Browser QA',
+          candidate_sha: 'frozen-head',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'https://example.com/result',
+        },
+        {
+          name: 'Another check',
+          candidate_sha: 'frozen-head',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'javascript:alert(2)',
+        },
+      ],
+    },
+  })
+  expect(markup).toContain('Matching check required')
+  expect(markup).toContain('&lt;script&gt;Browser QA&lt;/script&gt;')
+  expect(markup).toContain('Measure startup time.\nSave the &lt;report&gt;.')
+  expect(markup).toContain('等待重新验证')
+  expect(markup).toContain('要求修改')
+  expect(markup).toContain('href="https://example.com/result"')
+  expect(markup).not.toContain('javascript:')
+  expect(markup).toContain('data-testid="action-reply"')
+  expect(markup).not.toContain('data-testid="action-review_takeover"')
+})
