@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 17
+const schemaVersion = 18
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -714,6 +714,21 @@ CREATE INDEX lead_public_replies_by_task ON lead_public_replies(task_id,accepted
 PRAGMA user_version = 17;
 `
 
+// verification_records stores append-only evidence by task, source and
+// daemon-supplied request ID.
+const migrationV18 = `
+CREATE TABLE IF NOT EXISTS verification_records (
+	id INTEGER PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	source TEXT NOT NULL CHECK (source IN ('ci','worker','reviewer','human')),
+	request_id TEXT NOT NULL,
+	evidence_json TEXT NOT NULL,
+	UNIQUE (task_id, source, request_id)
+);
+CREATE INDEX IF NOT EXISTS verification_records_by_task ON verification_records (task_id, id);
+PRAGMA user_version = 18;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -813,7 +828,12 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 16:
-			_, err := tx.Exec(migrationV17)
+			if _, err := tx.Exec(migrationV17); err != nil {
+				return err
+			}
+			fallthrough
+		case 17:
+			_, err := tx.Exec(migrationV18)
 			return err
 		case schemaVersion:
 			return nil
