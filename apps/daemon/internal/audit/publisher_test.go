@@ -1103,3 +1103,23 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 		t.Fatalf("attempted review identity was re-queued: %+v, %v", pending, err)
 	}
 }
+
+func TestExternalMergeMilestoneKeepsMarkerAndIdentifiesSource(t *testing.T) {
+	task := store.Task{ID: "t-external", Repo: "fixture/project", IssueNumber: 1, PRNumber: 2,
+		IssueKey: "fixture/project#1", State: store.Merged}
+	event, err := mergeMilestone(task, task.PRNumber, publisherHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := renderEvent(event, task, task.Repo)
+	mergeCommit := strings.Repeat("b", 40)
+	task.ExternalMerge = &store.ExternalMerge{Source: store.ExternalMergeSource, CandidateSHA: publisherHead, MergeCommitSHA: mergeCommit}
+	external := renderEvent(event, task, task.Repo)
+	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
+	if !strings.Contains(legacy, "ClickVibe — merged, awaiting acceptance") ||
+		!strings.Contains(external, "external merge observed, awaiting acceptance") ||
+		!strings.Contains(external, "Merged HEAD: "+publisherHead) || !strings.Contains(external, "Merge commit: "+mergeCommit) ||
+		!strings.Contains(legacy, marker) || !strings.Contains(external, marker) {
+		t.Fatalf("legacy milestone=%q\nexternal milestone=%q", legacy, external)
+	}
+}

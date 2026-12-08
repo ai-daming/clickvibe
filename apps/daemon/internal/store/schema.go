@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 14
+const schemaVersion = 15
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -717,12 +717,31 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 14:
+			if err := migrateV15(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+func migrateV15(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "external_merge_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN external_merge_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 15")
+	return err
 }
 
 func migrateV3(tx *Tx) error {

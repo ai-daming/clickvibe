@@ -80,10 +80,19 @@ func (tx *Tx) RecordHumanReview(a Attention, verdict HumanReview) error {
 
 // LatestHumanReview reads the durable audit from resolved takeover attentions.
 func (s *Store) LatestHumanReview(ctx context.Context, taskID string) (*HumanReview, error) {
+	return readHumanReview(s.db.QueryRowContext(ctx, latestHumanReviewQuery, taskID, AttentionReviewTakeover, ReviewTakeoverChannel))
+}
+
+func (tx *Tx) LatestHumanReview(taskID string) (*HumanReview, error) {
+	return readHumanReview(tx.QueryRow(latestHumanReviewQuery, taskID, AttentionReviewTakeover, ReviewTakeoverChannel))
+}
+
+const latestHumanReviewQuery = `SELECT response_text FROM attentions
+	WHERE task_id=? AND kind=? AND resolved_by_channel=? ORDER BY id DESC LIMIT 1`
+
+func readHumanReview(row rowScanner) (*HumanReview, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT response_text FROM attentions
-		WHERE task_id=? AND kind=? AND resolved_by_channel=? ORDER BY id DESC LIMIT 1`,
-		taskID, AttentionReviewTakeover, ReviewTakeoverChannel).Scan(&raw)
+	err := row.Scan(&raw)
 	if err = ifMissing(err); errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
