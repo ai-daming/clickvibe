@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -1318,6 +1319,93 @@ func TestDetachedOutputLineBoundary(t *testing.T) {
 			t.Fatalf("stderr delivered %d bytes, want %d", len(d.startupError), len(payload))
 		}
 	})
+}
+
+func TestDetachedOutputTrailingCR(t *testing.T) {
+	const limit = 32 << 20
+	for _, mode := range []string{"EOF", "split CRLF"} {
+		t.Run(mode, func(t *testing.T) {
+			d := feedReplayDriver(t, "codex", &codexProtocol{}, 0)
+			frames := detachedOutputFrames("stderr", bytes.Repeat([]byte("x"), limit))
+			frames = append(frames, shim.Frame{Seq: uint64(len(frames) + 1), Stream: "stderr", Data: []byte{'\r'}})
+			if err := d.feedReplay(frames); err != nil {
+				t.Fatal(err)
+			}
+			if d.startupError != "" || d.srcIdx.Load() != 0 {
+				t.Fatal("CR-terminated carry was delivered before LF or EOF")
+			}
+			var wantIndex uint32
+			if mode == "EOF" {
+				d.flushCarries()
+			} else {
+				if err := d.feedReplay([]shim.Frame{{Seq: uint64(len(frames) + 1), Stream: "stderr", Data: []byte{'\n'}}}); err != nil {
+					t.Fatal(err)
+				}
+				wantIndex = 1
+			}
+			if got := len(d.startupError); got != limit {
+				t.Errorf("delivered %d stderr bytes, want %d payload bytes", got, limit)
+			}
+			if got := d.srcIdx.Load(); got != wantIndex {
+				t.Errorf("source index = %d, want %d", got, wantIndex)
+			}
+		})
+	}
+}
+
+type outputOverflowClient struct {
+	shimTransport
+	frames []shim.Frame
+}
+
+func (c outputOverflowClient) Subscribe(_ context.Context, _ uint64, consume func(shim.Frame) error) (shim.Exit, error) {
+	for _, frame := range c.frames {
+		if err := consume(frame); err != nil {
+			return shim.Exit{}, fmt.Errorf("shim: subscribe consumer at seq %d: %w", frame.Seq, err)
+		}
+	}
+	return shim.Exit{}, nil
+}
+
+func TestPiDetachedOutputOverflow(t *testing.T) {
+	const diagnostic = "ordinary stderr diagnostic"
+	const payloadMarker = "secret-payload-marker"
+	payload := bytes.Repeat([]byte("x"), (32<<20)+1)
+	copy(payload, payloadMarker)
+	frames := append([]shim.Frame{{Stream: "stderr", Data: []byte(diagnostic + "\n")}},
+		detachedOutputFrames("stdout", payload)...)
+	for i := range frames {
+		frames[i].Seq = uint64(i + 1)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	d := feedReplayDriver(t, "pi", piProtocol{}, 0)
+	d.turn = &driverTurn{done: make(chan struct{})}
+	d.transport.client = outputOverflowClient{frames: frames}
+	go d.deliverEvents()
+	defer d.stopRelay()
+	go d.pumpFrames(ctx)
+
+	sawStderr := false
+	_, err := waitSingleTurn(ctx, d, Hooks{Trace: func(entry runlog.Entry) error {
+		if entry.Type == "stderr" && entry.Action == diagnostic {
+			sawStderr = true
+		}
+		return nil
+	}})
+	if !sawStderr {
+		t.Fatal("ordinary stderr was not observed before overflow")
+	}
+	raw := d.takeSubErr()
+	if raw == nil || !errors.Is(err, raw) {
+		t.Fatalf("detached terminal error %v lost the reader cause %v", err, raw)
+	}
+	message := err.Error()
+	if !strings.Contains(message, "pi session: shim: subscribe consumer at seq 514: read agent stream: stdout line reached 33554433 bytes without a newline (limit 33554432)") ||
+		strings.Contains(message, payloadMarker) || strings.ContainsAny(message, "\r\n") || len(message) > 160 {
+		t.Fatalf("unexpected detached terminal cause: %q", message)
+	}
 }
 
 func TestDetachedUnitOversizedLineCausal(t *testing.T) {

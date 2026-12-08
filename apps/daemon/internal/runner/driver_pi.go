@@ -238,10 +238,15 @@ func piDiagnostic(detail string) string {
 	return failureSummary(summarizeExecutionError(redactFailureDiagnostic(detail)))
 }
 
-// Caller holds d.mu. An RPC error is generally more specific than stderr,
-// which in turn is more informative than a bare exit status.
+// Caller holds d.mu. An output overflow terminates the reader, so retain its
+// cause ahead of earlier diagnostics. Otherwise prefer RPC errors and stderr
+// over a bare exit status.
 func (d *stdioDriver) piExitCause(reason error) error {
 	if d.config.Role.Backend != "pi" {
+		return reason
+	}
+	var overflow *outputLineOverflow
+	if errors.As(reason, &overflow) {
 		return reason
 	}
 	if d.turn != nil && d.turn.parse.lastError != "" {

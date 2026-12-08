@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 func TestSessionDriverProtocol(t *testing.T) {
@@ -325,6 +328,50 @@ func TestStdioScanLineTooLong(t *testing.T) {
 	}
 	if deliveries != 0 {
 		t.Fatalf("oversized line delivered %d times", deliveries)
+	}
+}
+
+func TestPiDirectOutputOverflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	d := newStdioDriver(CLI{}, SessionConfig{Role: config.Role{Backend: "pi"}}, piProtocol{})
+	d.turn = &driverTurn{done: make(chan struct{})}
+	defer d.Close()
+
+	const diagnostic = "ordinary stderr diagnostic"
+	const payloadMarker = "secret-payload-marker"
+	// Wait for the trace hook to acknowledge stderr before overflowing stdout.
+	cmd := exec.Command("sh", "-c", `
+		read -r request || exit 1
+		printf '%s\n' '{"id":"1","type":"response","success":true,"data":{"sessionId":"session"}}'
+		printf '%s\n' "$1" >&2
+		read -r ack || exit 1
+		printf '%s' "$2"
+		head -c "$((33554433 - ${#2}))" /dev/zero
+	`, "pi-overflow-fixture", diagnostic, payloadMarker)
+	sysproc.SetProcessGroup(cmd)
+	if err := d.launch(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	sawStderr := false
+	_, err := waitSingleTurn(ctx, d, Hooks{Trace: func(entry runlog.Entry) error {
+		if entry.Type == "stderr" && entry.Action == diagnostic {
+			sawStderr = true
+			_, err := d.input.WriteString("continue\n")
+			return err
+		}
+		return nil
+	}})
+	if !sawStderr {
+		t.Fatal("ordinary stderr was not observed before overflow")
+	}
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("direct terminal cause must wrap bufio.ErrTooLong, got %v", err)
+	}
+	message := err.Error()
+	if !strings.Contains(message, "read agent stream: stdout line reached 33554433 bytes (limit 33554432)") ||
+		strings.Contains(message, payloadMarker) || strings.ContainsAny(message, "\r\n") || len(message) > 160 {
+		t.Fatalf("unexpected direct terminal cause: %q", message)
 	}
 }
 

@@ -160,6 +160,28 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 	return nil
 }
 
+type outputLineOverflow struct {
+	stream       string
+	reached      int
+	limit        int
+	unterminated bool
+	cause        error
+}
+
+func (e *outputLineOverflow) Error() string {
+	suffix := ""
+	if e.unterminated {
+		suffix = " without a newline"
+	}
+	message := fmt.Sprintf("%s line reached %d bytes%s (limit %d)", e.stream, e.reached, suffix, e.limit)
+	if e.cause != nil {
+		message += ": " + e.cause.Error()
+	}
+	return message
+}
+
+func (e *outputLineOverflow) Unwrap() error { return e.cause }
+
 func newAgentLineScanner(r io.Reader, stream string) *bufio.Scanner {
 	scan := bufio.NewScanner(r)
 	// Reserve room for CRLF, or for lookahead on an unterminated line.
@@ -172,7 +194,9 @@ func newAgentLineScanner(r io.Reader, stream string) *bufio.Scanner {
 			reached = len(bytes.TrimSuffix(data, []byte{'\r'}))
 		}
 		if reached > maxAgentLineBytes {
-			return 0, nil, fmt.Errorf("%s line reached %d bytes (limit %d): %w", stream, reached, maxAgentLineBytes, bufio.ErrTooLong)
+			return 0, nil, &outputLineOverflow{
+				stream: stream, reached: reached, limit: maxAgentLineBytes, cause: bufio.ErrTooLong,
+			}
 		}
 		return advance, line, err
 	})

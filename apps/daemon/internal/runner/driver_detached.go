@@ -455,15 +455,17 @@ func (d *stdioDriver) onBytes(stream string, data []byte, carry *[]byte, limit i
 		}
 		if reached > limit && (idx < 0 || stream != "stdin") {
 			*carry = nil
-			if idx < 0 {
+			if stream == "stdin" {
 				return fmt.Errorf("read agent stream: %s line reached %d bytes without a newline (limit %d)", stream, reached, limit)
 			}
-			return fmt.Errorf("read agent stream: %s line reached %d bytes (limit %d)", stream, reached, limit)
+			return fmt.Errorf("read agent stream: %w", &outputLineOverflow{
+				stream: stream, reached: reached, limit: limit, unterminated: idx < 0,
+			})
 		}
 		if idx < 0 {
 			return nil
 		}
-		line := bytes.Clone((*carry)[:idx])
+		line := bytes.Clone((*carry)[:reached])
 		rest := bytes.Clone((*carry)[idx+1:])
 		*carry = rest
 		// Stable per-frame ordinal: one raw shim frame can carry several
@@ -478,12 +480,12 @@ func (d *stdioDriver) onBytes(stream string, data []byte, carry *[]byte, limit i
 
 func (d *stdioDriver) flushCarries() {
 	if len(d.carryOut) != 0 {
-		line := bytes.Clone(d.carryOut)
+		line := bytes.Clone(bytes.TrimSuffix(d.carryOut, []byte{'\r'}))
 		d.carryOut = nil
 		d.onLine(line)
 	}
 	if len(d.carryErr) != 0 {
-		line := bytes.Clone(d.carryErr)
+		line := bytes.Clone(bytes.TrimSuffix(d.carryErr, []byte{'\r'}))
 		d.carryErr = nil
 		d.onStderr(line)
 	}
