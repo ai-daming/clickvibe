@@ -24,7 +24,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
@@ -245,7 +244,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
-	gitQueue := mergequeue.New(db, mergequeue.Git{Root: filepath.Join(cfg.StateDir, "git-integrations")}, cfg.GitMergeQueueMaxChecks)
+	gitQueue := newGitMergeQueue(db, cfg)
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
 	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
 	engine.MergeQueue = gitQueue

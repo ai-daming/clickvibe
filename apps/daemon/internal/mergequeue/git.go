@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
@@ -94,7 +95,8 @@ func (e *ChangeMovedError) Unwrap() error { return ErrChangeMoved }
 // at Root.
 type Git struct {
 	// Root is the daemon-owned directory that hosts every temp repository.
-	Root string
+	Root  string
+	Proxy config.Proxy
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -154,18 +156,23 @@ var (
 )
 
 func validateChange(change GitChange, index int) error {
+	return (Git{}).validateChange(context.Background(), change, index)
+}
+
+func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
 	if !strings.HasPrefix(change.Ref, "refs/heads/") {
-		return fmt.Errorf("%w: change %d: ref %q must be a fully qualified refs/heads/... name", ErrInvalidChange, index, change.Ref)
+		return fmt.Errorf("%w: change %d: ref %q must be a fully qualified refs/heads/... name", ErrInvalidChange, index, g.diagnostic(change.Ref))
 	}
-	if err := exec.Command("git", "check-ref-format", change.Ref).Run(); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return fmt.Errorf("%w: change %d: invalid source ref %q", ErrInvalidChange, index, change.Ref)
+	cmd := g.command(ctx, "", "git", "check-ref-format", change.Ref)
+	code, _, err := g.runGit(ctx, cmd, "check-ref-format")
+	if err != nil {
+		if code == 1 {
+			return fmt.Errorf("%w: change %d: invalid source ref %q: %s", ErrInvalidChange, index, g.diagnostic(change.Ref), err)
 		}
-		return fmt.Errorf("validate source ref for change %d: %w", index, err)
+		return fail(err, "validate source ref for change %d", index)
 	}
 	if !validOID(change.Head) {
-		return fmt.Errorf("%w: change %d: head %q is not a full commit SHA", ErrInvalidChange, index, change.Head)
+		return fmt.Errorf("%w: change %d: head %q is not a full commit SHA", ErrInvalidChange, index, g.diagnostic(change.Head))
 	}
 	return nil
 }
@@ -178,7 +185,7 @@ func validateChange(change GitChange, index int) error {
 // histories fail without force. On any failure the temp repository is
 // removed.
 func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange) (*Candidate, error) {
-	qual, err := g.validateBranch(branch)
+	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +196,7 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 		return nil, fmt.Errorf("mergequeue: expectedBase %q is not a full commit SHA", expectedBase)
 	}
 	for i, c := range changes {
-		if err := validateChange(c, i); err != nil {
+		if err := g.validateChange(ctx, c, i); err != nil {
 			return nil, err
 		}
 	}
@@ -283,7 +290,7 @@ func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) err
 		return err
 	}
 	for i, c := range changes {
-		if err := validateChange(c, i); err != nil {
+		if err := g.validateChange(ctx, c, i); err != nil {
 			return err
 		}
 	}
@@ -347,12 +354,12 @@ func (g Git) merge(ctx context.Context, dir string, index int, c GitChange) erro
 	// Git failures such as unrelated histories.
 	if code, uerr := g.gitCode(ctx, dir, "ls-files", "--unmerged"); uerr == nil && code == 0 {
 		if entries, lerr := g.git(ctx, dir, "ls-files", "--unmerged"); lerr == nil && strings.TrimSpace(entries) != "" {
-			return &ConflictError{Index: index, Err: ErrMergeConflict, Detail: summarize(err)}
+			return &ConflictError{Index: index, Err: ErrMergeConflict, Detail: err.Error()}
 		}
 	}
 	if code, ancestryErr := g.gitCode(ctx, dir, "merge-base", "HEAD", c.Head); ancestryErr == nil && code == 1 {
 		return fmt.Errorf("%w: change %d has no common Git ancestor with the integration candidate: %s",
-			ErrInvalidChange, index, summarize(err))
+			ErrInvalidChange, index, err.Error())
 	}
 	return fail(err, "merge change %d", index)
 }
@@ -389,7 +396,7 @@ func (g Git) maxParentEpoch(ctx context.Context, dir string, commits ...string) 
 // failure wraps ErrPublishUnknown with a bounded redacted reason. The
 // remote write is never rerun.
 func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Candidate) error {
-	qual, err := g.validateBranch(branch)
+	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return err
 	}
@@ -449,13 +456,13 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 		return nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("mergequeue: publish %s: %w: %w: %s", safeTarget(qual), ErrPublishUnknown, err, summarize(err))
+		return fmt.Errorf("mergequeue: publish %s: %w: %w", safeTarget(qual), ErrPublishUnknown, fail(err, "conditional push"))
 	}
 	var ge *gitError
 	if errors.As(err, &ge) && staleInfoPattern.MatchString(ge.stdout) {
 		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", safeTarget(qual), candidate.Base, ErrBaseMoved)
 	}
-	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, summarize(err))
+	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
 }
 
 // Inspect fetches only the target branch into a fresh temp repo and reports
@@ -463,7 +470,7 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 // under later tips). A candidate absent from the fetched history reports
 // contains=false; the candidate object is never fetched from the remote.
 func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) (string, bool, error) {
-	qual, err := g.validateBranch(branch)
+	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return "", false, err
 	}
@@ -532,15 +539,13 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 // commitPresent reports whether the exact commit object exists locally,
 // via one read-only cat-file --batch-check.
 func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch-check")
-	cmd.Dir = dir
-	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	cmd := g.command(ctx, dir, "git", "cat-file", "--batch-check")
 	cmd.Stdin = strings.NewReader(sha + "\n")
-	out, err := cmd.Output()
+	_, out, err := g.runGit(ctx, cmd, "cat-file")
 	if err != nil {
-		return false, fail(fmt.Errorf("git cat-file: %s", github.SummarizeDiagnostic(string(out))), "check candidate presence")
+		return false, fail(err, "check candidate presence")
 	}
-	return !strings.Contains(string(out), " missing"), nil
+	return !strings.Contains(out, " missing"), nil
 }
 
 // Check runs the shell command inside the candidate worktree and fails on
@@ -559,9 +564,7 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		return errors.New("mergequeue: check command is empty")
 	}
 
-	cmd := queueCommand(ctx, "/bin/sh", "-c", command)
-	cmd.Dir = c.Dir
-	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	cmd := g.command(ctx, c.Dir, "/bin/sh", "-c", command)
 	var out boundedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -570,29 +573,36 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 			// Canceled shell: report the context error, not a check failure.
 			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 		}
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, github.SummarizeDiagnostic(out.String()))
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, g.commandCause(err.Error(), out.String()))
 	}
 
 	out2, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
 	if err != nil {
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fail(err, "check canceled")
+		}
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(out2), c.Head) {
-		return fmt.Errorf("mergequeue: check mutated HEAD from %s to %s: %w", c.Head, strings.TrimSpace(out2), ErrCheckFailed)
+		return fmt.Errorf("mergequeue: check mutated HEAD from %s to %s: %w", c.Head, g.diagnostic(out2), ErrCheckFailed)
 	}
 	status, err := g.git(ctx, c.Dir, "status", "--porcelain", "--untracked-files=no")
 	if err != nil {
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fail(err, "check canceled")
+		}
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, err)
 	}
 	if strings.TrimSpace(status) != "" {
 		first := strings.SplitN(strings.TrimRight(status, "\n"), "\n", 2)[0]
-		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", first, ErrCheckFailed)
+		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", g.diagnostic(first), ErrCheckFailed)
 	}
 	return nil
 }
 
 // boundedBuffer captures a command's stdout and stderr, keeping only the
-// first checkOutputLimit bytes plus a truncation marker.
+// first checkOutputLimit bytes. On overflow, discard the partial capture
+// because its cutoff can split credentials before redaction.
 type boundedBuffer struct {
 	buf       bytes.Buffer
 	truncated bool
@@ -601,6 +611,7 @@ type boundedBuffer struct {
 const checkOutputLimit = 16 << 10
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
+	size := len(p)
 	if room := checkOutputLimit - b.buf.Len(); room > 0 {
 		if room < len(p) {
 			b.truncated = true
@@ -610,15 +621,14 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	} else if len(p) > 0 {
 		b.truncated = true
 	}
-	return len(p), nil
+	return size, nil
 }
 
 func (b *boundedBuffer) String() string {
-	s := b.buf.String()
 	if b.truncated {
-		s += "\n[truncated]"
+		return "[check output exceeded capture limit]"
 	}
-	return s
+	return b.buf.String()
 }
 
 // internal helpers -----------------------------------------------------------
@@ -707,7 +717,7 @@ func (g Git) gitCode(ctx context.Context, dir string, args ...string) (int, erro
 		return code, nil
 	}
 	var ge *gitError
-	if errors.As(err, &ge) && ge.code == 1 && ge.cancel == nil {
+	if errors.As(err, &ge) && ge.code == 1 {
 		return 1, nil
 	}
 	return code, err
@@ -720,10 +730,12 @@ func (g Git) gitEnv(ctx context.Context, dir string, extraEnv, args []string) (s
 
 func (g Git) gitCodeAll(ctx context.Context, dir string, extraEnv, args []string) (int, string, error) {
 	full := append([]string{"-c", "gc.auto=0"}, args...)
-	cmd := queueCommand(ctx, "git", full...)
-	cmd.Dir = dir
-	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	cmd := g.command(ctx, dir, "git", full...)
 	cmd.Env = append(cmd.Env, extraEnv...)
+	return g.runGit(ctx, cmd, gitVerb(args))
+}
+
+func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, string, error) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	var stderr bytes.Buffer
@@ -732,21 +744,30 @@ func (g Git) gitCodeAll(ctx context.Context, dir string, extraEnv, args []string
 	if runErr == nil {
 		return 0, stdout.String(), nil
 	}
-	ge := &gitError{verb: gitVerb(args), stderr: stderr.String(), stdout: stdout.String()}
-	if ctx.Err() != nil {
-		ge.cancel = ctx.Err()
+	ge := &gitError{stderr: stderr.String(), stdout: stdout.String(), code: -1}
+	if err := ctx.Err(); err != nil {
+		ge.cause = fmt.Errorf("git %s canceled: %w", verb, err)
 		return ge.code, stdout.String(), ge
 	}
-	if ee, ok := runErr.(*exec.ExitError); ok {
-		ge.code = ee.ExitCode()
-	} else {
-		ge.code = -1
+	var exit *exec.ExitError
+	if errors.As(runErr, &exit) {
+		ge.code = exit.ExitCode()
 	}
+	output := ge.stderr
+	if verb == "push" && strings.TrimSpace(ge.stdout) != "" {
+		// Porcelain push can report the actual rejection on stdout.
+		output = ge.stdout + "\n" + output
+	} else if strings.TrimSpace(output) == "" {
+		output = ge.stdout
+	}
+	ge.cause = fmt.Errorf("git %s: %s", verb, g.commandCause(runErr.Error(), output))
 	return ge.code, stdout.String(), ge
 }
 
-func queueCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+func (g Git) command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = g.Proxy.ApplyEnv(append(checkEnv(), gitIdentEnv()...))
 	sysproc.SetProcessGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
@@ -759,50 +780,46 @@ func queueCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// gitError carries a failed git invocation: bounded redacted single-line
-// summaries are derived on demand; raw captures stay local.
+// gitError retains raw captures for Git result classification within the
+// adapter. Its cause is safe to return to callers.
 type gitError struct {
-	verb   string
-	code   int // process exit code, -1 for spawn failures
+	cause  error
+	code   int // process exit code, -1 when unavailable
 	stdout string
 	stderr string
-	cancel error
 }
 
-func (e *gitError) Error() string {
-	if e.cancel != nil {
-		return fmt.Sprintf("git %s canceled: %v", e.verb, e.cancel)
-	}
-	if e.code < 0 {
-		return fmt.Sprintf("git %s: %s", e.verb, github.SummarizeDiagnostic(e.stderr))
-	}
-	return fmt.Sprintf("git %s exited with status %d: %s", e.verb, e.code, github.SummarizeDiagnostic(e.stderr))
-}
+func (e *gitError) Error() string { return e.cause.Error() }
 
-func (e *gitError) Unwrap() error { return e.cancel }
+func (e *gitError) Unwrap() error { return e.cause }
 
-// fail wraps a command error with the operation phase, keeping the cause
-// unwrappable for context and sentinel checks.
+// fail adds the operation context and keeps raw command captures in the
+// adapter, preserving cancellation and other error identities.
 func fail(err error, format string, args ...any) error {
 	if err == nil {
 		return nil
 	}
+	if ge, ok := err.(*gitError); ok {
+		err = ge.cause
+	}
 	return fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
 }
 
-// summarize renders one bounded, secret-redacted single-line diagnostic;
-// redaction runs before truncation. Proxy URL credentials fall under the
-// shared credential vocabulary in github.RedactDiagnostic.
-func summarize(err error) string {
-	return github.SummarizeDiagnostic(err.Error())
+func (g Git) diagnostic(detail string) string {
+	return github.SummarizeDiagnostic(g.Proxy.RedactURLCredentials(detail))
+}
+
+func (g Git) commandCause(cause, output string) string {
+	return g.diagnostic(cause + "\n" + output)
 }
 
 // gitVerb picks a bounded command name for diagnostics.
 func gitVerb(args []string) string {
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			return a
-		}
+	for len(args) >= 2 && args[0] == "-c" {
+		args = args[2:]
+	}
+	if len(args) != 0 {
+		return args[0]
 	}
 	return "git"
 }
@@ -831,29 +848,26 @@ func missingTarget(branch string) error {
 // validateBranch accepts a short branch name or a refs/heads/... name,
 // validates it with git check-ref-format, and returns the qualified form.
 func (g Git) validateBranch(branch string) (string, error) {
+	return g.validateBranchContext(context.Background(), branch)
+}
+
+func (g Git) validateBranchContext(ctx context.Context, branch string) (string, error) {
 	if strings.TrimSpace(branch) == "" {
 		return "", errors.New("mergequeue: branch must not be empty")
 	}
-	var qualified string
-	if strings.HasPrefix(branch, "refs/") {
-		if !strings.HasPrefix(branch, "refs/heads/") || !validRefName(branch) {
-			return "", errors.New("mergequeue: invalid target branch, expected a refs/heads/... name")
-		}
-		qualified = branch
-	} else {
-		if !validRefName("refs/heads/" + branch) {
-			return "", errors.New("mergequeue: invalid target branch name")
-		}
+	qualified := branch
+	if !strings.HasPrefix(branch, "refs/") {
 		qualified = "refs/heads/" + branch
 	}
+	if !strings.HasPrefix(qualified, "refs/heads/") {
+		return "", errors.New("mergequeue: invalid target branch, expected a refs/heads/... name")
+	}
+	// Let Git decide ref syntax, using the same environment as delivery.
+	cmd := g.command(ctx, "", "git", "check-ref-format", "--allow-onelevel", qualified)
+	if _, _, err := g.runGit(ctx, cmd, "check-ref-format"); err != nil {
+		return "", fail(err, "validate target branch")
+	}
 	return qualified, nil
-}
-
-// validRefName consults git check-ref-format so ref syntax is decided by
-// Git itself, never by a local approximation.
-func validRefName(name string) bool {
-	cmd := exec.Command("git", "check-ref-format", "--allow-onelevel", name)
-	return cmd.Run() == nil
 }
 
 func validOID(s string) bool { return oidPattern.MatchString(s) }

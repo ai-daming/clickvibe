@@ -13,6 +13,8 @@ import (
 )
 
 func TestGitDeliverBareRepository(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://inherited.invalid:3128")
+	t.Setenv("https_proxy", "http://inherited.invalid:3129")
 	root := t.TempDir()
 	origin := filepath.Join(root, "origin.git")
 	source := filepath.Join(root, "source")
@@ -33,10 +35,14 @@ func TestGitDeliverBareRepository(t *testing.T) {
 	configPath := filepath.Join(root, "config.json")
 	body, err := json.Marshal(map[string]any{
 		"node_id": "native", "state_dir": filepath.Join(root, "state"),
+		"proxy": "socks5h://configured.invalid:1080",
 		"repos": []any{map[string]any{
 			"repo": "local/delivery", "base_branch": "dev",
 			"git_merge_queue": map[string]any{
-				"remote": origin, "check_command": "grep -qx 'approved change' verified",
+				"remote": origin,
+				"check_command": `test "$HTTPS_PROXY" = socks5h://configured.invalid:1080 &&
+test "$https_proxy" = "$HTTPS_PROXY" || { echo 'configured proxy missing' >&2; exit 1; }
+grep -qx 'approved change' verified`,
 			},
 		}},
 	})

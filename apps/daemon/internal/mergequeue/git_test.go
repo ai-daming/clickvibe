@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
 // fixtureDate keeps every fixture commit at a fixed epoch so merged heads
@@ -426,5 +428,233 @@ func TestPublishDeletedTargetStopsBeforePush(t *testing.T) {
 	tip, _, err := git.Inspect(t.Context(), remote, "dev", "")
 	if err != nil || tip != "" {
 		t.Fatalf("deleted destination was recreated: %q, %v", tip, err)
+	}
+}
+
+func TestGitQueueFailureDiagnostics(t *testing.T) {
+	shim := t.TempDir()
+	t.Setenv("PATH", shim)
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(`#!/bin/sh
+case "$*" in
+*check-ref-format*) exit 0 ;;
+cat-file*) echo 'object store inaccessible' >&2 ;;
+*) printf 'remote rejected\nrequest\n' ;;
+esac
+exit 128
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	g := Git{}
+	ctx := t.Context()
+	c := &Candidate{Dir: shim, remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	tests := []struct {
+		name, want string
+		run        func(*testing.T) error
+	}{
+		{"stdout", "remote rejected request", func(*testing.T) error {
+			return g.Verify(ctx, "origin", []GitChange{{Ref: "refs/heads/test", Head: c.Head}})
+		}},
+		{"cat-file", "object store inaccessible", func(*testing.T) error {
+			_, err := g.commitPresent(ctx, shim, c.Head)
+			return err
+		}},
+		{"silent check", "exit status 23", func(*testing.T) error {
+			return g.Check(ctx, c, "exit 23")
+		}},
+		{"check start", "no such file or directory", func(*testing.T) error {
+			missing := *c
+			missing.Dir = filepath.Join(shim, "missing")
+			return g.Check(ctx, &missing, "true")
+		}},
+		{"git start", "executable file not found", func(t *testing.T) error {
+			t.Setenv("PATH", t.TempDir())
+			_, err := (Git{Root: t.TempDir()}).newTempRepo(ctx)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.run(t)
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.ContainsAny(err.Error(), "\r\n") {
+				t.Fatalf("expected single-line cause %q, got %v", tt.want, err)
+			}
+			if (tt.name == "silent check" || tt.name == "check start") && !errors.Is(err, ErrCheckFailed) {
+				t.Fatalf("Check lost failure sentinel: %v", err)
+			}
+		})
+	}
+}
+
+func TestGitQueueCommandCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	g := Git{}
+	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	_, catErr := g.commitPresent(ctx, c.Dir, c.Head)
+	_, _, refErr := g.Inspect(ctx, c.remote, c.branch, c.Head)
+	checkErr := g.Check(ctx, c, "true")
+	for _, err := range []error{catErr, refErr, checkErr} {
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrCheckFailed) {
+			t.Errorf("expected a canceled operation, got %v", err)
+		}
+	}
+}
+
+func TestGitQueueProxyEnvironment(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	t.Setenv("PATH", shim+":"+os.Getenv("PATH"))
+	t.Setenv("REAL_GIT", git)
+	t.Setenv("NO_PROXY", "upper.invalid,localhost")
+	t.Setenv("no_proxy", "lower.invalid,upper.invalid")
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(key, "http://"+key+".invalid")
+	}
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_EDITOR", "LC_ALL"} {
+		t.Setenv(key, "ambient")
+	}
+	const assertEnv = `
+for key in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy; do
+    eval "actual=\${$key}"
+    test "$actual" = "${EXPECTED_PROXY:-http://$key.invalid}" || exit 41
+done
+for key in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE GIT_CEILING_DIRECTORIES; do
+    eval "present=\${$key+x}"
+    test -z "$present" || exit 42
+done
+test "$GIT_TERMINAL_PROMPT:$GIT_ASKPASS:$GIT_EDITOR:$LC_ALL" = '0::::C' || exit 43
+if test -n "$EXPECTED_PROXY"; then
+    for entry in 127.0.0.1 localhost ::1 upper.invalid lower.invalid configured.invalid; do
+        case ",$NO_PROXY," in *,"$entry",*) ;; *) exit 44 ;; esac
+    done
+    test "$NO_PROXY" = "$no_proxy" || exit 44
+else
+    test "$NO_PROXY" = upper.invalid,localhost &&
+    test "$no_proxy" = lower.invalid,upper.invalid || exit 45
+fi
+`
+	script := "#!/bin/sh\n" + assertEnv + `
+printf '%s\n' "$*" >> "$GIT_QUEUE_TEST_CALLS"
+if test "$1" = cat-file; then
+    echo missing-object missing
+    exit 0
+fi
+exec "$REAL_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		proxy config.Proxy
+	}{
+		{name: "inherited"},
+		{name: "configured", proxy: config.Proxy{URL: "socks5h://configured.invalid:1080", NoProxy: []string{"configured.invalid", "lower.invalid"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			t.Setenv("EXPECTED_PROXY", tc.proxy.URL)
+			calls := filepath.Join(t.TempDir(), "git-calls")
+			t.Setenv("GIT_QUEUE_TEST_CALLS", calls)
+			g := Git{Root: t.TempDir(), Proxy: tc.proxy}
+			dir, err := g.newTempRepo(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			if _, err := g.git(ctx, dir, "commit", "--allow-empty", "-m", "base"); err != nil {
+				t.Fatal(err)
+			}
+			head, err := g.git(ctx, dir, "rev-parse", "HEAD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &Candidate{Dir: dir, remote: "origin", branch: "refs/heads/dev", Head: strings.TrimSpace(head)}
+			if _, err := g.validateBranchContext(ctx, "dev"); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.validateChange(ctx, GitChange{Ref: "refs/heads/source", Head: c.Head}, 0); err != nil {
+				t.Fatal(err)
+			}
+			if present, err := g.commitPresent(ctx, dir, c.Head); present || err != nil {
+				t.Fatalf("cat-file: present=%t err=%v", present, err)
+			}
+			if err := g.Check(ctx, c, assertEnv); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"check-ref-format --allow-onelevel refs/heads/dev", "check-ref-format refs/heads/source", "cat-file --batch-check", "status --porcelain --untracked-files=no"} {
+				if !strings.Contains(string(got), want) {
+					t.Errorf("shim did not see %s", want)
+				}
+			}
+		})
+	}
+}
+
+func TestGitQueueProxyFailureRedaction(t *testing.T) {
+	proxy := config.Proxy{URL: "socks5h://synthetic-user@proxy.invalid:1080"}
+	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "token=\"synthetic-api-token\"\n"+proxy.URL+"\nhttps://synthetic-pair:synthetic-password@other.invalid\tdetail: "+strings.Repeat("x", 300))
+	shim := t.TempDir()
+	t.Setenv("PATH", shim)
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte("#!/bin/sh\nprintf '%s\\n' \"$GIT_QUEUE_TEST_OUTPUT\" >&2\nexit 128\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	g := Git{Proxy: proxy}
+	ctx := t.Context()
+	c := &Candidate{Dir: shim, remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	_, _, gitErr := g.Inspect(ctx, "origin", "dev", c.Head)
+	_, catErr := g.commitPresent(ctx, shim, c.Head)
+	checkErr := g.Check(ctx, c, `printf '%s\n' "$GIT_QUEUE_TEST_OUTPUT"; exit 17`)
+	for name, result := range map[string]struct {
+		err   error
+		phase string
+	}{
+		"git":      {gitErr, "validate target branch: git check-ref-format"},
+		"cat-file": {catErr, "check candidate presence: git cat-file"},
+		"check":    {checkErr, "check failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if result.err == nil {
+				t.Fatal("expected failure")
+			}
+			got := result.err.Error()
+			for _, secret := range []string{"synthetic-user", "synthetic-pair", "synthetic-password", "synthetic-api-token"} {
+				if strings.Contains(got, secret) {
+					t.Error("diagnostic exposed a synthetic secret")
+				}
+			}
+			if len(got) > 350 || strings.ContainsAny(got, "\r\n\t") || !strings.Contains(got, result.phase) ||
+				!strings.Contains(got, "proxy.invalid") || !strings.Contains(got, "other.invalid") || !strings.HasSuffix(got, "...") {
+				t.Errorf("diagnostic lost bounded operation context or safe output (len=%d, phase=%t, proxy=%t, remote=%t, truncated=%t)",
+					len(got), strings.Contains(got, result.phase), strings.Contains(got, "proxy.invalid"), strings.Contains(got, "other.invalid"), strings.HasSuffix(got, "..."))
+			}
+		})
+	}
+	if !errors.Is(checkErr, ErrCheckFailed) {
+		t.Fatalf("Check lost failure sentinel: %v", checkErr)
+	}
+
+	// Put the username's delimiter past the final diagnostic truncation
+	// point. Its host still fits when userinfo is removed first.
+	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "socks5h://"+strings.Repeat("synthetic-long-", 40)+"@proxy.invalid\nretry hint")
+	err := g.Check(ctx, c, `printf '%s' "$GIT_QUEUE_TEST_OUTPUT"; exit 18`)
+	if err == nil || strings.Contains(err.Error(), "synthetic-long-") || !strings.Contains(err.Error(), "proxy.invalid retry hint") {
+		t.Fatal("Check diagnostic must redact the whole username before truncating")
+	}
+
+	// A bounded raw capture can end inside userinfo. The capture is
+	// discarded in that case, while the exit status remains available.
+	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "socks5h://"+strings.Repeat("synthetic-overflow-", checkOutputLimit/10)+"@proxy.invalid")
+	err = g.Check(ctx, c, `printf '%s' "$GIT_QUEUE_TEST_OUTPUT"; exit 19`)
+	if !errors.Is(err, ErrCheckFailed) || strings.Contains(err.Error(), "synthetic-overflow-") ||
+		!strings.Contains(err.Error(), "exit status 19 [check output exceeded capture limit]") {
+		t.Fatal("oversized Check output must retain its real exit status without partial raw output")
 	}
 }
