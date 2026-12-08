@@ -116,6 +116,15 @@ func runFakeReviewAgent() {
 			go func() {
 				_ = os.WriteFile(started, []byte(fmt.Sprintf("%d %s", os.Getpid(), candidate)), 0600)
 				waitGateFile(gate)
+				if os.Getenv("CV_TEST_REVIEW_POLICY") != "" {
+					send(map[string]any{"method": "turn/completed", "params": map[string]any{
+						"threadId": "sess-review-fixture", "turn": map[string]any{
+							"id": "turn-1", "status": "failed",
+							"error": map[string]string{"message": "cyberPolicy: fixture reviewer stopped before a verdict"},
+						},
+					}})
+					syscall.Exit(1)
+				}
 				text := fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Fixture approve"}`, candidate)
 				send(map[string]any{"method": "item/completed", "params": map[string]any{
 					"threadId": "sess-review-fixture", "turnId": "turn-1",
@@ -160,6 +169,7 @@ type reviewFixture struct {
 	ghLog, promptLog, startedMarker              string
 	gate, mergeEntered, mergeRelease, mergedFlag string
 	exitAfter                                    bool
+	policyFailure                                bool
 	shimCleanupRegistered                        bool
 }
 
@@ -372,6 +382,9 @@ func (fx *reviewFixture) env() []string {
 			env = append(env, kv)
 		}
 	}
+	if fx.policyFailure {
+		env = append(env, "CV_TEST_REVIEW_POLICY=1")
+	}
 	if fx.exitAfter {
 		env = append(env, "CV_TEST_EXIT_AFTER=1")
 	}
@@ -411,7 +424,9 @@ case "$# $args" in
   ;;
 "6 api --hostname github.com repos/fixture/dynamic/issues/1 --method GET")
   if [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then state=closed; else state=open; fi
-  printf '{"number":1,"title":"Fixture issue","body":"","state":"%s","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}' "$state"
+  body=""
+  if [ -n "${CV_TEST_REVIEW_POLICY:-}" ]; then body='## Verification\n- Manual: latency | ./measure'; fi
+  printf '{"number":1,"title":"Fixture issue","body":"%s","state":"%s","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}' "$body" "$state"
   ;;
 *" api --hostname github.com repos/fixture/dynamic/issues --method GET "*)
   printf '[]'
@@ -614,7 +629,12 @@ func awaitTaskState(t *testing.T, fx *reviewFixture, id, want string) store.Task
 
 type taskDetail struct {
 	store.Task
-	Runs []store.Run `json:"runs"`
+	Runs      []store.Run `json:"runs"`
+	Attention *struct {
+		store.Attention
+		Takeover *store.ReviewTakeover `json:"review_takeover"`
+	} `json:"attention"`
+	HumanReview *store.HumanReview `json:"human_review"`
 }
 
 func getTaskOverHTTP(fx *reviewFixture, id string) (taskDetail, error) {
