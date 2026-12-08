@@ -59,6 +59,33 @@ func (s *Store) BindingByIssue(ctx context.Context, key string) (*Binding, error
 	return &binding, nil
 }
 
+// BindingByDaemonTask requires an unambiguous binding for the node and task.
+func (s *Store) BindingByDaemonTask(ctx context.Context, nodeID, taskID string) (*Binding, error) {
+	if nodeID == "" || taskID == "" {
+		return nil, ErrNotFound
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+bindingColumns+
+		" FROM thread_bindings WHERE daemon_node_id=? AND task_id=? LIMIT 2", nodeID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	binding, err := scanBinding(rows)
+	if err != nil {
+		return nil, err
+	}
+	if rows.Next() {
+		return nil, ErrConflict
+	}
+	return &binding, rows.Err()
+}
+
 // BindingByThread resolves a binding inside the bot/chat scope by root
 // message and/or thread id. Empty scopes never match anything. When the
 // root and thread point at different bindings the lookup fails closed with

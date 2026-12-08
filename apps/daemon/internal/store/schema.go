@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 14
+const schemaVersion = 17
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -629,6 +629,91 @@ func migrateLegacyAuditPending(tx *Tx) error {
 	}
 	return nil
 }
+
+const migrationV15 = `
+CREATE TABLE IF NOT EXISTS attention_comment_receipts (
+	attention_id INTEGER NOT NULL REFERENCES attentions(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (attention_id,comment_id)
+);
+CREATE TABLE IF NOT EXISTS lead_turn_inputs (
+	turn_id INTEGER NOT NULL REFERENCES actor_turns(id),
+	message_id INTEGER NOT NULL REFERENCES actor_mailbox(id),
+	PRIMARY KEY (turn_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS lead_decisions (
+	turn_id INTEGER PRIMARY KEY REFERENCES actor_turns(id),
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	action TEXT NOT NULL CHECK (action IN ('answer','needs_input','done','review','no_changes')),
+	decision_json TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('pending','started','completed','superseded','uncertain')),
+	outcome TEXT NOT NULL DEFAULT '',
+	effect TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lead_unsettled_decision ON lead_decisions(task_id)
+	WHERE status IN ('pending','started','uncertain');
+PRAGMA user_version = 15;
+`
+
+func migrateV16(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"authorization_turn_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"repo", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM pragma_table_info('lead_github_edits') WHERE name=?
+		)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE lead_github_edits ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS github_task_comment_receipts (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (task_id, comment_id)
+);
+PRAGMA user_version = 16;
+`)
+	return err
+}
+
+// Recover only the verbatim public projection still in the SSE window.
+const migrationV17 = `
+CREATE TABLE lead_public_replies (
+ turn_id INTEGER PRIMARY KEY REFERENCES lead_decisions(turn_id),
+ task_id TEXT NOT NULL REFERENCES tasks(id),
+ status TEXT NOT NULL,
+ text TEXT NOT NULL,
+ accepted_at INTEGER NOT NULL
+);
+WITH events AS (
+ SELECT id, task_id, run_id, created_at,
+        CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload
+ FROM api_events WHERE type='task.lead_reply'
+)
+INSERT INTO lead_public_replies(turn_id,task_id,status,text,accepted_at)
+SELECT d.turn_id,d.task_id,d.action,json_extract(e.payload,'$.text'),e.created_at
+FROM events e JOIN lead_decisions d ON d.task_id=e.task_id AND d.turn_id=e.run_id
+WHERE json_extract(e.payload,'$.task_id')=d.task_id
+ AND json_type(e.payload,'$.turn_id')='integer'
+ AND json_extract(e.payload,'$.turn_id')=d.turn_id
+ AND json_type(e.payload,'$.decision_id')='integer'
+ AND json_extract(e.payload,'$.decision_id')=d.turn_id
+ AND json_extract(e.payload,'$.status')=d.action
+ AND json_type(e.payload,'$.text')='text'
+ AND e.created_at>0
+ORDER BY e.id
+ON CONFLICT(turn_id) DO NOTHING;
+CREATE INDEX lead_public_replies_by_task ON lead_public_replies(task_id,accepted_at,turn_id);
+PRAGMA user_version = 17;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -717,6 +802,19 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 14:
+			if _, err := tx.Exec(migrationV15); err != nil {
+				return err
+			}
+			fallthrough
+		case 15:
+			if err := migrateV16(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 16:
+			_, err := tx.Exec(migrationV17)
+			return err
 		case schemaVersion:
 			return nil
 		default:

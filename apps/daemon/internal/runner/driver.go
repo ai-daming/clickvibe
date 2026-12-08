@@ -493,6 +493,9 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 				return err
 			}
 		} else {
+			if err := issueWorkerPrompt(requestCtx); err != nil {
+				return err
+			}
 			err := d.proto.steer(requestCtx, d, turn, content, mode)
 			if mode == SendQueue && errors.Is(err, ErrSteerUnsupported) {
 				if d.queueAfter(turn, content) {
@@ -556,6 +559,12 @@ func (d *stdioDriver) ready(ctx context.Context) error {
 func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	release, err := d.acquirePiTurn(ctx)
 	if err != nil {
+		return err
+	}
+	if err := issueWorkerPrompt(ctx); err != nil {
+		if release != nil {
+			release()
+		}
 		return err
 	}
 	completed := false

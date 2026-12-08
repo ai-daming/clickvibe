@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/google/uuid"
@@ -62,6 +63,10 @@ func (c *TaskController) Spawn(ctx context.Context, spec WorkerSpec) (WorkerStat
 
 func (c *TaskController) Send(ctx context.Context, id, message string, interrupt bool) (WorkerStatus, error) {
 	result := c.callWorker(ctx, workerCall{action: "send", id: id, message: message, interrupt: interrupt})
+	if result.status.WorkerID != "" && workerDispatchDeferred(result.err) {
+		// The interrupt was admitted separately from its replacement prompt.
+		result.status.Delivery, result.err = "queued", nil
+	}
 	return result.status, result.err
 }
 
@@ -249,6 +254,14 @@ func (c *TaskController) reportReplyRecap(turnID int64, message string) error {
 	return nil
 }
 
+func checkWorkerAdmission(tx *store.Tx, task store.Task) error {
+	if task.State != store.Running && task.State != store.NeedsInput {
+		return store.ErrConflict
+	}
+	_, err := checkWorkerDispatch(tx, task.ID, 0)
+	return err
+}
+
 func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) {
 	if strings.TrimSpace(spec.Prompt) == "" || strings.TrimSpace(spec.Label) == "" {
 		return nil, errors.New("worker label and assignment are required")
@@ -259,10 +272,18 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 	if err := c.canRunWorker("", spec.TargetFiles); err != nil {
 		return nil, err
 	}
+	var latest int64
+	if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		var err error
+		latest, err = checkWorkerDispatch(tx, c.task.ID, 0)
+		return err
+	}); err != nil {
+		return nil, workerDispatchError{phase: "Worker spawn admission", cause: err}
+	}
 	id := "w-" + uuid.NewString()
 	ws, err := c.config.CreateWorker(c.ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, workerDispatchError{phase: "Worker worktree preparation", cause: err}
 	}
 	role := c.config.Repo.Roles.Worker
 	rt := &controllerActor{actor: store.Actor{
@@ -274,19 +295,23 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 	if c.config.Repo.BaseBranch != "" {
 		prompt = fmt.Sprintf("Task target branch: %s.\n\n%s", c.config.Repo.BaseBranch, prompt)
 	}
-	if err := c.beginTurn(rt, "initial", &prompt, true, false); err != nil {
+	worker := &workerTurnDispatch{spawnAfter: latest, taskID: c.task.ID, actorID: id}
+	if err := c.beginTurn(rt, "initial", &prompt, true, false, worker); err != nil {
+		if errors.Is(err, errStageDrain) {
+			err = errors.New("task is draining; new Worker spawn is paused")
+		}
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
 			defer cancel()
-			err = errors.Join(err, c.config.RemoveWorker(cleanup, rt.actor))
-		}
-		if errors.Is(err, errStageDrain) {
-			return nil, errors.New("task is draining; new Worker spawn is paused")
+			if cleanupErr := c.config.RemoveWorker(cleanup, rt.actor); cleanupErr != nil {
+				err = fmt.Errorf("%w (prepared Worker worktree cleanup failed: %s)", err,
+					summarizeExecutionError(github.RedactDiagnostic(cleanupErr.Error())))
+			}
 		}
 		return nil, err
 	}
 	c.actors[id] = rt
-	if err := c.launchTurn(rt, prompt, nil, false); err != nil {
+	if err := c.launchTurn(rt, prompt, worker.ids, false, worker); err != nil {
 		return nil, err
 	}
 	c.noProgress = 0
@@ -305,8 +330,17 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 			return err
 		}
 	}
-	if err := c.enqueue(c.ctx, rt.actor.ID, c.leadID, "steer", call.interrupt, map[string]string{"message": call.message}); err != nil {
-		return err
+	if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkWorkerAdmission(tx, task); err != nil {
+			return err
+		}
+		return c.enqueueTx(tx, rt.actor.ID, c.leadID, store.MailboxWorkerCommand, call.interrupt, map[string]string{"message": call.message})
+	}); err != nil {
+		return workerDispatchError{phase: "Worker send admission", cause: err}
 	}
 	rt.blocked = false
 	if rt.operation != nil || rt.stop != nil {
@@ -315,13 +349,12 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 	}
 	pending, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
 	if err != nil {
-		return err
+		return workerDispatchError{phase: "Worker send mailbox read", cause: err}
 	}
 	wasIdle := rt.turn == nil
 	if err := c.deliver(rt, pending, false, call.reply); err != nil {
-		if errors.Is(err, errStageDrain) {
-			// The steer message is already persisted; report it as queued and
-			// keep the mailbox dirty so dispatch retries after undrain.
+		if workerDispatchDeferred(err) {
+			// The steer message was admitted before the turn was blocked.
 			rt.mailDirty = true
 			answerWorker(call.reply, workerResponse{status: rt.status("queued")})
 			return nil
@@ -491,9 +524,13 @@ func (c *TaskController) enqueueWorkerResult(tx *store.Tx, kind string, payload 
 }
 
 func (c *TaskController) replacementCouldNotStart(rt *controllerActor, cause error) error {
+	if workerDispatchDeferred(cause) {
+		rt.mailDirty = true
+		return nil
+	}
 	actor := rt.actor
 	actor.State, actor.LastAction = store.ActorFailed, "worker_failed"
-	actor.LastSummary = shortActorSummary("Replacement turn could not start: " + cause.Error())
+	actor.LastSummary = failureSummary("Worker replacement turn admission: " + cause.Error())
 	rt.blocked = true
 	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 		if err := tx.SaveActor(&actor); err != nil {

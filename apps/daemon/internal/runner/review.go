@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -328,7 +329,27 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if resume != "" {
 			t.ResumeState = resume
 		}
-	}, milestone, nil, holdReviewForLead)
+	}, milestone, nil, func(tx *store.Tx, current *store.Task) (bool, error) {
+		held, err := holdReviewForLead(tx, current)
+		if err != nil {
+			return false, err
+		}
+		event := map[string]any{
+			"decision":    verdict.Decision,
+			"candidate":   head,
+			"review_base": frozen,
+			"round":       round,
+			"summary":     summarizeExecutionError(verdict.DecisionBrief),
+		}
+		if len(runID) > 0 && runID[0] > 0 {
+			event["review_run_id"] = runID[0]
+		}
+		data, err := json.Marshal(event)
+		if err != nil {
+			return false, err
+		}
+		return held, enqueueLeadReviewEvent(tx, *current, repo, ws, store.MailboxReviewOutcome, data)
+	})
 	if err != nil {
 		return err
 	}

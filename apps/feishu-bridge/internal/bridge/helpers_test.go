@@ -87,7 +87,9 @@ type mockDaemon struct {
 	// snapStatus injects a failure into the GET /api/v1/tasks snapshot
 	// probe only (boundQueueSummary degradation); mutation routes, the
 	// per-task detail GET and POSTs are unaffected.
-	snapStatus int
+	snapStatus       int
+	leadReplies      []daemonclient.LeadReply
+	leadConversation bool
 }
 
 func newMockDaemon() *mockDaemon {
@@ -349,6 +351,8 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	task, ok := m.tasks[taskID]
 	attention := m.attention[taskID]
 	runs, runsPresent := m.runs[taskID]
+	replies := append([]daemonclient.LeadReply(nil), m.leadReplies...)
+	conversation := m.leadConversation
 	m.mu.Unlock()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, errBody("not_found", "unknown task"))
@@ -356,6 +360,12 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{}
 	encodeInto(body, task)
+	if len(replies) > 0 {
+		body["lead_replies"] = replies
+	}
+	if conversation {
+		body["lead_conversation"] = true
+	}
 	if runsPresent {
 		body["runs"] = runs
 	}
@@ -418,6 +428,9 @@ func (m *mockDaemon) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+			if strings.HasPrefix(frame, "event: resync\n") || strings.Contains(frame, "\nevent: resync\n") {
+				return // the daemon closes the old stream after a resync frame
+			}
 		case <-r.Context().Done():
 			return
 		}

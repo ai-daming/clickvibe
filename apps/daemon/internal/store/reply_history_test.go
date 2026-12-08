@@ -42,10 +42,9 @@ func seedLeadMailboxTask(t *testing.T, db *Store, repo string) Task {
 
 // TestResolvedRepliesCoversMailboxHumanReplies pins the privacy invariant:
 // the audit reply history must include durable mailbox-only human replies —
-// typed human_reply payloads with a phase, no attention_id, and a non-empty
-// message — while excluding legacy untyped mailbox entries and typed
-// attention-linked replies (both already represented by the attention
-// branch) so nothing duplicates.
+// typed human_reply payloads with a phase and non-empty message, including
+// dialogue linked to a retained Attention. Legacy duplicates are excluded
+// when the Attention already records the identical resolved reply.
 func TestResolvedRepliesCoversMailboxHumanReplies(t *testing.T) {
 	db := openTestStore(t, 25)
 	ctx := t.Context()
@@ -67,18 +66,17 @@ func TestResolvedRepliesCoversMailboxHumanReplies(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Typed attention-linked reply: carries attention_id → must not duplicate.
-	linked := LeadReply{Message: "attention-linked reply", Phase: "reviewing"}
-	linkedPayload, err := json.Marshal(linked)
-	if err != nil {
+	// A legacy resolved Attention and its mailbox link represent one reply.
+	resolveReply(t, db, ctx, task.ID, legacyReply)
+	var attention Attention
+	if err := db.Change(ctx, func(tx *Tx) error {
+		var err error
+		attention, err = tx.LatestAttention(task.ID)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	attentionID := int64(42)
-	linkedPayload, err = json.Marshal(struct {
-		Message     string `json:"message"`
-		Phase       string `json:"phase"`
-		AttentionID int64  `json:"attention_id"`
-	}{linked.Message, linked.Phase, attentionID})
+	linkedPayload, err := json.Marshal(LeadReply{Message: legacyReply, Phase: NeedsInput, AttentionID: &attention.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +86,6 @@ func TestResolvedRepliesCoversMailboxHumanReplies(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// A resolved attention with a response is the classic history entry.
-	resolveReply(t, db, ctx, task.ID, legacyReply)
 
 	replies, err := db.ResolvedReplies(ctx, task.ID, 10)
 	if err != nil {

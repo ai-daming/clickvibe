@@ -869,10 +869,10 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	if f.leadCalls != 3 {
 		t.Fatalf("Lead was not given a sync chance per drift: lead calls=%d", f.leadCalls)
 	}
-	// Real human reply: the drift counter resets and the Lead gets the reply.
+	// The drift counter survives dialogue and resets when Lead acts on it.
 	replied := f.hitl("reply", "please sync the newest base and finish")
-	if replied.BaseDriftRounds != 0 {
-		t.Fatalf("human reply did not reset the drift counter: %+v", replied)
+	if replied.BaseDriftRounds != 3 {
+		t.Fatalf("dialogue changed the drift counter: %+v", replied)
 	}
 	final = f.dispatch()
 	if final.State != store.Merged || f.host.published != 1 || f.host.merged != 1 {

@@ -30,9 +30,8 @@ type Entry struct {
 	// AnalysisSummary is explicitly public model commentary or a provider summary.
 	AnalysisSummary string `json:"-"`
 	// SourceSeq/SourceIndex carry the shim journal sequence of the frame that
-	// produced the entry. A non-zero SourceSeq routes the store progress
-	// record through the deduplicated sequenced path; the raw file always
-	// keeps every entry.
+	// produced the entry. A non-zero SourceSeq identifies a framed record
+	// within this run or actor turn.
 	SourceSeq   uint64 `json:"source_seq,omitempty"`
 	SourceIndex uint32 `json:"source_index,omitempty"`
 }
@@ -43,6 +42,8 @@ type Writer struct {
 	db           *store.Store
 	file         *os.File
 	closed       bool
+	framed       map[frameIdentity]struct{}
+	partialWrite error
 	lastProgress time.Time
 }
 
@@ -152,18 +153,30 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	if w.closed {
 		return errors.New("runlog: writer closed")
 	}
-	if err := w.write(entry); err != nil {
-		return err
+	identity := frameIdentity{Seq: entry.SourceSeq, Index: entry.SourceIndex}
+	_, recorded := w.framed[identity]
+	if !recorded {
+		if err := w.write(entry); err != nil {
+			return err
+		}
+		if identity.Seq != 0 {
+			if w.framed == nil {
+				w.framed = make(map[frameIdentity]struct{})
+			}
+			w.framed[identity] = struct{}{}
+		}
 	}
+	// The file can be ahead of SQLite if the last owner stopped after
+	// appending. Replay must still reach the store's own cursor.
 	if ctx.Err() != nil {
 		return nil
 	}
 	if checkpoint != nil {
 		return checkpoint()
 	}
-	// Preserve every native delta on disk without flooding the replay window
-	// with token and command output chunks from parallel agents.
-	if entry.Type != "thinking" {
+	// Throttle new native deltas. Already logged frames can have a missing
+	// SQLite checkpoint, so let the store decide whether to publish them.
+	if !recorded && entry.Type != "thinking" {
 		switch entry.Action {
 		case "message_update", "content_block_delta", "tool_execution_update", "item.updated":
 			if entry.TS.Sub(w.lastProgress) < 250*time.Millisecond {
@@ -317,11 +330,11 @@ func (w *Writer) Finish(ctx context.Context, updated store.Run) error {
 
 // Reopen reattaches to an already-started run: the same NDJSON file is
 // reopened in append mode, no new run row or prompt file is created, and no
-// file is created or truncated. It fails closed unless the run exists in the
+// complete record is removed. It fails closed unless the run exists in the
 // store under the same task (indexed scope) and its recorded log path is the
 // expected regular file at absRoot/issueLogDir(task)/rawLogName(run) — the
-// same path Open computes — opened through os.OpenRoot so symlinks and
-// escaped paths are rejected.
+// same path Open computes. The file must be regular, and os.OpenRoot
+// confines directory traversal to the log root.
 func Reopen(ctx context.Context, db *store.Store, root string, run store.Run) (*Writer, error) {
 	if root == "" || run.ID <= 0 || run.TaskID == "" {
 		return nil, errors.New("runlog: reopen requires a run identity")
@@ -359,16 +372,11 @@ func Reopen(ctx context.Context, db *store.Store, root string, run store.Run) (*
 		return nil, err
 	}
 	defer scope.Close()
-	// OpenRoot rejects symlink traversal; an explicit Lstat additionally
-	// rejects any non-regular file, and O_APPEND never truncates or creates.
-	if info, lstatErr := os.Lstat(expected); lstatErr != nil || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("runlog: run %d log %s is missing or not a regular file", run.ID, rel)
-	}
-	file, err := scope.OpenFile(rel, os.O_WRONLY|os.O_APPEND, 0600)
+	file, framed, err := openRecoveredLog(ctx, scope, rel)
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{db: db, Run: stored, file: file}, nil
+	return &Writer{db: db, Run: stored, file: file, framed: framed}, nil
 }
 
 // Close syncs and closes the log file without finishing the run in the
@@ -402,19 +410,23 @@ func (w *Writer) finishLog(updated store.Run) error {
 }
 
 func (w *Writer) write(entry Entry) error {
+	if w.partialWrite != nil {
+		return w.partialWrite
+	}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 	n, err := w.file.Write(data)
-	if err != nil {
-		return err
+	if n != len(data) && err == nil {
+		err = io.ErrShortWrite
 	}
-	if n != len(data) {
-		return io.ErrShortWrite
+	if n > 0 && n < len(data) {
+		// Stop appending until reopen can remove the incomplete suffix.
+		w.partialWrite = err
 	}
-	return nil
+	return err
 }
 
 func sanitizePublic(text string) string {
