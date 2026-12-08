@@ -88,7 +88,8 @@ func isTransientPRBodyStderr(message string) bool {
 		}
 		transientHTTP = true
 	}
-	return transientHTTP || prBodyAwaitingHeadersPattern.MatchString(message) || isTransientCLIError(message)
+	// Keep reconciliation eligibility on the established transport signals.
+	return transientHTTP || prBodyAwaitingHeadersPattern.MatchString(message) || transientStderrPattern.MatchString(message)
 }
 
 const stderrSummaryLimit = 240
@@ -99,8 +100,14 @@ var transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\
 // carries a transient-looking keyword.
 var permanentStderrPattern = regexp.MustCompile(`(?i)\bhttp 4(?:00|01|03|04|22)\b`)
 
+var graphQLServerErrorPattern = regexp.MustCompile(`(?i)\bgraphql: something went wrong while executing your query\b`)
+var httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
+
 func isTransientCLIError(stderr string) bool {
 	message := strings.Join(strings.Fields(stderr), " ")
+	if graphQLServerErrorPattern.MatchString(message) {
+		return !httpClientErrorPattern.MatchString(message)
+	}
 	return !permanentStderrPattern.MatchString(message) && transientStderrPattern.MatchString(message)
 }
 
