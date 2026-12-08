@@ -32,7 +32,7 @@ type PiOptions struct {
 	SkillsDir string
 	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
 	Timeout time.Duration
-	// FetchMinInterval throttles `git fetch` per repo (default 60s).
+	// FetchMinInterval throttles ordinary `git fetch` per repo and branch (default 60s).
 	FetchMinInterval time.Duration
 	// PassEnv is an explicit allowlist of additional environment variable
 	// names forwarded to the Pi process (e.g. configured provider API keys).
@@ -66,9 +66,18 @@ type PiAgent struct {
 	githubRepo func(repo string) string
 
 	fetchMu   sync.Mutex
-	lastFetch map[string]time.Time
+	lastFetch map[fetchKey]time.Time
 	lockMu    sync.Mutex
-	locks     map[string]*sync.Mutex
+	locks     map[string]chan struct{}
+}
+
+// fetchKey identifies one throttled fetch route: canonical repo plus the
+// exact branch. Keying by branch (not repo alone) lets an ordinary prepare
+// for a different branch fetch immediately instead of being skipped by a
+// warm repo-level TTL entry.
+type fetchKey struct {
+	repo   string
+	branch string
 }
 
 // NewPiAgent returns a Pi-backed Agent.
@@ -94,8 +103,8 @@ func NewPiAgent(opts PiOptions) *PiAgent {
 		passEnv:    append([]string(nil), opts.PassEnv...),
 		bin:        "pi",
 		githubRepo: defaultGitHubCloneURL,
-		lastFetch:  map[string]time.Time{},
-		locks:      map[string]*sync.Mutex{},
+		lastFetch:  map[fetchKey]time.Time{},
+		locks:      map[string]chan struct{}{},
 	}
 }
 
@@ -106,17 +115,17 @@ func defaultGitHubCloneURL(repo string) string {
 // repoLock serializes cache-mutation (init/fetch/archive) per canonical repo
 // so concurrent intakes over the same repo cannot race the bare cache. Pi
 // prompt runs are NOT globally serialized.
-func (p *PiAgent) repoLock(canonical string) *sync.Mutex {
+func (p *PiAgent) repoLock(canonical string) chan struct{} {
 	canonical = canonicalRepo(canonical)
 	p.lockMu.Lock()
 	defer p.lockMu.Unlock()
 	if p.locks == nil {
-		p.locks = map[string]*sync.Mutex{}
+		p.locks = map[string]chan struct{}{}
 	}
 	if l, ok := p.locks[canonical]; ok {
 		return l
 	}
-	l := &sync.Mutex{}
+	l := make(chan struct{}, 1)
 	p.locks[canonical] = l
 	return l
 }
@@ -145,7 +154,7 @@ func (p *PiAgent) Intake(ctx context.Context, req Request) (Result, error) {
 		defer cancel()
 	}
 	if req.checkRepo {
-		snap, cleanup, err = p.prepare(ctx, req.Repo, req.BaseBranch, req.GHConfigDir)
+		snap, cleanup, err = p.prepareBranch(ctx, req.Repo, req.BaseBranch, req.GHConfigDir, req.explicitBranch)
 	} else {
 		snap, cleanup, err = emptyIntakeScope()
 	}
@@ -268,8 +277,41 @@ func bodyExcerpt(body string) string {
 // per-route GitHub credentials, resolves the validated branch and extracts a
 // temporary read-only snapshot (symlink entries are never materialized). The
 // whole init/fetch/archive sequence holds one per-repo lock. It returns the
-// snapshot dir and a cleanup func.
+// snapshot dir and a cleanup func. The ordinary route-default path never
+// wraps failures in branchPreparationError.
 func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string) (snap string, cleanup func(), err error) {
+	return p.prepareBranch(ctx, repo, branch, ghConfigDir, false)
+}
+
+type branchPreparationError struct {
+	branch string // Set only after ref validation.
+	cause  error
+}
+
+func (e *branchPreparationError) Error() string {
+	cause := strings.TrimPrefix(e.cause.Error(), "pi: ")
+	if e.branch == "" {
+		return "pi: target branch preparation failed: " + cause
+	}
+	return "pi: explicit branch " + strconv.Quote(ghDiagnostic(e.branch)) + " preparation failed: " + cause
+}
+
+func (e *branchPreparationError) Unwrap() error { return e.cause }
+
+const explicitBranchPrepareTimeout = 30 * time.Second
+
+func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir string, explicit bool) (snap string, cleanup func(), err error) {
+	var checkedBranch string
+	if explicit {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, explicitBranchPrepareTimeout)
+		defer cancel()
+		defer func() {
+			if err != nil {
+				err = &branchPreparationError{branch: checkedBranch, cause: err}
+			}
+		}()
+	}
 	if p.cacheDir == "" {
 		return "", nil, errors.New("pi: WorkCacheDir is required")
 	}
@@ -279,13 +321,18 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 	if branch == "" {
 		branch = "main"
 	}
-	if err := validateBranch(branch); err != nil {
+	if err := validateBranch(ctx, branch); err != nil {
 		return "", nil, err
 	}
+	checkedBranch = branch
 	canonical := canonicalRepo(repo)
 	lock := p.repoLock(canonical)
-	lock.Lock()
-	defer lock.Unlock()
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		return "", nil, fmt.Errorf("wait for repository cache: %w", ctx.Err())
+	}
 
 	parts := strings.SplitN(canonical, "/", 2)
 	bare := filepath.Join(p.cacheDir, parts[0]+"__"+parts[1], "repo.git")
@@ -304,12 +351,15 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 		}
 	}
 
-	// Throttled fetch per canonical repo. The TTL is updated only on
-	// success; on failure (e.g. auth) we fail closed rather than serving
-	// stale private data.
+	// Throttled fetch per canonical repo and exact branch. The TTL is
+	// updated only on success; on failure (e.g. auth) we fail closed rather
+	// than serving stale private data. Explicit overrides ignore the TTL
+	// and always fetch the named ref so no warm cache can mask a branch
+	// that is stale or was deleted on the remote.
+	key := fetchKey{repo: canonical, branch: branch}
 	p.fetchMu.Lock()
-	last := p.lastFetch[canonical]
-	needFetch := time.Since(last) >= p.fetchMin
+	last := p.lastFetch[key]
+	needFetch := explicit || time.Since(last) >= p.fetchMin
 	p.fetchMu.Unlock()
 	if needFetch {
 		ref := "+refs/heads/" + branch + ":refs/heads/" + branch
@@ -319,10 +369,13 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 			return "", nil, fmt.Errorf("pi: git fetch failed; refusing stale cache: %w", ferr)
 		}
 		p.fetchMu.Lock()
-		p.lastFetch[canonical] = time.Now()
+		p.lastFetch[key] = time.Now()
 		p.fetchMu.Unlock()
 	}
 	if !branchExists(bare, branch) {
+		if explicit {
+			return "", nil, fmt.Errorf("branch %q not found on remote", branch)
+		}
 		return "", nil, fmt.Errorf("pi: branch %q not found in cache", branch)
 	}
 
@@ -389,14 +442,38 @@ func emptyIntakeScope() (string, func(), error) {
 	return snap, cleanup, nil
 }
 
+// refFormatTimeout bounds one `git check-ref-format` probe so a wedged
+// git binary cannot stall intake preparation.
+const refFormatTimeout = 5 * time.Second
+
 // validateBranch accepts a literal safe branch name, cross-checked with
-// `git check-ref-format --branch` when git is available.
-func validateBranch(branch string) error {
-	if branch == "" || strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " \t\n~^:?*[\\") || strings.Contains(branch, "..") {
-		return fmt.Errorf("invalid branch %q", branch)
+// `git check-ref-format --branch` under a bounded context. Full refs
+// (refs/...) and Git shorthand ("@", "@{...}") are rejected outright so an
+// override can never smuggle a ref expression instead of one exact branch.
+// Errors carry static categories only: the raw, possibly untrusted branch
+// string is never echoed.
+func validateBranch(ctx context.Context, branch string) error {
+	if branch == "" || strings.HasPrefix(branch, "-") ||
+		strings.ContainsAny(branch, " \t\n\r~^:?*[\\") ||
+		strings.Contains(branch, "..") ||
+		strings.Contains(branch, "@{") ||
+		branch == "@" ||
+		strings.HasPrefix(strings.ToLower(branch), "refs/") {
+		return errors.New("invalid branch name")
 	}
-	if err := exec.Command("git", "check-ref-format", "--branch", branch).Run(); err != nil {
-		return fmt.Errorf("invalid branch %q (ref-format)", branch)
+	gitCtx, cancel := context.WithTimeout(ctx, refFormatTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(gitCtx, "git", "check-ref-format", "--branch", branch)
+	cmd.Env = gitEnv("")
+	if err := cmd.Run(); err != nil {
+		if gitCtx.Err() != nil {
+			return fmt.Errorf("branch validation timed out: %w", gitCtx.Err())
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return errors.New("invalid branch name (ref-format)")
+		}
+		return fmt.Errorf("git check-ref-format: %s", ghDiagnostic(err.Error()))
 	}
 	return nil
 }
@@ -1111,6 +1188,7 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 如有快照，先用只读工具核查具体诉求是否已被现有代码支持或问题已在代码中修复。快照不代表线上已发布或已生效，不能仅凭分支内容推断生产环境行为，拿不准要如实说明不确定，不能因为没看到证据就推断已实现。
 只有核实整个诉求已满足才输出 already_satisfied，附非空 reply 和 preflight_evidence（仓库内相对路径与具体事实）。只引用实际打开核对过的、真实存在的文件，绝不编造路径或事实。已满足时绝不建单。
 附件可用只读工具查看，未能读取的内容不要编造。
+目标分支由系统根据需求提出人的明确指令处理。分支指令不属于业务范围或预检差异。请勿推断、询问或输出目标分支声明，系统负责展示目标分支。
 `)
 	if req.phase == phaseSummary {
 		fmt.Fprintf(&b, `

@@ -323,13 +323,15 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		turns = append(turns, turn)
 	}
 
+	routeDefault := s.baseBranchFor(in)
+	override, malformedTarget := activeTargetBranch(all, in.RequesterOpenID, routeDefault)
 	var pendingQ string
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
 	req := Request{
 		Repo:             in.Repo,
-		BaseBranch:       s.baseBranchFor(in),
+		BaseBranch:       routeDefault,
 		Turns:            turns,
 		PendingQuestion:  pendingQ,
 		GHConfigDir:      s.ghConfigDirFor(in),
@@ -338,10 +340,22 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	req.phase = phaseDiscussion
 	req.checkRepo = hasConcreteChange(turns)
+	cancelRequested := last.SenderOpenID == in.RequesterOpenID && explicitCancellation(last.Text)
 	veto := !pendingPreflight && !explicitCancellation(last.Text) && ownerCreationVeto(batch, in.RequesterOpenID)
-	if veto {
+	switch {
+	case veto:
 		req.checkRepo = false
-	} else {
+	case cancelRequested && (override != "" || malformedTarget):
+		req.checkRepo = false
+	case malformedTarget:
+		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（需要一个有效的短分支名）。"+targetBranchCorrection, last.MessageID)
+		return
+	default:
+		if override != "" {
+			req.BaseBranch = override
+			req.explicitBranch = true
+			req.checkRepo = true
+		}
 		req.authority = s.authorizeSummary(ctx, in, req, all, batch)
 	}
 	if req.authority.messageID != "" {
@@ -360,6 +374,12 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			reply = "需求澄清：本轮分析未完成（" + cause + "）。" + reply
 		}
 		s.noticeAndAdvance(ctx, &in, reply, last.MessageID)
+		return
+	}
+	var branchErr *branchPreparationError
+	if errors.As(aerr, &branchErr) {
+		cause := ghDiagnostic(branchErr.Error())
+		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（"+cause+"）。"+targetBranchCorrection, last.MessageID)
 		return
 	}
 	summaryTimeout := req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "" &&
@@ -426,11 +446,11 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		}
 		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through)
 	case IntentComplete:
-		if len(buildIssueBody(&in, res.Draft)) > maxIssueBodyBytes {
+		if len(buildIssueBody(&in, res.Draft, override)) > maxIssueBodyBytes {
 			s.noticeAndAdvance(ctx, &in, "建单摘要未完成（Issue 草稿超过正文长度上限）。请精简背景或附件转述，再核对新的建单范围。", through)
 			return
 		}
-		s.handleComplete(ctx, &in, res, through)
+		s.handleComplete(ctx, &in, res, through, override)
 	case IntentAlreadySatisfied:
 		// Validated preflight hit: stop before dedupe/promotion, keep the
 		// intake collecting and hand the decision to the requester.
@@ -454,7 +474,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 					return
 				}
 			}
-			s.recordScopeReply(ctx, &in, scopeReplyText(res), through, scopeIntent)
+			s.recordScopeReply(ctx, &in, targetBranchScopePrefix(override)+scopeReplyText(res), through, scopeIntent)
 			return
 		}
 		s.noticeAndAdvance(ctx, &in, res.Reply, through)
@@ -580,7 +600,7 @@ func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, throug
 	}
 }
 
-func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through string) {
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string) {
 	if in.DuplicateIssueKey == "" {
 		issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
 		if err != nil {
@@ -626,13 +646,13 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				}
 				// The duplicate question also needs confirmed delivery
 				// before the requester can choose a destination.
-				s.recordScopeReply(ctx, in, fmt.Sprintf(
+				s.recordScopeReply(ctx, in, targetBranchScopePrefix(override)+fmt.Sprintf(
 					"发现一个很相似的已有 Issue #%d（%s），是要沿用这个 Issue，还是要新建一个？（请需求提出人回复「沿用」或「新建」）",
 					ref.Number, ghDiagnostic(ref.Title)), through, duplicateIntent)
 				return
 			}
 		}
-		s.createIssue(ctx, in, res, through)
+		s.createIssue(ctx, in, res, through, override)
 		return
 	}
 
@@ -654,7 +674,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 		}
 		s.promoteExistingIssue(ctx, in, ref, through)
 	case DupChoiceNew:
-		s.createIssue(ctx, in, res, through)
+		s.createIssue(ctx, in, res, through, override)
 	default:
 		s.noticeAndAdvance(ctx, in, fmt.Sprintf("请明确：是沿用已有 Issue（%s），还是新建一个？", in.DuplicateIssueKey), through)
 	}
@@ -715,8 +735,8 @@ func (s *Service) markIssueCreateStarted(ctx context.Context, in *store.Intake, 
 // promotion_unknown ONCE and never retries automatically. A process death
 // in the marker→dispatch gap is conservatively treated as a possible
 // create: the create is never replayed.
-func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
-	base := buildIssueBody(in, res.Draft)
+func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string, override ...string) {
+	base := buildIssueBody(in, res.Draft, override...)
 	if len(base) > maxIssueBodyBytes {
 		s.noticeAndAdvance(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through)
 		return

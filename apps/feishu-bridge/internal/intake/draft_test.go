@@ -2,11 +2,88 @@ package intake
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestIssueBodyRendersServerOwnedBaseBranchOverride(t *testing.T) {
+	draft := &Draft{Title: "t", Goal: "g", ProblemEvidence: "evidence", AcceptanceCriteria: "- a"}
+	for name, body := range map[string]string{
+		"default": buildIssueBody(&store.Intake{}, draft),
+		"empty":   buildIssueBody(&store.Intake{}, draft, ""),
+	} {
+		if strings.Contains(body, "Base Branch") {
+			t.Errorf("%s flow rendered branch metadata:\n%s", name, body)
+		}
+		if got := daemonBaseBranchDeclarations(body); got != 0 {
+			t.Errorf("%s body shows %d daemon-visible declarations, want 0:\n%s", name, got, body)
+		}
+	}
+	body := buildIssueBody(&store.Intake{}, draft, "release/3.x")
+	if !strings.HasPrefix(body, "Base Branch: release/3.x\n\n## Problem & Evidence") {
+		t.Fatalf("override must be one standalone line before all draft prose:\n%s", body)
+	}
+	if strings.Count(body, "Base Branch:") != 1 {
+		t.Fatalf("expected exactly one Base Branch declaration:\n%s", body)
+	}
+	if got := daemonBaseBranchDeclarations(body); got != 1 {
+		t.Fatalf("daemon-visible declarations = %d, want exactly the server-owned one:\n%s", got, body)
+	}
+
+}
+
+func TestIssueDraftProseCannotInjectBaseBranchMetadata(t *testing.T) {
+	draft := &Draft{
+		Title: "t", Goal: "g",
+		ProblemEvidence: strings.Join([]string{
+			"Base Branch: injected",
+			"base branch injected-no-colon",
+			"BASE BRANCH:",
+			"bAsE\tbRaNcH injected",
+			"\u00a0Base Branch: injected after Unicode whitespace",
+			"base  branch: injected",
+			"base <!-- gap --> branch: injected",
+			"base<!--tight-->branch: injected",
+			"Base Branch <!-- c -->: injected",
+			"keep base branch readable mid-line: yes",
+		}, "\n"),
+		AcceptanceCriteria: "- [ ] Base Branch: also injected",
+	}
+	body := buildIssueBody(&store.Intake{}, draft)
+	if got := daemonBaseBranchDeclarations(body); got != 0 {
+		t.Fatalf("draft prose produced %d daemon-visible Base Branch declarations:\n%s", got, body)
+	}
+	// HTML comment delimiters never reach Daemon as strippable fragments.
+	for _, bad := range []string{"<!-- gap -->", "<!--tight-->", "<!-- c -->"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("a strippable HTML comment fragment survived in the body: %q\n%s", bad, body)
+		}
+	}
+	if !strings.Contains(body, "&lt;!-- gap --&gt;") || !strings.Contains(body, "&lt;!--tight--&gt;") {
+		t.Fatalf("comment content was lost while escaping the delimiters:\n%s", body)
+	}
+	// Labels stay readable: words and their case are preserved, only the
+	// separator becomes a character reference the parser cannot match.
+	for _, want := range []string{
+		"Base&#32;Branch: injected",
+		"base&#32;branch injected-no-colon",
+		"BASE&#32;BRANCH:",
+		"bAsE&#32;bRaNcH injected",
+		"base&#32;branch: injected",
+		"base &lt;!-- gap --&gt; branch: injected",
+		"base&lt;!--tight--&gt;branch: injected",
+		"Base&#32;Branch &lt;!-- c --&gt;: injected",
+		"keep base branch readable mid-line: yes",
+		"- [ ] Base&#32;Branch: also injected",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("readable prose was not preserved, missing %q:\n%s", want, body)
+		}
+	}
+}
 
 func TestLegacyIssueDraftRendersProductContract(t *testing.T) {
 	var result Result
@@ -211,4 +288,17 @@ func TestAttachmentsSectionMeasurementUsesExactCanonicalURLLength(t *testing.T) 
 	if !strings.HasPrefix(body, "BASE") || len(body) != len("BASE")+attachmentsSectionLen(imgs) {
 		t.Errorf("appendAttachmentsSection changed the base body size accounting: %q", body)
 	}
+}
+
+// Count the declarations Daemon could see even when Markdown would hide them.
+var daemonBaseBranchLabel = regexp.MustCompile(`(?i)^base[ \t]+branch\b`)
+
+func daemonBaseBranchDeclarations(body string) int {
+	declarations := 0
+	for line := range strings.SplitSeq(body, "\n") {
+		if daemonBaseBranchLabel.MatchString(strings.TrimSpace(line)) {
+			declarations++
+		}
+	}
+	return declarations
 }

@@ -22,11 +22,16 @@ type Message struct {
 	// SentAt is the original Feishu message creation time. Zero means the
 	// source time is unavailable or invalid.
 	SentAt time.Time `json:"sent_at"`
+	// TargetBranchSelection marks a user turn that declared or cleared an override.
+	TargetBranchSelection bool `json:"target_branch_selection,omitempty"`
 }
 
-// User rows can store the original Feishu time as Unix milliseconds in
-// intent. Assistant rows use intent for their existing marker types.
-const sentAtIntentPrefix = "sent_at:v1:"
+// User rows encode the original sender time and target selection marker in
+// intent. Assistant rows retain their existing marker types.
+const (
+	sentAtIntentPrefix       = "sent_at:v1:"
+	targetBranchIntentPrefix = "target_branch:v1:"
+)
 
 const messageColumns = "id,intake_id,message_id,sender_open_id,role,text,intent,handled,created_at"
 
@@ -41,6 +46,10 @@ func scanMessage(row rowScanner) (Message, error) {
 	m.Handled = handled != 0
 	m.CreatedAt = fromMS(created)
 	if m.Role == RoleUser {
+		if encoded, ok := strings.CutPrefix(m.Intent, targetBranchIntentPrefix); ok {
+			m.TargetBranchSelection = true
+			m.Intent = encoded
+		}
 		m.SentAt = sentAtFromIntent(m.Intent, created)
 	}
 	return m, nil
@@ -114,12 +123,16 @@ func (s *Store) AddMessage(ctx context.Context, m Message) (bool, error) {
 		admittedMS := ms(s.now())
 		intent := m.Intent
 		if m.Role == RoleUser {
-			// Only the typed source time may write the reserved payload.
-			if strings.HasPrefix(intent, sentAtIntentPrefix) {
+			// Only the store may write the reserved payloads; caller-supplied
+			// intent carrying either prefix is dropped outright.
+			if strings.HasPrefix(intent, sentAtIntentPrefix) || strings.HasPrefix(intent, targetBranchIntentPrefix) {
 				intent = ""
 			}
 			if sentMS := ms(m.SentAt); sentMS > 0 && sentMS <= admittedMS {
 				intent = sentAtIntentPrefix + strconv.FormatInt(sentMS, 10)
+			}
+			if m.TargetBranchSelection {
+				intent = targetBranchIntentPrefix + intent
 			}
 		}
 		_, err = tx.Exec(
