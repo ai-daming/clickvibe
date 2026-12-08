@@ -24,6 +24,18 @@ type Attention struct {
 	ResolvedAt        *time.Time        `json:"resolved_at,omitempty"`
 }
 
+// LeadReplyPhase maps a dialogue blocker to the originating task phase.
+func (a Attention) LeadReplyPhase() string {
+	switch a.Kind {
+	case NeedsInput, AttentionReviewTakeover:
+		return NeedsInput
+	case AttentionReadyToMerge:
+		return ReadyToMerge
+	default:
+		return ""
+	}
+}
+
 const attentionFields = `id,task_id,kind,revision,prompt_text,status,resolved_by_channel,response_text,
 	external_refs_json,created_at,resolved_at`
 
@@ -56,15 +68,14 @@ func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
 		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
 }
 
-// LatestLeadGitHubAttention returns the task's newest natural human-reply
-// attention (needs_input or ready_to_merge), regardless of status: a newer
-// unresolved attention supersedes (and rejects) the earlier authorization,
-// while the newest resolved one is the actual reply the Lead interpreted.
-// It deliberately ignores reconcile_required records, which would otherwise
-// hide the original authorized reply behind a /resume bookkeeping row.
+// LatestLeadGitHubAttention returns the newest attention relevant to Lead
+// metadata authorization. Newer open attentions and structured takeover
+// verdicts supersede earlier replies. Recovery bookkeeping is skipped so
+// /resume can reconcile a write under its original authorization.
 func (tx *Tx) LatestLeadGitHubAttention(taskID string) (Attention, error) {
 	return readAttention(tx.QueryRow("SELECT "+attentionFields+
-		" FROM attentions WHERE task_id=? AND kind IN ('needs_input','ready_to_merge') ORDER BY id DESC LIMIT 1", taskID))
+		" FROM attentions WHERE task_id=? AND kind IN (?,?,?) ORDER BY id DESC LIMIT 1",
+		taskID, NeedsInput, AttentionReadyToMerge, AttentionReviewTakeover))
 }
 
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
@@ -300,7 +311,7 @@ func (tx *Tx) resolveAttention(attention Attention, channel, reply string, publi
 // on delivery. The original row and refs are kept, and no prompt is republished.
 func (tx *Tx) ReopenLeadReplyAttention(attention Attention, reply LeadReply) error {
 	if reply.AttentionID == nil || *reply.AttentionID != attention.ID ||
-		reply.Phase != attention.Kind || attention.Status != "resolved" ||
+		reply.Phase != attention.LeadReplyPhase() || attention.Status != "resolved" ||
 		attention.ResolvedAt == nil || attention.Response != reply.Message {
 		return ErrConflict
 	}
@@ -308,6 +319,22 @@ func (tx *Tx) ReopenLeadReplyAttention(attention Attention, reply LeadReply) err
 		WHERE id=? AND task_id=? AND status='resolved'
 		AND NOT EXISTS (SELECT 1 FROM attentions WHERE task_id=? AND status='open')`,
 		attention.ID, attention.TaskID, attention.TaskID)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
+// RefreshReviewTakeoverRevision preserves the frozen evidence and the original
+// attention ID while invalidating submissions from before the Lead dialogue.
+// The task update already prompts clients to refresh the detail snapshot.
+func (tx *Tx) RefreshReviewTakeoverRevision(task Task, attention Attention) error {
+	if task.ID != attention.TaskID || task.State != NeedsInput || task.ResumeState != Reviewing ||
+		attention.Kind != AttentionReviewTakeover || task.Revision <= attention.Revision {
+		return ErrConflict
+	}
+	result, err := tx.Exec(`UPDATE attentions SET revision=? WHERE id=? AND task_id=? AND revision=? AND status='open'`,
+		task.Revision, attention.ID, task.ID, attention.Revision)
 	if err != nil {
 		return err
 	}
@@ -324,7 +351,7 @@ func (tx *Tx) RetireLeadBlocker(taskID string) error {
 	if err != nil {
 		return err
 	}
-	if attention.Kind != NeedsInput && attention.Kind != ReadyToMerge {
+	if attention.LeadReplyPhase() == "" {
 		return ErrConflict
 	}
 	return tx.ResolveAttention(attention, "", "")
@@ -349,7 +376,7 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
+	if key == reviewTakeoverRef || key == reviewVerificationRef || key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
 		// Evidence and handoff refs are immutable after creation.
 		return ErrConflict
 	}

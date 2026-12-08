@@ -1262,3 +1262,129 @@ describe('describeActionRecovery', () => {
     expect(text.length).toBeLessThanOrEqual(MAX_DIAGNOSTIC_CHARS + 4)
   })
 })
+
+describe('independent review takeover', () => {
+  const binding = {
+    pr_number: 354,
+    candidate_sha: 'candidate',
+    base_sha: 'baseline',
+    base_branch: 'dev',
+    issue_digest: 'digest',
+  }
+  const review = {
+    ...binding,
+    run_id: 9,
+    reason: 'Review interrupted',
+    requirements: [{ kind: 'manual', name: 'Browser QA', command: 'pnpm test', complete: false }],
+  }
+  const open = snapshot({
+    task: { id: 't-1', state: 'needs_input', revision: 7, pr_number: 354, reviewed_base_sha: 'baseline' },
+    attention: { ...attention('review_takeover'), review_takeover: review },
+    reviewAdmin: true,
+  })
+
+  it('binds manual evidence and preserves the existing Lead reply', () => {
+    const plan = planMap(open)
+    expect(plan.get('reply')?.enabled).toBe(true)
+    expect(plan.has('approve_merge')).toBe(false)
+    const takeover = plan.get('review_takeover')!
+    expect(
+      JSON.parse(
+        buildActionRequest(
+          takeover,
+          open,
+          JSON.stringify({
+            verdict: 'pass',
+            summary: ' Verified in Chromium ',
+            links: { 0: 'https://example.com/result' },
+          }),
+        ).body,
+      ),
+    ).toEqual({
+      ...binding,
+      attention_id: 42,
+      revision: 7,
+      verdict: 'pass',
+      summary: 'Verified in Chromium',
+      manual_evidence: [
+        {
+          name: 'Browser QA',
+          candidate_sha: 'candidate',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'https://example.com/result',
+        },
+      ],
+    })
+    expect(
+      validateActionText(
+        takeover,
+        JSON.stringify({
+          verdict: 'pass',
+          summary: '',
+          links: { 0: 'javascript:alert(1)' },
+        }),
+      ).ok,
+    ).toBe(false)
+  })
+
+  it('offers submit only for an administrator on the current idle takeover', () => {
+    expect(planMap({ ...open, reviewAdmin: false }).has('review_takeover')).toBe(false)
+    expect(planMap({ ...open, activeRuns: 1 }).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ revision: 8 }, open)).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ state: 'queued' }, open)).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ pending_effect: 'merge:354' }, open)).has('review_takeover')).toBe(false)
+  })
+
+  it('sends complete free-text proof under the returned name and keeps declared commands exact', () => {
+    const freeText = {
+      kind: 'manual',
+      name: 'free-text-verification-2',
+      description: 'Measure startup time.',
+      command_from_evidence: true,
+      complete: false,
+    }
+    const mixed = {
+      ...open,
+      attention: {
+        ...attention('review_takeover'),
+        review_takeover: { ...review, requirements: [...review.requirements, freeText] },
+      },
+    }
+    const takeover = planMap(mixed).get('review_takeover')!
+    const draft = {
+      verdict: 'pass',
+      summary: '',
+      commands: { 0: 'wrong declared command', 1: './measure  --startup' },
+      links: { 0: 'https://example.com/declared' },
+    }
+    const build = (value: unknown) => JSON.parse(buildActionRequest(takeover, mixed, JSON.stringify(value)).body)
+    const held = build(draft)
+    expect(held).toMatchObject({ ...binding, attention_id: 42, revision: 7, verdict: 'pass' })
+    expect(held.manual_evidence).toEqual([
+      {
+        name: 'Browser QA',
+        candidate_sha: 'candidate',
+        command: 'pnpm test',
+        result: 'pass',
+        evidence_url: 'https://example.com/declared',
+      },
+    ])
+
+    const links = { ...draft.links, 1: 'https://example.com/measurement' }
+    expect(build({ ...draft, links }).manual_evidence).toEqual([
+      ...held.manual_evidence,
+      {
+        name: 'free-text-verification-2',
+        candidate_sha: 'candidate',
+        command: './measure  --startup',
+        result: 'pass',
+        evidence_url: links[1],
+      },
+    ])
+    expect(build({ ...draft, links, commands: { 1: '  ' } }).manual_evidence).toEqual(held.manual_evidence)
+    expect(
+      validateActionText(takeover, JSON.stringify({ ...draft, links, commands: { 1: './measure\nsecond line' } })).ok,
+    ).toBe(false)
+  })
+})

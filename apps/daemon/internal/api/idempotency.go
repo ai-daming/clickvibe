@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
 )
 
 var (
@@ -55,12 +57,21 @@ type requestIdentity struct {
 }
 
 // requestIdentityFor derives the shared journal identity from a raw request.
+// Review takeover fingerprints are additionally scoped by the verified admin
+// ID so one admin can never replay another admin's journal row; every other
+// route keeps the shared fingerprint unchanged.
 func requestIdentityFor(r *http.Request, body []byte) requestIdentity {
+	fingerprint := hashPayload(append([]byte(r.Header.Get("If-Match")+"\x00"), body...))
+	if r.PathValue("action") == "review_takeover" {
+		if adminID, ok := webauth.VerifiedAdmin(r.Context()); ok {
+			fingerprint = hashPayload(append([]byte(fingerprint+"\x00"), []byte(strconv.FormatInt(adminID, 10))...))
+		}
+	}
 	return requestIdentity{
 		key:         r.Header.Get("Idempotency-Key"),
 		method:      r.Method,
 		route:       r.URL.EscapedPath(),
-		fingerprint: hashPayload(append([]byte(r.Header.Get("If-Match")+"\x00"), body...)),
+		fingerprint: fingerprint,
 	}
 }
 

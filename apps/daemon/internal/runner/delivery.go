@@ -792,6 +792,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
+		if err != nil || !proceed {
+			return err
+		}
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
@@ -849,7 +853,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		var writer *runlog.Writer
 		var leave func()
 		effectCtx := ctx
-		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
+		pr, err := e.Guard.MergeWithSnapshot(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func(snapshot merge.PullRequest) error {
 			if err := waitCtx.Err(); err != nil {
 				return err
 			}
@@ -864,13 +868,25 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 					return err
 				}
 			}
-			proceed, err := e.validateMergeReviewContract(waitCtx, task, repo)
+			proceed, err := e.validateLandingReview(waitCtx, task, repo, &snapshot, "", false)
 			if err != nil {
 				return err
 			}
 			if !proceed {
 				return errReviewContractRedirected
 			}
+			if task.ReviewedIssueDigest != "" {
+				// Issue and evidence reads may take time. Confirm the
+				// authoritative target once more before journaling the PUT.
+				currentBase, err := fetchBase(waitCtx)
+				if err != nil {
+					return fmt.Errorf("merge review evidence: refresh target base after checking the contract: %w", err)
+				}
+				if currentBase != task.ReviewedBaseSHA {
+					return &merge.BaseBranchStaleError{CurrentSHA: currentBase, ReviewedSHA: task.ReviewedBaseSHA}
+				}
+			}
+
 			// Carry the same admission into issue closure, which may continue
 			// after the merge guard releases its lock and its CI deadline.
 			admitted, endEffect, err := e.beginEffect(ctx)

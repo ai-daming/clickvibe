@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type PiOptions struct {
 	// SkillsDir optionally overrides the embedded intake protocols.
 	SkillsDir string
 	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
+	// Fetch attempts and backoffs share a ceiling of 30 seconds.
 	Timeout time.Duration
 	// FetchMinInterval throttles ordinary `git fetch` per repo and branch (default 60s).
 	FetchMinInterval time.Duration
@@ -365,8 +367,7 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 	p.fetchMu.Unlock()
 	if needFetch {
 		ref := "+refs/heads/" + branch + ":refs/heads/" + branch
-		ferr := p.git(ctx, ghConfigDir, append(gitAuthArgs(),
-			"-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)...)
+		ferr := p.fetch(ctx, ghConfigDir, bare, ref)
 		if ferr != nil {
 			return "", nil, fmt.Errorf("pi: git fetch failed; refusing stale cache: %w", ferr)
 		}
@@ -494,29 +495,96 @@ func gitAuthArgs() []string {
 func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) error {
 	gitCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git", args...)
+	stderr, err := runIntakeGit(gitCtx, ghConfigDir, args...)
+	if ctxErr := gitCtx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil {
+		return nil
+	}
+	return errors.New(gitCommandCause(stderr, err))
+}
+
+const gitFetchTimeout = 30 * time.Second
+
+func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) error {
+	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
+	defer cancel()
+	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
+	backoff := [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
+	var lastDiagnostic string
+	for attempt := 0; ; attempt++ {
+		stderr, err := runIntakeGit(ctx, ghConfigDir, args...)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
+				return fmt.Errorf("%w: %s", ctxErr, detail)
+			}
+			if lastDiagnostic != "" {
+				return fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
+			}
+			return ctxErr
+		}
+		if err == nil {
+			return nil
+		}
+		if attempt == len(backoff) || !transientGitFetchFailure(stderr, err) {
+			return errors.New(gitCommandCause(stderr, err))
+		}
+		lastDiagnostic = gitStderrDiagnostic(stderr, false)
+		timer := time.NewTimer(backoff[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if lastDiagnostic != "" {
+				return fmt.Errorf("retry backoff: %w: %s", ctx.Err(), lastDiagnostic)
+			}
+			return fmt.Errorf("retry backoff: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+var (
+	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$)|fatal: unable to access .*?: CONNECT tunnel failed, response 50[234]\r?$)`)
+	gitTransientNetwork = regexp.MustCompile(`(?mi)^fatal: unable to access .*?: (?:connection reset by peer|recv failure: connection reset by peer|temporary failure in name resolution|(?:operation|connection) timed out\b[^\r\n]*)$`)
+	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b|CONNECT tunnel failed, response (?:401|403|404|407)\b`)
+)
+
+func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
+	var exit *exec.ExitError
+	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return false
+	}
+	detail := SanitizeSecrets(stderr.String())
+	return !gitPermanentFetch.MatchString(detail) &&
+		(gitTransientHTTP.MatchString(detail) || gitTransientNetwork.MatchString(detail))
+}
+
+func runIntakeGit(ctx context.Context, ghConfigDir string, args ...string) (limitedBuffer, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = gitEnv(ghConfigDir)
 	cmd.WaitDelay = piWaitDelay
-	var stderr limitedBuffer
-	stderr.limit = 16 << 10
+	stderr := limitedBuffer{limit: 16 << 10}
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if gitCtx.Err() != nil {
-			return gitCtx.Err()
-		}
-		return errors.New(gitCommandCause(stderr, err))
-	}
-	return nil
+	err := cmd.Run()
+	return stderr, err
 }
 
 func gitCommandCause(stderr limitedBuffer, err error) string {
-	if stderr.limitExceeded {
-		return ghTruncatedDiagnostic(stderr.String())
-	}
-	if detail := ghDiagnostic(stderr.String()); detail != "" {
+	if detail := gitStderrDiagnostic(stderr, false); detail != "" {
 		return detail
 	}
 	return errKind(err)
+}
+
+func gitStderrDiagnostic(stderr limitedBuffer, interrupted bool) string {
+	detail := stderr.String()
+	if interrupted || stderr.limitExceeded {
+		// A killed subprocess or a full buffer can leave a partial credential.
+		end := strings.LastIndexByte(detail, '\n')
+		detail = detail[:end+1]
+	}
+	return ghDiagnostic(sanitizeGitDiagnostic(detail))
 }
 
 func branchExists(bare, branch string) bool {
@@ -600,6 +668,15 @@ func gitEnv(ghConfigDir string) []string {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
+	}
+	// Preserve explicitly empty proxy values.
+	for _, name := range []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+	} {
+		if v, ok := os.LookupEnv(name); ok {
+			out = append(out, name+"="+v)
+		}
 	}
 	if ghConfigDir != "" {
 		out = append(out, "GH_CONFIG_DIR="+ghConfigDir)

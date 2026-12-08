@@ -34,7 +34,10 @@ type payload struct {
 }
 
 // Apply advances one task and resolves its attention in the caller's transaction.
-func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []byte) (store.Task, error) {
+func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []byte) (store.Task, error) {
+	if action == store.ActionReviewTakeover {
+		return applyReviewTakeover(ctx, tx, id, channel, raw)
+	}
 	var input payload
 	if len(raw) != 0 {
 		if err := json.Unmarshal(raw, &input); err != nil {
@@ -76,13 +79,13 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return store.Task{}, err
 			}
-			if open.Kind == KindNeedsInput || open.Kind == KindReadyToMerge {
+			if phase := open.LeadReplyPhase(); phase != "" {
 				prior, err := tx.LatestLeadReply(id)
 				if err != nil && !errors.Is(err, store.ErrNotFound) {
 					return store.Task{}, err
 				}
 				if prior.AttentionID != nil && *prior.AttentionID == open.ID {
-					attentionKind = open.Kind
+					attentionKind = phase
 					originalPhase, originalResume = prior.Phase, prior.ResumePhase
 				}
 			}
@@ -209,7 +212,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 				if err != nil {
 					return store.Task{}, err
 				}
-				if (attention.Kind != KindNeedsInput && attention.Kind != KindReadyToMerge) || task.State == store.WaitingDeps {
+				if attention.LeadReplyPhase() == "" || task.State == store.WaitingDeps {
 					return store.Task{}, store.ErrConflict
 				}
 				previous, err := tx.LatestLeadReply(id)
@@ -222,7 +225,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 				if previous.AttentionID == nil || *previous.AttentionID != attention.ID {
 					return store.Task{}, store.ErrConflict
 				}
-				attentionKind = attention.Kind
+				attentionKind = attention.LeadReplyPhase()
 			}
 		default:
 			return store.Task{}, store.ErrConflict
@@ -242,7 +245,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if err != nil {
 			return store.Task{}, err
 		}
-		if attention.Kind != attentionKind ||
+		if (attention.Kind != attentionKind && attention.LeadReplyPhase() != attentionKind) ||
 			(bindRecoveryAttention && attention.Revision != task.Revision) ||
 			(input.AttentionID != nil && *input.AttentionID != attention.ID) ||
 			(input.Revision != nil && *input.Revision != attention.Revision) {
@@ -281,7 +284,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return store.Task{}, err
 		}
-		if attention.Kind == KindNeedsInput || attention.Kind == KindReadyToMerge {
+		if attention.LeadReplyPhase() != "" {
 			if err := tx.ResolveAttention(attention, channel, action); err != nil {
 				return store.Task{}, err
 			}
@@ -310,7 +313,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 func mailLeadReply(tx *store.Tx, taskID, kind string, reply store.LeadReply) error {
 	leadID := store.LeadActorID(taskID)
 	lead, err := tx.Actor(taskID, leadID)
-	if errors.Is(err, store.ErrNotFound) && kind == store.MailboxHumanReply {
+	if errors.Is(err, store.ErrNotFound) && (kind == store.MailboxHumanReply || kind == store.MailboxIndependentReview) {
 		// Legacy tasks can predate the Lead actor. Reserve its stable ID
 		// with the mailbox entry; the controller binds its worktree.
 		lead = store.Actor{ID: leadID, TaskID: taskID, Role: "lead", Label: "lead", State: store.ActorIdle}

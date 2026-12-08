@@ -34,23 +34,35 @@ type leadGitHubEdits struct {
 // request, never a delivery failure — nothing was journaled or written.
 var errInvalidLeadGitHubEdits = errors.New("invalid lead github edits request")
 
-// validateLeadGitHubAuthorization is the shared check used at acceptance and
-// again inside the write-binding transaction: the cited attention must be
-// the task's actual resolved human reply from a recognized channel, carry a
-// known natural reply kind, and its exact stored response text must equal
-// the task's current ReplyText, so a stale or different reply can never
-// authorize a metadata write.
-func validateLeadGitHubAuthorization(attention store.Attention, task store.Task, attentionID int64) error {
-	if attention.ID != attentionID ||
-		(attention.Kind != hitl.KindNeedsInput && attention.Kind != hitl.KindReadyToMerge) ||
+// validateLeadGitHubAuthorization checks the latest relevant attention at
+// prompt construction, outcome acceptance and write binding. A takeover can
+// also carry a structured verdict, so require the bound natural Lead reply.
+func validateLeadGitHubAuthorization(tx *store.Tx, attention store.Attention, task store.Task, attentionID int64) error {
+	rejected := fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply", errInvalidLeadGitHubEdits)
+	if attention.ID != attentionID || attention.TaskID != task.ID ||
 		attention.Status != "resolved" ||
 		(attention.ResolvedByChannel != hitl.ChannelControlAPI &&
 			attention.ResolvedByChannel != hitl.ChannelGitHubComment) ||
-		attention.Response == "" || attention.Response != task.ReplyText {
-		return fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply",
-			errInvalidLeadGitHubEdits)
+		strings.TrimSpace(attention.Response) == "" || attention.Response != task.ReplyText {
+		return rejected
 	}
-	return nil
+	switch attention.Kind {
+	case hitl.KindNeedsInput, hitl.KindReadyToMerge:
+		return nil
+	case store.AttentionReviewTakeover:
+		detail := attention.ReviewTakeover()
+		if detail == nil || detail.PRNumber <= 0 || detail.PRNumber != task.PRNumber {
+			return rejected
+		}
+		matches, err := tx.MatchesLatestLeadReply(attention)
+		if err != nil {
+			return err
+		}
+		if matches {
+			return nil
+		}
+	}
+	return rejected
 }
 
 // persistLeadGitHubEdits is the v14 journal entry point for an already
@@ -144,22 +156,32 @@ func checkImmediateGitHubReply(tx *store.Tx, task store.Task, attentionID, turnI
 			}
 		}
 		if attention.ID != attentionID || !matchesLeadReplyAttention(attention, task, reply) {
-			return fmt.Errorf("%w: the cited Attention does not match the human reply consumed by this turn", errInvalidLeadGitHubEdits)
+			return fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply or a live reply consumed by this turn", errInvalidLeadGitHubEdits)
 		}
 		if attention.Status == "open" {
 			return nil
 		}
 	}
-	return validateLeadGitHubAuthorization(attention, task, attentionID)
+	return validateLeadGitHubAuthorization(tx, attention, task, attentionID)
 }
 
 // A linked reply supplies the same scoped evidence as the v14 resolved
 // reply. The blocker itself has no authority to grant writes.
 func matchesLeadReplyAttention(attention store.Attention, task store.Task, reply store.LeadReply) bool {
-	return reply.AttentionID != nil && attention.ID == *reply.AttentionID &&
-		(attention.Kind == hitl.KindNeedsInput || attention.Kind == hitl.KindReadyToMerge) &&
-		reply.Phase == attention.Kind && reply.Message != "" && reply.Message == task.ReplyText &&
-		(reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment)
+	if reply.AttentionID == nil || attention.ID != *reply.AttentionID ||
+		strings.TrimSpace(reply.Message) == "" || reply.Message != task.ReplyText ||
+		(reply.Channel != hitl.ChannelControlAPI && reply.Channel != hitl.ChannelGitHubComment) {
+		return false
+	}
+	switch attention.Kind {
+	case hitl.KindNeedsInput, hitl.KindReadyToMerge:
+		return reply.Phase == attention.Kind
+	case store.AttentionReviewTakeover:
+		detail := attention.ReviewTakeover()
+		return reply.Phase == store.NeedsInput && detail != nil && detail.PRNumber > 0 && detail.PRNumber == task.PRNumber
+	default:
+		return false
+	}
 }
 
 func consumedMetadataReply(tx *store.Tx, taskID string, turnID int64) (store.LeadReply, error) {

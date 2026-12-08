@@ -341,6 +341,13 @@ func (e *Engine) holdReviewerCIHandoff(taskID string, cause error) {
 func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *reviewerSession,
 	ws, scratch Workspace, run store.Run,
 ) error {
+	if err := closeVerifiedReviewer(ctx, session); err != nil {
+		return err
+	}
+	return e.cleanupReviewerCIHandoffFiles(ctx, ws, scratch, run)
+}
+
+func closeVerifiedReviewer(ctx context.Context, session *reviewerSession) error {
 	if hotDetach(ctx, nil) {
 		return ErrHotDetach
 	}
@@ -348,11 +355,11 @@ func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *
 	var meta shim.Meta
 	if production {
 		if d == nil || d.transport == nil {
-			return errors.New("runner: committed Reviewer teardown has no shim transport identity")
+			return errors.New("runner: Reviewer teardown has no shim transport identity")
 		}
 		meta = d.transport.meta
 		if meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildPID <= 0 || meta.ChildStartTime == "" {
-			return fmt.Errorf("runner: committed Reviewer teardown lacks the immutable identity of shim %s", meta.ShimID)
+			return fmt.Errorf("runner: Reviewer teardown lacks the immutable identity of shim %s", meta.ShimID)
 		}
 	}
 	if !session.closed {
@@ -365,7 +372,7 @@ func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *
 			return err
 		}
 	}
-	return e.cleanupReviewerCIHandoffFiles(ctx, ws, scratch, run)
+	return nil
 }
 
 func (e *Engine) cleanupReviewerCIHandoffFiles(ctx context.Context, ws, scratch Workspace, run store.Run) error {

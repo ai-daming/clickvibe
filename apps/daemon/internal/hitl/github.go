@@ -142,6 +142,9 @@ func (p *Poller) pollActiveTask(ctx context.Context, task store.Task) (*HumanRes
 }
 
 func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (*HumanResponse, error) {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil, nil
+	}
 	task, err := p.Store.Task(ctx, attention.TaskID)
 	if err != nil {
 		return nil, err
@@ -287,6 +290,9 @@ func renderLegacyProtectedApproval(line string) string {
 }
 
 func (p *Poller) Notify(ctx context.Context, attention store.Attention, task store.Task) error {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil
+	}
 	repo, err := p.Resolve(ctx, task.Repo)
 	if err != nil {
 		return err
@@ -298,6 +304,9 @@ func (p *Poller) Notify(ctx context.Context, attention store.Attention, task sto
 }
 
 func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task) error {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil
+	}
 	var claimed bool
 	if err := p.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := matchingAttention(tx, attention)

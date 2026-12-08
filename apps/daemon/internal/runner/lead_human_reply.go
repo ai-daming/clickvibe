@@ -33,7 +33,7 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		if err != nil {
 			return err
 		}
-		if attention.ID != *reply.AttentionID || attention.Kind != reply.Phase {
+		if attention.ID != *reply.AttentionID || attention.LeadReplyPhase() != reply.Phase {
 			return store.ErrConflict
 		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
@@ -48,7 +48,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		if task.State == store.NeedsInput && task.ResumeState == "" {
 			task.ResumeState = store.Running
 		}
-		return tx.SaveTask(&task)
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		if attention.Kind == store.AttentionReviewTakeover {
+			return tx.RefreshReviewTakeoverRevision(task, attention)
+		}
+		return nil
 	}
 	if task.ResumeState != store.Reviewing && reply.Phase != store.Reviewing {
 		return nil

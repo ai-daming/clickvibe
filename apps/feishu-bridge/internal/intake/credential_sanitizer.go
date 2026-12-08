@@ -2,8 +2,20 @@ package intake
 
 import (
 	"os"
+	"regexp"
 	"strings"
 )
+
+var (
+	gitProxyUserinfo = regexp.MustCompile(`[^\s"'<>/:@]+:[^\s"'<>/@]+@`)
+	gitLocalPath     = regexp.MustCompile(`'\/[^'\r\n]*'|"\/[^"\r\n]*"|(^|[[:space:]"'(=:])/[^\s"'<>]+`)
+)
+
+func sanitizeGitDiagnostic(detail string) string {
+	detail = SanitizeSecrets(detail)
+	detail = gitProxyUserinfo.ReplaceAllString(detail, "[REDACTED]@")
+	return gitLocalPath.ReplaceAllString(detail, "${1}[PATH]")
+}
 
 // SanitizeSecrets redacts configured GitHub credential environment values
 // and common credential patterns (token-shaped strings, authorization

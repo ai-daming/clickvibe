@@ -501,3 +501,36 @@ describe('createActionIdempotencyKey', () => {
     expect(createActionIdempotencyKey()).not.toBe(createActionIdempotencyKey())
   })
 })
+
+it.each([
+  [409, 'review_stale'],
+  [403, 'review_forbidden'],
+])('surfaces a bounded review takeover HTTP %i rejection after a single cookie write', async (status, code) => {
+  const { fetchImpl, calls } = fetchOnce(
+    new Response(
+      JSON.stringify({ error: { code, message: 'Review rejected\nAuthorization: Bearer secret-token-value' } }),
+      { status },
+    ),
+  )
+  await expect(
+    postTaskAction({
+      taskId: 't/1',
+      endpoint: 'review_takeover',
+      body: '{}',
+      idempotencyKey: 'takeover-key',
+      fetchImpl,
+    }),
+  ).rejects.toEqual(
+    expect.objectContaining({
+      kind: 'server',
+      status,
+      code,
+      message: 'Review rejected Authorization: Bearer ***',
+    }),
+  )
+  expect(calls).toHaveLength(1)
+  expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1/actions/review_takeover')
+  expect(calls[0]?.init.credentials).toBe('same-origin')
+  expect(new Headers(calls[0]?.init.headers).get('Idempotency-Key')).toBe('takeover-key')
+  expect(new Headers(calls[0]?.init.headers).has('Authorization')).toBe(false)
+})

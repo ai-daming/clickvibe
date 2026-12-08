@@ -272,3 +272,10 @@ func (s *Store) DeleteExpiredWebSessions(ctx context.Context, now time.Time) (in
 	}
 	return removed, nil
 }
+
+// IsWebAdmin checks current authorization within the action transaction.
+func (tx *Tx) IsWebAdmin(id int64) (bool, error) {
+	var allowed bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM web_users WHERE id=? AND role='admin' AND disabled=0)", id).Scan(&allowed)
+	return allowed, err
+}

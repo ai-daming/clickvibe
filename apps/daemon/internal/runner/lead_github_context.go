@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -17,8 +16,16 @@ import (
 func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, repo config.Repo) string {
 	var attention store.Attention
 	var eligible bool
+	var authorizationID int64
 	var carried string
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != task.Revision {
+			return store.ErrConflict
+		}
 		scope, err := tx.LatestGitHubScopeDecision(task.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
@@ -30,6 +37,10 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 				}
 			}
 		}
+		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 		pending, err := tx.HasPendingLeadReply(task.ID)
 		if err != nil {
 			return err
@@ -39,16 +50,17 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 			if err != nil {
 				return err
 			}
-			eligible = reply.Message != "" && (reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment)
+			if attention.Status == "open" && matchesLeadReplyAttention(attention, current, reply) {
+				authorizationID = attention.ID
+			}
+			eligible = authorizationID != 0 || (attention.Kind != store.AttentionReviewTakeover &&
+				reply.Message != "" && (reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment))
 		}
-		attention, err = tx.LatestLeadGitHubAttention(task.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
+		if attention.Status == "resolved" && validateLeadGitHubAuthorization(tx, attention, current, attention.ID) == nil {
+			eligible = true
+			authorizationID = attention.ID
 		}
-		if err == nil && attention.Status == "resolved" {
-			eligible = eligible || validateLeadGitHubAuthorization(attention, *task, attention.ID) == nil
-		}
-		return err
+		return nil
 	})
 	if err != nil || (!eligible && carried == "") {
 		return ""
@@ -70,8 +82,8 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 		}
 	}
 	attentionContext := ""
-	if attention.ID > 0 && strings.TrimSpace(task.ReplyText) != "" {
-		attentionContext = fmt.Sprintf("Task attention for this human reply: %d. ", attention.ID)
+	if authorizationID > 0 {
+		attentionContext = fmt.Sprintf("Task attention for this human reply: %d. ", authorizationID)
 	}
 	return "\n\n" + attentionContext + prTitleContext + carried +
 		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, record github_authorization as an array of only its explicitly confirmed fields (issue_body, pr_title). " +

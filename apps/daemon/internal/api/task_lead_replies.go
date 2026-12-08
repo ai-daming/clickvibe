@@ -14,7 +14,7 @@ func (s *server) taskConversation(ctx context.Context, task store.Task, attentio
 	var canContinue bool
 	err := s.store.Change(ctx, func(tx *store.Tx) error {
 		if task.State == store.Queued && task.ResumeState == store.Running && task.PendingEffect == "" &&
-			attention != nil && (attention.Kind == "needs_input" || attention.Kind == "ready_to_merge") {
+			attention != nil && attention.LeadReplyPhase() != "" {
 			prior, err := tx.LatestLeadReply(task.ID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
