@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -63,6 +64,57 @@ func branchTestScope() Result {
 	return Result{Intent: IntentSupplement, ScopeRestatement: "修复登录跳转。", Reply: "仅调整登录后的行为。"}
 }
 
+func TestTargetBranchAcceptsExactShortGitRefsThroughConfirmation(t *testing.T) {
+	for _, branch := range []string{"release/2.x+hotfix", "release/维护", "release/维护。"} {
+		t.Run(branch, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			origin := initOrigin(t)
+			pushBranchContent(t, origin, branch, "exact target", true)
+			dir := t.TempDir()
+			p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+			p.githubRepo = func(string) string { return origin }
+			p.bin = filepath.Join(dir, "fakepi")
+			e.svc.opts.Agent = p
+
+			writePiResult := func(result Result, wantSnapshot string) {
+				t.Helper()
+				data, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				event := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, data)
+				fakePi(t, dir, event)
+				script := fmt.Sprintf("#!/bin/sh\n[ \"$(cat README.md)\" = %q ] || exit 1\nexec cat %q\n",
+					wantSnapshot, filepath.Join(dir, "stdout.bin"))
+				if err := os.WriteFile(p.bin, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writePiResult(branchTestScope(), "exact target")
+			submitBranchTestTurn(t, e, "m1", "/base-branch "+branch+"\n修复登录跳转", attRequester, "text")
+			e.svc.processIntake(t.Context(), e.intake)
+			deliverBranchTestScope(t, e, "m1", branch)
+			if e.gh.attempts != 0 {
+				t.Fatal("create attempted before requester confirmation")
+			}
+
+			pushBranchContent(t, origin, branch, "updated exact target", false)
+			writePiResult(completeResult("m2"), "updated exact target")
+			submitBranchTestTurn(t, e, "m2", confirmIssueText, attRequester, "text")
+			e.svc.processIntake(t.Context(), e.intake)
+			if e.gh.attempts != 1 || e.gh.createCount() != 1 {
+				t.Fatalf("confirmed target resulted in %d attempts and %d creates", e.gh.attempts, e.gh.createCount())
+			}
+			body := e.gh.created[0].Body
+			if !strings.HasPrefix(body, "Base Branch: "+branch+"\n\n") || strings.Count(body, "Base Branch:") != 1 {
+				t.Fatalf("unexpected Issue metadata: %q", body)
+			}
+		})
+	}
+}
+
 func TestTargetBranchChangeRequiresFreshDeliveredScopeAfterRestart(t *testing.T) {
 	e := newPromotionEnv(t)
 	e.svc.opts.Debounce = 0
@@ -104,7 +156,7 @@ func TestTargetBranchIgnoresUntrustedAndIncidentalMentions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitBranchTestTurn(t, e, "m3", "修复 release/2.x 文档提到的登录问题", attRequester, "text")
+	submitBranchTestTurn(t, e, "m3", "修复 release/2.x 文档提到的登录问题\n/base-branch release/from-second-line", attRequester, "text")
 	e.svc.processIntake(t.Context(), e.intake)
 	deliverBranchTestScope(t, e, "m3", "")
 	submitBranchTestTurn(t, e, "m4", confirmIssueText, attRequester, "text")
@@ -133,10 +185,12 @@ func assertBlockedBranchNotice(t *testing.T, e *promotionEnv, through, cause str
 	if err := json.Unmarshal(item.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.ToLower(payload.Text), strings.ToLower(cause)) ||
-		!strings.Contains(payload.Text, "/base-branch") ||
+	diagnostic, hasPhase := strings.CutPrefix(payload.Text, "建单目标分支校验失败（")
+	diagnostic, hasCorrection := strings.CutSuffix(diagnostic, "）。"+targetBranchCorrection)
+	if !hasPhase || !hasCorrection ||
+		!strings.Contains(strings.ToLower(diagnostic), strings.ToLower(cause)) ||
 		strings.Contains(payload.Text, "secret-branch-fixture") || strings.ContainsAny(payload.Text, "\r\n") ||
-		len(payload.Text) > 1800 {
+		utf8.RuneCountInString(diagnostic) > 241 {
 		t.Fatalf("unexpected branch failure notice: %q", payload.Text)
 	}
 	if e.gh.attempts != 0 {
@@ -171,13 +225,18 @@ func TestTargetBranchDeletedAfterScopeCannotCreateFromWarmCache(t *testing.T) {
 }
 
 func TestTargetBranchValidationFailureStopsCreation(t *testing.T) {
+	longBranch := "release/" + strings.Repeat("a", 240-len("release/"))
 	for _, tc := range []struct {
 		name, selection, fetchAction, cause string
 	}{
 		{"malformed", "/base-branch v2 extra", "", "分支"},
+		{"unicode whitespace", "/base-branch v2\u2003extra", "", "分支"},
+		{"metadata comment", "/base-branch release/v2<!--hidden-->", "", "分支"},
 		{"illegal ref", "/base-branch bad..ref", "", "branch"},
 		{"authentication", "/base-branch v2", "printf '%s\\n' 'authentication failed' 'Authorization: Bearer secret-branch-fixture' >&2; exit 1", "authentication failed"},
 		{"timeout", "/base-branch v2", "exec sleep 5", "deadline exceeded"},
+		{"long ref authentication", "/base-branch " + longBranch, "printf '%s\\n' 'authentication failed' 'Authorization: Bearer secret-branch-fixture' >&2; exit 1", "authentication failed"},
+		{"long ref timeout", "/base-branch " + longBranch, "exec sleep 5", "deadline exceeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newPromotionEnv(t)

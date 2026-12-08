@@ -289,11 +289,13 @@ type branchPreparationError struct {
 }
 
 func (e *branchPreparationError) Error() string {
-	cause := strings.TrimPrefix(e.cause.Error(), "pi: ")
+	cause := ghDiagnostic(strings.TrimPrefix(e.cause.Error(), "pi: "))
 	if e.branch == "" {
 		return "pi: target branch preparation failed: " + cause
 	}
-	return "pi: explicit branch " + strconv.Quote(ghDiagnostic(e.branch)) + " preparation failed: " + cause
+	// Keep the cause ahead of the branch when the notice bounds the message.
+	return "pi: target branch preparation failed: " + cause +
+		" (explicit branch " + strconv.Quote(ghDiagnostic(e.branch)) + ")"
 }
 
 func (e *branchPreparationError) Unwrap() error { return e.cause }
