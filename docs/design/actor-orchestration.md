@@ -265,6 +265,28 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
 
 ## 6. `cv-worker` CLI 契约（5 个正交原语）
 
+### 人工输入与 Worker 派单
+
+Lead mailbox 按 SQLite 消息 ID 记录 `human_reply` 和 `steer`。待收取的人工输入阻止新的
+Worker 指令。早于最近一条人工输入的待派单指令会持久化为 `dropped`。Lead 收取消息时
+`DeliverLeadTurnInputs` 记录该回合的有序输入，`acceptLeadDecision` 持久化交付或审查判定。
+收取消息、提交普通答复和恢复控制器都不会重新激活旧派单。Lead 可在 Worker 状态中看到
+被取代的工作，并根据当前上下文重新执行 `cv-worker send` 或 `spawn`。这一过程沿用既有的
+人工消息，无需再创建人工待办。
+
+`spawn` 在准备 worktree 前快照人工输入 ID，准备完成后在创建 Worker 和回合的事务中复核，
+并持久化初始任务。恢复空闲 Worker 或启动 interrupt 的替换回合时，创建回合的事务同样检查
+消息顺序。interrupt 的既有中止可先完成，替换提示仍需通过派单检查。
+
+派单的线性化点是发送提示前的 SQLite 提交。事务复核任务、阶段排空和人工输入顺序，并将本批
+Worker mailbox 从 `pending` 原子移出。该检查位于驱动启动和 Pi 并发槽位等待之后，也用于运行中
+的 steer。已提交派单的提示可在更新的人工消息到达后收到驱动确认，确认只将已派单行标记为
+`delivered`。如果驱动明确拒绝且未收到提示，原消息 ID 可恢复为 `pending`，下次依然按该 ID
+检查。结果不明的发送保留 `dropped`，恢复过程中无需重发。新格式的 Worker `pending` 行一定
+尚未派单。旧格式无法证明未派单的行保持保守处理。现有 Shim 回合锚点和 Lead 未确认消息的
+恢复检查继续适用。运行中的 Worker 仍由既有 `abort` 和 `close` 控制，已执行的 GitHub 写入
+仍由各自的读取核对日志处理。
+
 通过私有目录 IPC（沿用并升级 `apps/daemon/internal/worker/mailbox.go` 的 Task 级 endpoint，不再随单次 Lead 退出销毁）与 Daemon 通信。
 
 ### 6.1 命令全集

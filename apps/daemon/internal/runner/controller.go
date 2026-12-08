@@ -406,15 +406,21 @@ func (c *TaskController) initialize() error {
 					return c.initFailure(fmt.Errorf("adopted actor %s is running without an active persisted turn", actor.ID))
 				}
 				if c.config.CheckPendingDelivery {
-					// Unclean replay: an active actor with undelivered mailbox
-					// input means the previous daemon crashed before settling
-					// delivery; refuse before adopting or redelivering anything.
+					// Current Worker pending rows are durably unissued.
+					// Lead and legacy rows can still reflect a crash before
+					// acknowledgement, so refuse to adopt those sessions.
 					messages, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, actor.ID)
 					if err != nil {
 						return c.initFailure(err)
 					}
-					if len(messages) > 0 {
-						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, len(messages)))
+					uncertain := 0
+					for _, msg := range messages {
+						if actor.Role != "worker" || msg.Kind != store.MailboxWorkerCommand {
+							uncertain++
+						}
+					}
+					if uncertain > 0 {
+						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, uncertain))
 					}
 				}
 				log, err := runlog.ResumeActorLog(c.config.LogRoot, c.task, actor, rt.latest)
@@ -542,8 +548,9 @@ func (c *TaskController) dispatch() error {
 			}
 		}
 		if err := c.deliver(rt, pending, initial, nil); err != nil {
-			if errors.Is(err, errUndeliveredLeadInput) {
-				// Keep admitted Worker mail queued while the Lead catches up.
+			if errors.Is(err, errUndeliveredLeadInput) || errors.Is(err, errWorkerDispatchSuperseded) {
+				// Recheck mail that raced admission. Superseded rows are dropped
+				// at the next scan, while current rows wait for Lead receipt.
 				rt.mailDirty = true
 				continue
 			}
@@ -565,7 +572,7 @@ func (c *TaskController) markMailDirty() {
 	}
 }
 
-func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *string, create, recap bool) error {
+func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *string, create, recap bool, worker *workerTurnDispatch) error {
 	if err := c.ctx.Err(); err != nil {
 		// No new turn is accepted once the controller context is cancelled;
 		// during a hot detach the running processes stay owned by the shim.
@@ -603,15 +610,33 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		if settings.Draining && settings.DrainMode == store.DrainStage {
 			return errStageDrain
 		}
-		if rt.actor.Role == "worker" {
-			if err := checkWorkerAdmission(tx, task); err != nil {
-				return fmt.Errorf("Worker turn admission: %w", err)
+		if worker != nil {
+			firstID := worker.spawnAfter + 1
+			if !create {
+				firstID = worker.ids[0]
+			}
+			if _, err := checkWorkerDispatch(tx, task.ID, firstID); err != nil {
+				return workerDispatchError{phase: "Worker turn admission", cause: err}
+			}
+			if task.State != store.Running && task.State != store.NeedsInput {
+				return store.ErrConflict
 			}
 		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {
 				return err
 			}
+			payload, err := json.Marshal(map[string]string{"message": *prompt})
+			if err != nil {
+				return err
+			}
+			msg, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID: task.ID, ToActorID: rt.actor.ID, FromActorID: c.leadID, Kind: store.MailboxWorkerCommand, Payload: payload,
+			})
+			if err != nil {
+				return err
+			}
+			worker.ids = []int64{msg.ID}
 		}
 		if resetSession {
 			// Fresh Lead control round: drop the previous backend session
@@ -671,6 +696,9 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 	interrupt, ciWake, queueWake := false, false, false
 	trigger := "steer"
 	for _, msg := range messages {
+		if msg.Kind == store.MailboxWorkerCommand {
+			msg.Kind = store.MailboxSteer
+		}
 		inputs = append(inputs, mailboxInput{ID: msg.ID, Kind: msg.Kind, Payload: msg.Payload})
 		ids = append(ids, msg.ID)
 		interrupt = interrupt || msg.Interrupt

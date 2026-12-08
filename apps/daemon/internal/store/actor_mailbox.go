@@ -24,6 +24,11 @@ const (
 	// Lead. Unlike the plain pending-mailbox kinds it carries the originating
 	// phase so the Lead can route the reply to the right worker turn.
 	MailboxHumanReply = "human_reply"
+	// MailboxSteer carries human steering to Lead or Lead steering to a Worker.
+	MailboxSteer = "steer"
+	// MailboxWorkerCommand has a durable issue step. Worker steering rows
+	// written before that protocol used MailboxSteer.
+	MailboxWorkerCommand = "worker_command"
 )
 
 // LeadReply is the typed payload of a MailboxHumanReply message. Phase records
@@ -95,6 +100,15 @@ func (tx *Tx) HasPendingLeadReply(taskID string) (bool, error) {
 		WHERE task_id=? AND to_actor_id=? AND kind=? AND status='pending'`,
 		taskID, LeadActorID(taskID), MailboxHumanReply).Scan(&count)
 	return count > 0, err
+}
+
+// WorkerInputBoundary returns the newest human input to Lead across all
+// dispositions and whether any such input still awaits receipt.
+func (tx *Tx) WorkerInputBoundary(taskID string) (latestID int64, pending bool, err error) {
+	err = tx.QueryRow(`SELECT COALESCE(MAX(id),0), COALESCE(MAX(status='pending'),0)
+		FROM actor_mailbox WHERE task_id=? AND to_actor_id=? AND kind IN (?,?)`,
+		taskID, LeadActorID(taskID), MailboxHumanReply, MailboxSteer).Scan(&latestID, &pending)
+	return latestID, pending, err
 }
 
 // MatchesLatestLeadReply verifies the exact natural reply associated with an
@@ -263,4 +277,49 @@ func (s *Store) DropActorMessages(ctx context.Context, taskID, actorID string) e
 func (tx *Tx) DropActorMessages(taskID, actorID string) error {
 	_, err := tx.Exec("UPDATE actor_mailbox SET status='dropped' WHERE task_id=? AND to_actor_id=? AND status='pending'", taskID, actorID)
 	return err
+}
+
+// DropWorkerMessages removes exactly these pending messages from automatic
+// dispatch. The caller either supersedes them or reserves them before sending.
+func (tx *Tx) DropWorkerMessages(taskID, actorID string, ids []int64) error {
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE actor_mailbox SET status='dropped'
+			WHERE task_id=? AND to_actor_id=? AND id=? AND status='pending'`, taskID, actorID, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SettleIssuedWorkerMessages resolves dropped messages after their outbound
+// send. delivered=true acknowledges delivery: dropped becomes delivered and
+// stamped with a delivery time. delivered=false rewinds dropped back to
+// pending so the mailbox replays the message — only valid when the caller can
+// prove the send never reached the session; anything less certain must stay
+// dropped for explicit reconciliation. Every restore signals the task so
+// watchers rescan the re-pended messages.
+func (tx *Tx) SettleIssuedWorkerMessages(taskID, actorID string, ids []int64, delivered bool) error {
+	now := ns(time.Now().UTC())
+	status := "delivered"
+	if !delivered {
+		status, now = "pending", 0
+	}
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE actor_mailbox SET status=?,delivered_at=?
+			WHERE task_id=? AND to_actor_id=? AND id=? AND status='dropped'`, status, now, taskID, actorID, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+	}
+	if !delivered && len(ids) != 0 {
+		tx.signalTask(taskID)
+	}
+	return nil
 }
