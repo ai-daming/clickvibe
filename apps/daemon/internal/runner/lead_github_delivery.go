@@ -249,7 +249,7 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if err != nil {
 			return err
 		}
-		if err := validateLeadGitHubAuthorization(attention, current, bound.AttentionID); err != nil {
+		if err := validateLeadGitHubAuthorization(tx, attention, current, bound.AttentionID); err != nil {
 			return err
 		}
 		current.PendingEffect, current.ReconcileAction = effect.Record(), ""

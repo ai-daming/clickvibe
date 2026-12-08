@@ -94,6 +94,20 @@ func (tx *Tx) HasPendingLeadReply(taskID string) (bool, error) {
 	return count > 0, err
 }
 
+// MatchesLatestLeadReply verifies the exact natural reply associated with an
+// attention. A later mailbox-only reply supersedes it even with identical text.
+func (tx *Tx) MatchesLatestLeadReply(attention Attention) (bool, error) {
+	var matches bool
+	err := tx.QueryRow(`SELECT COALESCE((
+		SELECT status IN ('pending','delivered')
+			AND json_extract(payload_json,'$.attention_id')=?
+			AND json_extract(payload_json,'$.message')=?
+		FROM actor_mailbox WHERE task_id=? AND to_actor_id=? AND kind=?
+		ORDER BY id DESC LIMIT 1
+	),0)`, attention.ID, attention.Response, attention.TaskID, LeadActorID(attention.TaskID), MailboxHumanReply).Scan(&matches)
+	return matches, err
+}
+
 // RoutePendingLeadReply promotes a Reviewing task whose Lead has an undelivered
 // human reply: the task moves back to Running with Reviewing as the resume
 // phase so the Lead turn runs and routes the reply. The caller must save the

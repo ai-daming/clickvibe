@@ -69,12 +69,16 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
 		// Issue contract gate (#350): the frozen reviewed outcome only
 		// fast-paths when the live issue still matches the recorded contract.
+		if repo.MergePolicy == "manual" {
+			proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, &pr)
+			if err != nil || !proceed {
+				return err
+			}
+			return e.finishApprovedReview(ctx, task, repo, ws, pr)
+		}
 		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
 		if err != nil || !proceed {
 			return err
-		}
-		if repo.MergePolicy == "manual" {
-			return e.finishApprovedReview(ctx, task, repo, ws, pr)
 		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
@@ -97,6 +101,21 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if err != nil {
 		return err
 	}
+	// A natural reply can send work to Lead, but the same frozen
+	// candidate still belongs to the authorized takeover.
+	issueDigest := issueReviewDigest(issue.Body)
+	requirements := redactReviewRequirements(review.Requirements(issue.Body))
+	binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen,
+		BaseBranch: repo.BaseBranch, IssueDigest: issueDigest}
+	previous, err := e.Store.PreviousReviewTakeover(ctx, task.ID, binding)
+	if err != nil {
+		return err
+	}
+	if previous != nil {
+		previous.Requirements = review.EvaluateRequirements(requirements, head, pr.HeadSHA, pr.SuccessfulJobs(), nil)
+		return e.restoreReviewerTakeover(ctx, task, *previous)
+	}
+
 	if repo.GitMergeQueue != nil {
 		// The frozen review baseline is the pinned merge-base, not the
 		// platform-reported PR base.
@@ -128,17 +147,24 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
-	// The Issue contract digest freezes the exact issue body the reviewer
-	// saw, so a stale acceptance cannot approve a changed contract (#350).
-	issueDigest := issueReviewDigest(issue.Body)
+	prompt := queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen)
+	hasManual := slices.ContainsFunc(requirements, func(r review.Requirement) bool { return r.Kind == review.Manual })
+	if hasManual {
+		prompt += "\n\nFor each manual verification requirement, provide a `manual_evidence` entry in the verdict with name, candidate_sha, the actual executed command, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Match a declared Manual command exactly."
+	}
+	for _, requirement := range requirements {
+		if requirement.CommandFromEvidence {
+			prompt += fmt.Sprintf("\nUse name %q for the free-text Verification. Provide one record covering the free-text instructions, and keep its measured output at the evidence URL. Only report commands actually executed on the frozen candidate.", requirement.Name)
+		}
+	}
 	if e.Detached != nil {
 		// The detached path owns the scratch checkout until the post-review
 		// gates completed and the outcome is durable.
 		return e.reviewDetachedBound(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
-			record, queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen), issueDigest)
+			record, prompt, issueDigest,
+			review.EvaluateRequirements(requirements, head, pr.HeadSHA, pr.SuccessfulJobs(), nil)...)
 	}
-	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record,
-		queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
+	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record, prompt)
 	if err != nil || task.State != store.Reviewing {
 		return err
 	}
@@ -198,6 +224,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 			}
 		}
 	}
+	var requirements []review.Requirement
 	if issueDigest != "" {
 		// Issue contract gate (#350): before any verdict application, re-read
 		// only the base issue fields and compare the frozen digest. A changed
@@ -214,6 +241,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if issueReviewDigest(live.Body) != issueDigest {
 			return nil
 		}
+		requirements = review.Requirements(live.Body)
 	}
 	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
@@ -230,7 +258,11 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if prDigest(checked.Title, checked.Body) != digest {
 			return fmt.Errorf("PR title or body changed while verifying required checks")
 		}
+		latest = checked
 	}
+	requirements = redactReviewRequirements(requirements)
+	verification := review.EvaluateRequirements(requirements, head, latest.HeadSHA, latest.SuccessfulJobs(), verdict.ManualEvidence)
+	evidenceMissing := verdict.Decision == review.Approve && !review.RequirementsComplete(verification)
 
 	// Count only persisted verdicts. Baseline drift returns before this point.
 	designTrip := isDesignTrip(verdict)
@@ -242,7 +274,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if verdict.Decision != review.Wait {
 			t.ReviewRounds++
 		}
-		if verdict.Decision == review.Approve {
+		if verdict.Decision == review.Approve && !evidenceMissing {
 			t.ReviewedSHA = head
 		}
 		if designTrip {
@@ -253,6 +285,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	}
 	round := task.ReviewRounds + 1
 	var state, kind, prompt, resume string
+	var pause error
 	// A Markdown blank line with a space distinguishes synthesized prompts
 	// from the legacy exact match, which can reinsert raw verdict fields.
 	const reviewPauseSeparator = "\n \n"
@@ -260,6 +293,12 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	case verdict.Decision == review.Wait:
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
 			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
+	case evidenceMissing:
+		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reviewVerificationPrompt, store.Reviewing
+		pause = reviewVerificationPause{store.ReviewVerification{
+			ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen, BaseBranch: repo.BaseBranch, IssueDigest: issueDigest},
+			Requirements:  verification,
+		}}
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:
@@ -284,7 +323,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		}
 		return audit.EnqueueReviewTx(ctx, tx, *current, runID[0], round, current.PRNumber, head, *verdict)
 	}
-	err = e.commitTaskTx(ctx, task, state, kind, prompt, nil, func(t *store.Task) {
+	err = e.commitTaskTx(ctx, task, state, kind, prompt, pause, func(t *store.Task) {
 		applyVerdict(t)
 		if resume != "" {
 			t.ResumeState = resume
@@ -1026,7 +1065,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 		// Persisting that verdict required green CI for its frozen candidate.
 		// Re-check the issue contract gate (#350) before releasing the merge
 		// attention: the live issue may have drifted while approval waited.
-		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
 		if err != nil || !proceed {
 			return err
 		}

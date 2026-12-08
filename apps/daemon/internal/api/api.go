@@ -18,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
 )
 
 // ErrInvalid signals malformed client input; it maps to HTTP 400.
@@ -46,14 +47,15 @@ type Options struct {
 	ActiveRunners   func(context.Context) (int, error)
 	RequestShutdown func()
 
-	Backends    func() map[string]bool
-	Repos       func(context.Context) ([]config.Repo, error)
-	Repo        func(context.Context, string) (config.Repo, string, error)
-	UpdateRepo  func(context.Context, *store.Tx, string, string, []byte) (config.Repo, string, error)
-	RequestScan func(repo string)
-	CreateIssue func(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
-	ApplyAction func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
-	Stats       func(context.Context, time.Duration) (any, error)
+	Backends            func() map[string]bool
+	Repos               func(context.Context) ([]config.Repo, error)
+	Repo                func(context.Context, string) (config.Repo, string, error)
+	UpdateRepo          func(context.Context, *store.Tx, string, string, []byte) (config.Repo, string, error)
+	RequestScan         func(repo string)
+	CreateIssue         func(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
+	CheckReviewTakeover func(context.Context, store.Task, store.ReviewBinding) (store.ReviewObservation, error)
+	ApplyAction         func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
+	Stats               func(context.Context, time.Duration) (any, error)
 }
 
 type server struct {
@@ -151,7 +153,14 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeControlAuthError(w, err)
 			return
 		}
-		next(w, r)
+		// Only an authenticated active admin cookie session — past CSRF
+		// validation and renewal — carries the verified admin identity.
+		// Bearer-token callers returned above and never receive it.
+		if session.data.User.Role != "admin" {
+			next(w, r)
+			return
+		}
+		next(w, r.WithContext(webauth.WithVerifiedAdmin(r.Context(), session.data.User.ID)))
 	}
 }
 
@@ -187,6 +196,12 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, errIdempotencyMismatch):
 		writeError(w, http.StatusConflict, "idempotency_key_conflict", "key was already used for a different request")
+	case errors.Is(err, store.ErrReviewForbidden):
+		writeError(w, http.StatusForbidden, "review_forbidden", store.ErrReviewForbidden.Error())
+	case errors.Is(err, store.ErrReviewStale):
+		writeError(w, http.StatusConflict, "review_stale", "Refresh task details and verify the live PR, target base and Issue before resubmitting.")
+	case errors.Is(err, store.ErrReviewPayload):
+		writeError(w, http.StatusBadRequest, "invalid_review", "Provide the current attention ID, revision, candidate binding and a supported verdict.")
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):

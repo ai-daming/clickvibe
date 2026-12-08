@@ -255,6 +255,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
+	runtime.CheckReviewTakeover = engine.CheckReviewTakeover
 	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
 	engine.DrainMode = runtime.DrainMode
 
@@ -430,7 +431,8 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		Wake: runtime.RequestWake, ActiveRunners: runtime.ActiveRunners,
 		RequestShutdown: requestShutdown,
 		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
-		CreateIssue: client.CreateIssue,
+		CreateIssue:         client.CreateIssue,
+		CheckReviewTakeover: runtime.CheckReviewTakeover,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)
 			if errors.Is(err, service.ErrInvalidConfig) {
