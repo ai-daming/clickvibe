@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -695,6 +698,151 @@ func (a *sameCardRetryAgent) Intake(_ context.Context, req Request) (Result, err
 	}
 	time.Sleep(21 * time.Second)
 	return Result{}, errors.New("analysis unavailable")
+}
+
+func TestIntakeRetryFinalEnqueueSQLiteRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		db, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		in := store.Intake{
+			ID: "in_244", Bot: "main-bot", ChatID: "oc_chat", RootMessageID: "om_root",
+			Repo: "1b-coach/mr-1b", RequesterOpenID: "ou_req", State: StateCollecting,
+		}
+		// These keys also exercise real PATCH targets and receipts in app's
+		// TestIntakeSameCardRetryDelivery.
+		const through = "om_user"
+		const anchor = "notice:intake:in_244:card:om_user"
+		const first = "notice:intake:in_244:analysis-retry:om_user"
+		const heartbeat = anchor + "/update/attempt/2/0"
+		const final = first + "/attempt/2"
+		const target = "om_intake_card"
+		if _, err := db.CreateIntake(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.AddMessage(ctx, store.Message{
+			IntakeID: in.ID, MessageID: through, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+			Text: "调整登录按钮", CreatedAt: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		agent := &sameCardRetryAgent{}
+		svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: &fakeGH{}})
+		svc.opts.Debounce = 0
+		if err := svc.enqueueIntakeCard(ctx, &in, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.enqueueIntakeCard(ctx, &in, first, "第一轮分析未完成。", store.IntakeCard{Anchor: anchor, Finished: true}); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{anchor, first} {
+			if err := db.CompleteOutbox(ctx, key, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		execSQL := func(sql string) {
+			t.Helper()
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				_, err := tx.Exec(sql)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const triggerSecret = "sqlite-fake-credential"
+		execSQL("CREATE TRIGGER reject_round_two_final BEFORE INSERT ON outbox WHEN NEW.key='" +
+			final + "' BEGIN SELECT RAISE(ABORT, 'round two final insert failed\r\nAuthorization: Bearer " +
+			triggerSecret + "\n" + strings.Repeat("driver detail ", 100) + "'); END")
+
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
+		svc.processIntake(ctx, in)
+		if agent.runs != 1 {
+			t.Fatalf("model calls after injected failure = %d, want 1", agent.runs)
+		}
+		checkCard := func(key string, finished bool, timing string) {
+			t.Helper()
+			row, err := db.OutboxItem(ctx, key)
+			var p store.OutboundPayload
+			if err != nil || row.Status != store.OutboxPending || row.RootMessageID != in.RootMessageID ||
+				json.Unmarshal(row.Payload, &p) != nil || p.ReplyTo != in.RootMessageID ||
+				p.IntakeCard == nil || p.IntakeCard.Anchor != anchor || p.IntakeCard.Finished != finished ||
+				!slices.Contains(p.IntakeCard.Timeline, "第 2 轮分析") || !slices.Contains(p.IntakeCard.Timeline, timing) {
+				t.Fatalf("stored card %s = %s %s, err=%v", key, row.Status, row.Payload, err)
+			}
+		}
+		checkCard(heartbeat, false, "已用时 20 秒")
+		if _, err := db.OutboxItem(ctx, final); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("terminal row after rejected INSERT: %v", err)
+		}
+		checkUnhandled := func() {
+			t.Helper()
+			current, err := db.IntakeByID(ctx, in.ID)
+			if err != nil || current == nil || current.State != StateCollecting {
+				t.Fatalf("intake = %+v, err=%v, want collecting", current, err)
+			}
+			rows, err := db.Messages(ctx, in.ID)
+			batch := unhandledUserRows(rows)
+			if err != nil || len(batch) != 1 || batch[0].MessageID != through {
+				t.Fatalf("unhandled batch = %+v, err=%v", batch, err)
+			}
+		}
+		checkUnhandled()
+		remaining := time.Until(svc.failureBackoff[in.ID])
+		if remaining != backoffStep {
+			t.Fatalf("backoff remaining = %v, want %v", remaining, backoffStep)
+		}
+		var enqueueLogs int
+		for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+			var entry struct{ Msg, Phase, Error string }
+			if err := json.Unmarshal(line, &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Msg != "could not enqueue intake analysis feedback" {
+				continue
+			}
+			enqueueLogs++
+			if entry.Phase != "intake:analysis" || !strings.Contains(entry.Error, "round two final insert failed") ||
+				!strings.Contains(entry.Error, "[REDACTED]") || strings.Contains(entry.Error, triggerSecret) ||
+				strings.ContainsAny(entry.Error, "\r\n") || utf8.RuneCountInString(entry.Error) > 241 {
+				t.Fatal("unsafe or missing terminal INSERT diagnostic")
+			}
+		}
+		if enqueueLogs != 1 {
+			t.Fatalf("terminal enqueue diagnostic count = %d, want 1", enqueueLogs)
+		}
+
+		execSQL("DROP TRIGGER reject_round_two_final")
+		time.Sleep(remaining)
+		svc.processIntake(ctx, in)
+		if agent.runs != 2 {
+			t.Fatalf("model calls after storage recovery and backoff expiry = %d, want 2", agent.runs)
+		}
+		checkUnhandled()
+		checkCard(final, true, "已用时 21 秒")
+		if _, err := db.OutboxItem(ctx, anchor+"/recovery-close"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("retry staged a recovery closure: %v", err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var count int
+			if err := tx.QueryRow(`SELECT count(*) FROM outbox WHERE key != ?
+				AND json_extract(payload, '$.intake_card.anchor') = ?
+				AND json_extract(payload, '$.intake_card.finished') = 1`, first, anchor).Scan(&count); err != nil {
+				return err
+			}
+			if count != 1 {
+				t.Errorf("new Finished rows on the original anchor = %d, want 1", count)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func setRetryTestReceipt(t *testing.T, ctx context.Context, fs *fakeStore, key string, status, receipt string) {

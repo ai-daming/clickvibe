@@ -191,14 +191,21 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	last := batch[len(batch)-1]
 	s.closeIntakeCards(ctx, in.ID, last.MessageID, "本轮分析已结束，点点会按最新消息继续处理。")
+	round := 1
+	var analysisFinalErr error
 	defer func() {
 		settleCtx, cancel := settleContext(ctx)
 		defer cancel()
 		text := "本轮分析已结束。"
+		keepThrough := ""
 		if ctx.Err() != nil {
 			text = "本轮分析已中断。"
+		} else if round > 1 && analysisFinalErr != nil {
+			// A failed local enqueue leaves the reopened card eligible for
+			// the same round after backoff. New batches still close it.
+			keepThrough = last.MessageID
 		}
-		s.closeIntakeCards(settleCtx, in.ID, "", text)
+		s.closeIntakeCards(settleCtx, in.ID, keepThrough, text)
 	}()
 	if s.replaySummaryFailure(ctx, &in, rows, batch) {
 		return
@@ -232,7 +239,6 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		return
 	}
 
-	round := 1
 	if markerIdx < 0 {
 		round, err = s.intakeAnalysisRound(ctx, in, last.MessageID)
 		if err != nil {
@@ -403,7 +409,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			if scopeConfirmation(last.Text) {
 				guide = "请需求提出人原样重发刚才的确认消息。"
 			}
-			s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
+			analysisFinalErr = s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
 				fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase, round, retryTimeline)
 			return
 		}
@@ -417,7 +423,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			return
 		}
 		if !pendingPreflight {
-			s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
+			analysisFinalErr = s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
 				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause), "", round, retryTimeline)
 			return
 		}
@@ -1455,14 +1461,16 @@ func (s *Service) recordAnalysisFailure(ctx context.Context, in *store.Intake, t
 	s.recordAnalysisRoundFailure(ctx, in, through, text, phase, 1, nil)
 }
 
-func (s *Service) recordAnalysisRoundFailure(ctx context.Context, in *store.Intake, through, text, phase string, round int, timeline []string) {
-	if err := s.enqueueIntakeCard(ctx, in, intakeAnalysisRoundKey(in.ID, through, round), text, store.IntakeCard{
+func (s *Service) recordAnalysisRoundFailure(ctx context.Context, in *store.Intake, through, text, phase string, round int, timeline []string) error {
+	err := s.enqueueIntakeCard(ctx, in, intakeAnalysisRoundKey(in.ID, through, round), text, store.IntakeCard{
 		Anchor: intakeCardKey(in.ID, through), Finished: true, Phase: phase, Timeline: timeline,
-	}); err != nil && ctx.Err() == nil {
+	})
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "phase", "intake:analysis",
 			"error", ghDiagnostic(err.Error()))
 	}
 	s.deferFailure(in.ID)
+	return err
 }
 
 // Delivery feedback uses separate text keys so a pending turn can receive
