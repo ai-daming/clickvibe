@@ -730,7 +730,7 @@ func TestIntakeRetryFinalEnqueueSQLiteRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		agent := &sameCardRetryAgent{}
-		svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: &fakeGH{}})
+		svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: &fakeGH{}, DefaultBranch: fixtureDefaultBranch})
 		svc.opts.Debounce = 0
 		if err := svc.enqueueIntakeCard(ctx, &in, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
 			t.Fatal(err)
@@ -1117,7 +1117,7 @@ func TestIntakeRetryBatchExitSQLite(t *testing.T) {
 						return db.TransitionIntake(ctx, in.ID, StateCollecting, StateCancelled)
 					}
 				}
-				svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: gh})
+				svc := New(Options{backend: storeAdapter{db}, Agent: agent, GitHub: gh, DefaultBranch: fixtureDefaultBranch})
 				svc.opts.Debounce = 0
 				for key, card := range map[string]store.IntakeCard{
 					anchor: {Anchor: anchor, Phase: "intake"},
