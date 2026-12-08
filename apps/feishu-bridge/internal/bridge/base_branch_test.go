@@ -13,11 +13,7 @@ import (
 
 func TestTaskBranchDelivery(t *testing.T) {
 	route := testRoute("compact")
-	route.BaseBranch = "dev"
-	canonical := route
-	canonical.ChatID = "oc_other"
-	canonical.BaseBranch = "release/2.x"
-	svc, st := newTestService(t, canonical, route)
+	svc, st := newTestService(t, route)
 	seedBinding(t, st, testIssue, testRequester, stateQueued)
 	client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		t.Fatalf("execution queried %s %s", r.Method, r.URL.Path)
@@ -26,6 +22,7 @@ func TestTaskBranchDelivery(t *testing.T) {
 	svc.Owners[strings.ToLower(route.Repo)] = client
 	node := &nodeState{client: client, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
 	task := revTask(4, stateRunning)
+	task.DefaultBaseBranch = "dev"
 	task.BaseBranch = "release/2.x"
 	if err := svc.processSnapshotTask(t.Context(), node, &task); err != nil {
 		t.Fatal(err)
@@ -44,7 +41,7 @@ func TestTaskBranchDelivery(t *testing.T) {
 	}
 	task.Revision++
 	task.EffectiveBaseBranch = "release/3.x"
-	sendRunFrame(t, svc, node, "12", "task.updated", task)
+	sendRunFrame(t, svc, node, "12", "task.updated", map[string]any{"task": task})
 	_, latest := latestExecutionCard(t, st, executionCardKey(testIssue))
 	rendered, _ := json.Marshal(latest.IntakeCard)
 	if strings.Contains(string(rendered), "release/2.x") || !strings.Contains(string(rendered), "release/3.x") {
@@ -68,7 +65,6 @@ func TestTaskBranchApprovalWire(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := approverRouteConfig()
-			route.BaseBranch = "main"
 			if !tc.approver {
 				route.MergeApprovers = nil
 			}
@@ -76,6 +72,7 @@ func TestTaskBranchApprovalWire(t *testing.T) {
 			detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
 			detail.PRURL = prLink
 			detail.ReviewReport = "审查摘要\n\n## 技术证据附录\n验证记录"
+			detail.DefaultBaseBranch = "main"
 			detail.EffectiveBaseBranch = daemonclient.TaskBranch(tc.branch)
 			attention := testAttention(kindReadyToMerge, 12, 2)
 			attention.ExternalRefs = map[string]string{"protected_branch": tc.protected}
@@ -120,6 +117,7 @@ func TestTaskBranchColdStart(t *testing.T) {
 	seedBinding(t, st, testIssue, testRequester, stateRunning)
 	daemon := newMockDaemon()
 	task := revTask(7, stateRunning)
+	task.DefaultBaseBranch = "main"
 	task.EffectiveBaseBranch = "release/2.x"
 	daemon.setTask(task, nil)
 	reads := 0
@@ -160,6 +158,7 @@ func TestTaskBranchApprovalFromSnapshotAndAttentionEvent(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			task.DefaultBaseBranch = "main"
 			task.EffectiveBaseBranch = "release/2.x"
 			attention := testAttention(kindReadyToMerge, 12, task.Revision)
 			attention.ExternalRefs = map[string]string{"protected_branch": "release/2.x"}
@@ -185,6 +184,37 @@ func TestTaskBranchApprovalFromSnapshotAndAttentionEvent(t *testing.T) {
 			if item.Root == bound || !strings.Contains(payload.Text, "release/2.x") ||
 				!strings.Contains(payload.Text, "受保护分支") || strings.Contains(payload.Text, "old-target") {
 				t.Fatalf("incorrect approval delivery, root=%t, text=%q", item.Root, payload.Text)
+			}
+		})
+	}
+}
+
+func TestTaskBranchHighlightRequiresValidWireBranches(t *testing.T) {
+	svc := &Service{}
+	for _, tc := range []struct {
+		name, wire, want string
+	}{
+		{"legacy", `{"base_branch":"dev"}`, ""},
+		{"malformed default", `{"base_branch":"release","default_base_branch":[]}`, ""},
+		{"invalid default", `{"base_branch":"release","default_base_branch":"bad..ref"}`, ""},
+		{"legacy shorthand default", `{"base_branch":"release","default_base_branch":"@"}`, ""},
+		{"legacy full ref default", `{"base_branch":"release","default_base_branch":"ReFs/heads/dev"}`, ""},
+		{"legacy format character in default", `{"base_branch":"release","default_base_branch":"dev\u200d"}`, ""},
+		{"missing target", `{"default_base_branch":"dev"}`, ""},
+		{"malformed binding", `{"base_branch":"release","effective_base_branch":17,"default_base_branch":"dev"}`, ""},
+		{"invalid bound target", `{"base_branch":"release","effective_base_branch":"bad..ref","default_base_branch":"dev"}`, ""},
+		{"unbound on default", `{"base_branch":"dev","default_base_branch":"dev"}`, ""},
+		{"unbound off default", `{"base_branch":"release","default_base_branch":"dev"}`, "🎯 声明的非默认目标分支（待验证）：release"},
+		{"bound on default", `{"base_branch":"release","effective_base_branch":"dev","default_base_branch":"dev"}`, ""},
+		{"bound off default", `{"base_branch":"dev","effective_base_branch":"release","default_base_branch":"dev"}`, "🎯 非默认目标分支：release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var task daemonclient.Task
+			if err := json.Unmarshal([]byte(tc.wire), &task); err != nil {
+				t.Fatal(err)
+			}
+			if got := svc.taskBranchHighlight(task); got != tc.want {
+				t.Fatalf("highlight = %q, want %q", got, tc.want)
 			}
 		})
 	}

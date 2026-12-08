@@ -33,12 +33,31 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		s.mapError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks, "stream_cursor": strconv.FormatInt(latest, 10)})
+	ctx := r.Context()
+	branches := make(map[string]string)
+	snapshots := make([]taskSnapshot, 0, len(tasks))
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		snapshots = append(snapshots, taskSnapshot{
+			Task: task, DefaultBaseBranch: s.taskDefaultBaseBranch(ctx, task.Repo, branches),
+		})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": snapshots, "stream_cursor": strconv.FormatInt(latest, 10)})
+}
+
+type taskSnapshot struct {
+	store.Task
+	DefaultBaseBranch string `json:"default_base_branch"`
 }
 
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
-	store.Task
+	taskSnapshot
 	Runs          []store.Run        `json:"runs"`
 	RunTree       []store.RunNode    `json:"run_tree"`
 	Attention     *taskAttention     `json:"attention"`
@@ -137,15 +156,23 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		s.mapError(w, err)
 		return
 	}
-	verdict, err := s.store.LatestHumanReview(r.Context(), task.ID)
+	ctx := r.Context()
+	verdict, err := s.store.LatestHumanReview(ctx, task.ID)
 	if err != nil {
 		s.mapError(w, err)
 		return
 	}
+	branch := s.taskDefaultBaseBranch(ctx, task.Repo, nil)
+	if ctx.Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, taskDetail{
+		taskSnapshot:  taskSnapshot{Task: task, DefaultBaseBranch: branch},
+		Runs:          runs,
+		RunTree:       store.BuildRunTree(runs),
+		Attention:     projectTaskAttention(attention),
 		HumanReview:   verdict,
 		UnboundReview: task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
-		Task:          task, Runs: runs, RunTree: store.BuildRunTree(runs), Attention: projectTaskAttention(attention),
 	})
 }
 

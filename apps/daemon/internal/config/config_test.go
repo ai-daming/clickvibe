@@ -35,8 +35,8 @@ func TestRepoMaxActiveTasksConfiguration(t *testing.T) {
 			t.Errorf("Parse cap %s returned %v", input, err)
 		}
 		base := cfg.Repos[2]
-		repo, supplied, err := base.WithOverrideAndCap([]byte(`{"max_active_tasks":` + input + `}`))
-		if !errors.Is(err, ErrInvalidMaxActiveTasks) || supplied != nil || repo.MaxActiveTasks != 2 {
+		repo, supplied, err := base.WithOverrideFields([]byte(`{"max_active_tasks":` + input + `}`))
+		if !errors.Is(err, ErrInvalidMaxActiveTasks) || supplied.MaxActiveTasks != nil || repo.MaxActiveTasks != 2 {
 			t.Errorf("WithOverride cap %s returned cap %d, supplied %v, err %v", input, repo.MaxActiveTasks, supplied, err)
 		}
 	}
@@ -594,7 +594,7 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 	}
 
 	for _, payload := range []string{
-		`{"repo":"other/repo"}`, `{"gh_config_dir":"/other"}`, `{"base_branch":"elsewhere"}`,
+		`{"repo":"other/repo"}`, `{"gh_config_dir":"/other"}`,
 		`{"authorized_responders":["nobody"]}`, `{"max_review_rounds":6}`, `null`, `[]`,
 		`{"max_ci_repair_rounds":0}`,
 		`{"roles":{"worker":{"backend":"unknown"}}}`, `{"admission":{"mode":"label"}}`, `{"max_task_duration_hours":1}`, `{"max_concurrency_per_repo":1}`, `{"merge_policy":"unknown"}`,
@@ -610,6 +610,32 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 	}
 	if disabled.Enabled || disabled.GitHubCommentFeedback || disabled.RequiredLabel != "" {
 		t.Fatalf("lost explicit false or empty label: %+v", disabled)
+	}
+}
+
+func TestWithOverrideBaseBranch(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"state","repos":[{"repo":"acme/test"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := cfg.Repos[0]
+	for _, branch := range []string{"main", "release/2026.12", "功能/版本", "release/@next"} {
+		payload := fmt.Appendf(nil, `{"base_branch":%q}`, branch)
+		got, supplied, err := base.WithOverrideFields(payload)
+		if err != nil || got.BaseBranch != branch || supplied.BaseBranch != branch {
+			t.Errorf("branch %q: got %q, supplied %q, err = %v", branch, got.BaseBranch, supplied.BaseBranch, err)
+		}
+	}
+	for _, payload := range []string{
+		`null`, `true`, `""`, `" HEAD"`, `"HEAD"`, `"-leading"`, `"refs/heads/main"`,
+		`"release//next"`, `"release/.next"`, `"release.lock/next"`, `"release/next."`,
+		`"release/..next"`, `"release/@{next}"`, `"release/*"`, `"release\tnext"`,
+	} {
+		got, supplied, err := base.WithOverrideFields([]byte(`{"base_branch":` + payload + `}`))
+		const diagnostic = "config: repo override base_branch must be a nonempty short Git branch name"
+		if err == nil || err.Error() != diagnostic || got.BaseBranch != base.BaseBranch || supplied.BaseBranch != "" {
+			t.Errorf("branch %s: got %q, supplied %q, err = %v", payload, got.BaseBranch, supplied.BaseBranch, err)
+		}
 	}
 }
 
