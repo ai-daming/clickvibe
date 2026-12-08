@@ -1158,12 +1158,10 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 		if pr.State != "open" {
 			return merge.PullRequest{}, fmt.Errorf("the PR is no longer open")
 		}
-		if base != "" && pr.BaseSHA != base {
-			// The PR snapshot's base tip moved off the frozen baseline, e.g.
-			// while polling CI. Classify authoritatively with Git before
-			// rejecting an otherwise eligible PR: a confirmed advance is
-			// drift; an ambiguous fetch stays a generic failure.
-			latest, drifted, err := e.confirmBaseDrift(ctx, repo, ws, base)
+		if !pr.IsDraft && base != "" && (pr.BaseSHA != base || pr.Conflicting) {
+			// GitHub can report a conflict before its base SHA reflects an
+			// advance. Confirm either signal against the authoritative Git tip.
+			latest, drifted, err := e.confirmBaseDrift(waitCtx, repo, ws, base)
 			if err != nil {
 				return merge.PullRequest{}, err
 			}
@@ -1173,9 +1171,11 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 				}
 				return merge.PullRequest{}, baseDriftHandled
 			}
-			return merge.PullRequest{}, merge.ErrStaleReview
+			if pr.BaseSHA != base && !pr.Conflicting {
+				return merge.PullRequest{}, merge.ErrStaleReview
+			}
 		}
-		if pr.Conflicting {
+		if pr.IsDraft || pr.Conflicting {
 			return merge.PullRequest{}, fmt.Errorf("the PR is no longer eligible for review or merge")
 		}
 		if pr.ChecksGreen {
