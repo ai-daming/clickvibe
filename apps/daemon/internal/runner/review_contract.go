@@ -10,6 +10,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -104,18 +106,65 @@ func validateReviewIssue(live issue.Issue, task *store.Task, repo config.Repo) e
 // review against the new contract. It never writes remotely; failures
 // return wrapped bounded adapter or store errors.
 func (e *Engine) validateMergeReviewContract(ctx context.Context, task *store.Task, repo config.Repo) (bool, error) {
-	if task.ReviewedIssueDigest == "" {
+	return e.checkReviewContract(ctx, task, repo, nil, "", false, false)
+}
+
+func (e *Engine) validateLandingReview(ctx context.Context, task *store.Task, repo config.Repo,
+	snapshot *merge.PullRequest, queueBase string, queueReplay bool,
+) (bool, error) {
+	return e.checkReviewContract(ctx, task, repo, snapshot, queueBase, true, queueReplay)
+}
+
+func (e *Engine) checkReviewContract(ctx context.Context, task *store.Task, repo config.Repo,
+	snapshot *merge.PullRequest, queueBase string, landing, queueReplay bool,
+) (bool, error) {
+	if task.ReviewedIssueDigest == "" && !landing {
 		return true, nil
 	}
 	live, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
 		return false, fmt.Errorf("merge review contract check: %w", err)
 	}
+	if task.ReviewedIssueDigest == "" {
+		// Legacy approvals cannot prove that newly declared requirements
+		// belonged to the review. Preserve the old path for Issues with
+		// no explicit machine-verifiable requirements.
+		requirements := redactReviewRequirements(review.Requirements(live.Body))
+		if len(requirements) == 0 {
+			return true, nil
+		}
+		if err := validateReviewIssue(live, task, repo); err != nil {
+			return false, err
+		}
+		return e.pauseLandingVerification(ctx, task, store.ReviewVerification{
+			ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: task.ReviewedSHA,
+				BaseSHA: task.ReviewedBaseSHA, BaseBranch: repo.BaseBranch, IssueDigest: issueReviewDigest(live.Body)},
+			Requirements: review.EvaluateRequirements(requirements, task.ReviewedSHA, "", nil, nil),
+		}, "Merge review evidence: the legacy verdict has no frozen Issue contract. Reply to the Lead to arrange a fresh review.", queueReplay)
+	}
+
 	if err := validateReviewIssue(live, task, repo); err != nil {
 		return false, err
 	}
 	if issueReviewDigest(live.Body) == task.ReviewedIssueDigest {
-		return true, nil
+		if !landing {
+			return true, nil
+		}
+		requirements := review.Requirements(live.Body)
+		if len(requirements) == 0 && task.ReviewReport != "" {
+			return true, nil
+		}
+		if snapshot == nil {
+			pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+			if err != nil {
+				return false, fmt.Errorf("merge review evidence: read candidate PR: %w", err)
+			}
+			snapshot = &pr
+		}
+		return e.verifyLandingEvidence(ctx, task, repo, *snapshot, requirements, queueBase, queueReplay)
+	}
+	if queueReplay || task.PendingEffect != "" {
+		return false, fmt.Errorf("merge review contract check: Issue changed since the recorded merge intent")
 	}
 	// Stale contract: the caller already verifies or gates the PR, so the
 	// compare-and-set needs only the local reviewed identity, keeping the

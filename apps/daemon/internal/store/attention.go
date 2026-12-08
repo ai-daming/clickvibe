@@ -64,7 +64,7 @@ func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
 // hide the original authorized reply behind a /resume bookkeeping row.
 func (tx *Tx) LatestLeadGitHubAttention(taskID string) (Attention, error) {
 	return readAttention(tx.QueryRow("SELECT "+attentionFields+
-		" FROM attentions WHERE task_id=? AND kind IN ('needs_input','ready_to_merge') ORDER BY id DESC LIMIT 1", taskID))
+		" FROM attentions WHERE task_id=? AND (kind IN ('needs_input','ready_to_merge') OR (kind='review_takeover' AND COALESCE(resolved_by_channel,'')<>'human_independent_review')) ORDER BY id DESC LIMIT 1", taskID))
 }
 
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
@@ -299,7 +299,7 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
+	if key == reviewTakeoverRef || key == reviewVerificationRef || key == reviewerHandoffRef || key == AttentionCauseRef || key == protectedPathsRef || key == protectedBranchRef {
 		// Evidence and handoff refs are immutable after creation.
 		return ErrConflict
 	}

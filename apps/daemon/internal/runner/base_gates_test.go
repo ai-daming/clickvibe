@@ -1160,8 +1160,8 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 				t.Fatalf("merge endpoint calls=%d confirmed=%d, want exactly one acknowledged PUT",
 					f.host.mergeCalls, f.host.merged)
 			}
-			if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
-				t.Fatalf("issue I/O ran before the merge was proven: reads=%d close calls=%d",
+			if f.host.issueReads != 1 || f.host.issueCloseCalls != 0 {
+				t.Fatalf("expected only the pre-merge Issue contract read before merge proof: reads=%d close calls=%d",
 					f.host.issueReads, f.host.issueCloseCalls)
 			}
 			if f.agentRuns != 0 {

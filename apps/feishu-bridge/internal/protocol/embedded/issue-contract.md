@@ -57,6 +57,15 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ---
 
+### 显式验收证据
+
+在 `## Verification` 区块中，可以用下面的列表项声明机器门禁要求：
+
+- `- CI: build` 要求当前候选 HEAD 上名为 `build` 的 GitHub 作业成功。
+- `- Manual: latency | ./measure-latency` 明确允许实测证据。独立审查者或授权接手人提交 `manual_evidence`，每项包含 `name`、`candidate_sha`、`command`、`result`（通过为 `pass`）和 HTTPS `evidence_url`。命令须与声明完全匹配。
+
+这些声明随 Issue 审查摘要冻结。既有自由文本继续供审查者阅读，不会自动被解释为命名作业或实测证明。
+
 ## 3. Daemon 调度与准入约定
 
 以下是直接影响 `clickvibe-daemon` 领单与执行的契约元数据。修改它们属于 `contractAffecting`。详见 [Daemon 准入规则](./design/daemon.md#4-issue-发现与-opt-out-准入规则)。

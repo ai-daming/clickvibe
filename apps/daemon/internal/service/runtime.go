@@ -17,17 +17,18 @@ import (
 const pollInterval = 60 * time.Second
 
 type Runtime struct {
-	Repos              Repos
-	Discover           func(context.Context, config.Repo) error
-	Feedback           func(context.Context) error
-	Execute            func(context.Context, store.Task) error
-	Maintain           func(context.Context)
-	Labels             *LabelProjector
-	MaxConcurrentTasks int
-	Interval           time.Duration
-	scanSignals        map[string]chan struct{}
-	wake               chan struct{}
-	executing          atomic.Int64
+	Repos               Repos
+	Discover            func(context.Context, config.Repo) error
+	Feedback            func(context.Context) error
+	CheckReviewTakeover func(context.Context, store.Task, store.ReviewBinding) (store.ReviewObservation, error)
+	Execute             func(context.Context, store.Task) error
+	Maintain            func(context.Context)
+	Labels              *LabelProjector
+	MaxConcurrentTasks  int
+	Interval            time.Duration
+	scanSignals         map[string]chan struct{}
+	wake                chan struct{}
+	executing           atomic.Int64
 }
 
 func NewRuntime(repos Repos) *Runtime {

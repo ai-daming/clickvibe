@@ -437,8 +437,13 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 			changed = current
 			return nil
 		}
+		var verification reviewVerificationPause
 		switch {
 		case kind == "":
+		case kind == store.NeedsInput && errors.As(cause, &verification):
+			if err := tx.NewReviewVerificationAttention(current, text, verification.detail); err != nil {
+				return err
+			}
 		case kind == store.AttentionReconcile:
 			refs := map[string]string{}
 			if correctBaseBranch {
