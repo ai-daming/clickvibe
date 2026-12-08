@@ -57,14 +57,16 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 
 ---
 
-### 显式验收证据
+### 验收证据
 
 在 `## Verification` 区块中，可以用下面的列表项声明机器门禁要求：
 
 - `- CI: build` 要求当前候选 HEAD 上名为 `build` 的 GitHub 作业成功。
 - `- Manual: latency | ./measure-latency` 明确允许实测证据。独立审查者或授权接手人提交 `manual_evidence`，每项包含 `name`、`candidate_sha`、`command`、`result`（通过为 `pass`）和 HTTPS `evidence_url`。命令须与声明完全匹配。
 
-这些声明随 Issue 审查摘要冻结。既有自由文本继续供审查者阅读，不会自动被解释为命名作业或实测证明。
+自由文本仍可写在 `## Verification` 中，也可与显式声明混用。其余验证说明合为一项手工要求，名称默认为 `free-text-verification`（重名时追加数字后缀）。提交者填写在冻结候选上实际执行的命令，并提交一项覆盖这些说明的通过记录和 HTTPS 报告链接。Daemon 不从说明猜测命令或 CI 作业，叙述性结论也不能替代记录。审查接手时在 Web Console 提交结构化记录，自动 Reviewer 则通过判定中的 `manual_evidence` 提交。
+
+所有要求随 Issue 审查摘要和候选 HEAD 冻结。Daemon 在独立审查判定和实际合入前检查证据。
 
 ## 3. Daemon 调度与准入约定
 

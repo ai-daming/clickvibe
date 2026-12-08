@@ -289,7 +289,7 @@ func TestOfflineTerminalReviewerLeavesTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	offline := &fakeDetachable{events: make(chan SessionEvent, 1)}
-	offline.events <- SessionEvent{Kind: SessionTurnFinished, Err: errors.New("cyberPolicy")}
+	offline.events <- SessionEvent{Kind: SessionTurnFinished, Text: "I have started reviewing the diff.", Err: errors.New("cyberPolicy")}
 	close(offline.events)
 	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
 		return offline, nil

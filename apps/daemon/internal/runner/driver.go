@@ -917,7 +917,7 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 // waitSingleTurn drains one turn's events until it finishes (or the
 // session exits). It is usable both after Send on a fresh session and
 // after attaching to a live one whose turn is already running.
-// terminalTurnError identifies a settled turn with no result. Caller-side
+// terminalTurnError identifies a settled turn with no usable result. Caller-side
 // persistence, cancellation and transport errors keep their own recovery paths.
 type terminalTurnError struct{ error }
 
@@ -964,10 +964,12 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 			case SessionTurnFinished:
 				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage, Model: model}
 				if event.Err != nil {
-					if strings.TrimSpace(res.Text) == "" {
-						return res, terminalTurnError{event.Err}
+					if event.Aborted {
+						return res, event.Err
 					}
-					return res, event.Err
+					// Providers can fail after emitting an ordinary assistant
+					// message. A failed turn cannot deliver a final result.
+					return res, terminalTurnError{event.Err}
 				}
 				if event.Aborted {
 					return res, errors.New("agent turn aborted")

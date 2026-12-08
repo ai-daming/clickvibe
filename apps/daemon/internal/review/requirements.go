@@ -1,6 +1,7 @@
 package review
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -13,9 +14,11 @@ const (
 )
 
 type Requirement struct {
-	Kind    string `json:"kind"`
-	Name    string `json:"name"`
-	Command string `json:"command,omitempty"`
+	Kind                string `json:"kind"`
+	Name                string `json:"name"`
+	Command             string `json:"command,omitempty"`
+	CommandFromEvidence bool   `json:"command_from_evidence,omitempty"`
+	Description         string `json:"description,omitempty"`
 }
 
 type ManualEvidence struct {
@@ -33,19 +36,46 @@ type RequirementStatus struct {
 }
 
 var verificationHeading = regexp.MustCompile(`(?i)^#{1,6}[ \t]+(?:verification|验证)[ \t]*#*[ \t]*$`)
-var heading = regexp.MustCompile(`^#{1,6}[ \t]+`)
+var heading = regexp.MustCompile(`^(#{1,6})[ \t]+`)
+var fenceMarker = regexp.MustCompile("^(?:`{3,}|~{3,})")
+var htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
 
-// Requirements reads only explicitly declared evidence requirements in Verification.
+// Requirements extracts declarations and keeps the remaining Verification text
+// as a manual requirement whose command is supplied with the measured result.
 func Requirements(body string) []Requirement {
 	var requirements []Requirement
+	var prose []string
 	seen := map[Requirement]bool{}
-	section := false
-	for _, line := range strings.Split(body, "\n") {
+	usedNames := map[string]bool{}
+	level := 0
+	fence := ""
+	for _, line := range strings.Split(htmlComment.ReplaceAllString(body, ""), "\n") {
 		line = strings.TrimSpace(line)
-		if heading.MatchString(line) {
-			section = verificationHeading.MatchString(line)
+		if fence != "" {
+			if marker := fenceMarker.FindString(line); strings.HasPrefix(marker, fence) && strings.TrimSpace(line[len(marker):]) == "" {
+				fence = ""
+			} else if level != 0 && line != "" {
+				prose = append(prose, line)
+			}
+			continue
 		}
-		if !section {
+		if marker := fenceMarker.FindString(line); marker != "" {
+			fence = marker
+			continue
+		}
+		if marks := heading.FindStringSubmatch(line); marks != nil {
+			if verificationHeading.MatchString(line) {
+				level = len(marks[1])
+				continue
+			}
+			if len(marks[1]) <= level {
+				level = 0
+			} else if level != 0 {
+				prose = append(prose, line)
+			}
+			continue
+		}
+		if level == 0 || line == "" {
 			continue
 		}
 		var requirement Requirement
@@ -56,12 +86,24 @@ func Requirements(body string) []Requirement {
 			name, command, _ := strings.Cut(strings.TrimPrefix(line, "- Manual:"), " | ")
 			requirement = Requirement{Kind: Manual, Name: strings.TrimSpace(name), Command: strings.TrimSpace(command)}
 		default:
+			prose = append(prose, line)
 			continue
 		}
 		if !seen[requirement] {
 			seen[requirement] = true
 			requirements = append(requirements, requirement)
+			usedNames[requirement.Name] = true
 		}
+	}
+	if len(prose) > 0 {
+		const baseName = "free-text-verification"
+		name := baseName
+		for suffix := 2; usedNames[name]; suffix++ {
+			name = fmt.Sprintf("%s-%d", baseName, suffix)
+		}
+		requirements = append(requirements, Requirement{
+			Kind: Manual, Name: name, CommandFromEvidence: true, Description: strings.Join(prose, "\n"),
+		})
 	}
 	return requirements
 }
@@ -73,11 +115,14 @@ func EvaluateRequirements(requirements []Requirement, head, checkedHead string, 
 	for _, requirement := range requirements {
 		item := RequirementStatus{Requirement: requirement}
 		switch {
-		case requirement.Name == "" || (requirement.Kind == Manual && requirement.Command == ""):
+		case requirement.Name == "" || (requirement.Kind == Manual && requirement.Command == "" && !requirement.CommandFromEvidence):
 			item.Deficit = "correct the malformed Verification requirement in the Issue"
 		case requirement.Kind == NamedCI:
 			item.Complete = head != "" && checkedHead == head && slices.Contains(successfulJobs, requirement.Name)
 			item.Deficit = "requires a successful matching CI job on this candidate"
+		case requirement.Kind == Manual && requirement.CommandFromEvidence:
+			item.Complete = freeTextEvidenceComplete(requirement.Name, head, evidence)
+			item.Deficit = "requires the actual command, a passing result, and an HTTPS evidence URL covering the free-text Verification on this candidate"
 		case requirement.Kind == Manual:
 			for _, result := range evidence {
 				if result.Name == requirement.Name && result.CandidateSHA == head && head != "" &&
@@ -96,6 +141,22 @@ func EvaluateRequirements(requirements []Requirement, head, checkedHead string, 
 		status = append(status, item)
 	}
 	return status
+}
+
+func freeTextEvidenceComplete(name, head string, evidence []ManualEvidence) bool {
+	if head == "" {
+		return false
+	}
+	matches := 0
+	valid := false
+	for _, result := range evidence {
+		if result.Name == name && result.CandidateSHA == head {
+			matches++
+			valid = strings.TrimSpace(result.Command) != "" && !strings.ContainsAny(result.Command, "\r\n\x00") &&
+				result.Result == "pass" && validEvidenceURL(result.EvidenceURL)
+		}
+	}
+	return matches == 1 && valid
 }
 
 func validEvidenceURL(value string) bool {

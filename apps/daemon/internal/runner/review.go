@@ -69,12 +69,16 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
 		// Issue contract gate (#350): the frozen reviewed outcome only
 		// fast-paths when the live issue still matches the recorded contract.
+		if repo.MergePolicy == "manual" {
+			proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, &pr)
+			if err != nil || !proceed {
+				return err
+			}
+			return e.finishApprovedReview(ctx, task, repo, ws, pr)
+		}
 		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
 		if err != nil || !proceed {
 			return err
-		}
-		if repo.MergePolicy == "manual" {
-			return e.finishApprovedReview(ctx, task, repo, ws, pr)
 		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
@@ -144,10 +148,13 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		})
 	}
 	prompt := queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen)
+	hasManual := slices.ContainsFunc(requirements, func(r review.Requirement) bool { return r.Kind == review.Manual })
+	if hasManual {
+		prompt += "\n\nFor each manual verification requirement, provide a `manual_evidence` entry in the verdict with name, candidate_sha, the actual executed command, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Match a declared Manual command exactly."
+	}
 	for _, requirement := range requirements {
-		if requirement.Kind == review.Manual {
-			prompt += "\n\nFor an explicit Manual verification requirement, provide `manual_evidence` entries in the verdict. Each entry contains name, candidate_sha, the exact command, result (pass for a successful measurement), and an HTTPS evidence_url."
-			break
+		if requirement.CommandFromEvidence {
+			prompt += fmt.Sprintf("\nUse name %q for the free-text Verification. Provide one record covering the free-text instructions, and keep its measured output at the evidence URL. Only report commands actually executed on the frozen candidate.", requirement.Name)
 		}
 	}
 	if e.Detached != nil {
@@ -1058,7 +1065,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 		// Persisting that verdict required green CI for its frozen candidate.
 		// Re-check the issue contract gate (#350) before releasing the merge
 		// attention: the live issue may have drifted while approval waited.
-		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
 		if err != nil || !proceed {
 			return err
 		}

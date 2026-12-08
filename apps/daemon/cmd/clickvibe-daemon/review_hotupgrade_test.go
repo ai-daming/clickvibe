@@ -117,13 +117,16 @@ func runFakeReviewAgent() {
 				_ = os.WriteFile(started, []byte(fmt.Sprintf("%d %s", os.Getpid(), candidate)), 0600)
 				waitGateFile(gate)
 				if os.Getenv("CV_TEST_REVIEW_POLICY") != "" {
+					send(map[string]any{"method": "item/completed", "params": map[string]any{
+						"threadId": "sess-review-fixture", "turnId": "turn-1",
+						"item": map[string]string{"type": "agentMessage", "text": "I have started reviewing the diff."}}})
 					send(map[string]any{"method": "turn/completed", "params": map[string]any{
 						"threadId": "sess-review-fixture", "turn": map[string]any{
 							"id": "turn-1", "status": "failed",
-							"error": map[string]string{"message": "cyberPolicy: fixture reviewer stopped before a verdict"},
+							"error": map[string]string{"message": "cyberPolicy: fixture reviewer stopped before a verdict\nAuthorization: Bearer reviewer-fixture-secret"},
 						},
 					}})
-					syscall.Exit(1)
+					return
 				}
 				text := fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Fixture approve"}`, candidate)
 				send(map[string]any{"method": "item/completed", "params": map[string]any{
@@ -170,6 +173,7 @@ type reviewFixture struct {
 	gate, mergeEntered, mergeRelease, mergedFlag string
 	exitAfter                                    bool
 	policyFailure                                bool
+	freeTextVerification                         bool
 	shimCleanupRegistered                        bool
 }
 
@@ -385,6 +389,9 @@ func (fx *reviewFixture) env() []string {
 	if fx.policyFailure {
 		env = append(env, "CV_TEST_REVIEW_POLICY=1")
 	}
+	if fx.freeTextVerification {
+		env = append(env, "CV_TEST_FREE_TEXT_VERIFICATION=1")
+	}
 	if fx.exitAfter {
 		env = append(env, "CV_TEST_EXIT_AFTER=1")
 	}
@@ -426,6 +433,7 @@ case "$# $args" in
   if [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then state=closed; else state=open; fi
   body=""
   if [ -n "${CV_TEST_REVIEW_POLICY:-}" ]; then body='## Verification\n- Manual: latency | ./measure'; fi
+  if [ -n "${CV_TEST_FREE_TEXT_VERIFICATION:-}" ]; then body='## Verification\n- 运行 ./measure 并保留报告'; fi
   printf '{"number":1,"title":"Fixture issue","body":"%s","state":"%s","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}' "$body" "$state"
   ;;
 *" api --hostname github.com repos/fixture/dynamic/issues --method GET "*)

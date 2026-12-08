@@ -143,6 +143,10 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
+		if err != nil || !proceed {
+			return err
+		}
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {

@@ -115,6 +115,15 @@ func (e *Engine) validateLandingReview(ctx context.Context, task *store.Task, re
 	return e.checkReviewContract(ctx, task, repo, snapshot, queueBase, true, queueReplay)
 }
 
+// validateReviewBeforeMergeApproval rechecks bound evidence before offering
+// manual merge approval. The landing gate also checks unbound legacy verdicts.
+func (e *Engine) validateReviewBeforeMergeApproval(ctx context.Context, task *store.Task, repo config.Repo, snapshot *merge.PullRequest) (bool, error) {
+	if task.ReviewedIssueDigest == "" {
+		return true, nil
+	}
+	return e.validateLandingReview(ctx, task, repo, snapshot, "", false)
+}
+
 func (e *Engine) checkReviewContract(ctx context.Context, task *store.Task, repo config.Repo,
 	snapshot *merge.PullRequest, queueBase string, landing, queueReplay bool,
 ) (bool, error) {
@@ -128,7 +137,7 @@ func (e *Engine) checkReviewContract(ctx context.Context, task *store.Task, repo
 	if task.ReviewedIssueDigest == "" {
 		// Legacy approvals cannot prove that newly declared requirements
 		// belonged to the review. Preserve the old path for Issues with
-		// no explicit machine-verifiable requirements.
+		// no machine-verifiable requirements.
 		requirements := redactReviewRequirements(review.Requirements(live.Body))
 		if len(requirements) == 0 {
 			return true, nil

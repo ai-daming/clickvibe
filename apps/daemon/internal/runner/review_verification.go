@@ -24,6 +24,7 @@ func redactReviewRequirements(requirements []review.Requirement) []review.Requir
 		if name != requirement.Name || command != requirement.Command || len(command) > 2048 {
 			requirements[i].Name, requirements[i].Command = "", ""
 		}
+		requirements[i].Description = github.SummarizeDiagnostic(requirement.Description)
 	}
 	return requirements
 }
@@ -67,7 +68,8 @@ func (e *Engine) verifyLandingEvidence(ctx context.Context, task *store.Task, re
 	if review.RequirementsComplete(status) {
 		return true, nil
 	}
-	return e.pauseLandingVerification(ctx, task, detail, reviewVerificationPrompt, queueReplay)
+	return e.pauseLandingVerification(ctx, task, detail,
+		"Merge review evidence: candidate verification evidence is incomplete. Reply to the Lead to arrange verification.", queueReplay)
 }
 
 func (e *Engine) pauseLandingVerification(ctx context.Context, task *store.Task, detail store.ReviewVerification, reason string, queueReplay bool) (bool, error) {
