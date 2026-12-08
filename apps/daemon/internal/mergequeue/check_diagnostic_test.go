@@ -106,10 +106,18 @@ func TestCheckSummaryBoundsMultibyteLine(t *testing.T) {
 }
 
 func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
-	const aggregate = "FAIL example.test/pkg 0.010s"
-	const caseMarker = "--- FAIL: TestExample (0.00s)"
-	const assertion = "got 0, want 1"
-	const strong = "error: missing dependency"
+	const (
+		aggregate      = "FAIL example.test/pkg 0.010s"
+		rollup         = "FAIL example.test/pkg [build failed]"
+		caseMarker     = "--- FAIL: TestExample (0.00s)"
+		assertion      = "got 0, want 1"
+		strong         = "error: missing dependency"
+		bareSource     = "broken.go:3:9: undefined: missingSymbol"
+		relativeSource = "pkg/util/sort.go:41:7: assignment mismatch: 2 variables but 1 value"
+		absoluteSource = "/home/ci/src/net/dial.go:88:12: cannot use nil as int value"
+		windowsSource  = `C:\src\pkg\broken.cs:3:9: cannot convert string to int`
+		lineOnlySource = "lint.py:7: unexpected indent"
+	)
 	for _, tc := range []struct {
 		name  string
 		lines []string
@@ -122,8 +130,23 @@ func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
 		{"latest case", []string{assertion, caseMarker, aggregate}, caseMarker},
 		{"strong error first", []string{strong, caseMarker, assertion, aggregate}, strong},
 		{"latest strong error", []string{"fatal: earlier error", strong, aggregate}, strong},
+		{"explicit error before source diagnostic", []string{"fatal: corrupt cache", absoluteSource, aggregate}, "fatal: corrupt cache"},
 		{"aggregate fallback", []string{"ok dependency", "FAIL other.test/pkg 0.020s", aggregate, "teardown complete"}, aggregate},
 		{"plain fallback", []string{"starting check", "dependency is missing"}, "dependency is missing"},
+		{"bare source diagnostic", []string{bareSource, aggregate}, bareSource},
+		{"relative source diagnostic", []string{relativeSource, aggregate}, relativeSource},
+		{"absolute source diagnostic", []string{absoluteSource, aggregate}, absoluteSource},
+		{"windows source diagnostic", []string{windowsSource, aggregate}, windowsSource},
+		{"source diagnostic without column", []string{lineOnlySource, aggregate}, lineOnlySource},
+		{"latest source diagnostic", []string{bareSource, relativeSource, aggregate}, relativeSource},
+		{"source diagnostic after case and assertion", []string{caseMarker, assertion, bareSource, aggregate}, bareSource},
+		{"case after source diagnostic", []string{bareSource, caseMarker, aggregate}, caseMarker},
+		{"source diagnostic before rollup", []string{relativeSource, rollup, "teardown complete"}, relativeSource},
+		{"build rollup fallback", []string{"starting build", rollup, "teardown complete"}, rollup},
+		{"newest build rollup", []string{"FAIL other.test/pkg 0.020s", aggregate, rollup}, rollup},
+		{"source cause survives later chatter", []string{absoluteSource,
+			"https://ci.example.test/runs/main.go:3:9: cached", "12:34:56: complete",
+			"0.010s:42: elapsed", "hint: see main.go:3:9: cached", "main.go:3:9:", "error:"}, absoluteSource},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := checkFailureSummary(strings.Join(tc.lines, "\n")); got != tc.want {

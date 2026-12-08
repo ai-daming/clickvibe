@@ -197,15 +197,21 @@ var failureWord = regexp.MustCompile(`(?i)\b(?:fail(?:ed|ure)?|error|fatal|panic
 // "expected 5, actual 3" (either word order).
 var assertionDetail = regexp.MustCompile(`(?i)\bgot\b.*\bwant\b|\bwant\b.*\bgot\b|\bexpected\b.*\bactual\b|\bactual\b.*\bexpected\b`)
 
-// Aggregate status lines (a timed per-package FAIL or a bare "tests failed")
-// name the failing suite without saying which case or why.
-var aggregateStatus = regexp.MustCompile(`(?i)^(?:tests?\s+failed|fail\s+\S+\s+[0-9]+(?:\.[0-9]+)?s)$`)
+// Aggregate status lines (a timed per-package FAIL, a build-failed package
+// rollup, or a bare "tests failed") name the failing suite without saying
+// which case or why.
+var aggregateStatus = regexp.MustCompile(`(?i)^(?:tests?\s+failed|fail\s+\S+\s+(?:[0-9]+(?:\.[0-9]+)?s|\[build failed\]))$`)
 var genericFailure = regexp.MustCompile(`(?i)^[\s-]*(?:fail(?:ed|ure)?|error)[\s:!.\-]*(?:unknown)?$`)
+
+// Require a file-like prefix, line and optional column, and a message.
+// Anchoring and requiring an alphabetic extension excludes URL schemes,
+// timestamps, and decimal durations.
+var sourceDiagnostic = regexp.MustCompile(`^(?:[A-Za-z]:)?[\\/]?(?:[\w.-]+[\\/])*[A-Za-z0-9_][\w.-]*\.[A-Za-z][\w.-]*:[0-9]+(?::[0-9]+)?:[ \t]\S`)
 
 // checkFailureSummary scans the tail in reverse so the latest evidence wins
 // within each tier: explicit strong errors return immediately, then failure
-// words and assertion pairs, then aggregate status lines ahead of ordinary
-// text in the fallback.
+// words, assertion pairs, and anchored source diagnostics, then aggregate
+// status lines ahead of ordinary text in the fallback.
 func checkFailureSummary(tail string) string {
 	lines := strings.Split(tail, "\n")
 	var fallback, aggregate, failure string
@@ -223,7 +229,7 @@ func checkFailureSummary(tail string) string {
 			}
 			continue
 		}
-		if failure == "" && (failureWord.MatchString(line) || assertionDetail.MatchString(line)) {
+		if failure == "" && (failureWord.MatchString(line) || assertionDetail.MatchString(line) || sourceDiagnostic.MatchString(line)) {
 			failure = line
 		}
 		if fallback == "" {

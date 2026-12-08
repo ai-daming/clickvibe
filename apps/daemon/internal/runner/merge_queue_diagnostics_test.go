@@ -18,7 +18,12 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 	const failedCase = "TestExample"
 	const assertion = "got 0, want 1"
 	const secret = "fixture-sensitive-value"
-	hasFailureDetail := func(text string) bool {
+	const compilerError = "broken.go:3:9: undefined: missingSymbol"
+	const compilerBuild = "FAIL example.test/pkg [build failed]"
+	hasFailureDetail := func(compiler bool, text string) bool {
+		if compiler {
+			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+compilerError)
+		}
 		return strings.Contains(text, failedCase) || strings.Contains(text, assertion)
 	}
 	for _, tc := range []struct {
@@ -26,6 +31,7 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 		exhausted  bool
 		failWrite  bool
 		removeFile bool
+		compiler   bool
 	}{
 		{name: "mailbox"},
 		{name: "mailbox write failure", failWrite: true},
@@ -33,6 +39,12 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 		{name: "exhausted", exhausted: true},
 		{name: "exhausted write failure", exhausted: true, failWrite: true},
 		{name: "exhausted missing file", exhausted: true, removeFile: true},
+		{name: "compiler mailbox", compiler: true},
+		{name: "compiler mailbox write failure", compiler: true, failWrite: true},
+		{name: "compiler mailbox missing file", compiler: true, removeFile: true},
+		{name: "compiler exhausted", compiler: true, exhausted: true},
+		{name: "compiler exhausted write failure", compiler: true, exhausted: true, failWrite: true},
+		{name: "compiler exhausted missing file", compiler: true, exhausted: true, removeFile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CHECK_PASSWORD", secret)
@@ -83,7 +95,8 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 			}
 			f.repo.GitMergeQueue.Remote = source
 			f.repo.GitMergeQueue.ParallelChecks = 1
-			f.repo.GitMergeQueue.CheckCommand = `
+			// The failure follows enough output to fill the diagnostic window.
+			check := `
 printf '%s\n' 'check prologue begins'
 i=0
 while [ "$i" -lt 2500 ]; do
@@ -92,9 +105,17 @@ while [ "$i" -lt 2500 ]; do
 done
 if test -e speculative.txt; then printf 'error: speculative batch only\n'; exit 9; fi
 printf 'Authorization: Bearer %s\n' "$CHECK_PASSWORD"
+`
+			if tc.compiler {
+				// Match the compiler and package lines from the Git.Check regression.
+				check += "printf '%s\\n' '" + compilerError + "' '" + compilerBuild + "'\n"
+			} else {
+				check += `
 printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
 printf 'FAIL\texample.test/pkg\t0.010s\n'
-exit 3`
+`
+			}
+			f.repo.GitMergeQueue.CheckCommand = check + "exit 3"
 			if tc.failWrite {
 				// A file in place of a directory fails even as root.
 				if err := os.WriteFile(logs, nil, 0600); err != nil {
@@ -126,7 +147,7 @@ exit 3`
 			}
 			row, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID)
 			if err != nil || row.State != store.MergeRepair || row.Head != req.Head ||
-				!hasFailureDetail(row.Reason) || strings.Contains(row.Reason, secret) ||
+				!hasFailureDetail(tc.compiler, row.Reason) || strings.Contains(row.Reason, secret) ||
 				strings.ContainsAny(row.Reason, "\r\n") {
 				t.Fatalf("unexpected repair row: %+v, %v", row, err)
 			}
@@ -138,8 +159,12 @@ exit 3`
 			} else {
 				output, err := os.ReadFile(path)
 				log := string(output)
+				failureLine, statusLine := failedCase, assertion
+				if tc.compiler {
+					failureLine, statusLine = compilerError, compilerBuild
+				}
 				if err != nil || len(output) > runlog.MergeCheckDiagnosticLimit ||
-					!strings.Contains(log, failedCase) || !strings.Contains(log, assertion) ||
+					!strings.Contains(log, failureLine) || !strings.Contains(log, statusLine) ||
 					!strings.Contains(log, "[REDACTED]") ||
 					strings.Contains(log, secret) || strings.Contains(log, "speculative batch only") ||
 					strings.Contains(log, "check prologue begins") {
@@ -164,7 +189,7 @@ exit 3`
 			}
 			if tc.exhausted {
 				attention, err := f.db.OpenAttention(f.ctx, task.ID)
-				if err != nil || task.State != store.NeedsInput || !hasFailureDetail(attention.Prompt) ||
+				if err != nil || task.State != store.NeedsInput || !hasFailureDetail(tc.compiler, attention.Prompt) ||
 					strings.Contains(attention.Prompt, secret) {
 					t.Fatalf("unexpected exhausted repair Attention: %+v, %v", attention, err)
 				}
@@ -189,7 +214,7 @@ exit 3`
 				if err := json.Unmarshal(msgs[0].Payload, &event); err != nil {
 					return err
 				}
-				if !hasFailureDetail(event.Summary) || strings.Contains(event.Summary, secret) ||
+				if !hasFailureDetail(tc.compiler, event.Summary) || strings.Contains(event.Summary, secret) ||
 					event.Lane != req.Lane || event.Ref != req.Ref || event.Head != req.Head {
 					t.Fatalf("wrong repair event: %+v", event)
 				}
