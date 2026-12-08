@@ -39,6 +39,7 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { ExternalMergeEvidence } from './external-merge-evidence'
 import { ProtectedPathsEvidence } from './protected-paths'
 import { ReviewEvidence } from './review-evidence'
 import { parseReviewReport } from './review-report'
@@ -58,6 +59,7 @@ import {
   matchTaskEvent,
   planTaskActions,
   resolveAttempt,
+  reviewReportBaseline,
   runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
@@ -602,6 +604,10 @@ function TaskOverview({
   controls: ReactNode | null
 }) {
   const prLink = httpsReviewLink(detail.pr_url)
+  const externalMerge =
+    detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
+  const report = detail.review_report
+  const reportCandidate = externalMerge && report ? reviewReportBaseline(report) : null
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2" aria-label="Task summary" data-testid="task-summary">
@@ -643,6 +649,7 @@ function TaskOverview({
             {stripLegacyDiagnostic(detail.reconcile_reason)}
           </p>
         )}
+        {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
@@ -665,14 +672,23 @@ function TaskOverview({
           </div>
         )}
         <ReviewEvidence detail={detail} onSelectRun={onSelectRun} />
-        {detail.review_report !== undefined && detail.review_report !== '' && (
+        {report && (
           <section
             aria-label="Review report"
             data-testid="review-report"
             className="rounded-lg border bg-background p-3"
           >
             <h3 className="mb-2 text-sm font-semibold">Review report</h3>
-            <ReviewReportMarkdown report={detail.review_report} Markdown={Markdown} />
+            {externalMerge && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                Report candidate ·{' '}
+                {reportCandidate ? <code className="wrap-anywhere">{reportCandidate}</code> : 'Unknown'}
+                {reportCandidate &&
+                  reportCandidate !== externalMerge.candidate_sha &&
+                  ' · differs from the merged candidate'}
+              </p>
+            )}
+            <ReviewReportMarkdown report={report} Markdown={Markdown} />
           </section>
         )}
       </section>

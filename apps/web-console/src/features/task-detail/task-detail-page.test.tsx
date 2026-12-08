@@ -921,3 +921,105 @@ it('renders ordinary verification deficits, legacy pending binding and safe save
   expect(markup).toContain('data-testid="action-reply"')
   expect(markup).not.toContain('data-testid="action-review_takeover"')
 })
+
+describe('merged task evidence', () => {
+  const externalMerge = {
+    source: 'github_external',
+    candidate_sha: 'a'.repeat(40),
+    merge_commit_sha: 'b'.repeat(40),
+    independent_review: 'missing',
+    acceptance_evidence: 'missing',
+    requirements: [],
+  } satisfies NonNullable<TaskDetailData['external_merge']>
+
+  it('keeps merged-candidate deficits separate from the retained report and human review', () => {
+    const humanCandidate = 'c'.repeat(40)
+    const reportCandidate = 'd'.repeat(40)
+    const verdict = JSON.stringify({ decision: 'APPROVE', baseline: reportCandidate, summary: 'Retained report.' })
+    const html = textOf(
+      renderWithDetail({
+        state: 'merged',
+        attention: null,
+        reviewed_sha: humanCandidate,
+        review_report: ['```json', verdict, '```'].join('\n'),
+        review_verification_pending: true,
+        external_merge: {
+          ...externalMerge,
+          requirements: [
+            {
+              kind: 'manual',
+              name: 'Browser QA',
+              command: 'pnpm test',
+              complete: false,
+              deficit: 'Requires a passing result on this candidate',
+            },
+            { kind: 'ci', name: 'Completed CI', complete: true },
+          ],
+        },
+        human_review: {
+          pr_number: 279,
+          candidate_sha: humanCandidate,
+          base_sha: 'e'.repeat(40),
+          base_branch: 'dev',
+          issue_digest: 'issue-digest',
+          attention_id: 6,
+          revision: 9,
+          submitter_id: 7,
+          verdict: 'pass',
+          accepted: true,
+          manual_evidence: [],
+          requirements: [],
+        },
+      }),
+    )
+    const landing = /data-testid="external-merge-evidence"[\s\S]*?<\/section>/.exec(html)?.[0]
+    const review = /data-testid="review-report"[\s\S]*?<\/section>/.exec(html)?.[0]
+    const human = /data-testid="human-review-evidence"[\s\S]*?<\/section>/.exec(html)?.[0]
+    expect(landing).toContain('GitHub (external)')
+    expect(landing).toContain(externalMerge.merge_commit_sha)
+    expect(landing).toContain(externalMerge.candidate_sha)
+    expect(landing).toContain(humanCandidate)
+    expect(landing).toContain('Independent review</dt><dd>Missing')
+    expect(landing).toContain('Acceptance evidence</dt><dd>Missing')
+    expect(landing).toContain('Browser QA')
+    expect(landing).toContain('pnpm test')
+    expect(landing).toContain('Requires a passing result on this candidate')
+    expect(landing).not.toContain('Completed CI')
+    expect(review).toContain(reportCandidate)
+    expect(review).toContain('differs from the merged candidate')
+    expect(review).toContain('Retained report.')
+    expect(review).not.toContain(humanCandidate)
+    expect(human).toContain(humanCandidate)
+    expect(html).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('data-testid="controls-list"')
+    expect(html).not.toContain('data-testid="attention-card"')
+    expect(html).not.toContain('等待重新验证')
+  })
+
+  it('distinguishes satisfied and unknown evidence without inferring a legacy report binding', () => {
+    const html = renderWithDetail({
+      state: 'merged',
+      attention: null,
+      external_merge: {
+        ...externalMerge,
+        independent_review: 'satisfied',
+        acceptance_evidence: 'unknown',
+      },
+    })
+    expect(html).toContain('Independent review</dt><dd>Satisfied')
+    expect(html).toContain('Acceptance evidence</dt><dd>Unknown')
+    expect(textOf(html)).toContain('Report candidate · Unknown')
+    expect(html).toContain('Approved with notes.')
+  })
+
+  it('preserves the ordinary merged detail when the external merge projection is absent', () => {
+    const html = textOf(renderWithDetail({ state: 'merged', attention: null }))
+    expect(html).toContain('data-state="merged"')
+    expect(html).toContain('href="/tasks"')
+    expect(html).toContain('href="https://github.com/ai-daming/clickvibe/pull/279"')
+    expect(html).toContain('Approved with notes.')
+    expect(html).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('external-merge-evidence')
+    expect(html).not.toContain('Report candidate')
+  })
+})
