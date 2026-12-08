@@ -336,30 +336,10 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	// contain the latest origin/<base> before any push, PR write or review
 	// hand-off. The check runs after the controller released its workers and
 	// before the same-HEAD bypass below, so a stale candidate can never be
-	// pushed or frozen into a PR. Queue repos own integration: the pinned
-	// workspace base (the merge-base frozen at Lead preparation) is the
-	// review baseline and the queue builds the exact candidate onto the live
-	// base, so origin movement must not spin the Lead here.
-	fetchedBase, err := e.Worktrees.FetchBase(ctx, repo, ws)
-	if err != nil {
+	// pushed or frozen into a PR.
+	latest, drifted, err := e.gateCandidateAncestry(ctx, task, repo, ws)
+	if err != nil || drifted {
 		return err
-	}
-	latest := ws.BaseSHA
-	if repo.GitMergeQueue == nil {
-		latest = fetchedBase
-		contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
-		if err != nil {
-			return err
-		}
-		if !contains {
-			// Use the previously frozen baseline as stale evidence when present;
-			// on a first Done it is empty, so fall back to the prepared base.
-			stale := task.ReviewedBaseSHA
-			if stale == "" {
-				stale = ws.BaseSHA
-			}
-			return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
-		}
 	}
 	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
 		// Same-HEAD bypass requires a prior freeze. CI routing clears the
@@ -404,8 +384,7 @@ func (e *Engine) readRecordedPR(ctx context.Context, task *store.Task, repo conf
 	}
 	pr, err := e.GitHub.GetPRLifecycle(ctx, repo, task.PRNumber)
 	if err != nil {
-		return merge.PullRequest{}, fmt.Errorf("recheck recorded PR #%d: %s",
-			task.PRNumber, summarizeExecutionError(err.Error()))
+		return merge.PullRequest{}, boundedPhaseCause(fmt.Errorf("recheck recorded PR #%d: %w", task.PRNumber, err))
 	}
 	if err := verifyPRIdentity(task, repo, pr); err != nil {
 		return merge.PullRequest{}, err

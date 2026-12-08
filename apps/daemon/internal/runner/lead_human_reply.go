@@ -171,30 +171,16 @@ func (e *Engine) enterExplicitReview(ctx context.Context, task *store.Task, repo
 	if pr.State != "open" {
 		return e.pauseClosedPR(ctx, task, pr, "关联 PR 需要重新打开后才能复审。")
 	}
-	if pr.HeadSHA != head {
-		return fmt.Errorf("explicit review refused: recorded PR #%d head %s does not match the Lead worktree HEAD %s",
-			task.PRNumber, shortSHA(pr.HeadSHA), shortSHA(head))
-	}
 	latest := ws.BaseSHA
 	if repo.GitMergeQueue == nil {
-		fetched, err := e.Worktrees.FetchBase(ctx, repo, ws)
-		if err != nil {
+		var drifted bool
+		latest, drifted, err = e.gateCandidateAncestry(ctx, task, repo, ws)
+		if drifted || err != nil {
 			return err
 		}
-		contains, err := e.Worktrees.ContainsBase(ctx, ws, fetched)
-		if err != nil {
-			return err
-		}
-		if !contains {
-			// Use the previously frozen baseline as stale evidence when
-			// present; on a first explicit review it is empty.
-			stale := task.ReviewedBaseSHA
-			if stale == "" {
-				stale = ws.BaseSHA
-			}
-			return e.handleBaseDrift(ctx, task, repo, ws, stale, fetched)
-		}
-		latest = fetched
+	}
+	if _, err := e.convergeOpenPR(ctx, task, repo, pr, head, false, e.GitHub.GetPRLifecycle); err != nil {
+		return fmt.Errorf("explicit review: %w", err)
 	}
 	err = e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)

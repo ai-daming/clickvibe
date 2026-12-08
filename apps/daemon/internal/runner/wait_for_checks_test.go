@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,10 +32,13 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 	const advancedBase = "3333333333333333333333333333333333333333"
 	const eligibilityError = "the PR is no longer eligible for review or merge"
 	fetchCause := errors.New("connection reset by peer")
-	fetchErr := fmt.Errorf("runner: fetch base branch: %w", fetchCause)
+	credential := "ghp_leakedtokenvalue"
+	oversized := strings.Repeat("artifact padding ", 512)
+	fetchErr := fmt.Errorf("runner: fetch base branch: %w\ntoken=%s diagnostics=%s", fetchCause, credential, oversized)
 	for _, tc := range []struct {
 		name                                string
 		conflict, draft, mismatch, unfrozen bool
+		staleHead, behind                   bool
 		latest                              string
 		fetchErr                            error
 		wantFetches                         int
@@ -42,15 +46,20 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 		wantMessage                         string
 	}{
 		{name: "conflict with stale aligned snapshot", conflict: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
+		{name: "conflict and stale head share the Git gate", conflict: true, staleHead: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "conflict and mismatch share a fetch", conflict: true, mismatch: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "snapshot mismatch alone detects drift", mismatch: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "snapshot mismatch without drift", mismatch: true, wantFetches: 1, wantErr: merge.ErrStaleReview},
 		{name: "conflict_and_mismatch_without_drift", conflict: true, mismatch: true, wantFetches: 1, wantMessage: eligibilityError},
 		{name: "conflict on current base", conflict: true, wantFetches: 1, wantMessage: eligibilityError},
+		{name: "real conflict and stale head", conflict: true, staleHead: true, wantFetches: 1, wantMessage: eligibilityError},
+		{name: "behind signal with aligned stale base", behind: true, latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "draft", draft: true, wantMessage: eligibilityError},
+		{name: "draft with stale head", draft: true, staleHead: true, latest: advancedBase, wantMessage: eligibilityError},
 		{name: "draft with mismatch", draft: true, conflict: true, mismatch: true, latest: advancedBase, wantMessage: eligibilityError},
 		{name: "fetch failure", conflict: true, fetchErr: fetchErr, wantFetches: 1, wantErr: fetchErr},
-		{name: "aligned pending to green"},
+		{name: "aligned pending to green", wantFetches: 1},
+		{name: "green poll still shows old base", latest: advancedBase, wantFetches: 1, wantErr: baseDriftHandled},
 		{name: "conflict without frozen base", conflict: true, unfrozen: true, wantMessage: eligibilityError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,6 +87,14 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 			if tc.mismatch {
 				latest.BaseSHA = advancedBase
 			}
+			if tc.behind {
+				latest.MergeStatus = "BEHIND"
+				latest.ChecksGreen, latest.ChecksPending = false, true
+			}
+			if tc.staleHead {
+				latest.HeadSHA = advancedBase
+				latest.SameRepositoryHead = true
+			}
 			host := &ciSequenceGitHub{prs: []merge.PullRequest{latest}}
 			engine.GitHub = host
 			authoritativeBase := tc.latest
@@ -95,11 +112,16 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 				if err == nil || err.Error() != tc.wantMessage {
 					t.Errorf("waitForChecks error = %v, want %q", err, tc.wantMessage)
 				}
-			} else if err != tc.wantErr {
-				t.Errorf("waitForChecks error = %v, want %v (same error instance)", err, tc.wantErr)
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Errorf("waitForChecks error = %v, want %v (errors.Is match)", err, tc.wantErr)
 			}
-			if tc.fetchErr != nil && !errors.Is(err, fetchCause) {
-				t.Errorf("waitForChecks error lost fetch cause: %v", err)
+			if tc.fetchErr != nil {
+				if !errors.Is(err, fetchCause) {
+					t.Errorf("waitForChecks error lost fetch cause: %v", err)
+				}
+				if text := err.Error(); !strings.Contains(text, "connection reset by peer") || strings.Contains(text, credential) || strings.Contains(text, "\n") || len(text) > 512 {
+					t.Errorf("waitForChecks error text not bounded and redacted: %q", text)
+				}
 			}
 			if tc.wantErr == nil && tc.wantMessage == "" && (!checked.ChecksGreen || checked.HeadSHA != reviewCandidateHEAD) {
 				t.Errorf("waitForChecks did not return the green candidate: %+v", checked)
@@ -145,5 +167,43 @@ func TestWaitForChecksStrictBaseline(t *testing.T) {
 				t.Errorf("drift event = %+v, want frozen=%s latest=%s branch=%s", event, base, advancedBase, repo.BaseBranch)
 			}
 		})
+	}
+}
+
+func TestWaitForChecksConvergesCandidateHead(t *testing.T) {
+	e, task, repo, _, wsDir := newReviewerFixture(t)
+	green := e.GitHub.(*fakeReviewGitHub).pr
+	green.SameRepositoryHead = true
+	pending := green
+	pending.ChecksGreen, pending.ChecksPending = false, true
+	stale := green
+	stale.HeadSHA = reviewMovedBase
+	e.CIPollInterval, e.CIWaitLimit = time.Millisecond, 3*time.Second
+	base := &checkWaitWorktrees{latest: reviewFrozenBase}
+	e.Worktrees = base
+	reads, proofs := 0, 0
+	e.GitHub = snapshotTestHost{
+		branch: func(_ context.Context, actual config.Repo, branch string) (string, bool, error) {
+			proofs++
+			if actual.Repo != repo.Repo || branch != task.Branch {
+				t.Fatalf("proved %s:%s", actual.Repo, branch)
+			}
+			return reviewCandidateHEAD, true, nil
+		},
+		review: func(_ context.Context, actual config.Repo, number int) (merge.PullRequest, error) {
+			reads++
+			if actual.Repo != repo.Repo || number != task.PRNumber {
+				t.Fatalf("read %s#%d", actual.Repo, number)
+			}
+			if reads == 1 {
+				return stale, nil
+			}
+			return green, nil
+		},
+	}
+	checked, err := e.waitForChecks(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		pending, reviewCandidateHEAD, reviewFrozenBase, false)
+	if err != nil || !checked.ChecksGreen || checked.HeadSHA != reviewCandidateHEAD || reads != 2 || proofs != 1 || base.fetches != 1 {
+		t.Fatalf("CI convergence: PR=%+v reads=%d proofs=%d base fetches=%d err=%v", checked, reads, proofs, base.fetches, err)
 	}
 }

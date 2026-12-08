@@ -1106,7 +1106,7 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 				f.git(f.editor, "push", "origin", "main:refs/heads/release")
 				f.host.onMerge = func() { f.host.pr.BaseBranch = "release" }
 			},
-			wantIn: []string{"readback observed base", `"release"`},
+			wantIn: []string{"readback observed a different base branch"},
 		},
 		{
 			name: "readback-evidence-unavailable",

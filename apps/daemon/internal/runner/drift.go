@@ -154,19 +154,74 @@ func enqueueLeadReviewEvent(tx *store.Tx, task store.Task, repo config.Repo, ws 
 	return err
 }
 
-// confirmBaseDrift fetches the authoritative origin base tip and reports
-// whether it moved past the frozen baseline. Git is authoritative: a failed
-// or ambiguous fetch is an error, never an inferred drift.
-func (e *Engine) confirmBaseDrift(ctx context.Context, repo config.Repo,
-	ws Workspace, frozen string) (string, bool, error) {
-	latest, err := e.Worktrees.FetchBase(ctx, repo, ws)
+// gateCandidateAncestry runs the shared candidate-ancestry gate (daemon.md
+// §6.3) before any push, PR write or review hand-off: the candidate must
+// contain the latest origin/<base_branch>. Queue repos own integration: the
+// Git fetch still proves the target ref exists, but the pinned workspace
+// base (the merge-base frozen at Lead preparation) is the review baseline
+// and the queue builds the exact candidate onto the live base, so origin
+// movement must not spin the Lead. On strict repos a candidate missing the
+// latest base is routed to the Lead through handleBaseDrift; drifted is
+// reported even when that transition errors, so callers stop either way.
+func (e *Engine) gateCandidateAncestry(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace) (string, bool, error) {
+	latest, err := e.checkBase(ctx, repo, ws, "")
 	if err != nil {
 		return "", false, err
 	}
-	if latest == frozen {
-		return latest, false, nil
+	if repo.GitMergeQueue != nil {
+		return ws.BaseSHA, false, nil
 	}
-	return latest, true, nil
+	drifted, err := e.gateCandidateAtBase(ctx, task, repo, ws, latest)
+	return latest, drifted, err
+}
+
+func (e *Engine) gateCandidateAtBase(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, latest string,
+) (bool, error) {
+	contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
+	if err != nil {
+		return false, boundedPhaseCause(fmt.Errorf("check candidate ancestry: %w", err))
+	}
+	if contains {
+		return false, nil
+	}
+	// Use the previously frozen baseline as stale evidence when present; on
+	// a first Done it is empty, so fall back to the prepared base.
+	stale := task.ReviewedBaseSHA
+	if stale == "" {
+		stale = ws.BaseSHA
+	}
+	return true, e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
+}
+
+func (e *Engine) checkBase(ctx context.Context, repo config.Repo, ws Workspace, frozen string) (string, error) {
+	return merge.CheckBase(ctx, frozen, func(ctx context.Context) (string, error) {
+		base, err := e.Worktrees.FetchBase(ctx, repo, ws)
+		if err != nil {
+			return "", boundedPhaseCause(err)
+		}
+		return base, nil
+	})
+}
+
+// gateFrozenBase applies the strict frozen-tip policy. The read may have
+// a shorter deadline than the task context used for the durable handoff.
+func (e *Engine) gateFrozenBase(readCtx, ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, frozen string,
+) error {
+	if repo.GitMergeQueue != nil || frozen == "" {
+		return nil
+	}
+	_, err := e.checkBase(readCtx, repo, ws, frozen)
+	var drift *merge.BaseBranchStaleError
+	if !errors.As(err, &drift) || errors.Is(err, merge.ErrFetchBase) {
+		return err
+	}
+	if err := e.classifyStaleBase(ctx, task, repo, ws, drift, frozen); err != nil {
+		return err
+	}
+	return baseDriftHandled
 }
 
 // reviewBaseline resolves the frozen baseline for a review round before any
@@ -190,36 +245,28 @@ func (e *Engine) reviewBaseline(ctx context.Context, task *store.Task, repo conf
 		}
 		return ws.BaseSHA, false, nil
 	}
-	latest, err := e.Worktrees.FetchBase(ctx, repo, ws)
-	if err != nil {
-		return "", false, err
-	}
-	if task.ReviewedBaseSHA == "" {
-		contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
-		if err != nil {
-			return "", false, err
-		}
-		if !contains {
-			return latest, true, nil
-		}
-		if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
-			return "", false, err
-		}
-		return latest, false, nil
-	}
-	if latest != task.ReviewedBaseSHA {
+	frozen := task.ReviewedBaseSHA
+	latest, err := e.checkBase(ctx, repo, ws, frozen)
+	var drift *merge.BaseBranchStaleError
+	if errors.As(err, &drift) && !errors.Is(err, merge.ErrFetchBase) {
 		return latest, true, nil
 	}
-	// An old Reviewing row may carry a ReviewedBaseSHA frozen before the Done
-	// Gate existed. Git already confirmed the base tip matches, so verify the
-	// exact candidate actually contains that baseline; a stale candidate
-	// routes to drift instead of reviewing (or later approving) without it.
-	contains, err := e.Worktrees.ContainsBase(ctx, ws, task.ReviewedBaseSHA)
 	if err != nil {
 		return "", false, err
+	}
+	// Legacy Reviewing rows could have reached review without Done Gate
+	// ancestry evidence, including rows with an already frozen base.
+	contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
+	if err != nil {
+		return "", false, boundedPhaseCause(fmt.Errorf("check review candidate ancestry: %w", err))
 	}
 	if !contains {
 		return latest, true, nil
+	}
+	if frozen == "" {
+		if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
+			return "", false, err
+		}
 	}
 	return latest, false, nil
 }
