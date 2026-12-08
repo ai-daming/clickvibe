@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,6 +30,13 @@ func (e boundedPhaseError) Unwrap() error { return e.cause }
 func boundedPhaseCause(err error) error {
 	return boundedPhaseError{detail: github.SummarizeDiagnostic(err.Error()), cause: err}
 }
+
+// candidateIdentityError reports a confirmed change to the recorded candidate.
+type candidateIdentityError struct {
+	detail string
+}
+
+func (e candidateIdentityError) Error() string { return e.detail }
 
 func snapshotSHA(sha string) string {
 	if sha == "" {
@@ -63,44 +71,53 @@ func (e *Engine) convergeOpenPR(ctx context.Context, task *store.Task, repo conf
 	}
 	for attempt := 1; ; attempt++ {
 		headMatches := pr.HeadSHA == head && head != ""
+		actualSHA := snapshotSHA(pr.HeadSHA)
+		discrepancy := fmt.Sprintf("PR #%d head expected %s, got %s", number, snapshotSHA(head), actualSHA)
+		if err := ctx.Err(); err != nil {
+			return merge.PullRequest{}, fmt.Errorf("%s: waiting for PR snapshot: %w", discrepancy, err)
+		}
 		var mismatch []string
+		confirmed := false
+		observe := func(settled bool, reason string) {
+			mismatch = append(mismatch, reason)
+			confirmed = confirmed || settled
+		}
 		if number <= 0 || pr.Number != number {
-			mismatch = append(mismatch, fmt.Sprintf("number expected #%d, got #%d", number, pr.Number))
+			observe(number > 0 && pr.Number > 0, fmt.Sprintf("number expected #%d, got #%d", number, pr.Number))
 		}
 		if pr.URL == "" {
-			mismatch = append(mismatch, "missing URL")
+			observe(false, "missing URL")
 		}
 		if pr.HeadBranch != task.Branch {
-			mismatch = append(mismatch, "head branch")
+			observe(pr.HeadBranch != "" && task.Branch != "", "head branch")
 		}
 		if pr.BaseBranch != repo.BaseBranch {
-			mismatch = append(mismatch, "base branch")
+			observe(pr.BaseBranch != "" && repo.BaseBranch != "", "base branch")
 		}
 		if pr.State != "open" {
-			mismatch = append(mismatch, "open state changed to "+snapshotState(pr.State))
+			observe(pr.State == "closed" || pr.State == "merged", "open state changed to "+snapshotState(pr.State))
 		}
 		// Production readers reject cross-repository PRs before returning
 		// evidence. A convergence read additionally requires positive
 		// same-repository evidence, including on the final snapshot.
 		if !pr.SameRepositoryHead && (!headMatches || attempt > 1) {
-			mismatch = append(mismatch, "same repository head unconfirmed")
+			observe(false, "same repository head unconfirmed")
 		}
 		if head == "" || pr.HeadSHA == "" {
-			mismatch = append(mismatch, "missing HEAD")
+			observe(false, "missing HEAD")
 		}
-		actualSHA := snapshotSHA(pr.HeadSHA)
 		if !headMatches && actualSHA == "<invalid>" {
-			mismatch = append(mismatch, "head moved off the recorded candidate (invalid SHA)")
+			observe(false, "head moved off the recorded candidate (invalid SHA)")
 		}
-		discrepancy := fmt.Sprintf("PR #%d head expected %s, got %s", number, snapshotSHA(head), actualSHA)
 		if len(mismatch) != 0 {
-			return merge.PullRequest{}, fmt.Errorf("PR identity does not match (%s): %s", strings.Join(mismatch, ", "), discrepancy)
+			detail := fmt.Sprintf("PR identity does not match (%s): %s", strings.Join(mismatch, ", "), discrepancy)
+			if confirmed {
+				return merge.PullRequest{}, candidateIdentityError{detail}
+			}
+			return merge.PullRequest{}, errors.New(detail)
 		}
 		if headMatches {
 			return pr, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return merge.PullRequest{}, fmt.Errorf("%s: waiting for PR snapshot: %w", discrepancy, err)
 		}
 		if !branchConfirmed {
 			if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {

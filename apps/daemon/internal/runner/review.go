@@ -209,6 +209,16 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		return fmt.Errorf("PR title or body changed while reviewing")
 	}
 	if repo.GitMergeQueue == nil && latest.BaseSHA != frozen {
+		// The target may have moved during the PR read. As at the CI gate,
+		// a Draft does not trigger a drift check.
+		if !latest.IsDraft {
+			if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen); err != nil {
+				if errors.Is(err, baseDriftHandled) {
+					return nil
+				}
+				return err
+			}
+		}
 		return reviewBaseMismatch(latest, frozen)
 	}
 	if repo.GitMergeQueue != nil && verdict.Decision == review.Approve {

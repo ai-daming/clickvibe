@@ -1170,3 +1170,111 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 		})
 	}
 }
+
+type completionBaseWorktrees struct {
+	WorktreeManager
+	base     string
+	fetchErr error
+	fetches  int
+}
+
+func (w *completionBaseWorktrees) FetchBase(context.Context, config.Repo, Workspace) (string, error) {
+	w.fetches++
+	return w.base, w.fetchErr
+}
+
+func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
+	cause := errors.New("connection reset during Git fetch")
+	const secret = "ghp_fetchFixtureSecret"
+	fetchErr := fmt.Errorf("%w\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+	verdict := approvingVerdict(t)
+
+	for _, tc := range []struct {
+		name                               string
+		prBase, gitBase                    string
+		draft                              bool
+		fetchErr, wantErr                  error
+		fetches, driftRounds, reviewRounds int
+		state                              string
+	}{
+		{name: "Git moves during PR read", prBase: reviewMovedBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "Git still matches frozen base", prBase: reviewMovedBase, gitBase: reviewFrozenBase,
+			wantErr: merge.ErrStaleReview, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git refresh fails", prBase: reviewMovedBase, fetchErr: fetchErr,
+			wantErr: merge.ErrFetchBase, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "matching PR takes no extra fetch", prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
+			fetches: 1, reviewRounds: 3, state: store.ReadyToMerge},
+		{name: "Draft mismatch takes no extra fetch", prBase: reviewMovedBase, gitBase: reviewMovedBase, draft: true,
+			wantErr: merge.ErrStaleReview, fetches: 1, reviewRounds: 2, state: store.Reviewing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, task, repo, worktrees, dir := newReviewerFixture(t)
+			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.ReviewedBaseSHA, current.ReviewRounds = reviewFrozenBase, 2
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision := task.Revision
+			git := &completionBaseWorktrees{WorktreeManager: worktrees, base: reviewFrozenBase}
+			pr := engine.GitHub.(*fakeReviewGitHub).pr
+			pr.BaseSHA, pr.IsDraft = tc.prBase, tc.draft
+			prReads := 0
+			engine.Worktrees = git
+			engine.GitHub = snapshotTestHost{
+				review: func(_ context.Context, _ config.Repo, number int) (merge.PullRequest, error) {
+					prReads++
+					if number != task.PRNumber || git.fetches != 1 {
+						t.Fatalf("PR read #%d followed %d base fetches", number, git.fetches)
+					}
+					git.base, git.fetchErr = tc.gitBase, tc.fetchErr
+					return pr, nil
+				},
+			}
+
+			err = engine.completeReview(ctx, &task, repo, Workspace{Dir: dir},
+				reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, verdict, "report")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("completion error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == merge.ErrStaleReview && !strings.Contains(err.Error(), snapshotSHA(reviewMovedBase)) {
+				t.Fatalf("missing observed PR base: %v", err)
+			}
+			if tc.fetchErr != nil && (!errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) ||
+				strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300) {
+				t.Fatalf("unexpected fetch diagnostic: %v", err)
+			}
+			if git.fetches != tc.fetches || prReads != 1 {
+				t.Fatalf("base fetches=%d PR reads=%d, want %d and 1", git.fetches, prReads, tc.fetches)
+			}
+
+			current, err := engine.Store.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.State != tc.state || current.BaseDriftRounds != tc.driftRounds || current.ReviewRounds != tc.reviewRounds {
+				t.Fatalf("state=%s drift rounds=%d review rounds=%d, want %s/%d/%d",
+					current.State, current.BaseDriftRounds, current.ReviewRounds, tc.state, tc.driftRounds, tc.reviewRounds)
+			}
+			mail, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+			if err != nil || len(mail) != tc.driftRounds {
+				t.Fatalf("Lead mailbox = %+v (%v), want %d events", mail, err, tc.driftRounds)
+			}
+			if tc.driftRounds == 1 {
+				var event baseDriftEvent
+				if err := json.Unmarshal(mail[0].Payload, &event); err != nil || mail[0].Kind != store.MailboxBaseBranchStale ||
+					event.FrozenSHA != reviewFrozenBase || event.LatestSHA != reviewMovedBase || current.ReviewedBaseSHA != "" ||
+					current.ResumeState != "" || current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.ReviewReport != "" {
+					t.Fatalf("invalid Lead handoff: event=%+v (%v), task=%+v", event, err, current)
+				}
+			}
+			if tc.wantErr != nil && (current.Revision != revision || current.ReviewedBaseSHA != reviewFrozenBase ||
+				current.ReviewedSHA != "" || current.ReviewReport != "") {
+				t.Fatalf("failed completion wrote task state: %+v", current)
+			}
+		})
+	}
+}

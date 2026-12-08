@@ -55,11 +55,18 @@ func (e *Engine) confirmPushedBranch(ctx context.Context, task *store.Task, repo
 	if err != nil {
 		return boundedPhaseCause(fmt.Errorf("read authoritative remote branch tip: %w", err))
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("read authoritative remote branch tip: %w", err)
+	}
 	if !exists || actual != head || head == "" {
 		if !exists {
 			actual = ""
 		}
-		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD (expected %s, got %s)", snapshotSHA(head), snapshotSHA(actual))
+		detail := fmt.Sprintf("GitHub did not confirm the pushed branch at the journaled HEAD (expected %s, got %s)", snapshotSHA(head), snapshotSHA(actual))
+		if head == "" || (exists && !merge.ValidCommitOID(actual)) {
+			return errors.New(detail)
+		}
+		return candidateIdentityError{detail}
 	}
 	return nil
 }

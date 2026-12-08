@@ -91,7 +91,7 @@ func (e *Engine) finishReviewerTakeover(ctx context.Context, task *store.Task, r
 func (e *Engine) CheckReviewTakeover(ctx context.Context, task store.Task, b store.ReviewBinding) (store.ReviewObservation, error) {
 	repo, err := e.ResolveRepo(ctx, task.Repo)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: resolve repository: %w", err)
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: resolve repository: %w", err))
 	}
 	if task.EffectiveBaseBranch != "" {
 		repo.BaseBranch = task.EffectiveBaseBranch
@@ -122,14 +122,18 @@ func (e *Engine) CheckReviewTakeover(ctx context.Context, task store.Task, b sto
 	}
 	pr, err = e.convergeOpenPR(ctx, &task, repo, pr, b.CandidateSHA, false, e.GitHub.GetPR)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("%w: %w", store.ErrConflict, err)
+		var identity candidateIdentityError
+		if errors.As(err, &identity) {
+			return store.ReviewObservation{}, fmt.Errorf("%w: %w", store.ErrConflict, err)
+		}
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: converge PR snapshot: %w", err))
 	}
 	if pr.BaseSHA != b.BaseSHA {
 		return store.ReviewObservation{}, store.ErrConflict
 	}
 	live, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: read Issue contract: %w", err)
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: read Issue contract: %w", err))
 	}
 	if validateReviewIssue(live, &task, repo) != nil || issueReviewDigest(live.Body) != b.IssueDigest {
 		return store.ReviewObservation{}, store.ErrConflict
