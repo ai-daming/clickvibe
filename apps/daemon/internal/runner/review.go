@@ -281,9 +281,12 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if verdict.Decision == review.Approve && !evidenceMissing {
 			t.ReviewedSHA = head
 		}
-		// Replacing the report also replaces its verification snapshot.
+		// Replacing the report also replaces its verification snapshot. Every
+		// validated bound verdict can still reach an eligible human wait,
+		// directly or through Lead, so each persists its frozen verification;
+		// unbound verdicts keep no snapshot.
 		t.ReviewerVerification = nil
-		if issueDigest != "" && verdict.Decision == review.Approve {
+		if issueDigest != "" {
 			t.ReviewerVerification = &store.ReviewerVerification{ReviewVerification: detail, PRDigest: digest}
 		}
 		if designTrip {

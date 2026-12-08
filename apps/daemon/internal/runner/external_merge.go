@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -87,28 +88,35 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 	}
 	verification, takeover := attention.ReviewVerification(), attention.ReviewTakeover()
 	snapshot := task.ReviewerVerification
-	snapshotRecorded := snapshot != nil && snapshot.PRDigest != "" && task.ReviewReport != ""
+	snapshotDecision := frozenReviewerDecision(task, reviewed)
+	requirementScope := reviewed
 	switch {
 	case verification != nil:
 		currentScope, requirements = verification.ReviewBinding, verification.Requirements
+		requirementScope = currentScope
 	case takeover != nil:
 		currentScope, requirements = takeover.ReviewBinding, takeover.Requirements
-	case snapshotRecorded && snapshot.ReviewBinding == reviewed && reviewed.BaseSHA != "" && reviewed.IssueDigest != "":
-		requirements = snapshot.Requirements
+		requirementScope = currentScope
+	case snapshotDecision != "":
+		requirementScope, requirements = snapshot.ReviewBinding, snapshot.Requirements
 	}
 	// The lifecycle response's base ref can have advanced after landing. Use
 	// the frozen base in the local binding, along with the verified base name.
-	bound := currentScope.PRNumber == pr.Number && currentScope.CandidateSHA == pr.HeadSHA &&
-		currentScope.BaseBranch == repo.BaseBranch && currentScope.BaseSHA != "" && currentScope.IssueDigest != ""
+	exact := func(scope store.ReviewBinding) bool {
+		return scope.PRNumber == pr.Number && scope.CandidateSHA == pr.HeadSHA &&
+			scope.BaseBranch == repo.BaseBranch && scope.BaseSHA != "" && scope.IssueDigest != ""
+	}
+	bound := exact(currentScope)
 
 	human, err := tx.LatestHumanReview(task.ID)
 	if err != nil {
 		return err
 	}
-	exactRequirements := bound
+	exactRequirements := exact(requirementScope)
 	if human != nil && human.ReviewBinding == currentScope && bound {
 		if requirements == nil {
 			requirements = human.Requirements
+			exactRequirements = true
 		}
 		if human.Accepted && human.Verdict == "pass" {
 			detail.IndependentReview = store.MergeEvidenceSatisfied
@@ -122,8 +130,7 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 		requirements = human.Requirements
 		exactRequirements = false
 	}
-	if bound && snapshotRecorded && snapshot.ReviewBinding == currentScope && (reviewed == currentScope || verification != nil) {
-		// The snapshot is committed from the validated approval alongside the report.
+	if bound && snapshotDecision == review.Approve && snapshot.ReviewBinding == currentScope && (reviewed == currentScope || verification != nil) {
 		detail.IndependentReview = store.MergeEvidenceSatisfied
 	} else if snapshot == nil {
 		if verdict, parseErr := review.Parse(task.ReviewReport); parseErr == nil &&
@@ -163,6 +170,44 @@ func settleExternalMergeEvidence(tx *store.Tx, task *store.Task, repo config.Rep
 	task.ExternalMerge = detail
 	task.ResumeState = ""
 	return nil
+}
+
+// A WAIT or CHANGES_REQUIRED report binds its verification to the original
+// candidate even though the task has no approved review baseline.
+func frozenReviewerDecision(task *store.Task, reviewed store.ReviewBinding) string {
+	snapshot := task.ReviewerVerification
+	if snapshot == nil || snapshot.PRDigest == "" || reviewed.BaseSHA == "" ||
+		reviewed.BaseBranch == "" || reviewed.IssueDigest == "" {
+		return ""
+	}
+	// The snapshot was written with a validated verdict. Read only the report
+	// fields that bind it to the snapshot, leaving optional evidence untouched.
+	raw := strings.TrimSpace(task.ReviewReport)
+	if body, fenced := strings.CutPrefix(raw, "```json\n"); fenced {
+		var closed bool
+		raw, closed = strings.CutSuffix(body, "\n```")
+		if !closed {
+			return ""
+		}
+	}
+	var verdict struct {
+		Decision string `json:"decision"`
+		Baseline string `json:"baseline"`
+	}
+	if json.Unmarshal([]byte(raw), &verdict) != nil || verdict.Baseline == "" ||
+		(reviewed.CandidateSHA != "" && (verdict.Decision != review.Approve || verdict.Baseline != reviewed.CandidateSHA)) {
+		return ""
+	}
+	reviewed.CandidateSHA = verdict.Baseline
+	if snapshot.ReviewBinding != reviewed {
+		return ""
+	}
+	switch verdict.Decision {
+	case review.Approve, review.Wait, review.ChangesRequired:
+		return verdict.Decision
+	default:
+		return ""
+	}
 }
 
 func missingMergeRequirements(previous []review.RequirementStatus) []review.RequirementStatus {

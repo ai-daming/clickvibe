@@ -129,3 +129,46 @@ func TestExternalMergeActiveReviewEvidenceOverridesHistoricalReviewer(t *testing
 		})
 	}
 }
+
+func TestExternalMergeRejectsUnrelatedReviewerSnapshot(t *testing.T) {
+	for _, field := range []string{"report", "decision", "candidate", "PR", "PR digest", "base SHA", "base branch", "Issue digest", "reviewed SHA"} {
+		t.Run(field, func(t *testing.T) {
+			binding := store.ReviewBinding{PRNumber: 2, CandidateSHA: strings.Repeat("a", 40),
+				BaseSHA: strings.Repeat("b", 40), BaseBranch: "main", IssueDigest: "frozen"}
+			reviewed := binding
+			reviewed.CandidateSHA = ""
+			report := fmt.Sprintf("```json\n{\"decision\":\"WAIT\",\"baseline\":%q,\"summary\":\"waiting\"}\n```", binding.CandidateSHA)
+			snapshot := &store.ReviewerVerification{
+				ReviewVerification: store.ReviewVerification{ReviewBinding: binding},
+				PRDigest:           "frozen-pr",
+			}
+			task := store.Task{ReviewReport: report, ReviewerVerification: snapshot}
+			if got := frozenReviewerDecision(&task, reviewed); got != review.Wait {
+				t.Fatalf("valid fenced report decision=%q", got)
+			}
+			switch field {
+			case "report":
+				task.ReviewReport = "unrelated report"
+			case "decision":
+				task.ReviewReport = strings.Replace(report, review.Wait, "UNKNOWN", 1)
+			case "candidate":
+				snapshot.CandidateSHA = strings.Repeat("c", 40)
+			case "PR":
+				snapshot.PRNumber++
+			case "PR digest":
+				snapshot.PRDigest = ""
+			case "base SHA":
+				snapshot.BaseSHA = strings.Repeat("d", 40)
+			case "base branch":
+				snapshot.BaseBranch = "other"
+			case "Issue digest":
+				snapshot.IssueDigest = "updated"
+			case "reviewed SHA":
+				reviewed.CandidateSHA = binding.CandidateSHA
+			}
+			if got := frozenReviewerDecision(&task, reviewed); got != "" {
+				t.Fatalf("unrelated snapshot accepted with decision=%q", got)
+			}
+		})
+	}
+}
