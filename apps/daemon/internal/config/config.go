@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 )
@@ -844,7 +845,19 @@ type RepoOverrideFields struct {
 }
 
 // WithOverrideFields also reports the values that must be persisted sparsely.
+// Persisted rows keep the legacy branch syntax so overrides written before the
+// stricter update rules still load.
 func (r Repo) WithOverrideFields(data []byte) (Repo, RepoOverrideFields, error) {
+	return r.applyOverride(data, false)
+}
+
+// WithOverrideUpdate applies an incoming sparse override and screens supplied
+// branch names for compatibility with Intake and Bridge.
+func (r Repo) WithOverrideUpdate(data []byte) (Repo, RepoOverrideFields, error) {
+	return r.applyOverride(data, true)
+}
+
+func (r Repo) applyOverride(data []byte, updating bool) (Repo, RepoOverrideFields, error) {
 	var supplied RepoOverrideFields
 	if len(data) == 0 {
 		return r, supplied, nil
@@ -860,7 +873,9 @@ func (r Repo) WithOverrideFields(data []byte) (Repo, RepoOverrideFields, error) 
 	out := r
 	var branch string
 	if ov.BaseBranch != nil {
-		if err := json.Unmarshal(ov.BaseBranch, &branch); err != nil || !validShortGitBranch(branch) {
+		// JSON decoding replaces invalid UTF-8, so inspect the raw field as well.
+		if err := json.Unmarshal(ov.BaseBranch, &branch); err != nil || !validShortGitBranch(branch) ||
+			(updating && (!utf8.Valid(ov.BaseBranch) || !safeOverrideTarget(branch))) {
 			return r, supplied, fmt.Errorf("config: repo override base_branch must be a nonempty short Git branch name")
 		}
 		out.BaseBranch = branch
@@ -896,6 +911,14 @@ func (r Repo) WithOverrideFields(data []byte) (Repo, RepoOverrideFields, error) 
 		return r, supplied, fmt.Errorf("config: %w", err)
 	}
 	return out, RepoOverrideFields{BaseBranch: branch, MaxActiveTasks: ov.MaxActiveTasks.value}, nil
+}
+
+// safeOverrideTarget adds the consumer restrictions to the legacy refname rules.
+func safeOverrideTarget(branch string) bool {
+	return branch != "@" && !strings.HasPrefix(strings.ToLower(branch), "refs/") &&
+		!strings.ContainsFunc(branch, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+		})
 }
 
 // Apply Git's refname rules for refs/heads/<branch> and require a short

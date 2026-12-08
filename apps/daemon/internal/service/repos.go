@@ -85,7 +85,14 @@ func (r Repos) Get(ctx context.Context, name string) (config.Repo, string, error
 		return config.Repo{}, "", store.ErrNotFound
 	}
 	overlay, err := r.Store.Override(ctx, base.Repo)
+	hasOverride := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return config.Repo{}, "", fmt.Errorf("%w: %w", config.ErrRepoConfigStorage, err)
+	}
 	repo, etag, _, err := withOverride(base, overlay, err)
+	if err != nil && hasOverride {
+		err = fmt.Errorf("%w: %w", config.ErrInvalidSavedRepoOverride, err)
+	}
 	return repo, etag, err
 }
 
@@ -190,7 +197,7 @@ func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, pa
 	if etag != expected {
 		return config.Repo{}, "", store.ErrConflict
 	}
-	updated, supplied, err := current.WithOverrideFields(payload)
+	updated, supplied, err := current.WithOverrideUpdate(payload)
 	if err != nil {
 		return config.Repo{}, "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}

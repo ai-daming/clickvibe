@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -20,7 +21,14 @@ func (s *server) handleGetRepoConfig(w http.ResponseWriter, r *http.Request) {
 
 	cfg, etag, err := s.opts.Repo(r.Context(), repo)
 	if err != nil {
-		s.mapError(w, err)
+		switch {
+		case errors.Is(err, config.ErrInvalidSavedRepoOverride):
+			writeError(w, http.StatusInternalServerError, "invalid_saved_repo_override", "saved repository override is invalid")
+		case errors.Is(err, config.ErrRepoConfigStorage):
+			writeError(w, http.StatusInternalServerError, "repo_config_storage_unavailable", "repository configuration storage is unavailable")
+		default:
+			s.mapError(w, err)
+		}
 		return
 	}
 

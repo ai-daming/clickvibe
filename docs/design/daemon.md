@@ -409,7 +409,7 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
 
-仓库配置 PUT 可提交非空的 Git 短分支名 `base_branch`，只在本地校验名称。显式值作为仓库默认目标分支持久化到 SQLite，并在后续省略该字段的 PUT 和重启后保留。未设置分支覆盖的仓库（包括旧的覆盖记录）沿用当前加载的文件配置，其他字段的 PUT 不会固化继承值。仓库配置 GET 返回生效的 `config.base_branch`，分支变化会更新 ETag。PUT 使用 `If-Match` 做乐观锁比较，带幂等键的成功更新与响应记录在同一事务提交，原样重放返回已保存的响应。
+仓库配置 PUT 可提交非空的 Git 短分支名 `base_branch`，在进程内校验与 Intake 和分支高亮兼容的名称语法。先前保存的分支名仍可读取，可携带当前 ETag 提交有效名称替换。显式值作为仓库默认目标分支持久化到 SQLite，并在后续省略该字段的 PUT 和重启后保留。未设置分支覆盖的仓库（包括旧的覆盖记录）沿用当前加载的文件配置，其他字段的 PUT 不会固化继承值。仓库配置 GET 返回生效的 `config.base_branch`，分支变化会更新 ETag。PUT 使用 `If-Match` 做乐观锁比较，带幂等键的成功更新与响应记录在同一事务提交，原样重放返回已保存的响应。GET 读取到无效的已保存覆盖或遇到存储错误时，分别返回固定的 `invalid_saved_repo_override` 或 `repo_config_storage_unavailable` 原因。Intake 在当前话题提示联系管理员，Bridge 对存储故障执行限时的读取重试。
 
 任务列表、任务详情和携带任务快照的 `task.updated` 事件在任务对象顶层返回字符串 `default_base_branch`。读取任务或发送事件时，Daemon 使用仓库配置接口的同一生效配置（含运行时覆写）。历史任务和重放事件也使用读取时的配置。仓库已移除或配置无法读取时，该字段为空字符串，任务仍可读取。列表和每批 SSE 事件按仓库复用本地配置读取结果。事件游标和其他字段沿用持久化事件，任务已绑定的目标仍由 `effective_base_branch` 表示。
 

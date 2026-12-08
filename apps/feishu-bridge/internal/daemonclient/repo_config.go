@@ -59,6 +59,9 @@ func (c *Client) RepoConfig(ctx context.Context, repo string) (RepoConfig, error
 func transientRepoConfigRead(err error) bool {
 	var status *Error
 	if errors.As(err, &status) {
+		if status.Status == http.StatusInternalServerError && status.Code == "invalid_saved_repo_override" {
+			return false
+		}
 		switch status.Status {
 		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
 			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

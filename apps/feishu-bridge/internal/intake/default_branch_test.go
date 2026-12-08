@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,6 +60,7 @@ func TestIntakeRepoConfigFailure(t *testing.T) {
 		{"unavailable", "503", 503, "", 3},
 		{"server error", "500", 500, "", 3},
 		{"timeout", "deadline exceeded", 0, "", 3},
+		{"legacy shorthand", "invalid branch name", 200, `{"config":{"base_branch":"@"}}`, 1},
 		{"invalid branch", "invalid branch name", 200, `{"config":{"base_branch":"bad..opaque-daemon-fixture"}}`, 1},
 		{"missing branch", "base_branch", 200, `{"config":{}}`, 1},
 		{"malformed config", "decode response", 200, `{"config":{"base_branch":42}}`, 1},
@@ -106,6 +108,76 @@ func TestIntakeRepoConfigFailure(t *testing.T) {
 	}
 }
 
+func TestIntakeDaemonRepoConfigReadFailures(t *testing.T) {
+	cases := []struct {
+		code, reason string
+		attempts     int32
+	}{
+		{"invalid_saved_repo_override", "saved repository override is invalid", 1},
+		{"repo_config_storage_unavailable", "repository configuration storage is unavailable", 3},
+	}
+	var captured []string
+	if path := os.Getenv("CLICKVIBE_TEST_REPO_CONFIG_RESPONSES"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured = strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+		if len(captured) != len(cases) {
+			t.Fatalf("captured %d responses, want %d", len(captured), len(cases))
+		}
+	}
+	for i, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			status := http.StatusInternalServerError
+			body := fmt.Sprintf("{\"error\":{\"code\":%q,\"message\":%q}}\n", tc.code, tc.reason)
+			if captured != nil {
+				want := fmt.Sprintf("%d %q", status, body)
+				if captured[i] != want {
+					t.Fatalf("Daemon response = %s, want %s", captured[i], want)
+				}
+				code, quotedBody, _ := strings.Cut(captured[i], " ")
+				status, _ = strconv.Atoi(code)
+				body, _ = strconv.Unquote(quotedBody)
+			}
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			dir := t.TempDir()
+			gitCalls := filepath.Join(dir, "git-calls")
+			t.Setenv("CLICKVIBE_TEST_GIT_CALLS", gitCalls)
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\necho git >> \"$CLICKVIBE_TEST_GIT_CALLS\"\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			attempts := useRepoConfigFixture(t, e, 0, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				fmt.Fprint(w, body)
+			})
+			submitBranchTestTurn(t, e, "m1", "请新建 issue：修复登录跳转", attRequester, "text")
+			e.svc.processIntake(t.Context(), e.intake)
+			item, err := e.db.OutboxItem(t.Context(), "notice:intake:"+e.intake.ID+":reply:m1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("读取仓库默认分支失败（daemonclient: daemon status %d (%s): %s）。请联系管理员检查 Daemon 仓库配置，恢复后在当前话题继续提交需求。", status, tc.code, tc.reason)
+			if payload.Text != want {
+				t.Fatalf("recovery notice = %q, want %q", payload.Text, want)
+			}
+			if _, err := os.Stat(gitCalls); !os.IsNotExist(err) {
+				t.Fatalf("Git ran or its call log was inaccessible: %v", err)
+			}
+			if attempts.Load() != tc.attempts || e.ag.callCount() != 0 || e.gh.attempts != 0 {
+				t.Fatalf("GET attempts=%d, agent calls=%d, create attempts=%d", attempts.Load(), e.ag.callCount(), e.gh.attempts)
+			}
+		})
+	}
+}
+
 func TestIntakeRepoConfigRuntimeDefault(t *testing.T) {
 	e := newPromotionEnv(t)
 	e.svc.opts.Debounce = 0
@@ -117,11 +189,11 @@ func TestIntakeRepoConfigRuntimeDefault(t *testing.T) {
 		case 2:
 			writeRepoConfig(w, "v2")
 		default:
-			writeRepoConfig(w, "release/new-default")
+			writeRepoConfig(w, "release/next")
 		}
 	})
 	origin := initOrigin(t)
-	pushBranchContent(t, origin, "release/new-default", "runtime override", true)
+	pushBranchContent(t, origin, "release/next", "runtime override", true)
 	dir := t.TempDir()
 	agent := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
 	agent.githubRepo = func(string) string { return origin }

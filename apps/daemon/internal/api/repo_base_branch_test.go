@@ -102,12 +102,27 @@ func TestRepoBaseBranchPUTProjection(t *testing.T) {
 	requireCode(t, request(h, http.MethodPut, path, body, map[string]string{
 		"If-Match": tag, "Idempotency-Key": "set-branch",
 	}), http.StatusUnauthorized)
-	for _, branch := range []string{`""`, `null`, `"bad..branch"`, `"bad\nfixture-secret"`, `"refs/heads/main"`} {
+	before, err := db.Override(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range []string{
+		`""`, `null`, `"@"`, `"HEAD"`, `"@{1}"`, `"-main"`,
+		`"refs/heads/main"`, `"ReFs/heads/main"`, `"bad..branch"`, `"bad\nfixture-secret"`,
+		`"bad\u0085branch"`, `"bad\u009fbranch"`, `"bad\u200dbranch"`, `"bad\u202Ebranch"`,
+		`"bad\u00a0branch"`, `"bad\u007fbranch"`, `"bad//branch"`, `"bad/"`,
+		`"bad/.branch"`, `"bad.lock/branch"`, `"bad/branch."`, `"bad/branch?"`,
+		"\"bad\xffbranch\"",
+	} {
 		rejected := put(tag, "set-branch", `{"base_branch":`+branch+`}`)
 		requireAPIError(t, rejected, http.StatusBadRequest, "invalid_request", "invalid request")
 	}
 	if got := get("integration", "ready"); got != tag {
 		t.Fatal("rejected write changed ETag")
+	}
+	after, err := db.Override(ctx, repo)
+	if err != nil || after.ETag != before.ETag || string(after.Payload) != string(before.Payload) || wakes != 1 {
+		t.Fatalf("rejected PUT changed override or woke scheduler: row=%+v wakes=%d error=%v", after, wakes, err)
 	}
 
 	first := put(tag, "set-branch", body)
@@ -151,7 +166,8 @@ func TestRepoBaseBranchPUTProjection(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h = newHandler(open(), "changed-file-default")
+	db = open()
+	h = newHandler(db, "changed-file-default")
 	calls, schedulerWakes := updates, wakes
 	replay := put(tag, "set-branch", body)
 	if replay.Code != http.StatusOK || replay.Header().Get("Idempotent-Replay") != "true" ||
@@ -161,5 +177,30 @@ func TestRepoBaseBranchPUTProjection(t *testing.T) {
 	}
 	if get(target, "ship") != afterSparse {
 		t.Fatal("restart or replay changed the explicit override ETag")
+	}
+
+	// The previous writer could store @. Read it with its original ETag so
+	// an administrator can replace it through the normal authenticated CAS.
+	current, err := db.Override(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.PutOverride(repo, current.ETag, store.Override{
+			Payload: []byte(`{"base_branch":"@","required_label":"ship"}`), ETag: `"old-writer"`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldTag := get("@", "ship")
+	if oldTag != `"old-writer"` {
+		t.Fatalf("legacy override ETag = %q", oldTag)
+	}
+	const repairedBranch = "release/日本語@next.LOCK"
+	const repair = `{"base_branch":"release/日本語@next.LOCK"}`
+	requireCode(t, put(afterSparse, "repair-branch", repair), http.StatusConflict)
+	repairedTag := checkConfig(put(oldTag, "repair-branch", repair), repairedBranch, "ship")
+	if repairedTag == oldTag || get(repairedBranch, "ship") != repairedTag {
+		t.Fatal("repair did not replace the legacy override")
 	}
 }

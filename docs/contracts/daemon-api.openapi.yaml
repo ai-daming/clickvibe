@@ -299,12 +299,23 @@ paths:
                 $ref: '#/components/schemas/RepoConfigEnvelope'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/Internal' }
+        '500':
+          description: 已保存的配置覆盖无效（invalid_saved_repo_override）或仓库配置存储不可用（repo_config_storage_unavailable）。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                invalidOverride:
+                  value:
+                    error: { code: invalid_saved_repo_override, message: saved repository override is invalid }
+                storageUnavailable:
+                  value:
+                    error: { code: repo_config_storage_unavailable, message: repository configuration storage is unavailable }
     put:
       tags: [repos]
       summary: 更新仓库策略覆盖
       description: >-
-        未提供的字段沿用现有覆盖或继续继承。`base_branch` 仅在本地校验 Git 分支名语法。
+        未提供的字段沿用现有覆盖或继续继承。`base_branch` 使用与 Intake 和分支高亮兼容的短分支名语法，在进程内校验。
         生效默认分支变化会更新 ETag，已绑定的任务目标保持原值。
         带幂等键的成功更新和响应在同一事务提交。相同键、方法、路径、请求体和 If-Match
         重放已保存的响应，复用同一键提交不同请求返回 409。
