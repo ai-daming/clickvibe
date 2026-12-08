@@ -133,9 +133,13 @@ func TestRepoOverrideETagStrongTokenLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			tagWithBranch := func(version string) string {
+				return fmt.Sprintf("\"%x\"", sha256.Sum256([]byte(version+"\x00base_branch=main")))
+			}
+			wantExposed := tagWithBranch(tc.exposed)
 			got, exposed, err := repos.Get(ctx, repo)
-			if err != nil || exposed != tc.exposed || got.RequiredLabel != "ship-it" {
-				t.Fatalf("GET label = %q, ETag = %q, err = %v; want ship-it and %q", got.RequiredLabel, exposed, err, tc.exposed)
+			if err != nil || exposed != wantExposed || got.RequiredLabel != "ship-it" {
+				t.Fatalf("GET label = %q, ETag = %q, err = %v; want ship-it and %q", got.RequiredLabel, exposed, err, wantExposed)
 			}
 
 			update := func(match string) (string, error) {
@@ -167,8 +171,8 @@ func TestRepoOverrideETagStrongTokenLifecycle(t *testing.T) {
 			}
 			saved, err := db.Override(ctx, repo)
 			want := fmt.Sprintf("\"%x\"", sha256.Sum256(saved.Payload))
-			if err != nil || saved.ETag != want || next != want || next == exposed {
-				t.Fatalf("stored ETag = %q, update ETag = %q, err = %v; want fresh %q", saved.ETag, next, err, want)
+			if err != nil || saved.ETag != want || next != tagWithBranch(want) || next == exposed {
+				t.Fatalf("stored ETag = %q, update ETag = %q, err = %v; want %q and %q", saved.ETag, next, err, want, tagWithBranch(want))
 			}
 			got, etag, err := repos.Get(ctx, repo)
 			if err != nil || etag != next || got.RequiredLabel != "ship-it-v2" {
@@ -254,9 +258,7 @@ func TestRepoFileCapSnapshotsPreserveLegacyOverrides(t *testing.T) {
 		}
 		return etag
 	}
-	if got := check("acme/legacy", 0); got != legacyTag {
-		t.Fatalf("legacy ETag = %q, want %q", got, legacyTag)
-	}
+	initialLegacyTag := check("acme/legacy", 0)
 	explicitBaseTag := check("acme/explicit", 2)
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		_, _, err := repos.Update(ctx, tx, "acme/explicit", explicitBaseTag, []byte(`{"max_active_tasks":2}`))
@@ -267,8 +269,8 @@ func TestRepoFileCapSnapshotsPreserveLegacyOverrides(t *testing.T) {
 	explicitTag := check("acme/explicit", 2)
 	repos.PublishFileCaps(map[string]int{"acme/legacy": 3, "acme/explicit": 4, "acme/new": 8})
 	inheritedTag := check("acme/legacy", 3)
-	if inheritedTag == legacyTag || !config.IsStrongRepoETag(inheritedTag) {
-		t.Fatalf("positive inherited cap ETag = %q, legacy = %q", inheritedTag, legacyTag)
+	if inheritedTag == initialLegacyTag || !config.IsStrongRepoETag(inheritedTag) {
+		t.Fatalf("positive inherited cap ETag = %q, initial = %q", inheritedTag, initialLegacyTag)
 	}
 	if got := check("acme/explicit", 2); got != explicitTag {
 		t.Fatalf("positive explicit cap ETag changed from %q to %q", explicitTag, got)
@@ -282,8 +284,8 @@ func TestRepoFileCapSnapshotsPreserveLegacyOverrides(t *testing.T) {
 		t.Fatalf("Resolve cap = %d, err = %v; want 3", repo.MaxActiveTasks, err)
 	}
 	repos.PublishFileCaps(map[string]int{"acme/legacy": 0, "acme/explicit": 9})
-	if got := check("acme/legacy", 0); got != legacyTag {
-		t.Fatalf("reverted ETag = %q, want %q", got, legacyTag)
+	if got := check("acme/legacy", 0); got != initialLegacyTag {
+		t.Fatalf("reverted ETag = %q, want %q", got, initialLegacyTag)
 	}
 	if got := check("acme/explicit", 2); got != explicitTag {
 		t.Fatalf("explicit ETag changed from %q to %q", explicitTag, got)

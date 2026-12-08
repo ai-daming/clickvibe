@@ -57,7 +57,6 @@ const (
 	DefaultIntakeBackend           = IntakeBackendPi
 	DefaultIntakeModel             = "zai/glm-5.3-flash"
 	DefaultFeishuDomain            = "https://open.feishu.cn"
-	DefaultBaseBranch              = "main"
 	DefaultNotifyMode              = NotifyCompact
 )
 
@@ -85,7 +84,6 @@ type Route struct {
 	Bot         string `json:"bot"`
 	ChatID      string `json:"chat_id"`
 	Repo        string `json:"repo"`
-	BaseBranch  string `json:"base_branch"`
 	GHConfigDir string `json:"gh_config_dir"`
 	NotifyMode  string `json:"notify_mode"`
 	AllowIntake bool   `json:"allow_intake"`
@@ -338,9 +336,6 @@ func (c *Config) applyDefaults() {
 		agent.FetchMinIntervalSeconds = DefaultFetchMinIntervalSeconds
 	}
 	for i := range c.Routes {
-		if c.Routes[i].BaseBranch == "" {
-			c.Routes[i].BaseBranch = DefaultBaseBranch
-		}
 		if c.Routes[i].NotifyMode == "" {
 			c.Routes[i].NotifyMode = DefaultNotifyMode
 		}
@@ -577,9 +572,6 @@ func (c Config) Validate() error {
 		case NotifyQuiet, NotifyCompact, NotifyVerbose:
 		default:
 			return fmt.Errorf("routes[%d].notify_mode %q must be quiet, compact or verbose", i, route.NotifyMode)
-		}
-		if route.BaseBranch == "" {
-			return fmt.Errorf("routes[%d].base_branch is required", i)
 		}
 		chatKey := route.Bot + "\x00" + route.ChatID
 		if prev, ok := seenBotChat[chatKey]; ok {

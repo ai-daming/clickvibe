@@ -137,7 +137,6 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("list unknown promotions: %w", err)
 	}
-	pipeline := newIntake(cfg, db, bots)
 	for _, in := range unknown {
 		// Route by the intake's ORIGINAL bot/chat pair, never by repo: the
 		// chat may have been re-routed to another repo since, and using that
@@ -180,7 +179,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Config:  &cfg,
 		Store:   db,
 		Bridge:  bridgeSvc,
-		Intake:  pipeline,
+		Intake:  newIntake(cfg, db, bots, routing),
 		Bots:    bots,
 		Nodes:   clients,
 		Routing: routing,
@@ -189,7 +188,8 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	return a.run(ctx)
 }
 
-func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Client) *intake.Service {
+// newIntake builds the intake pipeline from configuration.
+func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Client, routing map[string]*daemonclient.Client) *intake.Service {
 	opts := intake.PiOptions{
 		Model:            cfg.IntakeAgent.Model,
 		WorkCacheDir:     cfg.IntakeAgent.WorkCacheDir,
@@ -212,6 +212,14 @@ func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Clien
 		Debounce:           time.Duration(cfg.IntakeDebounceMS) * time.Millisecond,
 		Agent:              agent,
 		GitHub:             intake.NewGH(),
+		DefaultBranch: func(ctx context.Context, repo string) (string, error) {
+			client := routing[lowerRepo(repo)]
+			if client == nil {
+				return "", fmt.Errorf("仓库缺少所属 Daemon")
+			}
+			result, err := client.RepoConfig(ctx, repo)
+			return result.Config.BaseBranch, err
+		},
 		// Download fetches resources with the SELECTED bot's transport
 		// client; the map itself is never handed across the boundary.
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {

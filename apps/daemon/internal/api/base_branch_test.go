@@ -20,9 +20,10 @@ import (
 )
 
 type taskBranchFields struct {
-	declared   string
-	diagnostic string
-	effective  string
+	declared    string
+	diagnostic  string
+	effective   string
+	repoDefault string
 }
 
 func TestTaskBaseBranchAPI(t *testing.T) {
@@ -43,10 +44,19 @@ func TestTaskBaseBranchAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler := New(Options{Store: db, Token: "test-token"})
+	cfg, err := config.Parse([]byte(`{"node_id":"api-branches-test","state_dir":"state","repos":[{"repo":"example/project","base_branch":"dev"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repos := service.Repos{Config: cfg, Store: db}
+	handler := New(Options{Store: db, Token: "test-token",
+		Repo: func(ctx context.Context, name string) (config.Repo, string, error) {
+			return repos.Get(ctx, name)
+		},
+	})
 	headers := map[string]string{"Authorization": authHeader}
 	var ids [3]string
-	checkSnapshot := func(want [3]taskBranchFields) {
+	checkSnapshot := func(handler http.Handler, want [3]taskBranchFields) {
 		t.Helper()
 		var list struct {
 			Tasks []json.RawMessage `json:"tasks"`
@@ -69,8 +79,8 @@ func TestTaskBaseBranchAPI(t *testing.T) {
 			requireTaskBranchFields(t, detail.Body.Bytes(), want[i])
 		}
 	}
-	before := [3]taskBranchFields{{declared: override}, {}, {diagnostic: malformed}}
-	checkSnapshot(before)
+	before := [3]taskBranchFields{{declared: override, repoDefault: "dev"}, {repoDefault: "dev"}, {diagnostic: malformed, repoDefault: "dev"}}
+	checkSnapshot(handler, before)
 
 	// Replay events from before the branch fields existed and after a partial
 	// rollout. Even when the task is now bound, the stored payload is replayed.
@@ -86,23 +96,86 @@ func TestTaskBaseBranchAPI(t *testing.T) {
 			t.Fatalf("bind %q = %q, error = %v", target, got, err)
 		}
 	}
-	after := [3]taskBranchFields{{declared: override, effective: override}, {effective: "dev"}, before[2]}
-	checkSnapshot(after)
+	after := before
+	after[0].effective, after[1].effective = override, "dev"
+	checkSnapshot(handler, after)
 
-	events := readBranchEvents(t, handler, 7, "task.updated")
-	// Discovery creates a snapshot per task before either binding.
-	for _, raw := range events[:3] {
-		var task store.Task
-		if err := json.Unmarshal(raw, &task); err != nil || task.IssueNumber < 1 || task.IssueNumber > len(before) {
-			t.Fatalf("discovery event = %s, error = %v", raw, err)
+	checkEvents := func(handler http.Handler, branch string) {
+		t.Helper()
+		events := readBranchEvents(t, handler, 7, "task.updated")
+		// Discovery creates a snapshot per task before either binding.
+		for _, raw := range events[:3] {
+			var task store.Task
+			if err := json.Unmarshal(raw, &task); err != nil || task.IssueNumber < 1 || task.IssueNumber > len(before) {
+				t.Fatalf("discovery event = %s, error = %v", raw, err)
+			}
+			want := before[task.IssueNumber-1]
+			want.repoDefault = branch
+			requireTaskBranchFields(t, raw, want)
 		}
-		requireTaskBranchFields(t, raw, before[task.IssueNumber-1])
+		if string(events[3]) != string(legacy) || string(events[4]) != string(partial) {
+			t.Fatalf("historical event payloads changed: %s and %s", events[3], events[4])
+		}
+		for i, raw := range events[5:] {
+			want := after[i]
+			want.repoDefault = branch
+			requireTaskBranchFields(t, raw, want)
+		}
 	}
-	if string(events[3]) != string(legacy) || string(events[4]) != string(partial) {
-		t.Fatalf("historical event payloads changed: %s and %s", events[3], events[4])
+	stored, latest, resync, err := db.Events(ctx, 0)
+	if err != nil || resync || len(stored) != 7 {
+		t.Fatalf("stored events = %d, resync = %t, error = %v", len(stored), resync, err)
 	}
-	requireTaskBranchFields(t, events[5], after[0])
-	requireTaskBranchFields(t, events[6], after[1])
+	checkEvents(handler, "dev")
+
+	// Present a changed authoritative config to the same API instance. The
+	// previously bound task targets and the persisted events stay historical.
+	repos.Config.Repos[0].BaseBranch = "integration"
+	repoConfig := request(handler, http.MethodGet, "/api/v1/repos/"+repo+"/config", "", headers)
+	requireCode(t, repoConfig, http.StatusOK)
+	var envelope struct {
+		Config config.Repo `json:"config"`
+	}
+	if err := json.Unmarshal(repoConfig.Body.Bytes(), &envelope); err != nil || envelope.Config.BaseBranch != "integration" {
+		t.Fatalf("current repo config = %s, error = %v", repoConfig.Body, err)
+	}
+	changed := after
+	for i := range changed {
+		changed[i].repoDefault = envelope.Config.BaseBranch
+	}
+	checkSnapshot(handler, changed)
+	checkEvents(handler, envelope.Config.BaseBranch)
+
+	unavailable := after
+	for i := range unavailable {
+		unavailable[i].repoDefault = ""
+	}
+	missing := service.Repos{Store: db}
+	missingHandler := New(Options{Store: db, Token: "test-token", Repo: missing.Get})
+	checkSnapshot(missingHandler, unavailable)
+	checkEvents(missingHandler, "")
+
+	// An unreadable persisted override must not leak its payload or use the
+	// file default as a fallback.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.PutOverride(repo, "", store.Override{Payload: []byte(`{"private_fixture_value":true}`), ETag: "fixture"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repos.Get(ctx, repo); err == nil {
+		t.Fatal("expected persisted override read to fail")
+	}
+	checkSnapshot(handler, unavailable)
+	checkEvents(handler, "")
+	replayed, replayLatest, resync, err := db.Events(ctx, 0)
+	if err != nil || resync || replayLatest != latest || len(replayed) != len(stored) {
+		t.Fatalf("stored replay cursor = %d, events = %d, resync = %t, error = %v", replayLatest, len(replayed), resync, err)
+	}
+	for i, ev := range replayed {
+		if ev.ID != stored[i].ID || string(ev.Payload) != string(stored[i].Payload) {
+			t.Fatalf("projection modified persisted event %d", ev.ID)
+		}
+	}
 }
 
 func requireTaskBranchFields(t *testing.T, raw []byte, want taskBranchFields) {
@@ -118,6 +191,7 @@ func requireTaskBranchFields(t *testing.T, raw []byte, want taskBranchFields) {
 		{"base_branch", want.declared, true},
 		{"base_branch_error", want.diagnostic, false},
 		{"effective_base_branch", want.effective, false},
+		{"default_base_branch", want.repoDefault, true},
 	} {
 		var expected string
 		if field.required || field.value != "" {
@@ -178,6 +252,11 @@ func TestProtectedBranchAttentionAPI(t *testing.T) {
 
 func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType string) []json.RawMessage {
 	t.Helper()
+	return readBranchEventsAfter(t, handler, count, eventType, 0, nil)
+}
+
+func readBranchEventsAfter(t *testing.T, handler http.Handler, count int, eventType string, after int64, connected func()) []json.RawMessage {
+	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -187,6 +266,9 @@ func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType s
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", authHeader)
+	if after > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(after, 10))
+	}
 	res, err := server.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -194,6 +276,9 @@ func readBranchEvents(t *testing.T, handler http.Handler, count int, eventType s
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("stream status = %d, headers = %v", res.StatusCode, res.Header)
+	}
+	if connected != nil {
+		connected()
 	}
 	scanner := bufio.NewScanner(res.Body)
 	events := make([]json.RawMessage, 0, count)

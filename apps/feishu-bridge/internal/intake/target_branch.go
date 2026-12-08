@@ -42,7 +42,7 @@ func parseTargetBranch(text string) (branch string, selected, malformed bool) {
 	return branch, true, false
 }
 
-func activeTargetBranch(rows []store.Message, requester, routeDefault string) (override string, malformed bool) {
+func activeTargetBranch(rows []store.Message, requester string) (target string, malformed bool) {
 	if requester == "" {
 		return "", false
 	}
@@ -54,9 +54,6 @@ func activeTargetBranch(rows []store.Message, requester, routeDefault string) (o
 		branch, selected, invalid := parseTargetBranch(row.Text)
 		if !selected || invalid {
 			return "", true
-		}
-		if branch == routeDefault {
-			return "", false
 		}
 		return branch, false
 	}

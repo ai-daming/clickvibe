@@ -69,6 +69,9 @@ type Task struct {
 	// the daemon has validated and bound to the task.
 	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
 	EffectiveBaseBranch TaskBranch `json:"effective_base_branch,omitempty"`
+	DefaultBaseBranch   TaskBranch `json:"default_base_branch,omitempty"`
+
+	effectiveBranchMalformed bool
 
 	// Required-by-contract fields the bridge needs for routing/summaries.
 	DependsOn []string `json:"depends_on"`

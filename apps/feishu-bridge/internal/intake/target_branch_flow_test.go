@@ -3,6 +3,7 @@ package intake
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,6 +70,7 @@ func TestTargetBranchAcceptsExactShortGitRefsThroughConfirmation(t *testing.T) {
 		t.Run(branch, func(t *testing.T) {
 			e := newPromotionEnv(t)
 			e.svc.opts.Debounce = 0
+			reads := useRepoConfigFixture(t, e, 0, func(w http.ResponseWriter, _ *http.Request) { writeRepoConfig(w, "v2") })
 			origin := initOrigin(t)
 			pushBranchContent(t, origin, branch, "exact target", true)
 			dir := t.TempDir()
@@ -104,8 +106,8 @@ func TestTargetBranchAcceptsExactShortGitRefsThroughConfirmation(t *testing.T) {
 			writePiResult(completeResult("m2"), "updated exact target")
 			submitBranchTestTurn(t, e, "m2", confirmIssueText, attRequester, "text")
 			e.svc.processIntake(t.Context(), e.intake)
-			if e.gh.attempts != 1 || e.gh.createCount() != 1 {
-				t.Fatalf("confirmed target resulted in %d attempts and %d creates", e.gh.attempts, e.gh.createCount())
+			if reads.Load() != 2 || e.gh.attempts != 1 || e.gh.createCount() != 1 {
+				t.Fatalf("confirmed target resulted in %d config reads, %d attempts and %d creates", reads.Load(), e.gh.attempts, e.gh.createCount())
 			}
 			body := e.gh.created[0].Body
 			if !strings.HasPrefix(body, "Base Branch: "+branch+"\n\n") || strings.Count(body, "Base Branch:") != 1 {
@@ -165,7 +167,7 @@ func TestTargetBranchIgnoresUntrustedAndIncidentalMentions(t *testing.T) {
 		t.Fatalf("default request created %d issues", e.gh.createCount())
 	}
 	for _, call := range e.ag.calls {
-		if call.BaseBranch != e.svc.baseBranchFor(e.intake) || call.explicitBranch {
+		if call.BaseBranch != "main" || call.explicitBranch {
 			t.Fatalf("untrusted text selected the target: %+v", call)
 		}
 	}
