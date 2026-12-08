@@ -300,6 +300,11 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
+		refreshCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+		prompt += c.config.LeadReplyContext(refreshCtx)
+		cancel()
+	}
 	if rt.turn == nil {
 		var recap bool
 		if rt.actor.ID == c.leadID {

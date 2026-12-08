@@ -50,6 +50,34 @@ func (e *Engine) BeginGitQueuePublish(ctx context.Context) (context.Context, fun
 	return e.beginEffect(ctx)
 }
 
+// CheckQueuedReviewIssue verifies the approved task against the live Issue
+// after integration checks, just before the queue records a fresh publish.
+func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQueueEntry) error {
+	task, err := e.Store.Task(ctx, entry.TaskID)
+	if err != nil {
+		return err
+	}
+	admitted := task.State == store.Merging || (task.State == store.Queued && task.ResumeState == store.Merging)
+	if !admitted || task.ReviewedSHA != entry.Head {
+		return store.ErrConflict
+	}
+	if task.ReviewedIssueDigest == "" {
+		return nil
+	}
+	repo, err := e.ResolveRepo(ctx, task.Repo)
+	if err != nil {
+		return err
+	}
+	proceed, err := e.validateMergeReviewContract(ctx, &task, repo)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		return store.ErrConflict
+	}
+	return nil
+}
+
 // gitQueueRepairEvent is the redacted mailbox payload for a queue repair or
 // a moved reviewed head. It names the exact head, the lane and a bounded,
 // redacted summary plus a concrete reproduction or sync instruction — never

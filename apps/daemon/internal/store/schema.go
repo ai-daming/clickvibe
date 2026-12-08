@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 13
+const schemaVersion = 14
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -509,6 +509,43 @@ func migrateV13(tx *Tx) error {
 	return err
 }
 
+// migrateV14 adds the task-durable Lead GitHub metadata edit journal: one
+// row per (task, field) carrying the private expected/desired content, the
+// authorizing attention, the exact candidate and remote identity binding,
+// and the field completion state. It also records the Issue digest bound
+// to approved reviews. Existing tasks start without a bound Issue digest.
+func migrateV14(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS lead_github_edits (
+	id INTEGER PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	attention_id INTEGER NOT NULL,
+	field TEXT NOT NULL CHECK (field IN ('issue_body','pr_title')),
+	expected TEXT NOT NULL,
+	desired TEXT NOT NULL,
+	candidate TEXT NOT NULL DEFAULT '',
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	issue_number INTEGER NOT NULL DEFAULT 0,
+	state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','superseded')),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE (task_id, field)
+)`)
+	if err != nil {
+		return err
+	}
+	missing, err := taskColumnMissing(tx, "reviewed_issue_digest")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN reviewed_issue_digest TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 14")
+	return err
+}
+
 // legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
 // the current vocabulary. "merged" was the pre-reset name of the merge
 // milestone; anything else has no trusted identity and is never migrated.
@@ -672,6 +709,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 12:
 			if err := migrateV13(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 13:
+			if err := migrateV14(tx); err != nil {
 				return err
 			}
 			fallthrough

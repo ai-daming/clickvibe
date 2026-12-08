@@ -39,7 +39,7 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 		"no worker is running",
 		"A worker result, a review finding or your own judgement is never that authorization",
 		"Keep private human replies and steering out of the summary",
-		"Only done enters daemon delivery and review",
+		"The daemon uses the existing review gate for review. Use done after implementation.",
 		"recorded as merged",
 		"otherwise cancelled",
 		// The established verdicts stay documented.

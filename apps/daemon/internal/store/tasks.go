@@ -39,6 +39,7 @@ type Task struct {
 	LeadSessionID          string    `json:"lead_session_id,omitempty"`
 	PendingEffect          string    `json:"pending_effect,omitempty"`
 	ReviewedBaseSHA        string    `json:"reviewed_base_sha,omitempty"`
+	ReviewedIssueDigest    string    `json:"-"`
 	ReplyText              string    `json:"-"`
 	ReviewReport           string    `json:"review_report,omitempty"`
 	ApprovedSHA            string    `json:"-"`
@@ -51,7 +52,8 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	ci_repair_rounds, consecutive_design_trips, steering_json,
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
-	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch`
+	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
+	reviewed_issue_digest`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -68,7 +70,8 @@ func readTask(row rowScanner) (Task, error) {
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
-		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
+		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
+		&task.ReviewedIssueDigest)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -243,12 +246,14 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
-		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?
+		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
+		reviewed_issue_digest=? WHERE id=? AND revision=?
 		RETURNING base_branch, base_branch_error, effective_base_branch`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
-		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision).
+		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
+		task.ReviewedIssueDigest, task.ID, task.Revision).
 		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict

@@ -218,6 +218,36 @@ func (tx *Tx) ResetActorSession(taskID, id string) error {
 	return requireOne(result)
 }
 
+// HydrateLeadActor binds the configured Lead identity to an existing legacy
+// idle placeholder actor: a canonical Lead row created by an older HITL
+// transaction with an empty worktree path and backend. The explicit UPDATE
+// matches only that blank idle placeholder on the canonical task lead ID, so
+// the actor's session identity, turn history and mailbox are preserved while
+// the configured backend, model, session directory, worktree and base SHA are
+// bound. A missing placeholder, a non-idle actor, a non-canonical identity or
+// an incomplete new identity is refused.
+func (tx *Tx) HydrateLeadActor(a *Actor) error {
+	if a.ID == "" || a.TaskID == "" || a.ID != LeadActorID(a.TaskID) {
+		return fmt.Errorf("%w: lead hydration requires the canonical lead actor identity", ErrConflict)
+	}
+	if a.State != ActorIdle || strings.TrimSpace(a.Backend) == "" || strings.TrimSpace(a.WorktreePath) == "" {
+		return fmt.Errorf("%w: lead hydration requires an idle actor with a backend and worktree", ErrConflict)
+	}
+	now := time.Now().UTC()
+	result, err := tx.Exec(`UPDATE task_actors SET backend=?, model=?, session_dir=?, worktree_path=?, base_sha=?, updated_at=?
+		WHERE task_id=? AND id=? AND role='lead' AND state=? AND TRIM(backend)='' AND TRIM(worktree_path)=''`,
+		a.Backend, a.Model, a.SessionDir, a.WorktreePath, a.BaseSHA, ns(now),
+		a.TaskID, a.ID, ActorIdle)
+	if err != nil {
+		return err
+	}
+	if err := requireOne(result); err != nil {
+		return err
+	}
+	a.UpdatedAt = now
+	return nil
+}
+
 func fileList(paths []string) []string {
 	if paths == nil {
 		return []string{}

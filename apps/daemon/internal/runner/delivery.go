@@ -24,6 +24,16 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
 	}
+	if err := e.deliverLeadGitHubEdits(ctx, task, repo, head, false); err != nil {
+		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) {
+			routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, head, err)
+			if routed {
+				return nil
+			}
+			return errors.Join(err, routeErr)
+		}
+		return err
+	}
 	if task.PRNumber > 0 {
 		pr, err := e.readDeliveryPR(ctx, repo, task.PRNumber)
 		if err != nil {
@@ -180,7 +190,10 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 	}
 	return e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
-		t.ApprovedSHA, t.ReviewedSHA, t.ReconcileReason = "", "", ""
+		t.ApprovedSHA, t.ReconcileReason = "", ""
+		if t.ReviewedSHA != head || t.ReviewedIssueDigest == "" {
+			t.ReviewedSHA = ""
+		}
 		t.State = store.Reviewing
 	})
 }
@@ -228,7 +241,8 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 		if current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
 			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
 			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
-			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.EffectiveBaseBranch != task.EffectiveBaseBranch ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.ReviewedIssueDigest != task.ReviewedIssueDigest ||
+			current.EffectiveBaseBranch != task.EffectiveBaseBranch ||
 			(task.ReconcileAction != "" && current.Revision != task.Revision) {
 			return store.ErrConflict
 		}
@@ -313,6 +327,30 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 	effect := reconcile.Parse(task.PendingEffect)
 	if effect.Kind == reconcile.Invalid || effect.Kind == reconcile.None {
 		return fmt.Errorf("invalid durable operation record")
+	}
+	if effect.Kind == reconcile.UpdateGitHubMetadata {
+		// The journaled metadata delivery is recovered only in the running
+		// phase for the exact recorded effect, reconcile-first: the remote
+		// candidate branch is confirmed before any write, then the ordinary
+		// delivery continues deterministically. (The external phase mapping
+		// for this kind lives with the rest of hitl.EffectPhase.)
+		if task.State != store.Running || strings.TrimSpace(task.Branch) == "" || effect.Identity == "" {
+			return fmt.Errorf("durable operation does not match the current phase or task branch")
+		}
+		switch action := task.ReconcileAction; {
+		case action == reconcile.Cancel:
+			return fmt.Errorf("the cancelled recovery was interrupted before finishing")
+		case effect.Authorizes(action), action == reconcile.Resume:
+			if err := e.confirmPushedBranch(ctx, task, repo, effect.Identity); err != nil {
+				return err
+			}
+			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true); err != nil {
+				return err
+			}
+			return e.afterPush(ctx, task, repo, effect.Identity)
+		default:
+			return fmt.Errorf("the interrupted external operation has no valid recovery authorization")
+		}
 	}
 	if task.State != hitl.EffectPhase(effect.Kind) || strings.TrimSpace(task.Branch) == "" {
 		return fmt.Errorf("durable operation does not match the current phase or task branch")
@@ -622,6 +660,8 @@ func storedReviewBaseline(report string) string {
 	return evidence.Baseline
 }
 
+var errReviewContractRedirected = errors.New("review contract changed before merge")
+
 func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) error {
 	if repo.GitMergeQueue != nil {
 		// Native Git merge queue lane: the exact reviewed HEAD is submitted
@@ -705,6 +745,13 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 					return err
 				}
 			}
+			proceed, err := e.validateMergeReviewContract(waitCtx, task, repo)
+			if err != nil {
+				return err
+			}
+			if !proceed {
+				return errReviewContractRedirected
+			}
 			// Carry the same admission into issue closure, which may continue
 			// after the merge guard releases its lock and its CI deadline.
 			admitted, endEffect, err := e.beginEffect(ctx)
@@ -744,6 +791,9 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		if err == nil {
 			return e.finalizeMerge(effectCtx, task, repo, pr)
+		}
+		if errors.Is(err, errReviewContractRedirected) {
+			return nil
 		}
 		var approval *mergeApproval
 		if errors.As(err, &approval) {
@@ -1100,5 +1150,5 @@ func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update 
 		}
 		prompt = prefix + policy.reason + "\n" + prompt
 	}
-	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, policy)
+	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, policy, holdReviewForLead)
 }

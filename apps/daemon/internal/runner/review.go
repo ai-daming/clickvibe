@@ -26,6 +26,17 @@ import (
 var errDrainYield = errors.New("stage drain: yielding at CI iteration boundary")
 
 func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo) error {
+	// A pending natural lead reply routes the task back to Running before any
+	// fresh review round starts (#350). The check is a single store
+	// transaction: no GitHub, worktree, or reviewer read happens on a routed
+	// or failed turn.
+	routed, err := e.routeLeadReplyBeforeReview(ctx, task)
+	if err != nil {
+		return err
+	}
+	if routed {
+		return nil
+	}
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
 		return err
@@ -56,6 +67,12 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return fmt.Errorf("PR base %s does not match the frozen review baseline %s", pr.BaseSHA, frozen)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
+		// Issue contract gate (#350): the frozen reviewed outcome only
+		// fast-paths when the live issue still matches the recorded contract.
+		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
+		if err != nil || !proceed {
+			return err
+		}
 		if repo.MergePolicy == "manual" {
 			return e.finishApprovedReview(ctx, task, repo, ws, pr)
 		}
@@ -111,11 +128,14 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
+	// The Issue contract digest freezes the exact issue body the reviewer
+	// saw, so a stale acceptance cannot approve a changed contract (#350).
+	issueDigest := issueReviewDigest(issue.Body)
 	if e.Detached != nil {
 		// The detached path owns the scratch checkout until the post-review
 		// gates completed and the outcome is durable.
-		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
-			record, queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
+		return e.reviewDetachedBound(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
+			record, queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen), issueDigest)
 	}
 	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record,
 		queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
@@ -124,7 +144,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	// The PR title/body digest binds the verdict to the exact snapshot the
 	// reviewer saw, so a resume validates against the same frozen text.
-	return e.completeReview(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), verdict, reviewText, runID)
+	return e.completeReviewBound(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), issueDigest, verdict, reviewText, runID)
 }
 
 // completeReview is the shared post-review path for fresh direct turns and
@@ -135,6 +155,15 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 // the same gates as a fresh direct turn.
 func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
 	head, frozen, digest string, verdict *review.Verdict, reviewText string, runID ...int64,
+) error {
+	return e.completeReviewBound(ctx, task, repo, ws, head, frozen, digest, "", verdict, reviewText, runID...)
+}
+
+// completeReviewBound carries the frozen Issue contract digest. An empty
+// digest keeps the legacy unbound behavior: no issue re-read and no digest
+// persistence.
+func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	head, frozen, digest, issueDigest string, verdict *review.Verdict, reviewText string, runID ...int64,
 ) error {
 	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -169,6 +198,23 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 			}
 		}
 	}
+	if issueDigest != "" {
+		// Issue contract gate (#350): before any verdict application, re-read
+		// only the base issue fields and compare the frozen digest. A changed
+		// contract returns benignly with the task still in Reviewing, so the
+		// scheduler reruns the review against the new contract; a failed read
+		// or invalid identity fails loudly.
+		live, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
+		if err != nil {
+			return err
+		}
+		if err := validateReviewIssue(live, task, repo); err != nil {
+			return err
+		}
+		if issueReviewDigest(live.Body) != issueDigest {
+			return nil
+		}
+	}
 	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
 		// so CI pending/failure observed after the reviewer turn is honored.
@@ -190,6 +236,7 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 	designTrip := isDesignTrip(verdict)
 	applyVerdict := func(t *store.Task) {
 		t.ReviewReport = reviewText
+		t.ReviewedIssueDigest = issueDigest
 		t.ReviewedBaseSHA = frozen
 		t.ReviewedSHA, t.ApprovedSHA = "", ""
 		if verdict.Decision != review.Wait {
@@ -212,7 +259,7 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 	switch {
 	case verdict.Decision == review.Wait:
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。"+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
+			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:
@@ -242,11 +289,12 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		if resume != "" {
 			t.ResumeState = resume
 		}
-	}, milestone, nil)
+	}, milestone, nil, holdReviewForLead)
 	if err != nil {
 		return err
 	}
-	if verdict.Decision == review.Approve && repo.MergePolicy != "manual" {
+	if verdict.Decision == review.Approve && repo.MergePolicy != "manual" &&
+		task.State == store.Reviewing {
 		return e.afterReview(ctx, task, repo, ws)
 	}
 	return nil
@@ -964,9 +1012,24 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 }
 
 func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {
+	// A pending natural lead reply routes the task back to Running before the
+	// final approval transition (#350); the refreshed pointer reflects it.
+	routed, err := e.routeLeadReplyBeforeReview(ctx, task)
+	if err != nil {
+		return err
+	}
+	if routed {
+		return nil
+	}
 	if repo.MergePolicy == "manual" {
 		// The detached resume already proved this exact approved outcome.
 		// Persisting that verdict required green CI for its frozen candidate.
+		// Re-check the issue contract gate (#350) before releasing the merge
+		// attention: the live issue may have drifted while approval waited.
+		proceed, err := e.validateMergeReviewContract(ctx, task, repo)
+		if err != nil || !proceed {
+			return err
+		}
 		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 }, nil)
 	}
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
@@ -982,6 +1045,15 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace, pr merge.PullRequest,
 ) error {
+	// A pending natural lead reply routes the task back to Running before the
+	// final approval transition (#350); the refreshed pointer reflects it.
+	routed, err := e.routeLeadReplyBeforeReview(ctx, task)
+	if err != nil {
+		return err
+	}
+	if routed {
+		return nil
+	}
 	if repo.GitMergeQueue != nil {
 		// The queue's combined CheckCommand replaces the hosted-CI baseline
 		// gate: never withhold the approved candidate on a hosted PR still
@@ -991,7 +1063,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 			// never resets accumulated repair budget.
 			return e.readyForApproval(ctx, task, nil, nil)
 		}
-		return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+		return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
 	}
 	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
 		switch {
@@ -1005,7 +1077,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 	if repo.MergePolicy == "manual" {
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
-	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+	return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
 }
 
 func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,

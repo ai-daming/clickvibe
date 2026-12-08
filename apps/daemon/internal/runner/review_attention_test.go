@@ -62,7 +62,7 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
 	requireCleanPrompt(t, prompt, []string{"private-url-password", "/resolve-unmerged", "审查轮次上限"},
 		[]string{"配额开放后请回复审批结果。", "相关内容已省略。"})
-	if !strings.HasPrefix(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n \n") {
+	if !strings.HasPrefix(prompt, "审查暂停。请回复情况，Lead 会核对后决定是否复审。\n \n") {
 		t.Fatalf("WAIT attention lost its exact intro and prefix separator: %.400q", prompt)
 	}
 	if !strings.Contains(prompt, "- F1 鉴权中间件在 base 分支仍被引用") ||
@@ -185,7 +185,7 @@ func TestReviewWaitAttentionPreservesKnownBlocker(t *testing.T) {
 					final.State, final.ResumeState, final.ReviewRounds, final.ReviewReport == s.lastRaw)
 			}
 			prompt := openPrompt(t, f, final.ID)
-			if !strings.HasPrefix(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n \n"+cause) {
+			if !strings.HasPrefix(prompt, "审查暂停。请回复情况，Lead 会核对后决定是否复审。\n \n"+cause) {
 				t.Fatalf("WAIT prompt lost its heading, separator, or blocker: %q", prompt)
 			}
 			banned := []string{"格式无效", "请回复", "/resolve-unmerged", credential}
@@ -600,7 +600,7 @@ func TestReviewWaitAttentionPrioritizesReferencedLateFinding(t *testing.T) {
 	requireCleanPrompt(t, appendix, []string{"回滚哨兵"}, []string{"附录引用 F99", "证据。"})
 	requireCleanPrompt(t, prompt,
 		[]string{"技术证据附录", "附录引用 F99", "证据。", "尾部五", "/resolve-unmerged", "审查轮次上限"},
-		[]string{"审查遇到需要人工处理的阻断", "等待配额审批：先修 F10 迁移回滚。",
+		[]string{"审查暂停", "等待配额审批：先修 F10 迁移回滚。",
 			"- F10 迁移脚本缺少回滚路径；回滚哨兵", "尾部一", "尾部四"})
 	// Exact label matching: the brief cites F10 only, so the late referenced
 	// finding leads ahead of the unreferenced long F1 (a prefix bug would
@@ -886,7 +886,7 @@ func TestReviewAttentionNewlineNormalization(t *testing.T) {
 		decision, intro, resume string
 		rounds                  int
 	}{
-		{review.Wait, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。", store.Reviewing, 0},
+		{review.Wait, "审查暂停。请回复情况，Lead 会核对后决定是否复审。", store.Reviewing, 0},
 		{review.ChangesRequired, "达到配置的审查轮次上限。请确认如何处理以下审查发现。", store.Running, 1},
 	}
 
@@ -926,9 +926,9 @@ func TestReviewAttentionNewlineNormalization(t *testing.T) {
 					t.Fatalf("%s changed the stored raw review report", pause.decision)
 				}
 				resumed := f.hitl("reply", "按清单修复")
-				if resumed.State != store.Queued || resumed.ResumeState != pause.resume || resumed.ReviewRounds != pause.rounds ||
+				if resumed.State != store.Queued || resumed.ResumeState != store.Running || resumed.ReviewRounds != pause.rounds ||
 					resumed.ReviewReport != parked.ReviewReport {
-					t.Fatalf("%s reply failed to retain resume state, review rounds or raw report", pause.decision)
+					t.Fatalf("%s reply did not route through Lead with its review rounds and raw report", pause.decision)
 				}
 			}
 			final := f.dispatch()
@@ -1010,7 +1010,7 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 		decision, intro, resume string
 		rounds                  int
 	}{
-		{review.Wait, "审查遇到需要人工处理的阻断。", store.Reviewing, 0},
+		{review.Wait, "审查暂停。", store.Reviewing, 0},
 		{review.ChangesRequired, "达到配置的审查轮次上限。", store.Running, 1},
 	} {
 		t.Run(pause.decision, func(t *testing.T) {
@@ -1083,9 +1083,9 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 				}
 			}
 			resumed := f.hitl("reply", "按清单修复")
-			if resumed.State != store.Queued || resumed.ResumeState != pause.resume ||
+			if resumed.State != store.Queued || resumed.ResumeState != store.Running ||
 				resumed.ReviewRounds != pause.rounds || resumed.ReviewReport != parked.ReviewReport {
-				t.Fatal("reply did not retain the review resume state, round count, and raw report")
+				t.Fatal("reply did not route through Lead with its review rounds and raw report")
 			}
 		})
 	}

@@ -27,11 +27,12 @@ const (
 )
 
 type leadResult struct {
-	Status   string   `json:"status"`
-	Summary  string   `json:"summary"`
-	PRBody   string   `json:"pr_body"`
-	Question string   `json:"question"`
-	Options  []string `json:"options"`
+	Status      string           `json:"status"`
+	Summary     string           `json:"summary"`
+	PRBody      string           `json:"pr_body"`
+	Question    string           `json:"question"`
+	Options     []string         `json:"options"`
+	GitHubEdits *leadGitHubEdits `json:"github_edits,omitempty"`
 }
 
 // errTaskParked signals that the controller parked the task for a drain at
@@ -146,6 +147,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	var prompt string
 	if issue != nil {
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
+		prompt += e.leadGitHubEditContext(ctx, task, repo)
 	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
@@ -158,8 +160,14 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
 		LeadPrompt:           prompt,
 		LeadIssueUnavailable: issue == nil,
+		LeadReplyContext: func(replyCtx context.Context) string {
+			return e.refreshLeadGitHubReplyContext(replyCtx, task.ID, repo)
+		},
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
 			return leadNeedsInput(tx, task.ID, verdict)
+		},
+		Answer: func(tx *store.Tx, verdict leadResult) error {
+			return e.routeLeadAnswer(tx, *task, verdict)
 		},
 		CreateWorker: func(ctx context.Context, id string) (Workspace, error) {
 			if w, ok := e.Worktrees.(*Worktrees); ok {
@@ -265,6 +273,11 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if outcome.Verdict.Status == "review" {
+		// Explicit review request: hand the recorded, unchanged candidate to
+		// the review phase without a new commit or any remote write.
+		return e.enterExplicitReview(ctx, task, repo, ws, before, checkpoint)
+	}
 	if outcome.Verdict.Status == "no_changes" {
 		return e.concludeNoChanges(ctx, task, repo, ws, before, checkpoint, outcome.LeadTurnID)
 	}
@@ -352,7 +365,10 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		// Same-HEAD bypass requires a prior freeze. CI routing clears the
 		// freeze, so a historical report alone follows normal delivery.
 		if task.ReviewedBaseSHA != latest {
-			if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
+			if err := e.update(ctx, task, func(t *store.Task) {
+				t.ReviewedBaseSHA = latest
+				t.ReviewedSHA, t.ApprovedSHA = "", ""
+			}); err != nil {
 				return err
 			}
 		}
@@ -717,6 +733,9 @@ func parseLeadResult(text string) (leadResult, error) {
 	if err := json.Unmarshal([]byte(text), &res); err != nil {
 		return leadResult{}, fmt.Errorf("lead result is not a single JSON object: %w", err)
 	}
+	if res.GitHubEdits != nil && res.Status != "done" {
+		return leadResult{}, errors.New("GitHub edits require a done verdict")
+	}
 	switch res.Status {
 	case "done":
 		if strings.TrimSpace(res.Summary) == "" || strings.TrimSpace(res.Question) != "" {
@@ -732,6 +751,20 @@ func parseLeadResult(text string) (leadResult, error) {
 		}
 		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
 			return leadResult{}, errors.New(`lead status "no_changes" rejects a question, options and a PR body`)
+		}
+	case "review":
+		if strings.TrimSpace(res.Summary) == "" {
+			return leadResult{}, errors.New(`lead status "review" requires a non-empty summary`)
+		}
+		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
+			return leadResult{}, errors.New(`lead status "review" rejects a question, options and a PR body`)
+		}
+	case "answer":
+		if strings.TrimSpace(res.Summary) == "" {
+			return leadResult{}, errors.New(`lead status "answer" requires a non-empty summary`)
+		}
+		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
+			return leadResult{}, errors.New(`lead status "answer" rejects a question, options and a PR body`)
 		}
 	default:
 		return leadResult{}, fmt.Errorf("lead returned an unknown status %q", res.Status)

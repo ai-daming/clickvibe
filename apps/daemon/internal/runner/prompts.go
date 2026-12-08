@@ -145,7 +145,19 @@ and offer only options valid for the current state.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
-Only done enters daemon delivery and review. Return
+Interpret every natural-language reply in its task context. The daemon mailbox
+identifies the originating phase and, when applicable, the specific attention.
+When a reply requests or authorizes implementation, dispatch Worker work
+and report done once the integrated change is verified. If the user reports an
+external prerequisite was handled, check the current evidence before advancing.
+If the evidence still shows a blocker, explain what remains and return
+{"status":"answer","summary":"<answer and concrete remaining blocker>"}.
+Also use answer for a pure question that leaves the existing decision, candidate
+and acceptance rules intact. If the exact recorded candidate is ready for
+independent re-review based on verified evidence, return
+{"status":"review","summary":"<why the recorded candidate is ready>"}.
+The daemon uses the existing review gate for review. Use done after implementation.
+Return
 {"status":"no_changes","summary":"<why no code changes were made>"} only when the
 current turn received a fresh human needs_input reply consisting exactly of
 「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
@@ -214,6 +226,9 @@ func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequ
 Produce its two-layer Chinese report and structured verdict. The daemon owns the PR and merge.
 The daemon fetched the attached GitHub snapshot, including the PR title and body, for
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
+Use the attached Issue body as the active acceptance contract. The human reply
+provides context for the Lead's handoff. For a change to the acceptance criteria,
+verify the agreed meaning against the current Issue body.
 You are in an independent writable temporary worktree at the exact HEAD, and temporary
 outputs are allowed. %s For relevant passing jobs, read the candidate workflow
 steps or available run evidence to confirm what they cover. Cite the job that covers
@@ -246,11 +261,10 @@ Give the concrete blocker and available numbers immediately after that. Say
 what happened in the same check on the base or say if the base was not checked.
 State whether the blocker is new, already present, or of unknown origin.
 Explain any necessary jargon.
-End with the options actually available now. Give each option a verbatim
-Chinese reply for this thread, with the actual decision or evidence to supply,
-or the action to finish before asking for another review. A reply returns the
-task to review with all gates still in force. Offer only plain-text replies
-that provide the needed information or report that the blocker is resolved.
+End with any useful decision, evidence, or external action still needed.
+If an example reply is helpful, give a short example in Chinese. The Lead
+receives the human reply, verifies the relevant facts, and decides what to do
+before a review can start. Existing review and merge gates still apply.
 Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
 Use findings objects with a brief summary. For each verified anchor, include the
 repository-relative path and a single positive integer line on the right side

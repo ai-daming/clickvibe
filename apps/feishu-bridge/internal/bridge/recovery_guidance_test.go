@@ -50,6 +50,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{"push", "push:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
 		{"create_pr", "create_pr:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
 		{"update_pr_body", "update_pr_body:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
+		{"update_github_metadata", "update_github_metadata:" + head, []string{"/cancel", "/resume", "/resume --confirm"}},
 		{"merge", "merge:" + head, []string{"/cancel", "/resume", "/retry-merge"}},
 		{"verify_merge", "verify_merge:" + head, []string{"/cancel", "/resume"}},
 		{"close_issue", "close_issue:" + head, []string{"/cancel", "/resume"}},

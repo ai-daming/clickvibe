@@ -140,6 +140,9 @@ describe('effect capability helpers (mirrors reconcile.Effect)', () => {
     expect(describePendingEffect(parsePendingEffect(''))).toBe('')
     expect(describePendingEffect(parsePendingEffect('push:abc'))).toBe('Push pending: abc')
     expect(describePendingEffect(parsePendingEffect('update_pr_body:9'))).toBe('Update PR body pending: 9')
+    expect(describePendingEffect(parsePendingEffect('update_github_metadata:9'))).toBe(
+      'Update GitHub metadata pending: 9',
+    )
     expect(describePendingEffect(parsePendingEffect('weird:x'))).toContain('Unknown pending operation')
   })
 })
@@ -274,7 +277,7 @@ describe('planTaskActions state/effect table', () => {
   it('resume hints mirror the daemon contract per journaled kind', () => {
     const planFor = (effect: string) =>
       planMap(withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))))
-    for (const delivery of ['push:x', 'create_pr:x', 'update_pr_body:x']) {
+    for (const delivery of ['push:x', 'create_pr:x', 'update_pr_body:x', 'update_github_metadata:x']) {
       expect(planFor(delivery).get('resume')?.hint).toBe(
         'Checks the recorded result and continues delivery when the checks pass.',
       )
@@ -285,7 +288,15 @@ describe('planTaskActions state/effect table', () => {
     expect(planFor('close_issue:x').get('resume')?.hint).toContain('source-issue closure')
     // No hint anywhere advertises the retired confirm literal or a read-only
     // resume: plain resume verifies and continues delivery itself.
-    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'merge:x', 'verify_merge:x', 'close_issue:x']) {
+    for (const effect of [
+      'push:x',
+      'create_pr:x',
+      'update_pr_body:x',
+      'update_github_metadata:x',
+      'merge:x',
+      'verify_merge:x',
+      'close_issue:x',
+    ]) {
       const plan = planFor(effect)
       for (const action of plan.values()) {
         expect(action.hint).not.toContain('--confirm')
@@ -304,7 +315,15 @@ describe('planTaskActions state/effect table', () => {
     // prior plain resume is required.
     expect(resolve.hint).not.toContain('resume')
     // Delivery and inspection journals never render the control at all.
-    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'verify_merge:x', 'close_issue:x', '']) {
+    for (const effect of [
+      'push:x',
+      'create_pr:x',
+      'update_pr_body:x',
+      'update_github_metadata:x',
+      'verify_merge:x',
+      'close_issue:x',
+      '',
+    ]) {
       const plan = planMap(
         withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))),
       )

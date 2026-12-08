@@ -18,7 +18,22 @@ const (
 	MailboxBaseBranchStale = "base_branch_stale"
 	// MailboxCIChecksFailed reports failed CI checks to the Lead.
 	MailboxCIChecksFailed = "ci_checks_failed"
+	// MailboxHumanReply carries a natural-language human reply or steer to the
+	// Lead. Unlike the plain pending-mailbox kinds it carries the originating
+	// phase so the Lead can route the reply to the right worker turn.
+	MailboxHumanReply = "human_reply"
 )
+
+// LeadReply is the typed payload of a MailboxHumanReply message. Phase records
+// the task phase the reply was submitted in, ResumePhase the phase the task
+// will resume when the Lead acts, and AttentionID the attention the reply
+// resolved (nil when the reply needed no attention).
+type LeadReply struct {
+	Message     string `json:"message"`
+	Phase       string `json:"phase,omitempty"`
+	ResumePhase string `json:"resume_phase,omitempty"`
+	AttentionID *int64 `json:"attention_id,omitempty"`
+}
 
 type ActorMessage struct {
 	ID          int64           `json:"id"`
@@ -67,6 +82,50 @@ func (tx *Tx) PendingActorMessages(taskID, actorID string) ([]ActorMessage, erro
 		return nil, err
 	}
 	return collectActorMessages(rows)
+}
+
+// HasPendingLeadReply reports whether an undelivered MailboxHumanReply is
+// queued for the task's Lead actor.
+func (tx *Tx) HasPendingLeadReply(taskID string) (bool, error) {
+	var count int
+	err := tx.QueryRow(`SELECT COUNT(*) FROM actor_mailbox
+		WHERE task_id=? AND to_actor_id=? AND kind=? AND status='pending'`,
+		taskID, LeadActorID(taskID), MailboxHumanReply).Scan(&count)
+	return count > 0, err
+}
+
+// RoutePendingLeadReply promotes a Reviewing task whose Lead has an undelivered
+// human reply: the task moves back to Running with Reviewing as the resume
+// phase so the Lead turn runs and routes the reply. The caller must save the
+// task when this returns true.
+func (tx *Tx) RoutePendingLeadReply(task *Task) (bool, error) {
+	if task.State != Reviewing {
+		return false, nil
+	}
+	pending, err := tx.HasPendingLeadReply(task.ID)
+	if err != nil || !pending {
+		return false, err
+	}
+	task.State, task.ResumeState = Running, Reviewing
+	return true, nil
+}
+
+// LastDeliveredLeadReply returns the newest delivered MailboxHumanReply payload
+// for the task's Lead actor, or ErrNotFound when none has been delivered.
+func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
+	var data string
+	err := tx.QueryRow(`SELECT payload_json FROM actor_mailbox
+		WHERE task_id=? AND to_actor_id=? AND kind=? AND status='delivered'
+		ORDER BY id DESC LIMIT 1`,
+		taskID, LeadActorID(taskID), MailboxHumanReply).Scan(&data)
+	if err != nil {
+		return LeadReply{}, ifMissing(err)
+	}
+	var reply LeadReply
+	if err := json.Unmarshal([]byte(data), &reply); err != nil {
+		return LeadReply{}, err
+	}
+	return reply, nil
 }
 
 func collectActorMessages(rows *sql.Rows) ([]ActorMessage, error) {

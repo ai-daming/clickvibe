@@ -369,10 +369,17 @@ func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, st
 // (empty kind skips it, keeping only the state guard) and an optional
 // review outbox step whose isolated failure keeps the committed task
 // progress and settles through the shared merge postcommit warning/wake.
+// An optional adjust callback (first provided one wins) runs after the
+// state assignment and update hook, before the task Save: it may mutate
+// the task (e.g. hold a verdict) and returns held=true to commit only
+// the task save, omitting the proposed attention and the audit milestone;
+// a callback error aborts (rolls back) the transaction.
 func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind, text string,
-	cause error, update func(*store.Task), milestone auditTxStep, approval *mergeApproval) error {
+	cause error, update func(*store.Task), milestone auditTxStep, approval *mergeApproval,
+	adjust ...func(*store.Tx, *store.Task) (bool, error)) error {
 	var changed store.Task
 	var auditErr error
+	held := false
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
@@ -408,6 +415,13 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		if update != nil {
 			update(&current)
 		}
+		if len(adjust) > 0 {
+			h, err := adjust[0](tx, &current)
+			if err != nil {
+				return err
+			}
+			held = h
+		}
 		if correctBaseBranch {
 			text += " " + baseBranchCorrectionPrompt
 			current.ReconcileReason = text
@@ -418,6 +432,10 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		}
 		if err := tx.SaveTask(&current); err != nil {
 			return err
+		}
+		if held {
+			changed = current
+			return nil
 		}
 		switch {
 		case kind == "":
@@ -453,7 +471,7 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 	})
 	if err == nil {
 		*task = changed
-		if milestone != nil {
+		if milestone != nil && !held {
 			e.settleAuditTx("review", changed.ID, auditErr)
 		}
 	}

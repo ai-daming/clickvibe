@@ -91,6 +91,7 @@ export type EffectKind =
   | 'push'
   | 'create_pr'
   | 'update_pr_body'
+  | 'update_github_metadata'
   | 'merge'
   | 'verify_merge'
   | 'close_issue'
@@ -99,6 +100,7 @@ export const EFFECT_KINDS: readonly Exclude<EffectKind, '' | 'invalid'>[] = [
   'push',
   'create_pr',
   'update_pr_body',
+  'update_github_metadata',
   'merge',
   'verify_merge',
   'close_issue',
@@ -131,6 +133,7 @@ const EFFECT_LABELS: Record<Exclude<EffectKind, '' | 'invalid'>, string> = {
   push: 'Push',
   create_pr: 'Create PR',
   update_pr_body: 'Update PR body',
+  update_github_metadata: 'Update GitHub metadata',
   merge: 'Merge',
   verify_merge: 'Verify merge',
   close_issue: 'Close issue',
@@ -166,6 +169,7 @@ function resumeHint(effect: PendingEffect): string {
     case 'push':
     case 'create_pr':
     case 'update_pr_body':
+    case 'update_github_metadata':
       return 'Checks the recorded result and continues delivery when the checks pass.'
     case 'merge':
       return 'Verifies the recorded merge result on GitHub.'

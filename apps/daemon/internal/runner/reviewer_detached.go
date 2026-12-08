@@ -52,21 +52,24 @@ type detachedCIRoute struct {
 // the exact review turn without re-sending the prompt, and fails closed when
 // the binding is missing or tampered.
 type reviewContinuation struct {
-	Version          int                 `json:"version"`
-	RunID            int64               `json:"run_id"`
-	TaskID           string              `json:"task_id"`
-	Repo             string              `json:"repo"`
-	PRNumber         int                 `json:"pr_number"`
-	CandidateHEAD    string              `json:"candidate_head"`
-	FrozenBase       string              `json:"frozen_base"`
-	TaskWorkspace    string              `json:"task_workspace"`
-	ScratchWorkspace string              `json:"scratch_workspace"`
-	Backend          string              `json:"backend"`
-	ConfiguredModel  string              `json:"model"`
-	Model            string              `json:"-"` // recorded run model, for recovery binding validation
-	PRDigest         string              `json:"pr_digest"`
-	Result           *reviewerTurnResult `json:"result,omitempty"`
-	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
+	Version          int    `json:"version"`
+	RunID            int64  `json:"run_id"`
+	TaskID           string `json:"task_id"`
+	Repo             string `json:"repo"`
+	PRNumber         int    `json:"pr_number"`
+	CandidateHEAD    string `json:"candidate_head"`
+	FrozenBase       string `json:"frozen_base"`
+	TaskWorkspace    string `json:"task_workspace"`
+	ScratchWorkspace string `json:"scratch_workspace"`
+	Backend          string `json:"backend"`
+	ConfiguredModel  string `json:"model"`
+	Model            string `json:"-"` // recorded run model, for recovery binding validation
+	PRDigest         string `json:"pr_digest"`
+	// Optional frozen Issue contract digest (#350). Absent on sidecars from
+	// before the digest existed, which keeps continuationVersion at 1.
+	IssueDigest string              `json:"issue_digest,omitempty"`
+	Result      *reviewerTurnResult `json:"result,omitempty"`
+	CIRoute     *detachedCIRoute    `json:"ci_route,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -284,6 +287,14 @@ func (e *Engine) proveReviewWorkspace(ctx context.Context, repo config.Repo, ws 
 func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
 	head, frozen, digest string, record store.Run, prompt string,
 ) error {
+	return e.reviewDetachedBound(ctx, task, repo, ws, head, frozen, digest, record, prompt, "")
+}
+
+// reviewDetachedBound carries the frozen Issue contract digest into the
+// continuation sidecar; an empty digest keeps the legacy unbound behavior.
+func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	head, frozen, digest string, record store.Run, prompt, issueDigest string,
+) error {
 	scratch, err := e.Worktrees.PrepareReview(ctx, ws, head)
 	if err != nil {
 		return err
@@ -312,6 +323,7 @@ func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo conf
 		Version: continuationVersion, RunID: run.ID, TaskID: task.ID, Repo: task.Repo, PRNumber: task.PRNumber,
 		CandidateHEAD: head, FrozenBase: frozen, TaskWorkspace: ws.Dir, ScratchWorkspace: scratch.Dir,
 		Backend: record.Backend, ConfiguredModel: record.Model, PRDigest: digest,
+		IssueDigest: issueDigest,
 	}
 	if err := saveReviewContinuation(run, binding); err != nil {
 		err = fmt.Errorf("persist detached reviewer continuation: %w", err)
@@ -440,8 +452,8 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 	if verdict.Decision == review.Approve {
 		notify()
 	}
-	if err := e.completeReview(ctx, task, repo, ws, binding.CandidateHEAD, binding.FrozenBase,
-		binding.PRDigest, verdict, result.Text, run.ID); err != nil {
+	if err := e.completeReviewBound(ctx, task, repo, ws, binding.CandidateHEAD, binding.FrozenBase,
+		binding.PRDigest, binding.IssueDigest, verdict, result.Text, run.ID); err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 			return ErrHotDetach
 		}
@@ -634,6 +646,12 @@ func parseStoredReviewerResult(binding reviewContinuation) (*review.Verdict, err
 func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review.Verdict) bool {
 	if binding.Result == nil || task.ReviewReport != binding.Result.Text ||
 		task.ReviewedBaseSHA != binding.FrozenBase {
+		return false
+	}
+	// The frozen Issue contract digest binds the applied outcome to the exact
+	// issue body the reviewer saw (#350). Bindings recorded before the digest
+	// existed stay unbound, so only a nonempty digest is enforced.
+	if binding.IssueDigest != "" && task.ReviewedIssueDigest != binding.IssueDigest {
 		return false
 	}
 	switch parsed.Decision {
