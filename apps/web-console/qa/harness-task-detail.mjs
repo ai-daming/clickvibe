@@ -1029,7 +1029,7 @@ async function flowLostResponse() {
     if (textOf(FRAME_390, '[data-testid="controls-state"]') !== 'Running') {
       problems.push('controls did not reach Running')
     }
-    if (q(FRAME_390, '[data-testid="action-steer"]') === null) problems.push('steer control missing')
+    if (q(FRAME_390, '[data-testid="action-reply"]') === null) problems.push('reply control missing')
     if (q(FRAME_390, '[data-testid="action-text-reply"]') !== null) {
       problems.push('answered reply control still offered')
     }
@@ -1122,7 +1122,7 @@ async function flowWrite() {
     if (JSON.stringify(body) !== JSON.stringify(expected)) problems.push('body ' + post.body)
     await waitFor(() => textOf(FRAME_390, '[data-testid="task-revision"]') === 'rev 12', Boolean)
     await waitFor(() => textOf(FRAME_390, '[data-testid="controls-state"]') === 'Running', Boolean)
-    if (q(FRAME_390, '[data-testid="action-steer"]') === null) problems.push('running controls missing')
+    if (q(FRAME_390, '[data-testid="action-reply"]') === null) problems.push('running controls missing')
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
     mark('m-write', true, 'legal write ok')
   } catch (error) {

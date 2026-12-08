@@ -274,7 +274,41 @@ export interface TaskRun {
   finished_at?: string
 }
 
+export interface TaskLeadReply {
+  task_id: string
+  turn_id: number
+  decision_id: number
+  status: string
+  text: string
+}
+
+export function taskLeadReplies(value: unknown, taskId: string): TaskLeadReply[] {
+  if (!Array.isArray(value)) return []
+  const replies = new Map<number, TaskLeadReply>()
+  for (const candidate of value as unknown[]) {
+    if (typeof candidate !== 'object' || candidate === null) continue
+    const reply = candidate as TaskLeadReply
+    if (
+      reply.task_id === taskId &&
+      Number.isSafeInteger(reply.turn_id) &&
+      reply.turn_id > 0 &&
+      Number.isSafeInteger(reply.decision_id) &&
+      reply.decision_id > 0 &&
+      typeof reply.status === 'string' &&
+      reply.status !== '' &&
+      typeof reply.text === 'string' &&
+      reply.text.trim() !== '' &&
+      !replies.has(reply.decision_id)
+    ) {
+      replies.set(reply.decision_id, reply)
+    }
+  }
+  return [...replies.values()]
+}
+
 export interface TaskDetailData extends TaskSnapshot {
+  lead_replies?: TaskLeadReply[]
+  lead_conversation?: boolean
   runs: TaskRun[]
   attention: TaskAttention | null
 }
@@ -323,6 +357,7 @@ export function toControlSnapshot(detail: {
   revision: number
   pending_effect?: string
   reviewed_sha?: string
+  lead_conversation?: boolean
   attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
   runs: readonly TaskRun[]
 }): ControlSnapshot {
@@ -335,6 +370,7 @@ export function toControlSnapshot(detail: {
       reviewed_sha: detail.reviewed_sha ?? '',
     },
     attention: detail.attention,
+    leadConversation: detail.lead_conversation === true,
     activeRuns: activeRunCount(detail.runs),
   }
 }
@@ -369,6 +405,7 @@ export interface ControlSnapshot {
   attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
   /** Runs with status starting/running (`tx.ActiveRuns` semantics). */
   activeRuns: number
+  leadConversation?: boolean
 }
 
 const NO_ATTENTION = 'Requires the open attention for this state'
@@ -417,7 +454,7 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           id: 'reply',
           endpoint: 'reply',
           label: 'Send reply',
-          hint: 'Answers the open request and resumes the task.',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
           binding: true,
           enabled: reason === null,
@@ -444,8 +481,8 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
         {
           id: 'reply',
           endpoint: 'reply',
-          label: 'Request rework',
-          hint: 'Sends the task back to the Lead for rework with your note.',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
           binding: true,
           enabled: reason === null,
@@ -477,12 +514,12 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
     case 'reviewing': {
       const plan: PlannedAction[] = [
         {
-          id: 'steer',
-          endpoint: 'steer',
-          label: 'Send steering',
-          hint: 'Delivers new guidance to the running task.',
+          id: 'reply',
+          endpoint: 'reply',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
-          binding: false,
+          binding: liveAttentionFor(snapshot, 'needs_input') || liveAttentionFor(snapshot, 'ready_to_merge'),
           enabled: true,
           disabledReason: null,
         },
@@ -507,7 +544,7 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
     case 'queued':
     case 'waiting_deps': {
       const cancelReason = effect.kind === '' ? null : PENDING
-      return [
+      const plan: PlannedAction[] = [
         {
           id: 'cancel',
           endpoint: 'cancel',
@@ -519,6 +556,23 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           disabledReason: cancelReason,
         },
       ]
+      if (
+        task.state === 'queued' &&
+        snapshot.leadConversation &&
+        (liveAttentionFor(snapshot, 'needs_input') || liveAttentionFor(snapshot, 'ready_to_merge'))
+      ) {
+        plan.unshift({
+          id: 'reply',
+          endpoint: 'reply',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
+          requiresText: true,
+          binding: true,
+          enabled: true,
+          disabledReason: null,
+        })
+      }
+      return plan
     }
     case 'reconcile': {
       const bound = liveAttentionFor(snapshot, 'reconcile_required')
@@ -628,6 +682,8 @@ export function matchTaskEvent(message: { event: string; data: string }, taskId:
   // never reach the JSON decoder, let alone trigger refreshes.
   switch (message.event) {
     case 'task.updated':
+    case 'task.lead_reply':
+    case 'task.lead_action':
     case 'attention.changed':
     case 'run.started':
     case 'run.resumed':
@@ -652,6 +708,8 @@ export function matchTaskEvent(message: { event: string; data: string }, taskId:
       // Actor mailbox deliveries can commit with task.updated as the only
       // frame, so actor states/summaries ride along with the task snapshot.
       return 'detail+actors'
+    case 'task.lead_reply':
+    case 'task.lead_action':
     case 'attention.changed':
       return 'detail'
     case 'run.started':

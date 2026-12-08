@@ -1,0 +1,159 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+func TestAcceptedLeadReplyDelivery(t *testing.T) {
+	for _, phase := range []string{stateRunning, stateReviewing, stateNeedsInput, stateReadyMerge} {
+		t.Run(phase, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute("quiet"))
+			binding := seedBinding(t, st, testIssue, testRequester, phase)
+			if err := st.UpdateBindingTask(t.Context(), testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			daemon := newMockDaemon()
+			daemon.setTask(testTask(phase), nil)
+			client := daemon.roundTripperClient()
+			svc.Owners[testRepo] = client
+			frame := daemonclient.Event{Type: "task.lead_reply", ID: "20", Data: []byte(
+				`{"task_id":"t1","turn_id":42,"decision_id":42,"status":"answer","text":"Public answer","raw_reply":"private"}`)}
+			for _, id := range []string{"20", "21"} {
+				frame.ID = id
+				node := &nodeState{client: client}
+				if err := svc.handleEvent(t.Context(), node, frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := countKeys(t, st, "lead-reply:"); got != 1 {
+				t.Fatalf("accepted reply outbox rows = %d, want 1", got)
+			}
+			if got := countKeys(t, st, "notify:"); got != 0 {
+				t.Fatalf("reply altered attention notifications: %d rows", got)
+			}
+			rows, err := st.PendingOutbox(t.Context(), 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row store.Outbox
+			for _, candidate := range rows {
+				if strings.HasPrefix(candidate.Key, "lead-reply:") {
+					row = candidate
+				}
+			}
+			if p := decodePayload(t, row); p.Text != "Public answer" || row.Root || row.RootMessageID != binding.RootMessageID || row.ChatID != binding.ChatID {
+				t.Fatalf("wrong public reply or destination: %+v, %+v", row, p)
+			}
+		})
+	}
+}
+
+func TestLeadReplyResyncRepairsOnlyOriginallyBoundTask(t *testing.T) {
+	svc, st := newTestService(t, testRoute("quiet"))
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCursor(ctx, testNode, "10"); err != nil {
+		t.Fatal(err)
+	}
+	daemon := newMockDaemon()
+	t.Cleanup(daemon.close)
+	task := testTask(stateRunning)
+	daemon.setTask(task, nil)
+	daemon.setSnapshot([]daemonclient.Task{task}, "50")
+	recovered := daemonclient.LeadReply{TaskID: task.ID, TurnID: 3, DecisionID: 3,
+		Status: "answer", Text: "Recovered public reply", AcceptedAt: binding.CreatedAt.Add(time.Second)}
+	older := recovered
+	older.DecisionID, older.AcceptedAt = 2, binding.CreatedAt.Add(-time.Second)
+	foreign := recovered
+	foreign.TaskID, foreign.DecisionID = "another-task", 4
+	daemon.leadReplies = []daemonclient.LeadReply{older, recovered, foreign}
+	client := daemon.client()
+	svc.Owners[testRepo] = client
+	done := make(chan error, 1)
+	go func() { done <- svc.RunNode(ctx, client) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("node stream did not stop")
+		}
+	}()
+	if err := daemon.sendFrame("event: resync\ndata: {}\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		cursor, _ := st.Cursor(ctx, testNode)
+		return cursor == "50"
+	}, "resync cursor after accepted reply recovery")
+	if err := daemon.sendEvent("51", "task.lead_reply", recovered); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		cursor, _ := st.Cursor(ctx, testNode)
+		return cursor == "51"
+	}, "cursor after duplicate delivery")
+	if got := countKeys(t, st, "lead-reply:"); got != 1 {
+		t.Fatalf("recovered accepted replies = %d, want 1", got)
+	}
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("resync changed quiet notification count: %d", got)
+	}
+}
+
+func TestBoundConversationRoutesOrdinaryMessagesToLead(t *testing.T) {
+	for _, tc := range []struct {
+		state    string
+		kind     string
+		retained bool
+	}{
+		{state: stateRunning},
+		{state: stateReviewing},
+		{state: stateNeedsInput, kind: kindNeedsInput},
+		{state: stateReadyMerge, kind: kindReadyToMerge},
+		{state: stateQueued, kind: kindNeedsInput, retained: true},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			var attention *daemonclient.Attention
+			if tc.kind != "" {
+				attention = testAttention(tc.kind, 9, 5)
+			}
+			svc, _, daemon := boundRoutingHarness(t, tc.state, attention)
+			daemon.leadConversation = tc.retained
+			daemon.setMutationResult(map[string]any{
+				"id": "t1", "issue_key": testIssue, "repo": testRepo, "issue_number": 7,
+				"state": tc.state, "revision": 10,
+			})
+			const question = "Can the Lead explain the current blocker?"
+			deliver(t, svc, testOther, question)
+			deliver(t, svc, testOther, question)
+			calls := daemon.recorded()
+			if len(calls) != 1 || calls[0].Path != "/api/v1/tasks/t1/reply" || calls[0].Key == "" {
+				t.Fatalf("ordinary message did not produce one idempotent reply: %+v", calls)
+			}
+			var body struct {
+				Text        string `json:"text"`
+				Source      string `json:"reply_source"`
+				AttentionID int64  `json:"attention_id"`
+				Revision    int64  `json:"revision"`
+			}
+			if err := json.Unmarshal([]byte(calls[0].Body), &body); err != nil || body.Text != question || body.Source != "feishu" {
+				t.Fatalf("unexpected bound reply body: %s (%v)", calls[0].Body, err)
+			}
+			if attention != nil && (body.AttentionID != attention.ID || body.Revision != attention.Revision) {
+				t.Fatalf("reply lost attention id/revision: %+v", body)
+			}
+		})
+	}
+}

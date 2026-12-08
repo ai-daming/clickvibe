@@ -107,11 +107,22 @@ type ApprovalPaths struct {
 	Total int      `json:"total"`
 }
 
+type LeadReply struct {
+	TaskID     string    `json:"task_id"`
+	TurnID     int64     `json:"turn_id"`
+	DecisionID int64     `json:"decision_id"`
+	Status     string    `json:"status"`
+	Text       string    `json:"text"`
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
 // TaskDetail mirrors GET /api/v1/tasks/{id}: the Task fields inlined (the
 // contract uses allOf) plus the run history and open attention.
 type TaskDetail struct {
 	Task
-	Attention *Attention `json:"attention"`
+	Attention        *Attention  `json:"attention"`
+	LeadReplies      []LeadReply `json:"lead_replies,omitempty"`
+	LeadConversation bool        `json:"lead_conversation,omitempty"`
 	// An empty array confirms there are no runs. An omitted or null field
 	// leaves the run history unknown.
 	Runs []TaskRun `json:"runs"`

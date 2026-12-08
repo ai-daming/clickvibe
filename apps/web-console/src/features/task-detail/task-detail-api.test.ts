@@ -121,7 +121,7 @@ describe('fetchTaskDetail', () => {
   })
 
   it('URL-encodes the task id', async () => {
-    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { ...DETAIL, id: 't/1' }))
     await fetchTaskDetail('t/1', fetchImpl)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1')
   })

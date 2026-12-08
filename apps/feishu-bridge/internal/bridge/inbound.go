@@ -127,6 +127,15 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	case stateReconcile:
 		return s.handleReconcileReply(ctx, binding, route, msg, client, detail)
 	case stateQueued, stateWaitingDeps:
+		if detail.State == stateQueued && detail.LeadConversation && detail.PendingEffect == "" &&
+			(validAttention(detail.Attention, detail.ID, kindNeedsInput) || validAttention(detail.Attention, detail.ID, kindReadyToMerge)) {
+			if _, _, command := slashAttempt(msg.Text); !command && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+				_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
+					Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
+				}, replyDiscussion)
+				return err
+			}
+		}
 		return s.handleQueuedReply(ctx, binding, route, msg, detail)
 	default:
 		return s.enqueueHint(ctx, binding, msg,
@@ -634,7 +643,7 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 	default:
 		return nil
 	}
-	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel {
+	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue

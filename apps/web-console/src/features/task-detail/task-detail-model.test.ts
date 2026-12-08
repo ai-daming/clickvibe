@@ -195,25 +195,25 @@ describe('planTaskActions state/effect table', () => {
     expect(missing.get('cancel')?.enabled).toBe(false)
   })
 
-  it('running: steer + ordinary cancel without pending effect only', () => {
+  it('running: reply + ordinary cancel without pending effect only', () => {
     const clean = planMap(withTask({ state: 'running' }))
-    expect([...clean.keys()].sort()).toEqual(['cancel', 'steer'])
-    expect(clean.get('steer')?.enabled).toBe(true)
-    expect(clean.get('steer')?.endpoint).toBe('steer')
-    expect(clean.get('steer')?.requiresText).toBe(true)
-    expect(clean.get('steer')?.binding).toBe(false)
+    expect([...clean.keys()].sort()).toEqual(['cancel', 'reply'])
+    expect(clean.get('reply')?.enabled).toBe(true)
+    expect(clean.get('reply')?.endpoint).toBe('reply')
+    expect(clean.get('reply')?.requiresText).toBe(true)
+    expect(clean.get('reply')?.binding).toBe(false)
     expect(clean.get('cancel')?.enabled).toBe(true)
     expect(clean.get('cancel')?.binding).toBe(false)
 
     const journaled = planMap(withTask({ state: 'running', pending_effect: 'push:abc' }))
     expect(journaled.get('cancel')?.enabled).toBe(false)
     expect(journaled.get('cancel')?.disabledReason).toContain('pending')
-    expect(journaled.get('steer')?.enabled).toBe(true)
+    expect(journaled.get('reply')?.enabled).toBe(true)
   })
 
-  it('reviewing: steer only, no cancel', () => {
+  it('reviewing: reply only, no cancel', () => {
     const plan = planMap(withTask({ state: 'reviewing' }))
-    expect([...plan.keys()]).toEqual(['steer'])
+    expect([...plan.keys()]).toEqual(['reply'])
   })
 
   it('queued and waiting_deps: ordinary cancel only, blocked by a pending effect', () => {
@@ -375,11 +375,11 @@ describe('buildActionRequest', () => {
     expect(JSON.parse(request.body)).toEqual({ attention_id: 42, revision: 11, text: 'ship it' })
   })
 
-  it('steer sends text and the task revision without attention binding', () => {
-    const steer = planMap(withTask({ state: 'running', revision: 7 })).get('steer')!
+  it('running reply sends text without attention binding', () => {
+    const steer = planMap(withTask({ state: 'running', revision: 7 })).get('reply')!
     const request = buildActionRequest(steer, withTask({ state: 'running' }), 'focus on tests')
-    expect(request.endpoint).toBe('steer')
-    expect(JSON.parse(request.body)).toEqual({ text: 'focus on tests', revision: 7 })
+    expect(request.endpoint).toBe('reply')
+    expect(JSON.parse(request.body)).toEqual({ text: 'focus on tests' })
   })
 
   it('approve_merge binds to the attention', () => {
@@ -446,7 +446,7 @@ describe('buildActionRequest', () => {
 
 describe('validateActionText', () => {
   it('requires non-empty trimmed text for text actions', () => {
-    const steer = planMap(withTask({ state: 'running' })).get('steer')!
+    const steer = planMap(withTask({ state: 'running' })).get('reply')!
     expect(validateActionText(steer, '   ')).toEqual({ ok: false, reason: expect.stringContaining('non-empty') })
     expect(validateActionText(steer, ' hi ')).toEqual({ ok: true, value: 'hi' })
   })
@@ -1249,9 +1249,9 @@ describe('describeActionRecovery', () => {
   })
 
   it('reports the disappeared action against the advanced state without a retry offer', () => {
-    const running = withTask({ state: 'running', revision: 12 }, withAttention(null, base))
-    const text = describeActionRecovery('Send reply', heldReply, running)
-    expect(text).toContain('no longer available while the task is running')
+    const merging = withTask({ state: 'merging', revision: 12 }, withAttention(null, base))
+    const text = describeActionRecovery('Send reply', heldReply, merging)
+    expect(text).toContain('no longer available while the task is merging')
     expect(text).toContain('review the refreshed task')
     expect(text).not.toContain('Idempotency-Key')
   })
