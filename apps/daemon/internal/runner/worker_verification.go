@@ -2,16 +2,112 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
+
+type workerVerificationObservation struct {
+	RecordID      int64                `json:"record_id"`
+	WorkerID      string               `json:"worker_id"`
+	Identifier    string               `json:"identifier"`
+	Command       string               `json:"command"`
+	Scopes        []string             `json:"scopes"`
+	Result        verification.Result  `json:"result"`
+	Binding       verification.Binding `json:"binding"`
+	Artifact      string               `json:"artifact_index,omitempty"`
+	Applicability string               `json:"applicability"`
+	Cause         string               `json:"cause,omitempty"`
+}
+
+// workerVerificationWake provides execution history for completed Workers
+// in this delivery. Read it at dispatch so a pending event still has its
+// evidence after controller adoption.
+func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
+	workers := make(map[string]bool)
+	for _, message := range messages {
+		if message.Kind == "worker_finished" && message.FromActorID != "" {
+			workers[message.FromActorID] = true
+		}
+	}
+	if len(workers) == 0 {
+		return ""
+	}
+
+	const phase = "Lead Worker verification advisory"
+	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+	defer cancel()
+	ctx = verification.WithGitDiagnostic(ctx, github.SummarizeDiagnostic)
+	records, err := c.config.Store.ListVerification(ctx, c.task.ID)
+	if err != nil {
+		return "\n\n" + github.SummarizeDiagnostic(phase+": "+err.Error())
+	}
+
+	var observations []workerVerificationObservation
+	for _, record := range records {
+		worker, _, ok := strings.Cut(record.RequestID, ":")
+		ev := record.Evidence
+		if ev.Source != verification.SourceWorker || !ok || !workers[worker] {
+			continue
+		}
+		observations = append(observations, workerVerificationObservation{
+			RecordID: record.ID, WorkerID: worker, Identifier: ev.Identifier,
+			Command: ev.Command, Scopes: ev.Scopes, Result: ev.Result,
+			Binding: ev.Binding, Artifact: ev.ArtifactIndex,
+		})
+	}
+	if len(observations) == 0 {
+		return ""
+	}
+
+	ws := c.config.Workspace
+	head, err := (&Worktrees{}).Head(ctx, ws)
+	var cause string
+	switch {
+	case err != nil:
+		cause = github.SummarizeDiagnostic(phase + ": read Lead HEAD: " + err.Error())
+	case digest == "":
+		cause = phase + ": Lead Issue snapshot unavailable"
+	}
+	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
+	for i := range observations {
+		item := &observations[i]
+		if cause != "" {
+			item.Applicability = "unknown"
+			continue
+		}
+		binding := evaluateLocalBinding(ctx, ws.Dir, candidate, verification.Evidence{
+			Source: verification.SourceWorker, Identifier: item.Identifier, Command: item.Command,
+			Scopes: item.Scopes, Binding: item.Binding, ArtifactIndex: item.Artifact,
+		})
+		if binding.Status == verification.ValidLocal {
+			item.Applicability = "matches_current_head"
+		} else {
+			item.Applicability = "unproven_on_current_head"
+			item.Cause = github.SummarizeDiagnostic(binding.Cause)
+		}
+	}
+	data, err := json.Marshal(struct {
+		LeadHEAD    string                          `json:"lead_head,omitempty"`
+		IssueDigest string                          `json:"issue_digest,omitempty"`
+		Cause       string                          `json:"cause,omitempty"`
+		Records     []workerVerificationObservation `json:"records"`
+	}{head, digest, cause, observations})
+	if err != nil {
+		return "\n\n" + phase + ": encode verification records failed"
+	}
+	return "\n\n" + phase + " (JSON data):\n" + string(data) +
+		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution.\n"
+}
 
 // WorkerVerification contains only fields the Worker may report. The Task
 // controller supplies every binding field from its own actor and worktree.

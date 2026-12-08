@@ -324,6 +324,23 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		refreshedDigest = digest
 		cancel()
 	}
+	if rt.turn != nil {
+		if interrupt {
+			c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
+			return nil
+		}
+		if rt.deferSteer {
+			answerWorker(reply, workerResponse{status: rt.status("queued")})
+			return nil
+		}
+	}
+	if rt.actor.ID == c.leadID {
+		digest := c.workerIssueDigest
+		if refreshedDigest != nil {
+			digest = *refreshedDigest
+		}
+		prompt += c.workerVerificationWake(messages, digest)
+	}
 	if rt.turn == nil {
 		var recap bool
 		if rt.actor.ID == c.leadID {
@@ -354,14 +371,6 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 			rt.operation.issueDigest = refreshedDigest
 		}
 		return err
-	}
-	if interrupt {
-		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
-		return nil
-	}
-	if rt.deferSteer {
-		answerWorker(reply, workerResponse{status: rt.status("queued")})
-		return nil
 	}
 	c.startOperation(rt, actorSteer, ids, reply, func(ctx context.Context, driver SessionDriver) error {
 		if steer, ok := driver.(interface {

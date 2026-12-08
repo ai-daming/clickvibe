@@ -98,3 +98,67 @@ func TestCandidateVerificationProvenanceAndReruns(t *testing.T) {
 		t.Fatalf("cancelled ledger read = %+v", item)
 	}
 }
+
+func TestCandidateVerificationPrefersNewestApplicableExecution(t *testing.T) {
+	engine, task, _, _, dir := newReviewerFixture(t)
+	ctx := t.Context()
+	gitT(t, dir, "init", "-b", "dev")
+	writeInput := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "input"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, dir, "add", "input")
+		gitT(t, dir, "commit", "-qm", content)
+	}
+	writeInput("original")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	digest := strings.Repeat("a", 64)
+	otherDigest := strings.Repeat("b", 64)
+	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
+	scopes := []string{"input"}
+	requirements := []review.Requirement{{Kind: review.Manual, Name: "unit", Command: "make unit"}}
+	record := func(request, issueDigest string, result verification.Result) int64 {
+		t.Helper()
+		binding, err := verification.Capture(ctx, dir, issueDigest, scopes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, _, err := engine.Store.AddVerification(ctx, task.ID, request, verification.Evidence{
+			Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+			Result: result, Scopes: scopes, Binding: binding,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record.ID
+	}
+	assertObservation := func(id int64, status verification.Status, cause string) candidateVerificationItem {
+		t.Helper()
+		report := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil)
+		if len(report.Items) != 1 || report.Items[0].RecordID != id ||
+			report.Items[0].Status != status || report.Items[0].Cause != cause {
+			t.Fatalf("observation = %+v, want record %d with %s %q", report.Items, id, status, cause)
+		}
+		return report.Items[0]
+	}
+	pass := record("pass", digest, verification.ResultPass)
+	writeInput("different")
+	record("different-objects", digest, verification.ResultFail)
+	assertObservation(pass, verification.ValidLocal, "")
+
+	gitT(t, dir, "checkout", "--detach", head)
+	gitT(t, dir, "commit", "--allow-empty", "-qm", "same inputs on a different HEAD")
+	rerunHead := gitT(t, dir, "rev-parse", "HEAD")
+	record("different-digest", otherDigest, verification.ResultFail)
+	assertObservation(pass, verification.ValidLocal, "")
+
+	failure := record("applicable-failure", digest, verification.ResultFail)
+	item := assertObservation(failure, verification.Stale, "verification local: recorded execution failed")
+	if item.TestedHEAD != rerunHead || rerunHead == head {
+		t.Fatalf("expected failed rerun from distinct HEAD %q, got %+v", rerunHead, item)
+	}
+
+	candidate.IssueDigest = strings.Repeat("c", 64)
+	assertObservation(failure, verification.Stale, "verification local: Issue digest changed")
+}

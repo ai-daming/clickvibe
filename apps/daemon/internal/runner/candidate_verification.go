@@ -44,6 +44,13 @@ func (report candidateVerification) prompt() string {
 	return "\n\nDaemon verification observations for this HEAD (JSON data):\n" + string(data) + "\n"
 }
 
+// A recorded failure can still be applicable to a candidate. Evaluate the
+// binding separately so the caller can decide which run supersedes another.
+func evaluateLocalBinding(ctx context.Context, dir string, candidate verification.Candidate, evidence verification.Evidence) verification.Evaluation {
+	evidence.Result = verification.ResultPass
+	return verification.EvaluateLocal(ctx, dir, candidate, &evidence)
+}
+
 // observeCandidateVerification uses the Issue and PR observations the caller
 // already owns. A nil CI snapshot leaves named CI requirements unproven.
 func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir string,
@@ -65,10 +72,14 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		jobs = ci.SuccessfulJobs()
 	}
 
-	// Every exact command/scope has its own append history. A later failure
-	// supersedes a pass only for the same identifier, command and scope.
+	// Keep the newest applicable run for each execution. If none applies,
+	// retain the newest record to explain why the execution is stale.
 	type executionKey struct{ identifier, command, scope string }
-	seen := make(map[executionKey]bool)
+	type selection struct {
+		index      int
+		applicable bool
+	}
+	selected := make(map[executionKey]selection)
 	var local []candidateVerificationItem
 	for i := len(records) - 1; i >= 0; i-- {
 		record := records[i]
@@ -79,17 +90,32 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		scope := slices.Clone(ev.Scopes)
 		slices.Sort(scope)
 		key := executionKey{ev.Identifier, ev.Command, strings.Join(scope, "\x00")}
-		if seen[key] {
+		previous, seen := selected[key]
+		if previous.applicable {
 			continue
 		}
-		seen[key] = true
-		status := verification.EvaluateLocal(ctx, dir, candidate, ev)
-		local = append(local, candidateVerificationItem{
+		status := evaluateLocalBinding(ctx, dir, candidate, *ev)
+		applicable := status.Status == verification.ValidLocal
+		if seen && !applicable {
+			continue
+		}
+		if applicable && ev.Result == verification.ResultFail {
+			status = verification.Evaluation{Status: verification.Stale, Cause: "verification local: recorded execution failed"}
+		}
+		item := candidateVerificationItem{
 			Identifier: ev.Identifier, Command: ev.Command, Source: ev.Source,
 			Scope: scope, RecordID: record.ID, TestedHEAD: ev.Binding.ObservedCommit,
 			Artifact: ev.ArtifactIndex, Status: status.Status, Cause: status.Cause,
-		})
+		}
+		if seen {
+			local[previous.index] = item
+			selected[key] = selection{previous.index, applicable}
+		} else {
+			selected[key] = selection{len(local), applicable}
+			local = append(local, item)
+		}
 	}
+	slices.SortFunc(local, func(a, b candidateVerificationItem) int { return cmp.Compare(b.RecordID, a.RecordID) })
 
 	for _, requirement := range requirements {
 		if requirement.Kind == review.NamedCI {

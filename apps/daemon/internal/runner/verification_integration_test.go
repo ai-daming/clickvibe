@@ -70,6 +70,8 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	issueBody := "Fix it.\n\n## Verification\n\n- Manual: unit | sh check.sh\n- Manual: lint | make lint\n"
 	digest := issueReviewDigest(issueBody)
 	h := newControllerHarnessWithReview(t, time.Minute, "", 0, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: lead, BaseSHA: base}
+		h.c.config.LeadBefore = base
 		h.c.config.VerificationIssueDigest = digest
 		h.c.config.CreateWorker = func(context.Context, string) (Workspace, error) {
 			return Workspace{Dir: workerDir, BaseSHA: base}, nil
@@ -104,13 +106,36 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 		binding.ObservedCommit != tested || binding.IssueDigest != digest || binding.Dirty || len(binding.Objects) != 2 {
 		t.Fatalf("recorded evidence mismatch: %+v binding %+v", ev, binding)
 	}
+	unrelated := ev
+	unrelated.Identifier = "unrelated-worker-execution"
+	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, "w-other:req", unrelated); err != nil {
+		t.Fatal(err)
+	}
 
-	// Candidate: cherry-pick onto Lead after an unrelated commit. The SHA is
-	// distinct while the covered content stays identical.
+	// A real completion wake arrives while Lead still has the pre-integration
+	// HEAD. The advisory must retain the record for the cherry-pick below.
 	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("lead work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	gitT(t, lead, "commit", "-a", "-q", "-m", "unrelated lead work")
+	leadHead := gitT(t, lead, "rev-parse", "HEAD")
+	leadSession.finish(t, "The Worker turn is in flight.")
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	workerSession.finish(t, "Worker finished implementing and testing.")
+	wake := nextValue(t, h.ctx, leadSession.initial)
+	for _, value := range []string{"worker_finished", fmt.Sprintf(`"record_id":%d`, recordID),
+		leadHead, tested, digest, binding.Objects[0].OID, `"command":"sh check.sh"`, `"result":"pass"`,
+		`"applicability":"unproven_on_current_head"`, "cherry-pick"} {
+		if !strings.Contains(wake, value) {
+			t.Fatalf("Worker completion wake missing %q: %s", value, wake)
+		}
+	}
+	if strings.Contains(wake, unrelated.Identifier) {
+		t.Fatalf("wake included a Worker without a completion event: %s", wake)
+	}
+
+	// Candidate: cherry-pick onto Lead after an unrelated commit. The SHA is
+	// distinct while the covered content stays identical.
 	gitT(t, lead, "cherry-pick", tested)
 	candidate := gitT(t, lead, "rev-parse", "HEAD")
 	if candidate == tested {
@@ -245,6 +270,35 @@ func (s *verificationReviewSession) Send(_ context.Context, prompt string, _ Sen
 	return s.stop
 }
 
+func TestLeadVerificationLedgerFailureDoesNotBlockWorkerWake(t *testing.T) {
+	h := newControllerHarness(t, time.Minute)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "run unit", TargetFiles: []string{"check.sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := nextValue(t, h.ctx, h.worker)
+	nextValue(t, h.ctx, session.initial)
+	const privatePayload = "ghp_012345678901234567890123456789012345\nprivate-ledger-payload"
+	if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`INSERT INTO verification_records(task_id,source,request_id,evidence_json)
+			VALUES (?,?,?,?)`, h.task.ID, verification.SourceWorker, worker.WorkerID+":broken", privatePayload)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lead.finish(t, "Waiting for the Worker.")
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	session.finish(t, "Worker finished.")
+	wake := nextValue(t, h.ctx, lead.initial)
+	const cause = "Lead Worker verification advisory: list verification records: persisted evidence is invalid"
+	if !strings.Contains(wake, "worker_finished") ||
+		!strings.HasSuffix(wake, "\n\n"+cause) || strings.Contains(wake, "ghp_") || strings.Contains(wake, "private-ledger-payload") {
+		t.Fatalf("expected completion and a redacted ledger diagnostic: %s", wake)
+	}
+}
+
 func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
 	db, task, repo, root := newDetachedStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -285,10 +339,17 @@ func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
 	adopted[leadActor.ID] = shim.Meta{TaskID: task.ID, ActorID: leadActor.ID, Role: "lead"}
 	ready := make(chan error, 1)
 	cfg := detachedConfig(db, task, repo, root, func(err error) { ready <- err })
+	cfg.Workspace = Workspace{Dir: lead, BaseSHA: head}
 	cfg.Adopted, cfg.LeadIssueUnavailable = adopted, true
 	cfg.VerificationIssueDigest = issueReviewDigest("Later contract")
-	cfg.Detached = &DetachedSessions{Attach: func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
-		return newMockDetached(), nil
+	sessions := make(map[string]*mockDetached, len(adopted))
+	for id := range adopted {
+		session := newMockDetached()
+		session.running = true
+		sessions[id] = session
+	}
+	cfg.Detached = &DetachedSessions{Attach: func(_ context.Context, _ SessionConfig, meta shim.Meta, _ string) (DetachableSession, error) {
+		return sessions[meta.ActorID], nil
 	}}
 	controller := NewTaskController(cfg)
 	done := make(chan struct{})
@@ -306,11 +367,23 @@ func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
 		!strings.Contains(err.Error(), "Worker Issue snapshot is unavailable") {
 		t.Fatalf("legacy Worker registration: %v", err)
 	}
-	if _, err := controller.RecordVerification(ctx, "w-old", "old-request", entry); err != nil {
+	id, err := controller.RecordVerification(ctx, "w-old", "old-request", entry)
+	if err != nil {
 		t.Fatal(err)
 	}
 	records, err := db.ListVerification(ctx, task.ID)
 	if err != nil || len(records) != 1 || records[0].Evidence.Binding.IssueDigest != oldDigest {
 		t.Fatalf("adopted Worker snapshot: %+v, %v", records, err)
+	}
+	sessions["w-old"].finish(t, "Adopted Worker finished.")
+	wake := nextValue(t, ctx, sessions[leadActor.ID].steers)
+	for _, value := range []string{"worker_finished", fmt.Sprintf(`"record_id":%d`, id),
+		oldDigest, `"applicability":"unknown"`, "Lead Issue snapshot unavailable"} {
+		if !strings.Contains(wake, value) {
+			t.Fatalf("adopted Lead delivery missing %q: %s", value, wake)
+		}
+	}
+	if strings.Contains(wake, cfg.VerificationIssueDigest) {
+		t.Fatalf("adopted Lead delivery used an undelivered Issue snapshot: %s", wake)
 	}
 }
