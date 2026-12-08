@@ -21,14 +21,46 @@ import (
 )
 
 const (
-	gitReadTimeout  = 15 * time.Second
-	maxGitListing   = 8 << 20
-	maxObjectBytes  = 256 << 20
-	capturePhase    = "verification capture"
-	evaluationPhase = "verification candidate"
+	gitReadTimeout   = 15 * time.Second
+	maxGitListing    = 8 << 20
+	maxGitDiagnostic = 8 << 10
+	maxObjectBytes   = 256 << 20
+	capturePhase     = "verification capture"
+	evaluationPhase  = "verification candidate"
 )
 
 var errGitOutputLimit = errors.New("Git output exceeded the read limit")
+
+type gitDiagnosticKey struct{}
+
+// WithGitDiagnostic supplies the daemon's bounded secret-redaction policy.
+// Git subprocess output stays private when no sanitizer is available.
+func WithGitDiagnostic(ctx context.Context, summarize func(string) string) context.Context {
+	return context.WithValue(ctx, gitDiagnosticKey{}, summarize)
+}
+
+type gitDiagnostic struct {
+	output   bytes.Buffer
+	overflow bool
+}
+
+func (d *gitDiagnostic) Write(p []byte) (int, error) {
+	if len(p) > maxGitDiagnostic-d.output.Len() {
+		d.overflow = true
+	}
+	if !d.overflow {
+		_, _ = d.output.Write(p)
+	}
+	return len(p), nil
+}
+
+func (d *gitDiagnostic) sanitized(ctx context.Context) string {
+	summarize, _ := ctx.Value(gitDiagnosticKey{}).(func(string) string)
+	if summarize == nil || d.overflow {
+		return ""
+	}
+	return summarize(d.output.String())
+}
 
 // Capture observes the daemon-owned worktree root. Dirty or unstable worktrees
 // are rejected. Callers should serialize worktree mutations with verification
@@ -54,19 +86,24 @@ func Capture(ctx context.Context, worktree, issueDigest string, scopes []string)
 	if string(root) != "true\n\n" {
 		return Binding{}, git.cause("expected a worktree root")
 	}
+	if err := git.verifyWorktreeRegistration(ctx); err != nil {
+		return Binding{}, err
+	}
 	// Git status can invoke a configured external clean filter. Refuse those
 	// configurations before examining the worktree.
 	filter := git.command(ctx, "config", "--name-only", "--get-regexp", "^filter\\.")
+	var filterDiagnostic gitDiagnostic
+	filter.Stderr = &filterDiagnostic
 	err = filter.Run()
 	var exit *exec.ExitError
 	if ctx.Err() != nil {
-		return Binding{}, git.failure(ctx, "inspect filter configuration", err)
+		return Binding{}, git.failure(ctx, "inspect filter configuration", err, filterDiagnostic.sanitized(ctx))
 	}
 	if err == nil {
 		return Binding{}, git.cause("configured Git filters prevent a safe worktree read")
 	}
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		return Binding{}, git.failure(ctx, "inspect filter configuration", err)
+		return Binding{}, git.failure(ctx, "inspect filter configuration", err, filterDiagnostic.sanitized(ctx))
 	}
 	head, err := git.head(ctx)
 	if err != nil {
@@ -89,7 +126,51 @@ func Capture(ctx context.Context, worktree, issueDigest string, scopes []string)
 	if finalHead != head {
 		return Binding{}, git.cause("HEAD changed during capture")
 	}
+	if err := git.verifyWorktreeRegistration(ctx); err != nil {
+		return Binding{}, err
+	}
 	return Binding{ObservedCommit: head, IssueDigest: issueDigest, Objects: objects}, nil
+}
+
+// The linked worktree metadata points back to its own checkout. Refuse
+// redirects through another checkout's .git file, even within the same cache.
+func (git gitReader) verifyWorktreeRegistration(ctx context.Context) error {
+	path := filepath.Join(git.dir, ".git")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return git.cause("worktree Git metadata is unavailable")
+	}
+	if info.IsDir() {
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return git.cause("worktree Git metadata must be a regular file")
+	}
+	out, err := git.read(ctx, "resolve worktree registration", "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return err
+	}
+	gitDir := strings.TrimSuffix(string(out), "\n")
+	if !filepath.IsAbs(gitDir) {
+		return git.cause("invalid worktree registration location")
+	}
+	backlink := filepath.Join(gitDir, "gitdir")
+	info, err = os.Lstat(backlink)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return git.cause("worktree registration is unavailable")
+	}
+	data, err := os.ReadFile(backlink)
+	if err != nil {
+		return git.cause("cannot read worktree registration")
+	}
+	registered := strings.TrimSuffix(string(data), "\n")
+	if !filepath.IsAbs(registered) {
+		registered = filepath.Join(gitDir, registered)
+	}
+	if filepath.Clean(registered) != filepath.Clean(path) {
+		return git.cause("worktree registration points to a different checkout")
+	}
+	return nil
 }
 
 func candidateObjects(ctx context.Context, repository, commit string, scopes []string) ([]ScopeObject, error) {
@@ -130,7 +211,7 @@ func (git gitReader) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func (git gitReader) failure(ctx context.Context, operation string, err error) error {
+func (git gitReader) failure(ctx context.Context, operation string, err error, detail string) error {
 	if cause := ctx.Err(); cause != nil {
 		return fmt.Errorf("%s: %s: %w", git.phase, operation, cause)
 	}
@@ -139,9 +220,21 @@ func (git gitReader) failure(ctx context.Context, operation string, err error) e
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
+		if detail != "" {
+			return git.cause(operation + ": " + detail)
+		}
 		return fmt.Errorf("%s: %s: Git exited with status %d", git.phase, operation, exit.ExitCode())
 	}
-	return git.cause(operation + ": could not read with Git")
+	switch {
+	case errors.Is(err, exec.ErrNotFound):
+		return git.cause(operation + ": Git executable is unavailable")
+	case errors.Is(err, os.ErrNotExist):
+		return git.cause(operation + ": repository path is unavailable")
+	case errors.Is(err, os.ErrPermission):
+		return git.cause(operation + ": permission denied")
+	default:
+		return git.cause(operation + ": could not read with Git")
+	}
 }
 
 type gitBuffer struct{ buffer bytes.Buffer }
@@ -156,9 +249,10 @@ func (b *gitBuffer) Write(p []byte) (int, error) {
 func (git gitReader) read(ctx context.Context, operation string, args ...string) ([]byte, error) {
 	cmd := git.command(ctx, args...)
 	var output gitBuffer
-	cmd.Stdout = &output
+	var stderr gitDiagnostic
+	cmd.Stdout, cmd.Stderr = &output, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, git.failure(ctx, operation, err)
+		return nil, git.failure(ctx, operation, err, stderr.sanitized(ctx))
 	}
 	return output.buffer.Bytes(), nil
 }
@@ -258,6 +352,8 @@ func (git gitReader) objects(ctx context.Context, commit string, scopes []string
 // object's name. Verify the canonical content of each relevant object by hash.
 func (git gitReader) verifyObjects(ctx context.Context, objects map[string]string) error {
 	cmd := git.command(ctx, "cat-file", "--batch")
+	var stderr gitDiagnostic
+	cmd.Stderr = &stderr
 	oids := make([]string, 0, len(objects))
 	for oid := range objects {
 		oids = append(oids, oid)
@@ -266,11 +362,11 @@ func (git gitReader) verifyObjects(ctx context.Context, objects map[string]strin
 	cmd.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return git.failure(ctx, "open object reader", err)
+		return git.failure(ctx, "open object reader", err, "")
 	}
 	defer out.Close()
 	if err := cmd.Start(); err != nil {
-		return git.failure(ctx, "start object reader", err)
+		return git.failure(ctx, "start object reader", err, "")
 	}
 	err = verifyBatch(bufio.NewReader(out), oids, objects)
 	if err != nil {
@@ -280,11 +376,11 @@ func (git gitReader) verifyObjects(ctx context.Context, objects map[string]strin
 	waitErr := cmd.Wait()
 	switch {
 	case ctx.Err() != nil:
-		return git.failure(ctx, "verify committed objects", ctx.Err())
+		return git.failure(ctx, "verify committed objects", ctx.Err(), "")
 	case err != nil:
 		return git.cause(err.Error())
 	case waitErr != nil:
-		return git.failure(ctx, "verify committed objects", waitErr)
+		return git.failure(ctx, "verify committed objects", waitErr, stderr.sanitized(ctx))
 	default:
 		return nil
 	}

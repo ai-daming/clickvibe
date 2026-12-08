@@ -160,9 +160,9 @@ func TestVerificationLedgerMigratesExistingTasksAndManualReviews(t *testing.T) {
 		VALUES ('historical',?,1,'review','resolved',?,?,1)`, AttentionReviewTakeover, ReviewTakeoverChannel, string(raw)); err != nil {
 		t.Fatal(err)
 	}
-	// v18 only adds the ledger and its index, so removing the table (and
-	// its indexes) recreates v17 while preserving real task and review data.
-	if _, err := s.db.Exec("DROP TABLE verification_records; PRAGMA user_version = 17"); err != nil {
+	// Recreate v17 while preserving real task and review data.
+	if _, err := s.db.Exec(`DROP TABLE verification_records;
+		ALTER TABLE task_actors DROP COLUMN verification_issue_digest; PRAGMA user_version = 17`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {

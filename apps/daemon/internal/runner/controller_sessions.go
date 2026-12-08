@@ -31,6 +31,7 @@ type actorOperation struct {
 	cancelAdmission context.CancelFunc
 	worker          *workerTurnDispatch
 	seedLead        bool
+	issueDigest     *string
 	done            chan struct{}
 }
 
@@ -81,6 +82,8 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	}
 	if rt.actor.ID == c.leadID {
 		cfg.Env = c.config.LeadEnv
+	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
+		cfg.Env = c.workerEnv(rt.actor)
 	}
 	return cfg
 }
@@ -304,6 +307,8 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		initialPrompt = c.config.LeadPrompt
 		if c.config.LeadIssueUnavailable {
 			initialPrompt = resumeLeadPrompt(c.config.Repo, c.task, c.config.Workspace.BaseSHA)
+		} else {
+			c.workerIssueDigest = c.config.VerificationIssueDigest
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
@@ -311,9 +316,12 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	if rt.actor.Role == "worker" {
 		worker = &workerTurnDispatch{ids: ids, taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal}
 	}
+	var refreshedDigest *string
 	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
 		refreshCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-		prompt += c.config.LeadReplyContext(refreshCtx)
+		replyContext, digest := c.config.LeadReplyContext(refreshCtx)
+		prompt += replyContext
+		refreshedDigest = digest
 		cancel()
 	}
 	if rt.turn == nil {
@@ -341,7 +349,11 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if rt.actor.ID == c.leadID && trigger != "system_nudge" {
 			c.noProgress = 0
 		}
-		return c.launchTurn(rt, prompt, ids, initial, worker)
+		err := c.launchTurn(rt, prompt, ids, initial, worker)
+		if err == nil && rt.operation != nil {
+			rt.operation.issueDigest = refreshedDigest
+		}
+		return err
 	}
 	if interrupt {
 		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
@@ -364,6 +376,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		return ErrSteerUnsupported
 	})
 	rt.operation.worker = worker
+	rt.operation.issueDigest = refreshedDigest
 	return nil
 }
 
@@ -586,6 +599,16 @@ func (c *TaskController) receive(update actorUpdate) error {
 func (c *TaskController) finishOperation(rt *controllerActor, operationErr error) error {
 	op := rt.operation
 	rt.operation = nil
+	if op.issueDigest != nil {
+		switch {
+		case operationErr == nil:
+			c.workerIssueDigest = *op.issueDigest
+		case errors.Is(operationErr, ErrSteerUnsupported), errors.Is(operationErr, ErrSessionIdle):
+			// The new Issue body was not delivered.
+		default:
+			c.workerIssueDigest = ""
+		}
+	}
 	eventErr := c.saveDriverIdentity(c.ctx, rt)
 	switch op.kind {
 	case actorLaunch:

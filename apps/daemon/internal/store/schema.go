@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 18
+const schemaVersion = 19
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -729,6 +729,23 @@ CREATE INDEX IF NOT EXISTS verification_records_by_task ON verification_records 
 PRAGMA user_version = 18;
 `
 
+// Worker actors retain the Issue snapshot they started with across adoption.
+// Older mixed-shape databases may already contain the column.
+func migrateV19(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors')
+		WHERE name='verification_issue_digest')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE task_actors ADD COLUMN verification_issue_digest TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 19")
+	return err
+}
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -833,8 +850,12 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 17:
-			_, err := tx.Exec(migrationV18)
-			return err
+			if _, err := tx.Exec(migrationV18); err != nil {
+				return err
+			}
+			fallthrough
+		case 18:
+			return migrateV19(tx)
 		case schemaVersion:
 			return nil
 		default:

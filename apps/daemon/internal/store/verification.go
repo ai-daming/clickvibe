@@ -82,6 +82,30 @@ func (s *Store) AddVerification(ctx context.Context, taskID, requestID string, e
 	return record, replay, nil
 }
 
+// WorkerVerificationReplay reconciles a lost IPC reply against the original
+// ledger entry before observing Git again. A replay cannot claim a new HEAD.
+func (s *Store) WorkerVerificationReplay(ctx context.Context, taskID, requestID, expectedHead string, evidence verification.Evidence) (int64, error) {
+	const phase = "read verification replay"
+	var id int64
+	var payload string
+	err := s.db.QueryRowContext(ctx, `SELECT id,evidence_json FROM verification_records
+		WHERE task_id=? AND source=? AND request_id=?`, taskID, verification.SourceWorker, requestID).Scan(&id, &payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, verificationStorageError(ctx, phase, err)
+	}
+	prior, err := decodeVerification(phase, payload, verification.SourceWorker)
+	if err != nil {
+		return 0, err
+	}
+	if prior.Binding.ObservedCommit != expectedHead || !sameCallerEvidence(prior, evidence) {
+		return 0, fmt.Errorf("%s: request payload differs: %w", phase, ErrConflict)
+	}
+	return id, nil
+}
+
 // ListVerification reads the task's ledger in ascending append order. A task
 // with no recorded evidence returns an empty result without error.
 func (s *Store) ListVerification(ctx context.Context, taskID string) ([]VerificationRecord, error) {

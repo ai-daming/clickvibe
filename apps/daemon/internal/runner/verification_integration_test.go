@@ -1,0 +1,316 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
+)
+
+// TestWorkerVerificationIntegrationWithRealWorktrees records Worker evidence
+// through the production TaskController request loop against real Git
+// worktrees, then evaluates it through the shared candidate-verification
+// boundary that Engine.review composes into the reviewer prompt for both the
+// direct and detached review flows.
+func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+
+	// Lead workspace: a real Git repository.
+	lead := filepath.Join(root, "lead")
+	if err := os.MkdirAll(lead, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "add", "-A")
+	gitT(t, lead, "commit", "-q", "-m", "base")
+	base := gitT(t, lead, "rev-parse", "HEAD")
+	gitT(t, lead, "switch", "-c", "clickvibe/1")
+
+	// Worker: a real detached linked worktree, like the daemon-owned factory.
+	workerDir := filepath.Join(root, "worker")
+	gitT(t, lead, "worktree", "add", "--detach", workerDir, "HEAD")
+	if err := os.WriteFile(filepath.Join(workerDir, "check.sh"), []byte("#!/bin/sh\ngrep -qx hello src/hello.txt\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workerDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "src", "hello.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, workerDir, "add", "-A")
+	gitT(t, workerDir, "commit", "-q", "-m", "worker change")
+	tested := gitT(t, workerDir, "rev-parse", "HEAD")
+
+	// The reported check actually executes on the committed clean detached HEAD.
+	check := exec.CommandContext(ctx, "sh", "check.sh")
+	check.Dir = workerDir
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("executed check failed: %v: %s", err, out)
+	}
+
+	issueBody := "Fix it.\n\n## Verification\n\n- Manual: unit | sh check.sh\n- Manual: lint | make lint\n"
+	digest := issueReviewDigest(issueBody)
+	h := newControllerHarnessWithReview(t, time.Minute, "", 0, func(h *controllerHarness) {
+		h.c.config.VerificationIssueDigest = digest
+		h.c.config.CreateWorker = func(context.Context, string) (Workspace, error) {
+			return Workspace{Dir: workerDir, BaseSHA: base}, nil
+		}
+	})
+	leadSession := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, leadSession.initial)
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit", TargetFiles: []string{"check.sh"}})
+	if err != nil || worker.State != store.ActorRunning {
+		t.Fatalf("spawned %+v: %v", worker, err)
+	}
+	workerSession := nextValue(t, h.ctx, h.worker)
+	nextValue(t, h.ctx, workerSession.initial)
+
+	// Production record path: the controller request loop authenticates the
+	// active Worker actor, captures the real worktree binding and appends to
+	// the evidence ledger.
+	recordID, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-unit-1", WorkerVerification{
+		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
+		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested,
+	})
+	if err != nil || recordID == 0 {
+		t.Fatalf("RecordVerification: id=%d err=%v", recordID, err)
+	}
+	records, err := h.db.ListVerification(h.ctx, h.task.ID)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("listed %d records: %v", len(records), err)
+	}
+	ev := records[0].Evidence
+	binding := ev.Binding
+	if ev.Identifier != "unit" || ev.Command != "sh check.sh" || ev.Result != verification.ResultPass ||
+		binding.ObservedCommit != tested || binding.IssueDigest != digest || binding.Dirty || len(binding.Objects) != 2 {
+		t.Fatalf("recorded evidence mismatch: %+v binding %+v", ev, binding)
+	}
+
+	// Candidate: cherry-pick onto Lead after an unrelated commit. The SHA is
+	// distinct while the covered content stays identical.
+	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("lead work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "commit", "-a", "-q", "-m", "unrelated lead work")
+	gitT(t, lead, "cherry-pick", tested)
+	candidate := gitT(t, lead, "rev-parse", "HEAD")
+	if candidate == tested {
+		t.Fatal("cherry-pick did not produce a distinct candidate SHA")
+	}
+
+	// Advance to the normal review entry point with a published-candidate
+	// snapshot. The GitHub fixture serves only existing lifecycle reads.
+	task, err := h.db.UpdateTask(ctx, h.task.ID, store.Running, func(task *store.Task) error {
+		task.State, task.Branch, task.PRNumber = store.Reviewing, "clickvibe/1", 21
+		task.ReviewedBaseSHA = base
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := config.Repo{Repo: task.Repo, BaseBranch: "dev", GitMergeQueue: &config.GitMergeQueue{},
+		Roles: config.Roles{Reviewer: config.Role{Backend: "pi", Model: "test-reviewer"}}}
+	ws := Workspace{Dir: lead, Branch: task.Branch, BaseSHA: base}
+	remote := &verificationReviewRemote{issue: issue.Issue{Repo: task.Repo, Number: task.IssueNumber, State: "open", Body: issueBody}}
+	remote.pr = merge.PullRequest{Number: task.PRNumber, URL: "https://example.invalid/pr/21", State: "open",
+		HeadBranch: task.Branch, HeadSHA: candidate, BaseBranch: repo.BaseBranch, BaseSHA: base, SameRepositoryHead: true}
+	engine := &Engine{Store: h.db, GitHub: remote, Worktrees: &verificationReviewWorktrees{ws: ws}, LogRoot: filepath.Join(root, "logs")}
+	assertPrompt := func(head, wantCause string, want verification.Status, detached bool) {
+		t.Helper()
+		stop := errors.New("fixture captured reviewer prompt")
+		var prompt string
+		engine.Agent = fakeRole(func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+			prompt = req.Prompt
+			return Result{}, stop
+		})
+		engine.Detached = nil
+		if detached {
+			engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+				return &verificationReviewSession{prompt: &prompt, stop: stop}
+			}}
+		}
+		if err := engine.review(ctx, &task, repo); !errors.Is(err, stop) {
+			t.Fatalf("review entry did not reach the reviewer: %v", err)
+		}
+		for _, text := range []string{"Daemon verification observations for this HEAD", base, head} {
+			if !strings.Contains(prompt, text) {
+				t.Fatalf("review prompt missing %q", text)
+			}
+		}
+		_, raw, found := strings.Cut(prompt, "Daemon verification observations for this HEAD (JSON data):\n")
+		if !found {
+			t.Fatal("missing verification observations")
+		}
+		line, _, _ := strings.Cut(raw, "\n")
+		var report candidateVerification
+		if err := json.Unmarshal([]byte(line), &report); err != nil {
+			t.Fatal(err)
+		}
+		if report.Head != head || len(report.Items) != 2 {
+			t.Fatalf("verification observations: %+v", report)
+		}
+		local, missing := report.Items[0], report.Items[1]
+		if local.Identifier != "unit" || local.Status != want || local.Cause != wantCause ||
+			local.RecordID != recordID || local.TestedHEAD != tested {
+			t.Fatalf("worker result = %+v, want %s %q from record %d", local, want, wantCause, recordID)
+		}
+		if missing.Identifier != "lint" || missing.Status != verification.Missing ||
+			!strings.Contains(missing.Cause, "no execution matches the requirement") {
+			t.Fatalf("unproven requirement = %+v, want MISSING", missing)
+		}
+	}
+	assertPrompt(candidate, "", verification.ValidLocal, false)
+	assertPrompt(candidate, "", verification.ValidLocal, true)
+
+	remote.issue.Body = "Revised acceptance.\n" + issueBody
+	assertPrompt(candidate, "verification local: Issue digest changed", verification.Stale, true)
+	remote.issue.Body = issueBody
+
+	if err := os.WriteFile(filepath.Join(lead, "src", "hello.txt"), []byte("edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "commit", "-a", "-q", "-m", "covered edit")
+	edited := gitT(t, lead, "rev-parse", "HEAD")
+	remote.pr.HeadSHA = edited
+	assertPrompt(edited, "verification local: covered content or mode changed", verification.Stale, false)
+
+	// Even while the checkout has VALID_LOCAL, approval still requires the
+	// independent Manual evidence already specified by the Issue contract.
+	gitT(t, lead, "reset", "--hard", candidate)
+	remote.pr.HeadSHA = candidate
+	engine.Agent = fakeRole(func(_ context.Context, _ AgentRequest, _ Hooks) (Result, error) {
+		return Result{Text: fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"fixture approval"}`, candidate)}, nil
+	})
+	if err := engine.review(ctx, &task, repo); err != nil {
+		t.Fatal(err)
+	}
+	attention, err := h.db.OpenAttention(ctx, task.ID)
+	if err != nil || task.State != store.NeedsInput || task.ReviewedSHA != "" {
+		t.Fatalf("Worker ledger bypassed Manual gate: state=%s reviewed=%s err=%v", task.State, task.ReviewedSHA, err)
+	}
+	if detail := attention.ReviewVerification(); detail == nil || len(detail.Requirements) != 2 || detail.Requirements[0].Complete {
+		t.Fatalf("Manual gate lost its candidate-bound deficit: %+v", detail)
+	}
+}
+
+type verificationReviewWorktrees struct {
+	Worktrees
+	ws Workspace
+}
+
+func (w verificationReviewWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+	return w.ws, nil
+}
+
+func (w verificationReviewWorktrees) FetchBase(context.Context, config.Repo, Workspace) (string, error) {
+	return w.ws.BaseSHA, nil
+}
+
+type verificationReviewRemote struct {
+	fakeReviewGitHub
+	issue issue.Issue
+}
+
+func (r *verificationReviewRemote) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
+	return r.issue, nil
+}
+
+type verificationReviewSession struct {
+	fakeDetachable
+	prompt *string
+	stop   error
+}
+
+func (s *verificationReviewSession) Send(_ context.Context, prompt string, _ SendMode) error {
+	*s.prompt = prompt
+	return s.stop
+}
+
+func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
+	db, task, repo, root := newDetachedStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	lead := filepath.Join(root, "repo")
+	gitT(t, root, "init", "-b", "dev", lead)
+	if err := os.WriteFile(filepath.Join(lead, "input"), []byte("committed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "add", "input")
+	gitT(t, lead, "commit", "-qm", "fixture")
+	head := gitT(t, lead, "rev-parse", "HEAD")
+	oldDigest := issueReviewDigest("Original contract")
+	adopted := make(map[string]shim.Meta)
+	for _, fixture := range []struct{ id, digest string }{{"w-old", oldDigest}, {"w-legacy", ""}} {
+		dir := filepath.Join(root, fixture.id)
+		gitT(t, lead, "worktree", "add", "--detach", dir, head)
+		actor := store.Actor{ID: fixture.id, TaskID: task.ID, Role: "worker", Label: fixture.id,
+			Backend: "pi", WorktreePath: dir, BaseSHA: head, VerificationIssueDigest: fixture.digest}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			if err := tx.CreateActor(&actor); err != nil {
+				return err
+			}
+			turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+			return tx.StartActorTurn(&turn, func(turn *store.ActorTurn) error {
+				log, err := runlog.PrepareActorLog(filepath.Join(root, "logs"), task, actor, turn, "fixture")
+				if err != nil {
+					return err
+				}
+				return log.Close()
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		adopted[actor.ID] = shim.Meta{TaskID: task.ID, ActorID: actor.ID, Role: "worker"}
+	}
+	leadActor, _ := persistRunningLead(t, db, task, repo, root)
+	adopted[leadActor.ID] = shim.Meta{TaskID: task.ID, ActorID: leadActor.ID, Role: "lead"}
+	ready := make(chan error, 1)
+	cfg := detachedConfig(db, task, repo, root, func(err error) { ready <- err })
+	cfg.Adopted, cfg.LeadIssueUnavailable = adopted, true
+	cfg.VerificationIssueDigest = issueReviewDigest("Later contract")
+	cfg.Detached = &DetachedSessions{Attach: func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return newMockDetached(), nil
+	}}
+	controller := NewTaskController(cfg)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = controller.Run(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	entry := WorkerVerification{Identifier: "fixture", Command: "test -f input", ExpectedHead: head,
+		Result: verification.ResultPass, Scopes: []string{"input"}}
+	if _, err := controller.RecordVerification(ctx, "w-legacy", "legacy-request", entry); err == nil ||
+		!strings.Contains(err.Error(), "Worker Issue snapshot is unavailable") {
+		t.Fatalf("legacy Worker registration: %v", err)
+	}
+	if _, err := controller.RecordVerification(ctx, "w-old", "old-request", entry); err != nil {
+		t.Fatal(err)
+	}
+	records, err := db.ListVerification(ctx, task.ID)
+	if err != nil || len(records) != 1 || records[0].Evidence.Binding.IssueDigest != oldDigest {
+		t.Fatalf("adopted Worker snapshot: %+v, %v", records, err)
+	}
+}

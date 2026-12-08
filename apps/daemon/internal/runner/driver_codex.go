@@ -103,15 +103,26 @@ func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, erro
 	if endpoint := cfg.Env["CLICKVIBE_WORKER_ENDPOINT"]; endpoint != "" {
 		root := cfg.Env["CLICKVIBE_WORKER_ROOT"]
 		expected := (Workspace{Dir: cfg.WorkDir}).WorkerRoot()
-		if !filepath.IsAbs(root) || root != expected || filepath.Dir(endpoint) != root {
-			return nil, fmt.Errorf("cv-worker endpoint must be inside the task worker root")
+		writable := expected
+		// A detached Worker gets write access to the task recording mailbox
+		// directory alone.
+		if actor, _, signed := strings.Cut(cfg.Env["CLICKVIBE_WORKER_CONTEXT"], "."); signed && strings.HasPrefix(actor, "w-") {
+			name, ok := strings.CutSuffix(filepath.Base(cfg.WorkDir), "-sub-"+actor)
+			if !ok || name == "" {
+				return nil, errors.New("Worker verification IPC: checkout does not match the registered actor")
+			}
+			expected = (Workspace{Dir: filepath.Join(filepath.Dir(cfg.WorkDir), name)}).WorkerRoot()
+			writable = endpoint
 		}
-		if cli.StateDir != "" {
-			if err := checkCodexGitDirectory(expected); err != nil {
-				return nil, managedPathError(cli.Proxy, "validate task worker root", expected, err)
+		if !filepath.IsAbs(root) || root != expected || filepath.Dir(endpoint) != root {
+			return nil, errors.New("cv-worker endpoint must be inside the task worker root")
+		}
+		if cli.StateDir != "" || writable == endpoint {
+			if err := checkCodexGitDirectory(writable); err != nil {
+				return nil, managedPathError(cli.Proxy, "validate task worker IPC", writable, err)
 			}
 		}
-		roots = append(roots, expected)
+		roots = append(roots, writable)
 	}
 	if cfg.managed.goCache != "" {
 		roots = append(roots, cfg.managed.goCache, cfg.managed.tempDir)

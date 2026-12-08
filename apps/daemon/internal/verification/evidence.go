@@ -82,13 +82,8 @@ func (e Evidence) Validate() error {
 	default:
 		return errors.New("verification evidence: invalid source")
 	}
-	if !validText(e.Identifier, 256) || strings.TrimSpace(e.Identifier) == "" ||
-		!validText(e.Command, 2048) || !validText(e.ArtifactIndex, 2048) ||
-		(e.Source != SourceCI && strings.TrimSpace(e.Command) == "") {
-		return errors.New("verification evidence: invalid identifier, command or artifact index")
-	}
-	if e.Result != ResultPass && e.Result != ResultFail {
-		return errors.New("verification evidence: invalid result")
+	if err := e.validateFields(); err != nil {
+		return err
 	}
 	binding := e.Binding
 	if !validOID(binding.ObservedCommit) || !validHex(binding.IssueDigest, 64) {
@@ -117,6 +112,30 @@ func (e Evidence) Validate() error {
 			(scope == "." && object.Mode != "040000") {
 			return errors.New("verification evidence: invalid scope object")
 		}
+	}
+	return nil
+}
+
+// ValidateSubmission checks caller fields before reading Git or the ledger.
+func ValidateSubmission(e Evidence, expectedHead string) error {
+	if err := e.validateFields(); err != nil {
+		return err
+	}
+	if !validOID(expectedHead) {
+		return errors.New("verification evidence: expected tested HEAD must be a full commit ID")
+	}
+	_, err := normalizeScopes(e.Scopes)
+	return err
+}
+
+func (e Evidence) validateFields() error {
+	if !validText(e.Identifier, 256) || strings.TrimSpace(e.Identifier) == "" ||
+		!validText(e.Command, 2048) || !validText(e.ArtifactIndex, 2048) ||
+		(e.Source != SourceCI && strings.TrimSpace(e.Command) == "") {
+		return errors.New("verification evidence: invalid identifier, command or artifact index")
+	}
+	if e.Result != ResultPass && e.Result != ResultFail {
+		return errors.New("verification evidence: invalid result")
 	}
 	return nil
 }
