@@ -139,6 +139,10 @@ func codexFailure(phase, cause string) error {
 	return fmt.Errorf("codex %s: %s", phase, cause)
 }
 
+const codexProviderAuthCause = "Codex model provider authentication failed (HTTP 401)"
+
+var errCodexProviderAuth = errors.New(codexProviderAuthCause)
+
 type codexSnapshotFailure struct {
 	phase      string
 	cause      string
@@ -604,6 +608,9 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 	if err := contextFailure(); err != nil {
 		return nil, err
 	}
+	if cause == codexProviderAuthCause {
+		return nil, fmt.Errorf("codex %s: %w", phase, errCodexProviderAuth)
+	}
 	if cause == "CLI event stream ended" {
 		select {
 		case err := <-exited:
@@ -824,6 +831,25 @@ func codexToolSpec(name, description string) map[string]any {
 	}
 }
 
+func codexProviderAuthFailed(turnError json.RawMessage) bool {
+	// These are the status-bearing variants emitted by the pinned CLI
+	// for this provider failure. Message and additionalDetails can contain
+	// provider-controlled body text.
+	var failure struct {
+		Info map[string]json.RawMessage `json:"codexErrorInfo"`
+	}
+	if json.Unmarshal(turnError, &failure) != nil || len(failure.Info) != 1 {
+		return false
+	}
+	for _, variant := range []string{"responseStreamDisconnected", "httpConnectionFailed"} {
+		var detail struct{ HTTPStatusCode int }
+		if json.Unmarshal(failure.Info[variant], &detail) == nil && detail.HTTPStatusCode == 401 {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress)) ([]byte, string) {
 	var output string
 	calls := 0
@@ -836,6 +862,17 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 			return nil, "unexpected CLI server request"
 		}
 		switch frame.Method {
+		case "error":
+			var event struct {
+				ThreadID, TurnID string
+				Error            json.RawMessage
+			}
+			if json.Unmarshal(frame.Params, &event) == nil && event.ThreadID == threadID && event.TurnID == turnID &&
+				codexProviderAuthFailed(event.Error) {
+				// The CLI can schedule a reconnect after a structured 401.
+				// Return immediately so invoke shuts down the subprocess.
+				return nil, codexProviderAuthCause
+			}
 		case "item/tool/call":
 			if !tools || len(frame.ID) == 0 || calls >= 64 {
 				return nil, "unexpected CLI tool request or tool budget exhausted"
@@ -864,12 +901,18 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 			var event struct {
 				ThreadID, TurnID string
 				Item             struct{ Type, Phase, Text string }
-				Turn             struct{ ID, Status string }
+				Turn             struct {
+					ID, Status string
+					Error      json.RawMessage
+				}
 			}
 			if json.Unmarshal(frame.Params, &event) != nil || event.ThreadID != threadID {
 				return nil, "invalid CLI turn event"
 			}
 			if frame.Method == "turn/completed" {
+				if event.Turn.ID == turnID && event.Turn.Status == "failed" && codexProviderAuthFailed(event.Turn.Error) {
+					return nil, codexProviderAuthCause
+				}
 				if event.Turn.ID != turnID || event.Turn.Status != "completed" {
 					return nil, "CLI turn failed"
 				}

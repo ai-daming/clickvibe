@@ -362,15 +362,15 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		req.phase = phaseSummary
 		req.checkRepo = true
 	}
-	// A snapshot failure keeps ordinary summary authorization pending for
-	// an exact requester repeat. Polling the same turn must not refetch.
+	// Infrastructure failures can leave ordinary summary authorization
+	// pending for an exact requester repeat.
 	if _, codex := s.opts.Agent.(*CodexAgent); codex && req.phase == phaseSummary {
 		phase, err := s.summaryFailureCardPhase(ctx, in, last.MessageID)
 		if err != nil {
 			s.deferFailure(in.ID)
 			return
 		}
-		if phase == summarySnapshotRetryPhase {
+		if phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase {
 			return
 		}
 	}
@@ -384,6 +384,9 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			cause := ghDiagnostic(aerr.Error())
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", "需求澄清", "error", cause)
 			reply = "需求澄清：本轮分析未完成（" + cause + "）。" + reply
+			if errors.Is(aerr, errCodexProviderAuth) {
+				reply += codexProviderAuthGuidance
+			}
 		}
 		s.noticeAndAdvance(ctx, &in, reply, last.MessageID)
 		return
@@ -409,6 +412,26 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		cause := ghDiagnostic(aerr.Error())
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
+		}
+		if errors.Is(aerr, errCodexProviderAuth) {
+			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, codexProviderAuthCause, codexProviderAuthGuidance)
+			switch {
+			case pendingPreflight && noticeState != preflightNoticeProven:
+				s.noticeAndAdvance(ctx, &in, failure+"请先等待预检结果通知送达。", last.MessageID)
+			case req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "":
+				guide := "恢复后，请需求提出人原样重发刚才的建单指令。"
+				if scopeConfirmation(last.Text) {
+					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
+				}
+				s.recordAnalysisFailure(ctx, &in, last.MessageID, failure+guide, summaryProviderAuthRetryPhase)
+			case req.phase == phaseSummary:
+				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+summaryScopeRecovery(pendingPreflight))
+			case pendingPreflight:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请需求提出人说明预检尚未覆盖的具体差异，或明确确认关闭。", last.MessageID)
+			default:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请重新发送需求。", last.MessageID)
+			}
+			return
 		}
 		if summaryTimeout {
 			guide := "请需求提出人原样重发刚才的建单指令。"
@@ -489,7 +512,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.noticeAndAdvance(ctx, &in, "建单摘要未完成（Issue 草稿超过正文长度上限）。请精简背景或附件转述，再核对新的建单范围。", through)
 			return
 		}
-		s.handleComplete(ctx, &in, res, through, override)
+		s.handleComplete(ctx, &in, res, through, override, pendingPreflight)
 	case IntentAlreadySatisfied:
 		// Validated preflight hit: stop before dedupe/promotion, keep the
 		// intake collecting and hand the decision to the requester.
@@ -639,7 +662,9 @@ func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, throug
 	}
 }
 
-func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string) {
+const codexProviderAuthGuidance = "请联系管理员检查 Codex 服务密钥。"
+
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string, pendingPreflight bool) {
 	if in.DuplicateIssueKey == "" {
 		issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
 		if err != nil {
@@ -657,6 +682,12 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				Candidates: issues,
 			})
 			if derr != nil {
+				if errors.Is(derr, errCodexProviderAuth) {
+					slog.Warn("intake dedupe failed", "intake", in.ID, "phase", "相似 Issue 核对", "error", codexProviderAuthCause)
+					s.recordSummaryFailure(ctx, in, through, "相似 Issue 核对未完成（"+codexProviderAuthCause+"）。"+
+						codexProviderAuthGuidance+summaryScopeRecovery(pendingPreflight))
+					return
+				}
 				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成（"+ghDiagnostic(derr.Error())+"），点点会重试。")
 				s.deferFailure(in.ID)
 				return

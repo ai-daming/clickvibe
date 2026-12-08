@@ -145,6 +145,11 @@ func TestCodexCLIHelper(t *testing.T) {
 	})
 	turn := next("turn/start", 3)
 	reply(3, map[string]any{"turn": map[string]string{"id": "turn"}})
+	if mode == "provider-events" {
+		fmt.Fprintln(os.Stdout, output)
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
 	if mode == "scope" {
 		if string(params["model"]) != `"explicit-model"` || !strings.Contains(string(params["dynamicTools"]), `"ls"`) {
 			os.Exit(28)
@@ -391,6 +396,90 @@ func TestCodexFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCodexProviderAuthProtocol(t *testing.T) {
+	failed := `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}},"message":"PRIVATE-fixture-never-report"}}}}`
+	genericFailure := `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":500}},"message":"unexpected status 401 Unauthorized: PRIVATE-fixture-never-report"}}}}`
+	for _, tc := range []struct {
+		name, events string
+		auth         bool
+	}{
+		{"retry notification", codexProviderRetry401, true},
+		{"terminal notification", strings.ReplaceAll(strings.ReplaceAll(codexProviderRetry401, "responseStreamDisconnected", "httpConnectionFailed"), "true", "false"), true},
+		{"failed completion", failed, true},
+		{"wrong thread", strings.Replace(codexProviderRetry401, `"thread"`, `"other"`, 1) + "\n" + genericFailure, false},
+		{"wrong turn", strings.Replace(codexProviderRetry401, `"turn"`, `"other"`, 1) + "\n" + genericFailure, false},
+		{"wrong completed turn", strings.Replace(failed, `"id":"turn"`, `"id":"other"`, 1), false},
+		{"untrusted body and message", strings.Replace(codexProviderRetry401, "401", "500", 1) + "\n" + genericFailure, false},
+		{"arbitrary code", strings.Replace(codexProviderRetry401, "responseStreamDisconnected", "otherError", 1) + "\n" + genericFailure, false},
+		{"string status", strings.Replace(codexProviderRetry401, "401", `"401"`, 1) + "\n" + genericFailure, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, _ := newFakeCodex(t, "provider-events", tc.events)
+			out, err := agent.invoke(t.Context(), "clarification", t.TempDir(), nil, func(*codexScope) []codexInput {
+				return []codexInput{{Type: "text", Text: "fixture"}}
+			})
+			want := "codex clarification: CLI turn failed"
+			if tc.auth {
+				want = "codex clarification: Codex model provider authentication failed (HTTP 401)"
+			}
+			if len(out) != 0 || err == nil || err.Error() != want || errors.Is(err, errCodexProviderAuth) != tc.auth {
+				t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
+			}
+		})
+	}
+}
+
+func TestCodexRealCLIProviderAuth(t *testing.T) {
+	bin := os.Getenv("CLICKVIBE_TEST_CODEX_BIN")
+	if bin == "" {
+		t.Skip("set CLICKVIBE_TEST_CODEX_BIN to the installed Codex CLI")
+	}
+	bin, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_API_KEY", "offline-only")
+	t.Setenv("CODEX_API_KEY", "")
+	var posts, upgrades, other atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+			if r.URL.Path == "/responses" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				upgrades.Add(1)
+			} else {
+				other.Add(1)
+			}
+			http.NotFound(w, r)
+			return
+		}
+		posts.Add(1)
+		if r.Header.Get("Authorization") != "Bearer offline-only" {
+			t.Error("expected the fixture service key")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"message":"PRIVATE-fixture-never-report","type":"invalid_request_error","code":"invalid_api_key"}}`)
+	}))
+	defer provider.Close()
+
+	wrapper := filepath.Join(t.TempDir(), "codex-loopback")
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then exec " + shellQuoteCodex(bin) + " \"$@\"; fi\nexec " +
+		shellQuoteCodex(bin) + " \"$@\" -c " + shellQuoteCodex("openai_base_url="+jsonString(provider.URL)) + "\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	agent := NewCodexAgent(PiOptions{Model: "gpt-5.4", Timeout: 25 * time.Second}, "")
+	agent.bin = wrapper
+	out, err := agent.invoke(t.Context(), "clarification", t.TempDir(), nil, func(*codexScope) []codexInput {
+		return []codexInput{{Type: "text", Text: "provider auth fixture"}}
+	})
+	t.Logf("loopback Responses POSTs=%d, Responses WebSocket upgrade attempts=%d, other requests=%d",
+		posts.Load(), upgrades.Load(), other.Load())
+	if posts.Load() != 1 || len(out) != 0 || !errors.Is(err, errCodexProviderAuth) ||
+		err.Error() != "codex clarification: Codex model provider authentication failed (HTTP 401)" {
+		t.Fatalf("unexpected output or diagnostic: bytes=%d err=%v", len(out), err)
 	}
 }
 

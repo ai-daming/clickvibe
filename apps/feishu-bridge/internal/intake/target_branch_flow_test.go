@@ -418,3 +418,63 @@ func TestCodexSnapshotFailureNotice(t *testing.T) {
 		})
 	}
 }
+
+const codexProviderRetry401 = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}},"message":"Reconnecting... 1/5","additionalDetails":"PRIVATE-fixture-never-report"}}}`
+
+func TestCodexProviderAuthPersistsFeishuNotice(t *testing.T) {
+	for _, tt := range []struct {
+		name, phase string
+		summary     bool
+	}{
+		{"clarification", "需求澄清", false},
+		{"authorized summary", "建单摘要", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			agent, dir := newFakeCodex(t, "provider-events", codexProviderRetry401)
+			codexTestRepo(t, agent, dir)
+			ctx := t.Context()
+			submitBranchTestTurn(t, e, "m1", "/base-branch v2\n修复登录跳转", attRequester, "text")
+			through := "m1"
+			if tt.summary {
+				e.ag.results = []Result{branchTestScope()}
+				e.svc.processIntake(ctx, e.intake)
+				deliverBranchTestScope(t, e, "m1", "v2")
+				through = "m2"
+				submitBranchTestTurn(t, e, through, confirmIssueText, attRequester, "text")
+			}
+			e.svc.opts.Agent = agent
+			e.svc.processIntake(ctx, e.intake)
+			key := "notice:intake:" + e.intake.ID + ":reply:" + through
+			if tt.summary {
+				key = intakeAnalysisFailureKey(e.intake.ID, through)
+			}
+			item, err := e.db.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(payload.Text, tt.phase) || !strings.Contains(payload.Text, "HTTP 401") ||
+				!strings.Contains(payload.Text, "请联系管理员检查 Codex 服务密钥") ||
+				strings.Contains(payload.Text, codexSecretFixture) || strings.ContainsAny(payload.Text, "\r\n") {
+				t.Fatalf("unexpected persisted Feishu notice: %q", payload.Text)
+			}
+			if tt.summary && (!strings.Contains(payload.Text, "需求提出人原样重发刚才的确认消息") ||
+				payload.IntakeCard == nil || payload.IntakeCard.Phase != summaryProviderAuthRetryPhase) {
+				t.Fatalf("summary did not preserve the exact requester recovery path: %s", item.Payload)
+			}
+			// Reprocessing the persisted failure must not run the agent again.
+			e.svc.opts.Agent = nil
+			e.svc.processIntake(ctx, e.intake)
+			fresh, err := e.db.IntakeByID(ctx, e.intake.ID)
+			if err != nil || fresh.State != StateCollecting || e.gh.attempts != 0 || len(e.gh.cfgDirs) != 0 {
+				t.Fatalf("auth failure reached GitHub or promotion: state=%+v err=%v GitHub=%v creates=%d",
+					fresh, err, e.gh.cfgDirs, e.gh.attempts)
+			}
+		})
+	}
+}

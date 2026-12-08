@@ -233,6 +233,7 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 **进度与错误呈现**：
 - 进度只有与 Pi 共用的三段固定提示（正在分析这条需求 / 正在只读查看仓库 / 正在整理回复），没有模型自述的分析摘要或进度文本。
 - 所有失败都是带阶段名的单行静态原因（如 `codex summary: CLI did not confirm the read-only policy`），不含主机路径、CLI 原始输出或服务商细节；快照准备失败也保持静态边界，不透传文件系统诊断。
+- 当前线程与轮次的 app-server 错误事件或失败终态报告结构化 HTTP 401 时，桥接记录固定的模型服务认证错误并立即清理 CLI 进程组。回环验证中，在 CLI 报告首个 401 后终止调用，将 HTTP Responses 请求从六次减至一次。诊断不包含服务商响应正文。澄清、已授权摘要和查重会在飞书提示需求方联系管理员检查 Codex 服务密钥。预检通知待送达时先等待送达，已送达时仍按预检差异和新的范围确认流程处理建单。
 
 **快照与缓存复用**：
 - Codex 复用 Pi 的仓库准备路径：同一 `work_cache_dir` 下的每仓库 bare 缓存、同一 `fetch_min_interval_seconds` 节流的 `git fetch`、同一安全归档展开与调用后快照清理；显式分支覆盖仍强制刷新，拉取失败时拒用旧缓存。Codex 将已确认无效或不存在的显式分支提示为分支更正；代理认证等快照读取故障保留阶段和有界脱敏原因。恢复后可重发需求；普通已授权的摘要可原样重发确认或建单指令以重试。CLI 非零退出仅附可用的数字状态和阶段原因。
@@ -247,7 +248,7 @@ go vet ./...
 race_tmp="$(mktemp -d /tmp/clickvibe-feishu-race.XXXXXX)"
 TMPDIR="$race_tmp" go test -race -count=1 ./...
 rmdir "$race_tmp"
-CLICKVIBE_TEST_CODEX_BIN="$(command -v codex)" go test -count=1 -run '^TestCodexRealCLIReadPolicy$' ./internal/intake
+CLICKVIBE_TEST_CODEX_BIN="$(command -v codex)" go test -count=1 -run '^TestCodexRealCLI(ReadPolicy|ProviderAuth)$' ./internal/intake
 ```
 
 Go 1.27.4、Linux amd64 上，`go vet ./...` 与全量 race 测试通过（9 个包）。默认临时目录中的 race 测试执行缓慢，使用 `/tmp` 重跑后通过。CLI 实测确认，模型可读快照及选中的文本附件并收到截图图像。绝对路径越界和快照内指向外部的符号链接均被拒绝。快照内的 MCP 配置和 `AGENTS.md` 未启用，发给模型的工具列表无 shell、文件写入、网络或外部工具。回环服务只接收测试用 API 密钥。本验证覆盖实际 CLI 和本地策略，未调用线上模型或飞书服务。

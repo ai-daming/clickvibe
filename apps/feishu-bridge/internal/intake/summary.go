@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	summaryTimeoutPhase         = "intake-summary-timeout"
-	summarySnapshotRetryPhase   = "intake-summary-snapshot-retry"
-	summaryFailureIntent        = "intake-summary-failure"
-	summaryFailurePrefix        = "summary-failure:"
-	documentedScopeConfirmation = "按刚才说的范围建 issue"
+	summaryTimeoutPhase           = "intake-summary-timeout"
+	summarySnapshotRetryPhase     = "intake-summary-snapshot-retry"
+	summaryProviderAuthRetryPhase = "intake-summary-provider-auth-retry"
+	summaryFailureIntent          = "intake-summary-failure"
+	summaryFailurePrefix          = "summary-failure:"
+	documentedScopeConfirmation   = "按刚才说的范围建 issue"
 )
 
 // scopeConfirmation matches the canonical and documented whole replies only.
@@ -40,6 +41,13 @@ func summaryTimedOut(err error) bool {
 	}
 	cause := strings.TrimPrefix(err.Error(), "pi: ")
 	return errors.Is(err, context.DeadlineExceeded) || strings.HasPrefix(cause, "timeout after ")
+}
+
+func summaryScopeRecovery(pendingPreflight bool) string {
+	if pendingPreflight {
+		return "恢复后，请说明预检尚未覆盖的具体差异，等新的范围回复送达后由需求提出人确认。"
+	}
+	return "恢复后，请重新核对建单范围，等新的范围回复送达后由需求提出人确认。"
 }
 
 // Persist the rejected summary before advancing the batch or enqueueing
@@ -86,7 +94,7 @@ func (s *Service) deliverSummaryFailure(ctx context.Context, in *store.Intake, t
 }
 
 // A retry only carries forward the preceding exact decision after a
-// recorded pre-write timeout or snapshot failure. All pending user messages
+// recorded pre-write timeout, snapshot failure, or provider auth failure. All pending user messages
 // must be copies of that decision.
 // The initial direct request may have files. A repeat cannot introduce any.
 func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, req Request, rows, batch []store.Message) bool {
@@ -126,7 +134,7 @@ func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, re
 		}
 	}
 	phase, _ := s.summaryFailureCardPhase(ctx, in, batch[len(batch)-2].MessageID)
-	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase
+	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase
 }
 
 func (s *Service) summaryFailureCardPhase(ctx context.Context, in store.Intake, through string) (string, error) {
