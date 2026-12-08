@@ -1,8 +1,11 @@
 package runner
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -89,26 +92,12 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 	}
 
 	for _, requirement := range requirements {
-		item := candidateVerificationItem{Identifier: requirement.Name, Command: requirement.Command}
 		if requirement.Kind == review.NamedCI {
-			item.Source = verification.SourceCI
-			var trusted *verification.Evidence
-			if slices.Contains(jobs, requirement.Name) {
-				trusted = &verification.Evidence{
-					Source: verification.SourceCI, Identifier: requirement.Name, Result: verification.ResultPass,
-					Binding: verification.Binding{ObservedCommit: ci.HeadSHA, IssueDigest: candidate.IssueDigest},
-				}
-			}
-			status := verification.EvaluateCI(candidate, trusted)
-			if trusted == nil && ci != nil && ci.State == "open" && ci.SameRepositoryHead &&
-				slices.ContainsFunc(ci.Checks, func(check merge.CheckEvidence) bool { return check.Name == requirement.Name }) {
-				status = verification.Evaluation{Status: verification.Stale, Cause: "verification CI: matching check lacks a successful result on this candidate"}
-			}
-			item.Status, item.Cause = status.Status, status.Cause
-			report.Items = append(report.Items, item)
+			report.Items = append(report.Items, e.observeNamedCI(ctx, taskID, candidate, requirement.Name, ci, jobs))
 			continue
 		}
 
+		item := candidateVerificationItem{Identifier: requirement.Name, Command: requirement.Command}
 		matched := false
 		for _, execution := range local {
 			if requirement.Name == execution.Identifier && requirement.Command != "" && requirement.Command == execution.Command {
@@ -142,4 +131,77 @@ func relevantLocalExecution(requirements []review.Requirement, evidence *verific
 		return requirement.Kind == review.Manual && requirement.Name == evidence.Identifier &&
 			(requirement.CommandFromEvidence || requirement.Command == evidence.Command)
 	})
+}
+
+// observeNamedCI records only terminal observations from the already validated
+// PR context. The current snapshot supplies the result on every evaluation.
+func (e *Engine) observeNamedCI(ctx context.Context, taskID string, candidate verification.Candidate, name string,
+	pr *merge.PullRequest, successfulJobs []string,
+) candidateVerificationItem {
+	item := candidateVerificationItem{Source: verification.SourceCI, Identifier: name,
+		Status: verification.Missing, Cause: "verification CI: no CI evidence"}
+	if pr == nil || pr.State != "open" || !pr.SameRepositoryHead || name == "" {
+		return item
+	}
+	var checks []merge.CheckEvidence
+	for _, check := range pr.Checks {
+		if check.Name == name {
+			checks = append(checks, check)
+		}
+	}
+	if len(checks) == 0 {
+		return item
+	}
+	item.Status, item.Cause = verification.Stale, "verification CI: matching check lacks a successful result on this candidate"
+	if pr.HeadSHA != candidate.Commit {
+		return item
+	}
+
+	result := verification.ResultPass
+	if !slices.Contains(successfulJobs, name) {
+		for _, check := range checks {
+			if check.Conclusion == "" || (check.Status != "" && check.Status != "COMPLETED") {
+				return item
+			}
+		}
+		result = verification.ResultFail
+	}
+	evidence := verification.Evidence{Source: verification.SourceCI, Identifier: name, Result: result,
+		Binding: verification.Binding{ObservedCommit: pr.HeadSHA, IssueDigest: candidate.IssueDigest}}
+	if err := evidence.Validate(); err != nil {
+		item.Cause = "verification CI: " + err.Error()
+		return item
+	}
+	// GitHub's existing check projection has no run ID. Deduplicate
+	// identical named observations, even if the snapshot reorders checks.
+	slices.SortFunc(checks, func(a, b merge.CheckEvidence) int {
+		return cmp.Or(cmp.Compare(a.Context, b.Context), cmp.Compare(a.Status, b.Status),
+			cmp.Compare(a.State, b.State), cmp.Compare(a.Conclusion, b.Conclusion))
+	})
+	identity := struct {
+		PRNumber int
+		Evidence verification.Evidence
+		Checks   []merge.CheckEvidence
+	}{pr.Number, evidence, checks}
+	payload, err := json.Marshal(identity)
+	if err != nil {
+		item.Status, item.Cause = verification.Missing, "verification CI ledger: observation encoding failed"
+		return item
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	record, _, err := e.Store.AddVerification(writeCtx, taskID, fmt.Sprintf("ci:v1:%x", sha256.Sum256(payload)), evidence)
+	if err != nil {
+		item.Status = verification.Missing
+		item.Cause = github.SummarizeDiagnostic("verification CI ledger: " + err.Error())
+		return item
+	}
+	if record.Evidence.Binding.ObservedCommit != pr.HeadSHA || record.Evidence.Binding.IssueDigest != candidate.IssueDigest {
+		item.Cause = "verification CI ledger: recorded candidate or Issue binding differs"
+		return item
+	}
+
+	status := verification.EvaluateCI(candidate, &evidence)
+	item.Status, item.Cause, item.RecordID, item.TestedHEAD = status.Status, status.Cause, record.ID, pr.HeadSHA
+	return item
 }
