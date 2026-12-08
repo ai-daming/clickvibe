@@ -42,7 +42,7 @@ func TestIntakeProgressCarriesPhaseUntilCompletion(t *testing.T) {
 		in := &store.Intake{ID: "phase", Bot: "bot", ChatID: "oc_chat", ThreadID: "thread", RootMessageID: "om_root"}
 		done := make(chan Result, 1)
 		go func() {
-			result, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{})
+			result, _, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{}, 1)
 			done <- result
 		}()
 		stages <- progressAnalyzing
@@ -110,7 +110,7 @@ func TestIntakeReportsSlowProgressInOriginalTopic(t *testing.T) {
 		in := &store.Intake{ID: "slow", Bot: "bot", ChatID: "oc_chat", ThreadID: "thread", RootMessageID: "om_root"}
 		done := make(chan Result, 1)
 		go func() {
-			result, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{})
+			result, _, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{}, 1)
 			done <- result
 		}()
 		stages <- progressAnalyzing
@@ -678,5 +678,196 @@ func TestRetryFinalEnqueueDiagnostic(t *testing.T) {
 		strings.Contains(logs.String(), "final-secret-fixture") || strings.Contains(logs.String(), "driver detail") {
 		t.Fatalf("unsafe final enqueue diagnostic: phase=%q cause=%q log bytes=%d",
 			entry.Phase, entry.Cause, logs.Len())
+	}
+}
+
+type sameCardRetryAgent struct {
+	fakeAgent
+	runs        int
+	completeNow bool
+}
+
+func (a *sameCardRetryAgent) Intake(_ context.Context, req Request) (Result, error) {
+	a.runs++
+	req.reportProgress(progressAnalyzing)
+	if a.runs == 2 && a.completeNow {
+		return Result{Intent: IntentHold}, nil
+	}
+	time.Sleep(21 * time.Second)
+	return Result{}, errors.New("analysis unavailable")
+}
+
+func setRetryTestReceipt(t *testing.T, ctx context.Context, fs *fakeStore, key string, status, receipt string) {
+	t.Helper()
+	for i := range fs.outbox {
+		if fs.outbox[i].Key == key {
+			fs.outbox[i].Status, fs.outbox[i].MessageID = status, receipt
+			return
+		}
+	}
+	t.Fatalf("no outbox row for %s", key)
+}
+
+func TestIntakeRunnerSameCardRetryRounds(t *testing.T) {
+	for _, mode := range []string{"confirmed", "permanently parked", "legacy text feedback", "final enqueue error", "fast completion"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				const through = "om_user"
+				const receipt = "om_intake_card"
+				in := store.Intake{
+					ID: "in_244", Bot: "main-bot", ChatID: "oc_chat", RootMessageID: "om_root",
+					Repo: "1b-coach/mr-1b", RequesterOpenID: "ou_req", State: StateCollecting,
+				}
+				const anchor = "notice:intake:in_244:card:om_user"
+				const first = "notice:intake:in_244:analysis-retry:om_user"
+				const beat = anchor + "/update/attempt/2/0"
+				const final = first + "/attempt/2"
+				fs := newFakeStore()
+				agent := &sameCardRetryAgent{completeNow: mode == "fast completion"}
+				be := &failingRetryFinalStore{fakeStore: fs}
+				var diagnostics bytes.Buffer
+				if mode == "final enqueue error" {
+					be.failKey = final
+					previous := slog.Default()
+					slog.SetDefault(slog.New(slog.NewJSONHandler(&diagnostics, nil)))
+					defer slog.SetDefault(previous)
+				}
+				s, _, _ := newTestService(t, be, agent, &fakeGH{})
+				if _, err := fs.CreateIntake(ctx, in); err != nil {
+					t.Fatal(err)
+				}
+				pfAddUser(t, fs, in.ID, through, in.RequesterOpenID, "调整登录按钮", false)
+				s.processIntake(ctx, in)
+				setRetryTestReceipt(t, ctx, fs, anchor, store.OutboxSent, receipt)
+				switch mode {
+				case "permanently parked":
+					setRetryTestReceipt(t, ctx, fs, first, store.OutboxParked, "")
+				case "legacy text feedback":
+					setRetryTestReceipt(t, ctx, fs, first, store.OutboxSent, "om_plain_feedback")
+				default:
+					setRetryTestReceipt(t, ctx, fs, first, store.OutboxSent, receipt)
+				}
+				priorAnchor, _ := fs.OutboxItem(ctx, anchor)
+				priorFinal, _ := fs.OutboxItem(ctx, first)
+				time.Sleep(time.Minute)
+				// New service on the same durable history has no in-memory
+				// retry count. The first heartbeat still comes at 20s.
+				restarted, _, _ := newTestService(t, be, agent, &fakeGH{})
+				done := make(chan struct{})
+				go func() {
+					restarted.processIntake(ctx, in)
+					close(done)
+				}()
+				time.Sleep(19 * time.Second)
+				synctest.Wait()
+				if _, err := fs.OutboxItem(ctx, beat); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("heartbeat scheduled from batch age: %v", err)
+				}
+				<-done
+				caseRuns := 2
+				if mode == "permanently parked" || mode == "legacy text feedback" {
+					caseRuns = 1
+				}
+				if agent.runs != caseRuns {
+					t.Fatalf("agent runs=%d, want %d", agent.runs, caseRuns)
+				}
+				if caseRuns == 1 {
+					if _, err := fs.OutboxItem(ctx, beat); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("parked batch produced progress: %v", err)
+					}
+					return
+				}
+				if mode == "fast completion" {
+					item, err := fs.OutboxItem(ctx, anchor+"/hold")
+					var p store.OutboundPayload
+					if err != nil || json.Unmarshal(item.Payload, &p) != nil || p.IntakeCard == nil ||
+						!p.IntakeCard.Finished || !p.IntakeCard.CardOnly || p.IntakeCard.Anchor != anchor ||
+						!strings.Contains(strings.Join(p.IntakeCard.Timeline, "\n"), "第 2 轮分析") {
+						t.Fatalf("fast retry completion lost its round: %s %v", item.Payload, err)
+					}
+					if _, err := fs.OutboxItem(ctx, beat); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("fast retry scheduled an unnecessary heartbeat: %v", err)
+					}
+					return
+				}
+				check := func(key string, finished bool, timing string) {
+					t.Helper()
+					item, err := fs.OutboxItem(ctx, key)
+					var p store.OutboundPayload
+					if err != nil || json.Unmarshal(item.Payload, &p) != nil || p.IntakeCard == nil ||
+						p.IntakeCard.Anchor != anchor || p.IntakeCard.Finished != finished {
+						t.Fatalf("row %s: %s, %v", key, item.Payload, err)
+					}
+					timeline := strings.Join(p.IntakeCard.Timeline, "\n")
+					if !strings.Contains(timeline, "第 2 轮分析") || !strings.Contains(timeline, timing) {
+						t.Fatalf("%s timeline=%q", key, timeline)
+					}
+					if finished && !strings.Contains(p.Text, "请补充信息或重新发送需求。") {
+						t.Fatalf("invalid recovery guidance %q", p.Text)
+					}
+				}
+				check(beat, false, "已用时 20 秒")
+				if mode == "final enqueue error" {
+					if _, err := fs.OutboxItem(ctx, final); !errors.Is(err, store.ErrNotFound) || be.failures != 1 {
+						t.Fatalf("failed terminal err=%v attempts=%d", err, be.failures)
+					}
+					restarted.mu.Lock()
+					deadline := restarted.failureBackoff[in.ID]
+					restarted.mu.Unlock()
+					if !deadline.After(time.Now()) {
+						t.Fatal("failed retry final lost its backoff")
+					}
+					var found bool
+					for _, line := range bytes.Split(bytes.TrimSpace(diagnostics.Bytes()), []byte("\n")) {
+						var entry struct {
+							Message string `json:"msg"`
+							Phase   string
+							Error   string
+						}
+						if err := json.Unmarshal(line, &entry); err != nil {
+							t.Fatal(err)
+						}
+						if entry.Message == "could not enqueue intake analysis feedback" {
+							found = true
+							if entry.Phase != "intake:analysis" || len([]rune(entry.Error)) > 300 ||
+								!strings.Contains(entry.Error, "[REDACTED]") ||
+								strings.Contains(entry.Error, "final-secret-fixture") || strings.ContainsAny(entry.Error, "\r\n") {
+								t.Fatalf("unsafe retry final diagnostic: phase=%q error=%q", entry.Phase, entry.Error)
+							}
+						}
+					}
+					if !found {
+						t.Fatal("missing retry final enqueue diagnostic")
+					}
+					// With the same durable history and no closure, replay
+					// the unfinished round. The existing heartbeat dedupes.
+					be.failKey = ""
+					restarted.processIntake(ctx, in)
+					check(beat, false, "已用时 20 秒")
+				}
+				check(final, true, "已用时 21 秒")
+				if mode == "confirmed" {
+					// Pending final blocks another model call until a
+					// durable receipt arrives.
+					restarted.processIntake(ctx, in)
+					if agent.runs != 2 {
+						t.Fatalf("pending retry terminal permitted another call: %d", agent.runs)
+					}
+					setRetryTestReceipt(t, ctx, fs, final, store.OutboxSent, receipt)
+					restarted.processIntake(ctx, in)
+					if _, err := fs.OutboxItem(ctx, first+"/attempt/3"); err != nil {
+						t.Fatalf("third round lost durable history: %v", err)
+					}
+				}
+				for _, prior := range []store.Outbox{priorAnchor, priorFinal} {
+					after, err := fs.OutboxItem(ctx, prior.Key)
+					if err != nil || after.Status != prior.Status || after.MessageID != prior.MessageID ||
+						!bytes.Equal(after.Payload, prior.Payload) {
+						t.Fatalf("historical row %s modified: %+v, %v", prior.Key, after, err)
+					}
+				}
+			})
+		})
 	}
 }
