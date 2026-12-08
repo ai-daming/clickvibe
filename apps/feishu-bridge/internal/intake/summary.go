@@ -181,9 +181,13 @@ func validatePhaseResult(res Result, req Request) error {
 		if res.Intent == IntentComplete || res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
 			return errors.New("discussion cannot draft or authorize issue creation")
 		}
+		var override string
+		if req.explicitBranch {
+			override = req.BaseBranch
+		}
 		if res.ScopeRestatement != "" && (res.Intent != IntentSupplement ||
-			strings.TrimSpace(res.ScopeRestatement) == "" || strings.TrimSpace(res.Reply) == "" ||
-			!feishu.FitsPlainOutgoingBudget(scopeReplyText(res))) {
+			scopeProse(res.ScopeRestatement) == "" || scopeProse(res.Reply) == "" ||
+			!feishu.FitsPlainOutgoingBudget(targetBranchScopePrefix(override)+scopeReplyText(res))) {
 			return errors.New("invalid scope restatement")
 		}
 		if res.Intent == IntentCancel {
@@ -228,6 +232,6 @@ func validatePhaseResult(res Result, req Request) error {
 }
 
 func scopeReplyText(res Result) string {
-	return strings.TrimSpace(SanitizeSecretsKeepLinks(res.ScopeRestatement)) + "\n\n" + strings.TrimSpace(SanitizeSecretsKeepLinks(res.Reply)) +
+	return scopeProse(res.ScopeRestatement) + "\n\n" + scopeProse(res.Reply) +
 		"\n请需求提出人核对以上范围，确认后回复「" + confirmIssueText + "」。"
 }

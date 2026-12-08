@@ -49,6 +49,7 @@ type taskRef struct {
 	repo              string
 	issueNumber       int
 	title             string
+	branchHighlight   string
 	prURL             string
 	state             string
 	mode              string // route notify mode snapshot for progress gating
@@ -676,7 +677,7 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 		}
 		return s.attentionOutbox(&placeholder, detail, *detail.Attention), true, nil
 	default:
-		return s.startOutbox(&placeholder, *task), true, nil
+		return s.startOutbox(route, &placeholder, *task), true, nil
 	}
 }
 
@@ -724,7 +725,7 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 	case stateReconcile:
 		final = "本轮执行暂停 · 等待人工核对"
 	}
-	ref := boundTaskRef(route, binding, &detail.Task)
+	ref := s.executionTaskRef(route, binding, &detail.Task)
 	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil, nil); err != nil {
 		return err
 	}
@@ -739,10 +740,16 @@ func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Bi
 		delete(st.progress, task.IssueKey)
 		return
 	}
-	st.taskIndex[task.ID] = boundTaskRef(route, binding, task)
+	st.taskIndex[task.ID] = s.executionTaskRef(route, binding, task)
 	if task.State != stateRunning && task.State != stateReviewing {
 		delete(st.progress, task.IssueKey)
 	}
+}
+
+func (s *Service) executionTaskRef(route config.Route, binding *store.Binding, task *daemonclient.Task) taskRef {
+	ref := boundTaskRef(route, binding, task)
+	ref.branchHighlight = s.taskBranchHighlight(route, *task)
+	return ref
 }
 
 func boundTaskRef(route config.Route, binding *store.Binding, task *daemonclient.Task) taskRef {

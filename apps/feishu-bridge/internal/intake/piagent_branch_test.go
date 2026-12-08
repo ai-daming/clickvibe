@@ -1,0 +1,267 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pushBranchContent clones the local bare origin into a scratch worktree
+// (initOrigin fixture convention), creates (create) or updates the named
+// branch so README.md carries the distinct content, and pushes it.
+func pushBranchContent(t *testing.T, bare, branch, content string, create bool) {
+	t.Helper()
+	work := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Env = gitEnv("")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("clone", "--quiet", bare, work)
+	run("-C", work, "config", "user.email", "t@t")
+	run("-C", work, "config", "user.name", "t")
+	if create {
+		run("-C", work, "checkout", "-b", branch)
+	} else {
+		run("-C", work, "checkout", branch)
+	}
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run("-C", work, "add", "-A")
+	run("-C", work, "commit", "-qm", "content")
+	run("-C", work, "push", "-q", "origin", branch)
+}
+
+func readSnapshotFile(t *testing.T, snap, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(snap, name))
+	if err != nil {
+		t.Fatalf("read snapshot %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// requireBranchPreparationFailure asserts the typed wrapper: the validated
+// branch is named, the cause stays reachable through Unwrap, and the
+// message is one bounded, single line.
+func requireBranchPreparationFailure(t *testing.T, err error, wantBranch string) *branchPreparationError {
+	t.Helper()
+	var bpe *branchPreparationError
+	if !errors.As(err, &bpe) {
+		t.Fatalf("expected typed branchPreparationError, got %T: %v", err, err)
+	}
+	if bpe.branch != wantBranch {
+		t.Fatalf("typed error names branch %q, want %q", bpe.branch, wantBranch)
+	}
+	if bpe.Unwrap() == nil {
+		t.Fatal("typed error lost the wrapped cause")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, `"`+wantBranch+`"`) || !strings.Contains(msg, "preparation failed") {
+		t.Fatalf("diagnostic misses branch context: %q", msg)
+	}
+	if strings.ContainsAny(msg, "\r\n") || len(msg) > 512 {
+		t.Fatalf("diagnostic not single-line bounded: %q", msg)
+	}
+	return bpe
+}
+
+// warmBranchCache runs one ordinary default-route prepare to populate the
+// bare cache and its TTL entry.
+func warmBranchCache(t *testing.T, p *PiAgent, ctx context.Context) {
+	t.Helper()
+	snap, cleanup, err := p.prepare(ctx, "acme/app", "v2", "")
+	if err != nil {
+		t.Fatalf("warm-up prepare: %v", err)
+	}
+	if got := readSnapshotFile(t, snap, "README.md"); got != "hello" {
+		t.Fatalf("warm snapshot content = %q, want hello", got)
+	}
+	cleanup()
+}
+
+// TestPrepareExplicitBranchFreshUnderWarmCache reproduces the issue-340
+// repository preparation flow locally: a default fetch warms the cache,
+// then the remote branch moves to distinct content. The ordinary
+// route-default prepare keeps serving the TTL-cached snapshot, while the
+// explicit override must re-fetch the exact named ref and serve the fresh
+// content — zero stale success.
+func TestPrepareExplicitBranchFreshUnderWarmCache(t *testing.T) {
+	requireGit(t)
+	bare := initOrigin(t) // branch v2: README.md = "hello"
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+	p.githubRepo = func(string) string { return bare }
+	ctx := context.Background()
+
+	warmBranchCache(t, p, ctx)
+
+	// The remote branch moves on while the cache stays warm.
+	pushBranchContent(t, bare, "v2", "updated", false)
+
+	// Ordinary default route inside the TTL: unchanged cached behavior.
+	snap2, cleanup2, err := p.prepare(ctx, "acme/app", "v2", "")
+	if err != nil {
+		t.Fatalf("ordinary prepare within TTL: %v", err)
+	}
+	if got := readSnapshotFile(t, snap2, "README.md"); got != "hello" {
+		t.Fatalf("ordinary route must stay TTL-cached, got %q", got)
+	}
+	cleanup2()
+
+	// Explicit override ignores the TTL and must show the fresh content.
+	snap3, cleanup3, err := p.prepareBranch(ctx, "acme/app", "v2", "", true)
+	if err != nil {
+		t.Fatalf("explicit prepare: %v", err)
+	}
+	if got := readSnapshotFile(t, snap3, "README.md"); got != "updated" {
+		t.Fatalf("explicit branch served stale content %q, want updated", got)
+	}
+	cleanup3()
+
+	// The throttle key is repo+branch: a newly pushed branch is fetched
+	// immediately even though the repo-level cache is warm. Under the old
+	// per-repo-only key this prepare skipped the fetch and failed.
+	pushBranchContent(t, bare, "exp", "explicit-work", true)
+	snap4, cleanup4, err := p.prepare(ctx, "acme/app", "exp", "")
+	if err != nil {
+		t.Fatalf("ordinary prepare for new branch: %v", err)
+	}
+	if got := readSnapshotFile(t, snap4, "README.md"); got != "explicit-work" {
+		t.Fatalf("new branch content = %q, want explicit-work", got)
+	}
+	cleanup4()
+}
+
+// TestPrepareExplicitBranchDeletedNoStaleSuccess warms the cache, deletes
+// the branch on the remote, and verifies the explicit override fails with
+// the typed error instead of serving the stale snapshot. The ordinary
+// default route stays on the cached snapshot within the TTL.
+func TestPrepareExplicitBranchDeletedNoStaleSuccess(t *testing.T) {
+	requireGit(t)
+	bare := initOrigin(t)
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+	p.githubRepo = func(string) string { return bare }
+	ctx := context.Background()
+
+	warmBranchCache(t, p, ctx)
+
+	del := exec.Command("git", "-C", bare, "branch", "-D", "v2")
+	del.Env = gitEnv("")
+	if out, derr := del.CombinedOutput(); derr != nil {
+		t.Fatalf("delete remote branch: %v\n%s", derr, out)
+	}
+
+	snap, cleanup, err := p.prepareBranch(ctx, "acme/app", "v2", "", true)
+	if cleanup != nil {
+		cleanup()
+	}
+	if err == nil {
+		t.Fatal("stale snapshot served for remotely deleted explicit branch")
+	}
+	if snap != "" {
+		t.Fatal("snapshot dir produced alongside preparation failure")
+	}
+	requireBranchPreparationFailure(t, err, "v2")
+	if !strings.Contains(err.Error(), "couldn't find remote ref") {
+		t.Errorf("missing-branch cause not preserved: %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Error("remote deletion misclassified as timeout")
+	}
+
+	// Ordinary default route: still the cached snapshot within the TTL —
+	// the typed error stays exclusive to explicit overrides.
+	snap2, cleanup2, oerr := p.prepare(ctx, "acme/app", "v2", "")
+	if oerr != nil {
+		t.Fatalf("ordinary route must stay cached within TTL: %v", oerr)
+	}
+	if got := readSnapshotFile(t, snap2, "README.md"); got != "hello" {
+		t.Fatalf("cached content = %q, want hello", got)
+	}
+	cleanup2()
+}
+
+// TestPrepareExplicitBranchDiagnosticsBoundedSanitized covers the auth and
+// timeout failure diagnostics of the explicit branch path: the bounded,
+// sanitized, single-line cause stays reachable through the typed wrapper.
+// The missing-branch case is covered by TestPrepareExplicitBranchDeletedNoStaleSuccess.
+func TestPrepareExplicitBranchDiagnosticsBoundedSanitized(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+
+	t.Run("auth", func(t *testing.T) {
+		bare := initOrigin(t)
+		p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+		p.githubRepo = func(string) string { return bare }
+		warmBranchCache(t, p, ctx)
+
+		git, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+for a in "$@"; do
+	if [ "$a" = fetch ]; then
+		printf '%s\n' "fatal: Authentication failed for 'https://github.com/acme/app.git/' (Authorization: Bearer secret-fixture)" >&2
+		exit 128
+	fi
+done
+exec "${0%/*}/real-git" "$@"
+`
+		if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		snap, cleanup, perr := p.prepareBranch(ctx, "acme/app", "v2", "", true)
+		if cleanup != nil {
+			cleanup()
+		}
+		if perr == nil || snap != "" {
+			t.Fatalf("expected auth failure, got snap=%q err=%v", snap, perr)
+		}
+		requireBranchPreparationFailure(t, perr, "v2")
+		if !strings.Contains(perr.Error(), "Authentication failed") {
+			t.Errorf("auth cause not preserved: %v", perr)
+		}
+		if strings.Contains(perr.Error(), "secret-fixture") || strings.Contains(perr.Error(), "github.com/acme/app.git") {
+			t.Errorf("auth diagnostic leaked unsanitized detail: %v", perr)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		bare := initOrigin(t)
+		p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+		p.githubRepo = func(string) string { return bare }
+		warmBranchCache(t, p, ctx)
+
+		p.timeout = time.Nanosecond // every git step runs past its deadline
+		snap, cleanup, err := p.prepareBranch(ctx, "acme/app", "v2", "", true)
+		if cleanup != nil {
+			cleanup()
+		}
+		if err == nil || snap != "" {
+			t.Fatalf("expected timeout failure, got snap=%q err=%v", snap, err)
+		}
+		requireBranchPreparationFailure(t, err, "v2")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout must stay classifiable through Unwrap: %v", err)
+		}
+		if !strings.Contains(err.Error(), "git fetch failed") {
+			t.Errorf("fetch cause not preserved: %v", err)
+		}
+	})
+}

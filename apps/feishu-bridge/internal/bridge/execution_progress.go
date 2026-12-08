@@ -1026,9 +1026,10 @@ var errStaleExecutionReply = errors.New("execution reply predates the persisted 
 // fields without needing them to render or send the card.
 type executionSnapshot struct {
 	store.OutboundPayload
-	TaskID        string `json:"execution_task_id,omitempty"`
-	TaskRevision  int64  `json:"execution_task_revision,omitempty"`
-	ReplyRevision int64  `json:"execution_reply_revision,omitempty"`
+	TaskID          string `json:"execution_task_id,omitempty"`
+	TaskRevision    int64  `json:"execution_task_revision,omitempty"`
+	ReplyRevision   int64  `json:"execution_reply_revision,omitempty"`
+	BranchHighlight string `json:"execution_branch_highlight,omitempty"`
 }
 
 func executionReplyLine(reply daemonclient.HumanReply) (line, fallbackReason string) {
@@ -1332,7 +1333,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
-	snapshot := executionSnapshot{TaskID: ref.taskID, TaskRevision: ref.revision}
+	snapshot := executionSnapshot{TaskID: ref.taskID, TaskRevision: ref.revision, BranchHighlight: ref.branchHighlight}
 	if ref.state == stateMerged {
 		// Merged compact summary inputs (issue #240): the bounded single-line
 		// title and the delivered PR link from the bound task reference.
@@ -1358,6 +1359,12 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			snapshot.ReplyRevision = previous.ReplyRevision
 		}
 		if old := previous.IntakeCard; old != nil {
+			// The target label travels as a visible progress line in the
+			// existing card format. Strip it before updating rolling history.
+			if n := len(old.ExecutionSteps); previous.BranchHighlight != "" && n > 0 &&
+				old.ExecutionSteps[n-1].Text == previous.BranchHighlight {
+				old.ExecutionSteps = old.ExecutionSteps[:n-1]
+			}
 			// Check the previous workers before a resumed card drops terminal rows.
 			if transport && worker != nil {
 				match := matchExecutionWorker(old.Workers, *worker)
@@ -1368,7 +1375,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
-			if final != "" && old.Finished && final == previous.Text {
+			if final != "" && old.Finished && final == previous.Text && previous.BranchHighlight == ref.branchHighlight {
 				return false, nil
 			}
 			switch {
@@ -1391,7 +1398,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 						fallbackReason = "missing_metadata"
 					}
 				}
-			case resumeCheck && old.Phase == ref.state:
+			case resumeCheck && old.Phase == ref.state && previous.BranchHighlight == ref.branchHighlight:
 				// Same active phase already persisted: nothing to update.
 				return false, nil
 			case reply != nil || final != "" || waiting || !old.Finished:
@@ -1482,6 +1489,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats)
 	}
+	if snapshot.BranchHighlight != "" {
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: snapshot.BranchHighlight})
+	}
 	snapshot.OutboundPayload = store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card}
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
@@ -1512,11 +1522,11 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateCancelled:
 		final = "任务已取消"
 	}
-	// Final states always refresh the card; active states refresh it on
-	// phase changes only — including direct active-to-active transitions —
-	// so same-active replays stay suppressed.
-	if reply != nil || final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
-		ref := boundTaskRef(route, binding, &task)
+	ref := s.executionTaskRef(route, binding, &task)
+	targetChanged := ref.branchHighlight != st.taskIndex[task.ID].branchHighlight
+	// Refresh on phase or target changes. The persisted snapshot suppresses
+	// a same-phase replay after a cold start.
+	if reply != nil || final != "" || (executionActive(task.State) && (task.State != binding.LastNotifiedState || targetChanged)) {
 		eventID := fmt.Sprintf("state/%s/%d", task.State, task.Revision)
 		if reply != nil {
 			eventID = reply.eventID
