@@ -81,12 +81,10 @@ func (e *Engine) pendingLeadGitHubEdits(ctx context.Context, taskID string) ([]s
 }
 
 // handBackLeadGitHubEdits returns the journal to the proven push:head record
-// once every metadata field is complete (or none was ever pending), so the
-// normal PR body flow and a process restart continue deterministically. The
-// compare-and-set never overwrites a pending effect other than the exact
-// metadata handoff it owns.
+// once every metadata field is complete. If the journal already belongs to
+// another phase, that phase keeps ownership (for example, create_pr recovery).
 func (e *Engine) handBackLeadGitHubEdits(ctx context.Context, task *store.Task, head string) error {
-	if task.PendingEffect == "" || task.PendingEffect == "push:"+head {
+	if reconcile.Parse(task.PendingEffect).Kind != reconcile.UpdateGitHubMetadata {
 		return nil
 	}
 	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {

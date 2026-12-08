@@ -177,11 +177,16 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 	}
 
 	human := hitl.ControlAPI{Store: db}
-	needInput := func() {
+	needInput := func() int64 {
 		t.Helper()
 		if err := human.Notify(ctx, store.Attention{Kind: hitl.KindNeedsInput, Prompt: "Which option?"}, first); err != nil {
 			t.Fatal(err)
 		}
+		attention, err := db.OpenAttention(ctx, first.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return attention.ID
 	}
 	reply := func(text, wantState string) {
 		t.Helper()
@@ -214,7 +219,7 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	needInput()
+	attentionID := needInput()
 	worker.State, turn.Status = store.ActorIdle, store.TurnDone
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.FinishActorTurn(&turn, worker); err != nil {
@@ -240,9 +245,14 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 	close(releaseSecondTask)
 	select {
 	case messages := <-readmitted:
-		if len(messages) != 2 || messages[0].Kind != "worker_finished" || messages[1].Kind != "human_reply" ||
-			string(messages[1].Payload) != `{"message":"reply while slot is full"}` {
+		if len(messages) != 2 || messages[0].Kind != "worker_finished" || messages[1].Kind != store.MailboxHumanReply {
 			t.Fatalf("readmitted Lead mailbox: %+v", messages)
+		}
+		var reply store.LeadReply
+		if err := json.Unmarshal(messages[1].Payload, &reply); err != nil ||
+			reply.Message != "reply while slot is full" || reply.Phase != store.NeedsInput ||
+			reply.AttentionID == nil || *reply.AttentionID != attentionID {
+			t.Fatalf("readmitted Lead reply: %s, %v", messages[1].Payload, err)
 		}
 	case <-ctx.Done():
 		t.Fatalf("parked Lead did not receive re-admission: %v", ctx.Err())

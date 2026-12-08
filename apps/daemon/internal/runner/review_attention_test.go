@@ -13,6 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reviewwait"
 )
 
 // attentionVerdict builds a fixture verdict through the real review protocol,
@@ -185,11 +186,12 @@ func TestReviewWaitAttentionPreservesKnownBlocker(t *testing.T) {
 					final.State, final.ResumeState, final.ReviewRounds, final.ReviewReport == s.lastRaw)
 			}
 			prompt := openPrompt(t, f, final.ID)
-			if !strings.HasPrefix(prompt, "审查暂停。请回复情况，Lead 会核对后决定是否复审。\n \n"+cause) {
+			content, hasHeading := strings.CutPrefix(prompt, reviewwait.LeadReplyHeading+"\n \n")
+			if !hasHeading || !strings.HasPrefix(content, cause) {
 				t.Fatalf("WAIT prompt lost its heading, separator, or blocker: %q", prompt)
 			}
 			banned := []string{"格式无效", "请回复", "/resolve-unmerged", credential}
-			requireCleanPrompt(t, prompt, banned, append(tc.wanted, tc.reason, reviewWaitReplyGuide))
+			requireCleanPrompt(t, content, banned, append(tc.wanted, tc.reason, reviewWaitReplyGuide))
 			core, gotEvidence := reviewAttentionTestLayers(t, prompt)
 			if strings.Contains(core, evidence) || gotEvidence != evidence {
 				t.Fatalf("WAIT prompt misplaced the appendix: %q", prompt)
@@ -225,9 +227,13 @@ func TestReviewWaitAttentionPreservesBlockerAfterFilteringCommand(t *testing.T) 
 					final.State, final.ResumeState, final.ReviewReport == s.lastRaw)
 			}
 			prompt := openPrompt(t, f, final.ID)
+			content, hasHeading := strings.CutPrefix(prompt, reviewwait.LeadReplyHeading+"\n \n")
+			if !hasHeading {
+				t.Fatalf("WAIT prompt lost its Lead reply heading: %q", prompt)
+			}
 			core, gotEvidence := reviewAttentionTestLayers(t, prompt)
 			requireCleanPrompt(t, core, []string{evidence}, []string{opening, tc.blocker, reviewWaitReplyGuide})
-			requireCleanPrompt(t, prompt, []string{"请回复", "/resolve-unmerged", "/merge", "随后的指令"}, nil)
+			requireCleanPrompt(t, content, []string{"请回复", "/resolve-unmerged", "/merge", "随后的指令"}, nil)
 			if strings.Count(prompt, cause) != 1 || strings.Count(prompt, opening) != 1 || gotEvidence != evidence {
 				t.Fatalf("WAIT prompt repeated prose or changed the appendix: %q", prompt)
 			}
@@ -1290,7 +1296,7 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 				strings.Contains(core, "部分内容已截断。") != tc.clipped || appendix != evidence {
 				t.Fatalf("unexpected WAIT layers: core=%.250q appendix=%q", core, appendix)
 			}
-			requireCleanPrompt(t, core, []string{evidence, "raw-verdict", reportOnly}, []string{opening, "处理后回复即可重新审查。"})
+			requireCleanPrompt(t, core, []string{evidence, "raw-verdict", reportOnly}, []string{opening, reviewwait.LeadReplyHeading})
 			requireCleanPrompt(t, prompt, []string{secret, "/resolve-unmerged"}, nil)
 			if tc.clipped && !strings.Contains(core, reviewWaitReplyGuide) {
 				t.Fatal("clipped WAIT lost the trusted reply guidance")
