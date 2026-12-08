@@ -247,11 +247,13 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		requirements = review.Requirements(live.Body)
 	}
 	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
-		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
-		// so CI pending/failure observed after the reviewer turn is honored.
-		// The verdict is not durable yet, so this wait never yields to a
-		// stage drain; finishing it records the verdict or fails loudly.
-		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen, false)
+		// Use the latest CI result and recheck Git after the PR and Issue
+		// reads, before either the CI repair reset or the verdict can persist.
+		// This completion wait cannot yield to a stage drain.
+		checked, err := e.waitForChecksWithGreenGate(ctx, task, repo, ws, latest, head, frozen, false,
+			func(readCtx context.Context) error {
+				return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+			})
 		if err != nil {
 			if errors.Is(err, baseDriftHandled) {
 				return nil
@@ -1130,6 +1132,14 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 
 func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
 	pr merge.PullRequest, head, base string, yieldOnDrain bool) (merge.PullRequest, error) {
+	return e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, head, base, yieldOnDrain, nil)
+}
+
+// A caller-supplied green gate replaces green-only poll checks and runs
+// after PR convergence, before the CI repair reset can write.
+func (e *Engine) waitForChecksWithGreenGate(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	pr merge.PullRequest, head, base string, yieldOnDrain bool,
+	greenGate func(context.Context) error) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -1144,7 +1154,8 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 		// Evaluate eligibility signals from the recorded open PR before
 		// converging its head so a stale head cannot hide drift or Draft.
 		if matchesTaskPRBranches(task, repo, pr) && pr.State == "open" {
-			if err := e.gateReviewCIState(waitCtx, ctx, task, repo, ws, pr, base, polled && pr.HeadSHA == head); err != nil {
+			if err := e.gateReviewCIState(waitCtx, ctx, task, repo, ws, pr, base,
+				greenGate == nil && polled && pr.HeadSHA == head); err != nil {
 				return merge.PullRequest{}, err
 			}
 		}
@@ -1155,11 +1166,16 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 			return merge.PullRequest{}, err
 		}
 		if observedHead != pr.HeadSHA {
-			if err := e.gateReviewCIState(waitCtx, ctx, task, repo, ws, pr, base, true); err != nil {
+			if err := e.gateReviewCIState(waitCtx, ctx, task, repo, ws, pr, base, greenGate == nil); err != nil {
 				return merge.PullRequest{}, err
 			}
 		}
 		if pr.ChecksGreen {
+			if greenGate != nil {
+				if err := greenGate(waitCtx); err != nil {
+					return merge.PullRequest{}, err
+				}
+			}
 			if err := e.resetCIRepair(ctx, task); err != nil {
 				return merge.PullRequest{}, err
 			}

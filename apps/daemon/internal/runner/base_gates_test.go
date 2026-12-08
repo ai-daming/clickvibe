@@ -1192,7 +1192,7 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
 		prBase, gitBase                    string
-		draft                              bool
+		draft, poll                        bool
 		fetchErr, wantErr                  error
 		fetches, driftRounds, reviewRounds int
 		state                              string
@@ -1203,16 +1203,25 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 			wantErr: merge.ErrStaleReview, fetches: 2, reviewRounds: 2, state: store.Reviewing},
 		{name: "Git refresh fails", prBase: reviewMovedBase, fetchErr: fetchErr,
 			wantErr: merge.ErrFetchBase, fetches: 2, reviewRounds: 2, state: store.Reviewing},
-		{name: "matching PR takes no extra fetch", prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
-			fetches: 1, reviewRounds: 3, state: store.ReadyToMerge},
+		{name: "matching PR refetches frozen base before approval", prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
+			fetches: 2, reviewRounds: 3, state: store.ReadyToMerge},
 		{name: "Draft mismatch takes no extra fetch", prBase: reviewMovedBase, gitBase: reviewMovedBase, draft: true,
 			wantErr: merge.ErrStaleReview, fetches: 1, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git advances during a matching green PR read", prBase: reviewFrozenBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "green PR approval fetch fails", prBase: reviewFrozenBase, fetchErr: fetchErr,
+			wantErr: merge.ErrFetchBase, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git advances during the CI poll", poll: true, prBase: reviewFrozenBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "matching green CI poll shares the approval fetch", poll: true, prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
+			fetches: 2, reviewRounds: 3, state: store.ReadyToMerge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			engine, task, repo, worktrees, dir := newReviewerFixture(t)
 			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
 				current.ReviewedBaseSHA, current.ReviewRounds = reviewFrozenBase, 2
+				current.CIRepairRounds = 1
 				return nil
 			})
 			if err != nil {
@@ -1222,6 +1231,11 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 			git := &completionBaseWorktrees{WorktreeManager: worktrees, base: reviewFrozenBase}
 			pr := engine.GitHub.(*fakeReviewGitHub).pr
 			pr.BaseSHA, pr.IsDraft = tc.prBase, tc.draft
+			wantPRReads := 1
+			if tc.poll {
+				wantPRReads = 2
+				engine.CIPollInterval = time.Millisecond
+			}
 			prReads := 0
 			engine.Worktrees = git
 			engine.GitHub = snapshotTestHost{
@@ -1229,6 +1243,11 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 					prReads++
 					if number != task.PRNumber || git.fetches != 1 {
 						t.Fatalf("PR read #%d followed %d base fetches", number, git.fetches)
+					}
+					if tc.poll && prReads == 1 {
+						pending := pr
+						pending.ChecksGreen, pending.ChecksPending = false, true
+						return pending, nil
 					}
 					git.base, git.fetchErr = tc.gitBase, tc.fetchErr
 					return pr, nil
@@ -1247,8 +1266,8 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 				strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300) {
 				t.Fatalf("unexpected fetch diagnostic: %v", err)
 			}
-			if git.fetches != tc.fetches || prReads != 1 {
-				t.Fatalf("base fetches=%d PR reads=%d, want %d and 1", git.fetches, prReads, tc.fetches)
+			if git.fetches != tc.fetches || prReads != wantPRReads {
+				t.Fatalf("base fetches=%d PR reads=%d, want %d and %d", git.fetches, prReads, tc.fetches, wantPRReads)
 			}
 
 			current, err := engine.Store.Task(ctx, task.ID)
@@ -1258,6 +1277,9 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 			if current.State != tc.state || current.BaseDriftRounds != tc.driftRounds || current.ReviewRounds != tc.reviewRounds {
 				t.Fatalf("state=%s drift rounds=%d review rounds=%d, want %s/%d/%d",
 					current.State, current.BaseDriftRounds, current.ReviewRounds, tc.state, tc.driftRounds, tc.reviewRounds)
+			}
+			if tc.fetchErr != nil && current.CIRepairRounds != 1 {
+				t.Fatalf("final fetch failure mutated CI repair rounds: %d, want 1", current.CIRepairRounds)
 			}
 			mail, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
 			if err != nil || len(mail) != tc.driftRounds {
@@ -1272,8 +1294,13 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 				}
 			}
 			if tc.wantErr != nil && (current.Revision != revision || current.ReviewedBaseSHA != reviewFrozenBase ||
-				current.ReviewedSHA != "" || current.ReviewReport != "") {
+				current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.ReviewReport != "") {
 				t.Fatalf("failed completion wrote task state: %+v", current)
+			}
+			if tc.wantErr != nil || tc.driftRounds != 0 {
+				if _, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("unexpected attention after blocked approval: %v", err)
+				}
 			}
 		})
 	}
