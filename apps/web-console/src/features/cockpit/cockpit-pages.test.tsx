@@ -76,22 +76,29 @@ beforeEach(() => {
 })
 
 describe('TasksPage markup', () => {
-  it('badges valid explicit targets using the bound branch and keeps normal and malformed tasks quiet', () => {
+  it('badges explicit targets and shows ordinary and malformed tasks with known targets as plain text', () => {
     const tasks = [
       { ...task({ id: 'explicit' }), base_branch: 'release/requested', effective_base_branch: 'release/<bound>' },
+      { ...task({ id: 'explicit-default' }), base_branch: 'integration', effective_base_branch: 'integration' },
+      { ...task({ id: 'declared-only' }), base_branch: 'release/requested' },
       { ...task({ id: 'default' }), base_branch: '', effective_base_branch: 'integration' },
       { ...task({ id: 'legacy' }), effective_base_branch: 'integration' },
       { ...task({ id: 'malformed' }), base_branch: ['release/broken'], effective_base_branch: 'integration' },
+      { ...task({ id: 'unknown' }), base_branch: 'invalid branch' },
     ].map(parseTaskRecord)
     seed(tasks.filter((entry) => entry !== undefined))
     const markup = render(<TasksPage />)
     const row = (id: string) => new RegExp(`data-testid="task-item-${id}"[^>]*>(.*?)</a>`).exec(markup)?.[1]
     expect(row('explicit')).toMatch(/Explicit target.*release\/&lt;bound&gt;/)
     expect(row('explicit')).not.toContain('release/requested')
+    expect(row('explicit-default')).toMatch(/rounded-full[^>]*>Explicit target.*integration/)
+    expect(row('declared-only')).toMatch(/Explicit target.*release\/requested/)
     for (const id of ['default', 'legacy', 'malformed']) {
       expect(row(id)).toContain('Task cockpit')
+      expect(row(id)).toMatch(/<p class="[^"]*text-muted-foreground">integration<\/p>/)
       expect(row(id)).not.toContain('Explicit target')
     }
+    expect(row('unknown')).not.toMatch(/integration|invalid branch|target/i)
   })
 
   /** Extract the class attribute of the element carrying `testId`. */

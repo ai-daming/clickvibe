@@ -3,6 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
+import { readTaskBranches } from '@/lib/wire-fields'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
 import { type TaskActorsData, taskActorsKey, taskDetailKey } from './task-detail-api'
@@ -711,7 +712,7 @@ describe('TaskDetailPage protected-path approval evidence', () => {
       }),
     )
 
-    expect(html).toContain('clickvibe/issue-270 → release/&lt;bound&gt;')
+    expect(html.replace(/<[^>]*>/g, '')).toContain('clickvibe/issue-270 → release/&lt;bound&gt;')
     expect(html).toContain('Approve merge into release/&lt;bound&gt;')
     expect(html).toMatch(/Protected branch/i)
     expect(html).toMatch(/Explicit target/i)
@@ -719,6 +720,38 @@ describe('TaskDetailPage protected-path approval evidence', () => {
     expect(html).toContain('deploy/current.yaml')
     expectEnabledApproval(html)
   })
+
+  it('styles the explicit target in head-to-target order even when it equals the repository default', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: 'integration',
+        effective_base_branch: 'integration',
+        state: 'ready_to_merge',
+        attention,
+      }),
+    )
+    expect(html).toMatch(/clickvibe\/issue-270 → <span class="[^"]*rounded-full[^"]*">integration<\/span>/)
+    expect(html).toContain('Explicit target integration')
+    expect(html).toContain('Approve merge into integration')
+    expectEnabledApproval(html)
+  })
+
+  it.each([undefined, '', ['release/legacy'], 'invalid branch'].map((base_branch) => ({ base_branch })))(
+    'keeps the bound target plain with declaration $base_branch',
+    ({ base_branch }) => {
+      const html = textOf(
+        renderWithDetail({
+          ...readTaskBranches({ branch: DETAIL.branch, base_branch, effective_base_branch: 'integration' }),
+          state: 'ready_to_merge',
+          attention,
+        }),
+      )
+      expect(html).toContain('clickvibe/issue-270 → integration</span>')
+      expect(html).not.toMatch(/Explicit target|Protected branch/i)
+      expect(html).toContain('Approve merge into integration')
+      expectEnabledApproval(html)
+    },
+  )
 
   it.each([{ status: 'resolved' }, { kind: 'needs_input' }, { task_id: 'foreign' }, { revision: DETAIL.revision + 1 }])(
     'withholds branch warnings from mismatched approval evidence %j',

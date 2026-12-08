@@ -597,7 +597,15 @@ function TaskOverview({
           </span>
           {(detail.branch || target) && (
             <span className="min-w-0 wrap-anywhere font-mono">
-              {detail.branch && target ? `${detail.branch} → ${target}` : detail.branch || target}
+              {detail.branch}
+              {detail.branch && target && ' → '}
+              {target && detail.base_branch ? (
+                <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
+                  {target}
+                </span>
+              ) : (
+                target
+              )}
             </span>
           )}
           {detail.pr_url !== undefined && detail.pr_url !== '' && (

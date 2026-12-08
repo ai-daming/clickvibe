@@ -6,9 +6,9 @@
   },
   "steps": [
     { "action": "click", "selector": "#verify" },
-    { "action": "expect_text", "selector": "#cockpit", "text": "PASS explicit target badge and quiet default and malformed tasks" },
-    { "action": "expect_text", "selector": "#approval", "text": "PASS bound target, saved approval evidence and target-specific action" },
-    { "action": "expect_text", "selector": "#malformed", "text": "PASS malformed metadata preserves the reviewed approval without warnings" },
+    { "action": "expect_text", "selector": "#cockpit", "text": "PASS explicit default badge and plain ordinary and malformed bound targets" },
+    { "action": "expect_text", "selector": "#approval", "text": "PASS styled explicit default in header, saved approval evidence and target-specific action" },
+    { "action": "expect_text", "selector": "#malformed", "text": "PASS malformed metadata stays plain and preserves the reviewed approval without warnings" },
     { "action": "expect_text", "selector": "#settings", "text": "PASS default and read-only rules with no extra reads or writes" }
   ]
 }
