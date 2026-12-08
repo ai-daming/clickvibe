@@ -1257,13 +1257,104 @@ func TestDetachedUnitIdleNoHistoricalEmission(t *testing.T) {
 	}
 }
 
-// TestDetachedUnitOversizedLineCausal: an oversized unterminated line is
-// a causal failure, never a silent drop.
+func TestDetachedLargeNDJSON(t *testing.T) {
+	testDetachedNDJSON(t, 1111392, "\n")
+}
+
+func testDetachedNDJSON(t *testing.T, size int, delimiter string) {
+	t.Helper()
+	const prefix = `{"id":1,"result":"`
+	const suffix = `"}`
+	payload := strings.Repeat("x", size-len(prefix)-len(suffix))
+	line := prefix + payload + suffix
+	d := feedReplayDriver(t, "codex", &codexProtocol{}, 100)
+	reply := make(chan driverFrame, 1)
+	d.waiting["1"] = reply
+	frames := detachedOutputFrames("stdout", []byte(line))
+	for i := range len(delimiter) {
+		frames = append(frames, shim.Frame{Seq: uint64(len(frames) + 1), Stream: "stdout", Data: []byte(delimiter[i : i+1])})
+	}
+	if err := d.feedReplay(frames); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case frame := <-reply:
+		var got string
+		if err := json.Unmarshal(frame.Result, &got); err != nil || got != payload {
+			t.Fatalf("decoded result length = %d, want %d (decode error: %v)", len(got), len(payload), err)
+		}
+	default:
+		t.Fatal("no reply delivered")
+	}
+}
+
+func detachedOutputFrames(stream string, data []byte) []shim.Frame {
+	// Match the shim's output pipe read buffer.
+	const chunkSize = 64 << 10
+	var frames []shim.Frame
+	for len(data) > 0 {
+		size := min(len(data), chunkSize)
+		frames = append(frames, shim.Frame{Seq: uint64(len(frames) + 1), Stream: stream, Data: data[:size]})
+		data = data[size:]
+	}
+	return frames
+}
+
+func TestDetachedOutputLineBoundary(t *testing.T) {
+	t.Run("stdout CRLF", func(t *testing.T) {
+		testDetachedNDJSON(t, 32<<20, "\r\n")
+	})
+	t.Run("stderr EOF", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("x"), 32<<20)
+		d := feedReplayDriver(t, "codex", &codexProtocol{}, 1000)
+		if err := d.feedReplay(detachedOutputFrames("stderr", payload)); err != nil {
+			t.Fatal(err)
+		}
+		if d.startupError != "" {
+			t.Fatal("unterminated stderr delivered before EOF")
+		}
+		d.flushCarries()
+		if d.startupError != string(payload) {
+			t.Fatalf("stderr delivered %d bytes, want %d", len(d.startupError), len(payload))
+		}
+	})
+}
+
 func TestDetachedUnitOversizedLineCausal(t *testing.T) {
-	d := feedReplayDriver(t, "pi", piProtocol{}, 10)
-	err := d.feedReplay([]shim.Frame{{Seq: 1, Stream: "stdout", Data: []byte(strings.Repeat("x", maxLineBytes+1))}})
-	if err == nil || !strings.Contains(err.Error(), "read agent stream") {
-		t.Fatalf("oversized line error = %v, want a causal read-agent-stream failure", err)
+	for _, tc := range []struct {
+		name, stream, delimiter string
+	}{
+		{"unterminated stdout", "stdout", ""},
+		{"crossing stdout", "stdout", "\n"},
+		{"crossing stderr", "stderr", "\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const limit = 32 << 20
+			const chunkSize = 64 << 10
+			const secret = "secret-payload-marker"
+			d := feedReplayDriver(t, "codex", &codexProtocol{}, 1000)
+			data := bytes.Repeat([]byte("x"), chunkSize)
+			copy(data, secret)
+			for seq := uint64(1); seq <= limit/chunkSize; seq++ {
+				if err := d.feedReplay([]shim.Frame{{Seq: seq, Stream: tc.stream, Data: data}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := d.feedReplay([]shim.Frame{{Seq: limit/chunkSize + 1, Stream: tc.stream, Data: []byte("x" + tc.delimiter)}})
+			if err == nil {
+				t.Fatal("oversized line accepted")
+			}
+			message := err.Error()
+			if !strings.Contains(message, "read agent stream: "+tc.stream+" line reached 33554433 bytes") ||
+				!strings.Contains(message, "limit 33554432") || strings.Contains(message, secret) ||
+				strings.ContainsAny(message, "\r\n") || len(message) > 128 {
+				t.Fatalf("unexpected overflow diagnostic (length %d)", len(message))
+			}
+			d.flushCarries()
+			if d.srcIdx.Load() != 0 || d.startupError != "" {
+				t.Fatal("oversized line was delivered")
+			}
+		})
 	}
 }
 

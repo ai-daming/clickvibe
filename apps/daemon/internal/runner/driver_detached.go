@@ -420,18 +420,16 @@ func (d *stdioDriver) endFrame(f shim.Frame) {
 func (d *stdioDriver) onShimFrame(f shim.Frame) error {
 	switch f.Stream {
 	case "stdout":
-		return d.onBytes("stdout", f.Data, &d.carryOut, maxLineBytes, d.onLine)
+		return d.onBytes("stdout", f.Data, &d.carryOut, maxAgentLineBytes, d.onLine)
 	case "stderr":
-		return d.onBytes("stderr", f.Data, &d.carryErr, maxLineBytes, d.onStderr)
+		return d.onBytes("stderr", f.Data, &d.carryErr, maxAgentLineBytes, d.onStderr)
 	case "stdin_attempt":
 		// stdin_attempt precedes child visibility of the bytes (stdin
 		// acceptance may be journaled after a child reply), so outbound
 		// reconstruction correlates on attempt frames keyed by WriteID.
 		// The accepted stdin frame is never re-parsed, which rules out
 		// double counting without resending anything.
-		// Raw client NDJSON may legitimately be huge (a JSON-escaped
-		// multi-megabyte prompt crosses several 8 MiB shim chunks); the
-		// legacy 1 MiB stdout limit must not truncate it.
+		// Raw client NDJSON may cross several 8 MiB shim chunks.
 		return d.onBytes("stdin", f.Data, &d.carryIn, maxStdinLineBytes, d.onOutboundLine)
 	}
 	return nil
@@ -444,14 +442,25 @@ func (d *stdioDriver) onBytes(stream string, data []byte, carry *[]byte, limit i
 	*carry = append(*carry, data...)
 	for {
 		idx := bytes.IndexByte(*carry, '\n')
+		end := idx
 		if idx < 0 {
-			if len(*carry) > limit {
-				// Causal failure aligned with the legacy scanner limit: a
-				// runaway unterminated line is never silently dropped.
-				overrun := len(*carry)
-				*carry = nil
-				return fmt.Errorf("read agent stream: %s line reached %d bytes without a newline (limit %d)", stream, overrun, limit)
+			end = len(*carry)
+		}
+		reached := end
+		// For output, exclude a trailing CR from the payload count,
+		// including when its LF has yet to arrive. Keep stdin's existing
+		// raw carry limit and apply it only to unterminated data.
+		if stream != "stdin" && end > 0 && (*carry)[end-1] == '\r' {
+			reached--
+		}
+		if reached > limit && (idx < 0 || stream != "stdin") {
+			*carry = nil
+			if idx < 0 {
+				return fmt.Errorf("read agent stream: %s line reached %d bytes without a newline (limit %d)", stream, reached, limit)
 			}
+			return fmt.Errorf("read agent stream: %s line reached %d bytes (limit %d)", stream, reached, limit)
+		}
+		if idx < 0 {
 			return nil
 		}
 		line := bytes.Clone((*carry)[:idx])
