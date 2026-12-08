@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 14
+const schemaVersion = 15
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -629,6 +629,32 @@ func migrateLegacyAuditPending(tx *Tx) error {
 	}
 	return nil
 }
+
+const migrationV15 = `
+CREATE TABLE IF NOT EXISTS attention_comment_receipts (
+	attention_id INTEGER NOT NULL REFERENCES attentions(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (attention_id,comment_id)
+);
+CREATE TABLE IF NOT EXISTS lead_turn_inputs (
+	turn_id INTEGER NOT NULL REFERENCES actor_turns(id),
+	message_id INTEGER NOT NULL REFERENCES actor_mailbox(id),
+	PRIMARY KEY (turn_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS lead_decisions (
+	turn_id INTEGER PRIMARY KEY REFERENCES actor_turns(id),
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	action TEXT NOT NULL CHECK (action IN ('answer','needs_input','done','review','no_changes')),
+	decision_json TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('pending','started','completed','superseded','uncertain')),
+	outcome TEXT NOT NULL DEFAULT '',
+	effect TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lead_unsettled_decision ON lead_decisions(task_id)
+	WHERE status IN ('pending','started','uncertain');
+PRAGMA user_version = 15;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -714,6 +740,11 @@ func (s *Store) migrate() error {
 			fallthrough
 		case 13:
 			if err := migrateV14(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 14:
+			if _, err := tx.Exec(migrationV15); err != nil {
 				return err
 			}
 			fallthrough

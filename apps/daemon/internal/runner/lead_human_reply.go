@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -10,30 +11,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// Attention external-ref keys of the store's ready_to_merge attention. The
-// store keeps the ref names unexported; these literals mirror the stable
-// typed contract and are only read through validated accessors below.
-const (
-	refProtectedBranch = "protected_branch"
-)
-
-// routeLeadAnswer applies a Lead "answer" verdict inside the turn-finish
-// transaction. It restores the phase evidence the answered request captured
-// without repeating review work or merging:
-//   - an answer to a ready_to_merge approval request restores ReadyToMerge
-//     with the same validated evidence (protected paths and protected-branch
-//     refs) carried by a fresh attention of the same kind;
-//   - an answer in an active Reviewing round with a prior approval re-enters
-//     Reviewing so the existing completed-review path delivers without a
-//     repeat review;
-//   - an answer whose origin was a WAIT review or a needs_input pause
-//     restores the original needs_input blocker with its resume stage;
-//   - a generic Running question needs no phase change and keeps the task
-//     running (the controller nudges the Lead to continue).
-//
-// An unread human reply racing this verdict means the Lead has not seen the
-// newest input yet, so no approval evidence is ever restored around it.
-func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, _ leadResult) error {
+// routeLeadAnswer returns the task to the blocker it temporarily left for
+// dialogue. The original Attention, approval, and resume phase remain valid.
+func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
 		return err
@@ -41,58 +21,93 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, _ leadResult) 
 	if task.State != store.Running {
 		return store.ErrConflict
 	}
-	if pending, err := tx.HasPendingLeadReply(task.ID); err != nil {
-		return err
-	} else if pending {
-		// An unread reply raced this verdict: the Lead has not seen the newest
-		// human input, so no phase or approval evidence is restored around it.
-		// The pending mailbox wakes the Lead again.
-		return nil
-	}
-	reply, err := tx.LastDeliveredLeadReply(task.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if pending, err := tx.HasPendingLeadReply(task.ID); err != nil || pending {
 		return err
 	}
-	if reply.Phase == store.ReadyToMerge {
-		return restoreReadyToMerge(tx, &task, reply.AttentionID)
+	reply, err := leadDialogueOrigin(tx, task.ID, verdict.turnID)
+	if err != nil {
+		return err
 	}
-	if reply.Phase == store.NeedsInput && reply.AttentionID != nil {
-		previous, err := tx.LatestAttention(task.ID)
+	if reply.AttentionID != nil && (reply.Phase == store.ReadyToMerge || reply.Phase == store.NeedsInput) {
+		attention, err := tx.LatestAttention(task.ID)
 		if err != nil {
 			return err
 		}
-		if previous.ID != *reply.AttentionID || previous.Kind != store.NeedsInput || previous.Status != "resolved" {
+		if attention.ID != *reply.AttentionID || attention.Kind != reply.Phase ||
+			(reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "") {
 			return store.ErrConflict
 		}
-		resume := reply.ResumePhase
-		if resume == "" {
-			resume = store.Running
+		if attention.Status != "open" {
+			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {
+				return err
+			}
 		}
-		return restoreReplyPause(tx, &task, resume, previous.Prompt)
+		task.State, task.ResumeState = reply.Phase, reply.ResumePhase
+		if task.State == store.NeedsInput && task.ResumeState == "" {
+			task.ResumeState = store.Running
+		}
+		return tx.SaveTask(&task)
 	}
 	if task.ResumeState != store.Reviewing && reply.Phase != store.Reviewing {
-		// A reply during ordinary development leaves the Lead in control.
 		return nil
 	}
 	if reviewPriorApproved(task) || task.ReviewReport == "" {
-		// An already accepted approval is reused, and a review that had
-		// not started is free to start once the question is answered.
 		task.State, task.ResumeState = store.Reviewing, ""
 		return tx.SaveTask(&task)
 	}
 	if prompt := waitBlockerSummary(task.ReviewReport); prompt != "" {
-		return restoreReplyPause(tx, &task, store.Reviewing, prompt)
+		// A verdict committed while a reply was pending may never have
+		// published its WAIT. This is the first Attention for that decision.
+		task.State, task.ResumeState = store.NeedsInput, store.Reviewing
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		return tx.NewAttention(task, store.NeedsInput, prompt)
 	}
-	// A completed non-approval that needs rework leaves the Lead running.
 	return nil
 }
 
-func restoreReplyPause(tx *store.Tx, task *store.Task, resume, prompt string) error {
-	task.State, task.ResumeState = store.NeedsInput, resume
-	if err := tx.SaveTask(task); err != nil {
-		return err
+// leadDialogueOrigin prefers this turn's delivered human inputs. A turn
+// deferred behind unread input or a Worker may still carry a retained
+// blocker from the earlier reply. For pre-migration running turns only the
+// recorded delivery time can link a resolved legacy row to this turn.
+func leadDialogueOrigin(tx *store.Tx, taskID string, turnID int64) (store.LeadReply, error) {
+	if turnID == 0 {
+		reply, err := tx.LastDeliveredLeadReply(taskID)
+		if errors.Is(err, store.ErrNotFound) {
+			err = nil
+		}
+		return reply, err
 	}
-	return tx.NewAttention(*task, store.NeedsInput, prompt)
+	inputs, err := tx.LeadTurnInputs(taskID, turnID)
+	if err != nil {
+		return store.LeadReply{}, err
+	}
+	for i := len(inputs) - 1; i >= 0; i-- {
+		if inputs[i].Kind == store.MailboxHumanReply {
+			var reply store.LeadReply
+			err := json.Unmarshal(inputs[i].Payload, &reply)
+			return reply, err
+		}
+	}
+	reply, err := tx.LastDeliveredLeadReply(taskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.LeadReply{}, nil
+	}
+	if err != nil || reply.AttentionID == nil {
+		return store.LeadReply{}, err
+	}
+	open, err := tx.OpenAttention(taskID)
+	if err == nil && open.ID == *reply.AttentionID {
+		return reply, nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return store.LeadReply{}, err
+	}
+	if len(inputs) != 0 {
+		return store.LeadReply{}, nil
+	}
+	return tx.LegacyLeadReplyForTurn(taskID, turnID)
 }
 
 // reviewPriorApproved reports whether the task carries a prior review
@@ -105,33 +120,6 @@ func reviewPriorApproved(task store.Task) bool {
 	verdict, err := review.Parse(task.ReviewReport)
 	return err == nil && verdict != nil && verdict.Decision == review.Approve &&
 		task.ReviewedSHA != "" && verdict.Baseline == task.ReviewedSHA
-}
-
-// restoreReadyToMerge restores the ReadyToMerge state with a fresh
-// ready_to_merge attention carrying the same validated evidence (protected
-// paths and protected-branch refs) as the acknowledged approval request.
-// The validated candidate evidence itself — ReviewedSHA and PRBody — stays
-// untouched, and nothing is merged here.
-func restoreReadyToMerge(tx *store.Tx, task *store.Task, acked *int64) error {
-	attention, err := tx.LatestAttention(task.ID)
-	if err != nil {
-		return err
-	}
-	if attention.Kind != store.AttentionReadyToMerge || acked == nil || attention.ID != *acked || attention.Status != "resolved" || task.ReviewedSHA == "" {
-		return store.ErrConflict
-	}
-	task.State, task.ResumeState = store.ReadyToMerge, ""
-	if err := tx.SaveTask(task); err != nil {
-		return err
-	}
-	prompt := attention.Prompt
-	if paths := attention.ProtectedPaths(); len(paths) > 0 {
-		return tx.NewProtectedPathsAttention(*task, prompt, paths)
-	}
-	if branch := attention.ExternalRefs[refProtectedBranch]; branch != "" {
-		return tx.NewProtectedBranchAttention(*task, prompt, branch)
-	}
-	return tx.NewAttention(*task, store.AttentionReadyToMerge, prompt)
 }
 
 // waitBlockerSummary derives a bounded, safe blocker text from a recorded
@@ -211,10 +199,13 @@ func (e *Engine) enterExplicitReview(ctx context.Context, task *store.Task, repo
 		if pending {
 			// Leave the task running so the engine dispatches the new reply
 			// to Lead, rather than treating an ordinary race as a failure.
-			return nil
+			return errUndeliveredLeadInput
 		}
 		if current.Revision != task.Revision {
 			return store.ErrConflict
+		}
+		if err := tx.RetireLeadBlocker(task.ID); err != nil {
+			return err
 		}
 		current.State, current.ResumeState = store.Reviewing, ""
 		// Fresh review round: clear the recorded review evidence, keep the

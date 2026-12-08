@@ -642,6 +642,12 @@ func (c *TaskController) markDelivered(rt *controllerActor, ids []int64) error {
 		return nil
 	}
 	return c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		if rt.actor.ID == c.leadID {
+			if rt.turn == nil {
+				return store.ErrConflict
+			}
+			return tx.DeliverLeadTurnInputs(*rt.turn, ids)
+		}
 		return tx.MarkActorMessagesDelivered(c.task.ID, rt.actor.ID, ids)
 	})
 }

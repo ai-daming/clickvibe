@@ -237,8 +237,13 @@ func (e *Engine) readDeliveryPR(ctx context.Context, repo config.Repo, number in
 
 // updateDelivery checks the snapshot used to authorize or settle a journaled write.
 func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*store.Task)) error {
-	updated, err := e.Store.UpdateTask(ctx, task.ID, task.State, func(current *store.Task) error {
-		if current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
+	var updated store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != task.State || current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
 			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
 			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
 			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.ReviewedIssueDigest != task.ReviewedIssueDigest ||
@@ -246,7 +251,20 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 			(task.ReconcileAction != "" && current.Revision != task.Revision) {
 			return store.ErrConflict
 		}
-		fn(current)
+		turnID, err := firstLeadDeliveryEffect(ctx, tx, current)
+		if err != nil {
+			return err
+		}
+		fn(&current)
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		if turnID != 0 && current.PendingEffect != "" {
+			if err := tx.BindLeadDecisionEffect(current.ID, turnID, current.PendingEffect); err != nil {
+				return err
+			}
+		}
+		updated = current
 		return nil
 	})
 	if err == nil {

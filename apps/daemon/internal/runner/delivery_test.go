@@ -630,14 +630,15 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.OpenAttention(ctx, final.ID); !errors.Is(err, store.ErrNotFound) {
-					t.Fatalf("CI attention remained open: %v", err)
-				}
+				open, err := db.OpenAttention(ctx, final.ID)
 				if scenario.ciAction == "cancel" {
-					if resolved.State != store.Cancelled || remote.merged != 0 {
-						t.Fatalf("failed CI was not safely cancelled: %+v", resolved)
+					if resolved.State != store.Cancelled || remote.merged != 0 || !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("failed CI was not safely cancelled: %+v (%v)", resolved, err)
 					}
 					return
+				}
+				if err != nil || open.ID != attention.ID {
+					t.Fatalf("CI dialogue lost its attention: %+v (%v)", open, err)
 				}
 				repaired := dispatch()
 				if repaired.State != store.ReadyToMerge || repaired.PRNumber != final.PRNumber || remote.published != 1 ||

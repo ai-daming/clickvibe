@@ -214,6 +214,10 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if !allowed || (recovering && current.PendingEffect != effect.Record()) {
 			return store.ErrConflict
 		}
+		turnID, err := firstLeadDeliveryEffect(ctx, tx, current)
+		if err != nil {
+			return err
+		}
 		if row.Candidate != "" && row.Candidate != head {
 			return fmt.Errorf("%w: %s edit is bound to a different candidate", store.ErrLeadEditConflict, row.Field)
 		}
@@ -256,8 +260,16 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
+		if turnID != 0 {
+			if err := tx.BindLeadDecisionEffect(current.ID, turnID, current.PendingEffect); err != nil {
+				return err
+			}
+		}
+		if err := tx.BindLeadGitHubEditCandidate(task.ID, row.Field, head); err != nil {
+			return err
+		}
 		*task = current
-		return tx.BindLeadGitHubEditCandidate(task.ID, row.Field, head)
+		return nil
 	})
 	if err != nil {
 		return recoveryConflict(err)

@@ -33,6 +33,7 @@ type leadResult struct {
 	Question    string           `json:"question"`
 	Options     []string         `json:"options"`
 	GitHubEdits *leadGitHubEdits `json:"github_edits,omitempty"`
+	turnID      int64
 }
 
 // errTaskParked signals that the controller parked the task for a drain at
@@ -159,6 +160,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		Ready:                ready,
 		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
 		LeadPrompt:           prompt,
+		LeadBefore:           before,
 		LeadIssueUnavailable: issue == nil,
 		LeadReplyContext: func(replyCtx context.Context) string {
 			return e.refreshLeadGitHubReplyContext(replyCtx, task.ID, repo)
@@ -273,14 +275,12 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if outcome.Verdict.Status == "review" {
-		// Explicit review request: hand the recorded, unchanged candidate to
-		// the review phase without a new commit or any remote write.
-		return e.enterExplicitReview(ctx, task, repo, ws, before, checkpoint)
-	}
-	if outcome.Verdict.Status == "no_changes" {
-		return e.concludeNoChanges(ctx, task, repo, ws, before, checkpoint, outcome.LeadTurnID)
-	}
+	return e.executeLeadDecision(ctx, task, repo, ws, startupPR, checkpoint, outcome.LeadTurnID)
+}
+
+func (e *Engine) deliverLeadDone(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	before string, startupPR merge.PullRequest, checkpoint string, decision store.LeadDecision) error {
+
 	// A closed startup PR must never receive a push: recheck once and pause
 	// again when a delivery is attempted while it is still closed. A PR that
 	// merged meanwhile converges, and a human-reopened PR falls through to
@@ -295,12 +295,18 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		}
 		switch {
 		case pr.State == "merged":
+			if err := e.claimLeadDecision(ctx, task, decision, nil); err != nil {
+				return err
+			}
 			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
 				return err
 			}
 			removeLeadCheckpoint(checkpoint)
 			return nil
 		case pr.State == "closed":
+			if err := e.claimLeadDecision(ctx, task, decision, nil); err != nil {
+				return err
+			}
 			if err := e.pauseClosedPR(ctx, task, pr, "交付尝试被拒绝：关联 PR 仍处于已关闭状态。"); err != nil {
 				return err
 			}
@@ -311,6 +317,9 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	head, err := e.Worktrees.Commit(ctx, ws)
 	if err != nil {
 		if errors.Is(err, ErrNoChanges) {
+			if claimErr := e.claimLeadDecision(ctx, task, decision, nil); claimErr != nil {
+				return claimErr
+			}
 			return e.pauseNoChanges(ctx, task, repo, err, checkpoint)
 		}
 		return err
@@ -328,7 +337,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		if err := tx.SaveActor(&actor); err != nil {
 			return err
 		}
-		return tx.UpdateActorTurnFiles(task.ID, outcome.LeadTurnID, changed)
+		return tx.UpdateActorTurnFiles(task.ID, decision.TurnID, changed)
 	}); err != nil {
 		return err
 	}
@@ -358,21 +367,25 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 			if stale == "" {
 				stale = ws.BaseSHA
 			}
+			if err := e.claimLeadDecision(ctx, task, decision, nil); err != nil {
+				return err
+			}
 			return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 		}
 	}
 	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
 		// Same-HEAD bypass requires a prior freeze. CI routing clears the
 		// freeze, so a historical report alone follows normal delivery.
-		if task.ReviewedBaseSHA != latest {
-			if err := e.update(ctx, task, func(t *store.Task) {
-				t.ReviewedBaseSHA = latest
-				t.ReviewedSHA, t.ApprovedSHA = "", ""
-			}); err != nil {
-				return err
+		if err := e.claimLeadDecision(ctx, task, decision, func(current *store.Task) {
+			if current.ReviewedBaseSHA != latest {
+				current.ReviewedBaseSHA = latest
+				current.ReviewedSHA, current.ApprovedSHA = "", ""
 			}
+		}); err != nil {
+			return err
 		}
-		if err := e.afterPush(ctx, task, repo, head); err != nil {
+		deliveryCtx := context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID)
+		if err := e.afterPush(deliveryCtx, task, repo, head); err != nil {
 			return err
 		}
 		// Only a fully delivered phase serves the checkpoint; a failed
@@ -383,7 +396,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	// The controller completed cleanly and the lead phase is delivering:
 	// the checkpoint is only served once pushLeadCandidate succeeded, so a
 	// failed push keeps it for the resume path.
-	if err := e.pushLeadCandidate(ctx, task, repo, ws, head, latest); err != nil {
+	if err := e.pushLeadCandidate(ctx, task, repo, ws, head, latest, decision); err != nil {
 		return err
 	}
 	removeLeadCheckpoint(checkpoint)
@@ -473,9 +486,7 @@ func (e *Engine) pauseClosedPR(ctx context.Context, task *store.Task, pr merge.P
 // exact Lead turn that received it. The first turn may receive it via the
 // seed prompt if no actor existed when the human replied.
 func authorizeNoChanges(tx *store.Tx, task store.Task, turnID int64) error {
-	switch task.ReplyText {
-	case "无需继续改动，结单", "暂不修复":
-	default:
+	if !store.IsNoChangesConfirmation(task.ReplyText) {
 		return errUnauthorizedNoChanges
 	}
 	leadID := store.LeadActorID(task.ID)
@@ -500,6 +511,27 @@ func authorizeNoChanges(tx *store.Tx, task store.Task, turnID int64) error {
 	}
 	if len(turns) == 2 && (turns[0].TriggerKind != "human_input" ||
 		!attention.ResolvedAt.After(turns[1].StartedAt)) {
+		return errUnauthorizedNoChanges
+	}
+	inputs, err := tx.LeadTurnInputs(task.ID, turnID)
+	if err != nil {
+		return err
+	}
+	if len(inputs) > 0 {
+		for i := len(inputs) - 1; i >= 0; i-- {
+			if inputs[i].Kind != store.MailboxHumanReply {
+				continue
+			}
+			var input store.LeadReply
+			if err := json.Unmarshal(inputs[i].Payload, &input); err != nil {
+				return err
+			}
+			if input.Phase == store.NeedsInput && input.AttentionID != nil &&
+				*input.AttentionID == attention.ID && input.Message == task.ReplyText {
+				return nil
+			}
+			break
+		}
 		return errUnauthorizedNoChanges
 	}
 	return nil
@@ -544,13 +576,20 @@ func (e *Engine) settleNoChanges(ctx context.Context, task *store.Task, pr merge
 		if err != nil {
 			return err
 		}
+		leadID := store.LeadActorID(task.ID)
+		pending, err := tx.PendingActorMessages(task.ID, leadID)
+		if err != nil {
+			return err
+		}
+		if len(pending) != 0 {
+			return errUndeliveredLeadInput
+		}
 		if current.State != store.Running || current.Revision != task.Revision || current.PendingEffect != "" {
 			return store.ErrConflict
 		}
 		if err := authorizeNoChanges(tx, current, turnID); err != nil {
 			return err
 		}
-		leadID := store.LeadActorID(task.ID)
 		lead, err := tx.Actor(task.ID, leadID)
 		if err != nil {
 			return err
@@ -564,13 +603,6 @@ func (e *Engine) settleNoChanges(ctx context.Context, task *store.Task, pr merge
 		}
 		if hasWorkers {
 			return store.ErrConflict
-		}
-		pending, err := tx.PendingActorMessages(task.ID, leadID)
-		if err != nil {
-			return err
-		}
-		if len(pending) != 0 {
-			return errUndeliveredLeadInput
 		}
 		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
@@ -694,6 +726,9 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	question := github.RedactDiagnostic(verdict.Question)
 	for _, option := range verdict.Options {
 		question += "\n- " + github.RedactDiagnostic(option)
+	}
+	if err := tx.RetireLeadBlocker(task.ID); err != nil {
+		return err
 	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
 	if err := tx.SaveTask(&task); err != nil {

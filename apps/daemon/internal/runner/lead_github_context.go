@@ -17,13 +17,25 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 		return ""
 	}
 	var attention store.Attention
+	var eligible bool
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		var err error
-		attention, err = tx.LatestAttention(task.ID)
-		return err
+		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		if attention.Status == "resolved" {
+			eligible = validateLeadGitHubAuthorization(attention, *task, attention.ID) == nil
+			return nil
+		}
+		reply, err := tx.LatestLeadReply(task.ID)
+		if err != nil {
+			return err
+		}
+		eligible = attention.Status == "open" && matchesLeadReplyAttention(attention, *task, reply)
+		return nil
 	})
-	if err != nil || attention.Status != "resolved" || (attention.Kind != store.NeedsInput && attention.Kind != store.AttentionReadyToMerge) ||
-		attention.Response != task.ReplyText {
+	if err != nil || !eligible {
 		return ""
 	}
 	var prTitleContext string
@@ -42,7 +54,7 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 			}
 		}
 	}
-	return fmt.Sprintf("\n\nResolved task attention: %d.%s\n"+
+	return fmt.Sprintf("\n\nTask attention for this human reply: %d.%s\n"+
 		"The human reply is the source of any new authorization. When it explicitly authorizes an Issue body or existing PR title change, include github_edits in the done verdict: "+
 		"{\"attention_id\":%d,\"issue_body\":{\"expected\":\"current Issue body\",\"desired\":\"updated Issue body\"},"+
 		"\"pr_title\":{\"expected\":\"current PR title\",\"desired\":\"updated PR title\"}}. "+

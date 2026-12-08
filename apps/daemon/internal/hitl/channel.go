@@ -15,6 +15,7 @@ type HumanResponse struct {
 	Revision    int64
 	Action      string
 	Text        string
+	commentID   int64
 }
 
 type FeedbackChannel interface {
@@ -92,6 +93,12 @@ func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChann
 			continue
 		}
 		err = db.Change(ctx, func(tx *store.Tx) error {
+			if channel.Name() == ChannelGitHubComment && response.commentID > 0 {
+				fresh, err := tx.RecordAttentionComment(response.AttentionID, response.commentID)
+				if err != nil || !fresh {
+					return err
+				}
+			}
 			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged" || response.Action == "cancel" && attentionRequiresReconcile(tx, response.TaskID)) {
 				if err := beforeResolve(ctx, tx, response.TaskID); err != nil {
 					return err

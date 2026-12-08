@@ -18,6 +18,8 @@ const (
 	MailboxBaseBranchStale = "base_branch_stale"
 	// MailboxCIChecksFailed reports failed CI checks to the Lead.
 	MailboxCIChecksFailed = "ci_checks_failed"
+	// MailboxReviewOutcome carries a gated independent review verdict.
+	MailboxReviewOutcome = "review_outcome"
 	// MailboxHumanReply carries a natural-language human reply or steer to the
 	// Lead. Unlike the plain pending-mailbox kinds it carries the originating
 	// phase so the Lead can route the reply to the right worker turn.
@@ -26,13 +28,14 @@ const (
 
 // LeadReply is the typed payload of a MailboxHumanReply message. Phase records
 // the task phase the reply was submitted in, ResumePhase the phase the task
-// will resume when the Lead acts, and AttentionID the attention the reply
-// resolved (nil when the reply needed no attention).
+// would resume after human intervention, and AttentionID the linked blocker,
+// if any. Older entries can refer to a blocker resolved by the reply.
 type LeadReply struct {
 	Message     string `json:"message"`
 	Phase       string `json:"phase,omitempty"`
 	ResumePhase string `json:"resume_phase,omitempty"`
 	AttentionID *int64 `json:"attention_id,omitempty"`
+	Channel     string `json:"channel,omitempty"`
 }
 
 type ActorMessage struct {
@@ -110,13 +113,25 @@ func (tx *Tx) RoutePendingLeadReply(task *Task) (bool, error) {
 	return true, nil
 }
 
+// IsNoChangesConfirmation is the exact existing human closure vocabulary.
+func IsNoChangesConfirmation(text string) bool {
+	return text == "无需继续改动，结单" || text == "暂不修复"
+}
+
+func (tx *Tx) LatestLeadReply(taskID string) (LeadReply, error) {
+	return tx.latestLeadReply(taskID, " AND status IN ('pending','delivered')")
+}
+
 // LastDeliveredLeadReply returns the newest delivered MailboxHumanReply payload
 // for the task's Lead actor, or ErrNotFound when none has been delivered.
 func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
+	return tx.latestLeadReply(taskID, " AND status='delivered'")
+}
+
+func (tx *Tx) latestLeadReply(taskID, filter string) (LeadReply, error) {
 	var data string
 	err := tx.QueryRow(`SELECT payload_json FROM actor_mailbox
-		WHERE task_id=? AND to_actor_id=? AND kind=? AND status='delivered'
-		ORDER BY id DESC LIMIT 1`,
+		WHERE task_id=? AND to_actor_id=? AND kind=?`+filter+` ORDER BY id DESC LIMIT 1`,
 		taskID, LeadActorID(taskID), MailboxHumanReply).Scan(&data)
 	if err != nil {
 		return LeadReply{}, ifMissing(err)
@@ -126,6 +141,26 @@ func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
 		return LeadReply{}, err
 	}
 	return reply, nil
+}
+
+// LegacyLeadReplyForTurn is used for a turn whose live session predates
+// delivery correlation. It cannot reach a reply delivered in an older turn.
+func (tx *Tx) LegacyLeadReplyForTurn(taskID string, turnID int64) (LeadReply, error) {
+	var data string
+	err := tx.QueryRow(`SELECT m.payload_json FROM actor_mailbox m JOIN actor_turns t
+		ON t.task_id=m.task_id AND t.actor_id=m.to_actor_id
+		WHERE t.task_id=? AND t.id=? AND m.to_actor_id=? AND m.kind=? AND m.status='delivered'
+		AND m.delivered_at>=t.started_at AND m.delivered_at<=t.finished_at
+		ORDER BY m.id DESC LIMIT 1`, taskID, turnID, LeadActorID(taskID), MailboxHumanReply).Scan(&data)
+	if err == sql.ErrNoRows {
+		return LeadReply{}, nil
+	}
+	if err != nil {
+		return LeadReply{}, err
+	}
+	var reply LeadReply
+	err = json.Unmarshal([]byte(data), &reply)
+	return reply, err
 }
 
 func collectActorMessages(rows *sql.Rows) ([]ActorMessage, error) {

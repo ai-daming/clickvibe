@@ -90,7 +90,7 @@ func TestLeadOwnsMetadataHandoffAfterReviewWait(t *testing.T) {
 				})
 			case 3:
 				if !strings.Contains(req.Prompt, authorizeUpdate) || authorizationID == 0 ||
-					!strings.Contains(req.Prompt, fmt.Sprintf("Resolved task attention: %d.", authorizationID)) ||
+					!strings.Contains(req.Prompt, fmt.Sprintf("Task attention for this human reply: %d.", authorizationID)) ||
 					!strings.Contains(req.Prompt, fmt.Sprintf("Current GitHub PR title (read back): %q.", oldTitle)) {
 					return Result{}, fmt.Errorf("Lead did not receive the authorized change")
 				}

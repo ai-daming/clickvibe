@@ -135,7 +135,20 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, marker, comments[i+1:], task.PendingEffect), nil
+		receipts, err := p.Store.AttentionCommentReceipts(ctx, attention.ID)
+		if err != nil {
+			return nil, err
+		}
+		remaining := comments[i+1:]
+		for j := 0; j < len(remaining); j++ {
+			if _, seen := receipts[remaining[j].ID]; seen {
+				continue
+			}
+			if response := firstResponse(attention, repo, bot, marker, remaining[j:j+1], task.PendingEffect); response != nil {
+				return response, nil
+			}
+		}
+		return nil, nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -371,10 +384,14 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if text == "" || strings.Contains(text, markerPrefix) {
 			continue
 		}
+		if attention.ResolvedByChannel == ChannelGitHubComment && attention.ResolvedAt != nil &&
+			!comment.CreatedAt.After(*attention.ResolvedAt) && attention.Response == text {
+			continue
+		}
 		action := commandFor(attention.Kind, text, pendingEffect)
 		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
-				Revision: attention.Revision, Action: action, Text: text}
+				Revision: attention.Revision, Action: action, Text: text, commentID: comment.ID}
 		}
 	}
 	return nil

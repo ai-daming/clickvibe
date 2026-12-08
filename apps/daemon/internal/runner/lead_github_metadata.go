@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -64,6 +65,10 @@ func validateLeadGitHubAuthorization(attention store.Attention, task store.Task,
 // store.ErrLeadEditConflict and journal nothing. This function performs no
 // remote I/O: execution happens in the ordinary delivery path.
 func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits) error {
+	return checkLeadGitHubEdits(tx, task, edits, 0, true)
+}
+
+func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits, turnID int64, persist bool) error {
 	if edits == nil {
 		return nil
 	}
@@ -91,8 +96,24 @@ func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdit
 	if err != nil {
 		return err
 	}
-	if err := validateLeadGitHubAuthorization(attention, task, edits.AttentionID); err != nil {
+	if attention.Status == "open" && turnID != 0 {
+		reply, err := consumedMetadataReply(tx, task.ID, turnID)
+		if err != nil {
+			return err
+		}
+		if attention.ID != edits.AttentionID || !matchesLeadReplyAttention(attention, task, reply) {
+			return fmt.Errorf("%w: the cited Attention does not match the human reply consumed by this turn", errInvalidLeadGitHubEdits)
+		}
+		if persist {
+			if err := tx.ResolveLeadDecisionAttention(attention, reply.Channel, reply.Message); err != nil {
+				return err
+			}
+		}
+	} else if err := validateLeadGitHubAuthorization(attention, task, edits.AttentionID); err != nil {
 		return err
+	}
+	if !persist {
+		return nil
 	}
 	// The candidate is bound at execution time inside afterPush, never from
 	// a prior ReviewedSHA: only the exact proven candidate head authorizes a
@@ -114,4 +135,28 @@ func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdit
 		})
 	}
 	return tx.PutLeadGitHubEdits(plan)
+}
+
+// A linked reply supplies the same scoped evidence as the v14 resolved
+// reply. The blocker itself has no authority to grant writes.
+func matchesLeadReplyAttention(attention store.Attention, task store.Task, reply store.LeadReply) bool {
+	return reply.AttentionID != nil && attention.ID == *reply.AttentionID &&
+		(attention.Kind == hitl.KindNeedsInput || attention.Kind == hitl.KindReadyToMerge) &&
+		reply.Phase == attention.Kind && reply.Message != "" && reply.Message == task.ReplyText &&
+		(reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment)
+}
+
+func consumedMetadataReply(tx *store.Tx, taskID string, turnID int64) (store.LeadReply, error) {
+	inputs, err := tx.LeadTurnInputs(taskID, turnID)
+	if err != nil {
+		return store.LeadReply{}, err
+	}
+	for i := len(inputs) - 1; i >= 0; i-- {
+		if inputs[i].Kind == store.MailboxHumanReply {
+			var reply store.LeadReply
+			err := json.Unmarshal(inputs[i].Payload, &reply)
+			return reply, err
+		}
+	}
+	return store.LeadReply{}, nil
 }

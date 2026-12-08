@@ -140,7 +140,7 @@ func (old reviewerExecution) committedCIHandoff(ctx context.Context, db *store.S
 		return false, err
 	}
 	if attention.Status == "open" {
-		return old.task.State == store.NeedsInput && old.task.ResumeState == store.Running, nil
+		return retainedCIHandoff(ctx, db, old.task, attention)
 	}
 	if !resolvedCIAttention(attention) {
 		return false, nil
@@ -199,7 +199,8 @@ func (old reviewerExecution) legacyCIHandoff(ctx context.Context, db *store.Stor
 	}
 	switch attention.Status {
 	case "open":
-		return task.State == store.NeedsInput && task.ResumeState == store.Running, attention, nil
+		matched, err := retainedCIHandoff(ctx, db, task, attention)
+		return matched, attention, err
 	case "resolved":
 		if !resolvedCIAttention(attention) {
 			return false, store.Attention{}, nil
@@ -208,6 +209,41 @@ func (old reviewerExecution) legacyCIHandoff(ctx context.Context, db *store.Stor
 			(task.State == store.Running || task.State == store.Queued && task.ResumeState == store.Running)), attention, nil
 	}
 	return false, store.Attention{}, nil
+}
+
+// A dialogue reply can admit the original CI handoff while its blocker
+// remains open. Require the exact live row and its durable HITL reply.
+func retainedCIHandoff(ctx context.Context, db *store.Store, task store.Task, attention store.Attention) (bool, error) {
+	if task.State == store.NeedsInput {
+		return task.ResumeState == store.Running, nil
+	}
+	if task.State != store.Running && (task.State != store.Queued || task.ResumeState != store.Running) {
+		return false, nil
+	}
+	var matched bool
+	err := db.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil || current.Revision != task.Revision {
+			return err
+		}
+		open, err := tx.OpenAttention(task.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil || open.ID != attention.ID {
+			return err
+		}
+		reply, err := tx.LatestLeadReply(task.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		matched = matchesLeadReplyAttention(open, current, reply)
+		return nil
+	})
+	return matched, err
 }
 
 func resolvedCIAttention(attention store.Attention) bool {
@@ -431,8 +467,16 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 				return err
 			}
 		}
-		if err != nil || !resolvedCIAttention(attention) || current.ReplyText == "" || attention.Response != current.ReplyText {
+		if err != nil {
 			return err
+		}
+		if attention.Status == "open" {
+			matched, err := retainedCIHandoff(ctx, e.Store, current, attention)
+			if err != nil || !matched {
+				return err
+			}
+		} else if !resolvedCIAttention(attention) || current.ReplyText == "" || attention.Response != current.ReplyText {
+			return nil
 		}
 	}
 	return e.Run(ctx, current)

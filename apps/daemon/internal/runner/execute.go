@@ -205,7 +205,14 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 		return err
 	}
 	if task.PendingEffect != "" {
-		return e.recoverEffect(ctx, task, repo)
+		err := e.recoverEffect(ctx, task, repo)
+		if err != nil || task.PendingEffect != "" {
+			return err
+		}
+		return e.reconcileLeadAction(ctx, task, true)
+	}
+	if err := e.reconcileLeadAction(ctx, task, false); err != nil {
+		return err
 	}
 	switch task.State {
 	case store.Running:

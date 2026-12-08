@@ -66,13 +66,14 @@ func (e *Engine) StopEffects() <-chan struct{} {
 	return e.Detached.effects.seal()
 }
 
-func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head, latest string) error {
+func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head, latest string,
+	decision store.LeadDecision) error {
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
 		return err
 	}
 	defer leave()
-	if err := e.update(ctx, task, func(t *store.Task) {
+	if err := e.claimLeadDecision(ctx, task, decision, func(t *store.Task) {
 		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
 		t.PendingEffect = "push:" + head
 		t.ReviewedBaseSHA = latest
