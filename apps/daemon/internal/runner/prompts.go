@@ -99,6 +99,8 @@ spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or c
 an existing worker, or use abort to stop a turn and close to discard its worktree.
 Use status, list and logs to inspect evidence as needed. If work remains active after
 your decisions, end the turn so the daemon can wake you on the next event.
+New human input supersedes earlier queued Worker assignments. Check Worker status
+and issue a fresh send or spawn from the current context if that work should continue.
 
 Check worker evidence against the assignment: reported results, verification limits,
 changed files, and commit. Review any reported out_of_scope_files before integrating.

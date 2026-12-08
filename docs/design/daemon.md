@@ -242,6 +242,7 @@ stateDiagram-v2
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
 | `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
+| `lead_public_replies` | `turn_id (PK)`, `task_id`, `status`, `text`, `accepted_at` | 与 Lead 决策同事务接受的公开答复，独立于 SSE 保留窗口 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
 
 ---
@@ -364,6 +365,12 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先遮蔽凭据（包括显式私钥赋值和 PEM 私钥块），再折叠为单行，最长 120 个 Unicode 码点（含省略号）。Attention 和执行上下文保留原始答复。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 - 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
+
+#### Lead 决策与公开答复
+
+自然语言回复按任务进入 Lead 邮箱。提交决策时，同一事务记录本轮消费边界、决策、已脱敏的用户答复及接受时间，并发布 `task.lead_reply`。后续动作通过具有相同 task、turn 和 decision ID 的 `task.lead_action` 报告进度。普通答疑保留既有 Attention 和审批版本。显式审批、取消、恢复继续走原授权校验。
+
+任务详情从持久化的公开答复投影读取该任务最近 250 条，按时间顺序返回。终态任务也可以读回。SSE 保持原有窗口和消息形状。迁移只回填仍存在且与决策匹配的旧公开事件，已淘汰且未持久化的答复无法恢复。
 
 #### Lead 协调已授权的 GitHub 更新
 
