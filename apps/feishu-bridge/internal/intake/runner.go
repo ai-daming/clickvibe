@@ -362,6 +362,18 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		req.phase = phaseSummary
 		req.checkRepo = true
 	}
+	// A snapshot failure keeps ordinary summary authorization pending for
+	// an exact requester repeat. Polling the same turn must not refetch.
+	if _, codex := s.opts.Agent.(*CodexAgent); codex && req.phase == phaseSummary {
+		phase, err := s.summaryFailureCardPhase(ctx, in, last.MessageID)
+		if err != nil {
+			s.deferFailure(in.ID)
+			return
+		}
+		if phase == summarySnapshotRetryPhase {
+			return
+		}
+	}
 	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
 	if ctx.Err() != nil {
 		return
@@ -405,6 +417,33 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			}
 			s.recordAnalysisFailure(ctx, &in, last.MessageID,
 				fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase)
+			return
+		}
+		var snapshotErr *codexSnapshotFailure
+		if errors.As(aerr, &snapshotErr) {
+			guide := "请管理员检查仓库快照读取环境。"
+			if snapshotErr.proxyAuth {
+				guide = "请管理员检查代理认证。"
+			}
+			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide)
+			switch {
+			case pendingPreflight && noticeState != preflightNoticeProven:
+				s.noticeAndAdvance(ctx, &in, failure+"请先等待预检结果通知送达。", last.MessageID)
+			case req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "":
+				guide := "恢复后，请需求提出人原样重发刚才的建单指令。"
+				if scopeConfirmation(last.Text) {
+					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
+				}
+				s.recordAnalysisFailure(ctx, &in, last.MessageID, failure+guide, summarySnapshotRetryPhase)
+			case req.phase == phaseSummary:
+				guide := "恢复后，请重新核对建单范围，再由需求提出人确认。"
+				if pendingPreflight {
+					guide = "恢复后，请说明预检尚未覆盖的具体差异，重新核对范围并确认。"
+				}
+				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+guide)
+			default:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请重新发送需求。", last.MessageID)
+			}
 			return
 		}
 		if req.phase == phaseSummary && ctx.Err() == nil &&

@@ -4,11 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
-	_ "image/gif"
+	"image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
@@ -71,7 +72,10 @@ func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		var branchErr *branchPreparationError
 		if errors.As(err, &branchErr) {
-			return Result{}, &branchPreparationError{backend: "codex", branch: branchErr.branch, cause: codexSnapshotError(phase, branchErr.cause)}
+			if errors.Is(err, errInvalidBranch) || errors.Is(err, errMissingRemoteBranch) {
+				return Result{}, &branchPreparationError{backend: "codex", branch: branchErr.branch, cause: codexSnapshotError(phase, branchErr.cause)}
+			}
+			err = branchErr.cause
 		}
 		return Result{}, codexSnapshotError(phase, err)
 	}
@@ -135,26 +139,48 @@ func codexFailure(phase, cause string) error {
 	return fmt.Errorf("codex %s: %s", phase, cause)
 }
 
+type codexSnapshotFailure struct {
+	phase      string
+	cause      string
+	proxyAuth  bool
+	contextErr error
+}
+
+func (e *codexSnapshotFailure) Error() string {
+	return "codex " + e.phase + ": " + e.cause
+}
+
+func (e *codexSnapshotFailure) Unwrap() error { return e.contextErr }
+
 func codexSnapshotError(phase string, err error) error {
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("codex %s snapshot timed out: %w", phase, context.DeadlineExceeded)
-	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("codex %s snapshot canceled: %w", phase, context.Canceled)
+	case errors.Is(err, errInvalidBranch):
+		return codexFailure(phase, errInvalidBranch.Error())
+	case errors.Is(err, errMissingRemoteBranch):
+		return codexFailure(phase, errMissingRemoteBranch.Error())
 	}
-	// Only pass static categories through this boundary. The shared adapter
-	// also handles OS errors and may include host paths.
-	cause := err.Error()
+
+	failure := &codexSnapshotFailure{phase: phase, cause: "repository snapshot preparation failed"}
+	var stage *snapshotStageError
 	switch {
-	case strings.Contains(cause, "git fetch failed"):
-		return codexFailure(phase, "snapshot fetch failed; stale cache refused")
-	case strings.Contains(cause, "git archive") || strings.Contains(cause, "extract snapshot"):
-		return codexFailure(phase, "snapshot archive or extraction failed")
-	case strings.HasPrefix(cause, "branch ") || strings.HasPrefix(cause, "pi: branch "):
-		return codexFailure(phase, "target branch unavailable")
-	default:
-		return codexFailure(phase, "repository snapshot preparation failed")
+	case errors.Is(err, errProxyAuthentication):
+		failure.cause = "snapshot fetch failed; stale cache refused: " + errProxyAuthentication.Error()
+		failure.proxyAuth = true
+	case errors.As(err, &stage):
+		// The shared Git path already bounds and sanitizes subprocess output.
+		failure.cause = ghDiagnostic("snapshot " + stage.stage + ": " + stage.cause.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		failure.cause = "snapshot preparation: deadline exceeded"
+	case errors.Is(err, context.Canceled):
+		failure.cause = "snapshot preparation: canceled"
 	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		failure.contextErr = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		failure.contextErr = context.Canceled
+	}
+	return failure
 }
 
 type codexInput struct {
@@ -211,7 +237,8 @@ func (s *codexScope) attachments(req Request, attachmentDir string) (Request, []
 			if original.Kind == AttachmentKindImage {
 				cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 				if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
-					cfg.Width > 25_000 || cfg.Height > 25_000 || int64(cfg.Width)*int64(cfg.Height) > 25_000_000 {
+					cfg.Width > 25_000 || cfg.Height > 25_000 || int64(cfg.Width)*int64(cfg.Height) > codexImagePixels ||
+					!decodableCodexImage(data, cfg, format) {
 					skipped = append(skipped, original)
 					continue
 				}
@@ -236,6 +263,78 @@ func (s *codexScope) attachments(req Request, attachmentDir string) (Request, []
 		}
 	}
 	return req, skipped, images
+}
+
+const codexImagePixels = 25_000_000
+
+func decodableCodexImage(data []byte, cfg image.Config, format string) bool {
+	switch format {
+	case "png", "jpeg":
+		_, _, err := image.Decode(bytes.NewReader(data))
+		return err == nil
+	case "gif":
+		if !gifWithinDecodeBudget(data, cfg) {
+			return false
+		}
+		_, err := gif.DecodeAll(bytes.NewReader(data))
+		return err == nil
+	default:
+		return false
+	}
+}
+
+// Walk GIF blocks before DecodeAll allocates frames. Charge small frames for
+// palette and per-frame overhead so a small canvas cannot hide excessive work.
+func gifWithinDecodeBudget(data []byte, cfg image.Config) bool {
+	if len(data) < 13 {
+		return false
+	}
+	colorTableBytes := func(flags byte) int {
+		if flags&0x80 == 0 {
+			return 0
+		}
+		return 3 * (2 << (flags & 7))
+	}
+	pos := 13 + colorTableBytes(data[10])
+	budget := codexImagePixels
+	for pos < len(data) {
+		switch data[pos] {
+		case 0x3b: // Trailer.
+			return true
+		case 0x21: // Extension introducer and label.
+			pos += 2
+		case 0x2c: // Image descriptor and LZW minimum code size.
+			if len(data)-pos < 10 {
+				return false
+			}
+			desc := data[pos+1 : pos+10]
+			x := int(binary.LittleEndian.Uint16(desc[0:2]))
+			y := int(binary.LittleEndian.Uint16(desc[2:4]))
+			w := int(binary.LittleEndian.Uint16(desc[4:6]))
+			h := int(binary.LittleEndian.Uint16(desc[6:8]))
+			if w == 0 || h == 0 || x+w > cfg.Width || y+h > cfg.Height {
+				return false
+			}
+			budget -= max(w*h, 4096)
+			if budget < 0 {
+				return false
+			}
+			pos += 11 + colorTableBytes(desc[8])
+		default:
+			return false
+		}
+		for {
+			if pos >= len(data) {
+				return false
+			}
+			size := int(data[pos])
+			pos += 1 + size
+			if size == 0 {
+				break
+			}
+		}
+	}
+	return false
 }
 
 func readCodexAttachment(root *os.Root, path string, limit int64) ([]byte, error) {
@@ -428,7 +527,7 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		if versionCtx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("codex %s: CLI version probe timed out: %w", phase, context.DeadlineExceeded)
 		}
-		return nil, codexFailure(phase, "CLI version probe failed")
+		return nil, codexFailure(phase, codexExitCause("CLI version probe failed", versionErr))
 	}
 	if version.limitExceeded || strings.TrimSpace(version.String()) != codexVersion {
 		return nil, codexFailure(phase, "unsupported CLI version for the read-only policy")
@@ -510,7 +609,7 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		case err := <-exited:
 			exited = nil
 			if err != nil {
-				cause = "CLI exited unsuccessfully"
+				cause = codexExitCause("CLI exited unsuccessfully", err)
 			}
 		case <-ctx.Done():
 			return nil, contextFailure()
@@ -522,6 +621,14 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		return nil, codexFailure(phase, cause)
 	}
 	return out, nil
+}
+
+func codexExitCause(cause string, err error) string {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		return fmt.Sprintf("%s (exit status %d)", cause, exit.ExitCode())
+	}
+	return cause
 }
 
 func codexCommand(ctx context.Context, bin, cwd string, env []string, args ...string) *exec.Cmd {

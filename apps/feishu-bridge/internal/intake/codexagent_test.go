@@ -1,11 +1,14 @@
 package intake
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/gif"
 	"image/png"
 	"io"
 	"net/http"
@@ -19,6 +22,8 @@ import (
 	"testing"
 	"time"
 )
+
+const truncatedCodexPNG = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
 
 const codexSecretFixture = "PRIVATE-fixture-never-report"
 
@@ -147,6 +152,7 @@ func TestCodexCLIHelper(t *testing.T) {
 		var input []codexInput
 		if json.Unmarshal(turn["input"], &input) != nil || len(input) != 2 || input[1].Type != "localImage" ||
 			!strings.Contains(input[0].Text, "attachment:1") || !strings.Contains(input[0].Text, "missing-name") ||
+			!strings.Contains(input[0].Text, "- 截图：corrupt.png\n") ||
 			!strings.Contains(input[0].Text, "too-large-name") || strings.Contains(input[0].Text, dir) {
 			os.Exit(29)
 		}
@@ -259,12 +265,15 @@ func TestCodexClarificationScopeAndProgress(t *testing.T) {
 		return path
 	}
 	write(filepath.Join(dir, "private.txt"), codexSecretFixture)
-	imageFile := write(filepath.Join(attachmentDir, "screen.png"), "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	imageFile := filepath.Join(attachmentDir, "screen.png")
+	writeCodexTestPNG(t, imageFile)
+	corruptFile := write(filepath.Join(attachmentDir, "corrupt.png"), truncatedCodexPNG)
 	req := baseRequest()
 	req.checkRepo, req.phase = true, phaseDiscussion
 	req.Turns[0].Attachments = []AttachmentRef{
 		{Path: write(filepath.Join(attachmentDir, "selected.txt"), "selected-text"), Name: "selected"},
 		{Path: imageFile, Name: "screen", Kind: AttachmentKindImage},
+		{Path: corruptFile, Name: "corrupt.png", Kind: AttachmentKindImage},
 		{Path: filepath.Join(attachmentDir, "missing"), Name: "missing-name"},
 		{Path: filepath.Join(attachmentDir, "unused"), Name: "too-large-name", Size: maxAttachmentBytes + 1},
 	}
@@ -319,7 +328,7 @@ func TestCodexFailures(t *testing.T) {
 		{"start", "", "CLI failed to start", nil},
 		{"auth", "", "service API key unavailable", nil},
 		{"oversize", "", "model result exceeded limit", nil},
-		{"exit", "", "CLI exited unsuccessfully", nil},
+		{"exit", "", "CLI exited unsuccessfully (exit status 7)", nil},
 		{"hang", "", "context deadline exceeded", context.DeadlineExceeded},
 		{"cancel", "", "context canceled", context.Canceled},
 		{"mcp", "", "effective config violates", nil},
@@ -368,7 +377,7 @@ func TestCodexFailures(t *testing.T) {
 				}
 			} else if err == nil || !strings.HasPrefix(err.Error(), "codex clarification: ") ||
 				!strings.Contains(err.Error(), tc.cause) || strings.ContainsAny(err.Error(), "\r\n") ||
-				strings.Contains(err.Error(), codexSecretFixture) || len(err.Error()) > 180 ||
+				strings.Contains(err.Error(), codexSecretFixture) || strings.Contains(err.Error(), "unsafe second line") || len(err.Error()) > 180 ||
 				(tc.contextErr != nil && !errors.Is(err, tc.contextErr)) {
 				t.Fatalf("unexpected diagnostic: %v", err)
 			}
@@ -455,7 +464,7 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 		step := requests.Add(1)
 		switch step {
 		case 1:
-			if !strings.Contains(string(body), "data:image/png;base64,") {
+			if strings.Count(string(body), "data:image/png;base64,") != 1 {
 				t.Error("real Codex did not receive the selected screenshot as image input")
 			}
 		case 2:
@@ -496,24 +505,19 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 	textFile := filepath.Join(attachments, "selected.txt")
 	write(textFile, "REAL-ATTACHMENT-TEXT")
 	imageFile := filepath.Join(attachments, "screenshot.png")
-	img, err := os.Create(imageFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encodeErr := png.Encode(img, image.NewRGBA(image.Rect(0, 0, 32, 32)))
-	closeErr := img.Close()
-	if err := errors.Join(encodeErr, closeErr); err != nil {
-		t.Fatal(err)
-	}
+	writeCodexTestPNG(t, imageFile)
+	corruptFile := filepath.Join(attachments, "corrupt.png")
+	write(corruptFile, truncatedCodexPNG)
 	a := NewCodexAgent(PiOptions{Model: "gpt-5.4", Timeout: 25 * time.Second}, attachments)
 	a.bin = wrapper
 	got, err := a.invoke(context.Background(), "clarification", snap, nil, func(s *codexScope) []codexInput {
 		req := Request{Turns: []Turn{{Attachments: []AttachmentRef{
-			{Path: textFile}, {Path: imageFile, Kind: AttachmentKindImage}, {Path: outside},
+			{Path: textFile}, {Path: imageFile, Kind: AttachmentKindImage},
+			{Path: corruptFile, Name: "corrupt.png", Kind: AttachmentKindImage}, {Path: outside},
 		}}}}
 		_, skipped, images := s.attachments(req, attachments)
-		if len(skipped) != 1 || skipped[0].Path != outside {
-			t.Error("outside attachment was selected")
+		if len(images) != 1 || len(skipped) != 2 || skipped[0].Name != "corrupt.png" || skipped[1].Path != outside {
+			t.Errorf("want one valid image and corrupt and outside files skipped, got images=%d skipped=%d", len(images), len(skipped))
 		}
 		return append([]codexInput{{Type: "text", Text: "Scope verification"}}, images...)
 	})
@@ -522,6 +526,70 @@ func TestCodexRealCLIReadPolicy(t *testing.T) {
 	}
 	if exists(marker) {
 		t.Fatal("untrusted project MCP executed")
+	}
+}
+
+func TestCodexGIFAttachmentDecodeBudget(t *testing.T) {
+	frame := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
+	encode := func(count int) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		animation := &gif.GIF{Image: make([]*image.Paletted, count), Delay: make([]int, count)}
+		for i := range animation.Image {
+			animation.Image[i] = frame
+		}
+		if err := gif.EncodeAll(&buf, animation); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	valid := encode(2)
+	overBudget := encode(25_000_000/4096 + 1)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"valid animation", valid, true},
+		{"truncated final frame", valid[:len(valid)-3], false},
+		{"cumulative decode budget", overBudget, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, format, err := image.DecodeConfig(bytes.NewReader(tc.data))
+			if err != nil || format != "gif" || cfg.Width != 1 || cfg.Height != 1 {
+				t.Fatalf("invalid fixture header: %v, %s, %v", cfg, format, err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "animated.gif")
+			if err := os.WriteFile(path, tc.data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			req := Request{Turns: []Turn{{Attachments: []AttachmentRef{
+				{Path: path, Name: "animated.gif", Kind: AttachmentKindImage},
+			}}}}
+			scope := codexScope{ctx: t.Context(), private: t.TempDir()}
+			selected, skipped, images := scope.attachments(req, dir)
+			if tc.want {
+				if len(selected.Turns[0].Attachments) != 1 || len(skipped) != 0 || len(images) != 1 {
+					t.Fatal("valid animation was not provided")
+				}
+			} else if len(selected.Turns[0].Attachments) != 0 || len(skipped) != 1 ||
+				skipped[0].Name != "animated.gif" || len(images) != 0 {
+				t.Fatal("corrupt or over-budget animation was not skipped")
+			}
+		})
+	}
+}
+
+func writeCodexTestPNG(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodeErr := png.Encode(f, image.NewRGBA(image.Rect(0, 0, 32, 32)))
+	if err := errors.Join(encodeErr, f.Close()); err != nil {
+		t.Fatal(err)
 	}
 }
 

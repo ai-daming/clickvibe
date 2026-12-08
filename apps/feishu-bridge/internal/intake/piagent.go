@@ -314,6 +314,21 @@ func (e *branchPreparationError) Error() string {
 
 func (e *branchPreparationError) Unwrap() error { return e.cause }
 
+var (
+	errInvalidBranch       = errors.New("invalid branch name")
+	errInvalidRefFormat    = fmt.Errorf("%w (ref-format)", errInvalidBranch)
+	errMissingRemoteBranch = errors.New("couldn't find remote ref")
+	errProxyAuthentication = errors.New("proxy authentication required (CONNECT response 407)")
+)
+
+type snapshotStageError struct {
+	stage string
+	cause error
+}
+
+func (e *snapshotStageError) Error() string { return "pi: " + e.stage + ": " + e.cause.Error() }
+func (e *snapshotStageError) Unwrap() error { return e.cause }
+
 const explicitBranchPrepareTimeout = 30 * time.Second
 
 func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir string, explicit bool) (snap string, cleanup func(), err error) {
@@ -357,13 +372,13 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 	}
 	if !exists(filepath.Join(bare, "HEAD")) {
 		if err := p.git(ctx, ghConfigDir, "init", "--bare", "--quiet", bare); err != nil {
-			return "", nil, fmt.Errorf("pi: git init failed: %w", err)
+			return "", nil, &snapshotStageError{"git init failed", err}
 		}
 		if err := p.git(ctx, ghConfigDir, "-C", bare, "config", "core.hooksPath", "/dev/null"); err != nil {
-			return "", nil, fmt.Errorf("pi: git config failed: %w", err)
+			return "", nil, &snapshotStageError{"git config failed", err}
 		}
 		if err := p.git(ctx, ghConfigDir, "-C", bare, "remote", "add", "origin", p.githubRepo(repo)); err != nil {
-			return "", nil, fmt.Errorf("pi: git remote failed: %w", err)
+			return "", nil, &snapshotStageError{"git remote failed", err}
 		}
 	}
 
@@ -381,7 +396,7 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 		ref := "+refs/heads/" + branch + ":refs/heads/" + branch
 		ferr := p.fetch(ctx, ghConfigDir, bare, ref)
 		if ferr != nil {
-			return "", nil, fmt.Errorf("pi: git fetch failed; refusing stale cache: %w", ferr)
+			return "", nil, &snapshotStageError{"git fetch failed; refusing stale cache", ferr}
 		}
 		p.fetchMu.Lock()
 		p.lastFetch[key] = time.Now()
@@ -426,15 +441,15 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 	extractErr := <-exErr
 	if ectx.Err() != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("pi: git archive: %w", ectx.Err())
+		return "", nil, &snapshotStageError{"git archive", ectx.Err()}
 	}
 	if runErr != nil && (extractErr == nil || errors.Is(extractErr, io.ErrUnexpectedEOF)) {
 		cleanup()
-		return "", nil, fmt.Errorf("pi: git archive failed: %s", gitCommandCause(stderr, runErr))
+		return "", nil, &snapshotStageError{"git archive failed", errors.New(gitCommandCause(stderr, runErr))}
 	}
 	if extractErr != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("pi: extract snapshot: %s", ghDiagnostic(extractErr.Error()))
+		return "", nil, &snapshotStageError{"extract snapshot", errors.New(ghDiagnostic(extractErr.Error()))}
 	}
 	return snap, cleanup, nil
 }
@@ -474,18 +489,26 @@ func validateBranch(ctx context.Context, branch string) error {
 		strings.Contains(branch, "@{") ||
 		branch == "@" ||
 		strings.HasPrefix(strings.ToLower(branch), "refs/") {
-		return errors.New("invalid branch name")
+		return errInvalidBranch
 	}
 	gitCtx, cancel := context.WithTimeout(ctx, refFormatTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(gitCtx, "git", "check-ref-format", "--branch", branch)
-	cmd.Env = gitEnv("")
+	cmd.Env = append(gitEnv(""), "LC_ALL=C")
+	stderr := limitedBuffer{limit: 16 << 10}
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if gitCtx.Err() != nil {
 			return fmt.Errorf("branch validation timed out: %w", gitCtx.Err())
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
+			// Preserve Pi's diagnostic, while giving callers a branch
+			// classification only for Git's own rejection of this ref.
+			if exit.ExitCode() == 128 && !stderr.limitExceeded &&
+				strings.TrimSpace(stderr.String()) == "fatal: '"+branch+"' is not a valid branch name" {
+				return errInvalidRefFormat
+			}
 			return errors.New("invalid branch name (ref-format)")
 		}
 		return fmt.Errorf("git check-ref-format: %s", ghDiagnostic(err.Error()))
@@ -507,7 +530,7 @@ func gitAuthArgs() []string {
 func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) error {
 	gitCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	stderr, err := runIntakeGit(gitCtx, ghConfigDir, args...)
+	stderr, err := runIntakeGit(gitCtx, gitEnv(ghConfigDir), args...)
 	if ctxErr := gitCtx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -523,10 +546,12 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
 	defer cancel()
 	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
+	// Failure classification matches Git's C-locale diagnostics.
+	env := append(gitEnv(ghConfigDir), "LC_ALL=C")
 	backoff := [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 	var lastDiagnostic string
 	for attempt := 0; ; attempt++ {
-		stderr, err := runIntakeGit(ctx, ghConfigDir, args...)
+		stderr, err := runIntakeGit(ctx, env, args...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
 				return fmt.Errorf("%w: %s", ctxErr, detail)
@@ -540,7 +565,7 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 			return nil
 		}
 		if attempt == len(backoff) || !transientGitFetchFailure(stderr, err) {
-			return errors.New(gitCommandCause(stderr, err))
+			return classifyGitFetchFailure(stderr, err, ref)
 		}
 		lastDiagnostic = gitStderrDiagnostic(stderr, false)
 		timer := time.NewTimer(backoff[attempt])
@@ -557,10 +582,35 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 }
 
 var (
+	gitProxyAuth        = regexp.MustCompile(`(?m)^fatal: unable to access .*?: CONNECT tunnel failed, response 407\r?$`)
 	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$)|fatal: unable to access .*?: CONNECT tunnel failed, response 50[234]\r?$)`)
 	gitTransientNetwork = regexp.MustCompile(`(?mi)^fatal: unable to access .*?: (?:connection reset by peer|recv failure: connection reset by peer|temporary failure in name resolution|(?:operation|connection) timed out\b[^\r\n]*)$`)
 	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b|CONNECT tunnel failed, response (?:401|403|404|407)\b`)
 )
+
+type gitFetchFailure struct {
+	diagnostic string
+	reason     error
+}
+
+func (e *gitFetchFailure) Error() string { return e.diagnostic }
+func (e *gitFetchFailure) Unwrap() error { return e.reason }
+
+func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) error {
+	failure := &gitFetchFailure{diagnostic: gitCommandCause(stderr, err)}
+	var exit *exec.ExitError
+	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() != 128 {
+		return failure
+	}
+	ref, _, _ := strings.Cut(strings.TrimPrefix(refspec, "+"), ":")
+	switch {
+	case strings.TrimSpace(stderr.String()) == "fatal: couldn't find remote ref "+ref:
+		failure.reason = errMissingRemoteBranch
+	case gitProxyAuth.MatchString(stderr.String()):
+		failure.reason = errProxyAuthentication
+	}
+	return failure
+}
 
 func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
 	var exit *exec.ExitError
@@ -572,9 +622,9 @@ func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
 		(gitTransientHTTP.MatchString(detail) || gitTransientNetwork.MatchString(detail))
 }
 
-func runIntakeGit(ctx context.Context, ghConfigDir string, args ...string) (limitedBuffer, error) {
+func runIntakeGit(ctx context.Context, env []string, args ...string) (limitedBuffer, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = gitEnv(ghConfigDir)
+	cmd.Env = env
 	cmd.WaitDelay = piWaitDelay
 	stderr := limitedBuffer{limit: 16 << 10}
 	cmd.Stderr = &stderr

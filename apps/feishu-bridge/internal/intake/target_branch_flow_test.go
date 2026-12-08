@@ -330,3 +330,91 @@ func TestTargetBranchSurvivesDuplicateDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexSnapshotFailureNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, phase, branchCause string
+		proxy, summary                   bool
+	}{
+		{name: "proxy clarification", branch: "v2", phase: "需求澄清", proxy: true},
+		{name: "proxy authorized summary", branch: "v2", phase: "建单摘要", proxy: true, summary: true},
+		{name: "missing branch", branch: "release/missing", branchCause: "couldn't find remote ref"},
+		{name: "invalid branch", branch: "release/.invalid", branchCause: "invalid branch name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			agent, dir := newFakeCodex(t, "summary", "")
+			codexTestRepo(t, agent, dir)
+			submitBranchTestTurn(t, e, "m1", "/base-branch "+tc.branch+"\n修复登录跳转", attRequester, "text")
+			through := "m1"
+			if tc.summary {
+				e.ag.results = []Result{branchTestScope()}
+				e.svc.processIntake(t.Context(), e.intake)
+				deliverBranchTestScope(t, e, "m1", tc.branch)
+				through = "m2"
+				submitBranchTestTurn(t, e, through, confirmIssueText, attRequester, "text")
+			}
+			if tc.proxy {
+				git, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fetches := filepath.Join(dir, "fetches")
+				script := "#!/bin/sh\nif [ \"$7\" = fetch ]; then echo attempt >> " + shellQuoteCodex(fetches) +
+					"\nprintf '%s\\n' 'fatal: unable to access https://user:secret-branch-fixture@example.test/repo: CONNECT tunnel failed, response 407' 'Authorization: Bearer secret-branch-fixture' >&2\nexit 128\nfi\nexec " + shellQuoteCodex(git) + " \"$@\"\n"
+				if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				defer func() {
+					got, err := os.ReadFile(fetches)
+					if err != nil || string(got) != "attempt\n" {
+						t.Errorf("proxy authentication fetch attempts = %q, %v", got, err)
+					}
+				}()
+			}
+			e.svc.opts.Agent = agent
+			e.svc.processIntake(t.Context(), e.intake)
+			if !tc.proxy {
+				assertBlockedBranchNotice(t, e, through, tc.branchCause)
+				return
+			}
+			replyKey := "notice:intake:" + e.intake.ID + ":reply:" + through
+			key := replyKey
+			if tc.summary {
+				key = intakeAnalysisFailureKey(e.intake.ID, through)
+			}
+			item, err := e.db.OutboxItem(t.Context(), key)
+			if err != nil {
+				branchItem, _ := e.db.OutboxItem(t.Context(), replyKey)
+				t.Fatalf("missing infrastructure notice: %v, branch reply: %s", err, branchItem.Payload)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(payload.Text, tc.phase) || !strings.Contains(payload.Text, "407") ||
+				!strings.Contains(payload.Text, "检查代理认证") || !strings.Contains(payload.Text, "恢复后") ||
+				strings.Contains(payload.Text, targetBranchCorrection) || strings.Contains(payload.Text, "/base-branch") ||
+				strings.Contains(payload.Text, "secret-branch-fixture") || strings.Contains(payload.Text, "example.test") ||
+				strings.ContainsAny(payload.Text, "\r\n") || utf8.RuneCountInString(payload.Text) > 350 {
+				t.Fatalf("unexpected infrastructure notice: %q", payload.Text)
+			}
+			e.svc.processIntake(t.Context(), e.intake)
+			if e.gh.attempts != 0 {
+				t.Fatalf("snapshot failure dispatched create %d times", e.gh.attempts)
+			}
+			if tc.summary {
+				submitBranchTestTurn(t, e, "m3", confirmIssueText, attRequester, "text")
+				e.ag.results = append(e.ag.results, completeResult("m3"))
+				e.svc.opts.Agent = e.ag
+				e.svc.processIntake(t.Context(), e.intake)
+				if len(e.ag.calls) != 2 || e.ag.calls[1].phase != phaseSummary ||
+					e.ag.calls[1].authority.messageID != "m3" || e.gh.attempts != 1 {
+					t.Fatalf("repeat did not resume authorized summary: analysis calls=%d create attempts=%d", len(e.ag.calls), e.gh.attempts)
+				}
+			}
+		})
+	}
+}

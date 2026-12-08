@@ -16,6 +16,7 @@ import (
 
 const (
 	summaryTimeoutPhase         = "intake-summary-timeout"
+	summarySnapshotRetryPhase   = "intake-summary-snapshot-retry"
 	summaryFailureIntent        = "intake-summary-failure"
 	summaryFailurePrefix        = "summary-failure:"
 	documentedScopeConfirmation = "按刚才说的范围建 issue"
@@ -84,8 +85,9 @@ func (s *Service) deliverSummaryFailure(ctx context.Context, in *store.Intake, t
 	s.clearFailure(in.ID)
 }
 
-// A retry only carries forward a pre-write timeout of the preceding exact
-// decision. All the pending user messages must be copies of that decision.
+// A retry only carries forward the preceding exact decision after a
+// recorded pre-write timeout or snapshot failure. All pending user messages
+// must be copies of that decision.
 // The initial direct request may have files. A repeat cannot introduce any.
 func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, req Request, rows, batch []store.Message) bool {
 	if req.PendingPreflight || in.DuplicateIssueKey != "" || len(batch) < 2 {
@@ -123,20 +125,30 @@ func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, re
 			return false
 		}
 	}
-	previous := batch[len(batch)-2].MessageID
-	item, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, previous))
+	phase, _ := s.summaryFailureCardPhase(ctx, in, batch[len(batch)-2].MessageID)
+	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase
+}
+
+func (s *Service) summaryFailureCardPhase(ctx context.Context, in store.Intake, through string) (string, error) {
+	item, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, through))
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
 	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
-			slog.Warn("could not read summary timeout outcome", "intake", in.ID,
+		if ctx.Err() == nil {
+			slog.Warn("could not read summary retry outcome", "intake", in.ID,
 				"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
 		}
-		return false
+		return "", err
 	}
 	var payload store.OutboundPayload
-	return item.Bot == in.Bot && item.ChatID == in.ChatID &&
+	if item.Bot == in.Bot && item.ChatID == in.ChatID &&
 		json.Unmarshal(item.Payload, &payload) == nil && payload.ReplyTo == in.RootMessageID &&
-		payload.IntakeCard != nil && payload.IntakeCard.Anchor == intakeCardKey(in.ID, previous) &&
-		payload.IntakeCard.Finished && payload.IntakeCard.Phase == summaryTimeoutPhase
+		payload.IntakeCard != nil && payload.IntakeCard.Anchor == intakeCardKey(in.ID, through) &&
+		payload.IntakeCard.Finished {
+		return payload.IntakeCard.Phase, nil
+	}
+	return "", nil
 }
 
 // Discussion has its own wire format so draft and duplicate fields are
