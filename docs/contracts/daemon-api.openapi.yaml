@@ -539,7 +539,7 @@ paths:
                 properties:
                   tasks:
                     type: array
-                    items: { $ref: '#/components/schemas/Task' }
+                    items: { $ref: '#/components/schemas/TaskSnapshot' }
                   stream_cursor:
                     type: string
                     description: 非负 int64 十进制字符串
@@ -1225,12 +1225,23 @@ components:
         pending_effect: { type: string }
         review_report: { type: string }
 
-    TaskUpdatedEvent:
+    TaskSnapshot:
       allOf:
         - $ref: '#/components/schemas/Task'
         - type: object
+          required: [default_base_branch]
+          properties:
+            default_base_branch:
+              type: string
+              description: 读取时生效的仓库默认目标分支，与仓库配置接口的 config.base_branch 一致。仓库已移除或配置无法读取时为空字符串。
+
+    TaskUpdatedEvent:
+      allOf:
+        - $ref: '#/components/schemas/TaskSnapshot'
+        - type: object
           description: |
-            事件按持久化时的内容重放。历史事件可能缺少部分或全部目标分支字段，重放时保留当时的字段。
+            发送及重放任务事件时，default_base_branch 使用当前仓库配置。游标及其余字段沿用持久化事件。
+            历史事件可能缺少部分或全部任务目标分支字段。
             human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。
             SSE 的 steering 省略已通过合并队列回复提交的返工原文。
           properties:
@@ -1248,7 +1259,7 @@ components:
 
     TaskDetail:
       allOf:
-        - $ref: '#/components/schemas/Task'
+        - $ref: '#/components/schemas/TaskSnapshot'
         - type: object
           required: [runs, run_tree, attention]
           properties:
