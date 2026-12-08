@@ -59,6 +59,7 @@ func newPromotionEnv(t *testing.T) *promotionEnv {
 		Debounce:           time.Millisecond,
 		Agent:              ag,
 		GitHub:             gh,
+		DefaultBranch:      fixtureDefaultBranch,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, nil
 		},

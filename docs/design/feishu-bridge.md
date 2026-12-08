@@ -100,7 +100,6 @@ apps/feishu-bridge/
       "bot": "main-bot",
       "chat_id": "oc_mr1b_group_id",
       "repo": "1b-coach/mr-1b",
-      "base_branch": "main",
       "gh_config_dir": "/etc/clickvibe/gh-1b",
       "notify_mode": "compact",
       "allow_intake": true,
@@ -110,7 +109,6 @@ apps/feishu-bridge/
       "bot": "main-bot",
       "chat_id": "oc_clickvibe_group_id",
       "repo": "ai-daming/clickvibe",
-      "base_branch": "v2",
       "gh_config_dir": "/etc/clickvibe/gh-default",
       "notify_mode": "compact",
       "allow_intake": true,
@@ -146,6 +144,8 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 - 所有发送走 `outbox` 表按语义幂等键（如 `notify:<issue_key>:<state>:<attention_id>`）去重；
 - 收到 Daemon SSE `resync` 时，拉取 `GET /api/v1/tasks` 快照并比对 `thread_bindings.last_notified_state`，**只对状态发生新跃迁的任务补发通知**，严禁重连时重刷历史旧任务。
 - 每个绑定话题的根消息由 Bot 维护一枚状态表情：执行中为 `StatusInFlight`，等待人工输入（`needs_input` / `ready_to_merge`）为 `OneSecond`（等待），异常核对为 `ERROR`，已合并为 `DONE`，取消则移除 Bot 自有表情；`emoji_type` 取值以[官方表情列表](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)为准。表情期望值仅本地落库，由独立的动态 reaction 投递循环幂等送达，与文本/进度卡的 `outbox` 发送互不阻塞；需求路由确认所用的静态 `OK` 表情不受影响。
+
+任务通知直接从任务对象的 `default_base_branch` 判断是否突出显示目标分支。已绑定任务使用 `effective_base_branch`，未绑定任务使用 Issue 中声明的 `base_branch` 并保留待验证标记。任一分支缺失或无效时省略提示。渲染使用已有任务数据。
 
 ---
 
@@ -195,6 +195,7 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 
 ### 6.4 阶段 2：授权后只读总结
 
+- Intake 需要核对仓库或生成建单摘要时，向仓库所属 Daemon 读取生效配置（含运行时覆盖）。同一轮使用该默认分支准备快照，并仅在目标分支与它不同时写入 `Base Branch:`。读取失败或默认分支无效时停止本轮，先恢复 Daemon 仓库配置再继续。
 - 获得有效授权后，才将已确认的业务范围、对话、可读附件及核实过的事实整理成 Issue 草稿。Intake 模型仅使用只读工具查看提供的素材。需要核对仓库时，使用目标基线分支的临时只读快照，按 `fetch_min_interval_seconds` 节流更新仓库缓存，调用结束后清理快照。按 `timeout_seconds` 限制执行时间。
 - 草稿按 [产品 Issue 契约](../issue-contract.md) 的最小业务要求提炼背景与证据、目标与非目标、可验证的验收标准、直接依赖。准确转述截图和文件中与需求有关的界面、文案、报错或标注，便于下游在 GitHub 中理解。未读到的附件内容和未核实的事实按未知处理。
 - 只有妨碍形成合格业务草稿的问题才需要返回话题追问。超时、格式错误或草稿不完整时，会话保持 `collecting`，保留对话和附件，提示当前阶段及限长、脱敏的原因。普通建单在摘要超时后，原提出人可发送一条与上次完全相同的新授权消息以重新生成摘要。摘要结果格式错误或校验失败后，原批次停止分析。原提出人可补充信息，等新的范围回复送达后再确认。预检待定时，补充内容须说明预检尚未覆盖的具体差异。补充需求或加入附件后，须按当前范围重新确认。取得合格草稿后才进入建单。

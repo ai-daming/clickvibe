@@ -109,7 +109,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 	switch {
 	case isStartTransition(binding.LastNotifiedState, task.State):
 		if route.NotifyMode != config.NotifyQuiet {
-			item = s.startOutbox(route, binding, task)
+			item = s.startOutbox(binding, task)
 		} else {
 			empty = true
 		}
@@ -165,9 +165,9 @@ func (s *Service) recordAttentionNotification(ctx context.Context, binding *stor
 }
 
 // startOutbox is the short start message with the issue link.
-func (s *Service) startOutbox(route config.Route, binding *store.Binding, task daemonclient.Task) store.Outbox {
+func (s *Service) startOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
 	body := fmt.Sprintf("🚀 已开始处理 #%d：%s", task.IssueNumber, oneLine(task.Title, 120))
-	if branch := s.taskBranchHighlight(route, task); branch != "" {
+	if branch := s.taskBranchHighlight(task); branch != "" {
 		body += "\n" + branch
 	}
 	return s.notification(binding, task, notifyKey(task.IssueKey, "start", ""),
@@ -255,7 +255,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		target := s.protectedApprovalTarget(attention)
 		var highlight string
 		if scoped {
-			highlight = s.taskBranchHighlight(route, detail.Task)
+			highlight = s.taskBranchHighlight(detail.Task)
 		}
 		var branchLine string
 		switch {
