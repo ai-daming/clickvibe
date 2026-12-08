@@ -109,7 +109,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 	switch {
 	case isStartTransition(binding.LastNotifiedState, task.State):
 		if route.NotifyMode != config.NotifyQuiet {
-			item = s.startOutbox(binding, task)
+			item = s.startOutbox(route, binding, task)
 		} else {
 			empty = true
 		}
@@ -165,8 +165,11 @@ func (s *Service) recordAttentionNotification(ctx context.Context, binding *stor
 }
 
 // startOutbox is the short start message with the issue link.
-func (s *Service) startOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
+func (s *Service) startOutbox(route config.Route, binding *store.Binding, task daemonclient.Task) store.Outbox {
 	body := fmt.Sprintf("🚀 已开始处理 #%d：%s", task.IssueNumber, oneLine(task.Title, 120))
+	if branch := s.taskBranchHighlight(route, task); branch != "" {
+		body += "\n" + branch
+	}
 	return s.notification(binding, task, notifyKey(task.IssueKey, "start", ""),
 		composeOutbound(body, issueURL(task), nil))
 }
@@ -249,12 +252,36 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	case kindReadyToMerge:
 		prefix = mergeReadyHeader
+		target := s.protectedApprovalTarget(attention)
+		var highlight string
+		if scoped {
+			highlight = s.taskBranchHighlight(route, detail.Task)
+		}
+		var branchLine string
+		switch {
+		case target != "":
+			label := "⚠️ 受保护分支"
+			if highlight != "" && target == s.recoveryDiagnostic(string(detail.EffectiveBaseBranch), branchDisplayBudget) {
+				label += "（非默认目标）"
+			}
+			branchLine = label + "：`" + protectedPathEscapes.Replace(target) + "`"
+		case highlight != "":
+			label, branch, _ := strings.Cut(highlight, "：")
+			branchLine = label + "：`" + protectedPathEscapes.Replace(branch) + "`"
+		}
+		if branchLine != "" {
+			prefix = mergeReadyIntro + "\n" + branchLine + "\n" + mergeReadySummary
+		}
 		// Reuse the scoped, valid approver mention audience: the approval
 		// prefix rides only with at least one valid configured approver,
 		// while the shared rework sentence stays on every route.
 		instructions = mergeReadyRework
 		if len(mentions) > 0 {
-			instructions = mergeReadyApprovalPrefix + instructions
+			approval := mergeReadyApprovalPrefix
+			if target != "" {
+				approval = "仅项目管理员/合并审批人可单独回复「批准」或 /approve，批准将改动合入上述受保护分支；"
+			}
+			instructions = approval + instructions
 		}
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 		line, _, _ := strings.Cut(attention.PromptText, "\n")
@@ -423,7 +450,9 @@ func reconcileStageNote(pendingEffect string) string {
 }
 
 const (
-	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要："
+	mergeReadyIntro   = "✅ 任务已完成，等待合并审批。"
+	mergeReadySummary = "改动摘要："
+	mergeReadyHeader  = mergeReadyIntro + "\n" + mergeReadySummary
 	// mergeReadyRework is the shared, always-available rework sentence for
 	// every route; mergeReadyApprovalPrefix is prepended only when the
 	// scoped route carries at least one valid configured approver (the
