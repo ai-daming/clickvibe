@@ -265,3 +265,166 @@ exec "${0%/*}/real-git" "$@"
 		}
 	})
 }
+
+func TestPrepareFetchRetryReproduction(t *testing.T) {
+	requireGit(t)
+	bare := initOrigin(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$7" = fetch ]; then
+	log="${0%/*}/attempts"
+	if [ ! -e "$log" ]; then
+		printf 'fetch\n' >> "$log"
+		printf "%s\n" "fatal: unable to access 'https://example.test/acme/app': The requested URL returned error: 503" >&2
+		exit 128
+	fi
+	printf 'fetch\n' >> "$log"
+fi
+exec "${0%/*}/real-git" "$@"
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
+	p.githubRepo = func(string) string { return bare }
+	snap, cleanup, err := p.prepare(t.Context(), "acme/app", "v2", "")
+	attempts, logErr := os.ReadFile(filepath.Join(dir, "attempts"))
+	if err != nil || logErr != nil || string(attempts) != "fetch\nfetch\n" {
+		t.Fatalf("prepare err=%v, attempts=%q, log err=%v", err, attempts, logErr)
+	}
+	defer cleanup()
+	if got := readSnapshotFile(t, snap, "README.md"); got != "hello" {
+		t.Fatalf("snapshot content = %q", got)
+	}
+	if p.lastFetch[fetchKey{repo: "acme/app", branch: "v2"}].IsZero() {
+		t.Fatal("successful fetch did not record a timestamp")
+	}
+	t.Log("first fetch returned HTTP 503, second fetch produced the snapshot")
+}
+
+func TestPrepareFetchFailureKeepsCacheClosed(t *testing.T) {
+	requireGit(t)
+	for _, tc := range []struct {
+		name             string
+		explicit, cancel bool
+		stderr, want     string
+		attempts         int
+	}{
+		{"stale_default_exhaustion", false, false, "The requested URL returned error: 503", "503", 3},
+		{"warm_explicit_exhaustion", true, false, "The requested URL returned error: 503", "503", 3},
+		{"authentication", true, false, "The requested URL returned error: 503\nAuthentication failed", "Authentication failed", 1},
+		{"cancel_backoff", true, true, "The requested URL returned error: 503", "retry backoff: context canceled", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := initOrigin(t)
+			root := t.TempDir()
+			t.Setenv("TMPDIR", root)
+			p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(root, "cache"), FetchMinInterval: time.Hour})
+			p.githubRepo = func(string) string { return origin }
+			warmBranchCache(t, p, t.Context())
+			key := fetchKey{repo: "acme/app", branch: "v2"}
+			if !tc.explicit {
+				p.lastFetch[key] = time.Now().Add(-2 * time.Hour)
+			}
+			prior := p.lastFetch[key]
+
+			git, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(git, filepath.Join(root, "real-git")); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/bin/sh
+if [ "$7" = fetch ]; then
+	if [ "$1" != "-c" ] || [ "$2" != "credential.helper=" ] ||
+	   [ "$3" != "-c" ] || [ "$4" != "credential.https://github.com.helper=!gh auth git-credential" ] ||
+	   [ "$GH_CONFIG_DIR" != "${0%/*}/route-gh" ]; then
+		printf 'invalid credential isolation\n' >&2
+		exit 17
+	fi
+	printf 'fetch\n' >> "${0%/*}/calls"
+	printf '%s\n' '` + tc.stderr + `' "temporary cache $6" 'Authorization: Basic Zml4dHVyZTpwYXNz' >&2
+	exit 128
+fi
+printf '%s\n' "$1" >> "${0%/*}/calls"
+exec "${0%/*}/real-git" "$@"
+`
+			if err := os.WriteFile(filepath.Join(root, "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				done := make(chan struct{})
+				defer func() {
+					cancel()
+					<-done
+				}()
+				go func() {
+					defer close(done)
+					tick := time.NewTicker(time.Millisecond)
+					defer tick.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-tick.C:
+							if calls, err := os.ReadFile(filepath.Join(root, "calls")); err == nil && strings.Contains(string(calls), "fetch\n") {
+								// The fake writes its diagnostic and exits immediately
+								// after recording the attempted fetch.
+								time.Sleep(20 * time.Millisecond)
+								cancel()
+								return
+							}
+						}
+					}
+				}()
+			}
+
+			snap, cleanup, err := p.prepareBranch(ctx, "acme/app", "v2", filepath.Join(root, "route-gh"), tc.explicit)
+			if cleanup != nil {
+				cleanup()
+				t.Error("fetch failure returned a snapshot cleanup function")
+			}
+			if err == nil || snap != "" {
+				t.Fatalf("expected fetch failure without snapshot, got %q, %v", snap, err)
+			}
+			if tc.explicit {
+				requireBranchPreparationFailure(t, err, "v2")
+			}
+			if !strings.Contains(err.Error(), "git fetch failed") || !strings.Contains(err.Error(), tc.want) ||
+				strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "Zml4dHVyZTpwYXNz") ||
+				strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 512 {
+				t.Fatalf("unsafe or missing fetch failure cause: %v", err)
+			}
+			if tc.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation lost through wrapping: %v", err)
+			}
+			calls, err := os.ReadFile(filepath.Join(root, "calls"))
+			if err != nil || string(calls) != "check-ref-format\n"+strings.Repeat("fetch\n", tc.attempts) {
+				t.Fatalf("git calls = %q, want %d fetches and no archive; read error=%v", calls, tc.attempts, err)
+			}
+			if got := p.lastFetch[key]; got != prior {
+				t.Fatalf("failed fetch advanced timestamp from %v to %v", prior, got)
+			}
+			if !branchExists(filepath.Join(p.cacheDir, "acme__app", "repo.git"), "v2") {
+				t.Fatal("fixture's cached branch disappeared")
+			}
+			leftovers, err := filepath.Glob(filepath.Join(root, "clickvibe-snap-*"))
+			if err != nil || len(leftovers) != 0 {
+				t.Fatalf("snapshot leftovers = %v (error %v)", leftovers, err)
+			}
+			t.Logf("observed %d fetch attempt(s), preserved lastFetch, no archive or snapshot, safe cause", tc.attempts)
+		})
+	}
+}
