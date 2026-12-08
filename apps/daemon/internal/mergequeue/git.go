@@ -155,10 +155,6 @@ var (
 	staleInfoPattern = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
 )
 
-func validateChange(change GitChange, index int) error {
-	return (Git{}).validateChange(context.Background(), change, index)
-}
-
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
 	if !strings.HasPrefix(change.Ref, "refs/heads/") {
 		return fmt.Errorf("%w: change %d: ref %q must be a fully qualified refs/heads/... name", ErrInvalidChange, index, g.diagnostic(change.Ref))
@@ -845,12 +841,8 @@ func missingTarget(branch string) error {
 	return fmt.Errorf("target branch %q is missing on the Git remote: %w", safeTarget(branch), ErrTargetMissing)
 }
 
-// validateBranch accepts a short branch name or a refs/heads/... name,
+// validateBranchContext accepts a short branch name or a refs/heads/... name,
 // validates it with git check-ref-format, and returns the qualified form.
-func (g Git) validateBranch(branch string) (string, error) {
-	return g.validateBranchContext(context.Background(), branch)
-}
-
 func (g Git) validateBranchContext(ctx context.Context, branch string) (string, error) {
 	if strings.TrimSpace(branch) == "" {
 		return "", errors.New("mergequeue: branch must not be empty")

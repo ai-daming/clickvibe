@@ -19,6 +19,7 @@ import (
 func hexHead(s string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(s))) }
 
 type queueTestGit struct {
+	Git
 	mu             sync.Mutex
 	tip            string
 	parents        map[string]string
@@ -120,6 +121,82 @@ func testRequest(i int) Request {
 		Lane: "repo:main", Remote: "/repository", Branch: "main", TaskID: task,
 		Ref: "refs/heads/" + task, Head: hexHead(task), CheckCommand: "test",
 		BatchSize: 20, ParallelChecks: 3,
+	}
+}
+
+func TestSubmitCancelsInFlightRefValidation(t *testing.T) {
+	q, _, _ := testQueue(t)
+	q.git = Git{}
+	shim := t.TempDir()
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(`#!/bin/sh
+for ref do :; done
+if [ "$1" != check-ref-format ]; then exit 128; fi
+if [ "$ref" = "$CLICKVIBE_TEST_BLOCK_REF" ]; then
+    : > "$CLICKVIBE_TEST_REF_STARTED"
+    exec sleep 30
+fi
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	req := testRequest(0)
+	for _, tc := range []struct{ name, ref, phase string }{
+		{"target", "refs/heads/" + req.Branch, "validate target branch"},
+		{"source", req.Ref, "validate source ref"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := filepath.Join(t.TempDir(), "started")
+			t.Setenv("CLICKVIBE_TEST_BLOCK_REF", tc.ref)
+			t.Setenv("CLICKVIBE_TEST_REF_STARTED", started)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := q.Submit(ctx, req)
+				done <- err
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("Submit returned before %s validation started: %v", tc.name, err)
+				case <-ticker.C:
+				case <-ctx.Done():
+					t.Fatalf("%s validation did not start: %v", tc.name, ctx.Err())
+				}
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), tc.phase) {
+					t.Fatalf("expected cancellation during %s, got %v", tc.phase, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Submit did not cancel %s validation", tc.name)
+			}
+		})
+	}
+}
+
+func TestSubmitInvalidRefClassification(t *testing.T) {
+	q, _, _ := testQueue(t)
+	q.git = Git{}
+	req := testRequest(0)
+	badTarget, badSource := req, req
+	badTarget.Branch = "bad..target"
+	badSource.Ref = "refs/heads/bad..source"
+	if _, err := q.Submit(t.Context(), badTarget); err == nil || errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), "validate target branch: git check-ref-format") {
+		t.Fatalf("expected a target ref validation error, got %v", err)
+	}
+	if _, err := q.Submit(t.Context(), badSource); !errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), "invalid source ref") {
+		t.Fatalf("expected an invalid source ref error, got %v", err)
+	}
+	if _, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no entry for invalid refs, got %v", err)
 	}
 }
 
