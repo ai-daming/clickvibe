@@ -405,16 +405,20 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 			}
 		}
 	}
-	if claim {
-		if q.BeforeManagedPublish != nil {
-			for _, entry := range entries {
-				if entry.Managed {
-					if err := q.BeforeManagedPublish(ctx, entry); err != nil {
-						return err
+	if q.BeforeManagedPublish != nil {
+		for _, entry := range entries {
+			if entry.Managed {
+				entry.Base = base
+				if err := q.BeforeManagedPublish(ctx, entry); err != nil {
+					if !claim {
+						return fmt.Errorf("%w: revalidate recorded publish: %v", ErrPublishUnknown, err)
 					}
+					return err
 				}
 			}
 		}
+	}
+	if claim {
 		if err := q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
 			return err
 		}

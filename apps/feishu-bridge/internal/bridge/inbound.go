@@ -142,7 +142,7 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 			"任务正在执行中，暂不能取消。", "cancel-running")
 	}
 	if payload, ok := slashPayload(msg.Text, "/steer"); ok {
-		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "")
+		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "", "")
 		return err
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
@@ -153,7 +153,7 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{Text: msg.Text}, replyDiscussion)
+	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{Text: msg.Text}, replyDiscussion, "")
 	return err
 }
 
@@ -165,7 +165,7 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 			"当前阶段不接受取消。", "cancel-needsinput")
 	}
-	if !validAttention(detail.Attention, detail.ID, kindNeedsInput) {
+	if !validStateAttention(detail.Attention, detail.ID, detail.State) {
 		s.logger().Info("needs_input answer without matching open attention; consuming with stale prompt",
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -218,7 +218,7 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 	}
 	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
 		Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
-	}, replyDiscussion)
+	}, replyDiscussion, "")
 	return err
 }
 
@@ -355,6 +355,15 @@ func validAttention(a *daemonclient.Attention, taskID, kind string) bool {
 	return a != nil && a.ID > 0 && a.Revision > 0 && a.TaskID == taskID && a.Kind == kind && a.Status == "open"
 }
 
+// validStateAttention accepts the open attention kinds supported by a task state.
+func validStateAttention(a *daemonclient.Attention, taskID, state string) bool {
+	if state == stateNeedsInput && validAttention(a, taskID, kindReviewTakeover) {
+		return true
+	}
+	kind := attentionKindFor(state)
+	return kind != "" && validAttention(a, taskID, kind)
+}
+
 // repoOfIssueKey returns the lower-case owner/repo part of an issue key.
 func repoOfIssueKey(issueKey string) string {
 	repo, _, _ := strings.Cut(strings.TrimSpace(issueKey), "#")
@@ -420,13 +429,13 @@ func (s *Service) dispatchAttentionAction(ctx context.Context, binding *store.Bi
 			replyKind = replyRework
 		}
 	}
-	return s.dispatchAction(ctx, binding, msg, client, action, cmd, replyKind)
+	return s.dispatchAction(ctx, binding, msg, client, action, cmd, replyKind, attention.Kind)
 }
 
 // dispatchAction persists the action plan before reserving its dispatch.
 func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind string) (bool, error) {
-	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind)
+	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind, attentionKind string) (bool, error) {
+	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind, attentionKind)
 	if err != nil {
 		return false, err
 	}
@@ -556,7 +565,7 @@ func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Bin
 	}
 	text := uncertainActionHint(plan.Kind, cause)
 	if isNeedsInputPlan(plan) {
-		text = needsInputFailurePhase + text
+		text = replyFailurePhase(plan) + text
 	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 	if err == nil && ok && taskMatchesBinding(&detail.Task, binding, route, client.ID()) {

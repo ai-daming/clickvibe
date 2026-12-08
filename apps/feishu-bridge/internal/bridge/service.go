@@ -37,9 +37,10 @@ const (
 
 // Attention kinds (wire values).
 const (
-	kindNeedsInput   = "needs_input"
-	kindReadyToMerge = "ready_to_merge"
-	kindReconcile    = "reconcile_required"
+	kindNeedsInput     = "needs_input"
+	kindReadyToMerge   = "ready_to_merge"
+	kindReconcile      = "reconcile_required"
+	kindReviewTakeover = "review_takeover"
 )
 
 // Message is a normalized inbound Feishu group/topic message that has already

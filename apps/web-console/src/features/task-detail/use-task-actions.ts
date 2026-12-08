@@ -61,6 +61,8 @@ export function actionIntent(action: PlannedAction, text: string): string {
 export function useTaskActions(taskId: string) {
   const queryClient = useQueryClient()
   const [write, setWrite] = useState<WriteState>({ busyAction: null, failure: null, held: new Map() })
+  const [takeoverForbidden, setTakeoverForbidden] = useState(false)
+  const [staleTakeoverRevision, setStaleTakeoverRevision] = useState<number | null>(null)
   const busy = useRef(false)
   const held = useRef(new Map<string, HeldActionRetry>())
 
@@ -87,7 +89,11 @@ export function useTaskActions(taskId: string) {
       query.data !== renderedDetail
     )
       return
-    const snapshot = toControlSnapshot(renderedDetail)
+    const canReview =
+      session.user?.role === 'admin' &&
+      !takeoverForbidden &&
+      staleTakeoverRevision !== renderedDetail.attention?.revision
+    const snapshot = toControlSnapshot(renderedDetail, canReview)
     const action = planTaskActions(snapshot).find((candidate) => candidate.id === renderedAction.id)
     if (!action?.enabled) return
     const validation = validateActionText(action, rawText)
@@ -128,6 +134,12 @@ export function useTaskActions(taskId: string) {
         useSessionStore.getState().expire(describeSessionFailure(diagnostic))
         return
       }
+      if (action.id === 'review_takeover' && diagnostic.kind === 'server') {
+        if (diagnostic.status === 403 && diagnostic.code === 'review_forbidden') setTakeoverForbidden(true)
+        if (diagnostic.status === 409 && diagnostic.code === 'review_stale') {
+          setStaleTakeoverRevision(renderedDetail.attention?.revision ?? null)
+        }
+      }
       const ambiguous = isAmbiguousFailure(diagnostic)
       // Persist the failed hold (intent/guard) with the failure view so the
       // page can derive recovery from whatever snapshot is current later.
@@ -157,5 +169,5 @@ export function useTaskActions(taskId: string) {
   }
 
   const dismissFailure = () => setWrite((current) => ({ ...current, failure: null }))
-  return { write, submit, dismissFailure }
+  return { write, submit, dismissFailure, takeoverForbidden, staleTakeoverRevision }
 }

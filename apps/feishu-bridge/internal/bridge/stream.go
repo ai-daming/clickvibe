@@ -672,7 +672,7 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 		}
 		if !taskMatchesBinding(&detail.Task, &placeholder, route, client.ID()) ||
 			detail.State != task.State || detail.Revision < task.Revision ||
-			!validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
+			!validStateAttention(detail.Attention, detail.ID, detail.State) {
 			return store.Outbox{}, false, nil // attention already resolved
 		}
 		return s.attentionOutbox(&placeholder, detail, *detail.Attention), true, nil
@@ -696,7 +696,7 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 		}
 		return err
 	}
-	if detail.ID != attention.TaskID || attention.Kind != attentionKindFor(detail.State) ||
+	if detail.ID != attention.TaskID || !validStateAttention(attention, detail.ID, detail.State) ||
 		!sameOpenAttention(detail.Attention, attention) {
 		return nil // stale event; the current attention (if any) will notify
 	}

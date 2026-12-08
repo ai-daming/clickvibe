@@ -34,30 +34,41 @@ type leadGitHubEdits struct {
 // request, never a delivery failure — nothing was journaled or written.
 var errInvalidLeadGitHubEdits = errors.New("invalid lead github edits request")
 
-// validateLeadGitHubAuthorization is the shared check used at acceptance and
-// again inside the write-binding transaction: the cited attention must be
-// the task's actual resolved human reply from a recognized channel, carry a
-// known natural reply kind, and its exact stored response text must equal
-// the task's current ReplyText, so a stale or different reply can never
-// authorize a metadata write.
-func validateLeadGitHubAuthorization(attention store.Attention, task store.Task, attentionID int64) error {
-	if attention.ID != attentionID ||
-		(attention.Kind != hitl.KindNeedsInput && attention.Kind != hitl.KindReadyToMerge) ||
+// validateLeadGitHubAuthorization checks the latest relevant attention at
+// prompt construction, outcome acceptance and write binding. A takeover can
+// also carry a structured verdict, so require the bound natural Lead reply.
+func validateLeadGitHubAuthorization(tx *store.Tx, attention store.Attention, task store.Task, attentionID int64) error {
+	rejected := fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply", errInvalidLeadGitHubEdits)
+	if attention.ID != attentionID || attention.TaskID != task.ID ||
 		attention.Status != "resolved" ||
 		(attention.ResolvedByChannel != hitl.ChannelControlAPI &&
 			attention.ResolvedByChannel != hitl.ChannelGitHubComment) ||
-		attention.Response == "" || attention.Response != task.ReplyText {
-		return fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply",
-			errInvalidLeadGitHubEdits)
+		strings.TrimSpace(attention.Response) == "" || attention.Response != task.ReplyText {
+		return rejected
 	}
-	return nil
+	switch attention.Kind {
+	case hitl.KindNeedsInput, hitl.KindReadyToMerge:
+		return nil
+	case store.AttentionReviewTakeover:
+		detail := attention.ReviewTakeover()
+		if detail == nil || detail.PRNumber <= 0 || detail.PRNumber != task.PRNumber {
+			return rejected
+		}
+		matches, err := tx.MatchesLatestLeadReply(attention)
+		if err != nil {
+			return err
+		}
+		if matches {
+			return nil
+		}
+	}
+	return rejected
 }
 
 // persistLeadGitHubEdits journals the accepted Lead GitHub metadata edits
 // inside the caller's transaction, atomically with the outcome acceptance.
 // A nil plan is a no-op. Every edit must cite the task's actual latest
-// resolved human attention (a needs_input reply resolved through a real
-// channel with a nonempty response) and bind to the task's own remote
+// resolved human attention and bind to the task's own remote
 // identities (the exact candidate is pinned later at execution); a PR title edit additionally
 // requires a recorded PR number. Re-accepting the same accepted plan is
 // idempotent; retargeting or conflicting duplicates fail with
@@ -91,7 +102,7 @@ func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdit
 	if err != nil {
 		return err
 	}
-	if err := validateLeadGitHubAuthorization(attention, task, edits.AttentionID); err != nil {
+	if err := validateLeadGitHubAuthorization(tx, attention, task, edits.AttentionID); err != nil {
 		return err
 	}
 	// The candidate is bound at execution time inside afterPush, never from
