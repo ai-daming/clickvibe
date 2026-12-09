@@ -157,8 +157,16 @@ func (r checkRedactor) redact(raw string) string {
 	return safe
 }
 
+// Match the userinfo before the last @ in an authority. The first /, ?,
+// or # ends the authority. Whitespace, double quotes, and angle brackets
+// delimit URIs in diagnostic text.
+var checkURIUserinfo = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9+.-]*://([^/?#[:space:]\p{Z}\x{0085}"<>]+)@`)
+
 func (r checkRedactor) redactValues(raw string) string {
 	spans := github.CredentialSpans(raw, false)
+	for _, match := range checkURIUserinfo.FindAllStringSubmatchIndex(raw, -1) {
+		spans = append(spans, github.CredentialSpan{Start: match[2], End: match[3]})
+	}
 	for _, match := range assignment.FindAllStringSubmatchIndex(raw, -1) {
 		if !credentialName.MatchString(raw[match[2]:match[3]]) {
 			continue

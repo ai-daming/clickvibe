@@ -176,3 +176,46 @@ func TestCheckSummarySelectsUsefulFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckFailureRedactsURIUserinfo(t *testing.T) {
+	const prefix = "error: could not connect to "
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"postgres", "postgres://fixture-user:fixture-password@db.example.test:5432/app", "postgres://[REDACTED]@db.example.test:5432/app"},
+		{"extended scheme and IPv6", "AMQP+tls.v1-test://fixture-user:fixture%40password@[2001:db8::1]:5671/vhost", "AMQP+tls.v1-test://[REDACTED]@[2001:db8::1]:5671/vhost"},
+		{"username only and ANSI", "redis\x1b[31ms\x1b[0m://fixture-user@cache.example.test/0", "rediss://[REDACTED]@cache.example.test/0"},
+		{"last authority at sign", "amqp://fixture-user:fixture@password@broker.example.test/vhost", "amqp://[REDACTED]@broker.example.test/vhost"},
+		{"multiple URIs and prose", "ldap://fixture-user@directory.example.test and ftp://fixture-user@files.example.test, notify ops@example.test", "ldap://[REDACTED]@directory.example.test and ftp://[REDACTED]@files.example.test, notify ops@example.test"},
+		{"path at sign", "amqp://broker.example.test/vhost@blue", "amqp://broker.example.test/vhost@blue"},
+		{"query at sign", "amqp://broker.example.test?topic=jobs@blue", "amqp://broker.example.test?topic=jobs@blue"},
+		{"fragment at sign", "amqp://broker.example.test#jobs@blue", "amqp://broker.example.test#jobs@blue"},
+		{"empty authority", "file:///tmp/jobs@blue", "file:///tmp/jobs@blue"},
+		{"whitespace after authority", "amqp://broker.example.test\u00a0ops@example.test", "amqp://broker.example.test ops@example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := &Candidate{
+				Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+			}
+			const trailer = "\nFAIL\nteardown complete\n"
+			command := "printf '%s\\n' '" + prefix + tc.input + "' 'FAIL' 'teardown complete'; exit 3"
+			err := (Git{}).Check(t.Context(), candidate, command)
+			var failure *checkFailure
+			if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+				t.Fatal("expected a classified integration check failure")
+			}
+			for _, diagnostic := range []struct{ name, got, want string }{
+				{"error", err.Error(), ErrCheckFailed.Error() + ": " + prefix + tc.want},
+				{"summary", failure.summary, prefix + tc.want},
+				{"tail", failure.tail, prefix + tc.want + trailer},
+			} {
+				if strings.Contains(diagnostic.got, "fixture") {
+					t.Errorf("%s retained synthetic userinfo", diagnostic.name)
+				}
+				if diagnostic.got != diagnostic.want {
+					t.Errorf("%s did not preserve the expected redacted connection cause", diagnostic.name)
+				}
+			}
+		})
+	}
+}

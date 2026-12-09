@@ -23,12 +23,24 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 	const missingImport = "missing.go:3:8: no required module provides package example.invalid/missing; to add it:"
 	const missingHint = "\tgo get example.invalid/missing"
 	const missingSetup = "FAIL broken.test/pkg [setup failed]"
+	const brokerUser = "fixture-broker-user"
+	const brokerPassword = "fixture-broker-password"
+	const broker = "@broker.example.test:5671/jobs"
+	const connectionCause = "error: could not connect to amqps://"
+	const safeConnection = connectionCause + "[REDACTED]" + broker
+	hasSafeConnection := func(text string) bool {
+		return strings.Contains(text, safeConnection) &&
+			!strings.Contains(text, brokerUser) &&
+			!strings.Contains(text, brokerPassword)
+	}
 	hasFailureDetail := func(mode, text string) bool {
 		switch mode {
 		case "compiler":
 			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+compilerError)
 		case "missing":
 			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+missingImport)
+		case "connection":
+			return strings.Contains(text, mergequeue.ErrCheckFailed.Error()+": "+connectionCause)
 		}
 		return strings.Contains(text, failedCase) || strings.Contains(text, assertion)
 	}
@@ -57,6 +69,8 @@ func TestNativeQueueCheckDiagnostic(t *testing.T) {
 		{name: "missing import exhausted", mode: "missing", exhausted: true},
 		{name: "missing import exhausted write failure", mode: "missing", exhausted: true, failWrite: true},
 		{name: "missing import exhausted missing file", mode: "missing", exhausted: true, removeFile: true},
+		{name: "connection mailbox", mode: "connection"},
+		{name: "connection exhausted", mode: "connection", exhausted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CHECK_PASSWORD", secret)
@@ -126,6 +140,8 @@ printf 'Authorization: Bearer %s\n' "$CHECK_PASSWORD"
 				// Match the missing import diagnostic, its tab-indented hint, and
 				// the package rollup from the Git.Check regression.
 				check += "printf '%s\\n' '" + missingImport + "' '" + missingHint + "' '" + missingSetup + "'\n"
+			case "connection":
+				check += "printf '%s\\n' '" + connectionCause + brokerUser + ":" + brokerPassword + broker + "' 'FAIL'\n"
 			default:
 				check += `
 printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
@@ -168,6 +184,9 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 				strings.ContainsAny(row.Reason, "\r\n") {
 				t.Fatalf("unexpected repair row: %+v, %v", row, err)
 			}
+			if tc.mode == "connection" && !hasSafeConnection(row.Reason) {
+				t.Error("SQLite reason lost the redacted connection cause or retained synthetic userinfo")
+			}
 			path := runlog.MergeCheckDiagnosticPath(logs, task.ID, row.DiagnosticID)
 			if tc.failWrite {
 				if path != "" || row.DiagnosticID != "" {
@@ -182,6 +201,11 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 					failureLine, statusLine = compilerError, compilerBuild
 				case "missing":
 					failureLine, statusLine = missingImport, missingSetup
+				case "connection":
+					failureLine, statusLine = connectionCause, "FAIL"
+					if !hasSafeConnection(log) {
+						t.Error("check log lost the redacted connection cause or retained synthetic userinfo")
+					}
 				}
 				if err != nil || len(output) > runlog.MergeCheckDiagnosticLimit ||
 					!strings.Contains(log, failureLine) || !strings.Contains(log, statusLine) ||
@@ -213,6 +237,9 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 					strings.Contains(attention.Prompt, secret) {
 					t.Fatalf("unexpected exhausted repair Attention: %+v, %v", attention, err)
 				}
+				if tc.mode == "connection" && !hasSafeConnection(attention.Prompt) {
+					t.Error("Attention lost the redacted connection cause or retained synthetic userinfo")
+				}
 				if (path == "" && strings.Contains(attention.Prompt, "检查日志：")) ||
 					(path != "" && !strings.Contains(attention.Prompt, path)) {
 					t.Fatalf("wrong optional Attention diagnostic: %q, want path %q", attention.Prompt, path)
@@ -237,6 +264,9 @@ printf 'FAIL\texample.test/pkg\t0.010s\n'
 				if !hasFailureDetail(tc.mode, event.Summary) || strings.Contains(event.Summary, secret) ||
 					event.Lane != req.Lane || event.Ref != req.Ref || event.Head != req.Head {
 					t.Fatalf("wrong repair event: %+v", event)
+				}
+				if tc.mode == "connection" && !hasSafeConnection(event.Summary) {
+					t.Error("Lead mailbox lost the redacted connection cause or retained synthetic userinfo")
 				}
 				if (path == "" && event.Diagnostic != nil) || (path != "" && (event.Diagnostic == nil || event.Diagnostic.Path != path)) {
 					t.Fatalf("wrong optional mailbox diagnostic: %+v, want %q", event.Diagnostic, path)
