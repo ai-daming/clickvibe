@@ -329,10 +329,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	state := filepath.Join(root, "state")
 	database := filepath.Join(state, "daemon.sqlite")
 
-	build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(root, "clickvibe-daemon"), ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
-	}
+	prepareDaemonFixture(t, ctx, filepath.Join(root, "clickvibe-daemon"))
 
 	// Seeded local bare origin with two files on main.
 	git := func(dir string, args ...string) {

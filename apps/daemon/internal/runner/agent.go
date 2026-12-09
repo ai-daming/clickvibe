@@ -66,8 +66,11 @@ type AgentRunner interface {
 }
 
 const (
-	maxLineBytes = 1 << 20
-	killGrace    = 5 * time.Second
+	// maxAgentLineBytes bounds one stdout or stderr line's payload.
+	maxAgentLineBytes = 32 << 20
+	// maxACPTextBytes bounds accumulated ACP agent result text.
+	maxACPTextBytes = 1 << 20
+	killGrace       = 5 * time.Second
 )
 
 // blockedChildEnv lists credential-bearing variables that are never handed to
