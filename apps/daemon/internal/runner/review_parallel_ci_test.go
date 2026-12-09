@@ -360,7 +360,8 @@ func TestReviewDuringPendingCIRejectsInvalidApprovals(t *testing.T) {
 				r.agent.beforeDone = func() { advanceCandidateBranch(r.f) }
 			},
 			check: func(t *testing.T, r *pendingCIReview, err error) {
-				if err == nil || !strings.Contains(err.Error(), "candidate baseline changed while reviewing") {
+				var mismatch candidateIdentityError
+				if !errors.As(err, &mismatch) || !strings.Contains(err.Error(), "did not confirm the pushed branch") {
 					t.Fatalf("review error = %v, want the frozen candidate guard", err)
 				}
 				assertUnapproved(t, r, store.Reviewing, 0, "")

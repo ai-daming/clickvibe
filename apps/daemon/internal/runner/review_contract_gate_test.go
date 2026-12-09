@@ -2,14 +2,17 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
-	"time"
 )
 
 // contractGateGitHub wraps the detached-review fixture GitHub and pins the
@@ -149,8 +152,8 @@ func TestReviewContractGateDefersApproveToPendingHumanReply(t *testing.T) {
 }
 
 // gateSequenceGitHub replays a pending→green GetPR sequence and enqueues a
-// natural Lead reply on the second Issue read, i.e. after the post-wait
-// rechecks confirmed green, racing the verdict transaction.
+// natural Lead reply on the second Issue read, after the CI poll returns green
+// and while the post-wait rechecks are in progress.
 type gateSequenceGitHub struct {
 	fakeReviewGitHub
 	pendingPR     merge.PullRequest
@@ -239,6 +242,76 @@ func TestReviewContractGateLeadStopAfterWaitKeepsProvisionalApprovalUnapplied(t 
 	}
 	if stored.ReviewedSHA != "" || stored.ApprovedSHA != "" {
 		t.Errorf("ReviewedSHA = %q ApprovedSHA = %q, want both empty", stored.ReviewedSHA, stored.ApprovedSHA)
+	}
+}
+
+func TestReviewContractGateRevalidatesAfterGreenPoll(t *testing.T) {
+	const secret = "ghp_postPollFixtureSecret"
+	cause := errors.New("connection reset on approval Git fetch")
+	for _, scenario := range []string{"Issue contract change", "local HEAD change", "final Git fetch failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			e, task, repo, worktrees, dir := newReviewerFixture(t)
+			ctx := t.Context()
+			task, err := e.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.ReviewRounds, current.CIRepairRounds = 1, 2
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			git := &completionBaseWorktrees{WorktreeManager: worktrees, base: reviewFrozenBase}
+			e.Worktrees = git
+			green := e.GitHub.(*fakeReviewGitHub).pr
+			pending := green
+			pending.ChecksGreen, pending.ChecksPending = false, true
+			seq := &gateSequenceGitHub{
+				fakeReviewGitHub: fakeReviewGitHub{pr: green},
+				pendingPR:        pending,
+				issueBody:        contractACBody,
+			}
+			seq.onSecondIssue = func() {
+				switch scenario {
+				case "Issue contract change":
+					seq.issueBody = contractChangedBody
+				case "local HEAD change":
+					worktrees.head[dir] = reviewMovedBase
+				case "final Git fetch failure":
+					git.fetchErr = fmt.Errorf("%w\r\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+				}
+			}
+			e.GitHub = seq
+			e.CIPollInterval = time.Millisecond
+
+			err = e.completeReviewBound(ctx, &task, repo, Workspace{Dir: dir}, reviewCandidateHEAD,
+				reviewFrozenBase, reviewPRDigest, issueReviewDigest(contractACBody), approvingVerdict(t), "approved")
+			switch scenario {
+			case "Issue contract change":
+				if err != nil {
+					t.Fatalf("changed contract returned %v", err)
+				}
+			case "local HEAD change":
+				if err == nil || !strings.Contains(err.Error(), "candidate baseline changed") {
+					t.Fatalf("moved local HEAD returned %v", err)
+				}
+			case "final Git fetch failure":
+				if !errors.Is(err, merge.ErrFetchBase) || !errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) ||
+					strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300 {
+					t.Fatalf("final Git fetch lost bounded and redacted cause: %v", err)
+				}
+				if git.fetches != 2 {
+					t.Fatalf("base fetches = %d, want one before and one after external reads", git.fetches)
+				}
+			}
+			if seq.prCalls != 2 || seq.issueReads != 2 {
+				t.Fatalf("PR reads=%d Issue reads=%d, want two of each", seq.prCalls, seq.issueReads)
+			}
+			current, err := e.Store.Task(ctx, task.ID)
+			if err != nil || current.Revision != task.Revision || current.State != store.Reviewing ||
+				current.ReviewRounds != 1 || current.CIRepairRounds != 2 || current.ReviewerVerification != nil ||
+				current.ReviewedSHA != "" || current.ApprovedSHA != "" {
+				t.Fatalf("rejected approval changed task: %+v (%v)", current, err)
+			}
+		})
 	}
 }
 

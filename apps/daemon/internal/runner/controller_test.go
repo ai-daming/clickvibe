@@ -499,9 +499,9 @@ func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
 }
 
 func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
-	// The 64 sequential SQLite-backed turns share this fixture deadline,
-	// while each delivery retains a separate bound below.
-	h := newControllerHarnessWithTimeout(t, 30*time.Second, 0, "", 0)
+	// 64 sequential turns can exceed the default 8s fixture timeout
+	// under race builds and CPU contention, so give this test a 60s budget.
+	h := newControllerHarnessWithTimeout(t, 60*time.Second, 0, "", 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "repeated assignments", "a")

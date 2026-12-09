@@ -54,6 +54,17 @@ func (e *Engine) verifyLandingEvidence(ctx context.Context, task *store.Task, re
 	if len(requirements) == 0 && !human {
 		return true, nil
 	}
+	// The locked merge guard already pins the reviewed head. When evidence
+	// was read separately for approval or queue verification, a stale open
+	// snapshot can converge against the same proved remote candidate.
+	if pr.HeadSHA != task.ReviewedSHA && pr.State == "open" && pr.SameRepositoryHead &&
+		matchesTaskPRBranches(task, repo, pr) && pr.BaseSHA == task.ReviewedBaseSHA {
+		var err error
+		pr, err = e.convergeOpenPR(ctx, task, repo, pr, task.ReviewedSHA, false, e.GitHub.GetPR)
+		if err != nil {
+			return false, fmt.Errorf("merge review evidence: %w", err)
+		}
+	}
 	status := review.EvaluateRequirements(redactReviewRequirements(requirements), task.ReviewedSHA, pr.HeadSHA,
 		pr.SuccessfulJobs(), evidence)
 	detail := store.ReviewVerification{ReviewBinding: binding, Requirements: status}
@@ -63,7 +74,7 @@ func (e *Engine) verifyLandingEvidence(ctx context.Context, task *store.Task, re
 	}
 	if (queueBase != "" && queueBase != task.ReviewedBaseSHA) || pr.BaseSHA != task.ReviewedBaseSHA {
 		return e.pauseLandingVerification(ctx, task, detail,
-			"Merge review evidence: the target base changed. Reply to the Lead to sync the base and reverify the candidate.", queueReplay)
+			"Merge review evidence: the snapshot base differs from the reviewed baseline. Reply to the Lead to verify the target base and candidate.", queueReplay)
 	}
 	if review.RequirementsComplete(status) {
 		return true, nil

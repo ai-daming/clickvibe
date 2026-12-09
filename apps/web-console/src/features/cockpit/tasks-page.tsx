@@ -1,5 +1,5 @@
 import { ListTodo } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { type AttentionRecord, TASK_STATES, type TaskRecord } from '@/api/tasks'
 import { NodeStatusCard } from '@/components/node-status-card'
 import { needsAttention, retryAttentionRecovery, useCockpitStore } from '@/features/cockpit/event-cache'
@@ -36,15 +36,34 @@ export function TasksPage() {
   const recoveryBusy = useCockpitStore((state) => state.attentionRecoveryBusy)
   const [search, setSearch] = useState('')
   const [stateFilter, setStateFilter] = useState('all')
+  const [repoFilter, setRepoFilter] = useState('')
   const [view, setView] = useState<'board' | 'list'>('board')
 
-  const tasks: TaskRecord[] = query.data?.tasks ?? []
-  const attentions = query.data?.attentions
+  const snapshot = query.data
+  const tasks: TaskRecord[] = snapshot?.tasks ?? []
+  const attentions = snapshot?.attentions
   const attention = tasks.filter((task) => needsAttention(task, attentions)).sort(byRecentUpdate)
+
+  // Project options come from the whole snapshot (independent of the search
+  // and state filters); repoFilter is never reset on refresh. A project that
+  // vanishes from the snapshot keeps its option (and its filtering) until the
+  // operator picks another project or returns to All projects.
+  const repoOptions = useMemo(() => {
+    const repos = new Set<string>()
+    for (const task of snapshot?.tasks ?? []) {
+      if (task.repo !== '') repos.add(task.repo)
+    }
+    return [...repos].sort()
+  }, [snapshot])
+  const repoMissing = repoFilter !== '' && !repoOptions.includes(repoFilter)
+  const renderedRepos = repoMissing ? [...repoOptions, repoFilter].sort() : repoOptions
 
   const needle = search.trim().toLowerCase()
   const filtered = tasks.filter(
-    (task) => (stateFilter === 'all' || task.state === stateFilter) && taskMatchesQuery(task, needle),
+    (task) =>
+      (repoFilter === '' || task.repo === repoFilter) &&
+      (stateFilter === 'all' || task.state === stateFilter) &&
+      taskMatchesQuery(task, needle),
   )
 
   return (
@@ -103,6 +122,20 @@ export function TasksPage() {
               className="h-10 min-w-48 shrink-0 grow basis-56 rounded-lg border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3 sm:min-w-0 sm:shrink"
             />
             <select
+              value={repoFilter}
+              onChange={(event) => setRepoFilter(event.target.value)}
+              aria-label="Filter by project"
+              data-testid="tasks-repo-filter"
+              className="h-10 min-w-0 max-w-[10rem] shrink-0 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3 sm:max-w-60"
+            >
+              <option value="">All projects</option>
+              {renderedRepos.map((repo) => (
+                <option key={repo} value={repo}>
+                  {repo}
+                </option>
+              ))}
+            </select>
+            <select
               value={stateFilter}
               onChange={(event) => setStateFilter(event.target.value)}
               aria-label="Filter by state"
@@ -137,7 +170,7 @@ export function TasksPage() {
               </button>
             </div>
           </div>
-          {tasks.length === 0 ? (
+          {tasks.length === 0 && repoFilter === '' ? (
             <p className="text-sm text-muted-foreground" data-testid="tasks-empty">
               No tasks yet. Intake arrives through the Feishu bridge and GitHub issues.
             </p>
