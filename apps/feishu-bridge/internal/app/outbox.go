@@ -449,25 +449,11 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			complete("")
 			return true
 		}
-		// Issue #417: an open progress row whose card no longer sits at the
-		// topic bottom (a visible message arrived after enqueue, before this
-		// PATCH dispatch) must not jump above that conversation. The row
-		// completes without the optional PATCH — the next eligible progress
-		// opens a new card — while closure snapshots (Finished) still patch
-		// the card they close, and already claimed or parked rows never
-		// reach this check.
-		if !card.Finished && anchor.MessageID != "" {
-			below, err := a.Store.TopicVisibleMessageBelowCard(ctx, item.Bot, item.ChatID, root, item.ThreadID, anchor.MessageID)
-			if err != nil {
-				a.logger().Warn("execution card timeline lookup failed; kept pending",
-					"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
-				return true
-			}
-			if below {
-				complete("")
-				return true
-			}
-		}
+		// Issue #417: the below-card race (a visible message arriving after
+		// enqueue) is decided inside the durable first-claim transaction —
+		// see BeginExecutionCardPatch — so auth and gate work cannot open a
+		// window above newer conversation. Merged and final rows keep their
+		// visibility there; already claimed or parked rows park as before.
 	}
 	// Every progress-card update — execution-card phase rows and ordinary
 	// Intake rows alike — goes through the one strict gated PATCH path: the

@@ -2158,7 +2158,9 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 			Status: "running", Activity: "正在分析", UpdatedAt: at}
 		workers := []store.ExecutionWorker{actorRow, legacyRow, live}
 		node := seed(t, st, stateNeedsInput, true, workers)
-		// The waiting card admits only worker activity.
+		// Issue #417: the closed waiting card is frozen — no transport
+		// notice, live or late, patches it, and the seeded snapshot stays
+		// byte-identical across every frame.
 		frame(t, svc, node, "101", "lead", 8, "", 0, "reconnect 1/5")
 		frame(t, svc, node, "100", "worker", 9, "w-2", 1, "fallback https") // already persisted event
 		// Older actor turn.
@@ -2169,14 +2171,15 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 		frame(t, svc, node, "104", "worker", 7, "w-1", 2, "reconnect 3/5")
 		// A legacy run-only row proves the terminal outcome for a new actor id.
 		frame(t, svc, node, "105", "worker", 7, "w-9", 0, "reconnect 4/5")
+		// A live worker's notice: frozen like the rest while the Lead
+		// awaits input.
+		frame(t, svc, node, "106", "worker", 9, "w-2", 1, "reconnect 1/5")
 		if n := countKeys(t, st, anchor); n != 1 {
 			t.Fatalf("late frames created snapshots: %v", pendingKeys(t, st))
 		}
-		// A live worker's notice still reports while the Lead awaits input.
-		frame(t, svc, node, "106", "worker", 9, "w-2", 1, "reconnect 1/5")
 		item, card := latestExecutionCard(t, st, anchor)
-		if item.Key != anchor+"/update/106" || card.IntakeCard.LastExecutionEvent != 106 {
-			t.Fatalf("snapshot = %s event %d", item.Key, card.IntakeCard.LastExecutionEvent)
+		if item.Key != anchor || card.IntakeCard.LastExecutionEvent != 100 {
+			t.Fatalf("frozen waiting card moved: %s event %d", item.Key, card.IntakeCard.LastExecutionEvent)
 		}
 		if !slices.Equal(card.IntakeCard.Workers, workers) {
 			t.Fatalf("transport changed or refolded worker rows: %+v", card.IntakeCard.Workers)
@@ -2184,11 +2187,7 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 		if len(card.IntakeCard.ExecutionSteps) != 0 {
 			t.Fatalf("notice steps = %+v", card.IntakeCard.ExecutionSteps)
 		}
-		liveGroup := findExecutionGroup(card.IntakeCard, "worker", "w-2", 9)
-		if liveGroup == nil || !slices.Equal(groupTexts(*liveGroup), []string{"连接重试中（1/5）"}) {
-			t.Fatalf("live worker notice window = %+v", card.IntakeCard.Groups)
-		}
-		if card.Text != executionWaitingText || !card.IntakeCard.Finished || !card.IntakeCard.WaitingForInput ||
+		if !card.IntakeCard.Finished || !card.IntakeCard.WaitingForInput ||
 			card.IntakeCard.Phase != stateNeedsInput {
 			t.Fatalf("transport changed the waiting card: %+v", card)
 		}

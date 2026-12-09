@@ -82,7 +82,7 @@ func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feish
 			if err := a.Store.RecordTopicMessage(ctx, store.TopicMessage{
 				Bot: name, ChatID: msg.ChatID,
 				RootID: msg.RootID, ThreadID: msg.ThreadID,
-				MessageID: msg.MessageID, CreatedAt: time.Now(),
+				MessageID: msg.MessageID, Source: "inbound", CreatedAt: time.Now(),
 			}); err != nil && ctx.Err() == nil {
 				a.logger().Warn("topic timeline admission failed", "bot", name,
 					"cause", store.RootReactionPersistenceCause(err))

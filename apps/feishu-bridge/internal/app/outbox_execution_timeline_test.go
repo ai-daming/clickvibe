@@ -237,3 +237,96 @@ func receiptOf(t *testing.T, ctx context.Context, h *harness, key string) string
 	}
 	return item.MessageID
 }
+
+// TestClaimRefusesCoveredCardAfterPrecheck is the definitive dispatch-race
+// guard (issue #417): a visible topic message admitted while the PATCH's
+// tenant-token work runs — after the app precheck, before the durable
+// claim — stops the write inside the first-claim transaction. The row
+// resolves locally without a receipt, no PATCH reaches the covered card,
+// and the persisted snapshot carries the dropped activity so the next
+// eligible progress continues it on a fresh card.
+func TestClaimRefusesCoveredCardAfterPrecheck(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	progressKey := timelineCardAnchor + "/update/41"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "reviewing",
+			LastExecutionEvent: 41},
+		ExecutionTaskID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nothing is below the card when the app precheck runs — prove the
+	// precheck passes, then admit the message in the gate window before the
+	// durable claim (the deterministic equivalent of an inbound arriving
+	// while the PATCH's auth/gate work runs).
+	anchor, err := h.db.OutboxItem(ctx, timelineCardAnchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	precheckClear, err := h.db.TopicVisibleMessageBelowCard(ctx, testBotName, testChatID, "om_root1", "om_thread", anchor.MessageID, anchor)
+	if err != nil || precheckClear {
+		t.Fatalf("precheck must pass before the race: %v %v", precheckClear, err)
+	}
+	timelineMessage(t, ctx, h, "om_late_reply")
+	h.pollOutbox(t, ctx)
+
+	if status, receipt, marker := execCardRowState(t, ctx, h, progressKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered row = %s %q %q, want resolved locally without a receipt", status, receipt, marker)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("covered card was PATCHed: %d", fx.patches.Load())
+	}
+	if logs := fx.logs.String(); !strings.Contains(logs, "resolved locally without a receipt") &&
+		!strings.Contains(logs, "superseded") {
+		t.Fatalf("supersession log missing: %q", logs)
+	}
+	// The persisted snapshot keeps the activity: the next eligible progress
+	// seeds its fresh card from it (status continuation).
+	latest, err := h.db.LatestExecutionCardProgress(ctx, timelineCardAnchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap store.OutboundPayload
+	if err := json.Unmarshal(latest.Payload, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.IntakeCard == nil || snap.IntakeCard.LastExecutionEvent != 41 {
+		t.Fatalf("covered activity lost from the persisted snapshot: %+v", snap.IntakeCard)
+	}
+}
+
+// TestStaleProgressRowYieldsToClosure: a pending progress row created
+// before the anchor closed resolves without a PATCH once the closure's
+// receipt exists — the closed card is never re-opened by stale evidence,
+// and the final lifecycle status is untouched.
+func TestStaleProgressRowYieldsToClosure(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	staleKey := timelineCardAnchor + "/update/40"
+	queueExecCardRow(t, ctx, h, staleKey, "", true)
+	closureKey := timelineCardAnchor + "/update/state/needs_input/7"
+	queueExecCardRow(t, ctx, h, closureKey, "等待补充信息", true)
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, staleKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("stale row = %s %q %q, want superseded without a receipt", status, receipt, marker)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("closure row = %s %q, want the patch receipt", status, receipt)
+	}
+	if fx.patches.Load() != 1 {
+		t.Fatalf("PATCH count = %d, want exactly the closure", fx.patches.Load())
+	}
+}

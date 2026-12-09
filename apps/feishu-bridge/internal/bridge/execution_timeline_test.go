@@ -293,3 +293,122 @@ func indexOf(haystack, needle string) int {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+// TestClosureAfterConversationAppearsAtBottom: a needs_input closure that
+// arrives after a visible topic message opened below the card must itself
+// appear at bottom — it opens the new card carrying the final state instead
+// of patching the covered card.
+func TestClosureAfterConversationAppearsAtBottom(t *testing.T) {
+	svc, st, anchor := timelineHarness(t)
+	ctx := t.Context()
+	deliverVisible(t, st, "om_user_reply")
+	ref := taskRef{taskID: "t1", issueKey: testIssue, state: stateNeedsInput, rootMessage: "omroot_7",
+		mode: "compact", bot: testBot, chatID: testChat, threadID: "ot_thread_7", revision: 21,
+		lastNotifiedState: stateRunning, lastAttentionID: 22}
+	enqueued, err := svc.enqueueExecutionLine(ctx, ref, "state/needs_input/21", "", executionWaitingText,
+		time.Now(), nil, nil, store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil)
+	if err != nil || !enqueued {
+		t.Fatalf("closure = %v, %v", enqueued, err)
+	}
+	item, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := decodePayload(t, item)
+	if item.Key != snap.IntakeCard.Anchor || snap.IntakeCard.Anchor == anchor ||
+		!snap.IntakeCard.Finished || !snap.IntakeCard.WaitingForInput {
+		t.Fatalf("closure must open its own bottom card: %s %+v", item.Key, snap.IntakeCard)
+	}
+}
+
+// TestFlushProbeFailureKeepsWindowRetryable: a topic-timeline read failure
+// during the heartbeat flush neither patches nor drops the window — the
+// error surfaces and the same burst retries on the next tick.
+func TestFlushProbeFailureKeepsWindowRetryable(t *testing.T) {
+	svc, st, anchor := timelineHarness(t)
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	ctx := t.Context()
+	node := &nodeState{
+		taskIndex: map[string]taskRef{"t1": {
+			taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "omroot_7",
+			mode: "compact", bot: testBot, chatID: testChat, threadID: "ot_thread_7",
+		}},
+		progress: map[string]*progressWindow{},
+	}
+	deliverVisible(t, st, "om_user_reply")
+	frame := daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1",
+		Label: "组件接入", Type: "thinking", AnalysisSummary: "检查改动", TS: clock.Now()}
+	sendRunFrame(t, svc, node, "40", "run.progress", frame)
+	// Break the probe: the timeline table is gone, so the below-read fails.
+	if err := st.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("DROP TABLE topic_messages")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	if err := svc.flushExecutionWindows(ctx, node, clock.Now()); err == nil {
+		t.Fatal("probe failure must surface")
+	}
+	window := node.execution["t1"]
+	if window == nil || !window.dirty {
+		t.Fatalf("window dropped or cleared on a probe failure: %+v", window)
+	}
+	if n := countKeys(t, st, anchor+"/update/") + countKeys(t, st, anchor+"/resume/"); n != 0 {
+		t.Fatalf("probe failure wrote rows: %d (%v)", n, pendingKeys(t, st))
+	}
+	// Recovery: the table returns and the next tick patches normally.
+	if err := st.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(store.TopicMessagesSchemaRecovery())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	if err := svc.flushExecutionWindows(ctx, node, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n := countKeys(t, st, anchor+"/update/"); n != 1 {
+		t.Fatalf("recovered flush rows = %d (%v)", n, pendingKeys(t, st))
+	}
+}
+
+// TestFlushResumeDropsStaleWindow: a lifecycle snapshot enqueued while the
+// burst was pending invalidates the resume create — the window is dropped
+// instead of opening a stale second card (the snapshot itself stays).
+func TestFlushResumeDropsStaleWindow(t *testing.T) {
+	svc, st, anchor := timelineHarness(t)
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	ctx := t.Context()
+	node := &nodeState{
+		taskIndex: map[string]taskRef{"t1": {
+			taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "omroot_7",
+			mode: "compact", bot: testBot, chatID: testChat, threadID: "ot_thread_7",
+		}},
+		progress: map[string]*progressWindow{},
+	}
+	deliverVisible(t, st, "om_user_reply")
+	frame := daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1",
+		Label: "组件接入", Type: "thinking", AnalysisSummary: "检查改动", TS: clock.Now()}
+	sendRunFrame(t, svc, node, "40", "run.progress", frame)
+	// A lifecycle snapshot lands before the flush: the window's base is stale.
+	ref := node.taskIndex["t1"]
+	ref.state, ref.revision, ref.lastNotifiedState = stateReviewing, 21, stateRunning
+	enqueued, err := svc.enqueueExecutionLine(ctx, ref, "state/reviewing/21", "", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil)
+	if err != nil || !enqueued {
+		t.Fatalf("transition = %v, %v", enqueued, err)
+	}
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	if err := svc.flushExecutionWindows(ctx, node, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if window := node.execution["t1"]; window != nil {
+		t.Fatalf("stale window survived: %+v", window)
+	}
+	if n := countKeys(t, st, anchor+"/resume/"); n != 1 {
+		t.Fatalf("resume created despite the stale base: %d (%v)", n, pendingKeys(t, st))
+	}
+}

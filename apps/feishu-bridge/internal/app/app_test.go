@@ -5,12 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +17,13 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
 func testLogger() *slog.Logger {

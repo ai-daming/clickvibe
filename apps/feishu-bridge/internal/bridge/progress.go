@@ -498,51 +498,69 @@ func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now 
 			ReplyTo: ref.rootMessage, IntakeCard: card, ExecutionTaskID: ref.taskID,
 		}
 		// Issue #417: a newer visible topic message below the card makes the
-		// coalesced burst open a new card instead of patching the old message
-		// above that conversation. The 45s coalescing window and dispatch
-		// cadence are unchanged; the next flush patches the new anchor.
-		resumeBase := ""
+		// coalesced burst open a fresh anchor instead of patching the old
+		// message above that conversation. The 45s coalescing window and
+		// dispatch cadence are unchanged; the next flush patches the new
+		// anchor. The visibility read is handled on its own: a probe failure
+		// keeps the window retryable and never falls through to a patch.
 		below, err := s.executionCardBelowVisible(ctx, ref, card.Anchor)
-		if err == nil && below {
-			resumeBase = fmt.Sprintf("%s/resume/%d", executionCardKey(ref.issueKey), window.baseID)
-			card.Anchor, card.Heartbeat = resumeBase, false
-			window.snapshot.OutboundPayload.IntakeCard = card
-		}
-		encoded, err := json.Marshal(window.snapshot)
-		if err == nil {
-			item := store.Outbox{
-				Key: fmt.Sprintf("%s/update/%d", card.Anchor, max(card.LastExecutionEvent, card.LastUsageEvent)), IssueKey: ref.issueKey,
-				Bot: ref.bot, ChatID: ref.chatID, RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
-			}
-			var nextID int
-			if resumeBase != "" {
-				item.Key = resumeBase
-				var queued bool
-				if queued, err = s.Store.EnqueueOutbox(ctx, item); err == nil {
-					if !queued {
-						delete(st.execution, taskID)
-						continue
-					}
-					var row store.Outbox
-					row, err = s.Store.OutboxItem(ctx, resumeBase)
-					if err == nil {
-						nextID = row.ID
-					}
-				}
-			} else {
-				nextID, err = s.Store.EnqueueExecutionHeartbeat(ctx, executionCardKey(ref.issueKey), window.baseID, item)
-			}
-			if err == nil && nextID == 0 {
-				delete(st.execution, taskID)
-			} else if err == nil {
-				window.baseID, window.since, window.dirty = nextID, now, false
-			}
-		}
 		if err != nil {
 			window.since = now
 			if firstErr == nil {
-				firstErr = fmt.Errorf("execution heartbeat phase %s: snapshot enqueue: %s", ref.state, store.RootReactionPersistenceCause(err))
+				firstErr = fmt.Errorf("execution heartbeat phase %s: timeline probe: %s", ref.state, store.RootReactionPersistenceCause(err))
 			}
+			continue
+		}
+		resumeBase := ""
+		payloadCard := card
+		key := fmt.Sprintf("%s/update/%d", card.Anchor, max(card.LastExecutionEvent, card.LastUsageEvent))
+		if below {
+			// Build the fresh anchor on an isolated copy: the window keeps
+			// its working card until the enqueue actually succeeded.
+			resumeBase = fmt.Sprintf("%s/resume/%d", executionCardKey(ref.issueKey), window.baseID)
+			cloned := cloneExecutionCard(card)
+			payloadCard = &cloned
+			payloadCard.Anchor, payloadCard.Heartbeat = resumeBase, false
+			key = resumeBase
+		}
+		window.snapshot.OutboundPayload.IntakeCard = payloadCard
+		encoded, err := json.Marshal(window.snapshot)
+		if err != nil {
+			window.since = now
+			if firstErr == nil {
+				firstErr = fmt.Errorf("execution heartbeat phase %s: snapshot encode: %s", ref.state, store.RootReactionPersistenceCause(err))
+			}
+			continue
+		}
+		item := store.Outbox{
+			Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
+			RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
+		}
+		var nextID int
+		if resumeBase != "" {
+			// Atomic stale-window, shape and binding validation inside the
+			// enqueue; a lost race leaves the window retryable.
+			nextID, err = s.Store.EnqueueExecutionResume(ctx, executionCardKey(ref.issueKey), window.baseID, item)
+		} else {
+			nextID, err = s.Store.EnqueueExecutionHeartbeat(ctx, executionCardKey(ref.issueKey), window.baseID, item)
+		}
+		if err == nil && nextID == 0 {
+			delete(st.execution, taskID)
+			continue
+		}
+		if err == nil {
+			if resumeBase != "" {
+				// Switch the working card onto the fresh anchor only after
+				// the create committed; queued reply continuity fields
+				// (steps, revisions) travel inside the same snapshot.
+				card.Anchor = resumeBase
+			}
+			window.baseID, window.since, window.dirty = nextID, now, false
+			continue
+		}
+		window.since = now
+		if firstErr == nil {
+			firstErr = fmt.Errorf("execution heartbeat phase %s: snapshot enqueue: %s", ref.state, store.RootReactionPersistenceCause(err))
 		}
 	}
 	return firstErr

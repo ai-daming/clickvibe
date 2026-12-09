@@ -1646,3 +1646,88 @@ func TestQueuedReplyNeverReopensClosedCard(t *testing.T) {
 		t.Fatalf("reply replay created a snapshot: %s vs %s (%v)", after.Key, before.Key, err)
 	}
 }
+
+// TestLegacyClosedAnchorFreezesAgainstTerminalEvents is the issue #417
+// follow-up: a historical closed anchor recorded without task attribution
+// (old JSON, no ExecutionTaskID) must not be repainted by a later terminal
+// event or by late background activity, while the legacy resume via an
+// active transition keeps opening a fresh card exactly as before.
+func TestLegacyClosedAnchorFreezesAgainstTerminalEvents(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	ctx := t.Context()
+	anchor := executionCardKey(testIssue)
+	legacy := store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, Finished: true, WaitingForInput: true, CardOnly: true,
+	}}
+	payload, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A later merged transition must not repaint the legacy closed card.
+	ref := taskRef{issueKey: testIssue, state: stateMerged, rootMessage: "om_root", mode: "compact"}
+	if _, err := svc.enqueueExecutionLine(ctx, ref, "state/merged/3", "", "已合并交付", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil || item.ID != seeded.ID {
+		t.Fatalf("legacy anchor repainted by a terminal event: %s (%v)", item.Key, err)
+	}
+
+	// Late background worker activity freezes the same way.
+	waitingRef := taskRef{issueKey: testIssue, state: stateNeedsInput, rootMessage: "om_root", mode: "compact"}
+	if _, err := svc.enqueueExecutionLine(ctx, waitingRef, "9", "🛠️ Worker · 正在分析", "", time.Now(),
+		executionWorker("worker", 8, "w-1", 1, "组件接入", "🛠️ 组件接入", "running", "正在分析", time.Now()),
+		&executionDetail{role: "worker", actorID: "w-1", runID: 8, title: "🛠️ 组件接入", text: "正在分析"},
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if item, err := st.LatestExecutionCardProgress(ctx, anchor); err != nil || item.ID != seeded.ID {
+		t.Fatalf("legacy anchor repainted by late activity: %s (%v)", item.Key, err)
+	}
+
+	// The legacy resume via an active transition still opens a new card.
+	running := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	if enqueued, err := svc.enqueueExecutionLine(ctx, running, "state/running/4", "", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil || !enqueued {
+		t.Fatalf("legacy resume = %v, %v", enqueued, err)
+	}
+	if n := countKeys(t, st, anchor+"/resume/"); n != 1 {
+		t.Fatalf("legacy resume lost: %d (%v)", n, pendingKeys(t, st))
+	}
+}
+
+// TestAnchorRowsNeverCarryHeartbeat pins the app contract (issue #417
+// follow-up): anchor creates marked as heartbeats are completed without a
+// send, so every path opening a new card — queued reply, legacy resume,
+// below-card conversion — must clear the flag.
+func TestAnchorRowsNeverCarryHeartbeat(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	ctx := t.Context()
+	anchor := executionCardKey(testIssue)
+	// An accepted reply opening the first card with a visual line.
+	replyRef := taskRef{taskID: "t1", issueKey: testIssue, state: stateQueued, rootMessage: "om_root", mode: "compact", revision: 5}
+	if _, err := svc.enqueueExecutionLine(ctx, replyRef, "5", "🛠️ Worker · 已派发", "", time.Now(),
+		executionWorker("worker", 8, "w-1", 1, "组件接入", "🛠️ 组件接入", "running", "已派发", time.Now()),
+		&executionDetail{role: "worker", actorID: "w-1", runID: 8, title: "🛠️ 组件接入", text: "已派发"},
+		store.ExecutionNotice{}, nil, &executionReply{eventID: "5", metadata: daemonclient.HumanReply{Source: "feishu", Summary: "用方案A"}},
+		executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := decodePayload(t, item)
+	if item.Key != snap.IntakeCard.Anchor || snap.IntakeCard.Heartbeat {
+		t.Fatalf("reply anchor row carries a heartbeat flag or drifted: %s %+v", item.Key, snap.IntakeCard)
+	}
+}

@@ -1368,7 +1368,7 @@ func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, late
 	}
 	anchorKey := previous.IntakeCard.Anchor
 	if latest.Key == anchorKey {
-		below, err := s.topicVisibleBelow(ctx, ref, latest.MessageID)
+		below, err := s.topicVisibleBelow(ctx, ref, latest)
 		if err != nil {
 			return false, err
 		}
@@ -1385,7 +1385,7 @@ func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, late
 	if err := json.Unmarshal(anchor.Payload, &original); err != nil {
 		return false, err
 	}
-	below, err := s.topicVisibleBelow(ctx, ref, anchor.MessageID)
+	below, err := s.topicVisibleBelow(ctx, ref, anchor)
 	if err != nil {
 		return false, err
 	}
@@ -1398,18 +1398,22 @@ func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, late
 }
 
 // topicVisibleBelow consults the durable topic timeline for visible
-// non-progress messages delivered below the card message (issue #417).
-// Messages the Bridge never observed — pre-feature anchors, missed events —
-// leave no evidence and keep in-place patching allowed.
-func (s *Service) topicVisibleBelow(ctx context.Context, ref taskRef, cardMessageID string) (bool, error) {
-	if cardMessageID == "" || ref.bot == "" || ref.chatID == "" || ref.rootMessage == "" {
+// non-progress messages delivered below the delivered card anchor
+// (issue #417). A delivered anchor's enqueue instant is the safe baseline
+// for positions the table cannot know (pre-feature anchors, completions
+// recorded after an admission): new post-upgrade conversation therefore
+// stops patching a legacy card too. Messages the Bridge never observed —
+// offline-window arrivals, unconfigured chats — stay unobservable and keep
+// in-place patching allowed.
+func (s *Service) topicVisibleBelow(ctx context.Context, ref taskRef, anchor store.Outbox) (bool, error) {
+	if ref.bot == "" || ref.chatID == "" || ref.rootMessage == "" {
 		return false, nil
 	}
-	return s.Store.TopicVisibleMessageBelowCard(ctx, ref.bot, ref.chatID, ref.rootMessage, ref.threadID, cardMessageID)
+	return s.Store.TopicVisibleMessageBelowCard(ctx, ref.bot, ref.chatID, ref.rootMessage, ref.threadID, anchor.MessageID, anchor)
 }
 
-// executionCardBelowVisible resolves the anchor card's delivered message id
-// and checks the topic timeline for newer visible conversation below it.
+// executionCardBelowVisible resolves the anchor card row and checks the
+// topic timeline for newer visible conversation below it.
 func (s *Service) executionCardBelowVisible(ctx context.Context, ref taskRef, anchorKey string) (bool, error) {
 	if anchorKey == "" {
 		return false, nil
@@ -1421,7 +1425,7 @@ func (s *Service) executionCardBelowVisible(ctx context.Context, ref taskRef, an
 	if err != nil {
 		return false, err
 	}
-	return s.topicVisibleBelow(ctx, ref, anchor.MessageID)
+	return s.topicVisibleBelow(ctx, ref, anchor)
 }
 
 // enqueueExecutionLine persists one execution snapshot. A non-zero notice
@@ -1667,7 +1671,11 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			// opens a new card or leaves the record untouched. An attributed
 			// card is required so legacy snapshots without a task id stay
 			// resumable exactly as before.
-			closedAnchor := !otherTask && sameTask && previous.ExecutionTaskID != "" && old.Finished
+			// The freeze reads the persisted terminal/wait state, so
+			// historical anchors recorded before task attribution existed
+			// (legacy JSON without ExecutionTaskID) freeze exactly the same
+			// way; active transitions above still resume onto a new card.
+			closedAnchor := !otherTask && old.Finished
 			// A queued resume carrying an accepted human reply always opens a
 			// new card instead of patching the closed one — attributed cards
 			// and legacy snapshots without a task id alike — and running and
@@ -1732,22 +1740,23 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				card.ReplyCard = reply != nil || old.ReplyCard && final == ""
 				// Issue #417: eligible progress on an open card with a newer
 				// visible topic message below it starts a new card — patching
-				// would jump the fresh activity above that conversation.
-				// Closure snapshots keep patching the card they close.
-				if !card.Finished || ref.state == stateQueued || ref.state == stateWaitingDeps {
-					below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor)
-					if err != nil {
-						return false, err
+				// would jump the fresh activity above that conversation. A
+				// closure arriving after newer conversation must itself
+				// appear at bottom, so it opens the new card carrying the
+				// final state; only a closure that was still eligible at
+				// enqueue time may patch in place, and the dispatch-level
+				// check never drops it (final lifecycle status survives the
+				// enqueue-to-dispatch race).
+				if below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor); err != nil {
+					return false, err
+				} else if below {
+					if ref.localProgress && !cardProven {
+						// An unproven reconnect scope only checkpoints.
+						return saveUsageOnly()
 					}
-					if below {
-						if ref.localProgress && !cardProven {
-							// An unproven reconnect scope only checkpoints.
-							return saveUsageOnly()
-						}
-						card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
-						key = card.Anchor
-						card.ReplyCard = false
-					}
+					card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+					key = card.Anchor
+					card.ReplyCard = false
 				}
 			}
 		}
@@ -1791,7 +1800,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if snapshot.BranchHighlight != "" {
 		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: snapshot.BranchHighlight})
 	}
-	card.Heartbeat = visual && active && ref.localProgress && !transport
+	// Anchor rows are card creations: the app completes creates marked as
+	// heartbeats without sending, so a new card never carries the flag.
+	card.Heartbeat = key != card.Anchor && visual && active && ref.localProgress && !transport
 	snapshot.Text, snapshot.ReplyTo, snapshot.IntakeCard = final, ref.rootMessage, &card
 	enqueued, err := s.enqueueExecutionSnapshot(ctx, ref, key, snapshot)
 	if enqueued && fallbackReason != "" {

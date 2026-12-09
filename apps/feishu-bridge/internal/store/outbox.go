@@ -29,6 +29,12 @@ type Outbox struct {
 	Root           bool      `json:"root"`
 	FirstAttemptAt time.Time `json:"first_attempt_at"`
 	Status         string    `json:"status"`
+	// CreatedAt is the row's enqueue instant. The topic-timeline probe uses
+	// the row's FirstAttemptAt (the dispatch instant) as the safe below-card
+	// baseline for anchors whose Feishu message predates the timeline table
+	// or completed after an admission (issue #417); CreatedAt rides along
+	// for diagnostics.
+	CreatedAt time.Time `json:"-"`
 }
 
 // ExecutionHeartbeatInterval applies to both enqueue and PATCH admission.
@@ -389,6 +395,7 @@ func scanOutboxExtra(row rowScanner, extra ...any) (Outbox, error) {
 	}
 	o.Root = root != 0
 	o.FirstAttemptAt = fromMS(firstAttempt)
+	o.CreatedAt = fromMS(created)
 	return o, nil
 }
 
@@ -491,6 +498,75 @@ func executionTaskStillBound(tx *Tx, item Outbox, taskID string) (bool, error) {
 		(binding.RootMessageID == "" || item.RootMessageID == "" || binding.RootMessageID == item.RootMessageID), nil
 }
 
+// EnqueueExecutionResume atomically opens the coalesced heartbeat burst's
+// fresh anchor (issue #417): the same stale-window and binding guards as
+// EnqueueExecutionHeartbeat apply — a concurrently queued lifecycle snapshot
+// invalidates the resume, a changed task binding refuses it — and the row is
+// only inserted when the window was still current. It returns the new row id
+// for the caller's baseID continuity, or 0 when the window went stale. The
+// item must already carry the full snapshot with Anchor == Key, Heartbeat
+// cleared and the phase still active: the app ignores anchor creates marked
+// as heartbeats.
+func (s *Store) EnqueueExecutionResume(ctx context.Context, firstAnchor string, baseID int, item Outbox) (int, error) {
+	var nextID int
+	err := s.Change(ctx, func(tx *Tx) error {
+		nextID = 0
+		latest, err := scanOutbox(tx.QueryRow(latestExecutionCardQuery, firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+		if errors.Is(err, ErrNotFound) || (err == nil && latest.ID != baseID) {
+			return nil // stale window: a newer snapshot already exists
+		}
+		if err != nil {
+			return err
+		}
+		// The item is an anchor creation (Key == Anchor), not an update row,
+		// so the shape is validated directly instead of through the PATCH
+		// row decoder.
+		var next OutboundPayload
+		if err := json.Unmarshal(item.Payload, &next); err != nil {
+			return err
+		}
+		var previous OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return err
+		}
+		card := next.IntakeCard
+		old := previous.IntakeCard
+		if old == nil || card == nil || card.Anchor != item.Key ||
+			old.Finished || old.WaitingForInput || card.Finished || card.WaitingForInput ||
+			!card.CardOnly || card.Heartbeat || card.LastExecutionEvent < old.LastExecutionEvent ||
+			card.LastUsageEvent < old.LastUsageEvent || next.ExecutionTaskID == "" ||
+			(previous.ExecutionTaskID != "" && previous.ExecutionTaskID != next.ExecutionTaskID) {
+			return nil
+		}
+		switch card.Phase {
+		case "running", "reviewing", "merging":
+		default:
+			return nil
+		}
+		current, err := executionTaskStillBound(tx, item, next.ExecutionTaskID)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return nil // the task moved bindings; the window retries instead
+		}
+		added, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil {
+			return err
+		}
+		if !added {
+			return nil // the resume anchor already exists; drop the window
+		}
+		row, err := readOutboxTx(tx, item.Key)
+		if err != nil {
+			return err
+		}
+		nextID = row.ID
+		return nil
+	})
+	return nextID, err
+}
+
 // LatestExecutionUsageCheckpoint finds the newest usage checkpoint row
 // (issue #395) in the caller's dedicated namespace: the latest inserted
 // key from baseKey+"/" through baseKey+"0" — the same bounded key ordering
@@ -571,6 +647,30 @@ func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), 
 		return true, nil
 	}
 	return false, rows.Err()
+}
+
+// executionPatchCoveredTx reports whether an execution progress row's
+// anchored card no longer sits at the topic bottom. Ordinary Intake rows and
+// final/merged rows are out of scope: finals keep their visibility so a
+// raced closure still delivers its lifecycle status.
+func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, error) {
+	card := p.IntakeCard
+	if card == nil || card.Finished || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
+		return false, nil
+	}
+	anchor, err := readOutboxTx(tx, card.Anchor)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	bot, chat, bindRoot, err := effectiveOutboxScopeTx(tx, item)
+	if err != nil {
+		return false, err
+	}
+	root := EffectiveCardPatchRoot(p, item.RootMessageID, bindRoot)
+	return topicVisibleBelow(tx.ctx, tx, bot, chat, root, item.ThreadID, anchor.MessageID, anchor)
 }
 
 // supersedingCardEvidence is the supersession probe the PATCH checkpoint
@@ -1352,6 +1452,23 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 					return err
 				}
 			}
+			// Issue #417: the definitive below-card check runs inside this
+			// first-claim transaction, after the effective recipient scope
+			// is resolved — a visible topic message admitted while the auth
+			// or gate work ran still stops the PATCH here, before any
+			// dispatch. Open progress rows only: merged and final rows keep
+			// their visibility (a raced closure still patches so the final
+			// lifecycle status is never dropped), and already-claimed or
+			// parked rows never reach this branch.
+			if !hit {
+				covered, err := executionPatchCoveredTx(tx, item, p)
+				if err != nil {
+					return err
+				}
+				if covered {
+					evidence, hit = "newer visible topic message below the card", true
+				}
+			}
 			if hit {
 				if card.Finished && !card.CardOnly && p.Text != "" {
 					// Persist the durable text conversion before reporting
@@ -1999,11 +2116,17 @@ func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string
 		if item.Key != p.IntakeCard.Anchor {
 			return nil // PATCH receipt: the anchor message keeps its position
 		}
-		card = 1
+		if strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) {
+			// Only execution-card anchor creations hold a timeline position.
+			card = 1
+		}
+		// Ordinary Intake card creates (progress cards, preflight notices)
+		// are visible conversation like any posted message, so they record
+		// card=0 below.
 	} else if p.Text == "" {
 		return nil // reactions, scans and other non-post completions
 	}
-	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, ms(now))
+	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, "outbox", ms(now))
 }
 
 // recordIntakeScopeDelivery scopes a confirmed plain-text reply to its

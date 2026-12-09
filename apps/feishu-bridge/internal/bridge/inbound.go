@@ -652,18 +652,19 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 	default:
 		return nil
 	}
+	// Issue #417: only an actual successful non-discussion reply is
+	// acknowledged by the execution card itself — the daemon emits
+	// human_reply (and therefore the reply card with the accepted answer
+	// and the queued phase) exclusively for action "reply", so an approved
+	// merge, resume or resolve_unmerged keeps its original queued text as
+	// the only acknowledgement. waiting_deps results produce no reply card
+	// either (the SSE reply gate covers queued/running only), so they keep
+	// the text fallback too. The durable outcome stays recorded either way.
+	if plan.Kind == actReply && plan.ReplyKind != replyDiscussion && task.State == stateQueued &&
+		s.cardOwnsReplyAcknowledgement(ctx, binding, plan) {
+		return s.Store.RecordActionOutcomeQuiet(ctx, plan.Key)
+	}
 	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
-		// Issue #417: an accepted inbound reply that sends the task back to
-		// the queue is acknowledged by the execution card itself — the reply
-		// opens (or updates) the card that shows the accepted answer and the
-		// queued phase. The duplicate success text is suppressed while the
-		// durable outcome stays recorded, and the scheduling-only queue
-		// snapshot reads are skipped with it. Quiet routes, discussion
-		// replies, refusals and uncertain outcomes keep their own texts, and
-		// a binding without any execution card still gets the plain ack.
-		if s.cardOwnsReplyAcknowledgement(ctx, binding) {
-			return s.Store.RecordActionOutcomeQuiet(ctx, plan.Key)
-		}
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue
@@ -676,10 +677,14 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 }
 
 // cardOwnsReplyAcknowledgement reports whether an execution card will carry
-// the accepted reply's status for this binding: compact/verbose routes with
-// a card anchor in the local store. Quiet routes have no execution cards,
-// and cardless bindings fall back to the plain success text.
-func (s *Service) cardOwnsReplyAcknowledgement(ctx context.Context, binding *store.Binding) bool {
+// the accepted reply's status for this binding: the same task, the bound
+// topic and a compact/verbose route with a card anchor in the local store.
+// Quiet routes have no execution cards, and cardless bindings fall back to
+// the plain success text.
+func (s *Service) cardOwnsReplyAcknowledgement(ctx context.Context, binding *store.Binding, plan *actionPlan) bool {
+	if plan.TaskID != binding.TaskID {
+		return false
+	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 	if !ok || route.NotifyMode == config.NotifyQuiet {
 		return false

@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS topic_messages (
 	thread_id TEXT NOT NULL DEFAULT '',
 	message_id TEXT NOT NULL,
 	card INTEGER NOT NULL DEFAULT 0,
+	source TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS topic_message_id
@@ -252,6 +253,10 @@ func ensureTopicTimelineSchema(tx *Tx) error {
 	_, err := tx.Exec(topicMessagesSchema)
 	return err
 }
+
+// TopicMessagesSchemaRecovery re-creates the topic_messages table after a
+// dropped table in tests; production opens always run ensure.
+func TopicMessagesSchemaRecovery() string { return topicMessagesSchema }
 
 // These indexes are compatible with older v2 binaries. Writable Open installs
 // them even when no versioned migration is needed.
