@@ -15,6 +15,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+func newGitMergeQueue(db *store.Store, cfg config.Config) *mergequeue.Queue {
+	return mergequeue.New(db, mergequeue.Git{
+		Root:  filepath.Join(cfg.StateDir, "git-integrations"),
+		Proxy: cfg.Proxy,
+	}, cfg.GitMergeQueueMaxChecks)
+}
+
 // runGitDeliver is the standalone entry for an operator or a trusted Issue
 // adapter supplying its independently reviewed commit. It can also recover
 // an interrupted standalone delivery by taking the same change identity.
@@ -52,7 +59,7 @@ func runGitDeliver(ctx context.Context, args []string, out, diagnostics io.Write
 			return err
 		}
 		defer db.Close()
-		queue := mergequeue.New(db, mergequeue.Git{Root: filepath.Join(cfg.StateDir, "git-integrations")}, cfg.GitMergeQueueMaxChecks)
+		queue := newGitMergeQueue(db, cfg)
 		result, err := queue.Submit(ctx, mergequeue.Request{
 			Lane: mergequeue.Lane(repo.Repo, repo.BaseBranch, opt.Remote), TaskID: "standalone:" + *taskID,
 			Remote: opt.Remote, Branch: repo.BaseBranch, Ref: *ref, Head: *head,
