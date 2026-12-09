@@ -401,27 +401,14 @@ func (e *Engine) deliverLeadDone(ctx context.Context, task *store.Task, repo con
 		sameHead = true
 	}
 	if sameHead {
-		deliveryCtx := context.WithValue(ctx, sameHeadDeliveryKey{}, sameHeadDelivery{
+		ctx = context.WithValue(ctx, sameHeadDeliveryKey{}, sameHeadDelivery{
 			base: latest, body: leadDoneBody(*task, plan.Verdict), verdict: plan.Verdict,
 		})
-		deliveryCtx = context.WithValue(deliveryCtx, leadEffectTurnKey{}, decision.TurnID)
-		if err := e.claimLeadDecision(deliveryCtx, task, decision, nil); err != nil {
-			return err
-		}
-		if err := e.afterPush(deliveryCtx, task, repo, head); err != nil {
-			return err
-		}
-		// Only a fully delivered phase serves the checkpoint; a failed
-		// afterPush must keep it for the resume path.
-		removeLeadCheckpoint(checkpoint)
-		return nil
 	}
-	// The controller completed cleanly and the lead phase is delivering:
-	// the checkpoint is only served once pushLeadCandidate succeeded, so a
-	// failed push keeps it for the resume path.
-	if err := e.pushLeadCandidate(ctx, task, repo, ws, head, latest, decision); err != nil {
+	if err := e.deliverLeadCandidate(ctx, task, repo, ws, head, latest, decision, sameHead); err != nil {
 		return err
 	}
+	// Only a fully delivered phase serves the checkpoint.
 	removeLeadCheckpoint(checkpoint)
 	return nil
 }
@@ -750,11 +737,8 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	for _, option := range verdict.Options {
 		question += "\n- " + github.RedactDiagnostic(option)
 	}
-	if err := tx.RetireLeadBlocker(task.ID); err != nil {
-		return err
-	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
-	if err := tx.SaveTask(&task); err != nil {
+	if err := tx.SaveLeadWait(&task); err != nil {
 		return err
 	}
 	return tx.NewAttention(task, "needs_input", safeAttentionReport(question))

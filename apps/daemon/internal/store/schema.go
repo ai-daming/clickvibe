@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 21
+const schemaVersion = 22
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -869,6 +869,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 21:
+			if err := migrateV22(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -907,6 +912,24 @@ func migrateV19(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 19")
+	return err
+}
+
+// migrateV22 appends the execution generation counter behind the SaveTask
+// CAS guard. Legacy rows start with a zero generation; databases that
+// already carry the column (rewound mixed-shape lineages) skip the add and
+// keep their counters.
+func migrateV22(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "execution_generation")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 22")
 	return err
 }
 

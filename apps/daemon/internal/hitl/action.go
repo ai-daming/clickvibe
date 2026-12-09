@@ -300,7 +300,12 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		}
 	}
 	if action == "reply" {
-		err = tx.SaveTaskWithHumanReply(&task, displayReply(channel, input.ReplySource, text))
+		reply := displayReply(channel, input.ReplySource, text)
+		if retainSlot {
+			err = tx.SaveRetainedWorkerReply(&task, reply)
+		} else {
+			err = tx.SaveTaskWithHumanReply(&task, reply)
+		}
 	} else {
 		err = tx.SaveTask(&task)
 	}

@@ -309,13 +309,9 @@ func TestLeadGitHubMetadataPartialSuccessRecoverySkipsCompletedField(t *testing.
 	// field is skipped from its durable marker without any write or check.
 	host.titleBlocked = false
 	confirm := (reconcile.Effect{Kind: reconcile.UpdateGitHubMetadata, Identity: head}).ConfirmAction()
-	err = engine.Store.Change(context.Background(), func(tx *store.Tx) error {
-		current, err := tx.Task(task.ID)
-		if err != nil {
-			return err
-		}
+	current, err = engine.Store.UpdateTask(context.Background(), task.ID, store.Running, func(current *store.Task) error {
 		current.ReconcileAction = confirm
-		return tx.SaveTask(&current)
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -550,5 +546,47 @@ func TestLeadGitHubMetadataReadBackFailureReconcilesWithoutReplay(t *testing.T) 
 	if host.titleAttempts != 1 || host.titleEdits != 1 || host.titleReads != 3 || host.issueBodyEdits != 0 {
 		t.Fatalf("reconciliation: title attempts=%d writes=%d reads=%d issue writes=%d",
 			host.titleAttempts, host.titleEdits, host.titleReads, host.issueBodyEdits)
+	}
+}
+
+func TestLeadGitHubMetadataRejectsEffectRoundTrip(t *testing.T) {
+	for _, actualTitle := range []string{"old title", "new title"} {
+		t.Run(actualTitle, func(t *testing.T) {
+			engine, host, task, repo, head := metadataFixture(t, "Change the title")
+			ctx := t.Context()
+			persistEdits(t, engine.Store, task, &leadGitHubEdits{
+				AttentionID: 1, PRTitle: &githubTextEdit{Expected: "old title", Desired: "new title"},
+			})
+			host.prMeta.Title = actualTitle
+			originalEffect := task.PendingEffect
+			var successor store.Task
+			for _, effect := range []string{"push:different-candidate", originalEffect} {
+				var err error
+				successor, err = engine.Store.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error {
+					t.PendingEffect = effect
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := engine.updateDelivery(ctx, &task, func(t *store.Task) {
+				t.PendingEffect = "update_pr_body:" + head
+			}); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("PR delivery accepted an old generation: %v", err)
+			}
+			if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("metadata delivery accepted an old generation: %v", err)
+			}
+			current, err := engine.Store.Task(ctx, task.ID)
+			if err != nil || current.Revision != successor.Revision || current.PendingEffect != originalEffect ||
+				task.ExecutionGeneration == successor.ExecutionGeneration || host.titleAttempts != 0 {
+				t.Fatalf("stale delivery changed the journal, snapshot, or title: %v", err)
+			}
+			rows, err := engine.pendingLeadGitHubEdits(ctx, task.ID)
+			if err != nil || len(rows) != 1 || rows[0].Candidate != "" {
+				t.Fatalf("stale delivery changed the metadata record: %v", err)
+			}
+		})
 	}
 }

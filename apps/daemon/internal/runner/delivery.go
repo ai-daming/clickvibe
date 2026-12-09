@@ -335,7 +335,8 @@ func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*
 }
 
 func sameDeliverySnapshot(current, expected store.Task) bool {
-	return current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
+	return current.ExecutionGeneration == expected.ExecutionGeneration &&
+		current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
 		current.ReconcileAction == expected.ReconcileAction && current.Branch == expected.Branch &&
 		current.PRNumber == expected.PRNumber && current.PRBody == expected.PRBody &&
 		current.ReviewedSHA == expected.ReviewedSHA && current.ApprovedSHA == expected.ApprovedSHA &&

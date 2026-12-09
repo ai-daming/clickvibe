@@ -1,10 +1,14 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -609,5 +613,172 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 				t.Fatal("the released task was never admitted")
 			}
 		})
+	}
+}
+
+func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
+	t.Run("original claim", func(t *testing.T) { testDispatchFailedFinalizationReleasesSlot(t, false) })
+	t.Run("owned push journal", func(t *testing.T) { testDispatchFailedFinalizationReleasesSlot(t, true) })
+}
+
+func testDispatchFailedFinalizationReleasesSlot(t *testing.T, journalDuringExecution bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "org/repo"
+	now := time.Now()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.NeedsInput, CreatedAt: now},
+		{Repo: repo, IssueKey: repo + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now.Add(time.Second)},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{State: store.NeedsInput})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("fixture task: %+v (%v)", tasks, err)
+	}
+	id := tasks[0].ID
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(tasks[0], store.NeedsInput, "Choose a route"); err != nil {
+			return err
+		}
+		_, err := hitl.Apply(ctx, tx, id, "reply", hitl.ChannelControlAPI, []byte(`{"text":"Use the original route"}`))
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`CREATE TRIGGER fail_reconcile BEFORE INSERT ON attentions
+			WHEN NEW.kind='reconcile_required'
+			BEGIN SELECT RAISE(ABORT, 'private stored value must stay private'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.OpenAttention(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.PendingActorMessages(ctx, id, store.LeadActorID(id))
+	if err != nil || len(original) != 1 {
+		t.Fatalf("fixture mailbox: %+v (%v)", original, err)
+	}
+	const pending = "push:fixture-head"
+	if !journalDuringExecution {
+		if _, err := db.UpdateTask(ctx, id, store.Queued, func(t *store.Task) error {
+			t.PendingEffect = pending
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logs bytes.Buffer
+	logger := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(logger)
+
+	first := make(chan store.Task, 1)
+	release := make(chan error, 1)
+	next := make(chan store.Task, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Dispatch(ctx, db, 1, func(context.Context) ([]string, error) { return []string{repo}, nil },
+			func(ctx context.Context, task store.Task) error {
+				if task.ID == id {
+					first <- task
+					select {
+					case err := <-release:
+						return err
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				next <- task
+				<-ctx.Done()
+				return ctx.Err()
+			})
+	}()
+	defer func() { cancel(); <-done }()
+	var claimed store.Task
+	select {
+	case claimed = <-first:
+	case <-ctx.Done():
+		t.Fatal("first task was not executed")
+	}
+	if err := steerFinalizationFixture(ctx, db, id); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := db.UpdateTask(ctx, id, store.Running, func(task *store.Task) error {
+		task.LeadSessionID = "refreshed-session"
+		if journalDuringExecution {
+			task.PendingEffect = pending
+		}
+		return nil
+	})
+	if err != nil || saved.Revision <= claimed.Revision {
+		t.Fatalf("same-execution writes: %+v (%v)", saved, err)
+	}
+	operation := "base fetch failed"
+	if journalDuringExecution {
+		operation = "push candidate failed"
+	}
+	exit := fmt.Errorf("%s: %w\nBearer fixtureSecret", operation, context.DeadlineExceeded)
+	if journalDuringExecution {
+		exit = store.EffectExecutionError{TaskID: id, ClaimGeneration: claimed.ExecutionGeneration,
+			EffectGeneration: saved.ExecutionGeneration, Cause: exit}
+	}
+	release <- exit
+	select {
+	case second := <-next:
+		if second.IssueNumber != 2 {
+			t.Fatalf("wrong next claim: %+v", second)
+		}
+	case <-ctx.Done():
+		t.Fatal("failed finalization stranded the only slot")
+	}
+	if count, err := db.ActiveCount(ctx); err != nil || count != 1 {
+		t.Fatalf("slot count must include only the newly running task: %d (%v)", count, err)
+	}
+	current, err := db.Task(ctx, id)
+	if err != nil || current.State != store.Running || current.Revision != saved.Revision || current.PendingEffect != pending ||
+		current.LeadSessionID != saved.LeadSessionID || !reflect.DeepEqual(current.Steering, saved.Steering) {
+		t.Fatalf("failed transition changed durable task: %+v (%v)", current, err)
+	}
+	open, err := db.OpenAttention(ctx, id)
+	if err != nil || open.ID != old.ID || open.Revision != old.Revision || open.Status != "open" {
+		t.Fatalf("failed transition retired the blocker: %+v (%v)", open, err)
+	}
+	mail, err := db.PendingActorMessages(ctx, id, store.LeadActorID(id))
+	if err != nil || len(mail) != 2 || !reflect.DeepEqual(mail[:1], original) || mail[1].Kind != store.MailboxSteer {
+		t.Fatalf("failed transition changed the mailbox: %+v (%v)", mail, err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed int
+	for _, event := range events {
+		if event.TaskID == id && event.Type == "attention.changed" {
+			changed++
+		}
+	}
+	if changed != 1 {
+		t.Fatalf("failed transition published blocker events: %d", changed)
+	}
+	cancel()
+	<-done
+	output := logs.String()
+	if !strings.Contains(output, "running stage: "+operation+": context deadline exceeded") ||
+		!strings.Contains(output, "persist reconcile pause: SQLite error (code 1811)") ||
+		strings.Contains(output, "private stored value") || strings.Contains(output, "fixtureSecret") ||
+		strings.Contains(output, "/resume") || strings.Count(output, "\n") != 1 {
+		t.Fatalf("unsafe or incomplete finalization diagnostic: %q", output)
 	}
 }
