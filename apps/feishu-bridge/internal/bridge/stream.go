@@ -379,7 +379,14 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		} else {
 			activity = executionActivity(progress)
 		}
-		metadataOnly := activity == "" && (frame.TokensIn != nil || frame.TokensOut != nil)
+		// The daemon attaches counters to real actions as well as usage
+		// updates. Codex usage notifications also carry a timestamp and action.
+		action := strings.TrimSpace(progress.Action)
+		timedAction := !progress.TS.IsZero() && strings.TrimSpace(progress.Type) != "" && action != ""
+		unprojectedWithCounters := activity == "" && (frame.TokensIn != nil || frame.TokensOut != nil)
+		if action == "thread/tokenUsage/updated" || (unprojectedWithCounters && !timedAction) {
+			return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
+		}
 		var line string
 		var worker *store.ExecutionWorker
 		var detail *executionDetail
@@ -396,16 +403,17 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				runID: progress.RunID, title: actor, text: activity,
 			}
 		}
-		if metadataOnly {
-			return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
-		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
 			handled, err := s.resumeExecutionProgress(ctx, st, ev.ID, progress, kind, activity, line, worker, detail, usage)
 			if handled || err != nil {
 				return err
 			}
-			// Cold activity can discover a task. Counter-only frames keep
-			// the local metadata path even without a card.
+			if unprojectedWithCounters {
+				// A verified card can observe these frames locally.
+				// Otherwise keep collecting usage without task discovery.
+				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
+			}
+			// Preserve cold discovery for legacy and projected activity.
 			if err := s.hydrateProgressTask(ctx, st, progress.TaskID); err != nil {
 				return err
 			}

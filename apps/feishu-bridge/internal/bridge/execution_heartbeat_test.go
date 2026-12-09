@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -453,5 +454,135 @@ func TestExecutionHeartbeatReconnectCoalescesTimedActivity(t *testing.T) {
 		ExecutionUsageSuffix(card, "worker", "worker-a", 8) != "（m，入 1.4K）" ||
 		len(cold.taskIndex) != 0 || countKeys(t, db, "progress:") != 0 {
 		t.Fatalf("unexpected reconnected heartbeat projection: %+v", card)
+	}
+}
+
+func TestExecutionHeartbeatDaemonProgressWithCounters(t *testing.T) {
+	for _, cold := range []bool{false, true} {
+		name := "indexed card"
+		if cold {
+			name = "cold reconnect"
+		}
+		t.Run(name, func(t *testing.T) {
+			route := testRoute("verbose")
+			svc, db := newTestService(t, route)
+			clock := newFakeClock()
+			svc.Now = clock.Now
+			ctx := t.Context()
+			task := testTask(stateRunning)
+			binding := seedBinding(t, db, testIssue, testRequester, stateRunning)
+			if err := db.UpdateBindingTask(ctx, testIssue, testNode, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			ref := svc.executionTaskRef(route, binding, &task)
+			anchor := executionCardKey(testIssue)
+			node := &nodeState{taskIndex: map[string]taskRef{task.ID: ref}}
+			started := clock.Now()
+			run := daemonclient.RunLifecycle{
+				TaskID: task.ID, Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1, StartedAt: started,
+			}
+			sendRunFrame(t, svc, node, "10", "run.started", run)
+			sendRunFrame(t, svc, node, "11", "run.progress", daemonclient.Progress{
+				TaskID: task.ID, Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1,
+				Type: "bash", Action: "bash go test ./...", TS: started.Add(time.Second), ElapsedMS: 1000,
+			})
+			clock.Advance(store.ExecutionHeartbeatInterval)
+			if err := svc.flushProgressWindows(ctx, node); err != nil {
+				t.Fatal(err)
+			}
+			before, original := latestExecutionCard(t, db, anchor)
+			for _, key := range []string{anchor, before.Key} {
+				if err := db.CompleteOutbox(ctx, key, "om_card"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cold {
+				client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+					Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+						t.Errorf("heartbeat made an unexpected daemon request: %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}),
+				})
+				svc.Owners[testRepo] = client
+				node = &nodeState{client: client}
+			}
+
+			flush := func(elapsed time.Duration) {
+				t.Helper()
+				clock.Advance(elapsed)
+				if err := svc.flushProgressWindows(ctx, node); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, tc := range []struct {
+				id                        int64
+				frameType, action, suffix string
+				offset                    time.Duration
+				in, out                   int64
+			}{
+				{12, "message", "message_update", "", 2 * time.Second, 0, 0},
+				{13, "result", "turn/completed", "（入 1.2K / 出 20）", 3 * time.Second, 1200, 20},
+			} {
+				at := started.Add(tc.offset)
+				// Mirror Writer.progressPayload, including both explicit counters.
+				sendRunFrame(t, svc, node, strconv.FormatInt(tc.id, 10), "run.progress", map[string]any{
+					"task_id": task.ID, "run_id": 8, "parent_run_id": nil,
+					"role": "worker", "actor_id": "worker-a", "attempt": 1, "label": "",
+					"type": tc.frameType, "action": tc.action, "ts": at, "elapsed_ms": tc.offset.Milliseconds(),
+					"tokens_in": tc.in, "tokens_out": tc.out,
+				})
+				flush(44 * time.Second)
+				if row, _ := latestExecutionCard(t, db, anchor); row.Key != before.Key {
+					t.Errorf("event %d queued %s before the heartbeat interval, prior row %s", tc.id, row.Key, before.Key)
+				}
+				flush(time.Second)
+				row, snapshot := latestExecutionCard(t, db, anchor)
+				card := snapshot.IntakeCard
+				if !card.Heartbeat || card.LastExecutionEvent != tc.id ||
+					len(card.ActiveRuns) != 1 || !card.ActiveRuns[0].LastObservedAt.Equal(at) ||
+					card.ActiveRuns[0].ElapsedMS != tc.offset.Milliseconds() {
+					t.Errorf("event %d did not advance real activity at 45s, row %s, cursor %d, runs %+v",
+						tc.id, row.Key, card.LastExecutionEvent, card.ActiveRuns)
+				}
+				if !reflect.DeepEqual(card.Groups, original.IntakeCard.Groups) ||
+					!reflect.DeepEqual(card.Workers, original.IntakeCard.Workers) ||
+					len(card.ActiveRuns) != 1 || card.ActiveRuns[0].Activity != original.IntakeCard.ActiveRuns[0].Activity {
+					t.Errorf("event %d changed the projected action or history: %+v", tc.id, card)
+				}
+				if suffix := ExecutionUsageSuffix(card, "worker", "worker-a", 8); suffix != tc.suffix {
+					t.Errorf("event %d usage = %q, want %q", tc.id, suffix, tc.suffix)
+				}
+				before = row
+			}
+			// Codex reports historic totals using a native action and a fresh
+			// timestamp. The usage update must stay separate from run activity.
+			counters := map[string]any{
+				"task_id": task.ID, "run_id": 8, "parent_run_id": nil,
+				"role": "worker", "actor_id": "worker-a", "attempt": 1, "label": "",
+				"type": "turn", "action": "thread/tokenUsage/updated",
+				"ts": started.Add(time.Minute), "elapsed_ms": 60000, "tokens_in": 1500, "tokens_out": 30,
+			}
+			sendRunFrame(t, svc, node, "14", "run.progress", counters)
+			flush(store.ExecutionHeartbeatInterval)
+			_, updated := latestExecutionCard(t, db, anchor)
+			card := updated.IntakeCard
+			if card.LastExecutionEvent != 13 || len(card.ActiveRuns) != 1 ||
+				!card.ActiveRuns[0].LastObservedAt.Equal(started.Add(3*time.Second)) {
+				t.Errorf("token usage backfill changed activity, cursor %d, runs %+v", card.LastExecutionEvent, card.ActiveRuns)
+			}
+			if suffix := ExecutionUsageSuffix(card, "worker", "worker-a", 8); suffix != "（入 1.5K / 出 30）" {
+				t.Errorf("token usage backfill = %q", suffix)
+			}
+			if cold {
+				counters["task_id"], counters["type"], counters["action"] = "unbound", "message", "message_update"
+				sendRunFrame(t, svc, node, "15", "run.progress", counters)
+			}
+			if n := countKeys(t, db, "progress:"); n != 0 {
+				t.Fatalf("observations queued %d standalone summaries", n)
+			}
+			if cold && len(node.taskIndex) != 0 {
+				t.Fatalf("heartbeat unexpectedly hydrated the live index: %+v", node.taskIndex)
+			}
+		})
 	}
 }
