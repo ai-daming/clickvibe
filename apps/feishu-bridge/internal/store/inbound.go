@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -99,6 +100,20 @@ func (s *Store) RecordActionOutcome(ctx context.Context, key string, item Outbox
 	})
 }
 
+// RecordActionOutcomeQuiet commits the first outcome marker without an
+// outbox row (issue #417): the accepted action stays durably completed and
+// idempotent for replays, but no duplicate success text is scheduled when
+// the execution card already owns the status acknowledgement.
+func (s *Store) RecordActionOutcomeQuiet(ctx context.Context, key string) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		inserted, err := insertActionRecord(tx, key, actionOutcomeSuffix, ms(s.now()))
+		if err != nil || !inserted {
+			return err
+		}
+		return nil
+	})
+}
+
 func insertActionRecord(tx *Tx, key, suffix string, createdAt int64) (bool, error) {
 	result, err := tx.Exec(`
 		INSERT INTO actions (key,payload,created_at)
@@ -134,11 +149,51 @@ type Inbound struct {
 // normalized payload is stored on the row immediately, in the same
 // transaction as the dedup decision.
 func (s *Store) AdmitInbound(ctx context.Context, in Inbound) (bool, error) {
+	return s.AdmitInboundObserved(ctx, in, nil)
+}
+
+// AdmitInboundObserved admits the inbound event and, when obs carries topic
+// aliases, records the durable topic-timeline evidence (issue #417) in the
+// same transaction. A failed evidence insert rolls the admission back, so a
+// redelivered event re-admits both atomically and inbox consumption can
+// never observe a newly admitted event without its evidence — the gap the
+// prior two-step admission left behind (a dedup row without timeline
+// evidence could never be healed, because the redelivery took the early
+// duplicate return). One observation instant, stamped inside the
+// transaction, lands on both rows; the normalized Feishu server creation
+// time and both topic aliases ride along unchanged. obs.CreatedAt is
+// ignored in favour of that shared instant. A nil obs, or one without any
+// topic alias, keeps the original alias-free admission behavior: no
+// evidence row, no extra failure surface.
+//
+// The dedup identity is unchanged (bot + event ID or message ID). A
+// duplicate redelivery whose stored row carries the same event AND message
+// identity may repair evidence that the legacy two-step admission lost:
+// the topic row is inserted once, keeping the stored admission instant as
+// its local observation time — the redelivery instant is not evidence of
+// the original receipt — while the redelivery's own normalized Feishu
+// server time provides the comparable creation fact. Existing observations
+// are never rewritten (first-write-wins), a completed event is never
+// re-enqueued or re-admitted, and a repeated event ID carrying a different
+// message ID never invents an observation.
+func (s *Store) AdmitInboundObserved(ctx context.Context, in Inbound, obs *TopicMessage) (bool, error) {
 	switch {
 	case in.Bot == "", in.EventID == "", in.MessageID == "":
 		return false, errors.New("admit inbound requires bot, event id and message id")
 	case len(in.Payload) == 0:
 		return false, errors.New("admit inbound requires a durable payload")
+	}
+	if obs != nil {
+		switch {
+		case obs.Bot == "", obs.ChatID == "", obs.MessageID == "":
+			return false, errors.New("topic message requires bot, chat id and message id")
+		case obs.Bot != in.Bot, obs.MessageID != in.MessageID:
+			return false, errors.New("inbound observation must carry the admitted bot and message identity")
+		case obs.RootID == "" && obs.ThreadID == "":
+			// No topic aliases: nothing comparable to record, so the call
+			// keeps the original admission behavior without evidence.
+			obs = nil
+		}
 	}
 	admitted := false
 	err := s.Change(ctx, func(tx *Tx) error {
@@ -150,19 +205,57 @@ func (s *Store) AdmitInbound(ctx context.Context, in Inbound) (bool, error) {
 			return err
 		}
 		if seen > 0 {
+			if obs != nil {
+				return repairInboundEvidenceTx(tx, in.Bot, in.EventID, in.MessageID, obs)
+			}
 			return nil
 		}
-		_, err := tx.Exec(
+		now := s.now()
+		if _, err := tx.Exec(
 			"INSERT INTO inbound_events (bot,event_id,message_id,payload,status,created_at) VALUES (?,?,?,?,?,?)",
-			in.Bot, in.EventID, in.MessageID, in.Payload, InboundPending, ms(s.now()),
-		)
-		if err != nil {
+			in.Bot, in.EventID, in.MessageID, in.Payload, InboundPending, ms(now),
+		); err != nil {
 			return err
 		}
 		admitted = true
-		return nil
+		if obs == nil {
+			return nil
+		}
+		return insertTopicMessageTx(tx, obs.Bot, obs.ChatID, obs.RootID, obs.ThreadID,
+			obs.MessageID, topicCardFlag(obs.Card), obs.Source, ms(now), topicRemoteMS(obs.RemoteCreatedAt))
 	})
 	return admitted, err
+}
+
+// repairInboundEvidenceTx re-records timeline evidence that the legacy
+// two-step admission lost (issue #417 review): the redelivered event must
+// match the stored row on bot, event ID and message ID before anything is
+// inserted, so a repeated event ID for a different message — or a duplicate
+// by message ID under a new event ID — invents no observation. The stored
+// admission instant stays the local observation time and the stored
+// admission row itself is left untouched: first-write-wins observations are
+// never rewritten and a completed event is never re-enqueued or resurrected.
+func repairInboundEvidenceTx(tx *Tx, bot, eventID, messageID string, obs *TopicMessage) error {
+	var storedMessageID string
+	var admittedAt int64
+	err := tx.QueryRow(
+		"SELECT message_id, created_at FROM inbound_events WHERE bot=? AND event_id=?",
+		bot, eventID,
+	).Scan(&storedMessageID, &admittedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Duplicate by message ID under a different event ID: not the same
+		// event, so nothing is observed here.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if storedMessageID != messageID {
+		// The event ID was stored with a different message: no observation.
+		return nil
+	}
+	return insertTopicMessageTx(tx, obs.Bot, obs.ChatID, obs.RootID, obs.ThreadID,
+		obs.MessageID, topicCardFlag(obs.Card), obs.Source, admittedAt, topicRemoteMS(obs.RemoteCreatedAt))
 }
 
 // PendingInbound returns unprocessed inbound events, oldest first.

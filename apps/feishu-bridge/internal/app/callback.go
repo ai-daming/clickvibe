@@ -58,15 +58,36 @@ func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feish
 		if err != nil {
 			return fmt.Errorf("normalize message: %w", err)
 		}
-		// Durable dedup + payload admission; the inbox loop owns routing.
-		admitted, err := a.Store.AdmitInbound(ctx, store.Inbound{
+		// Issue #417: durable dedup + payload admission with the
+		// topic-timeline evidence in ONE transaction (issue #417 review). A
+		// failed evidence insert rolls the admission back, so the redelivery
+		// Feishu already performs re-admits both atomically — inbox
+		// consumption can never observe an event without its evidence, and a
+		// reply whose evidence row was lost can no longer leave the old
+		// execution card PATCHable above it. The failure returns a
+		// phase-named, bounded, redacted cause before the ack; raw driver,
+		// trigger or payload text never crosses this boundary. Without topic
+		// aliases the call admits exactly as before, and a matching duplicate
+		// redelivery repairs evidence the legacy two-step admission may have
+		// lost without re-enqueuing a completed event or rewriting an
+		// existing observation.
+		var observed *store.TopicMessage
+		if msg.RootID != "" || msg.ThreadID != "" {
+			observed = &store.TopicMessage{
+				Bot: name, ChatID: msg.ChatID,
+				RootID: msg.RootID, ThreadID: msg.ThreadID,
+				MessageID: msg.MessageID, Source: "inbound",
+				RemoteCreatedAt: msg.CreatedAt,
+			}
+		}
+		admitted, err := a.Store.AdmitInboundObserved(ctx, store.Inbound{
 			Bot:       name,
 			EventID:   msg.EventID,
 			MessageID: msg.MessageID,
 			Payload:   payload,
-		})
+		}, observed)
 		if err != nil {
-			return err
+			return fmt.Errorf("inbound admission before inbox ack: %s", store.RootReactionPersistenceCause(err))
 		}
 		if !admitted {
 			a.logger().Debug("duplicate event ignored", "bot", name)
