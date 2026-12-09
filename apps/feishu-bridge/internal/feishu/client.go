@@ -23,6 +23,7 @@ type Message struct {
 	ChatID       string
 	ChatType     string
 	RootID       string
+	ParentID     string
 	ThreadID     string
 	Text         string
 	// CreatedAt is the normalized message creation time (millisecond
@@ -52,6 +53,7 @@ type SentMessage struct {
 	MessageID string
 	RootID    string
 	ThreadID  string
+	SentAtMS  int64
 }
 
 // Attachment is a downloaded attachment file on local disk.

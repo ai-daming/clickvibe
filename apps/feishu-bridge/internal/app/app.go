@@ -47,10 +47,12 @@ const (
 
 // App owns every runtime dependency of one bridge process.
 type App struct {
-	Config *config.Config
-	Store  *store.Store
-	Bridge *bridge.Service
-	Intake *intake.Service
+	Config          *config.Config
+	Store           *store.Store
+	Bridge          *bridge.Service
+	Intake          *intake.Service // Local implementation used by legacy test fixtures.
+	RemoteIntake    bool
+	intakeCutoverMS int64
 	// Bots maps configured bot name -> Feishu transport client.
 	Bots map[string]*feishu.Client
 	// Nodes maps daemon node id -> client, one per configured daemon node;
@@ -175,61 +177,23 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	// bridge.Service.Owners is repo-keyed routing (see daemonclient.Discover);
 	// the per-node stream consumers live in a.Nodes.
 	bridgeSvc := newBridgeService(cfg, db, routing, logger)
+	bridgeSvc.RemoteIntake = true
+	cutover, err := remoteIntakeCutover(ctx, db)
+	if err != nil {
+		return fmt.Errorf("record Intake cutover: %w", err)
+	}
 	a := &App{
-		Config:  &cfg,
-		Store:   db,
-		Bridge:  bridgeSvc,
-		Intake:  newIntake(cfg, db, bots, routing),
-		Bots:    bots,
-		Nodes:   clients,
-		Routing: routing,
-		Logger:  logger,
+		intakeCutoverMS: cutover,
+		Config:          &cfg,
+		Store:           db,
+		Bridge:          bridgeSvc,
+		RemoteIntake:    true,
+		Bots:            bots,
+		Nodes:           clients,
+		Routing:         routing,
+		Logger:          logger,
 	}
 	return a.run(ctx)
-}
-
-// newIntake builds the intake pipeline from configuration.
-func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Client, routing map[string]*daemonclient.Client) *intake.Service {
-	opts := intake.PiOptions{
-		Model:            cfg.IntakeAgent.Model,
-		WorkCacheDir:     cfg.IntakeAgent.WorkCacheDir,
-		SkillsDir:        cfg.SkillsDir,
-		Timeout:          time.Duration(cfg.IntakeAgent.TimeoutSeconds) * time.Second,
-		FetchMinInterval: time.Duration(cfg.IntakeAgent.FetchMinIntervalSeconds) * time.Second,
-	}
-	var agent intake.Agent
-	if cfg.IntakeAgent.Backend == config.IntakeBackendCodex {
-		agent = intake.NewCodexAgent(opts, cfg.AttachmentDir)
-	} else {
-		opts.PassEnv = []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "PI_CODING_AGENT_DIR"}
-		agent = intake.NewPiAgent(opts)
-	}
-	return intake.New(intake.Options{
-		Store:              db,
-		Routes:             cfg.Routes,
-		AttachmentDir:      cfg.AttachmentDir,
-		MaxAttachmentBytes: int64(cfg.MaxAttachmentMB) << 20,
-		Debounce:           time.Duration(cfg.IntakeDebounceMS) * time.Millisecond,
-		Agent:              agent,
-		GitHub:             intake.NewGH(),
-		DefaultBranch: func(ctx context.Context, repo string) (string, error) {
-			client := routing[lowerRepo(repo)]
-			if client == nil {
-				return "", fmt.Errorf("仓库缺少所属 Daemon")
-			}
-			result, err := client.RepoConfig(ctx, repo)
-			return result.Config.BaseBranch, err
-		},
-		// Download fetches resources with the SELECTED bot's transport
-		// client; the map itself is never handed across the boundary.
-		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
-			client := bots[bot]
-			if client == nil {
-				return feishu.Attachment{}, fmt.Errorf("intake download: unknown bot %q", bot)
-			}
-			return client.Download(ctx, messageID, res, dest, maxBytes)
-		},
-	})
 }
 
 // run starts all workers and waits for shutdown. Two context scopes are
@@ -297,7 +261,11 @@ func (a *App) run(ctx context.Context) error {
 	})
 	spawn("outbox", a.runOutboxCtx)
 	spawn("reactions", a.runRootReactions)
-	spawn("intake", a.Intake.RunDrain)
+	if a.RemoteIntake {
+		spawn("intake", a.runRemoteIntake)
+	} else if a.Intake != nil {
+		spawn("intake", a.Intake.RunDrain)
+	}
 	// runAttentionDigest (issue #242): one supervised stage, only when the
 	// optional top-level attention_reminder policy is enabled.
 	if digestEnabled(a.Config) {

@@ -213,7 +213,13 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		return
 	}
 
-	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
+	var completeErr error
+	if strings.HasPrefix(item.Key, store.RemoteIntakeReplyPrefix) && !item.Root {
+		completeErr = a.Store.CompleteRemoteIntakeReply(ctx, item.Key, sent.MessageID, sent.ThreadID, sent.SentAtMS)
+	} else {
+		completeErr = a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID)
+	}
+	if err := completeErr; err != nil {
 		log.Error("complete outbox failed", "key", item.Key,
 			"cause", store.RootReactionPersistenceCause(err))
 		return

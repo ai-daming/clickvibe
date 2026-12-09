@@ -23,6 +23,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
@@ -253,6 +254,8 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		BeforeResolve: recovery.CheckTask,
 	}
 	runtime := service.NewRuntime(repos)
+	intakeService := intake.New(db, repos.Resolve)
+	intakeService.LookupIssue, intakeService.Scan = client.ReadIntakeIssueForReconciliation, runtime.RequestScan
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
 	runtime.CheckReviewTakeover = engine.CheckReviewTakeover
 	runtime.ObserveExternalMerge = engine.ObserveExternalMerge
@@ -277,7 +280,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		RefreshSlots: func(ctx context.Context) { unattached.refresh(ctx, db) },
 	}).Run
 	hardStop := make(chan struct{}, 1)
-	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, func() {
+	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, intakeService, func() {
 		select {
 		case hardStop <- struct{}{}:
 		default:
@@ -290,6 +293,14 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		}
 		return err
 	}
+	intakeDone := make(chan struct{})
+	go func() {
+		defer close(intakeDone)
+		intakeService.Run(ctx, intake.WorkerOptions{
+			Agent: newIntakeAgent(cfg), GitHub: client, Scan: runtime.RequestScan,
+			AttachmentDir: intakeAttachmentDir(cfg), DrainMode: runtime.DrainMode,
+		})
+	}()
 	go func() {
 		defer close(reloadDone)
 		reloadOnSignal(ctx, hup, configPath, repos, runtime.RequestWake)
@@ -319,6 +330,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	<-done
 	<-reloadDone
+	<-intakeDone
 	return errors.Join(serveErr, stopErr)
 }
 
@@ -380,7 +392,7 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 	}
 }
 
-func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) (*controlHTTP, <-chan error, error) {
+func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
@@ -398,7 +410,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	}
 	server := &controlHTTP{Server: &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           newControlHandler(cfg, repos, runtime, requestShutdown),
+		Handler:           newControlHandler(cfg, repos, runtime, intakeService, requestShutdown),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -422,7 +434,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	return server, listening, nil
 }
 
-func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) http.Handler {
+func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) http.Handler {
 	client := github.New(repos.Resolve)
 	client.Proxy = cfg.Proxy
 	handler := api.New(api.Options{
@@ -432,6 +444,7 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		RequestShutdown: requestShutdown,
 		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		CreateIssue:         client.CreateIssue,
+		Intake:              intakeService,
 		CheckReviewTakeover: runtime.CheckReviewTakeover,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)

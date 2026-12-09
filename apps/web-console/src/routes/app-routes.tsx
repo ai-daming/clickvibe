@@ -1,9 +1,9 @@
 import { MousePointerClick } from 'lucide-react'
 import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
-
 import { AppShell } from '@/components/app-shell'
 import { AttentionPage, TasksPage } from '@/features/cockpit'
+import { IntakePage } from '@/features/intake/intake-page'
 import { MaintenancePage } from '@/features/maintenance/maintenance-page'
 import { SettingsPage } from '@/features/settings/settings-page'
 import { StatsPage } from '@/features/stats/stats-page'
@@ -50,6 +50,8 @@ export function AppRoutes() {
             </Suspense>
           }
         />
+        <Route path="intakes" element={<IntakePage />} />
+        <Route path="intakes/:id" element={<IntakePage />} />
         <Route path="attention" element={<AttentionPage />} />
         <Route path="maintenance" element={<MaintenancePage />} />
         <Route path="settings" element={<SettingsPage />} />

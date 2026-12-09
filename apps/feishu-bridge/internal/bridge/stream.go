@@ -669,6 +669,15 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	if !ok {
 		return nil // state warrants no topic (quiet running, resolved attention)
 	}
+	if s.RemoteIntake {
+		pending, err := st.client.IntakePending(ctx, task.Repo, task.IssueKey)
+		if err != nil {
+			s.logger().Warn("remote Intake status unavailable; delaying new topic", "issue_key", task.IssueKey, "cause", store.RootReactionPersistenceCause(err))
+		}
+		if err != nil || pending {
+			return store.ErrPromotionPending
+		}
+	}
 	binding, err := s.Store.ReserveExternalBinding(ctx, store.Binding{
 		IssueKey:     task.IssueKey,
 		TaskID:       task.ID,
