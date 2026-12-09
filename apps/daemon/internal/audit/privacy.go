@@ -20,8 +20,12 @@
 //     the SAME normalized original, match coordinates are unioned on overlap,
 //     and ONE substitution sweep applies them — never sequential rewriting,
 //     which could let one detector's replacement mask another's match. A
-//     field the sweep cannot prove safe (ambiguous quoted secret, span
-//     budget exceeded) is withheld wholesale instead.
+//     credential key introducing a YAML block scalar consumes the whole
+//     value range — header through the last provable body line — because the
+//     scalar assignment detectors would otherwise see only the header
+//     marker. A field the sweep cannot prove safe (ambiguous quoted secret,
+//     unprovable block boundary, span budget exceeded) is withheld wholesale
+//     instead.
 //   - Useful ordinary diagnostics survive: repo-relative file references,
 //     Unicode text, quoted JSON, kept credential keys and auth schemes.
 //   - Typed context reasons (context.Canceled / DeadlineExceeded, fresh or
@@ -330,12 +334,12 @@ type edit struct {
 // exceeded (coverage unprovable → the caller withholds the field); reason
 // reports an ambiguous quoted secret the sweep could not consume.
 func sweep(raw, field string) (text string, reason string, ok bool) {
-	edits, ok := collect(raw, field)
+	edits, ambiguous, ok := collect(raw, field)
 	if !ok {
 		return "", reasonBudget, false
 	}
 	redacted := apply(field, edits)
-	if kvResiduePattern.MatchString(redacted) {
+	if ambiguous || kvResiduePattern.MatchString(redacted) {
 		return "", reasonAmbiguous, true
 	}
 	return redacted, "", true
@@ -343,9 +347,10 @@ func sweep(raw, field string) (text string, reason string, ok bool) {
 
 // collect gathers credential and path ranges on the normalized field.
 // Credential discovery uses the raw source so removed controls cannot hide
-// separators. Overlapping ranges are combined by the sweep.
-func collect(raw, field string) ([]edit, bool) {
-	var edits []edit
+// separators. Overlapping ranges are combined by the sweep. ambiguous
+// reports a block-scalar header the sweep could not prove a body boundary
+// for: the caller withholds the whole field.
+func collect(raw, field string) (edits []edit, ambiguous bool, ok bool) {
 	add := func(e edit) bool {
 		if len(edits) >= maxSweepSpans {
 			return false
@@ -353,22 +358,36 @@ func collect(raw, field string) ([]edit, bool) {
 		edits = append(edits, e)
 		return true
 	}
+	fail := func() ([]edit, bool, bool) { return nil, false, false }
 	for _, span := range normalizedCredentialSpans(raw, field) {
 		if !add(edit{span.Start, span.End, redactedPlaceholder}) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range kvSecretPattern.FindAllStringSubmatchIndex(field, -1) {
 		// Audit's own non-token secret keys: keep key and separator, replace
 		// only the value span (quoted JSON values consumed whole).
 		if !add(edit{loc[8], loc[1], redactedPlaceholder}) {
-			return nil, false
+			return fail()
+		}
+	}
+	blocks, blockAmbiguous := yamlBlockValueEdits(field)
+	if blockAmbiguous {
+		// YAML block scalars: the assignment detectors only see the header
+		// marker, so the whole value range — header through the last provable
+		// body line — joins the same sweep. An unprovable boundary fails
+		// closed instead.
+		return nil, true, true
+	}
+	for _, e := range blocks {
+		if !add(e) {
+			return fail()
 		}
 	}
 	for _, loc := range egressURLUserinfo.FindAllStringSubmatchIndex(field, -1) {
 		// Egress-only URL schemes beyond the shared CLI families.
 		if !add(edit{loc[2], loc[3], redactedPlaceholder}) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range quotedPathPattern.FindAllStringSubmatchIndex(field, -1) {
@@ -377,31 +396,168 @@ func collect(raw, field string) ([]edit, bool) {
 			start, end = loc[4], loc[5]
 		}
 		if !add(edit{start, end, redactedPlaceholder}) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range absPathPattern.FindAllStringIndex(field, -1) {
 		if !add(pathEdit(field, loc[0], loc[1])) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range anyAbsPathPattern.FindAllStringSubmatchIndex(field, -1) {
 		// Group 2 is the path; group 1 (a boundary byte) stays in the text.
 		if !add(pathEdit(field, loc[4], loc[5])) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range winPathPattern.FindAllStringIndex(field, -1) {
 		if !add(pathEdit(field, loc[0], loc[1])) {
-			return nil, false
+			return fail()
 		}
 	}
 	for _, loc := range tildePathPattern.FindAllStringIndex(field, -1) {
 		if !add(pathEdit(field, loc[0], loc[1])) {
-			return nil, false
+			return fail()
 		}
 	}
-	return edits, true
+	return edits, false, true
+}
+
+// YAML block scalars. A credential key introducing a literal ('|') or
+// folded ('>') block value puts the secret on the FOLLOWING more-indented
+// lines, where the scalar assignment detectors see only the header marker.
+// The sweep therefore consumes the whole value range — header marker through
+// the last provable body line — and a header whose body boundary cannot be
+// proven fails closed.
+var (
+	// yamlBlockHeader matches one credential key introducing a YAML block
+	// scalar: the key vocabularies of the assignment detectors (audit's own
+	// secret keys plus the shared token/auth keys, qualified, quoted and
+	// nested forms included), the assignment separator on the same line, and
+	// the block header — '|' or '>' with an optional indentation indicator
+	// and chomping control in either order — followed only by spaces or a
+	// comment up to the line terminator. Terminators are matched explicitly
+	// (never synthesized across one) so the body scan starts on the true
+	// next line.
+	yamlBlockHeader = regexp.MustCompile(`(?i)(?:\b|_)` +
+		`((?:[a-z0-9_-]*[_-])?(?:token|api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?|authorization))` +
+		`(["'` + "`" + `]?)` +
+		`([\t\x{000b}\x{000c}\x{0085}\p{Z} ]*[:=][\t\x{000b}\x{000c}\x{0085}\p{Z} ]*)` +
+		`(\||>)` +
+		`(?:[1-9][+-]?|[+-])?` +
+		`[\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*` +
+		`(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?` +
+		`(?:\r\n|\n|\r|\x{0085}|\x{2028}|\x{2029}|$)`)
+
+	// blockTerminators are the line breaks blockLines splits on: the line
+	// breaks YAML recognizes (LF, CR, CRLF, NEL, LS, PS).
+	blockTerminators = "\n\r\u0085\u2028\u2029"
+)
+
+// blockLine is one line of the normalized field as far as block-scalar
+// boundary decisions are concerned.
+type blockLine struct {
+	start  int  // byte offset of the line's first byte
+	end    int  // byte offset just past the line's content, before its terminator
+	indent int  // count of leading spaces
+	odd    bool // leading whitespace contains a byte other than spaces
+	blank  bool // every rune of the line is whitespace
+}
+
+// blockLines splits the normalized field on its line terminators. Indentation
+// is counted in spaces; any other leading whitespace (tabs, NBSP) marks the
+// line's indentation unprovable, matching YAML's own rejection of such
+// indentation.
+func blockLines(field string) []blockLine {
+	lines := []blockLine{}
+	for at := 0; at <= len(field); {
+		end := len(field)
+		if rel := strings.IndexAny(field[at:], blockTerminators); rel >= 0 {
+			end = at + rel
+		}
+		line := field[at:end]
+		blank := true
+		for _, r := range line {
+			if !unicode.IsSpace(r) {
+				blank = false
+				break
+			}
+		}
+		indent, odd := 0, false
+		if !blank {
+			for _, r := range line {
+				if !unicode.IsSpace(r) {
+					break
+				}
+				if r != ' ' {
+					odd = true
+					break
+				}
+				indent++
+			}
+		}
+		lines = append(lines, blockLine{start: at, end: end, indent: indent, odd: odd, blank: blank})
+		if end == len(field) {
+			break
+		}
+		if strings.HasPrefix(field[end:], "\r\n") {
+			at = end + 2
+		} else {
+			_, size := utf8.DecodeRuneInString(field[end:])
+			at = end + size
+		}
+		if at > len(field) {
+			break
+		}
+	}
+	return lines
+}
+
+// yamlBlockValueEdits finds one whole-value edit per credential key that
+// introduces a YAML block scalar: the header marker through the end of the
+// last provable body line (the more-indented lines after the header). Blank
+// lines never prove a body; a header with no provable body line, an oddly
+// indented candidate line, or a header line that is itself oddly indented
+// reports ambiguous so the caller withholds the whole field.
+func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
+	headers := yamlBlockHeader.FindAllStringSubmatchIndex(field, -1)
+	if len(headers) == 0 {
+		return nil, false
+	}
+	lines := blockLines(field)
+	scanned := 0
+	for _, loc := range headers {
+		line := scanned
+		for line+1 < len(lines) && lines[line+1].start <= loc[8] {
+			line++
+		}
+		scanned = line
+		parent := lines[line]
+		if parent.odd {
+			return nil, true
+		}
+		sawBody := false
+		end := loc[9]
+		for i := line + 1; i < len(lines); i++ {
+			candidate := lines[i]
+			if candidate.blank {
+				continue
+			}
+			if candidate.odd {
+				return nil, true
+			}
+			if candidate.indent <= parent.indent {
+				break // less-or-equal indent: the block ends before this line
+			}
+			sawBody = true
+			end = candidate.end
+		}
+		if !sawBody {
+			return nil, true
+		}
+		edits = append(edits, edit{start: loc[8], end: end, repl: redactedPlaceholder})
+	}
+	return edits, false
 }
 
 // normalizedCredentialSpans translates original source ranges through the

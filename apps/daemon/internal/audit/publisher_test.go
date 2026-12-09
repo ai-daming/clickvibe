@@ -1134,6 +1134,7 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 		shortAck   = "好的"
 		secret     = "ghp_RegressionContextToken123"
 		privateDir = "/home/regression-operator/plan-notes"
+		blockPw    = "SYNTH_MILESTONE_BLOCK_PW"
 	)
 	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(row *store.Task) error {
 		row.ReplyText = current
@@ -1152,8 +1153,34 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 		}
 		return tx.ResolveAttention(attention, "control_api", historical)
 	}))
-	quoted := fmt.Sprintf("Human said %s; steering %s; history %s; a short %s acknowledgement inside prose; token %s; notes in %s; markup <b>plain</b>",
-		current, steering, historical, shortAck, secret, privateDir)
+	// The short acknowledgement is actually stored as its own resolved
+	// historical reply — separate from the current reply and steering — so
+	// the excerpt quoted below is evidence-backed, not prose-only.
+	const ackReply = shortAck + " acknowledgement inside prose"
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, store.NeedsInput, "fixture acknowledgement"); err != nil {
+			return err
+		}
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control_api", ackReply)
+	}))
+	var storedAck store.Attention
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		attention, err := tx.LatestAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		storedAck = attention
+		return nil
+	}))
+	if storedAck.Status != "resolved" || storedAck.ResolvedByChannel != "control_api" || storedAck.Response != ackReply {
+		t.Errorf("short acknowledgement not stored as a resolved historical reply: %+v", storedAck)
+	}
+	quoted := fmt.Sprintf("Human said %s; steering %s; history %s; a short %s acknowledgement inside prose; token %s; notes in %s; markup <b>plain</b>; config excerpt:\npassword: |\n  %s\nstill readable after the excerpt",
+		current, steering, historical, shortAck, secret, privateDir, blockPw)
 	verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Wait for the checklist.", Summary: quoted}
 	var request github.PRReviewRequest
 	p := NewPublisher(db, reviewEndpoint{
@@ -1173,9 +1200,12 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 	for _, finding := range request.Findings {
 		body += "\n" + finding.Body
 	}
-	// The quoted human context renders instead of a wholesale withhold…
+	// The quoted human context renders instead of a wholesale withhold; the
+	// YAML block-scalar credential excerpt loses its whole body while the
+	// surrounding lines survive.
 	for _, want := range []string{current, steering, historical,
-		shortAck + " acknowledgement inside prose", "markup &lt;b&gt;plain&lt;/b&gt;"} {
+		shortAck + " acknowledgement inside prose", "markup &lt;b&gt;plain&lt;/b&gt;",
+		"config excerpt:", "password: [REDACTED]", "still readable after the excerpt"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("review milestone lost quoted human context %q: %s", want, body)
 		}
@@ -1183,8 +1213,9 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 	if strings.Contains(body, "[withheld:") {
 		t.Errorf("review milestone still withholds wholesale: %s", body)
 	}
-	// …while fake credentials and private paths stay surgically redacted.
-	for _, leaked := range []string{secret, privateDir} {
+	// …while fake credentials, private paths and the block-scalar body stay
+	// surgically redacted.
+	for _, leaked := range []string{secret, privateDir, blockPw} {
 		if strings.Contains(body, leaked) {
 			t.Errorf("review milestone leaked %q: %s", leaked, body)
 		}
@@ -1213,7 +1244,7 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 		if err := tx.SaveTask(&row); err != nil {
 			return err
 		}
-		ref = BindPauseCause(row, FreshCause{Detail: "paused after the operator said " + current + "; token " + secret})
+		ref = BindPauseCause(row, FreshCause{Detail: "paused after the operator said " + current + "; token " + secret + "; excerpt\npassword: |\n  " + blockPw + "\nwork resumes"})
 		return tx.NewReconcileAttention(row, "local prompt stays diagnostic-only",
 			map[string]string{store.AttentionCauseRef: ref})
 	}))
@@ -1223,10 +1254,15 @@ func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
 	if !ok || cause.String() == "" {
 		t.Fatalf("pause evidence missing: ok=%v", ok)
 	}
-	if !strings.Contains(cause.String(), "paused after the operator said "+current) {
-		t.Errorf("pause cause lost the quoted human text: %q", cause.String())
+	for _, want := range []string{
+		"paused after the operator said " + current,
+		"excerpt password: [REDACTED] work resumes",
+	} {
+		if !strings.Contains(cause.String(), want) {
+			t.Errorf("pause cause lost the quoted human text %q: %q", want, cause.String())
+		}
 	}
-	for _, leaked := range []string{"[withheld: quotes a private transcript]", secret} {
+	for _, leaked := range []string{"[withheld: quotes a private transcript]", secret, blockPw} {
 		if strings.Contains(cause.String(), leaked) {
 			t.Errorf("pause cause carried %q: %q", leaked, cause.String())
 		}

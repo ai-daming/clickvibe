@@ -811,6 +811,189 @@ func TestLeadProbeTokenCoverageShapes(t *testing.T) {
 	}
 }
 
+// TestYAMLBlockScalarCredentialBodies is the PR #409 round 1 F1 regression:
+// a quoted human reply carrying a YAML block-scalar credential loses only
+// its header marker to the scalar assignment detectors, leaving the body on
+// the following more-indented lines in Privacy.Text and FreshCause details
+// before review evidence is serialized or a pause cause is persisted. The
+// outbound sweep must consume the whole value range — literal and folded
+// headers with chomping, indentation indicators and comments; qualified,
+// quoted and token key variants; CRLF — while safe surrounding lines
+// survive and ordinary block-shaped prose is untouched. An unprovable body
+// boundary and a spent span budget keep the wholesale withhold, and
+// complete typed stderr keeps its metadata and framed status when failing
+// closed. Synthetic credentials only.
+func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
+	p := Privacy{}
+
+	t.Run("literal block body removed, neighbors kept", func(t *testing.T) {
+		got := p.Text("excerpt before\npassword: |\n  SYNTH_BLOCK_BODY_ONE\n  SYNTH_BLOCK_BODY_TWO\nbenign after")
+		for _, leaked := range []string{"SYNTH_BLOCK_BODY_ONE", "SYNTH_BLOCK_BODY_TWO"} {
+			if strings.Contains(got.String(), leaked) {
+				t.Fatalf("Text leaked %q: %q", leaked, got.String())
+			}
+		}
+		for _, want := range []string{"excerpt before", "password: [REDACTED]", "benign after"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("Text lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" {
+			t.Fatalf("reason = %q, want a surgical sweep", got.Reason())
+		}
+	})
+
+	t.Run("folded chomping and comment header forms", func(t *testing.T) {
+		for _, header := range []string{"|", "|-", "|+", "|2", "|2-", ">", ">-", ">2+", "| # annotated", ">2-   # trailing note"} {
+			src := "config excerpt\npassword: " + header + "\n  SYNTH_FORM_BODY\nbenign after"
+			got := p.Text(src)
+			if strings.Contains(got.String(), "SYNTH_FORM_BODY") {
+				t.Errorf("header %q leaked the block body: %q", header, got.String())
+			}
+			if !strings.Contains(got.String(), "config excerpt") || !strings.Contains(got.String(), "benign after") {
+				t.Errorf("header %q lost the safe context: %q", header, got.String())
+			}
+			if got.Reason() != "" {
+				t.Errorf("header %q withheld: reason=%q text=%q", header, got.Reason(), got.String())
+			}
+		}
+	})
+
+	t.Run("qualified quoted and token key variants", func(t *testing.T) {
+		for _, tc := range []struct{ src, body string }{
+			{"deploy:\n  credentials: |\n    SYNTH_NESTED_BODY\nbenign after", "SYNTH_NESTED_BODY"},
+			{"secrets \"password\": |\n  SYNTH_QUOTED_BODY\nbenign after", "SYNTH_QUOTED_BODY"},
+			{"prod-password: |\n  SYNTH_QUALIFIED_BODY\nbenign after", "SYNTH_QUALIFIED_BODY"},
+			{"api_token: |\n  SYNTH_TOKEN_BODY\nbenign after", "SYNTH_TOKEN_BODY"},
+			{"SERVICE_API_KEY: |\n  SYNTH_UPPER_BODY\nbenign after", "SYNTH_UPPER_BODY"},
+			{"'client_secret': |\n  SYNTH_SINGLE_BODY\nbenign after", "SYNTH_SINGLE_BODY"},
+			{"authorization: |\n  SYNTH_AUTH_BODY\nbenign after", "SYNTH_AUTH_BODY"},
+		} {
+			got := p.Text(tc.src)
+			if strings.Contains(got.String(), tc.body) {
+				t.Errorf("%q leaked %q: %q", tc.src, tc.body, got.String())
+			}
+			if !strings.Contains(got.String(), "benign after") || !strings.Contains(got.String(), "[REDACTED]") || got.Reason() != "" {
+				t.Errorf("%q lost context or withheld: %q reason=%q", tc.src, got.String(), got.Reason())
+			}
+		}
+	})
+
+	t.Run("CRLF block body", func(t *testing.T) {
+		got := p.Text("excerpt\r\npasswd: |\r\n  SYNTH_CRLF_BODY\r\nbenign after")
+		if strings.Contains(got.String(), "SYNTH_CRLF_BODY") {
+			t.Fatalf("CRLF block leaked the body: %q", got.String())
+		}
+		if !strings.Contains(got.String(), "excerpt") || !strings.Contains(got.String(), "benign after") || got.Reason() != "" {
+			t.Fatalf("CRLF block lost the safe context: %q reason=%q", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("PEM span unaffected", func(t *testing.T) {
+		pem := "-----BEGIN PRIVATE KEY-----\nSYNTH_PEM_BODY\n-----END PRIVATE KEY-----"
+		got := p.Text("quoted:\n" + pem)
+		if strings.Contains(got.String(), "SYNTH_PEM_BODY") || !strings.Contains(got.String(), "[REDACTED]") {
+			t.Errorf("PEM not safely redacted: %q", got.String())
+		}
+	})
+
+	t.Run("ordinary block-shaped text preserved", func(t *testing.T) {
+		for _, src := range []string{
+			"description: |\n  public release notes\nbenign after",
+			"the YAML block markers are | and > for literal and folded values",
+			"folded rules: use > or | at the end of a header line",
+		} {
+			got := p.Text(src)
+			if got.String() != src || got.Reason() != "" {
+				t.Errorf("Text(%q) = %q reason=%q, want verbatim", src, got.String(), got.Reason())
+			}
+		}
+	})
+
+	t.Run("unprovable boundary fails closed", func(t *testing.T) {
+		for _, tc := range []struct{ name, src, fragment string }{
+			{"header at end of field", "pause password: |", ""},
+			{"flushed body at equal indent", "password: |\nSYNTH_FLUSHED_BODY", "SYNTH_FLUSHED_BODY"},
+			{"tab-indented body", "password: |\n\tSYNTH_TAB_BODY", "SYNTH_TAB_BODY"},
+			{"tab-indented key line", "\tpassword: |\n  SYNTH_TABKEY_BODY", "SYNTH_TABKEY_BODY"},
+			{"blank-only remainder", "password: |\n\nbenign after", ""},
+		} {
+			got := p.Text(tc.src)
+			if got.String() != labelBudget || got.Reason() != reasonAmbiguous {
+				t.Errorf("%s: Text = %q reason=%q, want %q/%q", tc.name, got.String(), got.Reason(), labelBudget, reasonAmbiguous)
+			}
+			if tc.fragment != "" && strings.Contains(got.String(), tc.fragment) {
+				t.Errorf("%s: leaked %q", tc.name, tc.fragment)
+			}
+		}
+	})
+
+	t.Run("fresh pause cause loses the block body", func(t *testing.T) {
+		detail := "hold the deploy; config\npassword: |\n  SYNTH_PAUSE_BODY\nwork resumes after the fix"
+		got := p.Diagnostic(FreshCause{Detail: detail})
+		if strings.Contains(got.String(), "SYNTH_PAUSE_BODY") {
+			t.Fatalf("FreshCause leaked the block body: %q", got.String())
+		}
+		for _, want := range []string{"hold the deploy; config", "password: [REDACTED]", "work resumes after the fix"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("FreshCause lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" || strings.ContainsAny(got.String(), "\n\r") {
+			t.Fatalf("FreshCause = %q reason=%q, want a folded clean cause", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("complete typed stderr keeps framed status when failing closed", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'gh: comment rejected (HTTP 502): password: |\nnot-indented-secret\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=complete") || !strings.Contains(got.String(), "(HTTP 502)") {
+			t.Fatalf("Diagnostic = %q, want retained metadata with the framed status", got.String())
+		}
+		if got.Reason() != reasonAmbiguous {
+			t.Fatalf("reason = %q, want %q", got.Reason(), reasonAmbiguous)
+		}
+		if strings.Contains(got.String(), "not-indented-secret") {
+			t.Fatalf("Diagnostic leaked the flushed block body: %q", got.String())
+		}
+	})
+
+	t.Run("complete typed stderr keeps diagnosis with a redacted block", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'load failed; password: |\n  SYNTH_STDERR_BLOCK\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		for _, want := range []string{"stderr=complete", "exit=1", "load failed; password: [REDACTED]"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("Diagnostic = %q, want it to contain %q", got.String(), want)
+			}
+		}
+		if strings.Contains(got.String(), "SYNTH_STDERR_BLOCK") || got.Reason() != "" {
+			t.Fatalf("Diagnostic leaked or withheld: %q reason=%q", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("block span budget fails closed", func(t *testing.T) {
+		src := strings.Repeat("password: |\n  SYNTH_BUDGET_BODY\nbenign between blocks\n", maxSweepSpans+1)
+		got := p.Text(src)
+		if got.String() != labelBudget || got.Reason() != reasonBudget {
+			t.Fatalf("over-budget Text = %q reason=%q, want %q/%q", got.String(), got.Reason(), labelBudget, reasonBudget)
+		}
+		if strings.Contains(got.String(), "SYNTH_BUDGET_BODY") {
+			t.Fatalf("over-budget Text leaked a block body")
+		}
+		got = p.Diagnostic(FreshCause{Detail: src})
+		if got.String() != labelBudget || got.Reason() != reasonBudget {
+			t.Fatalf("over-budget Diagnostic = %q reason=%q, want %q/%q", got.String(), got.Reason(), labelBudget, reasonBudget)
+		}
+		if strings.Contains(got.String(), "SYNTH_BUDGET_BODY") {
+			t.Fatalf("over-budget Diagnostic leaked a block body")
+		}
+	})
+}
+
 // stubGitDiagnostic mimics the runner's Git-attributed typed failure: a
 // complete capture whose PersistLabel identifies Git, never gh.
 type stubGitDiagnostic struct{ stderr string }
