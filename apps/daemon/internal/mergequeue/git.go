@@ -658,15 +658,21 @@ const checkEarlyRecordLimit = 1024
 // discarded whole: a clipped record could split a credential before
 // redaction. Framing stays inside the stderr stream, so a partial stdout
 // record can never complete an stderr cause, and a trailing partial stderr
-// record is never finalized. Private key markers are skipped: they are
-// framing, not a cause.
+// record is never finalized. Once a private-key BEGIN or END marker appears
+// before any retained line (even obscured by terminal escapes), the fallback
+// disarms entirely: a following body line would carry no framing a redactor
+// can recognize, so chatter must never promote it.
 type checkEarlyRecord struct {
 	line      []byte
 	kept      string
 	oversized bool
+	disarmed  bool
 }
 
 func (e *checkEarlyRecord) scan(p []byte) {
+	if e.disarmed {
+		return
+	}
 	for len(p) > 0 {
 		part, rest, complete := bytes.Cut(p, []byte{'\n'})
 		if !e.oversized {
@@ -681,7 +687,7 @@ func (e *checkEarlyRecord) scan(p []byte) {
 			return
 		}
 		e.endRecord()
-		if e.kept != "" {
+		if e.kept != "" || e.disarmed {
 			return
 		}
 		p = rest
@@ -690,8 +696,11 @@ func (e *checkEarlyRecord) scan(p []byte) {
 
 func (e *checkEarlyRecord) endRecord() {
 	if e.kept == "" && !e.oversized {
-		if record := strings.TrimSpace(string(e.line)); record != "" &&
-			!genericFailure.MatchString(record) && !privateKeyBegin.MatchString(record) {
+		record := strings.TrimSpace(printableDiagnostic(string(e.line)))
+		switch {
+		case privateKeyBegin.MatchString(record) || orphanedPrivateKeyEnd.MatchString(record):
+			e.disarmed = true
+		case record != "" && !genericFailure.MatchString(record):
 			e.kept = record
 		}
 	}

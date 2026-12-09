@@ -175,8 +175,17 @@ func TestCheckEarlyRecordScan(t *testing.T) {
 		{"generic and blank records skipped", func(e *checkEarlyRecord) {
 			e.scan([]byte("\nfail\nERROR\nstage gate: sample dataset absent\n"))
 		}, "stage gate: sample dataset absent"},
-		{"private key marker skipped", func(e *checkEarlyRecord) {
+		{"private key begin marker disarms the fallback", func(e *checkEarlyRecord) {
 			e.scan([]byte("-----BEGIN PRIVATE KEY-----\nstage gate: sample dataset absent\n"))
+		}, ""},
+		{"stray end marker disarms the fallback", func(e *checkEarlyRecord) {
+			e.scan([]byte("-----END PRIVATE KEY-----\nstage gate: sample dataset absent\n"))
+		}, ""},
+		{"terminal-obscured marker disarms the fallback", func(e *checkEarlyRecord) {
+			e.scan([]byte("-----\x1b[31mBEGIN PRIVATE KEY\x1b[0m-----\nstage gate: sample dataset absent\n"))
+		}, ""},
+		{"marker after a retained line keeps that line", func(e *checkEarlyRecord) {
+			e.scan([]byte("stage gate: sample dataset absent\n-----BEGIN PRIVATE KEY-----\n"))
 		}, "stage gate: sample dataset absent"},
 		{"trailing partial record not finalized", func(e *checkEarlyRecord) {
 			e.scan([]byte("stage gate: sample dataset absent"))
@@ -263,6 +272,49 @@ exit 6`, stdoutFragment, cause, chatter)
 	}
 	if strings.Contains(err.Error(), stdoutFragment) || strings.Contains(failure.summary, "error:") {
 		t.Fatalf("a partial stdout record leaked into the cause: %q", err.Error())
+	}
+}
+
+func TestCheckPemBodyNeverPromotedByEarlyFallback(t *testing.T) {
+	// Synthetic opaque body lines that appear nowhere in the environment:
+	// without BEGIN/END framing the redactor cannot recognize them, so a
+	// recovered record must never be a key body line.
+	const (
+		bodyOne = "Zk9wYXF1ZS1rZXktYm9keS1saW5lLW9uZS1vcGFxdWU"
+		bodyTwo = "MmJvZHktbGluZS1vcGFxdWUta2V5LXRleHQtbm90LWVudg"
+		chatter = "verbose teardown filler padding lines"
+	)
+	for _, tc := range []struct {
+		name, marker string
+	}{
+		{"plain begin marker", `-----BEGIN PRIVATE KEY-----`},
+		{"terminal-obscured begin marker", `-----\033[31mBEGIN PRIVATE KEY\033[0m-----`},
+		{"stray end marker", `-----END PRIVATE KEY-----`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := &Candidate{
+				Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+			}
+			command := fmt.Sprintf(`printf '%%s\n' '%s' '%s' '%s' '%s'
+for i in $(seq 600); do printf '%%s\n' '%s' >&2; done
+exit 7`, tc.marker, bodyOne, bodyTwo, `-----END PRIVATE KEY-----`, chatter)
+			err := (Git{}).Check(t.Context(), candidate, command)
+			var failure *checkFailure
+			if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+				t.Fatalf("expected a classified integration check failure: %v", err)
+			}
+			for _, view := range []string{err.Error(), failure.summary, failure.tail} {
+				if strings.Contains(view, bodyOne) || strings.Contains(view, bodyTwo) {
+					t.Errorf("diagnostic promoted an unframable key body fragment: %q", view)
+				}
+			}
+			if strings.Contains(failure.summary, "PRIVATE KEY") {
+				t.Errorf("summary promoted a key marker: %q", failure.summary)
+			}
+			if want := chatter + " (command exited with status 7)"; failure.summary != want {
+				t.Fatalf("summary = %q, want the disarmed chatter with exit context %q", failure.summary, want)
+			}
+		})
 	}
 }
 

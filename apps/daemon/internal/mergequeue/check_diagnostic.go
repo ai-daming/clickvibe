@@ -141,11 +141,11 @@ func (r *checkRedactor) add(value string) {
 
 var terminalSequence = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
-func (r checkRedactor) redact(raw string) string {
-	safe := r.redactValues(raw)
-	// Normalize the printable view and check it too. Terminal controls can
-	// split a known value or an assignment key without changing how it looks.
-	printable := strings.Map(func(r rune) rune {
+// printableDiagnostic normalizes terminal escapes and control characters so
+// markers obscured by ANSI sequences still compare equal to their plain
+// form, mirroring how redaction inspects diagnostic text.
+func printableDiagnostic(raw string) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n':
 			return r
@@ -156,7 +156,14 @@ func (r checkRedactor) redact(raw string) string {
 		default:
 			return r
 		}
-	}, terminalSequence.ReplaceAllString(safe, ""))
+	}, terminalSequence.ReplaceAllString(raw, ""))
+}
+
+func (r checkRedactor) redact(raw string) string {
+	safe := r.redactValues(raw)
+	// Normalize the printable view and check it too. Terminal controls can
+	// split a known value or an assignment key without changing how it looks.
+	printable := printableDiagnostic(safe)
 	if printable != safe {
 		return r.redactValues(printable)
 	}
