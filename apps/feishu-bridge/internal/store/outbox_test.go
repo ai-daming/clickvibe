@@ -2710,3 +2710,129 @@ func TestExecutionClosureFallbackPlanIsIndexBound(t *testing.T) {
 	}
 	t.Logf("closure supersession plan: %s", joined)
 }
+
+// seedExecutionRoundCreate stages one resumed-round create row of anchor
+// (key shape <anchor>/resume/<n>, payload Anchor == Key) with the given
+// task and recipient scope.
+func seedExecutionRoundCreate(t *testing.T, db *Store, anchor string, round int, taskID, bot, chat, root string, sent bool) Outbox {
+	t.Helper()
+	key := fmt.Sprintf("%s/resume/%d", anchor, round)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: root, ExecutionTaskID: taskID,
+		IntakeCard: &IntakeCard{Anchor: key, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := Outbox{Key: key, Bot: bot, ChatID: chat, RootMessageID: root, ThreadID: "ot_thread",
+		IssueKey: "o/r#1", Payload: payload}
+	if _, err := db.EnqueueOutbox(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	if sent {
+		if err := db.CompleteOutbox(context.Background(), key, "om_round_card"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item, err := db.OutboxItem(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item
+}
+
+// TestNewestExecutionRoundAfterScope pins the cross-round fence selection
+// (issue #417 review F5): only resumed-round create rows of the same
+// conversation fence — newer update or heartbeat rows in the span never
+// do, a foreign task or recipient round is not ordering evidence, legacy
+// rows with blank task/recipient fields stay compatible, and the newest
+// qualifying row wins.
+func TestNewestExecutionRoundAfterScope(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/2"
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+
+	// No round rows yet.
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty namespace = %v, want ErrNotFound", err)
+	}
+
+	// A heartbeat-shaped update row of a newer round is never a round.
+	heartbeat := anchor + "/update/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	heartbeatPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "running", Heartbeat: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: heartbeat, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: heartbeatPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("heartbeat row fenced: %v", err)
+	}
+
+	// A foreign-task round never fences.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 9, "other-task", "bot", "oc_chat", "om_topic_root", false)
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task round fenced: %v", err)
+	}
+
+	// A round on another chat never fences this conversation.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 11, "t1", "bot", "oc_elsewhere", "om_topic_root", false)
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-chat round fenced: %v", err)
+	}
+
+	// A round on another root never fences this conversation.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 12, "t1", "bot", "oc_chat", "om_other_root", false)
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-root round fenced: %v", err)
+	}
+
+	// Legacy rows with blank task and recipient fields stay compatible:
+	// a blank-task, blank-bot/chat round still fences a scoped deciding row.
+	legacyKey := fmt.Sprintf("%s/resume/13", executionTestAnchor)
+	legacyPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: legacyKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: legacyKey, Payload: legacyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || legacy.Key != legacyKey {
+		t.Fatalf("legacy blank-scope round did not fence: %+v %v", legacy, err)
+	}
+
+	// The newest same-scope round wins, and the afterID cursor holds.
+	sameTask := seedExecutionRoundCreate(t, db, executionTestAnchor, 14, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", sameTask.ID, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("afterID cursor ignored: %v", err)
+	}
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 15, "t1", "bot", "oc_chat", "om_topic_root", true)
+	newest := seedExecutionRoundCreate(t, db, executionTestAnchor, 16, "t1", "bot", "oc_chat", "om_topic_root", true)
+	round, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != newest.Key || round.Status != OutboxSent {
+		t.Fatalf("newest same-scope round = %+v %v, want %s sent", round, err, newest.Key)
+	}
+}
+
+// TestExecutionRoundFencePlanIsIndexBound pins the cross-round fence plan
+// (issue #417 review F5): the walk stays inside the bounded
+// <firstAnchor>/resume/ key range — no full outbox scan.
+func TestExecutionRoundFencePlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	firstAnchor := "execution-card:o/r#1"
+	query := "SELECT " + outboxColumns + " FROM outbox" +
+		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC"
+	plan, err := explain(t, db, query, firstAnchor+"/resume/", firstAnchor+"/resume0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+		t.Fatalf("round fence plan is not index-bound: %s", joined)
+	}
+	t.Logf("round fence plan: %s", joined)
+}

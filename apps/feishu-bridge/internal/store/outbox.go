@@ -2036,6 +2036,90 @@ func executionClosureEligible(card *IntakeCard) bool {
 	return card != nil && (card.Finished || card.WaitingForInput)
 }
 
+// executionFirstAnchor cuts a card anchor back to its conversation's first
+// anchor: the segment before the first /resume/ step.
+func executionFirstAnchor(anchor string) string {
+	first, _, _ := strings.Cut(anchor, "/resume/")
+	return first
+}
+
+// executionRoundCreateSegment reports whether key is a resumed-round create
+// row of firstAnchor: exactly one further segment <n> after the
+// <firstAnchor>/resume/ prefix. Rows with a further segment (update rows,
+// heartbeats) are same-card progress, never a newer round, and must not
+// fence a still-current wait (issue #417 review F5).
+func executionRoundCreateSegment(firstAnchor, key string) bool {
+	rest, ok := strings.CutPrefix(key, firstAnchor+"/resume/")
+	if !ok || rest == "" || strings.Contains(rest, "/") {
+		return false
+	}
+	if _, err := strconv.Atoi(rest); err != nil {
+		return false
+	}
+	return true
+}
+
+// NewestExecutionRoundAfter returns the newest resumed-round create row of
+// firstAnchor enqueued after afterID (issue #417 review F5): the durable
+// cross-round fence for stranded refusal fallbacks. A newer round of the
+// same conversation — its accepted reply or resumed work supersedes the
+// older round's wait/closure — orders above the stranded row's derived
+// text, so the caller never stages or sends that text below it. The walk
+// is the bounded <firstAnchor>/resume/ key range (same index the projection
+// spans use, per-row JSON decoded in Go — no per-row SQL JSON extraction);
+// non-create rows in the span (updates, heartbeats) never qualify, so
+// checkpoint or heartbeat activity cannot coalesce a still-current wait.
+// Scope is blank-compatible on task, bot, chat and effective root — legacy
+// rows with missing fields fence and are fenced exactly as before, while a
+// foreign task or another topic's round is not ordering evidence for this
+// conversation. ErrNotFound when no qualifying round exists; iteration
+// errors outrank the negative answer.
+func (s *Store) NewestExecutionRoundAfter(ctx context.Context, firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string) (Outbox, error) {
+	rows, err := s.db.Query(
+		"SELECT "+outboxColumns+" FROM outbox"+
+			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC",
+		firstAnchor+"/resume/", firstAnchor+"/resume0", afterID)
+	if err != nil {
+		return Outbox{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		candidate, err := scanOutbox(rows)
+		if err != nil {
+			return Outbox{}, err
+		}
+		if !executionRoundCreateSegment(firstAnchor, candidate.Key) {
+			continue
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(candidate.Payload, &p); err != nil || p.IntakeCard == nil ||
+			p.IntakeCard.Anchor != candidate.Key {
+			continue // not a round create row
+		}
+		// Task scope: a named task never fences against a newer round of
+		// another task; blank legacy task ids stay compatible.
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		// Recipient/topic scope: a round on another bot, chat or root never
+		// orders above this conversation's text.
+		candRoot := p.ReplyTo
+		if candRoot == "" {
+			candRoot = candidate.RootMessageID
+		}
+		if (scope.Bot != "" && candidate.Bot != "" && scope.Bot != candidate.Bot) ||
+			(scope.ChatID != "" && candidate.ChatID != "" && scope.ChatID != candidate.ChatID) ||
+			(scopeRoot != "" && candRoot != "" && scopeRoot != candRoot) {
+			continue
+		}
+		return candidate, nil
+	}
+	if err := rows.Err(); err != nil {
+		return Outbox{}, err
+	}
+	return Outbox{}, ErrNotFound
+}
+
 // NewerExecutionClosureExists reports whether a newer eligible closure/wait
 // row of the same refused anchor and task exists after item's id (issue
 // #417 review F3). A stranded older closure defers to it instead of staging
