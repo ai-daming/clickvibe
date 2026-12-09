@@ -501,6 +501,41 @@ var (
 	yamlLooseMarkerLine  = regexp.MustCompile(`^(?:(?:` + blockProps + `)?(?:\||>)|(?:` + blockProps + `)[^\n\r\x{0085}\x{2028}\x{2029}]*[|>])`)
 	yamlPropsOnlyLine    = regexp.MustCompile(`^(?:` + blockProps + `)$`)
 	yamlKeyTerminated    = regexp.MustCompile(`[:=][\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?$`)
+
+	// Sequence-entry forms for continuation scans. A '-' followed by
+	// horizontal spacing or the line end opens one block sequence entry; a
+	// chain of them (each dash followed by spacing) nests sequences. An
+	// entry-carried block header puts the '|' or '>' after the dashes and
+	// optional node properties, and is strict only when nothing but valid
+	// modifiers, spacing or a comment follows it. An entry whose content is
+	// only dashes and node properties (and an optional comment) keeps its
+	// node on the following lines; any other entry content is a closed
+	// scalar or mapping value on the entry's own line.
+	blockEntryChain = `-` + blockHSpace + `+(?:-` + blockHSpace + `+)*`
+	// yamlSeqEntryLine matches any block sequence entry line.
+	yamlSeqEntryLine = regexp.MustCompile(`^-(?:` + blockHSpace + `+|$)`)
+	// yamlSeqEntryOpen matches an entry whose node starts on later lines.
+	yamlSeqEntryOpen = regexp.MustCompile(`^-` +
+		`(?:` + blockHSpace + `+-)*` +
+		`(?:` + blockHSpace + `+(?:` + blockProps + `))?` +
+		`(?:` + blockHSpace + `+(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?)?$`)
+	// yamlLooseEntryHeader carries a marker somewhere after the entry dashes
+	// (malformed headers fail closed through it), sharing the loose bare
+	// marker line's two alternatives.
+	yamlLooseEntryHeader = regexp.MustCompile(`^-` +
+		`(?:` + blockHSpace + `+` + blockEntryChain + `)?` +
+		blockHSpace + `*` +
+		`(?:(?:` + blockProps + `)?(?:\||>)|(?:` + blockProps + `)[^\n\r\x{0085}\x{2028}\x{2029}]*[|>])`)
+	// yamlStrictEntryHeader is the WELL-FORMED entry-carried header: dashes,
+	// optional node properties, the marker, valid modifiers in either
+	// order, then only spaces or a comment to the line end.
+	yamlStrictEntryHeader = regexp.MustCompile(`^-` +
+		`(?:` + blockHSpace + `+` + blockEntryChain + `)?` +
+		blockHSpace + `*` +
+		`(?:` + blockHSpace + `+` + blockProps + `)?` +
+		`(?:\||>)(?:[1-9][+-]?|[+-][1-9]?)?` +
+		`[\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*` +
+		`(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?$`)
 )
 
 // blockLine is one line of the normalized field as far as block-scalar
@@ -629,12 +664,18 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 	}
 	// Next-line continuations: a YAML mapping may put the value node on the
 	// lines after a credential key whose separator ends its line. The key is
-	// owned by its own line until the innermost key-terminated region line;
-	// between that owner and the marker only property-only lines are
-	// provable, the marker line must be more indented and well-formed, and
-	// the body is the more-indented lines after it. Anything else in an
-	// engaged continuation — plain words in the chain, a malformed marker
-	// line, unprovable indentation, or no provable body — fails closed.
+	// owned by its own line until the innermost key-terminated or still-open
+	// sequence-entry line; between that owner and the marker only
+	// property-only lines and closed sibling entries are provable, the
+	// marker line must be well-formed, and the body is the more-indented
+	// lines after it. A block sequence value keeps its own entry markers:
+	// an indentless sequence may share the key's indentation, and each
+	// entry may carry the block header itself ('- |', '- >-', '- - &a >').
+	// A marker owned by the key may therefore sit at the key's depth when an
+	// entry carries it; every other marker must be deeper than its owner.
+	// Anything else in an engaged continuation — plain words in the chain, a
+	// malformed marker, unprovable indentation, or no provable body — fails
+	// closed.
 	keyScan := 0
 	for _, loc := range nextKeys {
 		keyIdx := keyScan
@@ -652,8 +693,15 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 			if line.odd {
 				return nil, true // tab or exotic indentation: unprovable boundary
 			}
-			if line.indent <= parent.indent {
-				break // less-or-equal indent: the value node ended before this line
+			if line.indent < parent.indent {
+				break // shallower indent: the value node ended before this line
+			}
+			if line.indent == parent.indent {
+				// Only an indentless block sequence may share the key's own
+				// depth; any other content there ends the value node.
+				if !yamlSeqEntryLine.MatchString(field[line.content:line.end]) {
+					break
+				}
 			}
 			region = append(region, i)
 		}
@@ -665,7 +713,8 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 		}
 		first := -1
 		for k, idx := range region {
-			if yamlLooseMarkerLine.MatchString(field[lines[idx].content:lines[idx].end]) {
+			content := field[lines[idx].content:lines[idx].end]
+			if yamlLooseMarkerLine.MatchString(content) || yamlLooseEntryHeader.MatchString(content) {
 				first = k
 				break
 			}
@@ -683,13 +732,28 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 				owner = lines[region[k]]
 				break
 			}
+			if yamlSeqEntryLine.MatchString(content) {
+				if yamlSeqEntryOpen.MatchString(content) {
+					// A bare or property-only entry keeps its node on the
+					// following lines: it owns the marker.
+					owner = lines[region[k]]
+					break
+				}
+				continue // a closed sibling entry: not the marker's owner
+			}
 			return nil, true // plain words between the owning key and its marker
 		}
 		marker := lines[region[first]]
-		if marker.indent <= owner.indent {
+		markerContent := field[marker.content:marker.end]
+		entry := yamlLooseEntryHeader.MatchString(markerContent)
+		if marker.indent <= owner.indent && !(entry && owner.start == parent.start) {
 			return nil, true
 		}
-		if !yamlStrictMarkerLine.MatchString(field[marker.content:marker.end]) {
+		if entry {
+			if !yamlStrictEntryHeader.MatchString(markerContent) {
+				return nil, true // malformed entry-carried marker line
+			}
+		} else if !yamlStrictMarkerLine.MatchString(markerContent) {
 			return nil, true // malformed marker line
 		}
 		sawBody := false

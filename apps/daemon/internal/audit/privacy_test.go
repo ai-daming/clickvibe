@@ -1056,6 +1056,123 @@ exit 1
 	})
 }
 
+// TestYAMLSequenceEntryCredentialBodies is the PR #409 round 3 F2
+// regression: a credential key whose value node is a YAML block sequence
+// keeps its own entry markers, which the continuation scan previously
+// treated as end-of-value (an entry at the key's depth) or ordinary
+// content, leaving the body on the following lines in Privacy.Text and
+// FreshCause details before review evidence serialization and pause-cause
+// persistence. The sweep must consume the whole value range for an
+// indentless entry sharing the key's depth and a more-indented entry, with
+// node properties, nested entry chains, and closed siblings preserved as
+// ordinary text. An entry-carried header that is malformed, tab-indented,
+// preceded by plain words, or left without a provable body fails closed to
+// the wholesale withhold, and a benign or non-credential sequence stays
+// verbatim. Synthetic credentials only.
+func TestYAMLSequenceEntryCredentialBodies(t *testing.T) {
+	p := Privacy{}
+
+	t.Run("entry-carried bodies removed, neighbors kept", func(t *testing.T) {
+		for _, tc := range []struct{ name, src, body string }{
+			{"indented literal entry", "credentials:\n  - |\n    SYNTH_SEQ_LITERAL\nnext: safe", "SYNTH_SEQ_LITERAL"},
+			{"indentless folded entry", "credentials:\n- >-\n  SYNTH_SEQ_FOLDED\nnext: safe", "SYNTH_SEQ_FOLDED"},
+			{"tagged indented entry", "credentials:\n  - !!str >\n    SYNTH_SEQ_TAGGED\nbenign after", "SYNTH_SEQ_TAGGED"},
+			{"anchored entry with chomping", "credentials:\n  - &anchor |-\n    SYNTH_SEQ_ANCHOR\nbenign after", "SYNTH_SEQ_ANCHOR"},
+			{"nested entry chain", "credentials:\n  - - |\n      SYNTH_SEQ_NESTED\nbenign after", "SYNTH_SEQ_NESTED"},
+		} {
+			got := p.Text(tc.src)
+			if strings.Contains(got.String(), tc.body) {
+				t.Errorf("%s leaked %q: %q", tc.name, tc.body, got.String())
+			}
+			if !strings.Contains(got.String(), "[REDACTED]") || got.Reason() != "" {
+				t.Errorf("%s withheld or unredacted: %q reason=%q", tc.name, got.String(), got.Reason())
+			}
+			if strings.Contains(got.String(), "next: safe") != strings.Contains(tc.src, "next: safe") {
+				t.Errorf("%s disturbed the following key: %q", tc.name, got.String())
+			}
+		}
+	})
+
+	t.Run("closed sibling entry survives the sweep", func(t *testing.T) {
+		got := p.Text("credentials:\n- keep this entry\n- |\n  SYNTH_SEQ_SIBLING\nnext: safe")
+		if strings.Contains(got.String(), "SYNTH_SEQ_SIBLING") {
+			t.Fatalf("sibling case leaked the body: %q", got.String())
+		}
+		for _, want := range []string{"keep this entry", "next: safe", "[REDACTED]"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("sibling case lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" {
+			t.Fatalf("sibling case withheld: reason=%q text=%q", got.Reason(), got.String())
+		}
+	})
+
+	t.Run("open entry before a bare marker line", func(t *testing.T) {
+		got := p.Text("credentials:\n  - &anchor\n    |-\n    SYNTH_SEQ_OPEN_BODY\nbenign after")
+		if strings.Contains(got.String(), "SYNTH_SEQ_OPEN_BODY") {
+			t.Fatalf("open-entry case leaked the body: %q", got.String())
+		}
+		if !strings.Contains(got.String(), "[REDACTED]") || got.Reason() != "" {
+			t.Fatalf("open-entry case withheld or unredacted: %q reason=%q", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("fresh pause cause loses the sequence body", func(t *testing.T) {
+		detail := "hold the rotate; config\ncredentials:\n  - |\n    SYNTH_SEQ_PAUSE\nwork resumes after the fix"
+		got := p.Diagnostic(FreshCause{Detail: detail})
+		if strings.Contains(got.String(), "SYNTH_SEQ_PAUSE") {
+			t.Fatalf("FreshCause leaked the sequence body: %q", got.String())
+		}
+		for _, want := range []string{"hold the rotate; config", "credentials: [REDACTED]", "work resumes after the fix"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("FreshCause lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" || strings.ContainsAny(got.String(), "\n\r") {
+			t.Fatalf("FreshCause = %q reason=%q, want a folded clean cause", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("unprovable entry shapes fail closed", func(t *testing.T) {
+		for _, tc := range []struct{ name, src, fragment string }{
+			{"malformed entry header", "credentials:\n  - | junk\n    SYNTH_SEQ_MALFORMED\nbenign after", "SYNTH_SEQ_MALFORMED"},
+			{"tab-indented entry", "credentials:\n\t- |\n    SYNTH_SEQ_TAB\nbenign after", "SYNTH_SEQ_TAB"},
+			{"plain words before the entry header", "credentials:\n  stray words\n  - |\n    SYNTH_SEQ_PLAINCHAIN\nbenign after", "SYNTH_SEQ_PLAINCHAIN"},
+			{"entry header without body", "pause credentials:\n  - |", ""},
+			{"flushed body at key depth", "credentials:\n- |\nSYNTH_SEQ_FLUSHED", "SYNTH_SEQ_FLUSHED"},
+		} {
+			got := p.Text(tc.src)
+			if got.String() != labelBudget || got.Reason() != reasonAmbiguous {
+				t.Errorf("%s: Text = %q reason=%q, want %q/%q", tc.name, got.String(), got.Reason(), labelBudget, reasonAmbiguous)
+			}
+			if tc.fragment != "" && strings.Contains(got.String(), tc.fragment) {
+				t.Errorf("%s: leaked %q", tc.name, tc.fragment)
+			}
+		}
+	})
+
+	t.Run("benign and non-credential sequences verbatim", func(t *testing.T) {
+		src := "notes:\n  - |\n  public release notes\nbenign after"
+		if got := p.Text(src); got.String() != src || got.Reason() != "" {
+			t.Errorf("Text(%q) = %q reason=%q, want verbatim", src, got.String(), got.Reason())
+		}
+		// A value-bearing credential key immediately before a sequence keeps
+		// the long-standing assignment detector's own surgical dash span;
+		// the F2 continuation scan adds nothing and withholds nothing.
+		src = "credentials:\n- rotate monthly\n- audit quarterly\nnext: safe"
+		got := p.Text(src)
+		for _, want := range []string{"rotate monthly", "audit quarterly", "next: safe"} {
+			if !strings.Contains(got.String(), want) {
+				t.Errorf("benign sequence lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" {
+			t.Errorf("benign sequence withheld: reason=%q text=%q", got.Reason(), got.String())
+		}
+	})
+}
+
 // stubGitDiagnostic mimics the runner's Git-attributed typed failure: a
 // complete capture whose PersistLabel identifies Git, never gh.
 type stubGitDiagnostic struct{ stderr string }
