@@ -306,8 +306,24 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	if rt.actor.Role == "worker" {
 		var err error
 		messages, err = c.prepareWorkerDispatch(rt, messages)
+		if rt.turn != nil && reply == nil &&
+			(errors.Is(err, errUndeliveredLeadInput) || errors.Is(err, errWorkerDispatchSuperseded)) {
+			// The mailbox can deliver ordinary talk while formal commands
+			// are gated. A direct send waiter must still get its own receipt.
+			messages = slices.DeleteFunc(messages, func(message store.ActorMessage) bool {
+				return message.Kind != store.MailboxTalk
+			})
+			if len(messages) > 0 {
+				err = nil
+			}
+		}
 		if err != nil || len(messages) == 0 {
 			return err
+		}
+		if rt.turn == nil && !hasWorkerCommand(messages) {
+			// An idle Worker with only talk has no issue step to start: leave
+			// the rows queued so a later live turn steers or a command opens one.
+			return nil
 		}
 	}
 	var initialPrompt string
@@ -322,7 +338,14 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
 	var worker *workerTurnDispatch
 	if rt.actor.Role == "worker" {
-		worker = &workerTurnDispatch{ids: ids, taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal}
+		worker = &workerTurnDispatch{
+			ids: ids, firstCommandID: firstWorkerCommandID(messages), taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal,
+		}
+		for _, message := range messages {
+			if message.Kind == store.MailboxWorkerCommand {
+				worker.commandIDs = append(worker.commandIDs, message.ID)
+			}
+		}
 	}
 	var refreshedDigest *string
 	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
@@ -395,6 +418,10 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	rt.operation.worker = worker
 	rt.operation.issueDigest = refreshedDigest
 	return nil
+}
+
+func hasWorkerCommand(messages []store.ActorMessage) bool {
+	return firstWorkerCommandID(messages) > 0
 }
 
 func hasHumanReply(messages []store.ActorMessage) bool {
@@ -673,8 +700,8 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 	case actorLaunch:
 		if rt.stop != nil && op.worker != nil && op.worker.piTurnID != 0 && !op.worker.issued {
 			// Stop cancelled this launch before the mailbox issue transaction.
-			// Discard its inputs with the receipt, keeping any newer command.
-			rt.stop.dropInputs = op.ids
+			// Cancel this launch's formal commands, keeping ordinary talk and newer commands.
+			rt.stop.dropInputs = op.worker.commandIDs
 			rt.stop.reason += " before Pi slot admission"
 			return errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
 		}
