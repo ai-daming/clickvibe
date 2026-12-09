@@ -1,0 +1,71 @@
+{
+  "path": "/qa/harness-external-merge.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "click",
+      "selector": "#open-task"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"task-state-badge\"][data-state=\"merged\"]",
+      "text": "Merged"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] dt:text-is(\"Source\") + dd",
+      "text": "GitHub (external)"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] dt:text-is(\"Merge commit\") + dd",
+      "text": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] dt:text-is(\"Merged candidate\") + dd",
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] dt:text-is(\"Independent review\") + dd",
+      "text": "Missing"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] dt:text-is(\"Acceptance evidence\") + dd",
+      "text": "Missing"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"external-merge-evidence\"] li p",
+      "text": "requires a successful matching CI job on this candidate"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"human-review-evidence\"] dt:text-is(\"HEAD\") + dd",
+      "text": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"review-report\"] > p",
+      "text": "Report candidate \u00b7 dddddddddddddddddddddddddddddddddddddddd \u00b7 differs from the merged candidate"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"review-report\"] [data-testid=\"review-report-summary\"]",
+      "text": "Retained reviewer report"
+    },
+    {
+      "action": "expect_text",
+      "selector": "[data-testid=\"task-detail-page\"]:not(:has([data-testid=\"attention-card\"], [data-testid=\"controls-list\"])) [data-testid=\"controls-none\"]",
+      "text": "No human actions are available while the task is merged."
+    }
+  ]
+}

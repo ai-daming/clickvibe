@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -629,7 +630,13 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		if event.PRNumber <= 0 || event.Key != fmt.Sprintf("merge/pr=%d:head=%s", event.PRNumber, head) {
 			return ""
 		}
-		fmt.Fprintf(&body, "🤖 ClickVibe — merged, awaiting acceptance\n\nPR: https://github.com/%s/pull/%d\n", repo, event.PRNumber)
+		if external := task.ExternalMerge; external != nil && external.Source == store.ExternalMergeSource &&
+			event.PRNumber == task.PRNumber && head == external.CandidateSHA && merge.ValidCommitOID(external.MergeCommitSHA) {
+			fmt.Fprintf(&body, "🤖 ClickVibe — external merge observed, awaiting acceptance\n\nPR: https://github.com/%s/pull/%d\nMerge commit: %s\n",
+				repo, event.PRNumber, external.MergeCommitSHA)
+		} else {
+			fmt.Fprintf(&body, "🤖 ClickVibe — merged, awaiting acceptance\n\nPR: https://github.com/%s/pull/%d\n", repo, event.PRNumber)
+		}
 		if head != "unknown" {
 			fmt.Fprintf(&body, "Merged HEAD: %s\n", head)
 		}

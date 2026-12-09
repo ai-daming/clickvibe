@@ -34,13 +34,27 @@ const (
 	NotifyVerbose = "verbose"
 )
 
+// Intake backends accepted by IntakeAgent.Backend (issue #358 adds codex
+// alongside the original Pi backend). The backend key may be omitted, which
+// selects DefaultIntakeBackend.
+const (
+	IntakeBackendPi    = "pi"
+	IntakeBackendCodex = "codex"
+)
+
+// DefaultCodexIntakeModel is the model used when the codex backend is
+// explicitly selected and model is omitted: the sentinel "default" lets the
+// Codex CLI pick its own default model, mirroring the Daemon Lead role
+// default.
+const DefaultCodexIntakeModel = "default"
+
 // Defaults applied by Load when optional fields are omitted.
 const (
 	DefaultMaxAttachmentMB         = 20
 	DefaultIntakeDebounceMS        = 2500
 	DefaultIntakeTimeoutSeconds    = 1200
 	DefaultFetchMinIntervalSeconds = 60
-	DefaultIntakeBackend           = "pi"
+	DefaultIntakeBackend           = IntakeBackendPi
 	DefaultIntakeModel             = "zai/glm-5.3-flash"
 	DefaultFeishuDomain            = "https://open.feishu.cn"
 	DefaultNotifyMode              = NotifyCompact
@@ -137,7 +151,13 @@ const maxReminderMinAge = 10 * 365 * 24 * 60
 // IntakeAgent configures the read-only research agent used while collecting
 // a request before an issue is filed.
 type IntakeAgent struct {
-	Backend                 string `json:"backend"`
+	// Backend selects the coding agent: "pi" (also the default when the key
+	// is omitted) or "codex" (issue #358). Unknown values are rejected.
+	Backend string `json:"backend"`
+	// Model is backend-specific: a provider-qualified model id for "pi",
+	// an explicit Codex model name or "default" for "codex". Omitted under
+	// the codex backend resolves to DefaultCodexIntakeModel; omitted
+	// otherwise resolves to DefaultIntakeModel.
 	Model                   string `json:"model"`
 	WorkCacheDir            string `json:"work_cache_dir"`
 	TimeoutSeconds          int    `json:"timeout_seconds"`
@@ -297,7 +317,14 @@ func (c *Config) applyDefaults() {
 		agent.Backend = DefaultIntakeBackend
 	}
 	if agent.Model == "" {
-		agent.Model = DefaultIntakeModel
+		// Pi keeps the provider-qualified default; an explicitly selected
+		// codex backend (issue #358) delegates model choice to the Codex CLI
+		// default instead of inheriting the Pi model.
+		if agent.Backend == IntakeBackendCodex {
+			agent.Model = DefaultCodexIntakeModel
+		} else {
+			agent.Model = DefaultIntakeModel
+		}
 	}
 	if agent.WorkCacheDir == "" && dbDir != "" {
 		agent.WorkCacheDir = filepath.Join(dbDir, "intake-repos")
@@ -444,11 +471,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("intake_debounce_ms must not exceed %d", durationMSLimit)
 	}
 	agent := c.IntakeAgent
-	if agent.Backend != DefaultIntakeBackend {
-		return fmt.Errorf("intake_agent.backend %q is not supported; only %q", agent.Backend, DefaultIntakeBackend)
-	}
-	if agent.Backend == "" {
-		return errors.New("intake_agent.backend is required")
+	switch agent.Backend {
+	case IntakeBackendPi, IntakeBackendCodex:
+	default:
+		// The empty backend (Validate called without applyDefaults) also
+		// lands here and is rejected as unsupported.
+		return fmt.Errorf("intake_agent.backend %q is not supported; only %q or %q", agent.Backend, IntakeBackendPi, IntakeBackendCodex)
 	}
 	if agent.Model == "" {
 		return errors.New("intake_agent.model is required")
