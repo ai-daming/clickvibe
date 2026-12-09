@@ -1,0 +1,218 @@
+package intake
+
+import (
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+const (
+	statusCollecting           = "collecting"
+	statusAwaitingConfirmation = "awaiting_confirmation"
+	statusAwaitingPreflight    = "awaiting_preflight"
+	statusAwaitingDuplicate    = "awaiting_duplicate"
+	statusRetrying             = "retrying"
+	statusPaused               = "paused"
+)
+
+var chatActions = map[string]string{
+	"确认建单": "confirm", "确认创建 issue": "confirm", "就按这个范围建单": "confirm",
+	"按这个范围新建 issue": "confirm", "按刚才说的范围建 issue": "confirm", "confirm issue creation": "confirm",
+	"沿用": "reuse", "沿用已有 issue": "reuse", "新建": "new", "新建 issue": "new",
+	"继续处理": "resume", "暂停": "pause",
+}
+
+func viewActions(r record) []string {
+	if r.Writing {
+		return nil
+	}
+	switch r.Status {
+	case statusAwaitingConfirmation:
+		return []string{"confirm", "cancel"}
+	case statusAwaitingDuplicate:
+		if r.BindingConflict {
+			return []string{"new", "cancel"}
+		}
+		return []string{"reuse", "new", "cancel"}
+	case statusProcessing, statusRetrying:
+		return []string{"pause", "cancel"}
+	case statusPaused:
+		if r.Pending != "" {
+			return []string{"resume", "cancel"}
+		}
+		return []string{"cancel"}
+	case statusCollecting, statusAwaitingPreflight:
+		return []string{"cancel"}
+	default:
+		return nil
+	}
+}
+
+func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
+	if r.Origin == nil || in.Actor == "" {
+		return ErrInvalid
+	}
+	switch in.Kind {
+	case "delivered":
+		if !bearer || in.Actor != r.Origin.Requester || in.DeliveryID == "" ||
+			in.DeliveryID != r.DeliveryID || r.OfferAt <= 0 || in.SentAt < r.OfferAt ||
+			in.SentAt > nowMilli()+30000 {
+			return store.ErrConflict
+		}
+		if r.DeliveredAt == 0 {
+			r.DeliveredAt = in.SentAt
+		}
+		return nil
+	case "bound":
+		if !bearer || in.Actor != r.Origin.Requester || r.Status != statusCompleted || r.IssueKey == "" {
+			return store.ErrConflict
+		}
+		r.Bound = true
+		return nil
+	case "binding_conflict":
+		if !bearer || !strings.HasPrefix(r.Origin.Connector, "feishu:") || in.Actor != r.Origin.Requester || r.Bound ||
+			in.Revision != r.Revision || r.Status != statusCompleted || !r.IssueReused || r.DuplicateChoice != "reuse" ||
+			r.DuplicateNumber <= 0 || r.IssueKey == "" {
+			return store.ErrConflict
+		}
+		r.IssueKey, r.IssueURL, r.DuplicateChoice, r.Error = "", "", "", ""
+		r.IssueReused = false
+		r.ApprovedID, r.ApprovedRevision, r.Pending = "", 0, ""
+		r.BindingConflict, row.NextAt = true, 0
+		offer(r, statusAwaitingDuplicate, "这个 Issue 已绑定到其他飞书话题。仍需建单时请回复「新建」，也可以取消当前需求。")
+		return nil
+	}
+	if r.Writing || r.Status == statusWriteUnknown || isTerminal(r.Status) {
+		return store.ErrConflict
+	}
+	if !bearer {
+		in.SentAt = nowMilli()
+	}
+	if in.Kind == "message" && bearer && len(in.Attachments) == 0 {
+		text := strings.ToLower(strings.TrimRight(strings.TrimSpace(in.Text), "。！.!"))
+		if intakeagent.ExplicitCancellation(text) {
+			in.Kind, in.Revision = "cancel", r.Revision
+		} else if kind := chatActions[text]; kind != "" {
+			in.Kind, in.Revision = kind, r.Revision
+		}
+	}
+	if in.Kind == "message" {
+		return addDiscussionInput(r, row, in, bearer)
+	}
+	return applyDecision(r, row, in, bearer)
+}
+
+func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
+	if len(r.Messages) >= 200 {
+		return ErrInvalid
+	}
+	bytes := 0
+	for _, m := range r.Messages {
+		for _, a := range m.Attachments {
+			bytes += len(a.DataBase64)
+		}
+	}
+	for _, a := range in.Attachments {
+		bytes += len(a.DataBase64)
+	}
+	// Limits the cumulative serialized bytes copied by session persistence.
+	if bytes > 56<<20 {
+		return ErrInvalid
+	}
+	branch, selected, malformed := intakeagent.ParseTargetBranch(in.Text)
+	if selected {
+		if in.Actor != r.Origin.Requester {
+			return store.ErrConflict
+		}
+		if malformed {
+			return ErrInvalid
+		}
+		r.Branch, r.ExplicitBranch = branch, branch != ""
+		r.Preflight, r.PreflightAt = false, 0
+	} else if r.Status == statusAwaitingPreflight {
+		if in.Actor != r.Origin.Requester || (bearer && !r.followsDelivery(in)) {
+			return store.ErrConflict
+		}
+		r.Preflight = true
+		r.PreflightAt = r.OfferAt
+		if bearer {
+			r.PreflightAt = r.DeliveredAt
+		}
+	}
+	r.Messages = append(r.Messages, inputMessage(in))
+	r.Revision++
+	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
+	r.ApprovedID, r.ApprovedRevision = "", 0
+	r.DuplicateNumber, r.DuplicateChoice = 0, ""
+	r.BindingConflict = false
+	r.clearOffer()
+	r.Attempts = 0
+	row.NextAt = nowMilli()
+	return nil
+}
+
+func (r *record) clearOffer() {
+	r.DeliveryID, r.DeliveredAt, r.OfferAt = "", 0, 0
+}
+
+func (r record) followsDelivery(in Input) bool {
+	return r.DeliveryID != "" && r.DeliveredAt > 0 && in.SentAt > r.DeliveredAt && in.SentAt <= nowMilli()+30000
+}
+
+func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error {
+	if in.Actor != r.Origin.Requester || in.Revision != r.Revision {
+		return store.ErrConflict
+	}
+	switch in.Kind {
+	case "confirm":
+		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) {
+			return store.ErrConflict
+		}
+		r.Pending = pendingSummary
+	case "reuse", "new":
+		if r.Status != statusAwaitingDuplicate || r.DuplicateNumber <= 0 || (in.Kind == "reuse" && r.BindingConflict) ||
+			(bearer && !r.followsDelivery(in)) {
+			return store.ErrConflict
+		}
+		r.DuplicateChoice = in.Kind
+		r.BindingConflict = false
+		r.Pending = pendingSummary
+		if in.Kind == "reuse" {
+			r.Pending = pendingReuse
+		}
+	case "cancel":
+		if bearer && r.Status == statusAwaitingPreflight && !r.followsDelivery(in) {
+			return store.ErrConflict
+		}
+		r.Status, r.Pending, r.Error = statusCancelled, "", ""
+		r.ApprovedID, r.ApprovedRevision = "", 0
+		r.clearOffer()
+		row.NextAt = 0
+		return nil
+	case "pause":
+		if r.Status != statusProcessing && r.Status != statusRetrying {
+			return store.ErrConflict
+		}
+		r.Status, row.NextAt = statusPaused, 0
+		return nil
+	case "resume":
+		if r.Status != statusPaused || r.Pending == "" ||
+			(r.Pending != pendingDiscussion && (r.ApprovedID == "" || r.ApprovedRevision != r.Revision)) {
+			return store.ErrConflict
+		}
+		r.Status, r.Error, r.Attempts, row.NextAt = statusProcessing, "", 0, nowMilli()
+		return nil
+	default:
+		return ErrInvalid
+	}
+	if strings.TrimSpace(in.Text) == "" {
+		in.Text = map[string]string{"confirm": "确认建单", "reuse": "沿用", "new": "新建"}[in.Kind]
+	}
+	r.Messages = append(r.Messages, inputMessage(in))
+	r.ApprovedID, r.ApprovedRevision = in.ID, r.Revision
+	r.Status, r.Error, r.Attempts = statusProcessing, "", 0
+	r.clearOffer()
+	row.NextAt = nowMilli()
+	return nil
+}

@@ -100,7 +100,7 @@ printf '%s\n' '{"number":23,"html_url":"https://github.com/Acme/Project/issues/2
 	}
 	waitForScan() // The normal initial scan.
 
-	handler := newControlHandler(cfg, repos, runtime, func() {})
+	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
 	request := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/issues", strings.NewReader(
 			`{"repo":"acme/project","playbook_id":"prune-code","target_scope":"internal/cache"}`))
@@ -185,7 +185,7 @@ esac
 		}
 		return err
 	}
-	handler := newControlHandler(cfg, repos, runtime, func() {})
+	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
 	request := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer fixture-token")

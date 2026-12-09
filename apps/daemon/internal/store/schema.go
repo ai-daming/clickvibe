@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 22
+const schemaVersion = 23
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -874,6 +874,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 22:
+			if err := migrateV23(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -930,6 +935,33 @@ func migrateV22(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 22")
+	return err
+}
+
+// migrateV23 creates the intake_sessions table backing the Feishu intake
+// scheduler. Sessions are keyed by connector and conversation so a given
+// chat can only carry one active intake session.
+func migrateV23(tx *Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS intake_sessions (
+		id TEXT PRIMARY KEY,
+		owner TEXT NOT NULL,
+		connector TEXT NOT NULL,
+		conversation TEXT NOT NULL,
+		repo TEXT NOT NULL,
+		status TEXT NOT NULL,
+		next_at INTEGER NOT NULL,
+		data BLOB NOT NULL,
+		UNIQUE(connector, conversation)
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_due ON intake_sessions(next_at) WHERE next_at > 0"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_repo ON intake_sessions(repo COLLATE NOCASE)"); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 23")
 	return err
 }
 

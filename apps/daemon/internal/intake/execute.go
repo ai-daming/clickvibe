@@ -1,0 +1,326 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func (s *Service) executeIntake(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record) error {
+	repo, err := s.Resolve(ctx, r.Repo)
+	if err != nil || !repo.Enabled {
+		if err == nil {
+			err = errors.New("目标仓库当前不可用")
+		}
+		return s.failRead(ctx, row, "读取仓库配置", err, errors.Is(err, context.DeadlineExceeded))
+	}
+	if !r.ExplicitBranch && r.Branch != repo.BaseBranch {
+		return s.resetTarget(ctx, row, repo.BaseBranch)
+	}
+	if r.Pending == pendingDiscussion {
+		return s.runDiscussion(ctx, o, row, r, repo)
+	}
+	if !r.validApproval() {
+		return s.failRead(ctx, row, "核对建单授权", errors.New("当前范围缺少有效授权"), false)
+	}
+	if r.Pending == pendingReuse {
+		return s.reuseIssue(ctx, o, row, r, repo)
+	}
+	if r.Pending != pendingSummary {
+		return nil
+	}
+	return s.runSummary(ctx, o, row, r, repo)
+}
+
+func (r record) validApproval() bool {
+	if r.Origin == nil || r.ApprovedID == "" || r.ApprovedRevision != r.Revision {
+		return false
+	}
+	for i := len(r.Messages) - 1; i >= 0; i-- {
+		if m := r.Messages[i]; m.ID == r.ApprovedID {
+			return m.Role == intakeagent.RoleUser && m.Actor == r.Origin.Requester
+		}
+	}
+	return false
+}
+
+func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch string) error {
+	_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+		clearApproval(r)
+		r.Branch, r.Pending = branch, pendingDiscussion
+		r.Status, r.Error = statusProcessing, ""
+		r.Preflight, r.PreflightAt = false, 0
+		r.clearOffer()
+		appendAssistant(r, "仓库默认分支发生变化，正在重新核对建单范围。")
+		row.NextAt = nowMilli()
+		return nil
+	})
+	return err
+}
+
+func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
+	req, cleanup, err := makeAgentRequest(o, r, repo)
+	if err != nil {
+		return s.failRead(ctx, row, "准备需求材料", err, false)
+	}
+	defer cleanup()
+	result, err := intakeagent.Discuss(ctx, o.Agent, req)
+	if err != nil {
+		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
+	}
+	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
+		row.NextAt = 0
+		switch {
+		case result.Intent == intakeagent.IntentAlreadySatisfied:
+			offerPreflight(r, result)
+		case result.ScopeRestatement != "":
+			text := strings.TrimSpace(intakeagent.SanitizeSecretsKeepLinks(result.ScopeRestatement))
+			if r.ExplicitBranch {
+				text = "【目标分支】" + r.Branch + "\n" + text
+			}
+			const prompt = "\n\n请核对以上范围，确认后回复「确认建单」。"
+			offer(r, statusAwaitingConfirmation, limitText(text, 3500-utf8.RuneCountInString(prompt))+prompt)
+		default:
+			if strings.TrimSpace(result.Reply) != "" {
+				appendAssistant(r, result.Reply)
+			}
+		}
+		return nil
+	})
+	return err
+}
+
+func offerPreflight(r *record, result intakeagent.Result) {
+	const suffix = "\n如果仍有差异，请说明具体情况。无需建单时可回复「取消需求」。"
+	var text strings.Builder
+	text.WriteString(limitText(intakeagent.SanitizeSecretsKeepLinks(result.Reply), 1200))
+	for _, item := range result.PreflightEvidence {
+		line := fmt.Sprintf("\n- %s：%s", limitText(intakeagent.SanitizeSecretsKeepLinks(item.Path), 350),
+			limitText(intakeagent.SanitizeSecretsKeepLinks(item.Fact), 550))
+		if utf8.RuneCountInString(text.String())+utf8.RuneCountInString(line)+utf8.RuneCountInString(suffix) > 3500 {
+			break
+		}
+		text.WriteString(line)
+	}
+	text.WriteString(suffix)
+	clearApproval(r)
+	r.Preflight, r.PreflightAt = true, 0
+	offer(r, statusAwaitingPreflight, text.String())
+}
+
+func clearApproval(r *record) {
+	r.ApprovedID, r.ApprovedRevision = "", 0
+	r.DuplicateNumber, r.DuplicateChoice = 0, ""
+	r.Attempts = 0
+}
+
+func appendAssistant(r *record, text string) string {
+	r.Revision++
+	id := fmt.Sprintf("assistant:%d", r.Revision)
+	text = limitText(strings.TrimSpace(intakeagent.SanitizeSecretsKeepLinks(text)), 3500)
+	r.Messages = append(r.Messages, Message{ID: id, Role: intakeagent.RoleAssistant, Text: text, SentAt: nowMilli()})
+	return id
+}
+
+func limitText(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit-1]) + "…"
+}
+
+func offer(r *record, status, text string) {
+	r.Status, r.DeliveredAt = status, 0
+	r.DeliveryID = appendAssistant(r, text)
+	r.OfferAt = nowMilli()
+}
+
+func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
+	req, cleanup, err := makeAgentRequest(o, r, repo)
+	if err != nil {
+		return s.failRead(ctx, row, "准备建单材料", err, false)
+	}
+	defer cleanup()
+	duplicateNumber := r.DuplicateNumber
+	if r.DuplicateChoice == intakeagent.DupChoiceNew {
+		duplicateNumber = 0
+	}
+	result, err := intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+	if err != nil {
+		return s.failRead(ctx, row, "建单摘要", err, intakeagent.Retryable(err))
+	}
+	if result.Intent != intakeagent.IntentComplete || result.Draft == nil {
+		_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+			row.NextAt = 0
+			r.Status, r.Error, r.Pending = statusCollecting, "", ""
+			clearApproval(r)
+			if result.Intent == intakeagent.IntentAlreadySatisfied {
+				offerPreflight(r, result)
+			} else {
+				appendAssistant(r, result.Reply)
+			}
+			return nil
+		})
+		return err
+	}
+	if r.DuplicateChoice != intakeagent.DupChoiceNew {
+		blocked, err := s.checkDuplicate(ctx, o, row, repo, result.Draft)
+		if blocked || err != nil {
+			return err
+		}
+	}
+	var override string
+	if r.ExplicitBranch && r.Branch != repo.BaseBranch {
+		override = r.Branch
+	}
+	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), publishFiles(req))
+}
+
+func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, error) {
+	issues, err := o.GitHub.ListIntakeIssues(ctx, repo)
+	if err != nil {
+		return true, s.failRead(ctx, row, "查找相似 Issue", err, github.RetryableIntakeRead(err))
+	}
+	if len(issues) == 0 {
+		return false, nil
+	}
+	candidates := make([]intakeagent.IssueRef, 0, len(issues))
+	for _, ref := range issues {
+		candidates = append(candidates, intakeagent.IssueRef{Number: ref.Number, Title: ref.Title, URL: ref.URL, Body: ref.Body, State: ref.State})
+	}
+	result, err := o.Agent.Dedupe(ctx, intakeagent.DedupeRequest{Repo: repo.Repo, Draft: *draft, Candidates: candidates})
+	if err != nil {
+		return true, s.failRead(ctx, row, "核对相似 Issue", err, intakeagent.Retryable(err))
+	}
+	if result.DuplicateIssue == 0 {
+		return false, nil
+	}
+	for _, candidate := range candidates {
+		if candidate.Number == result.DuplicateIssue {
+			_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+				clearApproval(r)
+				r.DuplicateNumber, r.Pending, r.Error = candidate.Number, "", ""
+				offer(r, statusAwaitingDuplicate, fmt.Sprintf("发现相似 Issue #%d（%s）。请回复「沿用」或「新建」。", candidate.Number, github.SummarizeDiagnostic(candidate.Title)))
+				row.NextAt = 0
+				return nil
+			})
+			return true, err
+		}
+	}
+	return true, s.failRead(ctx, row, "核对相似 Issue", errors.New("模型给出的候选 Issue 不在查询结果中"), false)
+}
+
+func (s *Service) reuseIssue(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
+	issue, err := o.GitHub.GetIntakeIssue(ctx, repo, r.DuplicateNumber)
+	if err != nil {
+		return s.failRead(ctx, row, "读取沿用的 Issue", err, github.RetryableIntakeRead(err))
+	}
+	if issue.Number != r.DuplicateNumber || !strings.EqualFold(issue.State, "open") {
+		return s.failRead(ctx, row, "读取沿用的 Issue", errors.New("目标 Issue 已无法沿用"), false)
+	}
+	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+		finishIssue(row, r, issue.Number, issue.URL)
+		r.IssueReused = true
+		return nil
+	})
+	if err == nil && o.Scan != nil && r.Origin.Connector == "web" {
+		o.Scan(repo.Repo)
+	}
+	return err
+}
+
+func (s *Service) createIssue(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo, title, body string, files []publishFile) error {
+	if !admitting(ctx, o) {
+		return nil
+	}
+	currentRepo, err := s.Resolve(ctx, r.Repo)
+	if err != nil || !currentRepo.Enabled {
+		if err == nil {
+			err = errors.New("目标仓库当前不可用")
+		}
+		return s.failRead(ctx, row, "核对建单目标", err, errors.Is(err, context.DeadlineExceeded))
+	}
+	if !r.ExplicitBranch && currentRepo.BaseBranch != r.Branch {
+		return s.resetTarget(ctx, row, currentRepo.BaseBranch)
+	}
+	if len(renderAttachments(body, files, r.Assets)) > issueBodyLimit {
+		return s.failRead(ctx, row, "建单摘要", errors.New("Issue 正文超过长度限制，请精简需求或附件说明"), false)
+	}
+	row, ready, err := s.publishAttachments(ctx, o, row, r, currentRepo, files)
+	if err != nil || !ready {
+		return err
+	}
+	r, err = unpack(row)
+	if err != nil {
+		return err
+	}
+	body = renderAttachments(body, files, r.Assets)
+	if len(body) > issueBodyLimit {
+		return s.failRead(ctx, row, "建单摘要", errors.New("Issue 正文超过长度限制，请精简需求或附件说明"), false)
+	}
+	if !admitting(ctx, o) {
+		return nil
+	}
+	writing, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+		if !r.validApproval() || r.Writing || r.Pending != pendingSummary {
+			return store.ErrConflict
+		}
+		r.Writing, r.WritePhase = true, writeIssue
+		row.NextAt = nowMilli()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !admitting(ctx, o) {
+		return s.clearUnsentWrite(ctx, writing)
+	}
+	issue, writeErr := o.GitHub.CreateIssue(ctx, currentRepo, title, body)
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if writeErr != nil || issue.Number <= 0 || issue.URL == "" {
+		_, err := s.mutate(settle, writing, func(row *store.IntakeRow, r *record) error {
+			setWriteUnknown(row, r, writeErr)
+			return nil
+		})
+		return err
+	}
+	_, err = s.mutate(settle, writing, func(row *store.IntakeRow, r *record) error {
+		finishIssue(row, r, issue.Number, issue.URL)
+		return nil
+	})
+	if err == nil && o.Scan != nil && r.Origin.Connector == "web" {
+		o.Scan(repo.Repo)
+	}
+	return err
+}
+
+func setWriteUnknown(row *store.IntakeRow, r *record, err error) {
+	r.Status, r.Pending, r.Writing, r.Actions = statusWriteUnknown, "", false, nil
+	r.Error = "创建 Issue 结果待核对，请联系管理员"
+	if r.WritePhase == writeAttachment {
+		r.Error = "附件上传结果待核对，Issue 尚未创建，请联系管理员"
+	}
+	if err != nil {
+		r.Error += "（" + github.SummarizeDiagnostic(err.Error()) + "）"
+	}
+	row.NextAt = 0
+}
+
+func finishIssue(row *store.IntakeRow, r *record, number int, url string) {
+	r.IssueKey, r.IssueURL = fmt.Sprintf("%s#%d", r.Repo, number), url
+	r.Status, r.Error, r.Pending, r.Writing = statusCompleted, "", "", false
+	r.WritePhase, r.UploadKey = "", ""
+	r.DeliveryID, r.DeliveredAt, r.OfferAt = "", 0, 0
+	row.NextAt = 0
+}

@@ -34,15 +34,18 @@ type Outbox struct {
 // OutboundPayload is the JSON body carried by an outbox row. The Feishu
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
+const RemoteIntakeReplyPrefix = "remote-intake:"
+
 type OutboundPayload struct {
-	LeadReply         *LeadReplyTarget  `json:"lead_reply,omitempty"`
-	Text              string            `json:"text,omitempty"`
-	MentionOpenIDs    []string          `json:"mention_open_ids,omitempty"`
-	Reaction          string            `json:"reaction,omitempty"`
-	ReplyTo           string            `json:"reply_to,omitempty"`
-	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
-	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
-	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
+	RemoteIntakeSentAt int64             `json:"remote_intake_sent_at,omitempty"`
+	LeadReply          *LeadReplyTarget  `json:"lead_reply,omitempty"`
+	Text               string            `json:"text,omitempty"`
+	MentionOpenIDs     []string          `json:"mention_open_ids,omitempty"`
+	Reaction           string            `json:"reaction,omitempty"`
+	ReplyTo            string            `json:"reply_to,omitempty"`
+	IntakeCard         *IntakeCard       `json:"intake_card,omitempty"`
+	AttentionCard      *AttentionCard    `json:"attention_card,omitempty"`
+	AttentionDelivery  AttentionDelivery `json:"attention_delivery,omitempty"`
 	// IntakeCreateSkipped records local suppression before any card POST attempt.
 	IntakeCreateSkipped bool `json:"intake_create_skipped,omitempty"`
 	// AttentionNotBeforeMS also identifies the attempt that follows a confirmed throttle.
@@ -1587,6 +1590,19 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // refused without ever being marked sent, and a sent-empty recovery state
 // can never exist or be upgraded.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
+	return s.completeOutbox(ctx, key, messageID, false, 0, threadID...)
+}
+
+// CompleteRemoteIntakeReply durably records a Feishu acknowledgement and
+// its timestamp together so a restarted Bridge can prove prompt delivery.
+func (s *Store) CompleteRemoteIntakeReply(ctx context.Context, key, messageID, threadID string, sentAtMS int64) error {
+	if !strings.HasPrefix(key, RemoteIntakeReplyPrefix) || strings.TrimSpace(messageID) == "" {
+		return ErrConflict
+	}
+	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, threadID)
+}
+
+func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS int64, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
@@ -1602,6 +1618,15 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
+		}
+		if remote {
+			var p OutboundPayload
+			if item.Root || json.Unmarshal(item.Payload, &p) != nil || p.ReplyTo == "" || p.ReplyTo != item.RootMessageID || p.IntakeCard != nil || p.AttentionCard != nil || p.ScanRepo != "" || p.Reaction != "" {
+				return ErrConflict
+			}
+			if item.Status == OutboxSent && (item.MessageID == "" || p.RemoteIntakeSentAt <= 0) {
+				return ErrConflict
+			}
 		}
 		if item.PreflightProofOversized() {
 			// Fail closed on oversized proof: such text can never reach the
@@ -1691,6 +1716,14 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 					" updated_at=?"+
 					" WHERE issue_key=? AND root_message_id=''",
 				messageID, threadValue, ms(s.now()), item.IssueKey); err != nil {
+				return err
+			}
+		}
+		if remote {
+			if sentAtMS <= 0 {
+				sentAtMS = ms(s.now())
+			}
+			if _, err := tx.Exec("UPDATE outbox SET payload=json_set(CAST(payload AS TEXT), '$.remote_intake_sent_at', ?), thread_id=CASE WHEN ? != '' THEN ? ELSE thread_id END WHERE key=?", sentAtMS, thread, thread, key); err != nil {
 				return err
 			}
 		}
@@ -1787,4 +1820,36 @@ func validatePreflightRecoveryCompletionTx(tx *Tx, recovery Outbox, key, remoteI
 // outboxPrefix prefixes each column of a comma-separated column list.
 func outboxPrefix(prefix, columns string) string {
 	return intakePrefix(prefix, columns)
+}
+
+// RemoteIntakeLocator recovers the opposite side of a known Feishu locator
+// from a confirmed remote Intake reply, even after restarting the bridge.
+func (s *Store) RemoteIntakeLocator(ctx context.Context, bot, chat, locator string, byThread bool) (string, error) {
+	if bot == "" || chat == "" || locator == "" {
+		return "", ErrNotFound
+	}
+	selected, condition := "thread_id", "root_message_id"
+	if byThread {
+		selected, condition = condition, selected
+	}
+	q := "SELECT DISTINCT " + selected + " FROM outbox WHERE bot=? AND chat_id=? AND " + condition + "=? AND " + selected + "!='' AND status=? AND key LIKE ? LIMIT 2"
+	rows, err := s.db.QueryContext(ctx, q, bot, chat, locator, OutboxSent, RemoteIntakeReplyPrefix+"%")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", ErrNotFound
+	}
+	var found string
+	if err := rows.Scan(&found); err != nil {
+		return "", err
+	}
+	if rows.Next() {
+		return "", ErrConflict
+	}
+	return found, rows.Err()
 }

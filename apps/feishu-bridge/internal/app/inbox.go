@@ -121,6 +121,10 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 		return true, nil
 	}
 
+	if a.RemoteIntake {
+		return true, a.submitRemoteIntake(ctx, route, msg, root, thread)
+	}
+
 	// Active intake threads receive messages without @Bot.
 	intake, err := a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
 	switch {

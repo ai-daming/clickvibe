@@ -52,6 +52,7 @@ type SentMessage struct {
 	MessageID string
 	RootID    string
 	ThreadID  string
+	SentAtMS  int64
 }
 
 // Attachment is a downloaded attachment file on local disk.
