@@ -749,14 +749,17 @@ func TestMergeQueueProxyConnectionRefusedRecoversOriginalDelivery(t *testing.T) 
 // loopback endpoint: Git 2.53 (libcurl 8.18) reports a genuine proxy
 // refusal with exit 128 wrapped in a fatal diagnostic, and the original
 // reviewed delivery must stay queued until the same endpoint recovers.
+// The strict via-refusal spelling is required only when libcurl 8.18.x
+// is detected; other toolchains are not version-checked here.
 func TestMergeQueueGitProxyRefusalRecoversOriginalDelivery(t *testing.T) {
 	version, err := exec.CommandContext(t.Context(), "git", "version", "--build-options").Output()
 	if err != nil {
 		t.Skipf("real git refusal fixture requires git build options: %v", err)
 	}
+	libcurl818 := bytes.Contains(version, []byte("libcurl: 8.18."))
 	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{
 		scheme: "http", gitCheck: true, refuseConnection: true,
-		requireViaRefusal: bytes.Contains(version, []byte("libcurl: 8.18.")),
+		requireViaRefusal: libcurl818,
 	})
 }
 
@@ -869,7 +872,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	reviewed.Remote, reviewed.Branch = remote, "dev"
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
 	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
-	var legacyCause string
+	var legacyCause, legacySkip string
 	if opts.curl != "" {
 		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
 		expectedCause = "curl: (28) Connection timed out after "
@@ -882,12 +885,17 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		}
 		expectedCause = "Failed to connect to " + proxyFixtureHost + " port 443 via " + host + " after "
 		if !opts.requireViaRefusal {
-			// Older libcurl releases report the proxy endpoint directly, both
-			// through the curl tool and inside Git's fatal diagnostic.
+			// Without a detected libcurl 8.18.x the strict via-refusal spelling
+			// is not required (this is not an <8.18 version check). A
+			// recognized direct-endpoint refusal keeps only its detail, so
+			// legacyCause stays detail-only; the unrecognized contraction lands
+			// on the repair route with the full tool framing, which only the
+			// guarded skip matches through legacySkip.
+			legacyCause = "Failed to connect to " + host + " port " + port + " "
 			if opts.gitCheck {
-				legacyCause = "fatal: unable to access 'https://" + proxyFixtureHost + "/': Failed to connect to " + host + " port " + port + " "
+				legacySkip = "exit status 128 fatal: unable to access 'https://" + proxyFixtureHost + "/': " + legacyCause
 			} else {
-				legacyCause = "Failed to connect to " + host + " port " + port + " "
+				legacySkip = "exit status 7 curl: (7) " + legacyCause
 			}
 		}
 		if opts.curl != "" {
@@ -907,12 +915,8 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	fi`
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
-	skipPrefix := "exit status 7 curl: (7) "
-	if opts.gitCheck {
-		skipPrefix = "exit status 128 "
-	}
 	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
-		strings.Contains(err.Error(), skipPrefix+legacyCause) &&
+		strings.Contains(err.Error(), legacySkip) &&
 		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
 		t.Skip("libcurl reports the older direct-endpoint refusal spelling outside this classifier")
 	}

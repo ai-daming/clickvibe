@@ -819,6 +819,49 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	}
 }
 
+// TestCheckGitLegacyRefusalShapes pins the two legacy Git diagnostic
+// shapes deterministically (no alternate Git/libcurl toolchain needed):
+// a recognized direct-endpoint refusal classifies as a proxy failure and
+// keeps only its detail, while the unrecognized legacy contraction stays
+// on the repair route with the full fatal wrapper intact.
+func TestCheckGitLegacyRefusalShapes(t *testing.T) {
+	t.Setenv("https_proxy", "")
+	const wrapper = "fatal: unable to access 'https://dependency.invalid/': "
+	const recognized = "Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server"
+	g := Git{Proxy: config.Proxy{URL: "http://fixture-user:fixture-password@proxy.invalid:3128"}}
+	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	for _, tc := range []struct {
+		name       string
+		output     string
+		want       error
+		wantDetail string
+	}{
+		{name: "recognized direct refusal keeps detail only", output: wrapper + recognized,
+			want: errCheckProxy, wantDetail: "exit status 128 " + recognized},
+		{name: "unrecognized contraction keeps the fatal wrapper",
+			output: wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server",
+			want:   ErrCheckFailed, wantDetail: "exit status 128 " + wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.output)
+			err := g.Check(t.Context(), c, `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 128`)
+			if !errors.Is(err, tc.want) || (errors.Is(err, ErrCheckFailed) == errors.Is(err, errCheckProxy)) {
+				t.Fatalf("wrong Check classification: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantDetail) {
+				t.Fatalf("cause lost its expected shape %q: %q", tc.wantDetail, err.Error())
+			}
+			if tc.want == errCheckProxy && strings.Contains(err.Error(), "fatal: unable to access") {
+				t.Fatalf("recognized cause must drop the fatal wrapper: %q", err.Error())
+			}
+			if strings.ContainsAny(err.Error(), "\r\n") ||
+				strings.Contains(err.Error(), "fixture-user") || strings.Contains(err.Error(), "fixture-password") {
+				t.Fatalf("unsafe or multi-line cause: %q", err.Error())
+			}
+		})
+	}
+}
+
 func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
 	const cause = "integration: missing SDK manifest"
 	const marker = "[check output exceeded capture limit]"
