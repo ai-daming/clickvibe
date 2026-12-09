@@ -2,21 +2,30 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/scheduler"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-const pollInterval = 60 * time.Second
+const (
+	pollInterval           = 60 * time.Second
+	externalMergeTimeout   = 15 * time.Second
+	externalMergePassLimit = 45 * time.Second
+)
 
 type Runtime struct {
+	ObserveExternalMerge func(context.Context, store.Task) error
+
 	Repos               Repos
 	Discover            func(context.Context, config.Repo) error
 	Feedback            func(context.Context) error
@@ -29,6 +38,10 @@ type Runtime struct {
 	scanSignals         map[string]chan struct{}
 	wake                chan struct{}
 	executing           atomic.Int64
+
+	liveTasks            sync.Map // task ID to live execution
+	externalMergeAfterID string
+	externalMergeAfterAt time.Time
 }
 
 func NewRuntime(repos Repos) *Runtime {
@@ -120,8 +133,27 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 	if dispatch != nil {
 		wrapped := dispatch
 		dispatch = func(ctx context.Context, task store.Task) error {
+			rt.liveTasks.Store(task.ID, true)
+			defer rt.liveTasks.Delete(task.ID)
 			return rt.TrackExecution(func() error { return wrapped(ctx, task) })
 		}
+	}
+	// Forward each adopted result so observation stops excluding the task as
+	// soon as its execution exits, while dispatch still receives the result.
+	owned := make([]scheduler.Adopted, 0, len(adopted))
+	for _, execution := range adopted {
+		id := execution.Task.ID
+		rt.liveTasks.Store(id, true)
+		done := make(chan error, 1)
+		owned = append(owned, scheduler.Adopted{Task: execution.Task, Done: done})
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			err := <-execution.Done
+			rt.liveTasks.Delete(id)
+			done <- err
+			close(done)
+		}()
 	}
 	for name, signal := range rt.scanSignals {
 		group.Add(1)
@@ -133,7 +165,7 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.DispatchOwnedWithClaim(ctx, runCtx, rt.Repos.Store, rt.claim, dispatch, rt.wake, adopted)
+		scheduler.DispatchOwnedWithClaim(ctx, runCtx, rt.Repos.Store, rt.claim, dispatch, rt.wake, owned)
 	}()
 	go func() {
 		defer group.Done()
@@ -209,6 +241,7 @@ func (rt *Runtime) observe(ctx context.Context) {
 	ticker := time.NewTicker(rt.Interval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		rt.pollExternalMerges(ctx)
 		if rt.Feedback != nil {
 			if err := rt.Feedback(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("human feedback: %v", err)
@@ -221,6 +254,46 @@ func (rt *Runtime) observe(ctx context.Context) {
 		case <-ticker.C:
 		case <-ctx.Done():
 			return
+		}
+	}
+}
+
+func (rt *Runtime) pollExternalMerges(ctx context.Context) {
+	if rt.ObserveExternalMerge == nil {
+		return
+	}
+	passCtx, stopPass := context.WithTimeout(ctx, externalMergePassLimit)
+	defer stopPass()
+	readCtx, cancel := context.WithTimeout(passCtx, externalMergeTimeout)
+	tasks, err := rt.Repos.Store.ExternalMergeCandidates(readCtx)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("external merge polling: list waiting tasks: %s", github.SummarizeDiagnostic(err.Error()))
+		}
+		return
+	}
+	// A pass that exhausts its time budget resumes after the last candidate
+	// visited, so slow reads at the start cannot starve later tasks.
+	afterID, afterAt := rt.externalMergeAfterID, rt.externalMergeAfterAt
+	start := sort.Search(len(tasks), func(i int) bool {
+		return tasks[i].CreatedAt.After(afterAt) ||
+			(tasks[i].CreatedAt.Equal(afterAt) && tasks[i].ID > afterID)
+	})
+	for offset := range tasks {
+		if passCtx.Err() != nil {
+			return
+		}
+		task := tasks[(start+offset)%len(tasks)]
+		rt.externalMergeAfterID, rt.externalMergeAfterAt = task.ID, task.CreatedAt
+		if _, live := rt.liveTasks.Load(task.ID); live {
+			continue
+		}
+		pollCtx, cancel := context.WithTimeout(passCtx, externalMergeTimeout)
+		err := rt.ObserveExternalMerge(pollCtx, task)
+		cancel()
+		if err != nil && !errors.Is(err, store.ErrConflict) && ctx.Err() == nil {
+			log.Printf("external merge polling for %s: %s", task.ID, github.SummarizeDiagnostic(err.Error()))
 		}
 	}
 }

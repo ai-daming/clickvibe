@@ -2031,3 +2031,21 @@ func TestRedactDiagnosticAPIKeyAssignments(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalMergeLifecycleRetriesOnlyTheNarrowRead(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `[ "$*" = "pr view 616 --repo fixture/mamamate --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit" ] || exit 31
+if [ "$n" -lt 3 ]; then
+  printf 'gh: server error (HTTP 503)\n' >&2
+  exit 1
+fi
+printf '%s\n' '{"number":616,"url":"https://github.com/fixture/mamamate/pull/616","state":"MERGED","headRefName":"cv/608","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRefName":"main","baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","isCrossRepository":false,"mergeCommit":{"oid":"cccccccccccccccccccccccccccccccccccccccc"}}'
+`)
+	client := New(nil)
+	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	pr, err := client.GetPRLifecycle(t.Context(), config.Repo{Repo: "fixture/mamamate"}, 616)
+	if err != nil || pr.State != "merged" || !pr.SameRepositoryHead || pr.HeadSHA != strings.Repeat("a", 40) ||
+		pr.MergeCommitOID != strings.Repeat("c", 40) || callCount(t, counter) != 3 {
+		t.Fatalf("lifecycle read=%+v, calls=%d, error=%v", pr, callCount(t, counter), err)
+	}
+}

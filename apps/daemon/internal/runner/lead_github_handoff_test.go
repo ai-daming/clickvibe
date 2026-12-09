@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,9 +22,11 @@ import (
 
 type leadGitHubHandoffHost struct {
 	*strictPRHost
-	issueBody  string
-	issueEdits int
-	titleEdits int
+	issueBody      string
+	issueEdits     int
+	titleEdits     int
+	issueReadbacks int
+	titleReadbacks int
 }
 
 func (h *leadGitHubHandoffHost) GetIssue(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
@@ -32,12 +35,18 @@ func (h *leadGitHubHandoffHost) GetIssue(ctx context.Context, repo config.Repo, 
 	}
 	issue, err := h.strictPRHost.GetIssue(ctx, repo, key)
 	issue.Body = h.issueBody
+	if h.issueEdits > h.issueReadbacks {
+		h.issueReadbacks++
+	}
 	return issue, err
 }
 
 func (h *leadGitHubHandoffHost) GetPRMetadata(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	if repo.Repo != "testorg/project" || number != h.pr.Number {
 		return merge.PullRequest{}, fmt.Errorf("unexpected PR metadata read: %s#%d", repo.Repo, number)
+	}
+	if h.titleEdits > h.titleReadbacks {
+		h.titleReadbacks++
 	}
 	return h.strictPRHost.GetPR(ctx, repo, number)
 }
@@ -60,13 +69,24 @@ func (h *leadGitHubHandoffHost) UpdatePRTitle(_ context.Context, repo config.Rep
 	return nil
 }
 
+type metadataHandoffWorktrees struct {
+	WorktreeManager
+	pushes int
+}
+
+func (w *metadataHandoffWorktrees) PushSHA(ctx context.Context, repo config.Repo, ws Workspace, head string) error {
+	w.pushes++
+	return w.WorktreeManager.PushSHA(ctx, repo, ws, head)
+}
+
 func TestLeadOwnsMetadataHandoffAfterReviewWait(t *testing.T) {
-	for _, mode := range []string{"ordinary", "takeover", "structured"} {
+	for _, mode := range []string{"ordinary", "carried", "takeover", "takeover-carried", "structured"} {
 		t.Run(mode, func(t *testing.T) { testLeadMetadataHandoff(t, mode) })
 	}
 }
 
 func testLeadMetadataHandoff(t *testing.T, mode string) {
+	carried := mode == "carried" || mode == "takeover-carried"
 	const oldBody = "## Goal\n\nHighlight non-default targets."
 	const newBody = "## Goal\n\nHighlight explicit targets, even if they equal the default."
 	const oldTitle = "Update docs"
@@ -81,10 +101,11 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 	host := &leadGitHubHandoffHost{strictPRHost: f.host, issueBody: oldBody}
 	f.engine.GitHub = host
 	f.engine.Guard = merge.New(host)
+	worktrees := &metadataHandoffWorktrees{WorktreeManager: f.engine.Worktrees}
+	f.engine.Worktrees = worktrees
 
-	var authorizationID int64
-	var priorAttentionID int64
-	var candidate string
+	var authorizationID, authorizationTurn, priorAttentionID int64
+	var candidate, commitCount string
 	var calls []string
 	firstReply := claimUpdated
 	if mode == "structured" {
@@ -96,7 +117,7 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 			f.leadCalls++
 			calls = append(calls, "lead")
 			if mode == "structured" && f.leadCalls >= 3 {
-				if strings.Contains(req.Prompt, "Resolved task attention:") {
+				if strings.Contains(req.Prompt, "Task attention for this human reply:") {
 					return Result{}, errors.New("structured review exposed metadata authorization")
 				}
 				// Try citing both the structured verdict and the older natural
@@ -114,7 +135,17 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 					},
 				})
 			}
-			switch f.leadCalls {
+			turn := f.leadCalls
+			if carried && turn == 4 {
+				if !strings.Contains(req.Prompt, "之后用短句汇报。") {
+					return Result{}, fmt.Errorf("Lead did not receive the communication preference")
+				}
+				return jsonLeadVerdict(map[string]any{"status": "answer", "summary": "I’ll use short updates."})
+			}
+			if carried && turn > 4 {
+				turn -= 2
+			}
+			switch turn {
 			case 1:
 				if err := os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("explicit targets\n"), 0600); err != nil {
 					return Result{}, err
@@ -129,18 +160,30 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 					"summary": "The Issue and PR still show the prior text. The recorded blocker remains open.",
 				})
 			case 3:
-				if !strings.Contains(req.Prompt, authorizeUpdate) || authorizationID == 0 ||
-					!strings.Contains(req.Prompt, fmt.Sprintf("Resolved task attention: %d.", authorizationID)) ||
-					!strings.Contains(req.Prompt, fmt.Sprintf("Current GitHub PR title (read back): %q.", oldTitle)) {
+				if (!carried || f.leadCalls == 3) && (!strings.Contains(req.Prompt, authorizeUpdate) || authorizationID == 0 ||
+					!strings.Contains(req.Prompt, fmt.Sprintf("Task attention for this human reply: %d.", authorizationID)) ||
+					!strings.Contains(req.Prompt, fmt.Sprintf("Current GitHub PR title (read back): %q.", oldTitle))) {
 					return Result{}, fmt.Errorf("Lead did not receive the authorized change")
 				}
+				if carried && f.leadCalls == 3 {
+					return jsonLeadVerdict(map[string]any{
+						"status": "answer", "summary": "I understand the two requested edits.",
+						"github_authorization": []string{"issue_body", "pr_title"},
+					})
+				}
+				reference := map[string]any{"attention_id": authorizationID}
+				if carried {
+					if !strings.Contains(req.Prompt, "继续吧。") ||
+						!strings.Contains(req.Prompt, fmt.Sprintf("Accepted GitHub authorization turn %d", authorizationTurn)) {
+						return Result{}, fmt.Errorf("Lead did not receive the continuation and the earlier authorization")
+					}
+					reference = map[string]any{"authorization_turn_id": authorizationTurn}
+				}
+				reference["issue_body"] = map[string]string{"expected": oldBody, "desired": newBody}
+				reference["pr_title"] = map[string]string{"expected": oldTitle, "desired": newTitle}
 				return jsonLeadVerdict(map[string]any{
 					"status": "done", "summary": "Synchronize the confirmed acceptance and title", "pr_body": prBody,
-					"github_edits": map[string]any{
-						"attention_id": authorizationID,
-						"issue_body":   map[string]string{"expected": oldBody, "desired": newBody},
-						"pr_title":     map[string]string{"expected": oldTitle, "desired": newTitle},
-					},
+					"github_edits": reference,
 				})
 			case 4:
 				if !strings.Contains(req.Prompt, titleOnlyReply) {
@@ -160,6 +203,7 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 			head := f.git(req.WorkDir, "rev-parse", "HEAD")
 			if f.reviews == 1 {
 				candidate = head
+				commitCount = f.git(req.WorkDir, "rev-list", "--count", head)
 				return jsonLeadVerdict(map[string]any{
 					"decision": "WAIT", "baseline": head, "summary": "Old acceptance rule",
 					"decisionBrief": "Synchronize the Issue contract and PR title.",
@@ -167,7 +211,8 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 			}
 			if head != candidate || !strings.Contains(req.Prompt, newBody) ||
 				!strings.Contains(req.Prompt, "PR Title: "+newTitle) ||
-				host.issueEdits != 1 || host.titleEdits != 1 {
+				host.issueEdits != 1 || host.titleEdits != 1 || host.issueReadbacks != 1 || host.titleReadbacks != 1 ||
+				worktrees.pushes != 1 || f.git(req.WorkDir, "rev-list", "--count", head) != commitCount {
 				return Result{}, fmt.Errorf("Reviewer was called without the confirmed metadata on the original candidate")
 			}
 			return jsonLeadVerdict(map[string]any{
@@ -197,14 +242,14 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode != "ordinary" {
+	if mode != "ordinary" && mode != "carried" {
 		attention = fixtureReviewTakeover(t, f, attention, candidate, oldBody)
 	}
 	authorizationID = attention.ID
 	switch mode {
-	case "ordinary":
+	case "ordinary", "carried":
 		f.hitl("reply", authorizeUpdate)
-	case "takeover":
+	case "takeover", "takeover-carried":
 		submit := func(id, revision int64) error {
 			raw := []byte(fmt.Sprintf(`{"text":%q,"attention_id":%d,"revision":%d}`, authorizeUpdate, id, revision))
 			return f.db.Change(f.ctx, func(tx *store.Tx) error {
@@ -237,8 +282,46 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 		t.Log("structured changes_requested and older identical natural reply rejected, zero writes")
 		return
 	}
+	leadCalls := 3
+	if carried {
+		task := f.dispatch()
+		if task.State != store.NeedsInput || f.reviews != 1 || host.issueEdits != 0 || host.titleEdits != 0 {
+			t.Fatalf("authorization reply changed delivery before continuation: %s", task.State)
+		}
+		if mode == "takeover-carried" {
+			open, err := f.db.OpenAttention(f.ctx, f.taskID)
+			if err != nil || open.ID != attention.ID || open.Revision != task.Revision || open.Revision <= attention.Revision ||
+				!maps.Equal(open.ExternalRefs, attention.ExternalRefs) || task.ResumeState != store.Reviewing {
+				t.Fatalf("Lead answer lost the takeover binding: task=%+v attention=%+v err=%v", task, open, err)
+			}
+			submission := store.ReviewSubmission{ReviewBinding: attention.ReviewTakeover().ReviewBinding,
+				AttentionID: attention.ID, Revision: attention.Revision}
+			if submission.Matches(task, open) {
+				t.Fatal("takeover accepted the revision from before Lead dialogue")
+			}
+			submission.Revision = open.Revision
+			if !submission.Matches(task, open) {
+				t.Fatal("fresh takeover binding is no longer eligible after Lead dialogue")
+			}
+		}
+		if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+			turns, err := tx.RecentActorTurns(f.taskID, store.LeadActorID(f.taskID))
+			if err == nil {
+				authorizationTurn = turns[0].ID
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.hitl("reply", "之后用短句汇报。")
+		if task := f.dispatch(); task.State != store.NeedsInput || f.reviews != 1 || host.issueEdits != 0 || host.titleEdits != 0 {
+			t.Fatalf("preference reply changed delivery: %s", task.State)
+		}
+		f.hitl("reply", "继续吧。")
+		leadCalls += 2
+	}
 	if task := f.dispatch(); task.State != store.ReadyToMerge ||
-		f.leadCalls != 3 || f.reviews != 2 || host.published != 1 ||
+		f.leadCalls != leadCalls || f.reviews != 2 || host.published != 1 ||
 		host.issueBody != newBody || host.pr.Title != newTitle || host.pr.Body != initialPRBody || host.bodyEdits != 0 ||
 		host.issueEdits != 1 || host.titleEdits != 1 || host.merged != 0 ||
 		task.PendingEffect != "" || task.ReviewedSHA != candidate || host.branchHead(task.Branch) != candidate {
@@ -254,7 +337,8 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 			t.Fatalf("expected two read-back completion records, got %d", len(rows))
 		}
 		for _, row := range rows {
-			if row.State != "done" || row.AttentionID != authorizationID || row.Candidate != candidate ||
+			if row.State != "done" || row.Candidate != candidate ||
+				(!carried && row.AttentionID != authorizationID) || (carried && row.AuthorizationTurnID != authorizationTurn) ||
 				row.PRNumber != host.pr.Number || row.IssueNumber != 1 {
 				t.Fatalf("edit lacks the expected delivery proof: %+v", row)
 			}
@@ -263,7 +347,35 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("ready_to_merge after read-back, one Issue body write and one PR title write, PR body and candidate preserved")
+	events, _, _, err := f.db.Events(f.ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openAttentions := 0
+	for _, event := range events {
+		if event.Type != "attention.changed" {
+			continue
+		}
+		var attention store.Attention
+		if err := json.Unmarshal(event.Payload, &attention); err != nil {
+			t.Fatal(err)
+		}
+		if attention.Status == "open" {
+			openAttentions++
+		}
+	}
+	wantAttentions := 2
+	if mode == "takeover" || mode == "takeover-carried" {
+		wantAttentions++ // The fixture replaces the WAIT with a takeover.
+	}
+	if openAttentions != wantAttentions {
+		t.Fatalf("opened %d attentions, want %d", openAttentions, wantAttentions)
+	}
+	t.Logf("candidate %s: issue writes/read-backs %d/%d, title writes/read-backs %d/%d, reviews %d, total pushes %d, new candidate commits 0, opened attentions %d",
+		candidate, host.issueEdits, host.issueReadbacks, host.titleEdits, host.titleReadbacks, f.reviews, worktrees.pushes, openAttentions)
+	if carried {
+		return
+	}
 	attention, err = f.db.OpenAttention(f.ctx, f.taskID)
 	if err != nil {
 		t.Fatal(err)

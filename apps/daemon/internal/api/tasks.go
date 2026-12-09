@@ -58,11 +58,13 @@ type taskSnapshot struct {
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
 	taskSnapshot
-	Runs          []store.Run        `json:"runs"`
-	RunTree       []store.RunNode    `json:"run_tree"`
-	Attention     *taskAttention     `json:"attention"`
-	HumanReview   *store.HumanReview `json:"human_review,omitempty"`
-	UnboundReview bool               `json:"review_verification_pending,omitempty"`
+	Runs             []store.Run               `json:"runs"`
+	RunTree          []store.RunNode           `json:"run_tree"`
+	Attention        *taskAttention            `json:"attention"`
+	HumanReview      *store.HumanReview        `json:"human_review,omitempty"`
+	UnboundReview    bool                      `json:"review_verification_pending,omitempty"`
+	LeadReplies      []store.AcceptedLeadReply `json:"lead_replies,omitempty"`
+	LeadConversation bool                      `json:"lead_conversation,omitempty"`
 }
 
 type taskAttention struct {
@@ -157,6 +159,11 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	replies, continuing, err := s.taskConversation(ctx, task, attention)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
 	verdict, err := s.store.LatestHumanReview(ctx, task.ID)
 	if err != nil {
 		s.mapError(w, err)
@@ -167,12 +174,14 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, taskDetail{
-		taskSnapshot:  taskSnapshot{Task: task, DefaultBaseBranch: branch},
-		Runs:          runs,
-		RunTree:       store.BuildRunTree(runs),
-		Attention:     projectTaskAttention(attention),
-		HumanReview:   verdict,
-		UnboundReview: task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
+		taskSnapshot:     taskSnapshot{Task: task, DefaultBaseBranch: branch},
+		Runs:             runs,
+		RunTree:          store.BuildRunTree(runs),
+		Attention:        projectTaskAttention(attention),
+		HumanReview:      verdict,
+		UnboundReview:    task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
+		LeadReplies:      replies,
+		LeadConversation: continuing,
 	})
 }
 

@@ -20,6 +20,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
+type downstreamDeliveryKey struct{}
+type settledPRDeliveryKey struct{}
+
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
 	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
@@ -28,10 +31,11 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 }
 
 func (e *Engine) afterConfirmedPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	ctx = context.WithValue(ctx, downstreamDeliveryKey{}, true)
 	if err := e.deliverLeadGitHubEdits(ctx, task, repo, head, false); err != nil {
-		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) {
+		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) || errors.Is(err, errUndeliveredLeadInput) {
 			routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, head, err)
-			if routed {
+			if routed && !errors.Is(err, errUndeliveredLeadInput) {
 				return nil
 			}
 			return errors.Join(err, routeErr)
@@ -45,7 +49,7 @@ func (e *Engine) afterConfirmedPush(ctx context.Context, task *store.Task, repo 
 		}
 		return e.syncPRBody(ctx, task, repo, pr, head, true)
 	}
-	return e.createPR(ctx, task, repo, head)
+	return e.createPR(ctx, task, repo, head, true)
 }
 
 // confirmPushedBranch proves the remote branch tip still matches the
@@ -88,7 +92,11 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 	if err != nil {
 		return err
 	}
-	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+	desired := *task
+	if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok {
+		desired.PRBody = staged.body
+	}
+	if desired.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(&desired)) {
 		return e.recordDeliveredPR(ctx, task, pr, head)
 	}
 	// A replayed body edit is a new write: before re-journaling it under a
@@ -111,6 +119,7 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 		return err
 	}
 	defer leave()
+	ctx = context.WithValue(ctx, downstreamDeliveryKey{}, true)
 	// Journaling a new operation always invalidates any earlier queued
 	// recovery authorization: each write binds only to its own record.
 	if err := e.updateDelivery(ctx, task, func(t *store.Task) {
@@ -126,7 +135,8 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 // updatePRBody performs the journaled PR body write with reconcile-first
 // retry. Only a transient, uncertain outcome (network fault or HTTP
 // 499/5xx) may be retried, and only after an authoritative read of the
-// same matching open PR proves the desired body is still absent. Permanent
+// matching open PR proves the desired body is absent and Lead still has
+// authority to issue the write. Permanent
 // failures return immediately carrying the original redacted, bounded CLI
 // cause; every retry delay is bounded and ctx-aware.
 func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config.Repo, head string, branchConfirmed bool) error {
@@ -165,19 +175,41 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 		if writeErr == nil || deliveredBodyMatches(pr.Body, body) {
 			return e.recordDeliveredPR(ctx, task, pr, head)
 		}
+		// Readback proved the requested change absent. Recheck the journal
+		// and Lead input together before admitting another write.
+		err := e.Store.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if !sameDeliverySnapshot(current, *task) {
+				return store.ErrConflict
+			}
+			_, err = checkLeadDeliveryAdmission(ctx, tx, current)
+			return err
+		})
+		if errors.Is(err, errUndeliveredLeadInput) {
+			if releaseErr := e.releaseObservedDelivery(ctx, task, "update_pr_body:"+head, err); releaseErr != nil {
+				return releaseErr
+			}
+		}
+		if err != nil {
+			return err
+		}
 		if attempt == maxAttempts {
 			return boundedPhaseCause(fmt.Errorf("write PR body: %w", writeErr))
 		}
 	}
 }
 
-func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string, branchConfirmed bool) error {
 	if task.ReconcileAction != "" {
-		// afterPush already proved the remote branch. Recheck it after the
-		// base gate, immediately before journaling the recovered creation.
+		// A replay is a new write and still needs a valid local candidate.
 		if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
 			return err
 		}
+	}
+	if !branchConfirmed {
 		if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 			return err
 		}
@@ -214,9 +246,14 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 }
 
 func (e *Engine) recordDeliveredPR(ctx context.Context, task *store.Task, pr merge.PullRequest, head string) error {
-	if task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+	desired := *task
+	if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok {
+		desired.PRBody = staged.body
+	}
+	if desired.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(&desired)) {
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
+	ctx = context.WithValue(ctx, settledPRDeliveryKey{}, true)
 	return e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
 		t.ApprovedSHA, t.ReconcileReason = "", ""
@@ -273,22 +310,67 @@ func (e *Engine) readDeliveryPR(ctx context.Context, repo config.Repo, number in
 
 // updateDelivery checks the snapshot used to authorize or settle a journaled write.
 func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*store.Task)) error {
-	updated, err := e.Store.UpdateTask(ctx, task.ID, task.State, func(current *store.Task) error {
-		if current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
-			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
-			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
-			current.ReviewedBaseSHA != task.ReviewedBaseSHA || current.ReviewedIssueDigest != task.ReviewedIssueDigest ||
-			current.EffectiveBaseBranch != task.EffectiveBaseBranch ||
-			(task.ReconcileAction != "" && current.Revision != task.Revision) {
+	var updated store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if !sameDeliverySnapshot(current, *task) {
 			return store.ErrConflict
 		}
-		fn(current)
+		var turnID int64
+		var heldReview bool
+		_, decisionDelivery := ctx.Value(leadEffectTurnKey{}).(int64)
+		_, downstream := ctx.Value(downstreamDeliveryKey{}).(bool)
+		_, confirmedPR := ctx.Value(settledPRDeliveryKey{}).(bool)
+		if decisionDelivery || downstream || confirmedPR {
+			turnID, err = checkLeadDeliveryAdmission(ctx, tx, current)
+			if err != nil {
+				effect := reconcile.Parse(current.PendingEffect).Kind
+				if !errors.Is(err, errUndeliveredLeadInput) || !confirmedPR ||
+					(effect != reconcile.CreatePR && effect != reconcile.UpdatePRBody) {
+					return err
+				}
+				heldReview = true
+			}
+		}
+		if staged, ok := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); ok && !heldReview {
+			applyLeadDoneEvidence(&current, staged.verdict, staged.body, staged.base)
+		}
+		fn(&current)
+		if confirmedPR {
+			if heldReview {
+				current.State = store.Running
+			} else if err := tx.RetireLeadBlocker(current.ID); err != nil {
+				return err
+			}
+		}
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		if turnID != 0 && current.PendingEffect != "" {
+			if err := tx.BindLeadDecisionEffect(current.ID, turnID, current.PendingEffect); err != nil {
+				return err
+			}
+		}
+		updated = current
 		return nil
 	})
 	if err == nil {
 		*task = updated
 	}
 	return err
+}
+
+func sameDeliverySnapshot(current, expected store.Task) bool {
+	return current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
+		current.ReconcileAction == expected.ReconcileAction && current.Branch == expected.Branch &&
+		current.PRNumber == expected.PRNumber && current.PRBody == expected.PRBody &&
+		current.ReviewedSHA == expected.ReviewedSHA && current.ApprovedSHA == expected.ApprovedSHA &&
+		current.ReviewedBaseSHA == expected.ReviewedBaseSHA && current.ReviewedIssueDigest == expected.ReviewedIssueDigest &&
+		current.EffectiveBaseBranch == expected.EffectiveBaseBranch &&
+		(expected.ReconcileAction == "" || current.Revision == expected.Revision)
 }
 
 // recoveryConflict marks a lost recovery CAS so the stale snapshot never
@@ -388,9 +470,16 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 				return err
 			}
 			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true); err != nil {
-				return err
+				if !errors.Is(err, errUndeliveredLeadInput) && !errors.Is(err, errLeadMetadataConflict) {
+					return err
+				}
+				routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, effect.Identity, err)
+				if routed {
+					return nil
+				}
+				return errors.Join(err, routeErr)
 			}
-			return e.afterPush(ctx, task, repo, effect.Identity)
+			return e.continueRecoveredPush(ctx, task, repo, effect.Identity)
 		default:
 			return fmt.Errorf("the interrupted external operation has no valid recovery authorization")
 		}
@@ -480,8 +569,11 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			// the shared read-back verdict.
 			return e.settleRecoveredPR(ctx, task, repo, pr, head)
 		}
-		// Prove the exact remote branch before journaling the authorized create.
-		return e.afterPush(ctx, task, repo, head)
+		// The previous create did not land. Gate and prove the exact branch
+		// before admitting another write under the queued authorization.
+		writeCtx := context.WithValue(ctx, downstreamDeliveryKey{}, true)
+		err = e.createPR(writeCtx, task, repo, head, false)
+		return e.releaseObservedDelivery(ctx, task, effect.Record(), err)
 	case reconcile.UpdatePRBody:
 		if associated.Number <= 0 || task.PRBody == "" {
 			return fmt.Errorf("recorded PR body update is missing its PR or intended body")
@@ -495,7 +587,9 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			// requires exact journaled candidate identity.
 			return e.settleRecoveredPR(ctx, task, repo, pr, head)
 		}
-		return e.syncPRBody(ctx, task, repo, pr, head, false)
+		writeCtx := context.WithValue(ctx, downstreamDeliveryKey{}, true)
+		err = e.syncPRBody(writeCtx, task, repo, pr, head, false)
+		return e.releaseObservedDelivery(ctx, task, effect.Record(), err)
 	case reconcile.Merge:
 		if task.PRNumber <= 0 || task.ReviewedSHA != head {
 			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
@@ -578,10 +672,13 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return boundedPhaseCause(fmt.Errorf("reconcile pushed branch tip: %w", err))
 	}
-	if exists && got == head {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("reconcile pushed branch tip: %w", err)
+	}
+	if exists && got == head && head != "" {
 		// The push is confirmed. Proceed with normal delivery and journal
 		// any subsequent write as a separate operation.
-		return e.afterConfirmedPush(ctx, task, repo, head)
+		return e.continueRecoveredPush(ctx, task, repo, head)
 	}
 	if exists {
 		// After a rejected or manually reopened review ReviewedSHA is cleared.
@@ -610,13 +707,72 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	}
 	defer leave()
 	// Consume authorization immediately before the push. The journal persists.
-	if err := e.updateDelivery(ctx, task, func(t *store.Task) { t.ReconcileAction = "" }); err != nil {
-		return err
+	writeCtx := context.WithValue(ctx, downstreamDeliveryKey{}, true)
+	if err := e.updateDelivery(writeCtx, task, func(t *store.Task) { t.ReconcileAction = "" }); err != nil {
+		return e.releaseObservedDelivery(ctx, task, "push:"+head, err)
 	}
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
 		return err
 	}
-	return e.afterPush(ctx, task, repo, head)
+	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
+		return err
+	}
+	return e.continueRecoveredPush(ctx, task, repo, head)
+}
+
+// continueRecoveredPush has read back the exact candidate. A newer reply
+// can stop further delivery while the completed push is settled.
+func (e *Engine) continueRecoveredPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	decision, err := e.Store.UnsettledLeadDecision(ctx, task.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err == nil && decision.Action == "done" && decision.Status != store.LeadDecisionPending {
+		plan, err := decodeLeadDecision(decision)
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, sameHeadDeliveryKey{}, sameHeadDelivery{
+			base: task.ReviewedBaseSHA, body: leadDoneBody(*task, plan.Verdict), verdict: plan.Verdict,
+		})
+	}
+	err = e.afterConfirmedPush(ctx, task, repo, head)
+	return e.releaseObservedDelivery(ctx, task, "push:"+head, err)
+}
+
+// The remote state was read before admission lost to newer input. Settle
+// that operation and let Lead consider the pending reply before more work.
+func (e *Engine) releaseObservedDelivery(ctx context.Context, task *store.Task, effect string, cause error) error {
+	if !errors.Is(cause, errUndeliveredLeadInput) {
+		return cause
+	}
+	if task.PendingEffect == "" {
+		return nil
+	}
+	var updated store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.Running || current.PendingEffect != effect ||
+			!sameDeliverySnapshot(current, *task) {
+			return store.ErrConflict
+		}
+		if _, err := tx.RetireUnsentLeadGitHubEdits(task.ID); err != nil {
+			return err
+		}
+		current.PendingEffect, current.ReconcileAction = "", ""
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
 }
 
 // checkDeliveryReplayBase verifies the baseline of the journaled HEAD
@@ -1152,15 +1308,17 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 // isolated audit failure leaves the state transition intact and is logged
 // after commit. The publisher wakes after the outbox write commits.
 func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	return e.settleMergedTask(ctx, task, pr, nil)
+}
+
+func (e *Engine) settleMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest, external *config.Repo) error {
 	var merged store.Task
 	var auditErr error
-	err := e.Store.Change(ctx, func(tx *store.Tx) error {
-		current, err := tx.Task(task.ID)
-		if err != nil {
-			return err
-		}
-		if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
-			return store.ErrConflict
+	commit := func(tx *store.Tx, current *store.Task) error {
+		if external != nil {
+			if err := settleExternalMergeEvidence(tx, current, *external, pr); err != nil {
+				return err
+			}
 		}
 		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
@@ -1171,13 +1329,28 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 		// A confirmed merge is the definitive end of consecutive drift; later
 		// branch advances never resurrect a merged task.
 		current.BaseDriftRounds = 0
-		if err := tx.SaveTask(&current); err != nil {
+		if err := tx.SaveTask(current); err != nil {
 			return err
 		}
-		merged = current
-		auditErr = audit.EnqueueMergeTx(tx, current, pr.Number, pr.HeadSHA)
+		merged = *current
+		auditErr = audit.EnqueueMergeTx(tx, merged, pr.Number, pr.HeadSHA)
 		return nil
-	})
+	}
+	var err error
+	if external != nil {
+		err = e.Store.ChangeExternalMerge(ctx, *task, commit)
+	} else {
+		err = e.Store.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
+				return store.ErrConflict
+			}
+			return commit(tx, &current)
+		})
+	}
 	if err != nil {
 		return err
 	}

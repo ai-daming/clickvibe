@@ -162,7 +162,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				s.logger().Warn("snapshot resync failed; retrying", "node", st.client.ID(), "err", err)
+				s.logger().Warn("snapshot resync failed; retrying", "node", st.client.ID(), "cause", st.client.ErrorSummary(err))
 				s.sleep(ctx, defaultReconnectBackoff)
 				continue
 			}
@@ -174,7 +174,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				s.logger().Warn("snapshot bootstrap failed; retrying", "node", st.client.ID(), "err", err)
+				s.logger().Warn("snapshot bootstrap failed; retrying", "node", st.client.ID(), "cause", st.client.ErrorSummary(err))
 				s.sleep(ctx, defaultReconnectBackoff)
 				continue
 			}
@@ -275,6 +275,9 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 		st.progress = make(map[string]*progressWindow)
 		st.revs = make(map[string]int64)
 		for i := range snap.Tasks {
+			if err := s.recoverLeadReplies(ctx, st, &snap.Tasks[i]); err != nil {
+				return fmt.Errorf("Lead reply backfill: %w", err)
+			}
 			if err := s.processSnapshotTask(ctx, st, &snap.Tasks[i]); err != nil {
 				if isPromotionPending(err) {
 					// Defer the task and keep the snapshot crash-safe: the
@@ -303,6 +306,12 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 // handleEvent dispatches one decoded SSE frame.
 func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclient.Event) error {
 	switch ev.Type {
+	case "task.lead_reply":
+		var reply daemonclient.LeadReply
+		if !validEventID(ev.ID) || decodeEventPayload(ev.Data, &reply) != nil {
+			return nil
+		}
+		return s.deliverLeadReply(ctx, st, reply)
 	case "task.updated":
 		var task daemonclient.TaskUpdated
 		if err := decodeEventPayload(ev.Data, &task); err != nil {

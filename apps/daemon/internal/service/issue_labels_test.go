@@ -373,8 +373,8 @@ func TestLifecycleTargetMappings(t *testing.T) {
 			t.Errorf("state %q maps to unmanaged label %q", c.state, target)
 		}
 	}
-	if len(managedLabels) != 5 {
-		t.Errorf("machine-managed vocabulary = %d labels, want exactly 5", len(managedLabels))
+	if len(managedLabels) != 6 {
+		t.Errorf("machine-managed vocabulary = %d labels, want exactly 6", len(managedLabels))
 	}
 	for _, def := range bootstrapDefs {
 		if len(def.color) != 6 || def.description == "" {
@@ -417,7 +417,7 @@ func TestBootstrapPreservesExistingDefinitionsMixedCase(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"clickvibe:in-progress", "clickvibe:ready-to-merge", "clickvibe:blocked",
-		"clickvibe:merged", "clickvibe:ignore"} {
+		"clickvibe:merged", "clickvibe:externally-merged", "clickvibe:ignore"} {
 		if client.exactCount(labelCallID("ensure", "fixture/labels", want)) != 1 {
 			t.Errorf("missing definition %s was not created (mixed-case alias must not satisfy the canonical name)", want)
 		}

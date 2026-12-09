@@ -118,9 +118,15 @@ apps/feishu-bridge/
 }
 ```
 
+**`intake_agent` 后端选择（issue #358，可选 Codex）**：
+- `backend` 缺省为 `pi`，`model` 缺省 `zai/glm-5.3-flash`：现有 Pi 默认全部保持不变；只有显式 `"backend": "codex"` 才启用 Codex 后端，其他取值启动即报错。
+- `model` 语义随后端而变：`pi` 用带服务商前缀的模型 ID；`codex` 填显式的 Codex 模型名，缺省解析为哨兵值 `default`（由 Codex CLI 自选默认模型），绝不继承 Pi 的模型或其服务商密钥。
+- `timeout_seconds`、`work_cache_dir` 与 `fetch_min_interval_seconds`（含只读仓库缓存与节流抓取）由两个后端共用，运行规格见第 6.6 节。
+- 启用 `codex` 时，在桥接服务环境配置 OpenAI API 密钥 `OPENAI_API_KEY`（缺省时读取 `CODEX_API_KEY`）。Bridge 将密钥写入本轮私有的 `auth.json`（0600），由 CLI 内置 OpenAI provider 使用。CLI 环境仅包含私有目录、`PATH` 和可选的 `SSL_CERT_FILE`/`SSL_CERT_DIR`。
+
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
 
-Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)，分别用于阶段 1 的轻量澄清和阶段 2 的业务草稿整理。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。配置目录不可读，或提供的覆盖资产缺失、不可读或无效时，启动报错。Pi 使用 `--no-skills`，以只读方式处理需求素材。收到有效授权和草稿后，Bridge 负责校验、查重和渲染，由 Go 执行 GitHub 建单和回读。
+Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)，分别用于阶段 1 的轻量澄清和阶段 2 的业务草稿整理。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。配置目录不可读，或提供的覆盖资产缺失、不可读或无效时，启动报错。Pi 后端使用 `--no-skills`，以只读方式处理需求素材；Codex 后端把同样的内置协议文本直接嵌入提示，并以私有 HOME/CODEX_HOME 与生成配置启动 CLI，绝不读取操作者自己的 Codex 配置、鉴权或指令档案（详见第 6.6 节）。收到有效授权和草稿后，Bridge 负责校验、查重和渲染，由 Go 执行 GitHub 建单和回读。
 
 ---
 
@@ -179,7 +185,7 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 
 ### 6.2 阶段 1：轻量业务澄清与建单授权
 
-- 阶段 1 的 Pi 提示包含内置或配置覆盖的 Grill，用于理清问题、期望行为和业务范围。阶段约束由外层提示规定，Go 校验输出及授权。依据对话和可读附件，只有关键业务歧义才追问，每次一个简短问题。普通补充用 `supplement`，需要澄清含义时用 `unclear`，对「先等等」等暂停信号用 `hold`。完整 Issue 契约和结构化草稿进入阶段 2。
+- 阶段 1 的 Intake 提示（两个后端共用同一提示构建）包含内置或配置覆盖的 Grill，用于理清问题、期望行为和业务范围。阶段约束由外层提示规定，Go 校验输出及授权。依据对话和可读附件，只有关键业务歧义才追问，每次一个简短问题。普通补充用 `supplement`，需要澄清含义时用 `unclear`，对「先等等」等暂停信号用 `hold`。完整 Issue 契约和结构化草稿进入阶段 2。
 - 范围清楚时输出 `supplement`，用 `scope_restatement` 简要复述目标与已商定的排除范围，在 `reply` 中请原提出人明确确认建单。无需仓库快照也可依据对话与附件完成确认。
 - `complete` 仅表示原提出人已明确授权建单。授权有两种情形。与本次请求相关的助手回复实际送达后，原提出人明确确认建单。范围确认按整条消息匹配，忽略首尾空白、大小写和既有句末标点。规范用语为「确认建单」，也支持「按刚才说的范围建 Issue」。原提出人也可在同一条消息说明需求并明确要求直接建单。开场收件回执本身、沉默、「先这样」或泛泛、过早的「继续」「好的」「ok」均不构成授权。
 - 其他群成员可补充事实。原提出人的明确 `cancel` 才能结束收集并取消建单。预检待定时，`complete` 和 `cancel` 还须符合第 6.3 节的送达与时序要求。
@@ -207,11 +213,52 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 - 新建前原子更新 `intakes.state = 'promoting'`，再调用 `gh issue create` 写入结构化 Issue，并保留飞书提出人署名。成功后在同一事务内标记 `promoted` 并保存 `thread_bindings(issue_key, thread_id, root_message_id)`，随后在话题回复 Issue 链接并调用 `POST /api/v1/discovery/scan`。
 - 若超时或进程崩溃导致建单结果不明，进入 `promotion_unknown`，通知管理员通过 `--resolve-promotion` 核对，禁止自动重放创建。
 
+### 6.6 可选 Codex 后端
+
+`intake_agent.backend = "codex"` 用 `PATH` 中的 Codex CLI 执行阶段 1 澄清（6.2）、阶段 2 总结（6.4）与查重（6.5）的模型调用；两个后端共用 Go 的授权、结果校验和 `already_satisfied` 证据核查，以及同一组业务提示。Codex 提示补充「只可用 read/ls、文本附件按 `attachment:N` 标识、截图已作为图像提供」的工具说明。
+
+**信任与版本锚定**：
+- 在 Linux 部署中安装可信的 `codex-cli 0.174.0`。其动态工具协议和策略回读是版本约束。每轮在 5 秒以内执行 `codex --version`，只有确认版本匹配才启动会话。
+- 会话通过 `codex app-server --listen stdio:// --strict-config`（stdin/stdout JSON-RPC）驱动；CLI 与进程组内后代在调用完成、失败或取消后清理。调用受 `timeout_seconds` 和调用者的 context 限制。
+
+**私有运行环境（不加载操作者档案）**：
+- 每次调用创建一次性私有临时目录，`HOME`、`CODEX_HOME`、`TMPDIR` 全部指向其中，调用结束整体删除；操作者自己的 `~/.codex` 配置、登录态与指令档案永不加载。
+- CLI 配置由桥接生成（0600）：`approval_policy = "never"`；权限 profile `intake` 无继承，文件系统配置只含 `":root" = "none"`（CLI 策略回读为 `deny`），网络禁用；`web_search` 关闭；MCP、插件、子代理置空；shell/统一执行、图片查看、浏览器、记忆、更新检查与分析等全部关闭；`project_doc_max_bytes = 0` 且 `project_root_markers` 为空，快照目录注册为 `trust_level = "untrusted"`；鉴权凭据固定为私有目录内的文件存储。
+- 握手即验证：`initialize` 必须确认 CLI 使用私有 HOME；`config/read` 与 `thread/start` 必须确认审批永不询问、`intake` profile 只含上述拒绝项、只读沙箱无网络访问、无任何附加指令来源。任一不符立即按静态原因失败。
+
+**桥接供给的动态工具与素材边界**：
+- 澄清与总结轮只暴露 `read` 和 `ls` 两个动态工具，由桥接代答：`read` 按快照相对路径或 `attachment:N` 附件标识返回 ≤ 64 KiB 的 UTF-8 文本（含 NUL 即拒绝）；`ls` 列出快照目录 ≤ 512 个条目。除此之外无 shell、无写入，读取仅限快照与选中的附件；每轮工具调用 ≤ 64 次，越界路径返回固定拒绝信息，意外工具请求或耗尽调用预算时终止当前轮。
+- 选中的文本附件以 ≤ 64 KiB 的 UTF-8 文本进入素材；PNG/JPEG/GIF 截图先检查格式与预算，再验证可解码性后作为图像输入直接提供（单边最多 25000 像素，单张最多 2500 万像素，GIF 解码前按每帧至少 4096 像素累计检查同一像素预算，图像附件合计最多 20 MiB，文本与图像合计最多八个附件）；不支持格式、损坏、超预算、非 UTF-8 或不可读的附件一律跳过，并在提示中列名告知模型未看到其内容，不得编造。
+- 查重轮运行在空临时范围内，完全不提供动态读取工具。
+
+**进度与错误呈现**：
+- 进度只有与 Pi 共用的三段固定提示（正在分析这条需求 / 正在只读查看仓库 / 正在整理回复），没有模型自述的分析摘要或进度文本。
+- 所有失败都是带阶段名的单行静态原因（如 `codex summary: CLI did not confirm the read-only policy`），不含主机路径、CLI 原始输出或服务商细节；快照准备失败也保持静态边界，不透传文件系统诊断。
+- 当前线程与轮次的 app-server 错误事件或失败终态报告结构化 HTTP 401 时，桥接记录固定的模型服务认证错误并立即清理 CLI 进程组。回环验证中，在 CLI 报告首个 401 后终止调用，将 HTTP Responses 请求从六次减至一次。诊断不包含服务商响应正文。澄清、已授权摘要和查重会在飞书提示需求方联系管理员检查 Codex 服务密钥。预检通知待送达时先等待送达，已送达时仍按预检差异和新的范围确认流程处理建单。
+
+**快照与缓存复用**：
+- Codex 复用 Pi 的仓库准备路径：同一 `work_cache_dir` 下的每仓库 bare 缓存、同一 `fetch_min_interval_seconds` 节流的 `git fetch`、同一安全归档展开与调用后快照清理；显式分支覆盖仍强制刷新，拉取失败时拒用旧缓存。Codex 将已确认无效或不存在的显式分支提示为分支更正；代理认证等快照读取故障保留阶段和有界脱敏原因。恢复后可重发需求；普通已授权的摘要可原样重发确认或建单指令以重试。CLI 非零退出仅附可用的数字状态和阶段原因。
+
+**服务密钥与出站网络**：
+- 部署需允许 CLI 访问 OpenAI 模型端点。会话工具的网络访问关闭。缺少服务 API 密钥时，Bridge 会返回该阶段的固定错误。
+
+在 `apps/feishu-bridge` 运行验证。最后一条使用本机 CLI 和回环地址上的模拟 Responses 服务。
+
+```sh
+go vet ./...
+race_tmp="$(mktemp -d /tmp/clickvibe-feishu-race.XXXXXX)"
+TMPDIR="$race_tmp" go test -race -count=1 ./...
+rmdir "$race_tmp"
+CLICKVIBE_TEST_CODEX_BIN="$(command -v codex)" go test -count=1 -run '^TestCodexRealCLI(ReadPolicy|ProviderAuth)$' ./internal/intake
+```
+
+Go 1.27.4、Linux amd64 上，`go vet ./...` 与全量 race 测试通过（9 个包）。默认临时目录中的 race 测试执行缓慢，使用 `/tmp` 重跑后通过。CLI 实测确认，模型可读快照及选中的文本附件并收到截图图像。绝对路径越界和快照内指向外部的符号链接均被拒绝。快照内的 MCP 配置和 `AGENTS.md` 未启用，发给模型的工具列表无 shell、文件写入、网络或外部工具。回环服务只接收测试用 API 密钥。本验证覆盖实际 CLI 和本地策略，未调用线上模型或飞书服务。
+
 ---
 
 ## 7. 话题内全生命周期交互路由与审批防误伤
 
-绑定话题在 Go 中按当前任务阶段和精确指令路由。收件箱最多并行处理八个普通话题，并为绑定任务的显式指令保留一个名额。同一话题按持久化顺序处理，根消息和话题 ID 共享该顺序。桥接读取已绑定的任务详情以判断阶段和待办。未绑定话题的需求收集及查重继续使用 Pi。
+绑定话题在 Go 中按当前任务阶段和精确指令路由。收件箱最多并行处理八个普通话题，并为绑定任务的显式指令保留一个名额。同一话题按持久化顺序处理，根消息和话题 ID 共享该顺序。桥接读取已绑定的任务详情以判断阶段和待办。未绑定话题的需求收集及查重继续使用配置的 Intake 后端（Pi 或 Codex）。
 
 | 任务阶段 | 可执行动作与其他文字的处理 |
 |---|---|
@@ -228,6 +275,8 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 会话确认以 OK 表情标记已收件。Daemon 接受动作后，桥接通过话题 outbox 回执，仅在动作结果确认任务重新进入排队阶段后，尽力附上同节点槽位和队列信息。已尝试或发送历史不明的旧计划进入只读核对，当前格式且确认从未尝试的计划沿用不可变端点、请求体和幂等键。
 
 主动对账通知和交互提示共用恢复策略。对账建议要求已知的运行记录均已结束。等待答复阶段的回复遭明确输入拒绝时，桥接限时复核任务、话题绑定和待办 ID 与版本。仅在同一待办仍开放时提示可发送修正后的 `/reply`。阶段变化、待办替换、无法验证或写入结果不明时，提示保留阶段与限长脱敏原因，省略命令。诊断中的历史命令会被移除或转写。写入结果不明时，原消息的交付重试只核对记录。
+
+已接受的 Lead 公开答复使用原 Daemon 节点、任务和话题绑定投递。Bridge 冷启动或 SSE 游标过期时，用任务清单的游标作为边界，只读回已绑定任务的详情，包括期间进入 `cancelled` 或 `merged` 的任务。快照答复按接受时间检查话题建立时间，按节点、任务、决策 ID 写入已有 outbox，再推进 SSE 游标。实时事件与读回共用同一去重键。发送前复核节点、任务、仓库和原话题，失败或回执不明只保留投递记录。55 分钟窗口内沿用同一 Feishu UUID，过期后停发并保留行。答复投递无 Attention 写入。
 
 旧配置中的顶层 `front_desk_report_dirs` 字段已弃用，仍可解析，值会被忽略。
 
@@ -254,10 +303,11 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 1. **静态构建与 CI 覆盖**：
    - `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu` 产出单个静态二进制；
    - 在 `.github/workflows/ci.yml` 新增 `apps-feishu-bridge` job，执行 `go vet ./...`、`go test -race -count=1 ./...` 与静态构建；
-   - **全部单测严禁依赖宿主机真实飞书密钥、网络、`gh` 或 `pi`**（使用本地 mock HTTP/SSE Server 与 `t.TempDir()` + `t.Setenv("PATH", ...)`）。
+   - **默认单测严禁依赖宿主机真实飞书密钥、外部网络、`gh`、`pi` 或 `codex`**（使用本地 mock HTTP/SSE Server 与 `t.TempDir()` + `t.Setenv("PATH", ...)`）。
 2. **核心功能离线集成测试必覆盖**：
    - **去重与防自回环**：重复 `event_id` 不重复处理；机器人自身 `open_id`/`sender_type=app` 直接忽略；`post` 图文混排能同时提取文字与下载全部图片。
    - **多轮 Intake 与授权**：开场回执先于模型调用且重放不重复，连发文字、截图和文件按话题合并。范围清楚时复述并请求明确授权。泛泛、过早的应答和其他成员的授权均无效。覆盖原提出人有效确认和单条明确直接建单两种路径。
    - **总结、预检与建单失败路径**：阶段 2 输出超时、格式错误或不完整时仍可收集并安全重试。覆盖待定预检的实际送达、停放和恢复时序。先写 `thread_bindings` 再调 `/discovery/scan`，随后到达的 SSE 不建重复话题。`promoting` 崩溃导致结果不明时进入 `promotion_unknown`。
+   - **Codex 后端边界（启用时）**：CLI 版本不符、生成配置或握手回读不符、私有 HOME 不符均按带阶段名的静态原因失败；文本附件按 UTF-8 有界读取、PNG/JPEG/GIF 解码后作为图像输入、超预算或不可读附件在提示中列名跳过；查重轮无动态读取工具；进度仅三段固定提示。
    - **三档通知矩阵**：同一组 SSE 事件序列下，验证 `quiet` / `compact`（默认）/ `verbose` 发出的飞书消息完全符合第 4 节，且 `verbose` 节流生效、`resync` 不重刷旧状态。
    - **审批防误伤与权限**：`ready_to_merge` 下非管理员发「合并」被拒；管理员发「合并之前改一下标题」走修改意见打回 `running` 而非合并；管理员发「合并」触发 `approve_merge`；`running` 态回复转 `/steer`。
