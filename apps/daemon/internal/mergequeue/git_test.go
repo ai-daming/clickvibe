@@ -3,6 +3,7 @@ package mergequeue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -291,13 +292,13 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 
 	// Tracked mutation fails with ErrCheckFailed.
 	err = mq.Check(t.Context(), cand, "echo tampered >> a.txt")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "modified tracked state") {
 		t.Fatalf("tracked mutation: got %v, want ErrCheckFailed", err)
 	}
 
 	// HEAD mutation fails.
 	err = mq.Check(t.Context(), cand, "git commit -qam x")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "mutated HEAD") {
 		t.Fatalf("HEAD mutation: got %v, want ErrCheckFailed", err)
 	}
 
@@ -327,6 +328,126 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 	err = mq.Check(ctx, cand, "sleep 30 & wait")
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Fatalf("check with child process did not stop at its deadline: %v after %s", err, time.Since(start))
+	}
+}
+
+func TestCheckFailureAfterVerboseOutput(t *testing.T) {
+	mq, remote, seed := newFixture(t)
+	headA := pushChange(t, seed, "task-a", "a.txt")
+	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: headA}})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer cand.Close()
+
+	// Verbose successful-looking output on both streams, well past the
+	// check buffer capacity (two lines of 16 and 15 bytes per iteration,
+	// so the loop emits over twice that capacity), then the real
+	// actionable failure, a generic FAIL marker and trailing chatter. The
+	// actionable cause must survive into the check error even when it is
+	// buried under a wall of success output.
+	prologue := fmt.Sprintf(`
+i=0
+while [ "$i" -lt %d ]; do
+	printf 'ok build %%06d\n' "$i"
+	printf 'ok test %%06d\n' "$i" >&2
+	i=$((i+1))
+done
+`, checkOutputLimit/16+100)
+	script := prologue + `
+echo "error: link failed: unresolved symbol mergequeue.Check" >&2
+echo "--- FAIL: unknown"
+echo "teardown: coverage data written"
+exit 3
+`
+	err = mq.Check(t.Context(), cand, script)
+	if !errors.Is(err, ErrCheckFailed) {
+		t.Fatalf("failing check after verbose output: got %v, want ErrCheckFailed", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "link failed") {
+		t.Fatalf("diagnostic must keep the actionable cause after verbose output, got %q", msg)
+	}
+
+	err = mq.Check(t.Context(), cand, prologue+`
+printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
+printf 'FAIL\texample.test/pkg\t0.010s\n'
+exit 1
+`)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("wrong failure kind: %v", err)
+	}
+	if !strings.Contains(failure.tail, "TestExample") || !strings.Contains(failure.tail, "got 0, want 1") {
+		t.Fatal("captured tail lost the failing case or its assertion")
+	}
+	if !strings.Contains(failure.summary, "got 0, want 1") {
+		t.Fatalf("summary lost the assertion: %q", failure.summary)
+	}
+}
+
+func TestCheckCompilerCauseAfterVerboseOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		cause  string
+		rollup string
+	}{
+		{
+			name: "undefined symbol",
+			files: map[string]string{
+				"go.mod":    "module broken.test/pkg\n\ngo 1.22\n",
+				"broken.go": "package broken\n\nvar _ = missingSymbol\n",
+			},
+			cause:  "broken.go:3:9: undefined: missingSymbol",
+			rollup: "FAIL broken.test/pkg [build failed]",
+		},
+		{
+			name: "missing import",
+			files: map[string]string{
+				"go.mod":     "module broken.test/pkg\n\ngo 1.22\n",
+				"missing.go": "package broken\n\nimport _ \"example.invalid/missing\"\n",
+			},
+			cause:  "missing.go:3:8: no required module provides package example.invalid/missing; to add it:",
+			rollup: "FAIL broken.test/pkg [setup failed]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mq, remote, seed := newFixture(t)
+			head := pushChange(t, seed, "task-a", "a.txt")
+			cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: head}})
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer cand.Close()
+			for name, contents := range tc.files {
+				if err := os.WriteFile(filepath.Join(cand.Dir, name), []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Each success line is 16 bytes, so the prologue exceeds the capture capacity.
+			err = mq.Check(t.Context(), cand, fmt.Sprintf(`
+i=0
+while [ "$i" -lt %d ]; do
+	printf 'ok build %%06d\n' "$i"
+	i=$((i+1))
+done
+GOWORK=off GOFLAGS= GOPROXY=off GOTOOLCHAIN=local go test ./...
+`, checkOutputLimit/16+100))
+			var failure *checkFailure
+			if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+				t.Fatalf("integration check misclassified: %v", err)
+			}
+			if !strings.Contains(failure.tail, tc.cause) || !strings.Contains(failure.tail, tc.rollup) {
+				t.Fatal("captured tail lost the compiler diagnostic or build rollup")
+			}
+			if strings.Contains(failure.tail, "ok build 000000") || len(failure.tail) > checkOutputLimit {
+				t.Fatalf("prologue not clipped: tail has %d bytes", len(failure.tail))
+			}
+			if strings.TrimPrefix(failure.summary, "./") != tc.cause {
+				t.Fatalf("summary = %q, want compiler cause %q", failure.summary, tc.cause)
+			}
+		})
 	}
 }
 
@@ -459,7 +580,7 @@ exit 128
 			_, err := g.commitPresent(ctx, shim, c.Head)
 			return err
 		}},
-		{"silent check", "exit status 23", func(*testing.T) error {
+		{"silent check", "command exited with status 23", func(*testing.T) error {
 			return g.Check(ctx, c, "exit 23")
 		}},
 		{"check start", "no such file or directory", func(*testing.T) error {
@@ -632,9 +753,12 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 				}
 			}
 			if len(got) > 350 || strings.ContainsAny(got, "\r\n\t") || !strings.Contains(got, result.phase) ||
-				!strings.Contains(got, "proxy.invalid") || !strings.Contains(got, "other.invalid") || !strings.HasSuffix(got, "...") {
-				t.Errorf("diagnostic lost bounded operation context or safe output (len=%d, phase=%t, proxy=%t, remote=%t, truncated=%t)",
-					len(got), strings.Contains(got, result.phase), strings.Contains(got, "proxy.invalid"), strings.Contains(got, "other.invalid"), strings.HasSuffix(got, "..."))
+				!strings.Contains(got, "other.invalid") || !strings.Contains(got, "...") {
+				t.Errorf("diagnostic lost bounded operation context or safe output (len=%d, phase=%t, proxy=%t, other=%t, truncated=%t)",
+					len(got), strings.Contains(got, result.phase), strings.Contains(got, "proxy.invalid"), strings.Contains(got, "other.invalid"), strings.Contains(got, "..."))
+			}
+			if name != "check" && (!strings.Contains(got, "proxy.invalid") || !strings.HasSuffix(got, "...")) {
+				t.Errorf("git diagnostic lost the full redacted output: %q", got)
 			}
 		})
 	}
@@ -646,7 +770,12 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 	// point. Its host still fits when userinfo is removed first.
 	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "socks5h://"+strings.Repeat("synthetic-long-", 40)+"@proxy.invalid\nretry hint")
 	err := g.Check(ctx, c, `printf '%s' "$GIT_QUEUE_TEST_OUTPUT"; exit 18`)
-	if err == nil || strings.Contains(err.Error(), "synthetic-long-") || !strings.Contains(err.Error(), "proxy.invalid retry hint") {
+	var longFailure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &longFailure) ||
+		strings.Contains(err.Error(), "synthetic-long-") ||
+		!strings.Contains(longFailure.tail, "proxy.invalid") ||
+		!strings.Contains(longFailure.tail, "retry hint") ||
+		strings.Contains(longFailure.tail, "synthetic-long-") {
 		t.Fatal("Check diagnostic must redact the whole username before truncating")
 	}
 
@@ -655,7 +784,7 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "socks5h://"+strings.Repeat("synthetic-overflow-", checkOutputLimit/10)+"@proxy.invalid")
 	err = g.Check(ctx, c, `printf '%s' "$GIT_QUEUE_TEST_OUTPUT"; exit 19`)
 	if !errors.Is(err, ErrCheckFailed) || strings.Contains(err.Error(), "synthetic-overflow-") ||
-		!strings.Contains(err.Error(), "exit status 19 [check output exceeded capture limit]") {
+		!strings.Contains(err.Error(), "command exited with status 19 (no usable output)") {
 		t.Fatal("oversized Check output must retain its real exit status without partial raw output")
 	}
 }
@@ -763,7 +892,7 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		{name: "diagnostic at EOF after noisy output", output: noisy + tunnel, unterminated: true,
 			want: errCheckProxy, wantDetail: "CONNECT tunnel failed, response 407"},
 		{name: "oversized diagnostic at EOF", output: tunnel + strings.Repeat(" ", checkOutputLimit-len(tunnel)+1),
-			unterminated: true, want: ErrCheckFailed, wantDetail: "[check output exceeded capture limit]"},
+			unterminated: true, want: ErrCheckFailed, wantDetail: "command exited with status 19 (no usable output)"},
 		{name: "ordinary diagnostic at EOF", output: "curl: (22) The requested URL returned error: 407",
 			unterminated: true, want: ErrCheckFailed, wantDetail: "The requested URL returned error: 407"},
 		{name: "zero value proxy at EOF", output: tunnel, disabled: true, unterminated: true, want: ErrCheckFailed},
@@ -789,13 +918,16 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			if !errors.Is(err, tc.want) || (errors.Is(err, ErrCheckFailed) == errors.Is(err, errCheckProxy)) {
 				t.Fatalf("wrong Check classification: %v", err)
 			}
-			if detail := err.Error(); strings.ContainsAny(detail, "\r\n") ||
-				strings.Contains(detail, "fixture-user") || strings.Contains(detail, "fixture-password") ||
-				!strings.Contains(detail, "exit status 19") {
-				t.Fatalf("unsafe or missing operation cause: %q", detail)
+			detail := err.Error()
+			if strings.ContainsAny(detail, "\r\n") ||
+				strings.Contains(detail, "fixture-user") || strings.Contains(detail, "fixture-password") {
+				t.Fatalf("unsafe or multi-line cause: %q", detail)
 			}
-			if tc.wantDetail != "" && !strings.Contains(err.Error(), tc.wantDetail) {
-				t.Fatalf("check cause lost actionable detail %q: %q", tc.wantDetail, err.Error())
+			if tc.want == errCheckProxy && !strings.Contains(detail, "exit status 19") {
+				t.Fatalf("proxy cause lost the real exit status: %q", detail)
+			}
+			if tc.wantDetail != "" && !strings.Contains(detail, tc.wantDetail) {
+				t.Fatalf("check cause lost actionable detail %q: %q", tc.wantDetail, detail)
 			}
 		})
 	}
@@ -840,7 +972,7 @@ func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 			want: errCheckProxy, wantDetail: "exit status 128 " + recognized},
 		{name: "unrecognized contraction keeps the fatal wrapper",
 			output: wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server",
-			want:   ErrCheckFailed, wantDetail: "exit status 128 " + wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server"},
+			want:   ErrCheckFailed, wantDetail: wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.output)
@@ -863,11 +995,10 @@ func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 }
 
 func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
-	const cause = "integration: missing SDK manifest"
-	const marker = "[check output exceeded capture limit]"
+	const cause = "error: integration: missing SDK manifest"
 	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
 	complete := cause + " https://full-user:" + strings.Repeat("full-secret", 90) + "@dependency.invalid/sdk\n"
-	oversized := "https://clipped-user:" + strings.Repeat("clipped-secret", checkOutputLimit/10) + "@dependency.invalid/log"
+	oversized := "https://clipped-user:" + strings.Repeat("clipped-secret", checkOutputLimit/5) + "@dependency.invalid/log\n"
 	for _, proxy := range []struct {
 		name  string
 		value config.Proxy
@@ -880,10 +1011,10 @@ func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
 			for _, tc := range []struct {
 				name, output, want string
 			}{
-				{name: "intact cause", output: complete + oversized + "\n", want: cause + " https://[REDACTED]@dependency.invalid/sdk"},
-				{name: "no complete record", output: oversized, want: marker},
-				{name: "only blank records", output: "\n \t\x1b\n" + oversized, want: marker},
-				{name: "clipped token", output: cause + "\ntoken=\"" + strings.Repeat("clipped-secret", checkOutputLimit/10) + "\"\n", want: cause},
+				{name: "complete cause record survives", output: oversized + complete, want: cause},
+				{name: "no usable output", output: oversized, want: "command exited with status 19 (no usable output)"},
+				{name: "clipped credential record discarded", output: cause + "\n" + oversized, want: "command exited with status 19 (no usable output)"},
+				{name: "clipped token", output: cause + "\ntoken=\"" + strings.Repeat("clipped-secret", checkOutputLimit/5) + "\"\n", want: "command exited with status 19 (no usable output)"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Setenv("QUEUE_TEST_OVERFLOW", tc.output)
@@ -891,13 +1022,25 @@ func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
 					if !errors.Is(err, ErrCheckFailed) || errors.Is(err, errCheckProxy) {
 						t.Fatalf("expected ordinary check failure, got %v", err)
 					}
-					got := err.Error()
-					if strings.Contains(got, "full-user") || strings.Contains(got, "full-secret") ||
-						strings.Contains(got, "clipped-user") || strings.Contains(got, "clipped-secret") {
-						t.Fatal("check diagnostic exposed a credential")
+					var failure *checkFailure
+					if !errors.As(err, &failure) {
+						t.Fatalf("expected typed check failure, got %v", err)
 					}
-					if !strings.Contains(got, "exit status 19 "+tc.want) || strings.ContainsAny(got, "\r\n\t") || len(got) > 350 {
-						t.Fatalf("lost bounded check cause: %q", got)
+					for _, view := range []string{err.Error(), failure.summary, failure.tail} {
+						if strings.ContainsAny(view, "\r\n\t") && view != failure.tail {
+							t.Fatalf("summary or error lost the single-line bound: %q", view)
+						}
+						if strings.Contains(view, "full-user") || strings.Contains(view, "full-secret") ||
+							strings.Contains(view, "clipped-user") || strings.Contains(view, "clipped-secret") {
+							t.Fatal("check diagnostic exposed a credential")
+						}
+					}
+					if !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("lost bounded check cause: %q", err.Error())
+					}
+					if tc.name == "complete cause record survives" &&
+						(!strings.Contains(failure.tail, "[REDACTED]") || !strings.Contains(failure.tail, "dependency.invalid/sdk")) {
+						t.Fatalf("tail lost the redacted connection context: %q", failure.tail)
 					}
 				})
 			}
@@ -908,19 +1051,23 @@ func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
 func TestCheckOverflowKeepsStreamsSeparate(t *testing.T) {
 	const cause = "integration: missing SDK manifest"
 	const userinfo = "https://clipped-user:"
-	var output checkOutput
-	stdout := checkOutputStream{out: &output}
-	stderr := checkOutputStream{out: &output}
+	var out checkOutput
+	capture := &checkCapture{out: &out}
+	stdout := checkOutputStream{capture: capture}
+	stderr := checkOutputStream{capture: capture}
 
-	userinfoPrefix := userinfo + strings.Repeat("s", checkOutputLimit-len(userinfo)-len(cause)-2)
-	_, _ = io.WriteString(&stdout, userinfoPrefix)
+	// The stdout record is clipped mid-userinfo by the capture budget. Its
+	// orphaned fragment must never reach the sanitized view, while the
+	// complete stderr record that follows stays intact.
+	_, _ = io.WriteString(&stdout, userinfo+strings.Repeat("s", checkOutputLimit))
 	_, _ = io.WriteString(&stderr, "\n"+cause+"\n")
-	// Stderr filled the capture. The remaining bytes, including stdout's
-	// actual record boundary, are outside the retained prefix.
-	_, _ = io.WriteString(&stdout, "clipped-password@dependency.invalid\n")
 
-	if got := strings.TrimSpace(output.fallback(&stdout, &stderr)); got != cause {
-		t.Fatal("overflow fallback must keep the complete stderr cause and discard clipped stdout userinfo")
+	safe := newCheckRedactor(nil, "").redact(out.completeLines())
+	if strings.Contains(safe, "clipped-user") || strings.Contains(safe, "clipped-secret") {
+		t.Fatal("overflow retained a clipped stdout credential fragment")
+	}
+	if strings.TrimSpace(safe) != cause {
+		t.Fatalf("overflow lost the complete stderr cause: %q", safe)
 	}
 }
 
@@ -930,9 +1077,9 @@ func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 		line  = "curl: (56) " + cause
 	)
 	g := Git{Proxy: config.Proxy{URL: "http://proxy.invalid:3128"}}
-	var output checkOutput
-	stdout := checkOutputStream{out: &output, scan: proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}}
-	stderr := checkOutputStream{out: &output}
+	var out checkOutput
+	capture := &checkCapture{out: &out}
+	stdout := checkOutputStream{capture: capture, scan: proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}}
 	write := func(parts ...string) {
 		t.Helper()
 		for _, part := range parts {
@@ -942,9 +1089,9 @@ func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 		}
 	}
 
-	const record = "https://fixture-user:fixture-password@dependency.invalid/payload\n"
 	write("https://fixture-user:", "fixture-password", "@dependency.invalid/payload\n")
-	if got := g.commandCause("exit status 19", output.fallback(&stdout, &stderr)); strings.Contains(got, "fixture-") ||
+	safe := newCheckRedactor(nil, "").redact(out.completeLines())
+	if got := g.commandCause("exit status 19", safe); strings.Contains(got, "fixture-") ||
 		!strings.Contains(got, "dependency.invalid/payload") {
 		t.Fatalf("split URL userinfo must be redacted: %q", got)
 	}
@@ -952,36 +1099,37 @@ func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 	// The capture limit cuts through the long URL's userinfo. A diagnostic
 	// appearing at the end of that same line cannot classify independently.
 	write("socks5h://", strings.Repeat("long-fixture-user:", checkOutputLimit/8), "fixture-password@proxy.invalid ", line+"\n")
-	if output.detail != "" || output.fallback(&stdout, &stderr) != record {
+	if capture.detail != "" || out.completeLines() != "" {
 		t.Fatal("overflow should retain only the preceding complete record")
 	}
 
 	write("curl: (56) CONNECT tunnel ", "failed, response 407")
-	if output.detail != "" {
+	if capture.detail != "" {
 		t.Fatal("unfinished record matched")
 	}
 	write("\n")
-	if output.detail != cause {
-		t.Fatalf("complete record split across writes lost its cause: %q", output.detail)
+	if capture.detail != cause {
+		t.Fatalf("complete record split across writes lost its cause: %q", capture.detail)
 	}
 }
 
 func TestCheckScannerKeepsStreamsSeparateAtEOF(t *testing.T) {
 	const cause = "CONNECT tunnel failed, response 407"
-	var output checkOutput
+	var out checkOutput
+	capture := &checkCapture{out: &out}
 	match := proxyDiagMatcher("http://proxy.invalid:3128")
-	stdout := checkOutputStream{out: &output, scan: proxyScan{match: match}}
-	stderr := checkOutputStream{out: &output, scan: proxyScan{match: match}}
+	stdout := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
+	stderr := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
 
 	_, _ = io.WriteString(&stdout, "curl: (56) CONNECT tunnel ")
 	_, _ = io.WriteString(&stderr, "failed, response 407")
-	if output.detail != "" || stdout.scan.endRecord() != "" || stderr.scan.endRecord() != "" {
+	if capture.detail != "" || stdout.scan.endRecord() != "" || stderr.scan.endRecord() != "" {
 		t.Fatal("joined fragments from stdout and stderr into a proxy diagnostic")
 	}
 
 	_, _ = io.WriteString(&stderr, "unfinished progress")
 	_, _ = io.WriteString(&stdout, "curl: (56) "+cause)
-	if output.detail != "" || stderr.scan.endRecord() != "" {
+	if capture.detail != "" || stderr.scan.endRecord() != "" {
 		t.Fatal("recognized a diagnostic before its stream boundary")
 	}
 	if got := stdout.scan.endRecord(); got != cause {

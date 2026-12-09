@@ -595,3 +595,86 @@ func TestMigrateV11AddsMergeQueuePreservingTasks(t *testing.T) {
 		t.Fatalf("listing on migrated database: %+v, %v", entries, err)
 	}
 }
+
+func TestMergeQueueCheckDiagnosticMigrationRestartAndNewHead(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	open := func() *Store {
+		t.Helper()
+		db, err := Open(path, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db := open()
+	legacy := enqueueMerge(t, db, "lane", "legacy", "refs/heads/legacy", "old")
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{legacy}, MergeQueued, MergeRepair, "", "", "legacy cause"); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the v23 schema with a populated repair row.
+	if _, err := db.db.Exec(`ALTER TABLE merge_queue DROP COLUMN diagnostic_id; PRAGMA user_version = 23;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	row, err := db.MergeQueueEntry(ctx, legacy.Lane, legacy.TaskID)
+	if err != nil || row.Reason != "legacy cause" || row.DiagnosticID != "" || row.Seq != legacy.Seq {
+		t.Fatalf("legacy repair changed during migration: %+v, %v", row, err)
+	}
+
+	seedTaskForMerge(t, db, "managed", Merging, "", "first")
+	want := MergeQueueEntry{Lane: "lane", TaskID: "managed", Ref: "refs/heads/work", Head: "first", Managed: true}
+	entry, err := db.EnqueueMerge(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fabricated := entry
+	fabricated.Ref = "refs/heads/stale"
+	if err := db.RecordMergeQueueCheckFailure(ctx, fabricated, "cause", func() string {
+		t.Fatal("stale row performed file I/O")
+		return ""
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale row result: %v", err)
+	}
+	if err := db.RecordMergeQueueCheckFailure(ctx, entry, "cause", func() string { return "index" }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	row, err = db.MergeQueueEntry(ctx, entry.Lane, entry.TaskID)
+	if err != nil || row.Seq != entry.Seq || row.State != MergeRepair || row.DiagnosticID != "index" || row.Reason != "cause" {
+		t.Fatalf("missing repair diagnostic after restart: %+v, %v", row, err)
+	}
+	if _, err := db.UpdateTask(ctx, entry.TaskID, Merging, func(task *Task) error {
+		task.ReviewedSHA = "second"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want.Head = "second"
+	next, err := db.EnqueueMerge(ctx, want)
+	if err != nil || next.Seq == entry.Seq || next.DiagnosticID != "" {
+		t.Fatalf("replacement row: %+v, %v", next, err)
+	}
+	if err := db.RecordMergeQueueCheckFailure(ctx, next, "cause", func() string { return "" }); err != nil {
+		t.Fatal(err)
+	}
+	row, err = db.MergeQueueEntry(ctx, next.Lane, next.TaskID)
+	if err != nil || row.State != MergeRepair || row.DiagnosticID != "" || row.Reason != "cause" {
+		t.Fatalf("new head with unavailable file: %+v, %v", row, err)
+	}
+
+	unmanaged := enqueueMerge(t, db, "lane", "standalone", "refs/heads/work", "first")
+	if err := db.RecordMergeQueueCheckFailure(ctx, unmanaged, "cause", func() string {
+		t.Fatal("standalone row performed file I/O")
+		return ""
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

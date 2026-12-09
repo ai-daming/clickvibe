@@ -560,9 +560,11 @@ func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
 
 // Check runs the shell command inside the candidate worktree and fails on
 // canceled checks, failed checks, tracked changes to the index or worktree,
-// or a HEAD mutation. Untracked build output is allowed. Check failures
-// wrap ErrCheckFailed. Recognized network failures and context cancellation
-// are reported separately so the coordinator can preserve the queued change.
+// or a HEAD mutation. Untracked build output is allowed. Ordinary check
+// failures carry a typed, secret-redacted summary and a bounded sanitized
+// tail for the coordinator's stored diagnostics; recognized proxy failures
+// and context cancellation are reported separately so the coordinator can
+// preserve the queued change.
 func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
 		return errors.New("mergequeue: candidate not created by Prepare")
@@ -576,52 +578,101 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 
 	cmd := g.command(ctx, c.Dir, "/bin/sh", "-c", command)
 	var out checkOutput
+	capture := &checkCapture{out: &out}
 	match := proxyDiagMatcher(g.Proxy.URL)
-	stdout := checkOutputStream{out: &out, scan: proxyScan{match: match}}
-	stderr := checkOutputStream{out: &out, scan: proxyScan{match: match}}
+	stdout := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
+	stderr := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			// Canceled shell: report the context error, not a check failure.
-			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
+	runErr := cmd.Run()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", err)
+	}
+	failed := func(cause string) error {
+		redactor := newCheckRedactor(cmd.Env, c.remote)
+		// Select the summary from the sanitized capture before applying the
+		// file's byte budget, since replacements can expand dense output.
+		safe := redactor.redact(out.completeLines())
+		if cause == "" {
+			cause = checkFailureSummary(safe)
+			if cause == "" {
+				cause = redactor.redact(checkProcessCause(runErr) + " (no usable output)")
+			}
+		} else {
+			cause = redactor.redact(cause)
 		}
+		cause = boundCheckSummary(strings.Join(strings.Fields(cause), " "))
+		return &checkFailure{summary: cause, tail: utf8Tail(safe, checkOutputLimit)}
+	}
+	if runErr != nil {
 		// Run has finished copying both streams. Complete matches take
 		// precedence over records that only become complete at EOF.
-		if out.detail == "" {
-			out.detail = stderr.scan.endRecord()
+		capture.mu.Lock()
+		if capture.detail == "" {
+			capture.detail = stderr.scan.endRecord()
 		}
-		if out.detail == "" {
-			out.detail = stdout.scan.endRecord()
+		if capture.detail == "" {
+			capture.detail = stdout.scan.endRecord()
 		}
-		if out.detail != "" {
-			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(err.Error(), out.detail))
+		detail := capture.detail
+		capture.mu.Unlock()
+		if detail != "" {
+			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail))
 		}
-		cause := g.commandCause(err.Error(), out.fallback(&stdout, &stderr))
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, cause)
+		return failed("")
 	}
 
-	out2, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return fail(err, "check canceled")
-		}
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, err)
+	head, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
+	if ctx.Err() != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
 	}
-	if !strings.EqualFold(strings.TrimSpace(out2), c.Head) {
-		return fmt.Errorf("mergequeue: check mutated HEAD from %s to %s: %w", c.Head, g.diagnostic(out2), ErrCheckFailed)
+	if err != nil {
+		return failed("verify HEAD: " + checkGitCause(err))
+	}
+	if !strings.EqualFold(strings.TrimSpace(head), c.Head) {
+		return failed(fmt.Sprintf("check mutated HEAD from %s to %s", c.Head, strings.TrimSpace(head)))
 	}
 	status, err := g.git(ctx, c.Dir, "status", "--porcelain", "--untracked-files=no")
+	if ctx.Err() != nil {
+		return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
+	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return fail(err, "check canceled")
-		}
-		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, err)
+		return failed("verify tracked state: " + checkGitCause(err))
 	}
 	if strings.TrimSpace(status) != "" {
-		first := strings.SplitN(strings.TrimRight(status, "\n"), "\n", 2)[0]
-		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", g.diagnostic(first), ErrCheckFailed)
+		first, _, _ := strings.Cut(status, "\n")
+		return failed("check modified tracked state: " + first)
 	}
 	return nil
+}
+
+// checkCapture serializes the stdout and stderr copy goroutines behind the
+// shared sanitized tail capture plus the first complete proxy match between
+// streams. Each checkOutputStream keeps an independent scanner, so a record
+// interrupted in one stream cannot be completed by the other; recognized
+// diagnostics finalize at record boundaries during the run or at EOF in
+// Check.
+type checkCapture struct {
+	out    *checkOutput
+	mu     sync.Mutex
+	detail string
+}
+
+type checkOutputStream struct {
+	capture *checkCapture
+	scan    proxyScan
+}
+
+func (s *checkOutputStream) Write(p []byte) (int, error) {
+	s.capture.mu.Lock()
+	defer s.capture.mu.Unlock()
+	if s.capture.detail == "" {
+		_, _ = s.scan.Write(p)
+		s.capture.detail = s.scan.detail
+	}
+	if _, err := s.capture.out.Write(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // proxyDiagMatcher extracts a network failure cause when a proxy is configured.
@@ -693,55 +744,6 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 		}
 		return ""
 	}
-}
-
-const checkOutputLimit = 16 << 10
-
-// checkOutput shares the capture budget and first complete proxy match
-// between streams. The combined capture preserves small-output diagnostics.
-type checkOutput struct {
-	mu        sync.Mutex
-	capture   bytes.Buffer
-	truncated bool
-	detail    string
-}
-
-type checkOutputStream struct {
-	out      *checkOutput
-	scan     proxyScan
-	captured bytes.Buffer
-}
-
-func (s *checkOutputStream) Write(p []byte) (int, error) {
-	s.out.mu.Lock()
-	defer s.out.mu.Unlock()
-	if s.out.detail == "" {
-		_, _ = s.scan.Write(p)
-		s.out.detail = s.scan.detail
-	}
-	size := min(len(p), checkOutputLimit-s.out.capture.Len())
-	s.out.truncated = s.out.truncated || size < len(p)
-	s.out.capture.Write(p[:size])
-	s.captured.Write(p[:size])
-	return len(p), nil
-}
-
-func (o *checkOutput) fallback(stdout, stderr *checkOutputStream) string {
-	if !o.truncated {
-		return o.capture.String()
-	}
-	// A cutoff can split credentials before redaction. Keep only complete
-	// records from each stream and prefer stderr diagnostics on overflow.
-	records := stderr.completeRecords() + stdout.completeRecords()
-	if strings.ContainsFunc(records, func(r rune) bool { return !unicode.IsSpace(r) && !unicode.IsControl(r) }) {
-		return records
-	}
-	return "[check output exceeded capture limit]"
-}
-
-func (s *checkOutputStream) completeRecords() string {
-	p := s.captured.Bytes()
-	return string(p[:bytes.LastIndexByte(p, '\n')+1])
 }
 
 // proxyScan finds the first matching bounded record in one stream.

@@ -246,6 +246,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		},
 	}
 	gitQueue := newGitMergeQueue(db, cfg)
+	gitQueue.LogRoot = cfg.LogRoot
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
 	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
 	engine.MergeQueue = gitQueue
