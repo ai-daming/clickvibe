@@ -41,7 +41,7 @@ type ControllerConfig struct {
 	LeadBefore string
 	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
 	LeadIssueUnavailable bool
-	LeadReplyContext     func(context.Context) string
+	LeadReplyContext     func(context.Context) (string, *string)
 	LeadSessionDir       string
 	LeadEnv              map[string]string
 	LogRoot              string
@@ -72,6 +72,10 @@ type ControllerConfig struct {
 	// Ready is fired exactly once after controller initialization and
 	// adoption attach completed (or failed with the original error).
 	Ready func(error)
+
+	// VerificationIssueDigest belongs to LeadPrompt. A resumed controller
+	// without a delivered Issue snapshot leaves new Worker bindings empty.
+	VerificationIssueDigest string
 }
 
 type ControllerResult struct {
@@ -110,6 +114,9 @@ type TaskController struct {
 	handoffAck       chan struct{}
 	handoffAckClosed bool
 	quiescing        bool
+
+	workerEnv         func(store.Actor) map[string]string
+	workerIssueDigest string
 }
 
 type controllerActor struct {
@@ -161,6 +168,11 @@ func NewTaskController(cfg ControllerConfig) *TaskController {
 // SetLeadEnv installs the task IPC environment before Run starts.
 func (c *TaskController) SetLeadEnv(env map[string]string) {
 	c.config.LeadEnv = env
+}
+
+// SetWorkerEnv installs the Worker-only IPC credentials before Run starts.
+func (c *TaskController) SetWorkerEnv(env func(store.Actor) map[string]string) {
+	c.workerEnv = env
 }
 
 // notifyReady fires the optional Ready callback exactly once.

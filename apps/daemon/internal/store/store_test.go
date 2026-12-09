@@ -574,7 +574,7 @@ func TestEventWindowResyncAndMonotonicity(t *testing.T) {
 }
 
 func TestExecutionGenerationMigrationPreservesOpenAttention(t *testing.T) {
-	for _, version := range []int{17, 19} {
+	for _, version := range []int{17, 19, 21} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "state.sqlite")
@@ -621,7 +621,7 @@ func TestExecutionGenerationMigrationPreservesOpenAttention(t *testing.T) {
 			}
 			db = migrated
 			var schema int
-			if err := db.db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || schema != 20 {
+			if err := db.db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || schema != schemaVersion {
 				t.Fatalf("schema version = %d (%v)", schema, err)
 			}
 			open, err := db.OpenAttention(ctx, id)

@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 20
+const schemaVersion = 22
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -714,6 +714,38 @@ CREATE INDEX lead_public_replies_by_task ON lead_public_replies(task_id,accepted
 PRAGMA user_version = 17;
 `
 
+// verification_records stores append-only evidence by task, source and
+// daemon-supplied request ID.
+const migrationV20 = `
+CREATE TABLE IF NOT EXISTS verification_records (
+	id INTEGER PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	source TEXT NOT NULL CHECK (source IN ('ci','worker','reviewer','human')),
+	request_id TEXT NOT NULL,
+	evidence_json TEXT NOT NULL,
+	UNIQUE (task_id, source, request_id)
+);
+CREATE INDEX IF NOT EXISTS verification_records_by_task ON verification_records (task_id, id);
+PRAGMA user_version = 20;
+`
+
+// Worker actors retain the Issue snapshot they started with across adoption.
+// Older mixed-shape databases may already contain the column.
+func migrateV21(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors')
+		WHERE name='verification_issue_digest')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE task_actors ADD COLUMN verification_issue_digest TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 21")
+	return err
+}
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -828,7 +860,17 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 19:
-			if err := migrateV20(tx); err != nil {
+			if _, err := tx.Exec(migrationV20); err != nil {
+				return err
+			}
+			fallthrough
+		case 20:
+			if err := migrateV21(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 21:
+			if err := migrateV22(tx); err != nil {
 				return err
 			}
 			fallthrough
@@ -873,11 +915,11 @@ func migrateV19(tx *Tx) error {
 	return err
 }
 
-// migrateV20 appends the execution generation counter behind the SaveTask
+// migrateV22 appends the execution generation counter behind the SaveTask
 // CAS guard. Legacy rows start with a zero generation; databases that
 // already carry the column (rewound mixed-shape lineages) skip the add and
 // keep their counters.
-func migrateV20(tx *Tx) error {
+func migrateV22(tx *Tx) error {
 	missing, err := taskColumnMissing(tx, "execution_generation")
 	if err != nil {
 		return err
@@ -887,7 +929,7 @@ func migrateV20(tx *Tx) error {
 			return err
 		}
 	}
-	_, err = tx.Exec("PRAGMA user_version = 20")
+	_, err = tx.Exec("PRAGMA user_version = 22")
 	return err
 }
 
