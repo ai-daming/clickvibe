@@ -1,26 +1,21 @@
 // Package audit is the daemon's single outbound privacy policy: one
-// conservative guard between private task context and every outbound
-// rendering surface — review/merged/reconcile milestone comments, HITL
-// prompts and failure warnings. Private context is the live human reply and
-// steering entries on the task snapshot plus the task's resolved-attention
-// reply history (earlier replies that a later reviewer report can quote
-// back); the Feishu/HITL channel is private, GitHub is public.
+// conservative guard on every outbound rendering surface — review/merged/
+// reconcile milestone comments, HITL prompts and failure warnings. The
+// Feishu/HITL channel is private, GitHub is public.
 //
-// The policy is deliberately small and conservative. It offers three verbs:
+// The policy is stateless and deliberately small. The zero-value Privacy is
+// always ready: there is no per-task envelope, no private-context read, and
+// no history that can fail closed. Quoted human text renders like any other
+// field; only unprovable shapes and unverifiable provenance stay withheld.
+// It offers two verbs:
 //
-//   - LoadPrivacy builds the per-task envelope from the current task snapshot
-//     and the bounded reply-history read. It never persists anything: raw
-//     private data stays in memory for the life of the envelope only.
 //   - Privacy.Text judges one model/user free-form field and returns Safe
 //     text.
-//   - Privacy.Diagnostic renders one error as a bounded safe cause, using the
-//     typed github.Diagnostic contract.
+//   - Privacy.Diagnostic renders one error as a bounded safe cause, using
+//     the typed github.Diagnostic contract.
 //
 // Policy shape (deliberately no generic redaction framework):
 //
-//   - A field that quotes any private transcript is withheld WHOLESALE with a
-//     safe label and a known classification. Proving surgical coverage of
-//     quoted transcripts is exactly the complexity this reset removed.
 //   - Credential/path shapes are redacted surgically: every detector runs on
 //     the SAME normalized original, match coordinates are unioned on overlap,
 //     and ONE substitution sweep applies them — never sequential rewriting,
@@ -29,16 +24,18 @@
 //     budget exceeded) is withheld wholesale instead.
 //   - Useful ordinary diagnostics survive: repo-relative file references,
 //     Unicode text, quoted JSON, kept credential keys and auth schemes.
-//   - Failure to load or bound the history fails CLOSED: every dynamic field
-//     is then withheld with the provenance reason, while typed CLI metadata
-//     and context reasons (which carry no dynamic material) stay available,
-//     including across daemon shutdown/cancellation.
+//   - Typed context reasons (context.Canceled / DeadlineExceeded, fresh or
+//     recognizable in a legacy string) are always safe to state, including
+//     across daemon shutdown/cancellation.
+//   - Any other error is a legacy persisted string that may be
+//     pre-redacted or truncated: free-form detail is withheld and only the
+//     identifiable HTTP status / exit status survives, so rendering stays
+//     useful without trusting unverifiable content.
 package audit
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -46,26 +43,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// Bounds. Provenance caps govern the envelope; render caps govern one field.
+// Bounds. Render caps govern one field.
 const (
-	// maxHistoryReplies bounds the resolved replies joined into the envelope.
-	// LoadPrivacy probes one entry past the bound so a task sitting exactly
-	// at it still proves its history fully loaded; more than that is
-	// excessive history and fails closed.
-	maxHistoryReplies = 64
-	// maxTranscriptRunes bounds one transcript entry's normalized pattern; a
-	// longer entry cannot be patterned and fails the envelope closed.
-	maxTranscriptRunes = 2000
-	// maxTranscriptTexts bounds the pattern count per envelope; past it the
-	// envelope fails closed instead of silently dropping coverage.
-	maxTranscriptTexts = 200
-	// minBoundaryRunes: transcript entries shorter than this still match, but
-	// only at whole-token boundaries so generic short words cannot cause
-	// false-positive withholding of unrelated fields.
-	minBoundaryRunes = 12
 	// maxFieldRunes bounds one rendered free-form field (post-redaction, so
 	// truncation can never cut a credential in half).
 	maxFieldRunes = 4000
@@ -79,21 +60,18 @@ const (
 // Withheld labels and their persisted classifications. Safe.Reason returns
 // one of these fixed reasons; downstream persistence (attention strings,
 // failure journals) may store the reason verbatim — the vocabulary is part
-// of the API surface even though the constants stay unexported.
+// of the API surface even though the constants stay unexported. Reasons
+// stored by the removed transcript envelope ("private-transcript",
+// "history-unreadable", "history-over-cap", "transcript-oversized") remain
+// in existing persisted rows as legacy data and keep their stored treatment.
 const (
-	reasonPrivate    = "private-transcript"   // field quotes a private reply/steering/history entry
-	reasonUnreadable = "history-unreadable"   // reply history could not be loaded (incl. cancelled shutdown)
-	reasonOverCap    = "history-over-cap"     // resolved reply history exceeds maxHistoryReplies
-	reasonOversize   = "transcript-oversized" // a transcript entry exceeds the pattern budget
-	reasonBudget     = "redaction-budget"     // shape sweep exceeded its span budget
-	reasonAmbiguous  = "ambiguous-secret"     // sensitive key introducing a quoted value survived
-	reasonPersisted  = "persisted-cause"      // legacy stored failure string withheld
+	reasonBudget    = "redaction-budget" // shape sweep exceeded its span budget
+	reasonAmbiguous = "ambiguous-secret" // sensitive key introducing a quoted value survived
+	reasonPersisted = "persisted-cause"  // legacy stored failure string withheld
 )
 
 // Withheld labels: fixed safe text standing in for withheld dynamic fields.
 const (
-	labelPrivate   = "[withheld: quotes a private transcript]"
-	labelSuspect   = "[withheld: reply history unavailable]"
 	labelBudget    = "[withheld: text could not be proven safe]"
 	labelPersisted = "[withheld: stored failure detail]"
 )
@@ -102,10 +80,10 @@ const (
 // process liveness) with explicit fresh provenance. Only code that itself
 // assembles the fact from sanitized local inputs may construct it: the
 // detail is judged through the same outbound field policy as any free-form
-// field — a quoted transcript withholds wholesale, credential and path
-// shapes redact in one sweep, and the folded text is bounded — but unlike a
-// bare legacy error string it is never treated as an unverifiable persisted
-// failure whose free-form detail must be withheld wholesale.
+// field — credential and path shapes redact in one sweep, and the folded
+// text is bounded — but unlike a bare legacy error string it is never
+// treated as an unverifiable persisted failure whose free-form detail must
+// be withheld wholesale.
 type FreshCause struct{ Detail string }
 
 func (c FreshCause) Error() string { return c.Detail }
@@ -134,130 +112,14 @@ func (s Safe) Markdown() string { return escapeMarkdown(s.text) }
 // without carrying raw private data.
 func (s Safe) Reason() string { return s.reason }
 
-// ReplySource is the bounded local read the envelope joins for the task's
-// resolved reply history. *store.Store satisfies it.
-type ReplySource interface {
-	ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error)
-}
-
-// Privacy is one task's outbound envelope. Build it with LoadPrivacy once
-// per rendering pass and reuse it across the task's fields.
-type Privacy struct {
-	reply    string
-	steering []string
-	history  []string
-	patterns []transcript
-	suspect  string // fixed provenance reason when the envelope failed closed; "" when healthy
-}
-
-// transcript is one whitespace-flexible verbatim pattern for a private
-// entry. boundary marks short entries, which match only at whole-token
-// boundaries.
-type transcript struct {
-	pattern  *regexp.Regexp
-	boundary bool
-}
-
-// LoadPrivacy builds the outbound envelope for one task snapshot. It reads
-// the task's resolved reply history through db, bounded to maxHistoryReplies
-// entries (probing one past the bound), and never persists anything.
-//
-// The returned Privacy is always non-nil and always safe to use. When the
-// history is unreadable (including a cancelled/shutdown context), over the
-// cap, or carries an oversized entry, the envelope fails CLOSED — every
-// dynamic field is then withheld with the provenance reason — and a
-// descriptive error is returned alongside it. Callers may log that error via
-// Diagnostic; ignoring it is safe.
-func LoadPrivacy(ctx context.Context, db ReplySource, task store.Task) (*Privacy, error) {
-	p := &Privacy{reply: task.ReplyText, steering: task.Steering}
-	if err := ctx.Err(); err != nil {
-		p.suspect = reasonUnreadable
-		return p, fmt.Errorf("reply history unavailable: %w", err)
-	}
-	if db == nil || task.ID == "" {
-		p.suspect = reasonUnreadable
-		return p, fmt.Errorf("reply history unavailable: no reply source for task %q", task.ID)
-	}
-	replies, err := db.ResolvedReplies(ctx, task.ID, maxHistoryReplies+1)
-	if err != nil {
-		p.suspect = reasonUnreadable
-		return p, fmt.Errorf("reply history unavailable: %w", err)
-	}
-	if len(replies) > maxHistoryReplies {
-		p.suspect = reasonOverCap
-		return p, fmt.Errorf("reply history over cap: more than %d resolved replies", maxHistoryReplies)
-	}
-	p.history = replies
-	if reason := p.build(); reason != "" {
-		p.suspect = reason
-		return p, fmt.Errorf("transcript pattern budget exceeded (%s)", reason)
-	}
-	return p, nil
-}
-
-// build compiles the whitespace-flexible verbatim patterns for the live
-// reply, steering entries and history replies. It returns a suspect reason
-// when the pattern budget is exceeded; a one-way latch, because an entry
-// without a pattern could surface verbatim in rendered output.
-func (p *Privacy) build() string {
-	seen := map[string]bool{}
-	add := func(text string) {
-		for _, line := range strings.Split(text, "\n") {
-			p.addLine(line, seen)
-		}
-		p.addLine(text, seen)
-	}
-	if strings.TrimSpace(p.reply) != "" {
-		add(p.reply)
-	}
-	for _, entry := range p.steering {
-		if strings.TrimSpace(entry) != "" {
-			add(entry)
-		}
-	}
-	for _, entry := range p.history {
-		if strings.TrimSpace(entry) != "" {
-			add(entry)
-		}
-	}
-	return p.suspect
-}
-
-// addLine compiles one entry (or one of its lines). Patterns are built from
-// the fields-folded, inert-control-stripped form; the separator class makes
-// them match any re-quoting whose whitespace folds the same way, including
-// across newlines in a multi-line field.
-func (p *Privacy) addLine(text string, seen map[string]bool) {
-	normalized := strings.Join(strings.Fields(stripInertControls(text)), " ")
-	if normalized == "" || seen[normalized] {
-		return
-	}
-	if len([]rune(normalized)) > maxTranscriptRunes || len(p.patterns) >= maxTranscriptTexts {
-		p.suspect = reasonOversize
-		return
-	}
-	seen[normalized] = true
-	quoted := strings.ReplaceAll(regexp.QuoteMeta(normalized), " ", separatorClass)
-	pattern, err := regexp.Compile("(?:" + quoted + ")")
-	if err != nil {
-		p.suspect = reasonOversize
-		return
-	}
-	p.patterns = append(p.patterns, transcript{
-		pattern:  pattern,
-		boundary: len([]rune(normalized)) < minBoundaryRunes,
-	})
-}
-
-// separatorClass matches the whitespace runs strings.Fields folds, so a
-// transcript quoted back in different spacing (NBSP, tabs, a line break)
-// still matches its pattern.
-const separatorClass = `(?:[\t\n\v\f\r \p{Z}\x{0085}])*`
+// Privacy is the stateless outbound judge. The zero value is always ready
+// and safe to use; build one per rendering pass or share one package-wide.
+type Privacy struct{}
 
 // Text judges one model/user free-form field (review reports, findings,
 // prompts, human-visible warnings) and returns the safe rendering.
-func (p *Privacy) Text(raw string) Safe {
-	text, reason := p.evaluate(raw, normalizeField(raw))
+func (Privacy) Text(raw string) Safe {
+	text, reason := evaluate(raw, normalizeField(raw))
 	if reason != "" {
 		return Safe{text, reason}
 	}
@@ -270,8 +132,9 @@ func (p *Privacy) Text(raw string) Safe {
 //     source is safe to evaluate, so it is folded to one line and judged
 //     through the same field policy — the union credential sweep redacts
 //     every shared credential class, including the configured proxy URL
-//     grammar — and the fixed PersistLabel metadata prefixes it. When
-//     a private suffix is withheld, a separately framed status can survive.
+//     grammar — and the fixed PersistLabel metadata prefixes it. When the
+//     sweep cannot prove the field safe, a separately framed status can
+//     survive.
 //   - github.Diagnostic with an incomplete capture (truncated or
 //     unavailable): the raw source is never evaluated; the fixed-vocabulary
 //     PersistLabel (mode, attempt, exit, cancel kind, stderr integrity,
@@ -282,7 +145,7 @@ func (p *Privacy) Text(raw string) Safe {
 //     pre-redacted or truncated: free-form detail is withheld and only the
 //     identifiable HTTP status / exit status survives, so rendering stays
 //     useful without trusting unverifiable content.
-func (p *Privacy) Diagnostic(err error) Safe {
+func (Privacy) Diagnostic(err error) Safe {
 	if err == nil {
 		return Safe{}
 	}
@@ -292,7 +155,7 @@ func (p *Privacy) Diagnostic(err error) Safe {
 		// exactly like any free-form field, then folded and bounded; there is
 		// no metadata prefix, because the fact itself is the provenance.
 		field := normalizeField(fresh.Detail)
-		text, reason := p.evaluate(fresh.Detail, field)
+		text, reason := evaluate(fresh.Detail, field)
 		if reason != "" {
 			return Safe{text, reason}
 		}
@@ -311,10 +174,10 @@ func (p *Privacy) Diagnostic(err error) Safe {
 			// text afterwards, and status framing reads its indices from the
 			// normalized original first line.
 			field := normalizeField(source)
-			text, reason := p.evaluate(source, field)
+			text, reason := evaluate(source, field)
 			if reason != "" {
 				if ghFramed {
-					if status := p.framedHTTPStatus(field); status != "" {
+					if status := framedHTTPStatus(field); status != "" {
 						label += " (" + status + ")"
 					}
 				}
@@ -375,18 +238,13 @@ func safeStatus(legacy string) string {
 	return ""
 }
 
-// evaluate checks transcripts against the normalized source before redaction.
+// evaluate runs the shape sweep on the normalized source before redaction.
 // Shape detection uses the raw source and its normalized view. The sweep
-// combines their ranges before changing the field.
-func (p *Privacy) evaluate(raw, field string) (string, string) {
+// combines their ranges before changing the field. A field the sweep cannot
+// prove safe is withheld wholesale with the fixed label and classification.
+func evaluate(raw, field string) (string, string) {
 	if field == "" {
 		return "", ""
-	}
-	if p.quotesTranscript(field) {
-		return labelPrivate, reasonPrivate
-	}
-	if p.suspect != "" {
-		return labelSuspect, p.suspect
 	}
 	text, reason, ok := sweep(raw, field)
 	if !ok {
@@ -401,59 +259,33 @@ func (p *Privacy) evaluate(raw, field string) (string, string) {
 // ghHTTPFrame matches a status in the CLI's diagnostic header, before any
 // echoed payload. It is anchored on the normalized original first line, and
 // its indices are read from that same normalized original, so folding and
-// truncation can never shift a status attribution.
+// truncation can never shift a status attribution — and a frame synthesized
+// across a stderr line never matches.
 var ghHTTPFrame = regexp.MustCompile(`^gh: [^():]{1,120} \(HTTP ([1-5][0-9]{2})\)(?:$|[:;,] )`)
 
-func (p *Privacy) framedHTTPStatus(field string) string {
-	if p.suspect != "" {
-		return ""
-	}
+// framedHTTPStatus extracts the trusted status from a complete gh stderr's
+// first line, or "" when the header shape does not match.
+func framedHTTPStatus(field string) string {
 	line := field
 	if end := strings.IndexAny(line, "\r\n"); end >= 0 {
 		line = line[:end]
 	}
 	frame := ghHTTPFrame.FindStringSubmatchIndex(line)
-	if frame == nil || p.quotesTranscriptBefore(field, frame[3]+1) {
+	if frame == nil {
 		return ""
 	}
 	return "HTTP " + field[frame[2]:frame[3]]
 }
 
-func (p *Privacy) quotesTranscript(field string) bool {
-	return p.quotesTranscriptBefore(field, len(field))
-}
-
-// quotesTranscriptBefore also detects entries that start before the cutoff
-// and extend past it, so a frame embedded in a private entry stays private.
-func (p *Privacy) quotesTranscriptBefore(field string, cutoff int) bool {
-	for _, t := range p.patterns {
-		for from := 0; from < cutoff; {
-			loc := t.pattern.FindStringIndex(field[from:])
-			if loc == nil || from+loc[0] >= cutoff {
-				break
-			}
-			start, end := from+loc[0], from+loc[1]
-			if !t.boundary || tokenBounded(field, start, end) {
-				return true
-			}
-			// An embedded short match is harmless. Advance one rune to
-			// keep looking, including for an overlapping whole-token match.
-			_, size := utf8.DecodeRuneInString(field[start:])
-			from = start + size
-		}
-	}
-	return false
-}
-
-// normalizeField keeps line breaks and removes inert controls for transcript
-// and path matching, and for the final sweep.
+// normalizeField keeps line breaks and removes inert controls for path
+// matching and the final sweep.
 func normalizeField(raw string) string {
 	return stripInertControls(strings.ReplaceAll(raw, "\r\n", "\n"))
 }
 
 // stripInertControls drops the control characters normalizeField deletes
-// (keeping whitespace), so a transcript pattern never carries a rune its
-// target text can no longer contain.
+// (keeping whitespace), so a shape match never carries a rune its target
+// text can no longer contain.
 func stripInertControls(text string) string {
 	return strings.Map(func(r rune) rune {
 		if inertControl(r) {
@@ -467,8 +299,7 @@ func inertControl(r rune) bool {
 	return unicode.IsControl(r) && !unicode.IsSpace(r)
 }
 
-// foldLine flattens a field to one line for diagnostic causes: patterns are
-// whitespace-flexible, so flattening first cannot hide a match.
+// foldLine flattens a field to one line for diagnostic causes.
 func foldLine(text string) string {
 	return strings.Join(strings.Fields(normalizeField(text)), " ")
 }
@@ -482,23 +313,11 @@ func bound(text string, limit int) string {
 	return string(runes[:limit]) + "..."
 }
 
-// tokenBounded reports whether the match [s,e) sits on whole-token
-// boundaries in text: the runes immediately before and after must be absent
-// or outside [A-Za-z0-9_]. An embedded run inside a longer word must not
-// match (multibyte UTF-8 continuation bytes never fall in that ASCII class).
-func tokenBounded(text string, s, e int) bool {
-	return !(s > 0 && isWordByte(text[s-1])) && !(e < len(text) && isWordByte(text[e]))
-}
-
-func isWordByte(b byte) bool {
-	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
 // edit is one shape match: the byte range on the normalized original and its
 // standalone replacement. Structured replacements keep a safe prefix (a
 // credential key, an auth scheme, a URL scheme); when edits overlap, the
 // union renders the plain placeholder instead, so a kept prefix can never be
-// re-inserted over another detector's private span.
+// re-inserted over another detector's span.
 type edit struct {
 	start, end int
 	repl       string

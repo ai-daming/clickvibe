@@ -400,7 +400,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if len(runID) == 0 {
 			return nil
 		}
-		return audit.EnqueueReviewTx(ctx, tx, *current, runID[0], round, current.PRNumber, head, *verdict)
+		return audit.EnqueueReviewTx(tx, *current, runID[0], round, current.PRNumber, head, *verdict)
 	}
 	err = e.commitTaskTx(ctx, task, state, kind, prompt, pause, func(t *store.Task) {
 		if !waitedForApprovalChecks {
@@ -464,7 +464,7 @@ func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64
 	if e.Publisher == nil {
 		return
 	}
-	e.enqueueAudit(ctx, task, "review", func(ctx context.Context) error {
+	e.enqueueAudit(ctx, "review", func(ctx context.Context) error {
 		return e.Publisher.EnqueueReview(ctx, task, runID, round, task.PRNumber, head, verdict)
 	})
 }
