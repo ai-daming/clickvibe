@@ -206,15 +206,22 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 	// The exact payload is about to be written to the public field: refuse
 	// anything that quotes the task's private reply transcript. The
 	// credential inventory was already screened against the authoritative
-	// text inside the resolver.
-	if guard, _ := audit.LoadPrivacy(ctx, e.Store, *task); guard != nil && guard.Text(desired).Reason() != "" {
-		ambiguous := leadMetadataAmbiguousError(
-			"the authorized text quotes private reply material that must never be written to GitHub")
-		if recovering && row.Candidate != "" {
-			return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
-				"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
+	// text inside the resolver. A privacy envelope that failed to load is
+	// a different failure than a confirmed transcript quote: the write is
+	// deferred either way, but the cause and recovery differ.
+	if guard, loadErr := audit.LoadPrivacy(ctx, e.Store, *task); guard != nil {
+		if safe := guard.Text(desired); safe.Reason() != "" {
+			if loadErr != nil {
+				return errors.New("the outbound privacy envelope is unavailable, so the write could not be screened; retry the metadata delivery")
+			}
+			ambiguous := leadMetadataAmbiguousError(
+				"the authorized text quotes private reply material that must never be written to GitHub")
+			if recovering && row.Candidate != "" {
+				return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
+					"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
+			}
+			return ambiguous
 		}
-		return ambiguous
 	}
 	if row.Field == store.LeadEditIssueBody && row.PRNumber > 0 {
 		pr, err := mc.GetPRMetadata(ctx, repo, row.PRNumber)
@@ -347,13 +354,13 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 			return fmt.Errorf("%w: %s edit is no longer journaled as pending with the accepted content",
 				store.ErrLeadEditConflict, row.Field)
 		}
-		// The resolved payload is set by this very transaction on the first
-		// bind and by an earlier uncertain attempt afterwards; it never
-		// changes the authorization content, so it stays out of the
+		// The resolved-target digest is set by this very transaction on the
+		// first bind and by an earlier uncertain attempt afterwards; it
+		// never changes the authorization content, so it stays out of the
 		// stale-row comparison.
 		journaled := *bound
 		check := row
-		check.ResolvedDesired = journaled.ResolvedDesired
+		check.ResolvedTargetDigest = journaled.ResolvedTargetDigest
 		if journaled != check {
 			return fmt.Errorf("%w: %s edit is no longer journaled as pending with the accepted content",
 				store.ErrLeadEditConflict, row.Field)
@@ -417,7 +424,7 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if err := tx.BindLeadGitHubEditCandidate(task.ID, row.Field, head); err != nil {
 			return err
 		}
-		if err := tx.ResolveLeadGitHubEditDesired(task.ID, row.Field, desired); err != nil {
+		if err := tx.ResolveLeadGitHubEditTarget(task.ID, row.Field, leadResolvedTargetDigest(leadDeliveryNormalize(desired))); err != nil {
 			return err
 		}
 		updated = current
@@ -473,7 +480,7 @@ func (e *Engine) markLeadEditDone(ctx context.Context, task *store.Task, row sto
 			}
 			want := row
 			want.Candidate = saved.Candidate
-			want.ResolvedDesired = saved.ResolvedDesired
+			want.ResolvedTargetDigest = saved.ResolvedTargetDigest
 			if saved.State == "done" {
 				want.State = "done"
 			}

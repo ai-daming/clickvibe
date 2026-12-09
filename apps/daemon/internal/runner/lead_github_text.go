@@ -27,11 +27,17 @@ import (
 //     context read (initial Issue snapshot, human reply refresh, PR title
 //     read). It is a salted SHA-256 over the source identity and the
 //     delivery-normalized text, so it carries no content and cannot be
-//     replayed across fields or sources.
+//     replayed across fields or sources. The authoritative context for a
+//     citation is the proof set published by THIS process's eligible reads;
+//     nothing on record from an earlier process can corroborate a citation.
 //   - resolveLeadDeliveryText: the single authoritative interpretation of a
-//     journaled row against the delivery read. Exact matches stay exact; a
-//     proof-verified baseline allows anchored restoration of the redacted
-//     spans from the authoritative text alone; everything else fails closed.
+//     journaled row against the delivery read. Every write path — fresh,
+//     replayed or recovery — re-derives the proof from the identity-checked
+//     read first; a proof-backed plan whose field moved since the
+//     authorization conflicts with zero writes even when the moved text
+//     happens to equal the submitted expected or desired. A proof-verified
+//     baseline allows anchored restoration of the redacted spans from the
+//     authoritative text alone; everything else fails closed.
 //
 // No remote I/O happens here: the proof is captured only where the daemon
 // already read the field for the Lead context, and delivery only re-derives
@@ -47,15 +53,16 @@ const leadRedactionPlaceholder = "[REDACTED]"
 const leadBaselineProofSalt = "clickvibe/lead-edit-baseline/v1\x00"
 
 // leadAnchorWindowBytes bounds how much literal context on each side of a
-// placeholder anchors it to a source span. Larger windows tolerate fewer
-// adjacent edits; smaller windows collide more easily. The value only has to
-// exceed realistic localized edit spans while staying far below body size.
+// placeholder verifies its position. The value only has to exceed realistic
+// localized edit spans while staying far below body size.
 const leadAnchorWindowBytes = 64
 
 // errLeadMetadataAmbiguous marks a journaled plan that can only be matched
-// against the remote text after a lossy credential redaction, so its exact
-// content cannot be proven. Such a plan is safely rejected for a fresh
-// proposal against the current remote text; nothing is written.
+// against the remote text after a lossy credential redaction, or whose text
+// cannot be proven to preserve the authoritative source: relocated or
+// unanchorable placeholders, dropped examples, copied or duplicated
+// credential occurrences, and unprovable payloads are all rejected for a
+// fresh proposal; nothing is written.
 var errLeadMetadataAmbiguous = errors.New("journaled plan cannot be verified exactly against the authoritative text")
 
 // leadDeliveryNormalize mirrors deliveredBodyMatches: CRLF folding and
@@ -95,13 +102,22 @@ func leadRowBaselineProofMatches(actualN string, row store.LeadGitHubEditRow, re
 	}
 }
 
+// leadResolvedTargetDigest digests the delivery-normalized resolved write
+// target: the durable journal holds this digest instead of a cleartext copy
+// of restored credential-like spans, and the read-back proves the landed
+// write by digest comparison alone.
+func leadResolvedTargetDigest(resolvedN string) string {
+	sum := sha256.Sum256([]byte(leadBaselineProofSalt + "resolved-target\x00" + resolvedN))
+	return hex.EncodeToString(sum[:])
+}
+
 // leadSnapshotProofs remembers, per task, the latest opaque baseline proofs
-// published by eligible Lead context reads in this process. Acceptance
-// corroborates a cited proof against the latest delivered one; a daemon
-// restart clears the memory, and a proof cited from an earlier process is
-// carried as-is into the durable decision record, where delivery re-derives
-// it from the identity-checked authoritative read and fails closed on any
-// mismatch. Entries hold only the latest proof per field, so growth is
+// published by THIS process's eligible Lead context reads. That in-process
+// set is the authoritative context for a citation: acceptance corroborates
+// every cited proof against it, and nothing delivered by an earlier process
+// can vouch for a citation. A restart therefore fails a stale citation
+// closed; the Lead re-proposes on a turn whose context read re-publishes a
+// fresh proof. Entries hold only the latest proof per field, so growth is
 // bounded by the tasks living in the process.
 var leadSnapshotProofs = struct {
 	sync.Mutex
@@ -176,20 +192,30 @@ func leadMergedCredentialSpans(text string) []github.CredentialSpan {
 }
 
 // leadRedactedText applies the canonical daemon credential redaction to the
-// delivery-normalized text: every merged span becomes one placeholder, so
-// the placeholder occurrences of the result map positionally onto spans.
+// delivery-normalized text: every merged span becomes one placeholder.
 func leadRedactedText(actualN string) string {
 	return github.ApplyCredentialSpans(actualN, leadMergedCredentialSpans(actualN))
 }
 
-// leadPayloadIntroducesCredentials reports whether the exact payload carries
-// recognized credential material that the authoritative field text does not
-// already contain. Restored spans come from that text alone; a span outside
-// it is newly introduced material (echoed private replies, model-generated
-// secrets) and must never reach a remote write.
-func leadPayloadIntroducesCredentials(actualN, payloadN string) bool {
-	for _, span := range leadMergedCredentialSpans(payloadN) {
-		if !strings.Contains(actualN, payloadN[span.Start:span.End]) {
+// leadCredentialValueCounts counts recognized credential value occurrences
+// on the exact text.
+func leadCredentialValueCounts(text string) map[string]int {
+	counts := map[string]int{}
+	for _, span := range leadMergedCredentialSpans(text) {
+		counts[text[span.Start:span.End]]++
+	}
+	return counts
+}
+
+// leadPayloadReusesCredentials reports whether the payload contains more
+// occurrences of any credential value than the authoritative source text.
+// Copying an existing credential — or a plaintext word — into a new
+// position is arbitrary reuse even though the value exists in the source;
+// only removals and unchanged occurrences preserve provenance.
+func leadPayloadReusesCredentials(actualN, payloadN string) bool {
+	source := leadCredentialValueCounts(actualN)
+	for value, count := range leadCredentialValueCounts(payloadN) {
+		if count > source[value] {
 			return true
 		}
 	}
@@ -200,10 +226,10 @@ func leadPayloadIntroducesCredentials(actualN, payloadN string) bool {
 // authoritative remote read and returns the exact write payload. Exact
 // matches stay exact; a proof-verified baseline allows anchored restoration
 // of redacted spans from the authoritative text alone; lossy-only matches
-// without a proof, relocated or unanchorable markers, and newly introduced
-// credential material all fail closed with an error that wraps both
-// errLeadMetadataConflict (for the existing routing) and
-// errLeadMetadataAmbiguous (for the specific re-propose diagnosis).
+// without a proof, moved fields under a proof-backed plan, relocated or
+// unanchorable markers, and reused credential material all fail closed with
+// an error that wraps both errLeadMetadataConflict (for the existing
+// routing) and errLeadMetadataAmbiguous (for the re-propose diagnosis).
 func resolveLeadDeliveryText(actual string, row store.LeadGitHubEditRow, repoName string, task *store.Task) (string, error) {
 	actualN := leadDeliveryNormalize(actual)
 	payload, err := resolveLeadDeliveryPayload(actualN, row, repoName, task)
@@ -215,8 +241,9 @@ func resolveLeadDeliveryText(actual string, row store.LeadGitHubEditRow, repoNam
 		// The remote field already holds the exact intended content.
 		return payload, nil
 	}
-	if leadPayloadIntroducesCredentials(actualN, payloadN) {
-		return "", leadMetadataAmbiguousError("the plan introduces credential material that the authoritative field text does not contain")
+	if leadPayloadReusesCredentials(actualN, payloadN) {
+		return "", leadMetadataAmbiguousError(
+			"the plan reuses credential material beyond its unchanged occurrences in the authoritative field text")
 	}
 	return payload, nil
 }
@@ -225,30 +252,59 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 	expectedN := leadDeliveryNormalize(row.Expected)
 	desiredN := leadDeliveryNormalize(row.Desired)
 
-	// A durably resolved payload is the exact content bound immediately
-	// before the original write. Recovery proves the read-back against that
-	// exact content first, so a successful write that already replaced the
-	// baseline reconciles as done instead of reporting a conflict.
-	if row.ResolvedDesired != "" {
-		if leadDeliveryNormalize(row.ResolvedDesired) == actualN {
-			return row.ResolvedDesired, nil
+	// A bound uncertain write reconciles against its own recorded target:
+	// the digest proves the read-back is this row's landed write, and an
+	// explicit recovery replays only a payload reconstructed from a proven
+	// baseline whose digest still matches the record. A moved field never
+	// reconciles, even during recovery.
+	if row.ResolvedTargetDigest != "" {
+		if row.Candidate != "" && leadResolvedTargetDigest(actualN) == row.ResolvedTargetDigest {
+			return actualN, nil
 		}
-		if expectedN == actualN || leadRowBaselineProofMatches(actualN, row, repoName, task) {
-			// The recorded baseline still holds, so the resolved payload
-			// remains the authorized write for the unchanged field.
-			return row.ResolvedDesired, nil
+		if !leadRowBaselineProofMatches(actualN, row, repoName, task) &&
+			!(row.BaselineProof == "" && expectedN == actualN) {
+			return "", leadMetadataConflictError(
+				row.Field + " changed on GitHub since its recorded metadata write")
 		}
-		return "", leadMetadataConflictError("the " + row.Field + " field changed on GitHub after its resolved write was recorded")
+		payload := row.Desired
+		if row.BaselineProof != "" {
+			restored, err := restoreLeadDesiredText(actualN, desiredN, row.Field)
+			if err != nil {
+				return "", err
+			}
+			payload = restored
+		}
+		if leadResolvedTargetDigest(leadDeliveryNormalize(payload)) != row.ResolvedTargetDigest {
+			return "", leadMetadataConflictError(
+				"the recorded " + row.Field + " write target no longer matches the proven baseline")
+		}
+		return payload, nil
 	}
 
+	// A proof-backed plan must re-derive its snapshot proof from the
+	// authoritative read before any path — delivered-check, replay or
+	// write. An external edit that rebases the field onto the submitted
+	// expected or desired text changes the proof and conflicts here.
+	if row.BaselineProof != "" && !leadRowBaselineProofMatches(actualN, row, repoName, task) {
+		return "", leadMetadataConflictError(
+			row.Field + " changed on GitHub since the recorded Lead authorization")
+	}
 	if desiredN == actualN {
-		// The exact intended content is already present: nothing to restore.
+		// The field already holds the exact proposed content: nothing to
+		// write (proof-backed plans only reach this point with a matching
+		// proof; legacy rows keep their exact behavior).
 		return row.Desired, nil
 	}
 	if expectedN == actualN {
-		// Exact comparison against the authoritative text. Without a
-		// redaction mapping there is nothing to restore: the payload may
-		// only reuse placeholders the authoritative text itself carries.
+		// The baseline is proven by exact comparison. A proof-backed plan
+		// with placeholders goes through the restoration contract; without
+		// placeholders (or on the legacy path) the proposed text is
+		// delivered as authored, and the credential screen in
+		// resolveLeadDeliveryText guards what it may reuse.
+		if row.BaselineProof != "" && len(leadMergedCredentialSpans(actualN)) > 0 &&
+			len(leadMarkerOccurrences(desiredN, leadRedactionPlaceholder)) > 0 {
+			return restoreLeadDesiredText(actualN, desiredN, row.Field)
+		}
 		if strings.Count(desiredN, leadRedactionPlaceholder) > strings.Count(actualN, leadRedactionPlaceholder) {
 			return "", leadMetadataAmbiguousError(
 				"the desired text carries placeholder markers that the exact baseline does not explain")
@@ -264,122 +320,190 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 			return "", leadMetadataAmbiguousError(
 				"the plan was journaled without an exact baseline proof and only matches the remote text after credential redaction; propose it again from the current remote text")
 		}
-		return "", leadMetadataConflictError(row.Field + " changed on GitHub since the recorded Lead authorization")
+		return "", leadMetadataConflictError(
+			row.Field + " changed on GitHub since the recorded Lead authorization")
 	}
-	if !leadRowBaselineProofMatches(actualN, row, repoName, task) {
-		// The proof re-derived from the authoritative read differs from the
-		// recorded one: the field moved since the authorization was
-		// interpreted, including a credential-value-only edit.
-		return "", leadMetadataConflictError(row.Field + " changed on GitHub since the recorded Lead authorization")
-	}
+	// The proof matches, so the baseline text is proven; the plan's expected
+	// must be that text or its canonical redaction.
 	if leadRedactedText(actualN) != expectedN {
-		// The proof proves the baseline text, but the plan's expected is
-		// neither that text nor its canonical redaction: the plan was
-		// interpreted against different content.
-		return "", leadMetadataConflictError(row.Field + " changed on GitHub since the recorded Lead authorization")
+		return "", leadMetadataConflictError(
+			row.Field + " changed on GitHub since the recorded Lead authorization")
 	}
 	return restoreLeadDesiredText(actualN, desiredN, row.Field)
 }
 
+// leadRedactedMarker is one placeholder occurrence in the redacted baseline
+// text: injected placeholders map to a source span value, literal ones are
+// the source's own marker text and stay verbatim.
+type leadRedactedMarker struct {
+	pos      int    // placeholder start inside the redacted baseline
+	value    string // replacement for injected placeholders
+	injected bool
+}
+
 // restoreLeadDesiredText rebuilds the exact desired payload against the
 // authoritative baseline: the caller has already proven expectedN to be the
-// canonical redaction of actualN, so every placeholder there corresponds to
-// one merged credential span of the authoritative text. Each placeholder in
-// the desired text must anchor unambiguously — through its surrounding
-// literal context — to exactly one such span; relocated markers, literal
-// collisions and ambiguous anchors refuse the plan. A candidate anchor
-// agrees when the shorter of the two adjacent literal windows (desired vs
-// baseline, each clipped to leadAnchorWindowBytes) is a suffix of the
-// preceding and a prefix of the following literal run, so edits that append
-// or prepend inside a run still anchor while edits that rewrite the window
-// do not.
+// canonical redaction of actualN. The desired text must quote every redacted
+// placeholder exactly once, in order, each inside a literal context that
+// still agrees with its source occurrence — reordered, relocated, dropped,
+// duplicated or context-rewritten markers refuse the plan. Substitution then
+// round-trips: the reconstructed payload's credential occurrences must be
+// precisely the injected spans.
 func restoreLeadDesiredText(actualN, desiredN, field string) (string, error) {
 	spans := leadMergedCredentialSpans(actualN)
-	redactedN := github.ApplyCredentialSpans(actualN, spans)
 	markerLen := len(leadRedactionPlaceholder)
-	type anchor struct {
-		pos   int // placeholder start inside redactedN
-		value string
-	}
-	anchors := make([]anchor, len(spans))
-	delta := 0
-	for i, span := range spans {
-		// Each earlier span became one marker, shifting every later span's
-		// placeholder position by markerLen minus the span's own length.
-		anchors[i] = anchor{pos: span.Start + delta, value: actualN[span.Start:span.End]}
-		delta += markerLen - (span.End - span.Start)
-	}
-	literalBefore := func(ai int) string {
-		prevEnd := 0
-		if ai > 0 {
-			prevEnd = anchors[ai-1].pos + markerLen
+
+	// Build the redacted baseline and its marker sequence in one walk, so
+	// injected and literal markers are classified exactly.
+	var redacted strings.Builder
+	var markers []leadRedactedMarker
+	cursor := 0
+	for _, span := range spans {
+		literal := actualN[cursor:span.Start]
+		literalStart := redacted.Len()
+		redacted.WriteString(literal)
+		for _, at := range leadMarkerOccurrences(literal, leadRedactionPlaceholder) {
+			markers = append(markers, leadRedactedMarker{
+				pos: literalStart + at, value: leadRedactionPlaceholder, injected: false,
+			})
 		}
-		return redactedN[prevEnd:anchors[ai].pos]
+		redacted.WriteString(leadRedactionPlaceholder)
+		markers = append(markers, leadRedactedMarker{
+			pos: redacted.Len() - markerLen, value: actualN[span.Start:span.End], injected: true,
+		})
+		cursor = span.End
 	}
-	literalAfter := func(ai int) string {
-		run := redactedN[anchors[ai].pos+markerLen:]
+	tail := actualN[cursor:]
+	redacted.WriteString(tail)
+	for _, at := range leadMarkerOccurrences(tail, leadRedactionPlaceholder) {
+		markers = append(markers, leadRedactedMarker{
+			pos: redacted.Len() - len(tail) + at, value: leadRedactionPlaceholder, injected: false,
+		})
+	}
+	redactedN := redacted.String()
+
+	desiredMarkers := leadMarkerOccurrences(desiredN, leadRedactionPlaceholder)
+	if len(desiredMarkers) != len(markers) {
+		return "", leadMetadataAmbiguousError(
+			"the desired text must quote every redacted example marker exactly once, in order")
+	}
+
+	// Adjacent literal runs of each redacted marker, clipped to the
+	// verification window.
+	beforeRun := func(k int) string {
+		start := 0
+		if k > 0 {
+			start = markers[k-1].pos + markerLen
+		}
+		run := redactedN[start:markers[k].pos]
+		if len(run) > leadAnchorWindowBytes {
+			run = run[len(run)-leadAnchorWindowBytes:]
+		}
+		return run
+	}
+	afterRun := func(k int) string {
+		run := redactedN[markers[k].pos+markerLen:]
+		if k+1 < len(markers) && markers[k+1].pos-markers[k].pos-markerLen < len(run) {
+			run = run[:markers[k+1].pos-markers[k].pos-markerLen]
+		}
 		if len(run) > leadAnchorWindowBytes {
 			run = run[:leadAnchorWindowBytes]
 		}
 		return run
 	}
-	agrees := func(ai int, before, after string) bool {
-		base := literalBefore(ai)
-		if len(before) <= len(base) {
-			if !strings.HasSuffix(base, before) {
-				return false
-			}
-		} else if !strings.HasSuffix(before, base) {
-			return false
-		}
-		base = literalAfter(ai)
-		if len(after) <= len(base) {
-			return strings.HasPrefix(base, after)
-		}
-		return strings.HasPrefix(after, base)
-	}
 
-	markers := leadMarkerOccurrences(desiredN, leadRedactionPlaceholder)
-	if len(markers) == 0 {
-		return "", leadMetadataAmbiguousError(
-			"the desired text drops every redacted example marker, so the unchanged source examples cannot be preserved")
-	}
-	values := make([]string, len(markers))
-	lastAnchor := -1
-	for mi := range markers {
-		before := leadLiteralWindowBefore(desiredN, markers, mi)
-		after := leadLiteralWindowAfter(desiredN, markers, mi)
-		value := ""
-		matched := false
-		for ai := lastAnchor + 1; ai < len(anchors); ai++ {
-			if !agrees(ai, before, after) {
+	// Each desired placeholder must sit in a context that still agrees with
+	// its positional source occurrence, and the context must be unique among
+	// the source markers unless the values coincide.
+	for k := range desiredMarkers {
+		before := leadLiteralWindowBefore(desiredN, desiredMarkers, k)
+		after := leadLiteralWindowAfter(desiredN, desiredMarkers, k)
+		if len(before) == 0 && len(beforeRun(k)) > 0 {
+			return "", leadMetadataAmbiguousError(
+				"a placeholder marker lost its preceding source context")
+		}
+		if len(after) == 0 && len(afterRun(k)) > 0 {
+			return "", leadMetadataAmbiguousError(
+				"a placeholder marker lost its following source context")
+		}
+		if len(before) == 0 && len(after) == 0 {
+			return "", leadMetadataAmbiguousError(
+				"a placeholder marker carries no verifiable source context")
+		}
+		if !leadContextAgrees(beforeRun(k), afterRun(k), before, after) {
+			return "", leadMetadataAmbiguousError(
+				"a placeholder marker no longer sits in its unchanged source context")
+		}
+		for j := range markers {
+			if j == k || markers[j].value == markers[k].value ||
+				!leadContextAgrees(beforeRun(j), afterRun(j), before, after) {
 				continue
 			}
-			if matched && value != anchors[ai].value {
-				return "", leadMetadataAmbiguousError(
-					"the placeholder anchors ambiguously to different credential values in the authoritative text")
-			}
-			if !matched {
-				value, matched = anchors[ai].value, true
-				lastAnchor = ai
-			}
-		}
-		if !matched {
 			return "", leadMetadataAmbiguousError(
-				"a placeholder marker could not be anchored to an unchanged redacted span of the authoritative text")
+				"a placeholder marker anchors ambiguously to different credential values in the authoritative text")
 		}
-		values[mi] = value
 	}
 
+	// Substitute positionally: injected markers receive their source span
+	// value, literal markers stay verbatim.
 	var b strings.Builder
-	cursor := 0
-	for mi, q := range markers {
-		b.WriteString(desiredN[cursor:q])
-		b.WriteString(values[mi])
-		cursor = q + markerLen
+	dCursor := 0
+	for k, q := range desiredMarkers {
+		b.WriteString(desiredN[dCursor:q])
+		if markers[k].injected {
+			b.WriteString(markers[k].value)
+		} else {
+			b.WriteString(leadRedactionPlaceholder)
+		}
+		dCursor = q + markerLen
 	}
-	b.WriteString(desiredN[cursor:])
-	return b.String(), nil
+	b.WriteString(desiredN[dCursor:])
+	payload := b.String()
+
+	// Round trip: the reconstructed payload's credential occurrences must
+	// still be precisely the injected source spans, so an edit that turned a
+	// placeholder into plaintext or minted a new credential-shaped value
+	// cannot slip through.
+	payloadN := leadDeliveryNormalize(payload)
+	payloadSpans := leadMergedCredentialSpans(payloadN)
+	if len(payloadSpans) != len(spans) {
+		return "", leadMetadataAmbiguousError(
+			"the reconstructed text does not preserve the authoritative credential occurrences")
+	}
+	for i, span := range spans {
+		if payloadN[payloadSpans[i].Start:payloadSpans[i].End] != actualN[span.Start:span.End] {
+			return "", leadMetadataAmbiguousError(
+				"the reconstructed text does not preserve the authoritative credential occurrences")
+		}
+	}
+	return payload, nil
+}
+
+// leadContextAgrees verifies one placeholder's position: the desired
+// half-windows must suffix- and prefix-agree with the adjacent literal runs
+// of its source occurrence, tolerating append or prepend elsewhere in a run
+// but never a rewrite of the verified window.
+func leadContextAgrees(baseBefore, baseAfter, before, after string) bool {
+	return suffixPrefixAgrees(before, baseBefore) && prefixSuffixAgrees(after, baseAfter)
+}
+
+// suffixPrefixAgrees reports whether the shorter of window and run is a
+// suffix of the longer, so text prepended elsewhere in the run still
+// anchors while a rewritten window does not.
+func suffixPrefixAgrees(window, run string) bool {
+	if len(window) <= len(run) {
+		return strings.HasSuffix(run, window)
+	}
+	return strings.HasSuffix(window, run)
+}
+
+// prefixSuffixAgrees is the forward-direction counterpart of
+// suffixPrefixAgrees for the literal run following a placeholder.
+func prefixSuffixAgrees(window, run string) bool {
+	if len(window) <= len(run) {
+		return strings.HasPrefix(run, window)
+	}
+	return strings.HasPrefix(window, run)
 }
 
 // leadMarkerOccurrences returns the start offsets of every non-overlapping

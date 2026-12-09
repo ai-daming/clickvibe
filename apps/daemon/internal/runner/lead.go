@@ -153,13 +153,16 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	defer clearLeadSnapshotProofs(task.ID)
 	var prompt, verificationDigest string
 	if issue != nil {
-		if validateReviewIssue(*issue, task, repo) == nil {
+		identityValid := validateReviewIssue(*issue, task, repo) == nil
+		if identityValid {
 			verificationDigest = issueReviewDigest(issue.Body)
 		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
 		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
 			prompt += metadataContext
-			prompt += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
+			if identityValid {
+				prompt += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
+			}
 		}
 		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
 		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,

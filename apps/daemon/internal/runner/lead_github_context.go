@@ -111,10 +111,15 @@ func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID strin
 		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), nil
 	}
 	digest := ""
+	proof := ""
+	// Only an identity-valid read is authoritative: its snapshot proof may
+	// be published and cited. An invalid read keeps the body display for
+	// context but publishes no proof, so no plan can bind this delivery to
+	// an unverified snapshot.
 	if validateReviewIssue(current, &task, repo) == nil {
 		digest = issueReviewDigest(current.Body)
+		proof = leadSnapshotProofContext(taskID, store.LeadEditIssueBody, repo.Repo, task.IssueNumber, current.Body)
 	}
-	proof := leadSnapshotProofContext(taskID, store.LeadEditIssueBody, repo.Repo, task.IssueNumber, current.Body)
 	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n" + proof + "\n", &digest
 }
 

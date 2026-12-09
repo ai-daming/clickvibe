@@ -577,3 +577,102 @@ func TestLeadMetadataCredentialExampleHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestLeadMetadataCredentialDriftBeforeClaimHandoff covers the failure path
+// of the credential-example regression end to end: the snapshot proof is
+// captured when the human reply round delivers the raw body, and the
+// credential value rotates before the done verdict is claimed and delivered.
+// The journaled plan must conflict with zero writes and a bounded, redacted
+// phase cause instead of silently adopting the rotated value.
+func TestLeadMetadataCredentialDriftBeforeClaimHandoff(t *testing.T) {
+	const rawBody = "## Goal\n\nCover the smoke check at http://user:secret@127.0.0.1:8080/health.\n"
+	const redactedBody = "## Goal\n\nCover the smoke check at http://[REDACTED]@127.0.0.1:8080/health.\n"
+	const authorizedNote = "\n\nThe smoke check command is authorized for local runs only."
+	const driftedBody = "## Goal\n\nCover the smoke check at http://user:rotated@127.0.0.1:8080/health.\n"
+	const prBody = "Document the smoke check notes"
+	const authorizeUpdate = "Please update the issue text and keep the existing example URL exactly as it is."
+
+	f := newStrictFixture(t, "manual")
+	host := &leadGitHubHandoffHost{strictPRHost: f.host, issueBody: rawBody}
+	f.engine.GitHub = host
+	f.engine.Guard = merge.New(host)
+	f.engine.Worktrees = &metadataHandoffWorktrees{WorktreeManager: f.engine.Worktrees}
+
+	var authorizationID int64
+	f.engine.Agent = fakeRole(func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+		switch req.Role.Backend {
+		case "codex":
+			f.leadCalls++
+			switch f.leadCalls {
+			case 1:
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("smoke notes\n"), 0600); err != nil {
+					return Result{}, err
+				}
+				return jsonLeadVerdict(map[string]any{"status": "done", "summary": "Integrated working candidate", "pr_body": prBody})
+			case 2:
+				proof := leadSnapshotProofFromPrompt(req.Prompt)
+				if proof == "" {
+					return Result{}, fmt.Errorf("Lead did not receive the Issue snapshot proof")
+				}
+				// The credential value rotates after this turn's context read
+				// captured the snapshot and before the verdict is claimed and
+				// delivered.
+				host.issueBody = driftedBody
+				return jsonLeadVerdict(map[string]any{
+					"status": "done", "summary": "Synchronize the smoke check notes", "pr_body": prBody,
+					"github_edits": map[string]any{
+						"attention_id": authorizationID,
+						"issue_body": map[string]any{"expected": redactedBody, "desired": redactedBody + authorizedNote,
+							"baseline": proof},
+					},
+				})
+			default:
+				return jsonLeadVerdict(map[string]any{"status": "answer", "summary": "Standing by after the metadata delivery outcome."})
+			}
+		case "claude":
+			f.reviews++
+			head := f.git(req.WorkDir, "rev-parse", "HEAD")
+			if f.reviews == 1 {
+				return jsonLeadVerdict(map[string]any{
+					"decision": "WAIT", "baseline": head, "summary": "Old acceptance rule",
+					"decisionBrief": "Synchronize the smoke check notes.",
+				})
+			}
+			return Result{}, fmt.Errorf("reviewer ran on a drifted delivery: body=%q writes=%d", host.issueBody, host.issueEdits)
+		}
+		return Result{}, fmt.Errorf("unexpected role or turn: %s", req.Role.Backend)
+	})
+
+	if task := f.dispatch(); task.State != store.NeedsInput {
+		t.Fatalf("first review did not pause: %s", task.State)
+	}
+	attention, err := f.db.OpenAttention(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizationID = attention.ID
+	f.hitl("reply", authorizeUpdate)
+	if task := f.dispatch(); host.issueEdits != 0 {
+		t.Fatalf("drifted credential edit must not write: state=%s cause=%q writes=%d", task.State, task.ReconcileReason, host.issueEdits)
+	}
+	// The journaled plan conflicted and returned to the Lead with a
+	// bounded, credential-free cause naming the false-authorization drift.
+	messages, err := f.db.ListActorMessages(f.ctx, f.taskID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictRouted := false
+	for _, message := range messages {
+		payload := string(message.Payload)
+		if message.Kind == "github_metadata_result" &&
+			strings.Contains(payload, "issue_body changed on GitHub since the recorded Lead authorization") {
+			conflictRouted = true
+		}
+		if message.Kind == "github_metadata_result" && strings.Contains(payload, "user:rotated") {
+			t.Fatalf("routed conflict leaked the drifted credential: %s", payload)
+		}
+	}
+	if !conflictRouted {
+		t.Fatalf("drift conflict was not routed to the Lead: %+v", messages)
+	}
+}

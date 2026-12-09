@@ -58,11 +58,14 @@ type LeadGitHubEditRow struct {
 	PRNumber            int
 	IssueNumber         int
 	State               string // "pending", "done" or "superseded"
-	// ResolvedDesired durably records the exact reconstructed write payload
-	// bound immediately before the single write, so an uncertain-write
-	// recovery proves that exact content even after the write replaced the
-	// baseline. Empty on rows that were never bound to a write.
-	ResolvedDesired string
+	// ResolvedTargetDigest durably records the digest of the exact
+	// reconstructed write payload bound immediately before the single
+	// write: the read-back proves the landed write by digest comparison
+	// alone, and an explicit recovery reconstructs the payload from the
+	// proven baseline and compares digests before writing. No cleartext
+	// copy of restored credential-like spans is persisted. Empty on rows
+	// that were never bound to a write.
+	ResolvedTargetDigest string
 }
 
 // PutLeadGitHubEdits journals the accepted plan inside the caller's
@@ -128,7 +131,7 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 			// within the same authorization. A delivered edit needs a
 			// newer authorization before the field can be edited again.
 			if _, err := tx.Exec(`UPDATE lead_github_edits SET attention_id=?,expected=?,desired=?,candidate='',
-				pr_number=?,issue_number=?,authorization_turn_id=?,repo=?,baseline_proof=?,resolved_desired='',state='pending',updated_at=? WHERE task_id=? AND field=?`,
+				pr_number=?,issue_number=?,authorization_turn_id=?,repo=?,baseline_proof=?,resolved_target_digest='',state='pending',updated_at=? WHERE task_id=? AND field=?`,
 				plan.AttentionID, edit.Expected, edit.Desired,
 				plan.PRNumber, plan.IssueNumber, plan.AuthorizationTurnID, plan.Repo, edit.BaselineProof, now, plan.TaskID, edit.Field); err != nil {
 				return err
@@ -152,7 +155,7 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 // LeadGitHubEdits returns the task's journaled metadata edits, oldest id
 // first. A task without a journal returns an empty slice, not an error.
 func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
-	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state,authorization_turn_id,repo,baseline_proof,resolved_desired
+	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state,authorization_turn_id,repo,baseline_proof,resolved_target_digest
 		FROM lead_github_edits WHERE task_id=? ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
@@ -163,7 +166,7 @@ func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
 		var row LeadGitHubEditRow
 		if err := rows.Scan(&row.Field, &row.Expected, &row.Desired, &row.AttentionID,
 			&row.Candidate, &row.PRNumber, &row.IssueNumber, &row.State, &row.AuthorizationTurnID, &row.Repo,
-			&row.BaselineProof, &row.ResolvedDesired); err != nil {
+			&row.BaselineProof, &row.ResolvedTargetDigest); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -201,14 +204,16 @@ func (tx *Tx) BindLeadGitHubEditCandidate(taskID, field, candidate string) error
 	return nil
 }
 
-// ResolveLeadGitHubEditDesired durably records the exact reconstructed write
-// payload for a pending edit immediately before its single write, so an
-// uncertain-write recovery proves that exact content even after the write
-// replaced the baseline. The row must still be pending; the resolution
-// never touches the authorization or completion state.
-func (tx *Tx) ResolveLeadGitHubEditDesired(taskID, field, resolved string) error {
-	result, err := tx.Exec(`UPDATE lead_github_edits SET resolved_desired=?, updated_at=?
-		WHERE task_id=? AND field=? AND state='pending'`, resolved, ns(time.Now().UTC()), taskID, field)
+// ResolveLeadGitHubEditTarget durably records the digest of the exact
+// reconstructed write payload for a pending edit immediately before its
+// single write: the read-back proves the landed write by digest comparison,
+// and an uncertain-write recovery reconstructs the payload from the proven
+// baseline and compares digests before writing. No cleartext copy of the
+// payload is persisted. The row must still be pending; the resolution never
+// touches the authorization or completion state.
+func (tx *Tx) ResolveLeadGitHubEditTarget(taskID, field, digest string) error {
+	result, err := tx.Exec(`UPDATE lead_github_edits SET resolved_target_digest=?, updated_at=?
+		WHERE task_id=? AND field=? AND state='pending'`, digest, ns(time.Now().UTC()), taskID, field)
 	if err != nil {
 		return err
 	}

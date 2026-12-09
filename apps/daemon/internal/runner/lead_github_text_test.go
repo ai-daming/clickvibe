@@ -75,9 +75,14 @@ func metadataResolveFixture() (actualN string, redactedN string) {
 }
 
 func metadataBodyRow(expected, desired, proof, resolved string) store.LeadGitHubEditRow {
-	return store.LeadGitHubEditRow{LeadGitHubEdit: store.LeadGitHubEdit{
+	row := store.LeadGitHubEditRow{LeadGitHubEdit: store.LeadGitHubEdit{
 		Field: store.LeadEditIssueBody, Expected: expected, Desired: desired, BaselineProof: proof,
-	}, ResolvedDesired: resolved}
+	}}
+	if resolved != "" {
+		row.Candidate = "bound-candidate"
+		row.ResolvedTargetDigest = leadResolvedTargetDigest(leadDeliveryNormalize(resolved))
+	}
+	return row
 }
 
 func TestResolveLeadDeliveryTextExactAndLegacyContract(t *testing.T) {
@@ -158,12 +163,56 @@ func TestRestoreLeadDesiredTextRefusesUnanchorableMarkers(t *testing.T) {
 	if _, err := restoreLeadDesiredText(actualN, adjacent, field); !errorsIsAmbiguous(err) {
 		t.Fatalf("adjacent rewrite inside the anchor window: err=%v", err)
 	}
+	// A duplicated example line quotes the marker twice for one source span.
+	duplicated := redactedN + "\n" + redactedN
+	if _, err := restoreLeadDesiredText(actualN, duplicated, field); !errorsIsAmbiguous(err) {
+		t.Fatalf("duplicated example marker: err=%v", err)
+	}
+}
+
+func TestRestoreLeadDesiredTextRejectsPartialExampleDrop(t *testing.T) {
+	actualN := "First http://one:s1@h1 and then http://two:s2@h2 end."
+	spans := leadMergedCredentialSpans(actualN)
+	if len(spans) != 2 {
+		t.Fatalf("fixture spans: %v", spans)
+	}
+	const field = store.LeadEditIssueBody
+	// Keeping only the second example (dropping one of two) loses the
+	// one-to-one preservation the unseen values require.
+	partial := "First dropped and then http://[REDACTED]@h2 end."
+	if _, err := restoreLeadDesiredText(actualN, partial, field); !errorsIsAmbiguous(err) {
+		t.Fatalf("partial example drop: err=%v", err)
+	}
+	// Quoting both in order restores both.
+	full := "First http://[REDACTED]@h1 and then http://[REDACTED]@h2 end."
+	payload, err := restoreLeadDesiredText(actualN, full, field)
+	if err != nil || payload != actualN {
+		t.Fatalf("both examples: payload=%q err=%v", payload, err)
+	}
+}
+
+func TestRestoreLeadDesiredTextKeepsLiteralMarkers(t *testing.T) {
+	actualN := "Note [REDACTED] is a literal placeholder, see http://user:s1@h1 end."
+	spans := leadMergedCredentialSpans(actualN)
+	if len(spans) != 1 {
+		t.Fatalf("fixture spans: %v", spans)
+	}
+	redactedN := leadRedactedText(actualN)
+	desired := redactedN + " Updated."
+	payload, err := restoreLeadDesiredText(actualN, desired, store.LeadEditIssueBody)
+	if err != nil {
+		t.Fatalf("literal marker restoration: %v", err)
+	}
+	want := actualN + " Updated."
+	if payload != want {
+		t.Fatalf("literal marker payload = %q, want %q", payload, want)
+	}
 }
 
 func TestRestoreLeadDesiredTextRejectsAmbiguousCollisions(t *testing.T) {
-	base := "Use alpha at http://one:s1@h1 and beta at http://two:s2@h1 — the former and the latter."
-	// Identical neighborhoods but different values: an anchor between the
-	// two spans is ambiguous when both windows agree.
+	// Identical neighborhoods but different values: the same desired
+	// windows also agree with the other occurrence, so the assignment is
+	// ambiguous and the plan is refused.
 	ambiguousActual := "x http://one:s1@h1 x http://two:s2@h1 x"
 	ambiguousDesired := "x http://[REDACTED]@h1 x http://[REDACTED]@h1 x"
 	// The first marker anchors uniquely (its preceding run "x " also starts
@@ -175,7 +224,6 @@ func TestRestoreLeadDesiredTextRejectsAmbiguousCollisions(t *testing.T) {
 	if _, err := restoreLeadDesiredText(ambiguousActual, ambiguousDesired, store.LeadEditIssueBody); !errorsIsAmbiguous(err) {
 		t.Fatalf("identical neighborhoods with different values must refuse: %v", err)
 	}
-	_ = base
 }
 
 func TestRestoreLeadDesiredTextAnchorsAdjacentMarkers(t *testing.T) {
@@ -194,33 +242,45 @@ func TestResolveLeadDeliveryTextResolvedPayloadRecovery(t *testing.T) {
 	proof := leadBaselineProof(repoName, 5, store.LeadEditIssueBody, actualN)
 	resolved := actualN + "\n\nRecorded."
 
-	// A landed uncertain write: the remote text IS the resolved payload.
+	// A landed uncertain write: the remote text IS the resolved payload of
+	// a bound row, proven by digest comparison alone.
 	payload, err := resolveLeadDeliveryText(resolved, metadataBodyRow(redactedN, redactedN, proof, resolved), repoName, task)
 	if err != nil || leadDeliveryNormalize(payload) != leadDeliveryNormalize(resolved) {
 		t.Fatalf("landed recovery: payload=%q err=%v", payload, err)
 	}
 	// An unlanded uncertain write under an intact baseline replays the
-	// exact resolved payload without re-restoration.
-	payload, err = resolveLeadDeliveryText(actualN, metadataBodyRow(redactedN, redactedN, proof, resolved), repoName, task)
+	// payload reconstructed from the proven baseline, digest-verified
+	// against the record.
+	payload, err = resolveLeadDeliveryText(actualN, metadataBodyRow(redactedN, redactedN+"\n\nRecorded.", proof, resolved), repoName, task)
 	if err != nil || payload != resolved {
 		t.Fatalf("unlanded recovery: payload=%q err=%v", payload, err)
 	}
 	// A baseline that moved after the resolution stays a conflict.
-	_, err = resolveLeadDeliveryText("moved on", metadataBodyRow(redactedN, redactedN, proof, resolved), repoName, task)
+	_, err = resolveLeadDeliveryText("moved on", metadataBodyRow(redactedN, redactedN+"\n\nRecorded.", proof, resolved), repoName, task)
 	if err == nil || !strings.Contains(err.Error(), "changed on GitHub") || errorsIsAmbiguous(err) {
 		t.Fatalf("resolved payload against a moved baseline: err=%v", err)
 	}
 }
 
-func TestLeadPayloadIntroducesCredentials(t *testing.T) {
+func TestLeadPayloadReusesCredentials(t *testing.T) {
 	actualN, _ := metadataResolveFixture()
-	if leadPayloadIntroducesCredentials(actualN, actualN+"\nmore prose") {
-		t.Fatal("unchanged source credentials are not new material")
+	if leadPayloadReusesCredentials(actualN, actualN+"\nmore prose") {
+		t.Fatal("unchanged source credentials are not reuse")
 	}
-	if !leadPayloadIntroducesCredentials(actualN, actualN+"\nproxy = http://user:fresh-pass@127.0.0.1:8080") {
+	// A newly minted credential value is flagged even though its password
+	// word appears in the source prose.
+	if !leadPayloadReusesCredentials(actualN, actualN+"\nproxy = http://alice:fresh-pass@127.0.0.1:8080") {
 		t.Fatal("a newly introduced credential value must be flagged")
 	}
-	if leadPayloadIntroducesCredentials(actualN, "no credentials here at all") {
+	if !leadPayloadReusesCredentials(actualN, actualN+"\nsame userinfo at a new host http://user:secret@10.0.0.1:9") {
+		t.Fatal("copying an existing credential occurrence to a new destination must be flagged")
+	}
+	// Removal and relocation keep the per-value occurrence counts.
+	removed := strings.Replace(actualN, "\n", "\n\n", 1)
+	if leadPayloadReusesCredentials(actualN, removed) {
+		t.Fatal("removal or relocation is not reuse")
+	}
+	if leadPayloadReusesCredentials(actualN, "no credentials here at all") {
 		t.Fatal("plain prose must not be flagged")
 	}
 }
@@ -259,14 +319,14 @@ func TestCorroborateLeadSnapshotBaselines(t *testing.T) {
 	if err != nil || baselines != nil {
 		t.Fatalf("uncited plan: %v %v", baselines, err)
 	}
-	// After a restart the registry is empty: a cited proof from an earlier
-	// process is carried into the durable decision and re-verified against
-	// the authoritative read at delivery.
+	// After a restart the registry is empty: nothing on record can
+	// corroborate a citation from an earlier process, so the plan fails
+	// closed with a usable re-propose path.
 	clearLeadSnapshotProofs(taskID)
-	baselines, err = corroborateLeadSnapshotBaselines(taskID, &leadGitHubEdits{
+	_, err = corroborateLeadSnapshotBaselines(taskID, &leadGitHubEdits{
 		IssueBody: &githubTextEdit{Baseline: proof},
 	})
-	if err != nil || baselines[store.LeadEditIssueBody] != proof {
-		t.Fatalf("carried citation after restart: %v %v", baselines, err)
+	if err == nil || !strings.Contains(err.Error(), "no issue_body snapshot proof was delivered in this session") {
+		t.Fatalf("uncorroborated citation after restart: %v", err)
 	}
 }

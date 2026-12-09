@@ -1586,7 +1586,7 @@ func TestLeadEditColumnMigrationPreservesLegacyRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := raw.db.Exec(`ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
-		ALTER TABLE lead_github_edits DROP COLUMN resolved_desired;
+		ALTER TABLE lead_github_edits DROP COLUMN resolved_target_digest;
 		PRAGMA user_version=25;`); err != nil {
 		_ = raw.Close()
 		t.Fatal(err)
@@ -1610,7 +1610,7 @@ func TestLeadEditColumnMigrationPreservesLegacyRows(t *testing.T) {
 		}
 		row := rows[0]
 		if row.Field != LeadEditIssueBody || row.Expected != "old body" || row.Desired != "new body" ||
-			row.State != "pending" || row.BaselineProof != "" || row.ResolvedDesired != "" {
+			row.State != "pending" || row.BaselineProof != "" || row.ResolvedTargetDigest != "" {
 			t.Fatalf("migrated legacy row = %+v", row)
 		}
 		// The legacy row keeps its exact-match contract: re-persisting the

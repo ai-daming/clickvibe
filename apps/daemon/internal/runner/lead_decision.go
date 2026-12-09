@@ -175,11 +175,13 @@ func (c *TaskController) rejectLeadDecision(rt *controllerActor, event SessionEv
 }
 
 // corroborateLeadSnapshotBaselines validates each cited baseline proof
-// against the latest proof this process delivered for the field. A daemon
-// restart clears that memory: a proof cited from an earlier process is
-// carried into the durable decision and re-verified at delivery, where the
-// identity-checked authoritative read must reproduce it exactly. An uncited
-// plan keeps the exact-match contract and needs no proof.
+// against the latest proof this process's eligible context reads delivered
+// for the field — that in-process set is the only authoritative context for
+// a citation. A daemon restart clears it: a proof cited from an earlier
+// process cannot be corroborated by anything on record and fails closed,
+// with a usable re-propose path (the next turn whose context read delivers
+// the current GitHub text re-publishes a fresh proof). An uncited plan
+// keeps the exact-match contract and needs no proof.
 func corroborateLeadSnapshotBaselines(taskID string, edits *leadGitHubEdits) (map[string]string, error) {
 	baselines := make(map[string]string)
 	cite := func(field string, edit *githubTextEdit) error {
@@ -189,7 +191,12 @@ func corroborateLeadSnapshotBaselines(taskID string, edits *leadGitHubEdits) (ma
 		if !isLeadBaselineProof(edit.Baseline) {
 			return fmt.Errorf("%w: the %s edit cites a malformed snapshot proof", errInvalidLeadGitHubEdits, field)
 		}
-		if latest := latestLeadSnapshotProof(taskID, field); latest != "" && latest != edit.Baseline {
+		latest := latestLeadSnapshotProof(taskID, field)
+		if latest == "" {
+			return fmt.Errorf("%w: no %s snapshot proof was delivered in this session; propose the edit again on a turn whose context read delivers the current GitHub text, or submit the exact current text uncited",
+				errInvalidLeadGitHubEdits, field)
+		}
+		if latest != edit.Baseline {
 			return fmt.Errorf("%w: the %s edit cites a stale snapshot proof; cite the proof delivered with the current GitHub text",
 				errInvalidLeadGitHubEdits, field)
 		}

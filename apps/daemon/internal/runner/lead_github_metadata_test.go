@@ -33,20 +33,25 @@ type metadataHost struct {
 
 	issueBodyEdits     int
 	issueReads         int
+	issueReadFailureAt int
 	titleReads         int
 	titleReadFailureAt int
 	titleAttempts      int
 	afterIssueWrite    func()
 	titleEdits         int
+	loseIssue          bool // response lost: write applied, transport error
 	loseTitle          bool // response lost: write applied, transport error
 	titleBlocked       bool // permanent failure: write not applied
 }
 
 func (h *metadataHost) GetIssue(_ context.Context, r config.Repo, key string) (discovery.Issue, error) {
 	h.issueReads++
+	if h.issueReadFailureAt > 0 && h.issueReads >= h.issueReadFailureAt {
+		return discovery.Issue{}, errors.New("read timeout")
+	}
 	issue := h.issue
 	issue.Repo = r.Repo
-	if key != strconv.Itoa(issue.Number) {
+	if key != strconv.Itoa(issue.Number) && !strings.HasSuffix(key, "#"+strconv.Itoa(issue.Number)) {
 		return discovery.Issue{}, errors.New("metadata issue read targeted another issue")
 	}
 	if issue.State == "" {
@@ -73,6 +78,10 @@ func (h *metadataHost) UpdateIssueBody(_ context.Context, _ config.Repo, number 
 	}
 	h.issue.Body = body
 	h.issueBodyEdits++
+	if h.loseIssue {
+		h.loseIssue = false
+		return errors.New("post https://api.github.com: http 502")
+	}
 	if h.afterIssueWrite != nil {
 		h.afterIssueWrite()
 	}

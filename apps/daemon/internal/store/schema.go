@@ -1024,14 +1024,16 @@ func migrateV25(tx *Tx) error {
 // and its source identity) captured from the same identity-checked snapshot
 // the Lead context delivered; rows journaled before the column existed keep
 // the empty default and stay on the exact-match delivery contract.
-// resolved_desired durably records the exact reconstructed write payload at
-// bind time, so an uncertain-write recovery proves that exact content even
-// after the write replaced the baseline. Both defaults are backward
-// compatible: legacy rows keep their exact legacy delivery behavior.
+// resolved_target_digest durably records the digest of the exact
+// reconstructed write payload at bind time, so the read-back proves the
+// landed write and an uncertain-write recovery compares digests before
+// writing — no cleartext copy of restored credential-like spans is
+// persisted. Both defaults are backward compatible: legacy rows keep their
+// exact legacy delivery behavior.
 func migrateV26(tx *Tx) error {
 	for _, column := range []struct{ name, definition string }{
 		{"baseline_proof", "TEXT NOT NULL DEFAULT ''"},
-		{"resolved_desired", "TEXT NOT NULL DEFAULT ''"},
+		{"resolved_target_digest", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var exists bool
 		if err := tx.QueryRow(`SELECT EXISTS(
