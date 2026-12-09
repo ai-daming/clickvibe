@@ -73,6 +73,96 @@ func TestExecutionHeartbeatPatchRedactsPathsAfterColons(t *testing.T) {
 	}
 }
 
+func TestExecutionHeartbeatPatchRedactsPathQuoteAndSchemeVariants(t *testing.T) {
+	const publicURL = "https://console.example.test:8443/tasks/label:/public"
+	const tail = "尾部截断哨兵"
+	for _, tc := range []struct {
+		name, action, want string
+		canaries           []string
+	}{
+		{"double-quoted Windows path",
+			`读取配置："C:\Program Files\Private App\canary-win.exe" 完成`,
+			`读取配置："[REDACTED]" 完成`, []string{"Private App", "canary-win.exe"}},
+		{"local file URI and localhost authority",
+			"检查 file:///srv/private-file-posix/canary-uri.bin 及 FILE://localhost/C:/Users/private-host/canary-host.ini 完成",
+			"检查 [REDACTED] 及 [REDACTED] 完成", []string{"private-file-posix", "canary-uri.bin", "private-host", "canary-host.ini"}},
+		{"quoted web URL followed by prose and private path",
+			"参见“" + publicURL + "”读取配置：/home/private-cn/canary-quote.xml 完成",
+			"参见“" + publicURL + "”读取配置：[REDACTED] 完成", []string{"private-cn", "canary-quote.xml"}},
+		{"path immediately after a closing quote",
+			"参见「" + publicURL + "」/home/private-joined/canary-join.xml 完成",
+			"参见「" + publicURL + "」[REDACTED] 完成", []string{"private-joined", "canary-join.xml"}},
+		{"quoted POSIX and UNC",
+			`同步 '/srv/private dir/canary-posix.pem' 及 UNC：『\\fixture-nas\private share\canary-unc.xml』及 ./docs/notes.md`,
+			"同步 '[REDACTED]' 及 UNC：『[REDACTED]』及 ./docs/notes.md",
+			[]string{"private dir", "canary-posix.pem", "fixture-nas", "private share", "canary-unc.xml"}},
+		{"remote file authority and malformed web URL",
+			"检查 FiLe://fixture-host/share/canary-remote.txt 及 https://C:/private-web/canary-malformed.txt 完成",
+			"检查 [REDACTED] 及 [REDACTED] 完成", []string{"fixture-host", "canary-remote.txt", "private-web", "canary-malformed.txt"}},
+		{"path in legacy credential assignment",
+			"检查 token: “/var/private dir/canary-key.txt” 完成",
+			"检查 token: [REDACTED] 完成", []string{"private dir", "canary-key.txt"}},
+		{"already projected activity",
+			"参见“" + publicURL + "”读取配置：[REDACTED] 完成",
+			"参见“" + publicURL + "”读取配置：[REDACTED] 完成", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+
+			const activityLimit = 120
+			padding := strings.Repeat("续", 200)
+			action := tc.action + " " + padding + tail
+			wantClipped := tc.want + " " + strings.Repeat("续", activityLimit-len([]rune(tc.want+" "))) + "…"
+			wantWire, err := json.Marshal("🛠️ Worker · " + wantClipped)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(store.OutboundPayload{
+				ExecutionTaskID: "t1",
+				ReplyTo:         "om_root1",
+				IntakeCard: &store.IntakeCard{
+					Anchor: execCardAnchor, Phase: "reviewing", CardOnly: true, Heartbeat: true,
+					ActiveRuns: []store.ExecutionRun{
+						{Role: "worker", RunID: 1, Activity: action},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			heartbeat := execCardAnchor + "/update/30"
+			if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: heartbeat, Bot: testBotName, ChatID: testChatID,
+				RootMessageID: "om_root1", Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+
+			status, receipt, marker := execCardRowState(t, ctx, h, heartbeat)
+			if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage || fx.patches.Load() != 1 ||
+				fx.cardReplies.Load() != 0 || fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("heartbeat %q/%q/%q with PATCHes=%d card replies=%d text replies=%d GETs=%d",
+					status, receipt, marker, fx.patches.Load(), fx.cardReplies.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+			card := fx.lastPatchContent()
+			for _, private := range append(tc.canaries, tail) {
+				if strings.Contains(card, private) {
+					t.Errorf("PATCH exposed fixture value %q", private)
+				}
+			}
+			if !strings.Contains(card, string(wantWire)) {
+				t.Errorf("PATCH missing bounded activity %q: %s", wantClipped, card)
+			}
+			if size := feishu.CardWireBytes(card); size > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+				t.Errorf("PATCH exceeds wire budget: %d bytes", size)
+			}
+		})
+	}
+}
+
 func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
 	for _, tc := range []struct {
 		name, cause, status string

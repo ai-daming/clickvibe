@@ -239,28 +239,6 @@ func SanitizeSummary(line string, max int) string {
 	return truncateRunes(flat, max)
 }
 
-// A Unix path starts with one slash and may contain further slashes.
-const executionPathPattern = `(?:/[^/\s"'\x60<>()（），；。！？、][^\s"'\x60<>()（），；。！？、]*|(?:[A-Za-z]:[\\/]|\\\\)[^\s"'\x60<>()（），；。！？、]+)`
-
-var executionAbsolutePath = regexp.MustCompile(`(^|[\s"'\x60=（(·，,；;])` + executionPathPattern)
-var executionColonPathOrURL = regexp.MustCompile(`(?i:\b[a-z][a-z0-9+.-]*://)[^\s"'\x60<>()（），；。！？、]+|[:：]` + executionPathPattern)
-
-// RedactExecutionPaths keeps private absolute filesystem paths out of
-// execution projections and historical card snapshots.
-func RedactExecutionPaths(text string) string {
-	text = executionAbsolutePath.ReplaceAllString(text, "${1}[REDACTED]")
-	// The colon alone is also a path boundary in prose. Consume URLs whole
-	// during this pass so a colon within a URL does not start a path match.
-	return executionColonPathOrURL.ReplaceAllStringFunc(text, func(match string) string {
-		separator, width := utf8.DecodeRuneInString(match)
-		if separator != ':' && separator != '：' {
-			return match
-		}
-		pathEnd := len(strings.TrimRight(match, ".,;!?"))
-		return match[:width] + "[REDACTED]" + match[pathEnd:]
-	})
-}
-
 // executionSummary folds a run result summary into one bounded redacted
 // line for both the worker row activity and the timeline.
 func executionSummary(summary string) string {

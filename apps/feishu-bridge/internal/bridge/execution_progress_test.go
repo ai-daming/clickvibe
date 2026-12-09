@@ -776,6 +776,64 @@ func TestRedactExecutionPathsKeepsColonsReadableAndURLsIntact(t *testing.T) {
 	}
 }
 
+func TestExecutionPathBoundariesInSSEProjection(t *testing.T) {
+	const marker = "private-canary"
+	const publicURL = "https://example.test:8443/docs/label:/public"
+	const boundedPrefix = "读取配置：「[REDACTED]」 完成 "
+	cases := []struct{ name, action, want string }{
+		{"quoted Windows", `读取配置："C:\Program Files\private-canary.txt" 完成`, `读取配置："[REDACTED]" 完成`},
+		{"file URI", "读取配置：file:///var/private-canary.txt 完成", "读取配置：[REDACTED] 完成"},
+		{"quoted web URL", "参见“" + publicURL + "”读取配置：/var/private-canary.txt 完成",
+			"参见“" + publicURL + "”读取配置：[REDACTED] 完成"},
+		{"quoted POSIX", "读取「/var/local entries/private-canary.txt」及 ./docs/notes.md",
+			"读取「[REDACTED]」及 ./docs/notes.md"},
+		{"quoted UNC", `读取 ‘\\server\fixture share\private-canary.txt’ 完成`, "读取 ‘[REDACTED]’ 完成"},
+		{"quoted file authority", "读取『FiLe://localhost/C:/Program Files/private-canary.txt』完成",
+			"读取『[REDACTED]』完成"},
+		{"remote file authority", "读取 FILE://fixture-host/shared/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"ASCII quote followed by path", `参见 "` + publicURL + `"/var/private-canary.txt 及 "相对路径"`,
+			`参见 "` + publicURL + `"[REDACTED] 及 "相对路径"`},
+		{"balanced parentheses", "参见 (HTTPS://[::1]:8443/wiki/File_(format))/var/private-canary.txt 完成",
+			"参见 (HTTPS://[::1]:8443/wiki/File_(format))[REDACTED] 完成"},
+		{"web URL followed by CJK punctuation", "参见 " + publicURL + "。/var/private-canary.txt 完成",
+			"参见 " + publicURL + "。[REDACTED] 完成"},
+		{"web URL adjacent to prose", "参见" + publicURL + "，以及 文档/说明.md",
+			"参见" + publicURL + "，以及 文档/说明.md"},
+		{"missing web authority", "读取 https:///var/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"drive in web authority", "读取 https://C:/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"backslash in web token", `读取 https://example.test\private-canary.txt 完成`, "读取 [REDACTED] 完成"},
+		{"clipped closing quote", "读取 “/var/local entries/private-canary.txt", "读取 “[REDACTED]"},
+		{"redaction before clipping",
+			"读取配置：「/var/" + strings.Repeat("内", 180) + " private-canary.txt」 完成 " + strings.Repeat("续", 180) + "末尾",
+			boundedPrefix + strings.Repeat("续", 160-len([]rune(boundedPrefix))) + "…"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t)
+			ref := taskRef{taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+			node := &nodeState{taskIndex: map[string]taskRef{"t1": ref}, progress: map[string]*progressWindow{}}
+			sendRunFrame(t, svc, node, "1", "run.progress", daemonclient.Progress{
+				TaskID: "t1", Role: "worker", ActorID: "w-1", RunID: 8, Attempt: 1,
+				Type: "tool_error", Action: tc.action, TS: time.Now(),
+			})
+			item, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+			if replies := countKeys(t, st, "progress:"); replies != 0 {
+				t.Fatalf("SSE projection queued %d standalone replies", replies)
+			}
+			if strings.Contains(string(item.Payload), marker) {
+				t.Fatal("stored SSE projection contains a synthetic private suffix")
+			}
+			group := findExecutionGroup(payload.IntakeCard, "worker", "w-1", 8)
+			if group == nil || len(group.Events) != 1 || group.Events[0].Text != tc.want {
+				t.Fatalf("stored activity = %+v, want %q", group, tc.want)
+			}
+			if got := RedactExecutionPaths(group.Events[0].Text); got != tc.want {
+				t.Errorf("redacting projected activity again = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExecutionFailureRedactsShortBearer(t *testing.T) {
 	svc, st := newTestService(t)
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}

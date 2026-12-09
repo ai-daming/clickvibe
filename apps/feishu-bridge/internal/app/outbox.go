@@ -818,7 +818,17 @@ var privateExecutionPayload = regexp.MustCompile(`(?is)(^|[·：]\s*|\n)(?:bash\
 
 // Legacy snapshots can contain raw command bodies, including multiline instructions.
 func safeExecutionCardText(text string) string {
-	return bridge.RedactExecutionPaths(privateExecutionPayload.ReplaceAllString(bridge.RedactCredentials(text), "${1}[REDACTED]"))
+	const hiddenPayload = "${1}[REDACTED]"
+	// Match command prefixes before a path can hide the executable name.
+	text = privateExecutionPayload.ReplaceAllString(text, hiddenPayload)
+	// Mask complete paths while their quotes are still intact. A credential
+	// rule can consume the opening quote of a path in a legacy key value.
+	text = bridge.RedactExecutionPaths(text)
+	safe := bridge.RedactCredentials(text)
+	if safe == text {
+		return safe
+	}
+	return bridge.RedactExecutionPaths(privateExecutionPayload.ReplaceAllString(safe, hiddenPayload))
 }
 
 func formatExecutionCardStep(step store.ExecutionStep, text string) string {
