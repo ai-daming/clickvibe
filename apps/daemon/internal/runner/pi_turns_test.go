@@ -72,6 +72,22 @@ func TestPiTurnsAcrossDetachedWorkerControllers(t *testing.T) {
 		t.Fatalf("cancelled worker acquired a slot later: %d prompts", got)
 	}
 
+	turns, err := db.ActorTurns(ctx, task.ID, queued.WorkerID)
+	if err != nil || len(turns) != 1 || turns[0].Status != store.TurnAborted || !strings.Contains(turns[0].Summary, "aborted") {
+		t.Fatalf("cancelled queued turn: %+v (%v)", turns, err)
+	}
+	if _, err := b.Abort(ctx, next.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Send(ctx, queued.WorkerID, "fresh command after cancellation", false); err != nil {
+		t.Fatal(err)
+	}
+	waitPiWireCount(t, queued.WorktreePath, "prompt", 1)
+	wire, err := os.ReadFile(filepath.Join(queued.WorktreePath, "mock-agent.log"))
+	if err != nil || !strings.Contains(string(wire), "fresh command after cancellation") || strings.Contains(string(wire), "queued assignment") {
+		t.Fatalf("fresh dispatch replayed cancelled assignment or omitted new input: %s (%v)", wire, err)
+	}
+
 	handoff := spawnPiWorker(t, b, "handoff")
 	waitPiWorkerAction(t, b, handoff.WorkerID, errPiAdmission.Error())
 	if err := (&Engine{Detached: ds}).QuiesceActors(ctx); err != nil {

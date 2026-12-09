@@ -61,6 +61,10 @@ func (p *PiTurns) wake() {
 var errPiAdmission = errors.New("waiting for daemon Pi turn slot")
 
 type piAdmissionKey struct{}
+type piAdmittedAtKey struct{}
+
+// piQueuedKey carries an optional hook to record when a Worker must wait.
+type piQueuedKey struct{}
 
 func (d *stdioDriver) piTurns() *PiTurns {
 	if d.config.Role.Backend != "pi" {
@@ -72,7 +76,7 @@ func (d *stdioDriver) piTurns() *PiTurns {
 func (d *stdioDriver) acquirePiTurn(ctx context.Context) (func(), error) {
 	p := d.piTurns()
 	if p == nil {
-		return nil, nil
+		return nil, issueWorkerPrompt(ctx)
 	}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -80,9 +84,16 @@ func (d *stdioDriver) acquirePiTurn(ctx context.Context) (func(), error) {
 	if admission != nil {
 		stop := context.AfterFunc(admission, cancel)
 		defer stop()
-		if admission.Err() != nil {
-			cancel()
+	}
+	canceled := func() error {
+		// The cancellation callback may not have run when a slot opens.
+		if admission != nil && admission.Err() != nil {
+			return fmt.Errorf("%w: %w", errPiAdmission, admission.Err())
 		}
+		if err := waitCtx.Err(); err != nil {
+			return fmt.Errorf("%w: %w", errPiAdmission, err)
+		}
+		return nil
 	}
 	d.mu.Lock()
 	d.cancelAdmission = cancel
@@ -95,17 +106,13 @@ func (d *stdioDriver) acquirePiTurn(ctx context.Context) (func(), error) {
 	var announced bool
 	for {
 		p.mu.Lock()
-		// Check cancellation even when a slot and cancellation arrived together.
-		if err := waitCtx.Err(); err != nil {
+		if err := canceled(); err != nil {
 			p.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w", errPiAdmission, err)
-		}
-		if admission != nil && admission.Err() != nil {
-			p.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w", errPiAdmission, admission.Err())
+			return nil, err
 		}
 		if !p.paused && p.active < p.limit {
 			p.active++
+			admittedAt := time.Now()
 			p.mu.Unlock()
 			select {
 			case <-d.stop:
@@ -115,14 +122,38 @@ func (d *stdioDriver) acquirePiTurn(ctx context.Context) (func(), error) {
 				p.release()
 				return nil, errSessionClosed
 			default:
-				return p.release, nil
 			}
+			if err := canceled(); err != nil {
+				p.release()
+				return nil, err
+			}
+			// Keep cancellation armed through the synchronous mailbox issue.
+			// A successful issue owns this slot and permits the RPC to proceed
+			// under its separate request context.
+			issueCtx := context.WithValue(waitCtx, piAdmittedAtKey{}, admittedAt)
+			if err := issueWorkerPrompt(issueCtx); err != nil {
+				p.release()
+				if cancelErr := canceled(); cancelErr != nil {
+					return nil, cancelErr
+				}
+				return nil, err
+			}
+			return p.release, nil
 		}
 		changed := p.changed
 		p.mu.Unlock()
 		if !announced {
+			queuedAt := time.Now()
+			if onQueued, _ := ctx.Value(piQueuedKey{}).(func(context.Context, time.Time) error); onQueued != nil {
+				if err := onQueued(waitCtx, queuedAt); err != nil {
+					if cancelErr := canceled(); cancelErr != nil {
+						return nil, cancelErr
+					}
+					return nil, err
+				}
+			}
 			d.emitLocal(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
-				TS: time.Now(), Type: "waiting", Action: errPiAdmission.Error(),
+				TS: queuedAt, Type: "waiting", Action: errPiAdmission.Error(),
 			}})
 			announced = true
 		}
@@ -132,7 +163,7 @@ func (d *stdioDriver) acquirePiTurn(ctx context.Context) (func(), error) {
 		case <-d.done:
 			return nil, errSessionClosed
 		case <-waitCtx.Done():
-			return nil, fmt.Errorf("%w: %w", errPiAdmission, waitCtx.Err())
+			return nil, canceled()
 		case <-changed:
 		}
 	}
