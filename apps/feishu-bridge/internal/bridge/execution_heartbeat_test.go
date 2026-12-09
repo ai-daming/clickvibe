@@ -1,7 +1,9 @@
 package bridge
 
 import (
+	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,5 +342,116 @@ func TestExecutionHeartbeatRecoversMissingActorStartsAfterResync(t *testing.T) {
 	}
 	if countKeys(t, db, anchor) != baseCount+3 || countKeys(t, db, "progress:") != 0 {
 		t.Fatalf("unexpected snapshots after reviewer completion: %v", pendingKeys(t, db))
+	}
+}
+
+func TestExecutionHeartbeatCarriesUsageWithoutCountingMetadataAsActivity(t *testing.T) {
+	svc, db := newTestService(t)
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	ref := taskRef{
+		taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "verbose",
+	}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref}, progress: map[string]*progressWindow{}}
+	started := clock.Now()
+	run := daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1, StartedAt: started,
+	}
+	sendRunFrame(t, svc, node, "10", "run.started", run)
+	activity := daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1,
+		Type: "bash", Action: "bash go test ./...", TS: started.Add(time.Second), ElapsedMS: 1000,
+	}
+	sendRunFrame(t, svc, node, "11", "run.progress", activity)
+	run.Model = `resolved-model "/private/runner data/model"`
+	sendRunFrame(t, svc, node, "12", "run.model_resolved", run)
+	metadata := activity
+	metadata.Type, metadata.Action = "turn", ""
+	metadata.TS, metadata.ElapsedMS, metadata.TokensIn = started.Add(time.Minute), 60000, 1200
+	sendRunFrame(t, svc, node, "13", "run.progress", metadata)
+	run.ActorID, run.Model = "wrong-actor", "wrong-model"
+	sendRunFrame(t, svc, node, "14", "run.model_resolved", run)
+
+	checkpoint, err := db.LatestExecutionUsageCheckpoint(t.Context(), executionUsageKey(ref))
+	if err != nil || !strings.HasSuffix(checkpoint.Key, "/13") {
+		t.Fatalf("usage checkpoint before heartbeat = %q, %v", checkpoint.Key, err)
+	}
+	anchor := executionCardKey(testIssue)
+	clock.Advance(44 * time.Second)
+	if err := svc.flushProgressWindows(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+	if n := countKeys(t, db, anchor); n != 1 {
+		t.Fatalf("metadata bypassed the pending heartbeat: %d snapshots", n)
+	}
+	clock.Advance(time.Second)
+	if err := svc.flushProgressWindows(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+	_, snapshot := latestExecutionCard(t, db, anchor)
+	card := snapshot.IntakeCard
+	if !card.Heartbeat || card.LastExecutionEvent != 11 || len(card.ActiveRuns) != 1 ||
+		!card.ActiveRuns[0].LastObservedAt.Equal(activity.TS) ||
+		ExecutionUsageSuffix(card, "worker", "worker-a", 8) != `（resolved-model "[REDACTED]"，入 1.2K）` {
+		t.Fatalf("metadata changed activity or disappeared from its heartbeat: %+v", card)
+	}
+	if n := countKeys(t, db, "progress:"); n != 0 {
+		t.Fatalf("metadata or heartbeat produced %d standalone summaries", n)
+	}
+}
+
+func TestExecutionHeartbeatReconnectCoalescesTimedActivity(t *testing.T) {
+	route := testRoute("verbose")
+	svc, db := newTestService(t, route)
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	task := testTask(stateRunning)
+	binding := seedBinding(t, db, testIssue, testRequester, stateRunning)
+	if err := db.UpdateBindingTask(t.Context(), testIssue, testNode, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	ref := svc.executionTaskRef(route, binding, &task)
+	warm := &nodeState{taskIndex: map[string]taskRef{task.ID: ref}}
+	started := clock.Now()
+	sendRunFrame(t, svc, warm, "10", "run.started", daemonclient.RunLifecycle{
+		TaskID: task.ID, Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1, StartedAt: started, Model: "m",
+	})
+	anchor := executionCardKey(testIssue)
+	if err := db.CompleteOutbox(t.Context(), anchor, "om_card"); err != nil {
+		t.Fatal(err)
+	}
+	client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+		Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("heartbeat made an unexpected daemon request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}),
+	})
+	svc.Owners[testRepo] = client
+	cold := &nodeState{client: client}
+	activity := daemonclient.Progress{
+		TaskID: task.ID, Role: "worker", RunID: 8, ActorID: "worker-a", Attempt: 1,
+		Type: "bash", Action: "bash go test ./...", TS: started.Add(time.Second), ElapsedMS: 1000,
+	}
+	sendRunFrame(t, svc, cold, "11", "run.progress", activity)
+	activity.TS, activity.ElapsedMS, activity.TokensIn = started.Add(2*time.Second), 2000, 1400
+	sendRunFrame(t, svc, cold, "12", "run.progress", activity)
+	clock.Advance(44 * time.Second)
+	if err := svc.flushProgressWindows(t.Context(), cold); err != nil {
+		t.Fatal(err)
+	}
+	if n := countKeys(t, db, anchor); n != 0 {
+		t.Fatalf("reconnect queued %d card updates before the cadence boundary", n)
+	}
+	clock.Advance(time.Second)
+	if err := svc.flushProgressWindows(t.Context(), cold); err != nil {
+		t.Fatal(err)
+	}
+	_, snapshot := latestExecutionCard(t, db, anchor)
+	card := snapshot.IntakeCard
+	if !card.Heartbeat || card.LastExecutionEvent != 12 || len(card.ActiveRuns) != 1 ||
+		!card.ActiveRuns[0].LastObservedAt.Equal(activity.TS) ||
+		ExecutionUsageSuffix(card, "worker", "worker-a", 8) != "（m，入 1.4K）" ||
+		len(cold.taskIndex) != 0 || countKeys(t, db, "progress:") != 0 {
+		t.Fatalf("unexpected reconnected heartbeat projection: %+v", card)
 	}
 }

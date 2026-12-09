@@ -48,7 +48,6 @@ type OutboundPayload struct {
 	Reaction          string            `json:"reaction,omitempty"`
 	ReplyTo           string            `json:"reply_to,omitempty"`
 	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
-	ExecutionTaskID   string            `json:"execution_task_id,omitempty"`
 	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
 	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
 	// IntakeCreateSkipped records local suppression before any card POST attempt.
@@ -64,7 +63,32 @@ type OutboundPayload struct {
 	// the same method. The JSON key stays fixed for journaled rows and
 	// archived repros.
 	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
+	// ExecutionTaskID carries the daemon task id a progress-card update row
+	// belongs to, so usage checkpoints can validate their binding without
+	// decoding the card body. Optional: legacy rows omit it.
+	ExecutionTaskID string `json:"execution_task_id,omitempty"`
+	// ArchivedExecutionCard is the card snapshot archived by the durable
+	// text-fallback conversion: the row becomes ordinary text while the
+	// hydrated history (the app-provided fallback snapshot, else the
+	// original execution card) survives for later inspection. It is inert —
+	// card dispatch keys off IntakeCard and the patch marker, and the
+	// conversion removes both.
+	ArchivedExecutionCard *IntakeCard `json:"archived_execution_card,omitempty"`
 }
+
+// CardPatchFallback is the optional durable fallback carried into a
+// progress-card patch conversion. Text is the exact rendered fallback text
+// (final text plus sanitized sections) the ordinary send delivers now and
+// on every retry; History is the hydrated card snapshot to archive — nil
+// keeps the payload's original IntakeCard for execution anchors.
+type CardPatchFallback struct {
+	Text    string
+	History *IntakeCard
+}
+
+// archivedExecutionCardMarker is the OutboundPayload JSON key of
+// ArchivedExecutionCard; keep it in sync with the struct tag.
+const archivedExecutionCardMarker = "archived_execution_card"
 
 // LeadReplyTarget pins the original task binding for send-time validation.
 type LeadReplyTarget struct {
@@ -197,6 +221,11 @@ type IntakeCard struct {
 	ActiveRuns []ExecutionRun `json:"active_runs,omitempty"`
 	// RetiredRunID bounds missing-start recovery after old run evidence is dropped.
 	RetiredRunID int64 `json:"retired_run_id,omitempty"`
+	// LastUsageEvent orders usage checkpoints independently of real activity.
+	LastUsageEvent int64 `json:"last_usage_event,omitempty"`
+	// RunUsage carries the durable per-run token accounting of issue #395:
+	// one record per exact daemon run id, independent of the display windows.
+	RunUsage map[int64]RunUsage `json:"run_usage,omitempty"`
 }
 
 // ExecutionRunLimit bounds the active projection and its rendered summary.
@@ -308,6 +337,21 @@ type ExecutionWorker struct {
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
+// RunUsage records model and counter evidence for an exact run. Each counter
+// can become authoritative independently when a terminal snapshot carries it.
+type RunUsage struct {
+	Role        string `json:"role,omitempty"`
+	ActorID     string `json:"actor_id,omitempty"`
+	Model       string `json:"model,omitempty"`
+	ModelKey    string `json:"model_key,omitempty"`
+	ModelSource uint8  `json:"model_source,omitempty"`
+	TokensIn    *int64 `json:"tokens_in,omitempty"`
+	TokensOut   *int64 `json:"tokens_out,omitempty"`
+	TerminalIn  bool   `json:"terminal_in,omitempty"`
+	TerminalOut bool   `json:"terminal_out,omitempty"`
+	Finished    bool   `json:"finished,omitempty"`
+}
+
 const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +
 	"first_attempt_at,status,created_at"
 
@@ -386,7 +430,9 @@ func (s *Store) EnqueueExecutionHeartbeat(ctx context.Context, firstAnchor strin
 		}
 		old, card := previous.IntakeCard, next.IntakeCard
 		if old == nil || old.Finished || old.WaitingForInput || card.Anchor != old.Anchor ||
-			(old.Phase != "" && old.Phase != card.Phase) || card.LastExecutionEvent <= old.LastExecutionEvent ||
+			(old.Phase != "" && old.Phase != card.Phase) ||
+			card.LastExecutionEvent < old.LastExecutionEvent || card.LastUsageEvent < old.LastUsageEvent ||
+			(card.LastExecutionEvent == old.LastExecutionEvent && card.LastUsageEvent == old.LastUsageEvent) ||
 			card.Finished || card.WaitingForInput || !card.CardOnly || !card.Heartbeat || next.Text != "" ||
 			next.ExecutionTaskID == "" || previous.ExecutionTaskID != "" && previous.ExecutionTaskID != next.ExecutionTaskID {
 			return nil
@@ -426,7 +472,25 @@ func executionTaskStillBound(tx *Tx, item Outbox, taskID string) (bool, error) {
 	if errors.Is(err, ErrNotFound) {
 		return true, nil // legacy anchors can predate the task link
 	}
-	return err == nil && (binding.TaskID == "" || binding.TaskID == taskID), err
+	if err != nil {
+		return false, err
+	}
+	return (binding.TaskID == "" || binding.TaskID == taskID) &&
+		(binding.Bot == "" || item.Bot == "" || binding.Bot == item.Bot) &&
+		(binding.ChatID == "" || item.ChatID == "" || binding.ChatID == item.ChatID) &&
+		(binding.ThreadID == "" || item.ThreadID == "" || binding.ThreadID == item.ThreadID) &&
+		(binding.RootMessageID == "" || item.RootMessageID == "" || binding.RootMessageID == item.RootMessageID), nil
+}
+
+// LatestExecutionUsageCheckpoint finds the newest usage checkpoint row
+// (issue #395) in the caller's dedicated namespace: the latest inserted
+// key from baseKey+"/" through baseKey+"0" — the same bounded key ordering
+// the execution card progress uses. A namespace without checkpoints is
+// ErrNotFound.
+func (s *Store) LatestExecutionUsageCheckpoint(ctx context.Context, baseKey string) (Outbox, error) {
+	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
+		"WHERE key >= ? AND key < ? ORDER BY id DESC LIMIT 1",
+		baseKey+"/", baseKey+"0"))
 }
 
 // effectiveOutboxScopeTx resolves a row's effective recipient and binding
@@ -621,6 +685,39 @@ func (s *Store) EnqueueOutbox(ctx context.Context, item Outbox) (bool, error) {
 	return enqueued, err
 }
 
+// EnqueueExecutionUsageCheckpoint durably records one usage checkpoint
+// (issue #395) in the caller's dedicated key namespace. The row inserts
+// through the shared stable-key dedupe and is marked sent in the same
+// transaction, so the checkpoint never becomes an eligible Feishu send and
+// never re-delivers: it is durable fold state for the execution card, not
+// an outbox notification. Re-enqueueing the same key returns false and
+// leaves the committed row untouched.
+func (s *Store) EnqueueExecutionUsageCheckpoint(ctx context.Context, item Outbox) (bool, error) {
+	inserted := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		ok, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil || !ok {
+			inserted = ok
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, item.Key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return fmt.Errorf("%w: usage checkpoint %s vanished concurrently", ErrConflict, item.Key)
+		}
+		inserted = true
+		return nil
+	})
+	return inserted, err
+}
+
 // EnqueueMessageReceipt acknowledges an admitted human message. The key is
 // independent of intake or task state, so both routing paths deduplicate.
 func (s *Store) EnqueueMessageReceipt(ctx context.Context, bot, chatID, messageID string) error {
@@ -757,23 +854,20 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 // payload's top-level JSON object. Nested values stay json.RawMessage, so
 // unknown keys and number literals from older producers survive byte-exact.
 func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
-	return stampPayloadMarkerValue(payload, executionCardPatchMarker, marker)
+	return setPayloadField(payload, executionCardPatchMarker, marker)
 }
 
-func stampPayloadMarkerValue(payload []byte, key, marker string) ([]byte, error) {
-	return stampPayloadField(payload, key, marker)
-}
-
-func stampPayloadField(payload []byte, key string, value any) ([]byte, error) {
+// setPayloadField keeps the other top-level JSON values byte-exact.
+func setPayloadField(payload []byte, key string, value any) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, err
 	}
-	quoted, err := json.Marshal(value)
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	fields[key] = quoted
+	fields[key] = encoded
 	return json.Marshal(fields)
 }
 
@@ -811,20 +905,29 @@ func removePayloadKeys(payload []byte, keys ...string) ([]byte, error) {
 // other key byte-exact: nested values stay json.RawMessage, so unknown keys
 // and number literals from older producers survive.
 func replacePayloadText(payload []byte, text string) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return nil, err
-	}
-	quoted, err := json.Marshal(text)
-	if err != nil {
-		return nil, err
-	}
-	fields[textMarker] = quoted
-	return json.Marshal(fields)
+	return setPayloadField(payload, textMarker, text)
 }
 
 const intakeCardKeyPrefix = "notice:intake:"
 const intakeCardClosurePhase = "intake:close"
+
+// mergedExecutionCardPhase is the terminal daemon state whose execution
+// card renders the compact merged layout. It is the only CardOnly snapshot
+// the definite-rejection text fallback may convert (issue #395).
+const mergedExecutionCardPhase = "merged"
+
+// MergedExecutionCardFallback checks the stored payload shape for the
+// definite-rejection fallback. Hydrated history can enrich the rendering
+// after eligibility has been established.
+func (p OutboundPayload) MergedExecutionCardFallback() bool {
+	card := p.IntakeCard
+	if card == nil || p.Text == "" || p.ExecutionTaskID == "" || len(card.RunUsage) == 0 {
+		return false
+	}
+	return card.Finished && card.CardOnly && !card.WaitingForInput &&
+		card.Phase == mergedExecutionCardPhase &&
+		strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
+}
 
 // The dedicated recovery key permits one closure opportunity per anchor.
 const (
@@ -1150,10 +1253,12 @@ func decodeCardPatchUpdate(item Outbox, key string) (OutboundPayload, error) {
 // target re-verifies read-only false; a mismatched target or any missing,
 // undecodable, non-card or non-pending row errors out. Status and receipts
 // stay untouched; callers must not touch Feishu before this commit. An
-// optional non-empty fallback text replaces the payload text inside the
-// same conversion transaction, so the exact rendered fallback (final text
-// plus sanitized sections) is what a later ordinary send delivers.
-func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string, fallbackText ...string) (bool, error) {
+// optional fallback replaces the payload text with CardPatchFallback.Text
+// inside the same conversion transaction, so the exact rendered fallback
+// (final text plus sanitized sections) is what a later ordinary send
+// delivers; its History snapshot, or the original IntakeCard of an
+// execution anchor, is archived on the converted text row.
+func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string, fallback ...CardPatchFallback) (bool, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return false, errors.New("execution card patch requires the target feishu message id")
 	}
@@ -1220,7 +1325,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 					// re-enter this PATCH/claim path. A failed conversion
 					// aborts the transaction and surfaces as a storage
 					// failure — never the sentinel.
-					if err := convertCardPatchToTextTx(tx, item, fallbackText...); err != nil {
+					if err := convertCardPatchToTextTx(tx, item, p, fallback...); err != nil {
 						return err
 					}
 				}
@@ -1244,7 +1349,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 					return err
 				}
 				// Round up so millisecond storage cannot shorten the interval.
-				payload, err = stampPayloadField(payload, "execution_heartbeat_dispatch_ms", ms(now.Add(time.Millisecond-time.Nanosecond)))
+				payload, err = setPayloadField(payload, "execution_heartbeat_dispatch_ms", ms(now.Add(time.Millisecond-time.Nanosecond)))
 				if err != nil {
 					return err
 				}
@@ -1291,11 +1396,28 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 
 // convertCardPatchToTextTx leaves the row key and text delivery data intact
 // so subsequent polls use the existing UUID reconciliation. An optional
-// non-empty text replaces the payload text byte-exactly first.
-func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
+// fallback replaces the payload text byte-exactly first and archives its
+// hydrated History snapshot — or, without one, the original IntakeCard of
+// an execution anchor — under archived_execution_card. The archive is
+// display-only history: the conversion still removes intake_card and the
+// journaled patch marker, so archival can never re-activate card dispatch.
+func convertCardPatchToTextTx(tx *Tx, item Outbox, p OutboundPayload, fallback ...CardPatchFallback) error {
 	payload := item.Payload
-	if len(text) > 0 && strings.TrimSpace(text[0]) != "" {
-		encoded, err := replacePayloadText(payload, text[0])
+	if len(fallback) > 0 && strings.TrimSpace(fallback[0].Text) != "" {
+		encoded, err := replacePayloadText(payload, fallback[0].Text)
+		if err != nil {
+			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
+		}
+		payload = encoded
+	}
+	var archive *IntakeCard
+	if len(fallback) > 0 && fallback[0].History != nil {
+		archive = fallback[0].History
+	} else if p.IntakeCard != nil && strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) {
+		archive = p.IntakeCard
+	}
+	if archive != nil {
+		encoded, err := setPayloadField(payload, archivedExecutionCardMarker, archive)
 		if err != nil {
 			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
 		}
@@ -1307,9 +1429,8 @@ func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
 	}
 	// The text fallback keeps the batch's local finalization evidence even
 	// after the card snapshot and its rejected or superseded claim are removed.
-	var p OutboundPayload
-	if json.Unmarshal(item.Payload, &p) == nil && p.IntakeCard != nil && recognizedIntakeAnchor(p.IntakeCard.Anchor) {
-		encoded, err = stampPayloadMarkerValue(encoded, "intake_final_anchor", p.IntakeCard.Anchor)
+	if p.IntakeCard != nil && recognizedIntakeAnchor(p.IntakeCard.Anchor) {
+		encoded, err = setPayloadField(encoded, "intake_final_anchor", p.IntakeCard.Anchor)
 		if err != nil {
 			return err
 		}
@@ -1565,22 +1686,16 @@ func (o Outbox) CanStagePreflightRecovery() bool {
 // verifies the row is a progress-card update (decodeCardPatchUpdate shapes)
 // that is still pending, whose durable ExecutionCardPatchMessageID equals
 // messageID exactly (the same target BeginExecutionCardPatch journaled),
-// and whose card is finished, not CardOnly and carries nonempty text — the
-// app's exact fallback precondition — then removes ONLY the intake_card and
-// execution_card_patch_message_id keys from the payload. An optional
-// non-empty fallback text replaces the payload text in that same
-// transaction: the app passes the exact rendered fallback (final text plus
-// sanitized sections) so the send now and on every retry delivers that
-// identical text. Text, routing, reaction and unknown fields otherwise
-// survive byte-exact and the row key (the Feishu client UUID) is untouched,
-// so the next poll delivers an ordinary retryable text send with the
-// existing outbox semantics: no second card PATCH can be attempted and the
-// durable final text cannot be lost. Status transitions and receipts are
-// never touched. A missing row is ErrNotFound; any other row — unfinished,
-// CardOnly, text-less, unclaimed, different-target, non-update,
-// anchor-keyed, already parked or sent — is ErrConflict and is left
-// untouched.
-func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallbackText ...string) error {
+// and whose payload is a finished text-bearing card or an eligible
+// merged CardOnly execution reply. For that merged reply the caller must
+// supply the rendered text and matching card history.
+//
+// Conversion removes the card and dispatch marker. Supplied text replaces
+// the original result, and the execution history is archived for display.
+// The row retains its routing, idempotency key, status, receipt and other
+// payload fields. Missing rows return ErrNotFound. Ineligible rows return
+// ErrConflict without changing the payload.
+func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallback ...CardPatchFallback) error {
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("card patch text fallback requires the claimed feishu message id")
 	}
@@ -1604,9 +1719,15 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 			return fmt.Errorf("%w: card patch text fallback %s claimed for %s, not %s",
 				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
 		case !card.Finished || card.CardOnly || p.Text == "":
-			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			if item.Root || !p.MergedExecutionCardFallback() {
+				return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			}
+			if len(fallback) == 0 || strings.TrimSpace(fallback[0].Text) == "" ||
+				fallback[0].History == nil || fallback[0].History.Anchor != card.Anchor {
+				return fmt.Errorf("%w: card patch text fallback %s refused: merged card-only row requires rendered text and archived history", ErrConflict, key)
+			}
 		}
-		return convertCardPatchToTextTx(tx, item, fallbackText...)
+		return convertCardPatchToTextTx(tx, item, p, fallback...)
 	})
 }
 

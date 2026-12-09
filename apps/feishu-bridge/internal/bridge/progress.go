@@ -18,6 +18,7 @@ import (
 // periodic ≥45s summary counting unique runs and elapsed time. firstEventID
 // gives the flush a stable outbox key so crash replays cannot double-send.
 type progressWindow struct {
+	taskID       string
 	issueKey     string
 	repo         string
 	issueNumber  int
@@ -33,20 +34,35 @@ type progressWindow struct {
 	maxElapsedMS int64
 }
 
+// matches reports whether ref still describes the task and delivery scope
+// this window was opened for; a scope change must not fold into old frames.
+func (w *progressWindow) matches(ref taskRef) bool {
+	return w.taskID == ref.taskID &&
+		w.bot == ref.bot &&
+		w.chatID == ref.chatID &&
+		w.threadID == ref.threadID &&
+		w.rootMessage == ref.rootMessage
+}
+
 // recordProgress folds one run.progress frame into the per-task window.
 // Only verbose routes with tasks currently running/reviewing aggregate;
 // everything else is ignored without touching the store.
-func (s *Service) recordProgress(st *nodeState, eventID string, progress *daemonclient.Progress) {
-	ref, ok := st.taskIndex[progress.TaskID]
-	if !ok || ref.mode != config.NotifyVerbose {
+func (s *Service) recordProgress(st *nodeState, eventID string, progress *daemonclient.Progress, ref taskRef) {
+	if ref.mode != config.NotifyVerbose {
 		return
 	}
 	if ref.state != stateRunning && ref.state != stateReviewing {
 		return
 	}
 	window := st.progress[ref.issueKey]
+	if window != nil && !window.matches(ref) {
+		// The binding moved to a different task or delivery scope: start a
+		// fresh window instead of folding frames across the boundary.
+		window = nil
+	}
 	if window == nil {
 		window = &progressWindow{
+			taskID:       ref.taskID,
 			issueKey:     ref.issueKey,
 			repo:         ref.repo,
 			issueNumber:  ref.issueNumber,
@@ -60,6 +76,8 @@ func (s *Service) recordProgress(st *nodeState, eventID string, progress *daemon
 			runs:         make(map[int64]struct{}),
 		}
 		st.progress[ref.issueKey] = window
+	} else if ref.title != "" {
+		window.title = ref.title
 	}
 	if progress.Role == "worker" && progress.RunID != 0 {
 		// Count only worker-role execution units by unique run id.
@@ -90,12 +108,16 @@ func (s *Service) flushProgressWindows(ctx context.Context, st *nodeState) error
 		if now.Sub(window.since) < defaultProgressAfter {
 			continue
 		}
+		title := oneLine(window.title, 120)
+		if title == "" {
+			title = window.issueKey
+		}
 		units := strconv.Itoa(len(window.runs))
 		if window.moreRuns {
 			units = "至少 " + units
 		}
 		body := fmt.Sprintf("⏳ 《%s》：本轮已有 %s 个执行单元投入运行，累计约 %d 秒。",
-			oneLine(window.title, 120), units, window.maxElapsedMS/1000)
+			title, units, window.maxElapsedMS/1000)
 		link := "https://github.com/" + window.repo + "/issues/" + strconv.Itoa(window.issueNumber)
 		payload := composeOutbound(body, link, nil)
 		encoded, err := encodePayload(payload)
@@ -170,9 +192,9 @@ func activityTitle(role, label string, turn int) string {
 	return executionRole(role, 0, "")
 }
 
-func (s *Service) recordExecutionCheckpoint(ctx context.Context, st *nodeState, ref taskRef, eventID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, run *store.ExecutionRun) (bool, error) {
+func (s *Service) recordExecutionCheckpoint(ctx context.Context, st *nodeState, ref taskRef, eventID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, run *store.ExecutionRun, usage executionUsageDelta) (bool, error) {
 	window := st.execution[ref.taskID]
-	enqueued, err := s.enqueueExecutionSnapshot(ctx, ref, eventID, line, "", at, worker, detail, notice, nil, nil, run, window)
+	enqueued, err := s.enqueueExecutionLine(ctx, ref, eventID, line, "", at, worker, detail, notice, nil, nil, usage, run, window)
 	if enqueued {
 		delete(st.execution, ref.taskID)
 		delete(st.progress, ref.issueKey)
@@ -194,6 +216,11 @@ func (s *Service) executionProgressWindow(ctx context.Context, st *nodeState, re
 		if err := json.Unmarshal(latest.Payload, &window.snapshot); err != nil {
 			return nil, err
 		}
+		if card := window.snapshot.IntakeCard; card != nil && window.snapshot.ExecutionTaskID == ref.taskID {
+			if err := s.restoreExecutionUsage(ctx, executionUsageKey(ref), ref.taskID, latest.ID, card); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if st.execution == nil {
 		st.execution = make(map[string]*executionWindow)
@@ -202,7 +229,7 @@ func (s *Service) executionProgressWindow(ctx context.Context, st *nodeState, re
 	return window, nil
 }
 
-func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, ref taskRef, eventID string, progress daemonclient.Progress, activity string) error {
+func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, ref taskRef, eventID string, progress daemonclient.Progress, activity string, usage executionUsageDelta) error {
 	if ref.issueKey == "" || ref.taskID != "" && ref.taskID != progress.TaskID {
 		return nil
 	}
@@ -246,20 +273,33 @@ func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, re
 			if role != "" && progress.RunID != 0 {
 				run = &update
 			}
-			_, err := s.recordExecutionCheckpoint(ctx, st, ref, eventID, line, progress.TS, worker, detail, store.ExecutionNotice{}, run)
+			_, err := s.recordExecutionCheckpoint(ctx, st, ref, eventID, line, progress.TS, worker, detail, store.ExecutionNotice{}, run, usage)
 			return err
 		}
 		if window.baseID == 0 && progress.TS.IsZero() {
-			s.recordProgress(st, eventID, &progress)
+			s.recordProgress(st, eventID, &progress, ref)
 		}
-		return nil
+		return s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
 	}
 	delete(st.progress, ref.issueKey)
 	if !window.matches(ref) || id <= max(card.LastExecutionEvent, st.snapshotCursor) || role == "" || progress.RunID <= 0 {
 		return nil
 	}
+	if !executionUsageMatchesRun(card, usage) {
+		return nil
+	}
+	if err := s.foldExecutionWindowUsage(ctx, window, ref, eventID, id, usage); err != nil {
+		return err
+	}
+	known := card.RunUsage[progress.RunID]
+	if conflictingRunIdentity(known, usage.RunUsage) {
+		return nil
+	}
 	if worker != nil && reconcileExecutionOutcome(card, *worker, *detail) {
 		card.LastExecutionEvent, window.dirty = id, true
+		return nil
+	}
+	if known.Finished {
 		return nil
 	}
 	recovered := false
@@ -273,8 +313,14 @@ func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, re
 			return nil
 		}
 	}
-	if !foldExecutionRun(card, update, !recovered) {
-		return nil
+	observed := foldExecutionRun(card, update, !recovered)
+	if !observed {
+		// Untimed legacy commentary can fill grouped history without
+		// creating an observation timestamp or extending run liveness.
+		if !progress.TS.IsZero() || activity == "" || worker == nil ||
+			matchExecutionWorker(card.Workers, *worker).sameRun.RunID != update.RunID {
+			return nil
+		}
 	}
 	if activity != "" {
 		// Keep the thinking marker in history without replacing a usable
@@ -285,7 +331,9 @@ func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, re
 				worker.Activity, worker.UpdatedAt = old, match.sameRun.UpdatedAt
 			}
 		}
-		applyExecutionLine(card, line, progress.TS, worker, detail, store.ExecutionNotice{})
+		if !applyExecutionLine(card, line, progress.TS, worker, detail, store.ExecutionNotice{}) && !observed {
+			return nil
+		}
 	} else if recovered && worker != nil {
 		updateExecutionWorker(card, *worker)
 	}
@@ -420,7 +468,9 @@ func (window *executionWindow) matches(ref taskRef) bool {
 		executionActive(ref.state) && ref.mode != config.NotifyQuiet &&
 		(window.snapshot.ExecutionTaskID == "" || window.snapshot.ExecutionTaskID == ref.taskID) &&
 		(card.Phase == "" || card.Phase == ref.state) && window.ref.state == ref.state &&
-		window.ref.rootMessage == ref.rootMessage && (window.snapshot.ReplyTo == "" || window.snapshot.ReplyTo == ref.rootMessage)
+		window.ref.issueKey == ref.issueKey && window.ref.bot == ref.bot && window.ref.chatID == ref.chatID &&
+		window.ref.threadID == ref.threadID && window.ref.rootMessage == ref.rootMessage &&
+		(window.snapshot.ReplyTo == "" || window.snapshot.ReplyTo == ref.rootMessage)
 }
 
 func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now time.Time) error {
@@ -429,7 +479,10 @@ func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now 
 		if !window.dirty || now.Sub(window.since) < store.ExecutionHeartbeatInterval {
 			continue
 		}
-		ref := st.taskIndex[taskID]
+		ref, indexed := st.taskIndex[taskID]
+		if !indexed && window.ref.localProgress {
+			ref = window.ref
+		}
 		if ref.taskID == "" {
 			ref.taskID = taskID
 		}
@@ -447,7 +500,7 @@ func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now 
 		encoded, err := json.Marshal(window.snapshot)
 		if err == nil {
 			item := store.Outbox{
-				Key: fmt.Sprintf("%s/update/%d", card.Anchor, card.LastExecutionEvent), IssueKey: ref.issueKey,
+				Key: fmt.Sprintf("%s/update/%d", card.Anchor, max(card.LastExecutionEvent, card.LastUsageEvent)), IssueKey: ref.issueKey,
 				Bot: ref.bot, ChatID: ref.chatID, RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
 			}
 			var nextID int

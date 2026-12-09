@@ -1421,3 +1421,85 @@ func TestExecutionWorkerSendPrivacyStaysHidden(t *testing.T) {
 		t.Fatalf("read-side sanitize leaked the payload: %q", got)
 	}
 }
+
+func TestExecutionUsageReconnectDraftReceiptProof(t *testing.T) {
+	const root, thread, receipt = "om_bound", "omt_bound", "om_card"
+	type locators struct{ root, thread, reply string }
+	explicit := locators{root, thread, root}
+	for _, tc := range []struct {
+		name                      string
+		anchor, latest            locators
+		anchorReceipt, receipt    string
+		patchTarget, latestStatus string
+		attemptedAnchor, want     bool
+	}{
+		{name: "pending pre-root update", anchorReceipt: receipt, latestStatus: store.OutboxPending, want: true},
+		{name: "receipted pre-root update", anchorReceipt: receipt, receipt: receipt, patchTarget: receipt, want: true},
+		{name: "explicit update with blank anchor locators", latest: explicit, anchorReceipt: receipt, receipt: receipt, patchTarget: receipt, want: true},
+		{name: "contradictory latest root behind matching reply", latest: locators{"om_other", thread, root}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory latest thread", latest: locators{root, "omt_other", root}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory latest reply", latest: locators{root, thread, "om_other"}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor root behind matching reply", anchor: locators{"om_other", "", root}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor thread", anchor: locators{"", "omt_other", ""}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor reply", anchor: locators{"", "", "om_other"}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "uncertain anchor create", attemptedAnchor: true, latestStatus: store.OutboxPending},
+		{name: "sent-empty anchor", latestStatus: store.OutboxPending},
+		{name: "whitespace anchor receipt", anchorReceipt: " ", latestStatus: store.OutboxPending},
+		{name: "sent-empty latest update", anchorReceipt: receipt},
+		{name: "mismatched receipts", anchorReceipt: receipt, receipt: "om_other", patchTarget: "om_other"},
+		{name: "receipt disagrees with dispatch target", anchorReceipt: receipt, receipt: receipt, patchTarget: "om_other"},
+		{name: "pending journaled PATCH", anchorReceipt: receipt, patchTarget: receipt, latestStatus: store.OutboxPending},
+		{name: "parked journaled PATCH", anchorReceipt: receipt, patchTarget: receipt, latestStatus: store.OutboxParked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := testRoute("compact")
+			svc, db := newTestService(t, route)
+			ref := taskRef{
+				taskID: "t1", issueKey: testIssue, bot: route.Bot, chatID: route.ChatID,
+				rootMessage: root, threadID: thread, lastNotifiedState: stateReviewing,
+			}
+			anchorKey := executionCardKey(ref.issueKey)
+			row := func(key string, loc locators) store.Outbox {
+				return store.Outbox{
+					Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
+					RootMessageID: loc.root, ThreadID: loc.thread,
+				}
+			}
+			snapshot := func(phase string, loc locators) executionSnapshot {
+				return executionSnapshot{OutboundPayload: store.OutboundPayload{
+					ExecutionTaskID: ref.taskID, ReplyTo: loc.reply,
+					IntakeCard: &store.IntakeCard{Anchor: anchorKey, CardOnly: true, Phase: phase},
+				}}
+			}
+			original := row(anchorKey, tc.anchor)
+			payload, err := json.Marshal(snapshot(stateRunning, tc.anchor))
+			if err != nil {
+				t.Fatal(err)
+			}
+			original.Payload = payload
+			if _, err := db.EnqueueOutbox(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			if tc.attemptedAnchor {
+				if begun, err := db.BeginOutbox(ctx, anchorKey); !begun || err != nil {
+					t.Fatalf("begin anchor create: begun=%v err=%v", begun, err)
+				}
+			} else if err := db.CompleteOutbox(ctx, anchorKey, tc.anchorReceipt); err != nil {
+				t.Fatal(err)
+			}
+
+			latest := row(anchorKey+"/update/20", tc.latest)
+			latest.Status, latest.MessageID = tc.latestStatus, tc.receipt
+			if latest.Status == "" {
+				latest.Status = store.OutboxSent
+			}
+			previous := snapshot(stateReviewing, tc.latest)
+			previous.ExecutionCardPatchMessageID = tc.patchTarget
+			proven, err := svc.proveBoundExecutionCard(ctx, ref, latest, previous, "worker")
+			if err != nil || proven != tc.want {
+				t.Fatalf("proven=%v, want %v, err=%v", proven, tc.want, err)
+			}
+		})
+	}
+}
