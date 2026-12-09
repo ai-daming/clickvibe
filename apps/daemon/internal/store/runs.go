@@ -166,11 +166,36 @@ func (s *Store) ResolveRunModel(ctx context.Context, run Run, reported string) (
 	}
 	var model string
 	err := s.Change(ctx, func(tx *Tx) error {
-		return tx.QueryRow(`UPDATE task_runs SET model=CASE WHEN trim(model) IN ('','default') THEN ? ELSE model END
-			WHERE id=? AND task_id=? AND status IN ('starting','running') RETURNING model`,
+		const active = " WHERE id=? AND task_id=? AND status IN ('starting','running')"
+		err := tx.QueryRow("UPDATE task_runs SET model=?"+active+" AND trim(model) IN ('','default') RETURNING model",
 			reported, run.ID, run.TaskID).Scan(&model)
+		if errors.Is(err, sql.ErrNoRows) {
+			return tx.QueryRow("SELECT model FROM task_runs"+active, run.ID, run.TaskID).Scan(&model)
+		}
+		if err != nil {
+			return err
+		}
+		return tx.emitRunModelResolved(run.TaskID, run.ID, model)
 	})
 	return model, ifMissing(err)
+}
+
+func (tx *Tx) emitRunModelResolved(taskID string, runID int64, model string) error {
+	payload := struct {
+		RunID   int64  `json:"run_id"`
+		TaskID  string `json:"task_id"`
+		Role    string `json:"role"`
+		ActorID string `json:"actor_id,omitempty"`
+		Attempt int    `json:"attempt,omitempty"`
+		Label   string `json:"label,omitempty"`
+		Model   string `json:"model"`
+	}{RunID: runID, TaskID: taskID, Model: model}
+	err := tx.QueryRow("SELECT role,actor_id,attempt,label FROM run_history WHERE id=? AND task_id=?", runID, taskID).
+		Scan(&payload.Role, &payload.ActorID, &payload.Attempt, &payload.Label)
+	if err != nil {
+		return ifMissing(err)
+	}
+	return tx.RunEvent("run.model_resolved", taskID, runID, payload)
 }
 
 func (s *Store) RecordRunProgress(ctx context.Context, run Run, action string, in, out int, payload any) error {

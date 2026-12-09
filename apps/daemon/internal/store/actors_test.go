@@ -65,8 +65,16 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 	}
 	watch, unsubscribe := db.WatchTask(task.ID)
 	defer unsubscribe()
+	_, cursor, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Change(ctx, func(tx *Tx) error { return finish(tx, rollback) }); !errors.Is(err, rollback) {
 		t.Fatalf("rollback: %v", err)
+	}
+	events, latest, _, err := db.Events(ctx, cursor)
+	if err != nil || len(events) != 0 || latest != cursor {
+		t.Fatalf("rolled-back completion published events: %+v, %v", events, err)
 	}
 	select {
 	case <-watch:
@@ -84,6 +92,14 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 	if err := db.Change(ctx, func(tx *Tx) error { return finish(tx, nil) }); err != nil {
 		t.Fatal(err)
 	}
+	events, _, _, err = db.Events(ctx, cursor)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("terminal-only model resolution should publish only run.finished: %+v, %v", events, err)
+	}
+	requireRunFinished(t, events[0], Run{
+		ID: workerTurn.ID, TaskID: task.ID, ActorID: worker.ID, Role: "worker",
+		Status: TurnDone, Model: "gpt-fixture", TokensIn: 120, TokensOut: 23,
+	})
 	select {
 	case <-watch:
 	default:
