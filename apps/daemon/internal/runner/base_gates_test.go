@@ -1288,8 +1288,15 @@ func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
 				t.Fatalf("final fetch failure mutated CI repair rounds: %d, want 1", current.CIRepairRounds)
 			}
 			mail, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
-			if err != nil || len(mail) != tc.driftRounds {
-				t.Fatalf("Lead mailbox = %+v (%v), want %d events", mail, err, tc.driftRounds)
+			wantMail := tc.driftRounds
+			if tc.state == store.ReadyToMerge {
+				wantMail++
+			}
+			if err != nil || len(mail) != wantMail {
+				t.Fatalf("Lead mailbox = %+v (%v), want %d events", mail, err, wantMail)
+			}
+			if tc.state == store.ReadyToMerge && mail[0].Kind != store.MailboxReviewOutcome {
+				t.Fatalf("Lead mailbox = %+v, want review outcome", mail)
 			}
 			if tc.driftRounds == 1 {
 				var event baseDriftEvent
