@@ -1264,15 +1264,17 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 // isolated audit failure leaves the state transition intact and is logged
 // after commit. The publisher wakes after the outbox write commits.
 func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	return e.settleMergedTask(ctx, task, pr, nil)
+}
+
+func (e *Engine) settleMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest, external *config.Repo) error {
 	var merged store.Task
 	var auditErr error
-	err := e.Store.Change(ctx, func(tx *store.Tx) error {
-		current, err := tx.Task(task.ID)
-		if err != nil {
-			return err
-		}
-		if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
-			return store.ErrConflict
+	commit := func(tx *store.Tx, current *store.Task) error {
+		if external != nil {
+			if err := settleExternalMergeEvidence(tx, current, *external, pr); err != nil {
+				return err
+			}
 		}
 		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
@@ -1283,13 +1285,28 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 		// A confirmed merge is the definitive end of consecutive drift; later
 		// branch advances never resurrect a merged task.
 		current.BaseDriftRounds = 0
-		if err := tx.SaveTask(&current); err != nil {
+		if err := tx.SaveTask(current); err != nil {
 			return err
 		}
-		merged = current
-		auditErr = audit.EnqueueMergeTx(tx, current, pr.Number, pr.HeadSHA)
+		merged = *current
+		auditErr = audit.EnqueueMergeTx(tx, merged, pr.Number, pr.HeadSHA)
 		return nil
-	})
+	}
+	var err error
+	if external != nil {
+		err = e.Store.ChangeExternalMerge(ctx, *task, commit)
+	} else {
+		err = e.Store.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
+				return store.ErrConflict
+			}
+			return commit(tx, &current)
+		})
+	}
 	if err != nil {
 		return err
 	}

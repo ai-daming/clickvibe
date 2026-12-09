@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 17
+const schemaVersion = 19
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -813,14 +813,59 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 16:
-			_, err := tx.Exec(migrationV17)
-			return err
+			if _, err := tx.Exec(migrationV17); err != nil {
+				return err
+			}
+			fallthrough
+		case 17:
+			if err := migrateV18(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 18:
+			if err := migrateV19(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+// migrateV18 appends the task-durable external merge state on top of the
+// incoming v17 boundary. An empty column preserves the absence of state on
+// legacy rows.
+func migrateV18(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "external_merge_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN external_merge_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 18")
+	return err
+}
+
+// migrateV19 appends the Reviewer verification snapshot. An empty column
+// preserves the absence of a snapshot on legacy rows.
+func migrateV19(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "reviewer_verification_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN reviewer_verification_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 19")
+	return err
 }
 
 func migrateV3(tx *Tx) error {

@@ -264,6 +264,10 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	requirements = redactReviewRequirements(requirements)
 	verification := review.EvaluateRequirements(requirements, head, latest.HeadSHA, latest.SuccessfulJobs(), verdict.ManualEvidence)
 	evidenceMissing := verdict.Decision == review.Approve && !review.RequirementsComplete(verification)
+	detail := store.ReviewVerification{
+		ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen, BaseBranch: repo.BaseBranch, IssueDigest: issueDigest},
+		Requirements:  verification,
+	}
 
 	// Count only persisted verdicts. Baseline drift returns before this point.
 	designTrip := isDesignTrip(verdict)
@@ -277,6 +281,14 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		}
 		if verdict.Decision == review.Approve && !evidenceMissing {
 			t.ReviewedSHA = head
+		}
+		// Replacing the report also replaces its verification snapshot. Every
+		// validated bound verdict can still reach an eligible human wait,
+		// directly or through Lead, so each persists its frozen verification;
+		// unbound verdicts keep no snapshot.
+		t.ReviewerVerification = nil
+		if issueDigest != "" {
+			t.ReviewerVerification = &store.ReviewerVerification{ReviewVerification: detail, PRDigest: digest}
 		}
 		if designTrip {
 			t.ConsecutiveDesignTrips++
@@ -296,10 +308,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
 	case evidenceMissing:
 		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reviewVerificationPrompt, store.Reviewing
-		pause = reviewVerificationPause{store.ReviewVerification{
-			ReviewBinding: store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen, BaseBranch: repo.BaseBranch, IssueDigest: issueDigest},
-			Requirements:  verification,
-		}}
+		pause = reviewVerificationPause{detail}
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:

@@ -269,6 +269,18 @@ export interface HumanReview extends ReviewVerification {
   manual_evidence: ManualReviewEvidence[] | null
 }
 
+export type MergeEvidenceState = 'satisfied' | 'missing' | 'unknown'
+
+/** `store.ExternalMerge` JSON projection. */
+export interface ExternalMergeDetail {
+  source: 'github_external'
+  candidate_sha: string
+  merge_commit_sha: string
+  independent_review: MergeEvidenceState
+  acceptance_evidence: MergeEvidenceState
+  requirements: ReviewRequirement[]
+}
+
 /** `store.Attention` JSON projection. */
 export interface TaskAttention {
   id: number
@@ -362,8 +374,28 @@ export interface TaskDetailData extends TaskSnapshot {
   lead_conversation?: boolean
   human_review?: HumanReview
   review_verification_pending?: boolean
+  external_merge?: ExternalMergeDetail
   runs: TaskRun[]
   attention: TaskAttention | null
+}
+
+/** Read the report’s own candidate from the daemon’s raw JSON or exact JSON fence. */
+export function reviewReportBaseline(raw: string): string | null {
+  let candidate = raw.trim()
+  if (candidate.startsWith('```json\n')) {
+    const body = candidate.slice('```json\n'.length)
+    if (!body.endsWith('\n```')) return null
+    candidate = body.slice(0, -'\n```'.length)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(candidate)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const { baseline } = parsed as Record<string, unknown>
+  return typeof baseline === 'string' && baseline.trim() !== '' ? baseline : null
 }
 
 /** Public actor view (internal/api task_actors.go — display fields only). */
