@@ -134,16 +134,51 @@ type TaskDetail struct {
 // TaskRun contains status and execution statistics from a task's run history.
 // Missing fields in legacy records decode as zero values.
 type TaskRun struct {
-	Role       string    `json:"role,omitempty"`
-	ActorID    string    `json:"actor_id,omitempty"`
-	Backend    string    `json:"backend,omitempty"`
-	Model      string    `json:"model,omitempty"`
-	Status     string    `json:"status"`
-	DurationMS int64     `json:"duration_ms"`
-	TokensIn   int64     `json:"tokens_in"`
-	TokensOut  int64     `json:"tokens_out"`
-	StartedAt  time.Time `json:"started_at,omitempty"`
-	FinishedAt time.Time `json:"finished_at,omitempty"`
+	ID                              int64     `json:"id,omitempty"`
+	Role                            string    `json:"role,omitempty"`
+	ActorID                         string    `json:"actor_id,omitempty"`
+	Backend                         string    `json:"backend,omitempty"`
+	Model                           string    `json:"model,omitempty"`
+	Status                          string    `json:"status"`
+	DurationMS                      int64     `json:"duration_ms"`
+	TokensIn                        int64     `json:"tokens_in"`
+	TokensOut                       int64     `json:"tokens_out"`
+	StartedAt                       time.Time `json:"started_at,omitempty"`
+	FinishedAt                      time.Time `json:"finished_at,omitempty"`
+	explicitZeroIn, explicitZeroOut bool
+}
+
+func (r *TaskRun) UnmarshalJSON(data []byte) error {
+	type plain TaskRun
+	var wire struct {
+		plain
+		TokensIn  *int64 `json:"tokens_in"`
+		TokensOut *int64 `json:"tokens_out"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = TaskRun(wire.plain)
+	if wire.TokensIn != nil {
+		r.TokensIn = *wire.TokensIn
+		r.explicitZeroIn = r.TokensIn == 0
+	}
+	if wire.TokensOut != nil {
+		r.TokensOut = *wire.TokensOut
+		r.explicitZeroOut = r.TokensOut == 0
+	}
+	return nil
+}
+
+// UsageCounters returns the counters present in the task detail response.
+func (r TaskRun) UsageCounters() (in, out *int64) {
+	if r.TokensIn != 0 || r.explicitZeroIn {
+		in = &r.TokensIn
+	}
+	if r.TokensOut != 0 || r.explicitZeroOut {
+		out = &r.TokensOut
+	}
+	return in, out
 }
 
 // Progress is the typed payload of run.progress events. ActorID/Attempt
@@ -177,6 +212,14 @@ type Progress struct {
 	AnalysisSummary string    `json:"analysis_summary,omitempty"`
 }
 
+// ProgressFrame preserves counter presence for consumers of the SSE payload.
+// Progress itself remains the activity representation used by existing callers.
+type ProgressFrame struct {
+	Progress
+	TokensIn  *int64 `json:"tokens_in,omitempty"`
+	TokensOut *int64 `json:"tokens_out,omitempty"`
+}
+
 // RunLifecycle is the published subset used for the topic progress card.
 // ActorID/Attempt are optional for legacy daemons: ActorID identifies the
 // persistent worker actor, Attempt its 1-based turn index.
@@ -191,6 +234,16 @@ type RunLifecycle struct {
 	Summary    string    `json:"result_summary"`
 	StartedAt  time.Time `json:"started_at,omitempty"`
 	FinishedAt time.Time `json:"finished_at,omitempty"`
+
+	// Model mirrors the Run schema's backend model metadata; older daemons
+	// omit it, leaving the empty string as unknown.
+	Model string `json:"model,omitempty"`
+	// TokensIn/TokensOut are the optional cumulative run counters of the
+	// Run schema. Pointers keep an absent counter (older daemon) distinct
+	// from a present 0, and let terminal frames stay authoritative per
+	// field without conflating unknown with zero.
+	TokensIn  *int64 `json:"tokens_in,omitempty"`
+	TokensOut *int64 `json:"tokens_out,omitempty"`
 }
 
 // Command is the request body for reply / steer / action mutations, matching

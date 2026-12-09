@@ -340,16 +340,23 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		s.NotifyDashboardRefresh()
 		return s.handleAttentionEvent(ctx, st, &attention)
 	case "run.progress":
-		var progress daemonclient.Progress
-		if err := decodeEventPayload(ev.Data, &progress); err != nil {
+		var frame daemonclient.ProgressFrame
+		if err := decodeEventPayload(ev.Data, &frame); err != nil {
 			s.logger().Warn("malformed run.progress payload dropped", "err", err)
 			return nil
 		}
+		progress := frame.Progress
+		usage := executionProgressUsage(frame)
 		kind, activity := transportUnknown, ""
 		if progress.Type == transportNoticeType {
 			kind, activity = transportNotice(progress.Action)
 			if kind == transportUnknown {
-				return nil
+				// Unknown transport actions stay silent; any counters are
+				// still valid usage evidence for an already bound task.
+				if !hasUsageEvidence(usage.RunUsage) {
+					return nil
+				}
+				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
 		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
@@ -363,7 +370,7 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			s.recordProgress(st, ev.ID, &progress)
 			activity = executionActivity(progress)
 			if activity == "" {
-				return nil
+				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
 		}
 		actor := executionRole(progress.Role, progress.RunID, progress.Label)
@@ -378,13 +385,17 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			runID: progress.RunID, title: actor, text: activity,
 		}
 		if kind != transportUnknown {
-			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail)
+			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail, usage)
 		}
-		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker, detail)
-	case "run.started", "run.finished":
+		return s.recordExecutionRun(ctx, st, ev.ID, progress.TaskID, line, progress.TS, worker, detail, usage)
+	case "run.started", "run.finished", "run.model_resolved":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
 			return nil
+		}
+		usage := executionLifecycleUsage(ev.Type, run)
+		if ev.Type == "run.model_resolved" {
+			return s.recordExecutionMetadata(ctx, st, ev.ID, run.TaskID, usage)
 		}
 		if _, ok := st.taskIndex[run.TaskID]; !ok {
 			if err := s.hydrateProgressTask(ctx, st, run.TaskID); err != nil {
@@ -395,7 +406,7 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			run.Summary = s.recoveryRunSummary(run.Summary)
 		}
 		line, at, worker, detail := executionRunUpdate(ev.Type, run)
-		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker, detail)
+		return s.recordExecutionRun(ctx, st, ev.ID, run.TaskID, line, at, worker, detail, usage)
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}
@@ -861,19 +872,62 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 	return nil
 }
 
-func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker, detail *executionDetail) error {
+// Metadata can arrive before lazy task hydration or after the live index
+// drops a terminal task. The existing local binding permits a checkpoint
+// without a task detail request or a change to the card lifecycle.
+func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, eventID, taskID string, usage executionUsageDelta) error {
+	if !usage.valid() {
+		return nil
+	}
+	ref, indexed := st.taskIndex[taskID]
+	if !indexed {
+		if st.client == nil || taskID == "" || !hasUsageEvidence(usage.RunUsage) {
+			return nil
+		}
+		binding, err := s.Store.BindingByDaemonTask(ctx, st.client.ID(), taskID)
+		if isNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		repo, _, _ := strings.Cut(binding.IssueKey, "#")
+		route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+		if !ok || !strings.EqualFold(route.Repo, repo) {
+			return nil
+		}
+		ref = taskRef{taskID: taskID, issueKey: binding.IssueKey, mode: route.NotifyMode}
+	}
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
+	return err
+}
+
+func (s *Service) recordExecutionRun(ctx context.Context, st *nodeState, eventID, taskID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) error {
+	ref, indexed := st.taskIndex[taskID]
+	if !indexed {
+		return s.recordExecutionMetadata(ctx, st, eventID, taskID, usage)
+	}
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, "", at, worker, detail, store.ExecutionNotice{}, nil, nil, usage)
+	return err
+}
+
+func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) error {
 	notice := executionNoticeIdentity(progress.TaskID, progress.ActorID, progress.Role, progress.RunID)
 	key := transportNoticeKey{notice: notice, kind: kind}
 	now := s.now()
 	for _, last := range st.transport {
 		if last.key == key && now.Sub(last.at) < transportNoticeWindow {
-			return nil
+			return s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
 		}
 	}
 	// Issue #288: the notice text is the actor's next rolling detail; the
 	// throttle and terminal gates above are untouched. No merged statistics
 	// source: transport notices never trigger a lookup.
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice, nil, nil)
+	ref, indexed := st.taskIndex[progress.TaskID]
+	if !indexed {
+		return s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
+	}
+	stored, err := s.enqueueExecutionLine(ctx, ref, eventID, line, "", progress.TS, worker, detail, notice, nil, nil, usage)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

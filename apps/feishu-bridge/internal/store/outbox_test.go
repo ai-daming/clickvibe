@@ -1522,7 +1522,7 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
 	}
 	const fallback = "评审完成，可合并。\n🛠️ 组件接入\n23:46:14 · 已完成 · 交付"
-	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); err != nil {
+	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); err != nil {
 		t.Fatal(err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1561,7 +1561,7 @@ func TestBeginExecutionCardPatchSupersededPersistsFallbackText(t *testing.T) {
 		t.Fatal(err)
 	}
 	const fallback = "评审完成，可合并。\n🧑‍✈️ Lead\n23:46:13 · 已开始"
-	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); !errors.Is(err, ErrOutboxSuperseded) {
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); !errors.Is(err, ErrOutboxSuperseded) {
 		t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1743,5 +1743,31 @@ func TestIntakeRetryClaimWaitsForSameTargetReconciliation(t *testing.T) {
 	}
 	if claimed, err := db.BeginExecutionCardPatch(ctx, nextBeat, target); !claimed || err != nil {
 		t.Fatalf("claim after reconciliation: %v %v", claimed, err)
+	}
+}
+
+func TestExecutionUsageCheckpointStaysLocalAndDeduplicated(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t)
+	const key = "execution-usage:1b-coach/mr-1b#23/t1"
+	first := Outbox{Key: key + "/10", Payload: []byte(`{"execution_task_id":"t1"}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, first); !inserted || err != nil {
+		t.Fatalf("checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second := Outbox{Key: key + "/11", Payload: []byte(`{"execution_task_id":"t1","intake_card":{"anchor":"","last_execution_event":11}}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); !inserted || err != nil {
+		t.Fatalf("second checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second.Payload = []byte(`{"discard":"replay"}`)
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); inserted || err != nil {
+		t.Fatalf("replay checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	latest, err := db.LatestExecutionUsageCheckpoint(ctx, key)
+	if err != nil || latest.Key != second.Key || latest.Status != OutboxSent || latest.MessageID != "" ||
+		!strings.Contains(string(latest.Payload), `"last_execution_event":11`) {
+		t.Fatalf("checkpoint snapshot %+v: %v", latest, err)
+	}
+	if items, err := db.PendingOutbox(ctx, 10); err != nil || len(items) != 0 {
+		t.Fatalf("checkpoint entered outbound delivery: %+v %v", items, err)
 	}
 }

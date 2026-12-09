@@ -70,9 +70,12 @@ type execCardFixture struct {
 
 	replyMu    sync.Mutex
 	replyTexts []string // transmitted text content per text reply attempt
+	createCard string   // transmitted interactive reply content
 }
 
 func (fx *execCardFixture) acceptHeader() string {
+	fx.patchMu.Lock()
+	defer fx.patchMu.Unlock()
 	if fx.patchAccept != "" {
 		return fx.patchAccept
 	}
@@ -95,6 +98,12 @@ func (fx *execCardFixture) texts() []string {
 	fx.replyMu.Lock()
 	defer fx.replyMu.Unlock()
 	return append([]string(nil), fx.replyTexts...)
+}
+
+func (fx *execCardFixture) createdCard() string {
+	fx.replyMu.Lock()
+	defer fx.replyMu.Unlock()
+	return fx.createCard
 }
 
 func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
@@ -170,6 +179,12 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 			fx.replyMu.Lock()
 			fx.replyTexts = append(fx.replyTexts, text)
 			fx.replyMu.Unlock()
+		} else {
+			fx.replyMu.Lock()
+			fx.createCard = body.Content
+			fx.replyMu.Unlock()
+			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"`+execCardMessage+`","root_id":"om_root1"}}`)
+			return
 		}
 		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
 	})
@@ -1307,22 +1322,31 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 	// Twenty three-line groups overflow the wire budget, but all fit with
 	// their latest activity. Keep each event marker ahead of the line cap.
 	var groups []store.ExecutionGroup
+	usage := make(map[int64]store.RunUsage)
 	for i := range 20 {
 		events := make([]store.ExecutionStep, 0, 3)
 		for j := range 3 {
 			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300), At: at})
 		}
+		actor := "w-" + strconv.Itoa(i)
+		for j := range 4 {
+			usage[int64(i*4+j+1)] = store.RunUsage{Role: "worker", ActorID: actor,
+				Model: fmt.Sprintf("m%d_%s", j, strings.Repeat("字", 120)), TokensOut: new(int64(1234))}
+		}
 		groups = append(groups, store.ExecutionGroup{
-			Role: "worker", ActorID: "w-" + strconv.Itoa(i), RunID: int64(i + 1),
+			Role: "worker", ActorID: actor, RunID: int64(i*4 + 4),
 			Title: "🛠️ 大组" + strconv.Itoa(i), Events: events,
 		})
 	}
 	card := groupedTestCard()
-	card.Groups = groups
+	card.Groups, card.RunUsage = groups, usage
 	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "")
 	h.pollOutbox(t, ctx)
 
 	patch := fx.lastPatchContent()
+	if !strings.Contains(patch, "… 出 1.2K, +1") {
+		t.Fatalf("usage model cap missing from rendered group")
+	}
 	size := feishu.CardWireBytes(patch)
 	if size >= feishu.MaxCardWireBytes {
 		t.Fatalf("twice-encoded card size = %d reached the %d ceiling", size, feishu.MaxCardWireBytes)
@@ -1387,10 +1411,12 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 }
 
 func TestExecutionCardAckLossGroupedParksWithoutSend(t *testing.T) {
-	fx := &execCardFixture{dropFirst: true}
+	fx := &execCardFixture{dropFirst: true, patchAccept: "等待合并审批"}
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
-	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, groupedTestCard(), "")
+	card := executionUsageTestCard()
+	card.Phase, card.Finished = "ready_to_merge", true
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "验证结束 · 等待合并审批")
 	h.pollOutbox(t, ctx)
 
 	// The uncertain outcome parks the grouped row exactly once with its
@@ -1407,6 +1433,16 @@ func TestExecutionCardAckLossGroupedParksWithoutSend(t *testing.T) {
 	}
 	if got := fx.reads.Load(); got != 0 {
 		t.Fatalf("GETs=%d, want 0", got)
+	}
+
+	item, err := h.db.OutboxItem(ctx, execCardUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil || payload.IntakeCard == nil ||
+		len(payload.IntakeCard.RunUsage) != 3 || payload.ArchivedExecutionCard != nil {
+		t.Fatalf("parked snapshot lost usage or converted: %s error=%v", item.Payload, err)
 	}
 
 	h.pollOutbox(t, ctx)
@@ -1520,4 +1556,128 @@ func TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory(t *testing.T) 
 			t.Fatalf("final's own groups missing: %s", patch)
 		}
 	})
+}
+
+func executionUsageTestCard() *store.IntakeCard {
+	card := groupedTestCard()
+	// Legacy transport details can know the actor before the Worker row
+	// does. The exact run must display the same usage in both places.
+	card.Workers[0].ActorID = ""
+	card.RunUsage = map[int64]store.RunUsage{
+		8:  {Role: "worker", ActorID: "w-1", Model: "alpha", TokensIn: new(int64(1200))},
+		9:  {Role: "worker", ActorID: "w-1", Model: "beta_*<at>", TokensOut: new(int64(1_500_000))},
+		10: {Role: "lead", Model: "lead-model"},
+	}
+	return card
+}
+
+func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	card := executionUsageTestCard()
+	card.CardOnly = true
+	enqueue := func(key, result string) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName,
+			ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		h.pollOutbox(t, ctx)
+	}
+	assertUsage := func(content, suffix, status string) {
+		t.Helper()
+		for _, want := range []string{
+			"🛠️ 组件接入（第 2 轮） · 23:46:13 · " + status + suffix,
+			"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
+			"🧑‍✈️ Lead · 🪙 lead-model",
+		} {
+			encoded, err := json.Marshal(want)
+			if err != nil || !strings.Contains(content, string(encoded[1:len(encoded)-1])) {
+				t.Fatalf("Feishu card missing %q in %s", want, content)
+			}
+		}
+	}
+	const firstSuffix = " · 🪙 alpha 入 1.2K, beta_*＜at> 出 1.5M"
+	enqueue(execCardAnchor, "")
+	assertUsage(fx.createdCard(), firstSuffix, "正在思考")
+
+	usage := card.RunUsage[9]
+	usage.TokensOut = new(int64(1_600_000))
+	card.RunUsage[9] = usage
+	const secondSuffix = " · 🪙 alpha 入 1.2K, beta_*＜at> 出 1.6M"
+	enqueue(execCardUpdateKey, "")
+	assertUsage(fx.lastPatchContent(), secondSuffix, "正在思考")
+
+	card.Phase, card.Finished = "merged", true
+	card.MergedTokens = "🪙 Token：🛠️ Worker(alpha) 入 1.2K · 🛠️ Worker(beta) 出 1.6M"
+	fx.patchMu.Lock()
+	fx.patchAccept = mergedCardHeader
+	fx.patchMu.Unlock()
+	enqueue(execCardAnchor+"/update/state/merged/3", "已合并交付")
+	merged := fx.lastPatchContent()
+	assertUsage(merged, secondSuffix, "正在思考")
+	if !strings.Contains(merged, card.MergedTokens) || fx.patches.Load() != 2 || fx.textReplies.Load() != 0 {
+		t.Fatalf("merged overview or patch counts missing: patches=%d text=%d %s", fx.patches.Load(), fx.textReplies.Load(), merged)
+	}
+}
+
+func TestExecutionUsageFinalRejectionSendsHydratedText(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "等待合并审批", patchStatus: http.StatusBadRequest, patchBody: `{"code":230099,"msg":"rejected"}`}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	progress := executionUsageTestCard()
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, progress, "")
+	if err := h.db.CompleteOutbox(ctx, execCardUpdateKey, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := execCardAnchor + "/update/state/ready_to_merge/3"
+	final := &store.IntakeCard{Anchor: execCardAnchor, Phase: "ready_to_merge", Finished: true,
+		RunUsage: map[int64]store.RunUsage{9: {Role: "worker", ActorID: "w-1", TokensOut: new(int64(2_000_000)), TerminalOut: true}},
+	}
+	result := "验证结束 · 等待合并审批"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: final})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: finalKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	suffix := " · 🪙 alpha 入 1.2K, beta_*＜at> 出 2M"
+	texts := fx.texts()
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 || len(texts) != 1 {
+		t.Fatalf("rejected PATCH disposition: PATCH=%d GET=%d texts=%q", fx.patches.Load(), fx.reads.Load(), texts)
+	}
+	for _, want := range []string{
+		result,
+		"🛠️ 组件接入（第 2 轮） · 23:46:13 · 正在思考" + suffix,
+		"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
+		"🧑‍✈️ Lead · 🪙 lead-model\n23:46:13 · 已开始",
+		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+	} {
+		if !strings.Contains(texts[0], want) {
+			t.Errorf("fallback missing %q in %q", want, texts[0])
+		}
+	}
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != store.OutboxSent || persisted.Text != texts[0] || persisted.IntakeCard != nil ||
+		persisted.ExecutionCardPatchMessageID != "" || persisted.ArchivedExecutionCard == nil ||
+		len(persisted.ArchivedExecutionCard.RunUsage) != 3 || len(persisted.ArchivedExecutionCard.Groups) != 2 {
+		t.Fatalf("durable fallback payload or history: status=%s payload=%s", item.Status, item.Payload)
+	}
 }
