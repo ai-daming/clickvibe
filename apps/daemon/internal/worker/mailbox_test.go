@@ -22,7 +22,7 @@ func TestMailboxSlowRequestDoesNotBlockDispatchAndCanBeCancelled(t *testing.T) {
 	waiting, stopped := make(chan struct{}), make(chan struct{})
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveMailbox(ctx, dir, "test-context", func(ctx context.Context, _ string, req Request) (Response, error) {
+		serveErr <- serveMailbox(ctx, dir, taskAuthorization{lead: "test-context"}, func(ctx context.Context, _ string, req Request) (Response, error) {
 			if req.Op == "abort" {
 				close(waiting)
 				<-ctx.Done()
@@ -79,7 +79,7 @@ func TestMailboxDuplicateRequestCannotDispatchAgain(t *testing.T) {
 	var calls atomic.Int32
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveMailbox(ctx, dir, "test-context", func(context.Context, string, Request) (Response, error) {
+		serveErr <- serveMailbox(ctx, dir, taskAuthorization{lead: "test-context"}, func(context.Context, string, Request) (Response, error) {
 			calls.Add(1)
 			return Response{}, nil
 		})

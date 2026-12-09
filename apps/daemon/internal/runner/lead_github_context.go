@@ -96,18 +96,22 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 // A Lead controller can stay alive with Workers while it awaits a human
 // decision. Re-read the affected GitHub evidence on that later turn rather
 // than relying on the Issue snapshot from controller creation.
-func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID string, repo config.Repo) string {
+func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID string, repo config.Repo) (string, *string) {
 	task, err := e.Store.Task(ctx, taskID)
 	if err != nil {
-		return "\nCould not read the current task for the human reply: " + summarizeExecutionError(err.Error())
+		return "\nCould not read the current task for the human reply: " + summarizeExecutionError(err.Error()), nil
 	}
 	metadata := e.leadGitHubEditContext(ctx, &task, repo)
 	if metadata == "" {
-		return ""
+		return "", nil
 	}
 	current, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
-		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error())
+		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), nil
 	}
-	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n"
+	digest := ""
+	if validateReviewIssue(current, &task, repo) == nil {
+		digest = issueReviewDigest(current.Body)
+	}
+	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n", &digest
 }

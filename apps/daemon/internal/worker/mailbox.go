@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +62,9 @@ func openMailbox(dir string) (*os.Root, error) {
 // must check worker status before resubmitting; the underlying cause
 // stays wrapped so errors.Is checks keep working.
 func transportOutcome(req Request, sent bool, err error) error {
+	if req.Op == recordOp && sent {
+		return fmt.Errorf("Worker verification IPC: request %s was sent without a confirmed reply: %w", req.RequestID, err)
+	}
 	if isMutation(req.Op) && sent {
 		return fmt.Errorf("worker: request %s was sent but its outcome is unknown; check worker status before resubmitting: %w", req.RequestID, err)
 	}
@@ -106,7 +108,7 @@ func postToAttempt(ctx context.Context, dir, token string, req Request) (Respons
 		ID = uuid.NewString()
 	}
 	request, claim, reply := fileNames(ID)
-	data, err := json.Marshal(requestEnvelope{Context: token, Request: req})
+	data, err := json.Marshal(requestEnvelope{Context: recordContext(token, req), Request: req})
 	if err != nil {
 		return Response{}, err, false
 	}
@@ -180,7 +182,7 @@ func requestID(name string) (string, bool) {
 }
 
 // serveMailboxDurable serves the stable mailbox of one task.
-func serveMailboxDurable(ctx context.Context, dir, token string, dispatch func(context.Context, string, Request) (Response, error)) error {
+func serveMailboxDurable(ctx context.Context, dir string, auth taskAuthorization, dispatch func(context.Context, string, Request) (Response, error)) error {
 	root, err := openMailbox(dir)
 	if err != nil {
 		return err
@@ -239,7 +241,7 @@ func serveMailboxDurable(ctx context.Context, dir, token string, dispatch func(c
 				active[claim] = cancel
 				wg.Go(func() {
 					defer cancel()
-					if handleClaim(requestCtx, root, claim, reply, token, dispatch) {
+					if handleClaim(requestCtx, root, claim, reply, auth, dispatch) {
 						_ = root.Remove(claim)
 					}
 					// An unresponded stable claim keeps its claimed name so
@@ -255,7 +257,7 @@ func serveMailboxDurable(ctx context.Context, dir, token string, dispatch func(c
 // name exactly once, preserving the durable journal semantics. Replies
 // and the heartbeat are left untouched so a same-ID retry still finds its
 // stored response.
-func reclaimMailbox(dir, token string) error {
+func reclaimMailbox(dir string, auth taskAuthorization) error {
 	root, err := openMailbox(dir)
 	if err != nil {
 		return err
@@ -290,7 +292,7 @@ func reclaimMailbox(dir, token string) error {
 		}
 		// Authentication precedes any reclaim decision, and an
 		// unauthenticated claim can never be served under any identity.
-		if subtle.ConstantTimeCompare([]byte(env.Context), []byte(token)) != 1 {
+		if _, ok := auth.authenticate(context.Background(), env, id); !ok {
 			_ = root.Remove(claim)
 			continue
 		}
@@ -325,7 +327,7 @@ func claimID(claim string) (string, bool) {
 
 // A single task scanner owns claims. Completed IDs stay seen until the task
 // endpoint closes, so a recreated request cannot run a command a second time.
-func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.Context, string, Request) (Response, error)) error {
+func serveMailbox(ctx context.Context, dir string, auth taskAuthorization, dispatch func(context.Context, string, Request) (Response, error)) error {
 	root, err := openMailbox(dir)
 	if err != nil {
 		return err
@@ -383,7 +385,7 @@ func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.
 					defer cancel()
 					// Legacy behavior stays: the claim is always removed.
 					defer root.Remove(claim)
-					handleClaim(requestCtx, root, claim, reply, token, dispatch)
+					handleClaim(requestCtx, root, claim, reply, auth, dispatch)
 				})
 			}
 		}
@@ -393,7 +395,7 @@ func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.
 // handleClaim serves one claimed request and reports whether the reply was
 // delivered. A false return leaves a stable claim in place for the reclaim
 // path after restart.
-func handleClaim(ctx context.Context, root *os.Root, claim, reply, token string, dispatch func(context.Context, string, Request) (Response, error)) bool {
+func handleClaim(ctx context.Context, root *os.Root, claim, reply string, auth taskAuthorization, dispatch func(context.Context, string, Request) (Response, error)) bool {
 	id, valid := claimID(claim)
 	data, err := readRegular(root, claim, requestFileMax)
 	var env requestEnvelope
@@ -404,8 +406,12 @@ func handleClaim(ctx context.Context, root *os.Root, claim, reply, token string,
 	}
 	// Authentication precedes any journal inspection or dispatch, and
 	// error messages never expose the worker context token.
-	if err == nil && subtle.ConstantTimeCompare([]byte(env.Context), []byte(token)) != 1 {
-		err = errUnauthorized
+	if err == nil {
+		var authorized bool
+		ctx, authorized = auth.authenticate(ctx, env, id)
+		if !authorized {
+			err = errUnauthorized
+		}
 	}
 	if err == nil && !valid {
 		err = errors.New("worker request id must be a UUID")
@@ -415,7 +421,7 @@ func handleClaim(ctx context.Context, root *os.Root, claim, reply, token string,
 		response, err = dispatch(ctx, id, env.Request)
 	}
 	if err != nil {
-		response = Response{Error: redactToken(err.Error(), token)}
+		response = Response{Error: redactToken(err.Error(), auth.lead)}
 	}
 	if _, err := root.Lstat(claim); err != nil || ctx.Err() != nil {
 		return false

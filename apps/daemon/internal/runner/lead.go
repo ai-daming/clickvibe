@@ -15,8 +15,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
@@ -146,24 +148,31 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
 	issue *issue.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
-	var prompt string
+	var prompt, verificationDigest string
 	if issue != nil {
+		if validateReviewIssue(*issue, task, repo) == nil {
+			verificationDigest = issueReviewDigest(issue.Body)
+		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
 		prompt += e.leadGitHubEditContext(ctx, task, repo)
+		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
+		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
+			redactReviewRequirements(review.Requirements(issue.Body)), nil).prompt()
 	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
-		DrainMode:            e.DrainMode,
-		LogRoot:              e.LogRoot,
-		Detached:             det,
-		Adopted:              adopted,
-		CheckPendingDelivery: checkPendingDelivery,
-		Ready:                ready,
-		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
-		LeadPrompt:           prompt,
-		LeadBefore:           before,
-		LeadIssueUnavailable: issue == nil,
-		LeadReplyContext: func(replyCtx context.Context) string {
+		DrainMode:               e.DrainMode,
+		LogRoot:                 e.LogRoot,
+		Detached:                det,
+		Adopted:                 adopted,
+		CheckPendingDelivery:    checkPendingDelivery,
+		Ready:                   ready,
+		LeadSessionDir:          filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
+		LeadPrompt:              prompt,
+		LeadBefore:              before,
+		LeadIssueUnavailable:    issue == nil,
+		VerificationIssueDigest: verificationDigest,
+		LeadReplyContext: func(replyCtx context.Context) (string, *string) {
 			return e.refreshLeadGitHubReplyContext(replyCtx, task.ID, repo)
 		},
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {

@@ -36,6 +36,9 @@ type WorkerStatus struct {
 }
 
 type workerCall struct {
+	ctx       context.Context
+	requestID string
+	evidence  WorkerVerification
 	turnID    int64
 	action    string
 	id        string
@@ -46,9 +49,10 @@ type workerCall struct {
 }
 
 type workerResponse struct {
-	status WorkerStatus
-	list   []WorkerStatus
-	err    error
+	recordID int64
+	status   WorkerStatus
+	list     []WorkerStatus
+	err      error
 }
 
 // ReportReplyRecap submits optional public progress from the task's authenticated Lead endpoint.
@@ -137,6 +141,11 @@ func (c *TaskController) handleWorkerCall(call workerCall) {
 	}
 	if c.task.State != store.Running && c.task.State != store.NeedsInput {
 		answerWorker(call.reply, workerResponse{err: errors.New("task is not accepting Worker requests")})
+		return
+	}
+	if call.action == "record" {
+		id, err := c.recordWorkerVerification(call)
+		answerWorker(call.reply, workerResponse{recordID: id, err: err})
 		return
 	}
 	if (call.action == "spawn" || call.action == "send") && c.drainStage(c.ctx) {
@@ -286,10 +295,18 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		return nil, workerDispatchError{phase: "Worker worktree preparation", cause: err}
 	}
 	role := c.config.Repo.Roles.Worker
+	issueDigest := c.workerIssueDigest
+	if lead := c.actors[c.leadID]; lead != nil && lead.operation != nil &&
+		lead.operation.issueDigest != nil && *lead.operation.issueDigest != issueDigest {
+		// The Lead may see the replacement snapshot before the driver
+		// acknowledges delivery. Avoid binding during that window.
+		issueDigest = ""
+	}
 	rt := &controllerActor{actor: store.Actor{
 		ID: id, TaskID: c.task.ID, Role: "worker", Label: strings.TrimSpace(spec.Label),
 		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
+		VerificationIssueDigest: issueDigest,
 	}}
 	prompt := workerAssignmentPrompt(spec, role)
 	if c.config.Repo.BaseBranch != "" {
