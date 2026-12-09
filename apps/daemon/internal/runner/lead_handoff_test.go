@@ -20,6 +20,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/scheduler"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
@@ -1163,8 +1164,8 @@ func testAdoptedLeadTimeoutReleasesSlot(t *testing.T, reply string, retainedBloc
 
 type adoptedPushTimeoutWorktrees struct {
 	*fakeWorktrees
-	pushes        int
-	beforeTimeout func() error
+	pushes int
+	push   func() error
 }
 
 func (*adoptedPushTimeoutWorktrees) Commit(context.Context, Workspace) (string, error) {
@@ -1177,13 +1178,51 @@ func (*adoptedPushTimeoutWorktrees) FetchBase(_ context.Context, _ config.Repo, 
 
 func (w *adoptedPushTimeoutWorktrees) PushSHA(context.Context, config.Repo, Workspace, string) error {
 	w.pushes++
-	if err := w.beforeTimeout(); err != nil {
-		return err
+	return w.push()
+}
+
+type adoptedDeliveryTimeoutHost struct {
+	*reconHost
+	create func() error
+	find   func() error
+	body   func() error
+}
+
+func (h *adoptedDeliveryTimeoutHost) CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error) {
+	return merge.PullRequest{}, h.create()
+}
+
+func (h *adoptedDeliveryTimeoutHost) FindPR(ctx context.Context, repo config.Repo, branch string) (merge.PullRequest, bool, error) {
+	if h.find == nil {
+		return h.reconHost.FindPR(ctx, repo, branch)
 	}
-	return fmt.Errorf("push candidate: %w\nBearer fixturePushSecret %s", context.DeadlineExceeded, strings.Repeat("x", 500))
+	return merge.PullRequest{}, false, h.find()
+}
+
+func (h *adoptedDeliveryTimeoutHost) UpdatePRBody(context.Context, config.Repo, int, string) error {
+	return h.body()
+}
+
+type adoptedDeliveryTimeoutCase struct {
+	name, operation, effect                   string
+	pushes, branchReads, creates, bodyUpdates int
 }
 
 func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
+	for _, tc := range []adoptedDeliveryTimeoutCase{
+		{name: "push", operation: "push candidate", effect: "push:fixture-candidate", pushes: 1},
+		{name: "branch read", operation: "read pushed branch", effect: "push:fixture-candidate", pushes: 1, branchReads: 1},
+		{name: "create PR", operation: "create PR", effect: "create_pr:fixture-candidate", pushes: 1, branchReads: 1, creates: 1},
+		{name: "same HEAD PR body", operation: "update PR body", effect: "update_pr_body:fixture-candidate", branchReads: 1, bodyUpdates: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAdoptedDeliveryTimeoutReleasesSlot(t, tc)
+		})
+	}
+}
+
+func testAdoptedDeliveryTimeoutReleasesSlot(t *testing.T, tc adoptedDeliveryTimeoutCase) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	root, logs := checkpointDir(t)
@@ -1198,6 +1237,17 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 	ws := Workspace{Dir: dir, Branch: branch, BaseSHA: head}
 	worktrees := &adoptedPushTimeoutWorktrees{fakeWorktrees: &fakeWorktrees{t: t}}
 	task := newResumeTask(t, db, repo.Repo, branch, 63)
+	if tc.bodyUpdates != 0 {
+		task, err = db.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
+			current.PRNumber = 63
+			current.ReviewedBaseSHA = head
+			current.ReviewReport = `{"baseline":"fixture-candidate"}`
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	now := time.Now()
 	if err := db.CommitDiscovery(ctx, task.Repo, now, []store.Task{
 		{Repo: task.Repo, IssueKey: task.Repo + "#64", IssueNumber: 64, State: store.Queued, CreatedAt: now},
@@ -1226,17 +1276,17 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 	}
 	var prior store.Attention
 	var cursor int64
-	worktrees.beforeTimeout = func() error {
+	seedBlocker := func(wantEffect string) error {
 		// A normal done verdict retires its dialogue blocker on admission.
-		// Seed an open blocker during the push to exercise replacement at
-		// finalization while the committed push generation remains current.
+		// Seed an open blocker after the journal commits to exercise its
+		// replacement during finalization.
 		if err := db.Change(ctx, func(tx *store.Tx) error {
 			current, err := tx.Task(task.ID)
 			if err != nil {
 				return err
 			}
-			if current.PendingEffect != "push:fixture-candidate" {
-				return errors.New("push called before its intent was durable")
+			if current.PendingEffect != wantEffect {
+				return errors.New("delivery called before its intent was durable")
 			}
 			return tx.NewAttention(current, store.NeedsInput, "Retained blocker fixture")
 		}); err != nil {
@@ -1250,7 +1300,53 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 		_, cursor, _, err = db.Events(ctx, 0)
 		return err
 	}
-	host := &reconHost{t: t, failIssue: true}
+	timeout := fmt.Errorf("%s: %w\nBearer fixturePushSecret %s", tc.operation, context.DeadlineExceeded, strings.Repeat("x", 500))
+	worktrees.push = func() error {
+		if err := seedBlocker("push:fixture-candidate"); err != nil {
+			return err
+		}
+		if tc.branchReads == 0 {
+			return timeout
+		}
+		return nil
+	}
+	branchReads, creates, bodyUpdates := 0, 0, 0
+	host := &adoptedDeliveryTimeoutHost{reconHost: &reconHost{t: t, failIssue: true}}
+	if tc.bodyUpdates != 0 {
+		host.pr = merge.PullRequest{Number: 63, State: "open", Body: "prior body",
+			URL: "https://example.test/pull/63", HeadBranch: branch, BaseBranch: repo.BaseBranch, HeadSHA: "fixture-candidate"}
+	}
+	host.branchSHA = func(branch string) (string, bool, error) {
+		branchReads++
+		if branch != task.Branch || worktrees.pushes != tc.pushes {
+			return "", false, errors.New("unexpected branch read")
+		}
+		if tc.creates == 0 && tc.bodyUpdates == 0 {
+			return "", false, timeout
+		}
+		return "fixture-candidate", true, nil
+	}
+	host.create = func() error {
+		creates++
+		current, err := db.Task(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if tc.creates == 0 || branchReads != 1 || current.PendingEffect != tc.effect {
+			return errors.New("create called without branch confirmation and durable create intent")
+		}
+		return timeout
+	}
+	host.body = func() error {
+		bodyUpdates++
+		if tc.bodyUpdates == 0 || branchReads != 1 || host.getPRs != 1 {
+			return errors.New("body update called without branch and PR confirmation")
+		}
+		if err := seedBlocker(tc.effect); err != nil {
+			return err
+		}
+		return timeout
+	}
 	lead := newMockDetached()
 	engine := &Engine{
 		Store: db, LogRoot: logs, Worktrees: worktrees, GitHub: host,
@@ -1299,9 +1395,13 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 	defer func() { stopDispatch(); <-stopped }()
 	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
 	exit := nextValue(t, ctx, done)
-	if !errors.Is(exit, context.DeadlineExceeded) || worktrees.pushes != 1 {
-		t.Fatalf("expected exactly one push with an uncertain outcome: calls=%d exit=%v", worktrees.pushes, exit)
+	if !errors.Is(exit, context.DeadlineExceeded) || worktrees.pushes != tc.pushes ||
+		branchReads != tc.branchReads || creates != tc.creates || bodyUpdates != tc.bodyUpdates {
+		t.Fatalf("wrong delivery operations: pushes=%d reads=%d creates=%d body updates=%d exit=%v",
+			worktrees.pushes, branchReads, creates, bodyUpdates, exit)
 	}
+	pauseDeadline := time.NewTimer(3 * time.Second)
+	defer pauseDeadline.Stop()
 	var paused store.Task
 	var opened store.Attention
 	for {
@@ -1319,14 +1419,28 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 		if paused.State == store.Reconcile {
 			break
 		}
-		nextValue(t, ctx, changed)
+		select {
+		case <-changed:
+		case <-pauseDeadline.C:
+			close(admit)
+			nextClaim := false
+			select {
+			case <-next:
+				nextClaim = true
+			case <-time.After(350 * time.Millisecond):
+			}
+			slots, _ := db.ActiveCount(ctx)
+			attention, _ := db.OpenAttention(ctx, task.ID)
+			t.Fatalf("delivery did not reconcile: state=%s pending=%s slots=%d attention=%s next_claim=%t",
+				paused.State, paused.PendingEffect, slots, attention.Kind, nextClaim)
+		}
 	}
-	if paused.ResumeState != store.Running || paused.PendingEffect != "push:fixture-candidate" ||
+	if paused.ResumeState != store.Running || paused.PendingEffect != tc.effect ||
 		opened.Kind != store.AttentionReconcile || opened.ID == prior.ID || opened.Revision != paused.Revision ||
 		opened.Prompt != paused.ReconcileReason {
 		t.Fatal("push intent and replacement reconcile Attention did not settle together")
 	}
-	if !strings.Contains(opened.Prompt, "running stage: push candidate: context deadline exceeded") ||
+	if !strings.Contains(opened.Prompt, "running stage: "+tc.operation+": context deadline exceeded") ||
 		strings.Contains(opened.Prompt, "fixturePushSecret") || strings.ContainsAny(opened.Prompt, "\r\n") ||
 		len([]rune(opened.Prompt)) > 300 {
 		t.Fatalf("invalid reconcile diagnostic: %q", opened.Prompt)
@@ -1367,9 +1481,18 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 	stopDispatch()
 	<-stopped
 
-	// Resume must read the result of the first push. A different remote tip
-	// precludes replay even after the authorized recovery claim.
+	// Resume must read the result of the recorded effect. A conflicting
+	// branch or unavailable PR evidence precludes replay.
 	readBacks := 0
+	const lookupFailure = "could not read existing PR after create timeout"
+	host.find = func() error {
+		readBacks++
+		return errors.New(lookupFailure)
+	}
+	if tc.bodyUpdates != 0 {
+		host.getPRErr = errors.New(lookupFailure)
+		host.onLifecycleRead = func() { readBacks++ }
+	}
 	host.branchSHA = func(branch string) (string, bool, error) {
 		if branch != task.Branch || worktrees.pushes != 1 {
 			t.Fatal("recovery read the wrong branch or replayed before readback")
@@ -1398,8 +1521,13 @@ func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	recovered, err := db.Task(ctx, task.ID)
-	if err != nil || readBacks != 1 || worktrees.pushes != 1 || recovered.State != store.Reconcile ||
-		recovered.PendingEffect != paused.PendingEffect || !strings.Contains(recovered.ReconcileReason, "different commit") {
+	wantRecoveryCause := "different commit"
+	if tc.creates != 0 || tc.bodyUpdates != 0 {
+		wantRecoveryCause = lookupFailure
+	}
+	if err != nil || readBacks != 1 || worktrees.pushes != tc.pushes ||
+		creates != tc.creates || bodyUpdates != tc.bodyUpdates || recovered.State != store.Reconcile ||
+		recovered.PendingEffect != paused.PendingEffect || !strings.Contains(recovered.ReconcileReason, wantRecoveryCause) {
 		t.Fatalf("recovery did not stop after proving the conflicting remote tip: reads=%d pushes=%d state=%s err=%v",
 			readBacks, worktrees.pushes, recovered.State, err)
 	}

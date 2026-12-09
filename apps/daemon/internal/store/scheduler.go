@@ -145,9 +145,9 @@ type PausePersistenceError struct {
 
 func (e PausePersistenceError) Error() string { return e.Diagnostic }
 
-// EffectExecutionError carries the generations on either side of a committed
-// effect journal admission. The scheduler checks the first against its own
-// registered claim and the second against the durable task at finalization.
+// EffectExecutionError carries the originating claim generation and the
+// generation reached by its committed delivery transactions. The scheduler
+// checks both against its registered claim and the durable task respectively.
 type EffectExecutionError struct {
 	TaskID           string
 	ClaimGeneration  int64

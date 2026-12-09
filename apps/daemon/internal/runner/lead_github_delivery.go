@@ -100,7 +100,7 @@ func (e *Engine) handBackLeadGitHubEdits(ctx context.Context, task *store.Task, 
 		return nil
 	}
 	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
-		if current.PendingEffect != "update_github_metadata:"+head {
+		if current.ExecutionGeneration != task.ExecutionGeneration || current.PendingEffect != "update_github_metadata:"+head {
 			return store.ErrConflict
 		}
 		current.PendingEffect, current.ReconcileAction = "push:"+head, ""
@@ -271,12 +271,14 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string,
 	row store.LeadGitHubEditRow, recovering bool) error {
 	effect := reconcile.Effect{Kind: reconcile.UpdateGitHubMetadata, Identity: head}
+	var updated store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
 			return err
 		}
-		if current.State != store.Running || current.Branch != task.Branch || current.PRNumber != task.PRNumber {
+		if current.ExecutionGeneration != task.ExecutionGeneration ||
+			current.State != store.Running || current.Branch != task.Branch || current.PRNumber != task.PRNumber {
 			return store.ErrConflict
 		}
 		allowed := current.PendingEffect == "" || current.PendingEffect == "push:"+head || current.PendingEffect == effect.Record()
@@ -366,12 +368,13 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if err := tx.BindLeadGitHubEditCandidate(task.ID, row.Field, head); err != nil {
 			return err
 		}
-		*task = current
+		updated = current
 		return nil
 	})
 	if err != nil {
 		return recoveryConflict(err)
 	}
+	*task = updated
 	return nil
 }
 
@@ -383,7 +386,8 @@ func (e *Engine) retireReadBackLeadEdit(ctx context.Context, task *store.Task, r
 		if err != nil {
 			return err
 		}
-		if current.State != store.Running || current.PendingEffect != task.PendingEffect ||
+		if current.ExecutionGeneration != task.ExecutionGeneration ||
+			current.State != store.Running || current.PendingEffect != task.PendingEffect ||
 			current.ReconcileAction != task.ReconcileAction {
 			return store.ErrConflict
 		}
@@ -402,7 +406,8 @@ func (e *Engine) markLeadEditDone(ctx context.Context, task *store.Task, row sto
 		if err != nil {
 			return err
 		}
-		if current.State != store.Running || current.Branch != task.Branch ||
+		if current.ExecutionGeneration != task.ExecutionGeneration ||
+			current.State != store.Running || current.Branch != task.Branch ||
 			current.PendingEffect != task.PendingEffect {
 			return store.ErrConflict
 		}
@@ -480,7 +485,8 @@ func (e *Engine) returnUnsentMetadataToLead(ctx context.Context, task *store.Tas
 		if err != nil {
 			return err
 		}
-		if current.State != store.Running || (current.PendingEffect != "" &&
+		if current.ExecutionGeneration != task.ExecutionGeneration ||
+			current.State != store.Running || (current.PendingEffect != "" &&
 			current.PendingEffect != "push:"+head && current.PendingEffect != "update_github_metadata:"+head) {
 			return store.ErrConflict
 		}
