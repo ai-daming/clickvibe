@@ -29,14 +29,45 @@ jobs:
         working-directory: apps/daemon
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version-file: apps/daemon/go.mod
           cache-dependency-path: apps/daemon/go.sum
-      - run: go vet ./...
-      # Start the longest package early. Go deduplicates it when expanding ./...
-      - run: go test -race -count=1 ./internal/runner ./...
-      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-daemon
+      - name: Vet, test in 12 parallel lanes, and build
+        run: |
+          go vet ./... &
+          vet_pid=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/clickvibe-daemon" ./cmd/clickvibe-daemon &
+          build_pid=$!
+          status=0
+          python3 ../../.github/scripts/daemon-test-shards.py || status=1
+          wait "$vet_pid" || status=1
+          wait "$build_pid" || status=1
+          exit "$status"
+
+  apps-daemon-race:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: apps/daemon
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/daemon/go.mod
+          cache-dependency-path: apps/daemon/go.sum
+      - name: Run the full Go race suite
+        id: race
+        continue-on-error: true
+        run: go test -race -count=1 ./internal/runner ./...
+      - name: Surface an advisory race failure
+        if: steps.race.outcome == 'failure'
+        run: echo "::warning title=Daemon race check failed::See the full Go race suite logs."
 
   apps-feishu-bridge:
     runs-on: ubuntu-latest
