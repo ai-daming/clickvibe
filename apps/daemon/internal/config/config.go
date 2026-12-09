@@ -99,6 +99,12 @@ type Role struct {
 	Model      string      `json:"model"`
 	Sandbox    string      `json:"sandbox,omitempty"`
 	DelegatePi *PiDelegate `json:"delegate_pi,omitempty"`
+	// FallbackModel optionally names a provider-qualified Pi backup model
+	// (for example "deepseek/deepseek-flash") that serves one failed
+	// inference when the primary is definitively rate limited. Only the
+	// worker role on the pi backend may configure it; omitted keeps the
+	// legacy single-model retry behavior.
+	FallbackModel string `json:"fallback_model,omitempty"`
 }
 
 // Roles assigns backends to the three agent roles.
@@ -610,6 +616,9 @@ func applyRoleOverlay(dst *Role, ov Role) {
 	if strings.TrimSpace(ov.Model) != "" {
 		dst.Model = strings.TrimSpace(ov.Model)
 	}
+	if strings.TrimSpace(ov.FallbackModel) != "" {
+		dst.FallbackModel = strings.TrimSpace(ov.FallbackModel)
+	}
 	if strings.TrimSpace(ov.Sandbox) != "" {
 		dst.Sandbox = strings.TrimSpace(ov.Sandbox)
 	}
@@ -770,6 +779,20 @@ func validateRepo(r Repo) error {
 		if entry.role.Sandbox != "" && !validSandboxes[entry.role.Sandbox] {
 			return fmt.Errorf("roles.%s.sandbox %q must be one of workspace-write/danger-full-access/read-only", entry.name, entry.role.Sandbox)
 		}
+		if ref := strings.TrimSpace(entry.role.FallbackModel); ref != "" {
+			if entry.name != "worker" {
+				return fmt.Errorf("roles.%s.fallback_model is only supported on the worker role", entry.name)
+			}
+			if entry.role.Backend != BackendPi {
+				return fmt.Errorf("roles.worker.fallback_model requires the %s backend, got %q", BackendPi, entry.role.Backend)
+			}
+			if err := validateQualifiedModel("roles.worker.fallback_model", ref); err != nil {
+				return err
+			}
+			if primary := strings.TrimSpace(entry.role.Model); primary != "" && primary != "default" && primary == ref {
+				return fmt.Errorf("roles.worker.fallback_model %q must differ from roles.worker.model", ref)
+			}
+		}
 		if entry.role.DelegatePi != nil {
 			if entry.name != "worker" {
 				return fmt.Errorf("roles.%s.delegate_pi is only supported on the worker role", entry.name)
@@ -783,6 +806,21 @@ func validateRepo(r Repo) error {
 			if err := validatePiDelegateToken("model", entry.role.DelegatePi.Model); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// validateQualifiedModel requires a non-empty provider-qualified model
+// reference such as "deepseek/deepseek-flash" with no control characters.
+func validateQualifiedModel(field, ref string) error {
+	provider, model, ok := strings.Cut(ref, "/")
+	if !ok || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" || model != strings.Trim(model, "/") {
+		return fmt.Errorf("%s %q must be provider-qualified as provider/model", field, ref)
+	}
+	for _, part := range []string{provider, model} {
+		if strings.ContainsFunc(part, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
+			return fmt.Errorf("%s %q contains unsupported whitespace or control characters", field, ref)
 		}
 	}
 	return nil

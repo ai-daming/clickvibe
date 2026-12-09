@@ -233,7 +233,17 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		if err != nil {
 			return fmt.Errorf("find Pi executable: %w", err)
 		}
-		managedChild, managedSpec, runtimeErr := piRuntime(path, spec)
+		var fallback piFallbackPlan
+		if d.cli.PiTurns != nil {
+			if ref := strings.TrimSpace(cfg.Role.FallbackModel); ref != "" {
+				fallback = piFallbackPlan{
+					primary:  sessionModel(cfg),
+					fallback: ref,
+					cooldown: d.cli.PiTurns.piCooldown(d.cli.StateDir).path(),
+				}
+			}
+		}
+		managedChild, managedSpec, runtimeErr := piRuntime(path, spec, fallback)
 		if runtimeErr != nil {
 			// Choose the legacy executable before starting a process or
 			// dispatching a prompt. Pi retains its native retry policy.
@@ -869,6 +879,19 @@ func (d *stdioDriver) onStderr(line []byte) {
 	defer d.mu.Unlock()
 	if d.config.Role.Backend == "pi" {
 		kind := "stderr"
+		if wait, ok := strings.CutPrefix(detail, "clickvibe-pi-cooldown: "); ok {
+			if ref, cause, ok := piCooldownReport(wait); ok {
+				if p := d.cli.PiTurns; p != nil {
+					p.piCooldown(d.cli.StateDir).cool(ref, time.Now().Add(piCooldownTTL), cause)
+				}
+				if d.turn != nil {
+					d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
+						TS: time.Now(), Type: "waiting", Action: "cooling " + ref + " after " + cause,
+					}})
+				}
+				return
+			}
+		}
 		if wait, ok := strings.CutPrefix(detail, "clickvibe-pi-wait: "); ok {
 			kind, detail = "waiting", wait
 		}
