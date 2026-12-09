@@ -847,6 +847,8 @@ func TestIntakeRetryFinalEnqueueSQLiteRecovery(t *testing.T) {
 
 func setRetryTestReceipt(t *testing.T, ctx context.Context, fs *fakeStore, key string, status, receipt string) {
 	t.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	for i := range fs.outbox {
 		if fs.outbox[i].Key == key {
 			fs.outbox[i].Status, fs.outbox[i].MessageID = status, receipt
@@ -854,6 +856,150 @@ func setRetryTestReceipt(t *testing.T, ctx context.Context, fs *fakeStore, key s
 		}
 	}
 	t.Fatalf("no outbox row for %s", key)
+}
+
+func TestRunDrainRechecksRoundWhenReceiptChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const poll = closurePoll
+		const through, receipt = "om_user", "om_card"
+		ctx := t.Context()
+		fs := &cleanupCountingStore{fakeStore: newFakeStore()}
+		stages := make(chan agentProgress, 1)
+		stages <- toolProgress("read", "web/src/App.tsx", false, false)
+		svc := newCardCleanupRunner(t, fs, &progressTestAgent{stages: stages})
+		in := store.Intake{
+			ID: "in_receipt_change", Bot: "bot", ChatID: "chat", RootMessageID: "om_root",
+			Repo: "owner/repo", RequesterOpenID: "ou_req", State: StateCollecting,
+		}
+		if _, err := fs.CreateIntake(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.AddMessage(ctx, store.Message{
+			IntakeID: in.ID, MessageID: through, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+			Text: "你好", CreatedAt: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		anchor := intakeCardKey(in.ID, through)
+		if err := svc.enqueueIntakeCard(ctx, &in, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+			t.Fatal(err)
+		}
+		setRetryTestReceipt(t, ctx, fs.fakeStore, anchor, store.OutboxSent, receipt)
+		firstRound := intakeAnalysisRoundKey(in.ID, through, 1)
+		if err := svc.enqueueIntakeCard(ctx, &in, firstRound, "分析未完成", store.IntakeCard{
+			Anchor: anchor, Finished: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		drain, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- svc.RunDrain(drain, ctx) }()
+		defer func() {
+			if stages != nil {
+				close(stages)
+			}
+			stop()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("RunDrain = %v, want context.Canceled", err)
+			}
+		}()
+
+		time.Sleep(5*poll + poll/2)
+		synctest.Wait()
+		if got := fs.closeCount(); got != 1 {
+			t.Fatalf("closure calls while the failure receipt is pending = %d, want 1", got)
+		}
+		setRetryTestReceipt(t, ctx, fs.fakeStore, firstRound, store.OutboxSent, receipt)
+		time.Sleep(2*time.Second + poll)
+		synctest.Wait()
+		if _, err := fs.OutboxItem(ctx, anchor+"/update/attempt/2/0"); err != nil {
+			t.Fatalf("new receipt for the unchanged message did not reopen round 2 progress: %v", err)
+		}
+		if got := fs.closeCount(); got != 1 {
+			t.Fatalf("closure calls with round 2 still in flight = %d, want 1", got)
+		}
+		close(stages)
+		stages = nil
+		time.Sleep(4 * poll)
+		synctest.Wait()
+		if got := fs.closeCount(); got != 2 {
+			t.Fatalf("closure calls after round 2 settles = %d, want first observation and final sweep", got)
+		}
+	})
+}
+
+type terminalCleanupFailureStore struct {
+	*cleanupCountingStore
+	failFinal bool
+}
+
+func (f *terminalCleanupFailureStore) CloseIntakeCards(ctx context.Context, id, keepThrough, text string) error {
+	err := f.cleanupCountingStore.CloseIntakeCards(ctx, id, keepThrough, text)
+	if keepThrough == "" && f.failFinal {
+		f.failFinal = false
+		return errors.New("injected terminal close failure")
+	}
+	return err
+}
+
+func TestRunDrainRetriesFailedTerminalCardCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const poll = closurePoll
+		const through = "om_cancel"
+		ctx := t.Context()
+		fs := &terminalCleanupFailureStore{
+			cleanupCountingStore: &cleanupCountingStore{fakeStore: newFakeStore()}, failFinal: true,
+		}
+		in := store.Intake{
+			ID: "in_terminal_close", Bot: "bot", ChatID: "chat", RootMessageID: "om_root",
+			Repo: "owner/repo", RequesterOpenID: "ou_req", State: StateCollecting,
+		}
+		if _, err := fs.CreateIntake(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.AddMessage(ctx, store.Message{
+			IntakeID: in.ID, MessageID: through, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+			Text: "取消", CreatedAt: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		agent := &fakeAgent{results: []Result{{
+			Intent: IntentCancel, DecisionMessageID: through, DecisionSenderOpenID: in.RequesterOpenID,
+		}}}
+		svc := newCardCleanupRunner(t, fs, agent)
+		drain, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- svc.RunDrain(drain, ctx) }()
+		defer func() {
+			stop()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("RunDrain = %v, want context.Canceled", err)
+			}
+		}()
+		time.Sleep(5*poll + poll/2)
+		synctest.Wait()
+		pending, err := fs.ListPendingIntakes(ctx)
+		if err != nil || len(pending) != 0 {
+			t.Fatalf("pending list after committed cancellation = %v, %v", pending, err)
+		}
+		if got := fs.closeCount(); got != 2 {
+			t.Fatalf("closure calls during terminal cleanup backoff = %d, want 2", got)
+		}
+		time.Sleep(backoffStep)
+		synctest.Wait()
+		if got := fs.closeCount(); got != 3 {
+			t.Fatalf("closure calls after terminal cleanup recovery = %d, want 3", got)
+		}
+		if got := agent.callCount(); got != 1 {
+			t.Fatalf("analysis calls after terminal cleanup recovery = %d, want 1", got)
+		}
+		svc.mu.Lock()
+		retained := svc.cardCleanup[in.ID] != nil || svc.failureCount[in.ID] != 0
+		svc.mu.Unlock()
+		if retained {
+			t.Fatal("completed intake retained card cleanup or failure state")
+		}
+	})
 }
 
 func TestIntakeRunnerSameCardRetryRounds(t *testing.T) {

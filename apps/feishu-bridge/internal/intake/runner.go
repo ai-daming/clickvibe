@@ -65,6 +65,8 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 
 	t := time.NewTicker(poll)
 	defer t.Stop()
+	var listFailures int
+	var nextList time.Time
 	for {
 		select {
 		case <-drain.Done():
@@ -76,10 +78,22 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 		if err := drain.Err(); err != nil {
 			return err
 		}
+		if time.Now().Before(nextList) {
+			continue
+		}
 		pending, err := s.be.ListPendingIntakes(drain)
 		if err != nil {
-			continue // transient store failure: quiet retry next tick
+			if drain.Err() != nil {
+				return drain.Err()
+			}
+			logIntakeStoreFailure("", "intake:list", err)
+			listFailures++
+			nextList = time.Now().Add(intakeBackoff(listFailures))
+			continue
 		}
+		listFailures = 0
+		listedCount := len(pending)
+		pending = s.appendIntakeCleanup(pending)
 		for i := range pending {
 			// Stop admitting mid-batch: a cancellation racing the loop must
 			// not launch more attempts.
@@ -87,7 +101,8 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 				return err
 			}
 			in := pending[i]
-			if in.State != StateCollecting {
+			cleanupOnly := i >= listedCount
+			if !cleanupOnly && in.State != StateCollecting {
 				// A live promoting row belongs to an in-flight attempt in
 				// this or another process; the app's startup recovery owns
 				// stale ones. Never auto-mark from the ticker.
@@ -110,7 +125,7 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 			// Launch without blocking the ticker: the semaphore is acquired
 			// inside the goroutine to keep processing parallelism bounded.
 			wg.Add(1)
-			go func(in store.Intake) {
+			go func(in store.Intake, cleanupOnly bool) {
 				defer wg.Done()
 				// Release the inflight marker on every exit path, including
 				// the drain-aware semaphore loss below.
@@ -133,10 +148,39 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 				if err := drain.Err(); err != nil {
 					return
 				}
-				s.processIntake(op, in)
-			}(in)
+				s.processScheduledIntake(op, in.ID, cleanupOnly)
+			}(in, cleanupOnly)
 		}
 	}
+}
+
+// Leaving the pending list can mean a transition out of collecting or
+// simply that the last message was handled. Give outstanding card cleanup
+// a local-only pass in either case.
+func (s *Service) appendIntakeCleanup(pending []store.Intake) []store.Intake {
+	listed := make(map[string]bool, len(pending))
+	for _, in := range pending {
+		listed[in.ID] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, cards := range s.cardCleanup {
+		if listed[id] || s.inflight[id] {
+			continue
+		}
+		if cards.sweptAll && cards.final == nil {
+			delete(s.cardCleanup, id)
+		} else {
+			pending = append(pending, store.Intake{ID: id})
+		}
+	}
+	for id := range s.failureCount {
+		if !listed[id] && !s.inflight[id] && s.cardCleanup[id] == nil {
+			delete(s.failureCount, id)
+			delete(s.failureBackoff, id)
+		}
+	}
+	return pending
 }
 
 // deferFailure records a bounded backoff after an agent/store failure so
@@ -145,11 +189,15 @@ func (s *Service) deferFailure(intakeID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failureCount[intakeID]++
+	s.failureBackoff[intakeID] = time.Now().Add(intakeBackoff(s.failureCount[intakeID]))
+}
+
+func intakeBackoff(failures int) time.Duration {
 	next := backoffStep
-	for failure := 1; failure < s.failureCount[intakeID] && next < backoffMax; failure++ {
+	for failure := 1; failure < failures && next < backoffMax; failure++ {
 		next = min(next*2, backoffMax)
 	}
-	s.failureBackoff[intakeID] = time.Now().Add(next)
+	return next
 }
 
 func (s *Service) clearFailure(intakeID string) {
@@ -162,59 +210,145 @@ func (s *Service) clearFailure(intakeID string) {
 const (
 	backoffStep = 5 * time.Second
 	backoffMax  = 60 * time.Second
+	cardEnded   = "本轮分析已结束。"
+	cardStopped = "本轮分析已中断。"
+	cardNewTurn = "本轮分析已结束，点点会按最新消息继续处理。"
 )
+
+type intakeCardCleanup struct {
+	through  string
+	sweptAll bool
+	final    *intakeFinalCleanup
+}
+
+type intakeFinalCleanup struct {
+	through string
+	text    string
+	retry   bool
+	round   int // zero for replay before round selection
+}
+
+func logIntakeStoreFailure(id, phase string, err error) {
+	slog.Warn("intake store operation failed", "intake", id,
+		"phase", phase, "cause", store.RootReactionPersistenceCause(err))
+}
+
+func (s *Service) intakeStoreFailure(id, phase string, err error) {
+	logIntakeStoreFailure(id, phase, err)
+	s.deferFailure(id)
+}
+
+func (s *Service) forgetIntakeCleanup(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.cardCleanup, id)
+	delete(s.failureCount, id)
+	delete(s.failureBackoff, id)
+}
 
 // processIntake handles one debounced batch for a single intake. It is
 // never invoked concurrently for the same intake ID.
 func (s *Service) processIntake(ctx context.Context, in store.Intake) {
-	// Recheck batch state on fetch: the intake may have changed while queued.
-	fresh, err := s.be.IntakeByID(ctx, in.ID)
-	if err != nil || fresh == nil {
+	s.processScheduledIntake(ctx, in.ID, false)
+}
+
+func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanupOnly bool) {
+	if ctx.Err() != nil {
 		return
 	}
+	// Recheck batch state on fetch: the intake may have changed while queued.
+	fresh, err := s.be.IntakeByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && fresh == nil) {
+		s.forgetIntakeCleanup(id)
+		return
+	}
+	if err != nil {
+		s.intakeStoreFailure(id, "intake:read", err)
+		return
+	}
+	if fresh.State == StatePromoting {
+		return
+	}
+	s.mu.Lock()
+	cards := s.cardCleanup[id]
+	if cards == nil {
+		cards = &intakeCardCleanup{}
+		s.cardCleanup[id] = cards
+	}
+	s.mu.Unlock()
+
 	if fresh.State != StateCollecting {
-		if fresh.State != StatePromoting {
-			s.closeIntakeCards(ctx, fresh.ID, "", "本轮分析已结束。")
+		text := cardEnded
+		if cards.final != nil {
+			text = cards.final.text
+		}
+		if (cards.sweptAll && cards.final == nil) || s.closeIntakeCards(ctx, id, "", text) {
+			s.forgetIntakeCleanup(id)
 		}
 		return
 	}
-	in = *fresh
+	in := *fresh
+	if cards.final != nil && !s.finishIntakeCleanup(ctx, in.ID, cards) {
+		return
+	}
 
 	rows, err := s.be.Messages(ctx, in.ID)
 	if err != nil {
+		s.intakeStoreFailure(in.ID, "intake:messages", err)
 		return
 	}
 	batch := unhandledUserRows(rows)
 	if len(batch) == 0 {
-		s.closeIntakeCards(ctx, in.ID, "", "本轮分析已结束。")
+		if !cards.sweptAll && !s.closeIntakeCards(ctx, in.ID, "", cardEnded) {
+			return
+		}
+		cards.through, cards.sweptAll = "", true
+		s.clearFailure(in.ID)
+		return
+	}
+	if cleanupOnly {
+		// A user message arrived after the list read. Leave admission to
+		// the next poll with that message present in the pending list.
 		return
 	}
 	last := batch[len(batch)-1]
-	s.closeIntakeCards(ctx, in.ID, last.MessageID, "本轮分析已结束，点点会按最新消息继续处理。")
+	if cards.through != last.MessageID {
+		cards.sweptAll = false
+		if !s.closeIntakeCards(ctx, in.ID, last.MessageID, cardNewTurn) {
+			return
+		}
+		cards.through = last.MessageID
+	}
 	pendingPreflight := latestPreflightNotice(rows) >= 0
 	s.mu.Lock()
 	failuresBeforeBatch := s.failureCount[in.ID]
 	s.mu.Unlock()
-	round := 1
-	roundSelected := false
+	round := 0
+	// Replay can change local delivery state before debounce. Actual work
+	// can also reopen a card for the same message, so it needs a fresh
+	// final sweep even when the initial supersession sweep was cached.
+	finalCleanupNeeded := false
 	defer func() {
+		if !finalCleanupNeeded {
+			return
+		}
 		settleCtx, cancel := settleContext(ctx)
 		defer cancel()
-		text := "本轮分析已结束。"
-		keepThrough := ""
+		final := &intakeFinalCleanup{
+			through: last.MessageID, text: cardEnded, round: round,
+		}
 		if ctx.Err() != nil {
-			text = "本轮分析已中断。"
+			final.text = cardStopped
 		} else if !pendingPreflight {
 			s.mu.Lock()
-			retry := s.failureCount[in.ID] > failuresBeforeBatch
+			final.retry = s.failureCount[in.ID] > failuresBeforeBatch
 			s.mu.Unlock()
-			if retry && s.keepRetryBatch(settleCtx, in, last.MessageID, round, roundSelected) {
-				keepThrough = last.MessageID
-			}
 		}
-		s.closeIntakeCards(settleCtx, in.ID, keepThrough, text)
+		cards.final = final
+		s.finishIntakeCleanup(settleCtx, in.ID, cards)
 	}()
 	if s.replaySummaryFailure(ctx, &in, rows, batch) {
+		finalCleanupNeeded = true
 		return
 	}
 	all := slices.DeleteFunc(rows, func(row store.Message) bool {
@@ -232,14 +366,17 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// and its receipt never synthesized or trusted. The payload itself is
 	// checked on the barrier's own reads below.
 	if markerIdx >= 0 && !feishu.FitsPlainOutgoingBudget(all[markerIdx].Text) {
+		finalCleanupNeeded = true
 		s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
 		return
 	}
 	if through, ok := unhandledPreflightBatch(all, markerIdx); ok {
+		finalCleanupNeeded = true
 		s.enqueuePreflightNotice(ctx, &in, all[markerIdx].Text, through)
 		return
 	}
 	if s.replayScopeReply(ctx, &in, all, batch) {
+		finalCleanupNeeded = true
 		return
 	}
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
@@ -249,21 +386,22 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if markerIdx < 0 {
 		round, err = s.intakeAnalysisRound(ctx, in, last.MessageID)
 		if err != nil {
-			slog.Warn("could not read intake analysis outcome", "intake", in.ID, "phase", "intake:analysis",
-				"error", ghDiagnostic(err.Error()))
-			s.deferFailure(in.ID)
+			s.intakeStoreFailure(in.ID, "intake:analysis", err)
 			return
 		}
-		roundSelected = true
 		if round == 0 {
+			s.clearFailure(in.ID)
 			return
 		}
 	}
 
 	atts, err := s.be.Attachments(ctx, in.ID)
 	if err != nil {
+		s.intakeStoreFailure(in.ID, "intake:attachments", err)
 		return
 	}
+	round = max(round, 1)
+	finalCleanupNeeded = true
 	// Full ordered history including prior user turns and assistant replies
 	// so multi-turn pre-research sees the whole conversation; each turn
 	// carries its role and handled flag. The latest persisted preflight
@@ -577,38 +715,54 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 }
 
-// A retryable exit leaves the current card open for another attempt. Local
-// replay helpers can back off before round selection, so consult the same
-// receipt gate then. The sweep still recognizes terminals and closes other
-// batches. An unreadable batch is left for a later pass to classify.
-func (s *Service) keepRetryBatch(ctx context.Context, in store.Intake, through string, round int, roundSelected bool) bool {
-	if roundSelected && round <= 1 {
-		return false
-	}
-	current, err := s.be.IntakeByID(ctx, in.ID)
-	if err == nil && (current == nil || current.State != StateCollecting) {
-		return false
-	}
-	if err == nil {
-		var rows []store.Message
-		rows, err = s.be.Messages(ctx, in.ID)
-		if err == nil {
-			batch := unhandledUserRows(rows)
-			if len(batch) == 0 || batch[len(batch)-1].MessageID != through || latestPreflightNotice(rows) >= 0 {
-				return false
-			}
-			if roundSelected {
-				return true
-			}
-			round, err = s.intakeAnalysisRound(ctx, *current, through)
-			if err == nil {
-				return round > 1
-			}
+func (s *Service) finishIntakeCleanup(ctx context.Context, id string, cards *intakeCardCleanup) bool {
+	final := cards.final
+	keepThrough := ""
+	if final.retry {
+		keep, err := s.keepRetryBatch(ctx, id, *final)
+		if err != nil {
+			s.intakeStoreFailure(id, "intake:close:verify", err)
+			return false
+		}
+		if keep {
+			keepThrough = final.through
 		}
 	}
-	slog.Warn("could not verify intake batch for card cleanup", "intake", in.ID, "phase", "intake:close",
-		"error", ghDiagnostic(err.Error()))
+	if !s.closeIntakeCards(ctx, id, keepThrough, final.text) {
+		return false
+	}
+	cards.final = nil
+	cards.sweptAll = keepThrough == ""
 	return true
+}
+
+// A retryable exit can leave the current card open for another attempt.
+// Local replay helpers can back off before round selection, so consult
+// the same receipt gate then.
+func (s *Service) keepRetryBatch(ctx context.Context, id string, final intakeFinalCleanup) (bool, error) {
+	if final.round == 1 {
+		return false, nil
+	}
+	current, err := s.be.IntakeByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || current == nil || current.State != StateCollecting {
+		return false, err
+	}
+	rows, err := s.be.Messages(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	batch := unhandledUserRows(rows)
+	if len(batch) == 0 || batch[len(batch)-1].MessageID != final.through || latestPreflightNotice(rows) >= 0 {
+		return false, nil
+	}
+	if final.round > 1 {
+		return true, nil
+	}
+	round, err := s.intakeAnalysisRound(ctx, *current, final.through)
+	return round > 1, err
 }
 
 // Publish snapshots in one topic card, retaining short-lived tool events
@@ -707,11 +861,12 @@ func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, thro
 	}
 }
 
-func (s *Service) closeIntakeCards(ctx context.Context, id, keepThrough, text string) {
-	if err := s.be.CloseIntakeCards(ctx, id, keepThrough, text); err != nil && ctx.Err() == nil {
-		slog.Warn("could not enqueue abandoned Intake card closure", "intake", id,
-			"phase", "intake:close", "cause", store.RootReactionPersistenceCause(err))
+func (s *Service) closeIntakeCards(ctx context.Context, id, keepThrough, text string) bool {
+	if err := s.be.CloseIntakeCards(ctx, id, keepThrough, text); err != nil {
+		s.intakeStoreFailure(id, "intake:close", err)
+		return false
 	}
+	return true
 }
 
 func intakeCardKey(intakeID, through string) string {
