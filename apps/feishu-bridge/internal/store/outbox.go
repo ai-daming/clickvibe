@@ -1987,10 +1987,72 @@ const ExecutionFallbackKeyPrefix = "execution-fallback:"
 // leaves the refused row pending, so the next poll re-observes the
 // deterministic refusal and retries the conversion (the ordinary retry
 // deadline parks it as the local recovery record if the store keeps
-// failing). Only reply-card and finished anchor creates qualify: a refused
-// plain progress create keeps the established create-retry/park contract
+// failing). The caller renders text from the newest lifecycle snapshot
+// queued for the same anchor/task (NewestExecutionAnchorUpdate) — or from
+// the refused row alone when none exists — and names that row's key in
+// latestUpdateKey: a newer update row that appeared meanwhile aborts the
+// conversion, keeping the refused row pending so the next poll renders the
+// newer state and a stale claim never persists over an existing backlog.
+// Only reply-card and finished anchor creates qualify: a refused plain
+// progress create keeps the established create-retry/park contract
 // (complete without a receipt on refusal, pending under uncertainty).
-func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, text string) error {
+// NewestExecutionAnchorUpdate returns the newest lifecycle snapshot queued
+// for one refused execution anchor after the given row id — the update row
+// whose card state (queued / active / final) the refusal fallback must
+// carry so the visible status never regresses behind an already-queued
+// backlog. The lookup walks the bounded <anchor>/update/ key span (the
+// same index range the coalescing probes use), decodes each candidate and
+// enforces the anchor and — when the refused row names a task — the task
+// scope, so another round's or another task's rows are never folded.
+func (s *Store) NewestExecutionAnchorUpdate(ctx context.Context, anchor, taskID string, afterID int) (Outbox, error) {
+	var found Outbox
+	err := s.Change(ctx, func(tx *Tx) error {
+		row, err := newestExecutionAnchorUpdateTx(tx, anchor, taskID, int64(afterID))
+		if err != nil {
+			return err
+		}
+		found = row
+		return nil
+	})
+	if err != nil {
+		return Outbox{}, err
+	}
+	return found, nil
+}
+
+// newestExecutionAnchorUpdateTx is the in-transaction selection the
+// fallback conversion verifies against: newest-by-id card update of the
+// anchor's own update span passing the anchor and task scope checks.
+func newestExecutionAnchorUpdateTx(tx *Tx, anchor, taskID string, afterID int64) (Outbox, error) {
+	rows, err := tx.Query(
+		"SELECT "+outboxColumns+" FROM outbox"+
+			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC",
+		anchor+executionCardUpdateInfix, anchor+"/update0", afterID)
+	if err != nil {
+		return Outbox{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		candidate, err := scanOutbox(rows)
+		if err != nil {
+			return Outbox{}, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || p.IntakeCard.Anchor != anchor {
+			continue
+		}
+		// Task scope: a named task on the refused row never folds a newer
+		// snapshot naming a different task; blank legacy task ids stay
+		// compatible within the same anchor.
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		return candidate, rows.Err()
+	}
+	return Outbox{}, ErrNotFound
+}
+
+func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, latestUpdateKey, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("%w: execution create text fallback %s refused: empty text", ErrConflict, key)
 	}
@@ -2017,6 +2079,19 @@ func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, tex
 		}
 		if !card.ReplyCard && !card.Finished {
 			return fmt.Errorf("%w: execution create text fallback %s refused: plain progress create keeps the create-retry contract", ErrConflict, key)
+		}
+		// Consistency: the rendered text folded the newest lifecycle status
+		// as of the caller's read. If a newer update row appeared since (the
+		// SSE loop keeps enqueueing), refuse so the refused row stays pending
+		// and the next poll re-renders with the newer state — a stale claim
+		// never persists over an existing newer backlog.
+		latest, err := newestExecutionAnchorUpdateTx(tx, card.Anchor, p.ExecutionTaskID, int64(item.ID))
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if latest.Key != latestUpdateKey {
+			return fmt.Errorf("%w: execution create text fallback %s refused: newest lifecycle row %q does not match the rendered %q",
+				ErrConflict, key, latest.Key, latestUpdateKey)
 		}
 		replyTo := p.ReplyTo
 		if replyTo == "" {

@@ -2020,10 +2020,10 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 	}
 
 	newReplyCreate()
-	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, ""); err == nil {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", ""); err == nil {
 		t.Fatal("empty fallback text accepted")
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, fallbackText); err != nil {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", fallbackText); err != nil {
 		t.Fatalf("qualifying reply-card create refused: %v", err)
 	}
 	refused, err := db.OutboxItem(ctx, executionTestAnchor)
@@ -2042,7 +2042,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 	}
 	// The refused row can never be converted twice, and a replayed refusal
 	// on the completed row is refused without touching the derived row.
-	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, fallbackText); !errors.Is(err, ErrConflict) {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", fallbackText); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second conversion = %v, want ErrConflict", err)
 	}
 	again, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor)
@@ -2062,7 +2062,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, progress, fallbackText); !errors.Is(err, ErrConflict) {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, progress, "", fallbackText); !errors.Is(err, ErrConflict) {
 		t.Fatalf("plain progress create converted: %v", err)
 	}
 	update := executionTestAnchor + "/update/9"
@@ -2070,7 +2070,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, update, fallbackText); !errors.Is(err, ErrConflict) {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, update, "", fallbackText); !errors.Is(err, ErrConflict) {
 		t.Fatalf("update row converted: %v", err)
 	}
 
@@ -2085,7 +2085,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 		RootMessageID: "om_root", IssueKey: "o/r#1", Payload: finishedPayload}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, finished, "已合并交付"); err != nil {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, finished, "", "已合并交付"); err != nil {
 		t.Fatalf("finished create refused: %v", err)
 	}
 	finalRow, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+finished)
@@ -2114,7 +2114,7 @@ func TestExecutionCreateFallbackRowDeliversThroughCompletion(t *testing.T) {
 		RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "已收到你的答复，任务已重新排队，继续处理。"); err != nil {
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", "已收到你的答复，任务已重新排队，继续处理。"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CompleteOutbox(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor, "om_fallback_text", "ot_thread"); err != nil {
@@ -2217,8 +2217,14 @@ func TestExecutionFallbackStaysOutsideProjectionNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey,
-		"已收到你的答复，任务已重新排队，继续处理。\n收到回复（飞书）：用方案A"); err != nil {
+	// The app renders from the newest applicable lifecycle snapshot (the
+	// final row) and names its key; the conversion verifies it in-tx.
+	latest, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t1", 0)
+	if err != nil || latest.Key != finalKey {
+		t.Fatalf("newest lifecycle row = %s (%v), want %s", latest.Key, err, finalKey)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, latest.Key,
+		"已收到你的答复。\n等待补充信息\n收到回复（飞书）：用方案A"); err != nil {
 		t.Fatal(err)
 	}
 	fallbackKey := ExecutionFallbackKeyPrefix + replyKey
@@ -2234,16 +2240,16 @@ func TestExecutionFallbackStaysOutsideProjectionNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(p.Text, "已收到你的答复") || !strings.Contains(p.Text, "收到回复（飞书）：用方案A") ||
-		strings.Contains(p.Text, "等待补充信息") {
-		t.Fatalf("fallback text does not reflect the refused queued phase: %q", p.Text)
+		!strings.Contains(p.Text, "等待补充信息") || strings.Contains(p.Text, "已重新排队") {
+		t.Fatalf("fallback text does not carry the newest final status with the retained reply: %q", p.Text)
 	}
 
 	// The newest card projection is still the final row, both for the
 	// coordinator's latest-progress read and the claim-time newest-row
 	// classification; the fallback never overrides it by ID.
-	latest, err := db.LatestExecutionCardProgress(ctx, firstAnchor)
-	if err != nil || latest.Key != finalKey {
-		t.Fatalf("latest execution projection = %s (%v), want the newest lifecycle row %s", latest.Key, err, finalKey)
+	projection, err := db.LatestExecutionCardProgress(ctx, firstAnchor)
+	if err != nil || projection.Key != finalKey {
+		t.Fatalf("latest execution projection = %s (%v), want the newest lifecycle row %s", projection.Key, err, finalKey)
 	}
 	if err := db.Change(ctx, func(tx *Tx) error {
 		id, err := latestExecutionRowIDTx(tx, firstAnchor)
@@ -2270,5 +2276,73 @@ func TestExecutionFallbackStaysOutsideProjectionNamespace(t *testing.T) {
 	}
 	if one != 1 {
 		t.Fatalf("fallback delivery recorded %d timeline rows, want one visible message", one)
+	}
+}
+
+// TestExecutionCreateFallbackFoldsNewestLifecycleRow pins the fold contract
+// (issue #417 review): the fallback text is rendered from the newest
+// lifecycle snapshot queued for the same anchor/task, and the conversion
+// aborts when a newer update row appeared since that read — the refused row
+// stays pending so the next poll re-renders with the newer state and a
+// stale claim never persists over an existing backlog.
+func TestExecutionCreateFallbackFoldsNewestLifecycleRow(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	replyKey := executionTestAnchor + "/resume/2"
+	seedRow := func(key string, phase string, finished, waiting bool, text string) {
+		t.Helper()
+		card := &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: phase, Finished: finished, WaitingForInput: waiting}
+		payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: text, IntakeCard: card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: "bot", ChatID: "oc_chat",
+			RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The refused reply-card create, then a newer running update.
+	replyCard := &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "queued", ReplyCard: true,
+		ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", IntakeCard: replyCard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: replyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	runningKey := replyKey + "/update/state/running/3"
+	seedRow(runningKey, "running", false, false, "")
+
+	// The caller reads the newest applicable lifecycle row for the fold.
+	latest, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t1", 0)
+	if err != nil || latest.Key != runningKey {
+		t.Fatalf("newest lifecycle row = %s (%v), want %s", latest.Key, err, runningKey)
+	}
+	// Rendering from a stale read (no row named) aborts inside the
+	// transaction and leaves the refused row pending for a re-render.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale fold accepted: %v", err)
+	}
+	if row, err := db.OutboxItem(ctx, replyKey); err != nil || row.Status != OutboxPending {
+		t.Fatalf("stale fold changed the refused row: %+v %v", row, err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+replyKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale fold staged a fallback row: %v", err)
+	}
+	// A task-scoped lookup never folds another task's rows in the same
+	// anchor namespace.
+	if _, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t2", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task row folded: %v", err)
+	}
+	// Rendering from the current newest row converts.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, latest.Key,
+		"已收到你的答复，任务继续执行中。\n收到回复（飞书）：用方案A"); err != nil {
+		t.Fatalf("current fold refused: %v", err)
+	}
+	if row, err := db.OutboxItem(ctx, replyKey); err != nil || row.Status != OutboxSent || row.MessageID != "" {
+		t.Fatalf("converted refused row = %+v %v", row, err)
 	}
 }

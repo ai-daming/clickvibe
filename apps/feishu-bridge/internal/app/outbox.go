@@ -362,8 +362,28 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			// established create-retry/park contract and ordinary Intake rows
 			// keep their completion behavior below.
 			if execution && (card.ReplyCard || card.Finished) {
-				text := executionCreateFallbackText(card, p)
-				if ferr := a.Store.PrepareExecutionCreateTextFallback(ctx, item.Key, text); ferr != nil {
+				// Fold the newest lifecycle snapshot queued for the same
+				// anchor/task into the fallback, so a backlog of newer
+				// running/reviewing/final rows (which can only complete
+				// silently once the anchor is dead) never leaves a stale
+				// "requeued" claim as the last visible status. The store
+				// re-verifies the newest row inside the conversion and
+				// aborts when it changed since this read.
+				latest, latestErr := a.Store.NewestExecutionAnchorUpdate(ctx, card.Anchor, p.ExecutionTaskID, item.ID)
+				if latestErr != nil && !errors.Is(latestErr, store.ErrNotFound) {
+					if ctx.Err() == nil {
+						a.logger().Warn("execution create fallback scope read failed; row stays pending",
+							"key", item.Key, "phase", phase, "error", err,
+							"persist_cause", store.RootReactionPersistenceCause(latestErr))
+					}
+					return true
+				}
+				latestKey := ""
+				if latestErr == nil {
+					latestKey = latest.Key
+				}
+				text := executionCreateFallbackText(card, p, &latest, latestErr == nil)
+				if ferr := a.Store.PrepareExecutionCreateTextFallback(ctx, item.Key, latestKey, text); ferr != nil {
 					if ctx.Err() == nil {
 						a.logger().Warn("execution create text fallback not prepared; row stays pending",
 							"key", item.Key, "phase", phase, "error", err,
@@ -743,20 +763,54 @@ func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phra
 // executionCreateFallbackText renders the durable plain-text status a
 // refused execution-card create must keep visible: the accepted reply's
 // acknowledgement (the ordinary success text this card owns was
-// suppressed at inbound time), the lifecycle final, or a plain progress
-// note, each followed by the card's sanitized sections through the same
-// renderer the covered-card fallbacks use. The text stays inside the
+// suppressed at inbound time) plus the latest applicable lifecycle status,
+// each followed by the card's sanitized sections through the same renderer
+// the covered-card fallbacks use. The claim distinguishes queued, active
+// and final: with newer rows queued for the same anchor/task (a pending
+// update alone is no delivery proof, but its daemon-observed state is the
+// only chance to make it visible once the anchor is dead), the newest
+// snapshot's phase decides — active or final status instead of a stale
+// "requeued" — and its snapshot (which inherits the reply step and the
+// accumulated history) is the render source. Without any newer row the
+// refused row claims its own queued status. The text stays inside the
 // ordinary outgoing budget so the derived send never clips.
-func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayload) string {
-	final := p.Text
-	if final == "" {
-		if card.ReplyCard {
-			final = "已收到你的答复，任务已重新排队，继续处理。"
-		} else {
-			final = "以下为当前任务进展。"
+func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayload, latest *store.Outbox, hasLatest bool) string {
+	intro := "已收到你的答复，任务已重新排队，继续处理。"
+	source := card
+	text := p.Text
+	if hasLatest && latest != nil {
+		var snapshot store.OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &snapshot); err == nil && snapshot.IntakeCard != nil {
+			source = snapshot.IntakeCard
+			text = snapshot.Text
+			intro = "已收到你的答复。以下为当前任务进展。"
+			switch {
+			case source.Finished || source.WaitingForInput:
+				intro = "已收到你的答复。"
+			case executionFallbackActive(source.Phase):
+				intro = "已收到你的答复，任务继续执行中。"
+			}
 		}
 	}
-	return cardFallbackText(card, final, len(p.MentionOpenIDs))
+	final := text
+	switch {
+	case strings.TrimSpace(final) == "":
+		final = intro
+	case intro != "":
+		final = intro + "\n" + final
+	}
+	return cardFallbackText(source, final, len(p.MentionOpenIDs))
+}
+
+// executionFallbackActive reports whether the refused chain's newest
+// snapshot claims an active phase, so the fallback never presents a stale
+// "requeued" status for work that already moved on.
+func executionFallbackActive(phase string) bool {
+	switch phase {
+	case "running", "reviewing", "merging":
+		return true
+	}
+	return false
 }
 
 func cardWorkerSummary(card *store.IntakeCard) []string {

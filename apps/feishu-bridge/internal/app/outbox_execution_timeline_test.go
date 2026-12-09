@@ -697,9 +697,13 @@ func TestRefusedReplyCardCreateKeepsDurableTextFallback(t *testing.T) {
 		t.Fatalf("text fallback sends = %d, want exactly one", fx.textReplies.Load())
 	}
 	texts := fx.texts()
+	// The running update queued behind the refusal folds into the claim:
+	// active status, never the stale "requeued", with the retained reply.
 	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
-		!containsRunes(texts[0], "收到回复（飞书）：用方案A") {
-		t.Fatalf("fallback text lost the accepted reply: %q", texts)
+		!containsRunes(texts[0], "任务继续执行中") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") ||
+		containsRunes(texts[0], "已重新排队") {
+		t.Fatalf("running-backlog fallback claim is stale or lost the accepted reply: %q", texts)
 	}
 	fallback, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key)
 	if err != nil || fallback.Status != store.OutboxSent || fallback.MessageID == "" {
@@ -723,6 +727,34 @@ func TestRefusedReplyCardCreateKeepsDurableTextFallback(t *testing.T) {
 	// The frozen old anchor kept its receipt untouched.
 	if item, err := h.db.OutboxItem(ctx, timelineCardAnchor); err != nil || item.MessageID != execCardMessage {
 		t.Fatalf("frozen anchor receipt changed: %q %v", item.MessageID, err)
+	}
+}
+
+// TestRefusedQueuedCreateOnlyClaimsQueuedStatus pins the queued-only
+// refusal: with no newer lifecycle row queued for the same anchor, the one
+// durable fallback claims the accepted/queued status and nothing else.
+func TestRefusedQueuedCreateOnlyClaimsQueuedStatus(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
+		!containsRunes(texts[0], "已重新排队") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") {
+		t.Fatalf("queued-only fallback lost the accepted/queued status: %q", texts)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("queued-only refusal patched: %d", fx.patches.Load())
 	}
 }
 
@@ -905,10 +937,12 @@ func TestUUIDRecoveredCreateKeepsLaterConversationBelow(t *testing.T) {
 // fallback against a full backlog (issue #417 review): a queued reply-card
 // create, a newer running projection and a newest final projection are all
 // queued when Feishu refuses the create. The fallback stays outside the
-// projection namespace, so the newest lifecycle projection keeps its order,
-// the backlog completes without writes against the frozen anchor, and the
-// fallback delivers exactly its refused phase's claim — one idempotent
-// visible message.
+// projection namespace, folds the newest lifecycle status (the final row's
+// 等待补充信息 with the retained reply — the backlog rows can only complete
+// silently once the anchor is dead, so folding is the one chance to keep
+// the current state visible), the backlog completes without writes against
+// the frozen anchor, and the fallback delivers one idempotent visible
+// message whose claim matches the folded phase.
 func TestRefusedQueuedCreateKeepsBacklogLifecycleOrder(t *testing.T) {
 	fx := &execCardFixture{rejectNextReviewCreate: true}
 	h := newExecCardHarness(t, fx)
@@ -950,9 +984,13 @@ func TestRefusedQueuedCreateKeepsBacklogLifecycleOrder(t *testing.T) {
 		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
 	}
 	texts := fx.texts()
+	// The fallback folds the newest lifecycle status: the final row's
+	// 等待补充信息 with the retained reply, never a stale "requeued" claim.
 	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
-		!containsRunes(texts[0], "收到回复（飞书）：用方案A") || containsRunes(texts[0], "等待补充信息") {
-		t.Fatalf("fallback claim does not match the refused queued phase: %q", texts)
+		!containsRunes(texts[0], "等待补充信息") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") ||
+		containsRunes(texts[0], "已重新排队") {
+		t.Fatalf("fallback claim does not carry the newest final status with the retained reply: %q", texts)
 	}
 
 	// The newest card projection is still the newest lifecycle row — the
