@@ -45,6 +45,12 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 			return err
 		}
 		root = mapped
+		// Feishu topic groups include a ThreadID on the first message.
+		// When neither a parent nor an earlier topic is known, its own
+		// message ID is the reply target for a newly mentioned Intake.
+		if root == "" && msg.ParentID == "" && msg.MentionedBot {
+			root = msg.MessageID
+		}
 	}
 	if root == "" {
 		return nil
@@ -59,7 +65,7 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 	if !route.AllowIntake {
 		return nil
 	}
-	initial := msg.RootID == "" && msg.ThreadID == ""
+	initial := root == msg.MessageID && msg.ParentID == ""
 	if initial && (!msg.MentionedBot || (a.intakeCutoverMS > 0 && (!msg.CreatedAt.IsZero() && msg.CreatedAt.UnixMilli() < a.intakeCutoverMS))) {
 		return nil
 	}

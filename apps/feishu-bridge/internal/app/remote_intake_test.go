@@ -69,6 +69,50 @@ func TestRemoteIntakeStartsNewTopicWithoutRevivingLegacy(t *testing.T) {
 	}
 }
 
+func TestRemoteIntakeRecognizesNativeFeishuTopicRoot(t *testing.T) {
+	var creates int
+	a, route, _ := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/intakes" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var p struct {
+			Repo   string
+			Origin daemonclient.IntakeOrigin
+			Input  daemonclient.IntakeInput
+		}
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		creates++
+		if p.Origin.Conversation != "chat/topic-root" || p.Input.ID != "topic-root" {
+			t.Errorf("unexpected origin or message ID: %+v", p)
+		}
+		_ = json.NewEncoder(w).Encode(daemonclient.IntakeSession{
+			ID: "native-topic", Repo: p.Repo, Origin: &p.Origin, Status: "processing",
+		})
+	})
+	ctx := t.Context()
+	msg := feishu.Message{ChatID: route.ChatID, ThreadID: "native-thread", MessageID: "reply",
+		ParentID: "unknown-parent", SenderOpenID: "owner", MentionedBot: true, Text: "reply", CreatedAt: time.Now()}
+	if _, err := a.handleInbound(ctx, route.Bot, msg, false); err != nil {
+		t.Fatal(err)
+	}
+	if creates != 0 {
+		t.Fatal("a reply to an unknown topic started an intake")
+	}
+	msg.MessageID, msg.ParentID, msg.Text = "topic-root", "", "new requirement"
+	if _, err := a.handleInbound(ctx, route.Bot, msg, false); err != nil {
+		t.Fatal(err)
+	}
+	if creates != 1 {
+		t.Fatalf("native topic root produced %d create requests, want 1", creates)
+	}
+}
+
 func TestRemoteIntakeAcknowledgesOnlyConfirmedPromptDelivery(t *testing.T) {
 	sent := make(chan daemonclient.IntakeInput, 4)
 	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {

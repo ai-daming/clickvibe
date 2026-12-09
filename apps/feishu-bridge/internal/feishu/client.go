@@ -23,6 +23,7 @@ type Message struct {
 	ChatID       string
 	ChatType     string
 	RootID       string
+	ParentID     string
 	ThreadID     string
 	Text         string
 	// CreatedAt is the normalized message creation time (millisecond
