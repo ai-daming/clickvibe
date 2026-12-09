@@ -619,9 +619,26 @@ func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
 		testQueueCheckProxyPauseAndResume(t, "fatal: unable to access 'https://dependency.invalid/repo.git/': CONNECT tunnel failed, response 407",
 			"CONNECT tunnel failed, response 407", "128")
 	})
-	t.Run("curl connection timeout", func(t *testing.T) {
+	t.Run("curl connect tunnel gateway timeout", func(t *testing.T) {
+		// The CONNECT tunnel failure names the proxy hop, so a recoverable
+		// proxy-side gateway timeout keeps the pause for /resume.
+		const diagnostic = "curl: (7) CONNECT tunnel failed, response 504"
+		testQueueCheckProxyPauseAndResume(t, diagnostic, "CONNECT tunnel failed, response 504", "7")
+	})
+	t.Run("ambiguous curl connect timeout takes ordinary repair", func(t *testing.T) {
+		// A generic curl (28) timeout carries no route evidence: a bypassed
+		// direct stall and a hung proxy CONNECT emit the identical record,
+		// so it takes the ordinary, budget-bounded repair route.
 		const diagnostic = "curl: (28) Connection timed out after 500 milliseconds"
-		testQueueCheckProxyPauseAndResume(t, diagnostic, diagnostic, "28")
+		testQueueCheckAmbiguousTimeoutOrdinaryRepair(t, diagnostic, "28")
+	})
+	t.Run("resumed ordinary repair", func(t *testing.T) {
+		// After /resume with the proxy recovered, an ordinary check failure
+		// takes the ordinary repair route with its budget, never another
+		// proxy pause and never a remote write.
+		t.Setenv("QUEUE_ORDINARY_REPAIR", filepath.Join(t.TempDir(), "ordinary"))
+		testQueueCheckProxyPauseAndResume(t, "curl: (7) CONNECT tunnel failed, response 504",
+			"CONNECT tunnel failed, response 504", "7")
 	})
 	t.Run("curl via connection refused", func(t *testing.T) {
 		const cause = "Failed to connect to dependency.invalid port 443 via 127.0.0.1 after 0 ms: Could not connect to server"
@@ -644,6 +661,10 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 	f := newQueueEndToEndFixture(t, `if test ! -f "$QUEUE_PROXY_READY"; then
 		printf '%s\n' "$QUEUE_PROXY_DIAGNOSTIC" "$https_proxy" >&2
 		exit "$QUEUE_PROXY_EXIT_STATUS"
+	fi
+	if test -f "$QUEUE_ORDINARY_REPAIR"; then
+		printf '%s\n' 'integration test expected 200, got 500' >&2
+		exit 1
 	fi`)
 	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
 	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{
@@ -693,6 +714,43 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 	if err := os.WriteFile(os.Getenv("QUEUE_PROXY_READY"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if ordinary := os.Getenv("QUEUE_ORDINARY_REPAIR"); ordinary != "" {
+		// With the proxy recovered but the check failing ordinarily, /resume
+		// must take the ordinary repair route with its budget: no second
+		// proxy pause, no remote write, and the reviewed identity is cleared
+		// by the ordinary repair contract for candidate rework.
+		if err := os.WriteFile(ordinary, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedLeadActor(f.db, admitted.ID); err != nil {
+			t.Fatal(err)
+		}
+		resumed := resumeProofTask(t, f)
+		if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.ReviewedBaseSHA != base ||
+			resumed.CIRepairRounds != admitted.CIRepairRounds || resumed.PendingEffect != "" {
+			t.Fatalf("resume re-admitted a different delivery: %+v", resumed)
+		}
+		if err := f.engine.Run(f.ctx, resumed); err != nil {
+			t.Fatal(err)
+		}
+		repaired, err := f.db.Task(f.ctx, admitted.ID)
+		if err != nil || repaired.State != store.Queued || repaired.ResumeState != store.Running ||
+			repaired.CIRepairRounds != admitted.CIRepairRounds+1 ||
+			repaired.ReviewedSHA != "" || repaired.ApprovedSHA != "" || repaired.ReviewedBaseSHA != "" ||
+			repaired.PendingEffect != "" || repaired.ReconcileReason != "" {
+			t.Fatalf("ordinary repair disturbed the route: %+v, %v", repaired, err)
+		}
+		entry, err := f.db.MergeQueueEntry(f.ctx, req.Lane, admitted.ID)
+		if err != nil || entry.State != store.MergeRepair ||
+			!strings.Contains(entry.Reason, "expected 200, got 500") {
+			t.Fatalf("ordinary repair lost the queue entry cause: %+v, %v", entry, err)
+		}
+		if f.host.issueCloseCalls != 0 || f.leadCalls != 0 || f.reviews != 0 || f.originBase() != base {
+			t.Fatalf("ordinary repair performed remote or target work: closes=%d lead=%d reviews=%d",
+				f.host.issueCloseCalls, f.leadCalls, f.reviews)
+		}
+		return
+	}
 	resumed := resumeProofTask(t, f)
 	if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.ReviewedBaseSHA != base ||
 		resumed.CIRepairRounds != admitted.CIRepairRounds || resumed.PendingEffect != "" {
@@ -708,4 +766,76 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 			final, err, f.leadCalls, f.reviews, f.host.issueCloseCalls)
 	}
 	f.git(f.origin, "merge-base", "--is-ancestor", head, f.originBase())
+}
+
+// testQueueCheckAmbiguousTimeoutOrdinaryRepair pins the Runner route for a
+// generic curl connect timeout under a configured proxy: without route
+// evidence it takes the ordinary, budget-bounded repair route instead of
+// the proxy pause — no reconcile attention, no pending write, no remote
+// work. The queue entry stays repair-terminal for the exact reviewed head,
+// so an explicit resubmission replays the stored repair without rerunning
+// the check (no probe, no retry).
+func testQueueCheckAmbiguousTimeoutOrdinaryRepair(t *testing.T, diagnostic, status string) {
+	t.Helper()
+	t.Setenv("QUEUE_PROXY_DIAGNOSTIC", diagnostic)
+	t.Setenv("QUEUE_PROXY_EXIT_STATUS", status)
+	t.Setenv("QUEUE_PROXY_READY", filepath.Join(t.TempDir(), "ready"))
+	t.Setenv("QUEUE_CHECK_RUNS", filepath.Join(t.TempDir(), "runs"))
+	f := newQueueEndToEndFixture(t, `printf 'run\n' >> "$QUEUE_CHECK_RUNS"
+	printf '%s\n' "$QUEUE_PROXY_DIAGNOSTIC" >&2
+	exit "$QUEUE_PROXY_EXIT_STATUS"`)
+	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
+	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{
+		Root:  filepath.Join(f.root, "integrations"),
+		Proxy: config.Proxy{URL: "http://queue-fixture-user:queue-fixture-password@127.0.0.1:1"},
+	}, 2)
+	head := f.commitCandidate("already reviewed")
+	base := f.originBase()
+	f.seedPR17()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.ResumeState = strictIssueBranch, 17, store.Merging
+		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedBaseSHA = head, head, base
+		task.CIRepairRounds = 1
+	})
+	if err := seedLeadActor(f.db, f.taskID); err != nil {
+		t.Fatal(err)
+	}
+	admitted := f.claimMerging()
+	if err := f.engine.Run(f.ctx, admitted); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := f.db.Task(f.ctx, admitted.ID)
+	if err != nil || repaired.State != store.Queued || repaired.ResumeState != store.Running ||
+		repaired.CIRepairRounds != admitted.CIRepairRounds+1 ||
+		repaired.ReviewedSHA != "" || repaired.ApprovedSHA != "" || repaired.ReviewedBaseSHA != "" ||
+		repaired.PendingEffect != "" || repaired.ReconcileReason != "" {
+		t.Fatalf("ambiguous timeout did not take the ordinary repair route: %+v, %v", repaired, err)
+	}
+	if _, attnErr := f.db.OpenAttention(f.ctx, admitted.ID); !errors.Is(attnErr, store.ErrNotFound) {
+		t.Fatalf("ambiguous timeout must not raise a reconcile attention: %v", attnErr)
+	}
+	req := queueRequest(f.repo, &admitted)
+	entry, err := f.db.MergeQueueEntry(f.ctx, req.Lane, admitted.ID)
+	if err != nil || entry.State != store.MergeRepair || entry.Head != head || entry.Candidate != "" ||
+		!strings.Contains(entry.Reason, diagnostic) {
+		t.Fatalf("ambiguous timeout lost the preserved delivery: %+v, %v", entry, err)
+	}
+	if f.host.issueCloseCalls != 0 || f.leadCalls != 0 || f.reviews != 0 || f.originBase() != base {
+		t.Fatalf("ambiguous timeout performed remote or target work: closes=%d lead=%d reviews=%d",
+			f.host.issueCloseCalls, f.leadCalls, f.reviews)
+	}
+	// Repair is terminal for the exact reviewed head: resubmission replays
+	// the stored repair and must not rerun the check. The replay request
+	// skips the managed approval gate because the ordinary repair contract
+	// already cleared the task's review identity.
+	replay := req
+	replay.RequireApproval = false
+	if _, err := f.engine.MergeQueue.Submit(f.ctx, replay); !errors.Is(err, mergequeue.ErrNeedsRepair) ||
+		!strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("resubmission did not replay the stored repair: %v", err)
+	}
+	runs, err := os.ReadFile(os.Getenv("QUEUE_CHECK_RUNS"))
+	if err != nil || string(runs) != "run\n" {
+		t.Fatalf("repair replay reran the check: %q, %v", runs, err)
+	}
 }

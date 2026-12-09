@@ -157,16 +157,23 @@ var (
 	oidPattern = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z|\A[0-9a-fA-F]{64}\z`)
 	// matches the machine-readable porcelain rejection line:
 	// "!\t<old>:<new>\t[rejected] (stale info)"
-	staleInfoPattern        = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
-	checkCurlError          = regexp.MustCompile(`^curl: \([0-9]+\) `)
-	checkCurlConnectTimeout = regexp.MustCompile(`^Connection timed out after [0-9]+ milliseconds$`)
-	checkConnectError       = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
+	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
+	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
+	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
 	// The via route identifies the proxy host. checkCurlViaRefusal is the
 	// same refusal with the curl tool prefix; the prefix pins curl exit 7
 	// (CURLE_COULDNT_CONNECT) so no other curl code can impersonate it.
 	checkViaRefusal     = regexp.MustCompile(`^Failed to connect to \S+ port [0-9]+ via (\S+) after [0-9]+ ms: Could not connect to server$`)
 	checkCurlViaRefusal = regexp.MustCompile(`^curl: \(7\) ` + strings.TrimPrefix(checkViaRefusal.String(), "^"))
 	checkSOCKSReject    = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
+	// CONNECT is a proxy-only request, so a tunnel failure names the proxy
+	// hop in the same record as the failure. 407 is recoverable proxy
+	// authentication; 5xx is a recoverable proxy-side gateway timeout
+	// (curl 8.18 emits, for example, "curl: (7) CONNECT tunnel failed,
+	// response 504"). The remaining legacy CONNECT spellings stay for older
+	// toolchains. A 3xx or other 4xx response is not recoverable by
+	// waiting and keeps the ordinary repair route.
+	checkConnectTunnelFailure = regexp.MustCompile(`^(?:CONNECT tunnel failed, response (?:407|5[0-9]{2})|Received HTTP code (?:407|5[0-9]{2}) from proxy after CONNECT|Proxy CONNECT aborted|Proxy CONNECT timed out|Proxy CONNECT aborted due to timeout)$`)
 )
 
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
@@ -769,15 +776,18 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 			gitFramed = true
 		} else if prefix := checkCurlError.FindString(line); prefix != "" {
 			detail = strings.TrimPrefix(line, prefix)
-			// Curl's bare connection timeout can also come from a direct
-			// origin connection when the check bypasses the configured proxy.
-			if prefix == "curl: (28) " && checkCurlConnectTimeout.MatchString(detail) {
-				return line
-			}
 		}
-		switch detail {
-		case "CONNECT tunnel failed, response 407", "Received HTTP code 407 from proxy after CONNECT",
-			"Proxy CONNECT aborted", "Proxy CONNECT timed out", "Proxy CONNECT aborted due to timeout":
+		// A generic curl connect timeout carries no route evidence: verified
+		// with curl 8.18, a bypassed direct TLS stall, a direct blackhole
+		// connect, and a hung proxy CONNECT all emit the identical record
+		// "curl: (28) Connection timed out after N milliseconds", and the
+		// check runner only sees the child's output, never its sockets. An
+		// ambiguous timeout is therefore an ordinary check failure: repair
+		// is always recoverable, while keeping a direct failure queued
+		// would stall the queue on a healthy network. Only the
+		// route-attributed proxy diagnostics below preserve the queued
+		// delivery for resume.
+		if checkConnectTunnelFailure.MatchString(detail) {
 			return detail
 		}
 		if unresolvedHost, ok := strings.CutPrefix(detail, "Could not resolve proxy: "); ok &&

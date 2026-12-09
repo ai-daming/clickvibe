@@ -721,12 +721,123 @@ func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
 	})
 }
 
-func TestMergeQueueProxyConnectTimeoutRecoversOriginalDelivery(t *testing.T) {
+// TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair pins the material
+// classification decision for a generic curl connect timeout under a
+// configured proxy: curl 8.18 emits the identical record for a bypassed
+// direct stall and a hung proxy CONNECT, and the check runner cannot
+// observe which route the child took, so without route evidence the change
+// takes the recoverable repair route instead of the proxy pause. The
+// reviewed delivery is preserved for repair, the target never moves, and
+// an explicit resubmission once the same proxy recovers lands through the
+// working tunnel. Before this contract changed, this scenario kept the
+// change queued for resume (a previously accepted recovery path).
+func TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair(t *testing.T) {
 	curl, err := exec.LookPath("curl")
 	if err != nil {
 		t.Skipf("real proxy timeout fixture requires curl: %v", err)
 	}
 	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl})
+}
+
+// TestMergeQueueProxyGatewayTimeoutPreservesDelivery exercises a real curl
+// CONNECT whose tunnel reports a recoverable proxy-side 504: the record
+// names the proxy hop, so the reviewed delivery stays queued and lands
+// through the recovered tunnel on explicit resubmission. The check runs
+// without curl's --fail flag on purpose: with --fail the same failure
+// degrades to the unattributed "The requested URL returned error: 504",
+// which keeps the ordinary repair route.
+func TestMergeQueueProxyGatewayTimeoutPreservesDelivery(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy gateway timeout fixture requires curl: %v", err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl, gatewayTimeout: true})
+}
+
+// TestMergeQueueDirectOriginTimeoutRoutesToRepair matches the reviewer's
+// route-control fixture with the local curl: the configured proxy endpoint
+// is a distinct loopback listener that receives nothing, while a stall
+// listener (which accepts TCP and never speaks TLS) receives the actual
+// connection through Proxy.ApplyEnv's guaranteed loopback bypass. The
+// generic curl (28) timeout carries no route evidence, so the reviewed
+// delivery takes the ordinary repair route and the target never moves.
+func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("bypassed direct timeout fixture requires curl: %v", err)
+	}
+	git, remote, seed := newFixture(t)
+	q, _, _ := testQueue(t)
+
+	// The direct origin accepts TCP handshakes and stalls; the configured
+	// proxy endpoint stays empty. Accept counts are the route evidence.
+	stall, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stall.Close() })
+	var stallAccepts, proxyAccepts atomic.Int32
+	go func() {
+		for {
+			conn, err := stall.Accept()
+			if err != nil {
+				return
+			}
+			stallAccepts.Add(1)
+			// Hold the connection open: an early close would reset the TLS
+			// handshake instead of stalling it.
+			_ = conn
+		}
+	}()
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	go func() {
+		for {
+			conn, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			proxyAccepts.Add(1)
+			_ = conn
+		}
+	}()
+	credentials := proxyFixtureUser + ":" + proxyFixturePassword + "@"
+	git.Proxy = config.Proxy{URL: "http://" + credentials + proxy.Addr().String()}
+	q.git = *git
+
+	reviewed := testRequest(0)
+	reviewed.Head = pushChange(t, seed, reviewed.TaskID, "independently-reviewed.txt")
+	reviewed.Remote, reviewed.Branch = remote, "dev"
+	reviewed.CheckCommand = strconv.Quote(curl) + " -q -fkSs --connect-timeout 0.2 --max-time 2 https://" + stall.Addr().String() + "/"
+	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
+	_, err = q.Submit(t.Context(), reviewed)
+	if !errors.Is(err, ErrNeedsRepair) ||
+		!strings.Contains(err.Error(), "curl: (28) Connection timed out after ") ||
+		!strings.Contains(err.Error(), "exited with status 28") ||
+		strings.Contains(err.Error(), proxyFixtureUser) || strings.Contains(err.Error(), proxyFixturePassword) ||
+		strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("expected the bypassed direct timeout on the repair route with a redacted cause, got %v", err)
+	}
+	// Settle the accept counters after the check process has exited.
+	time.Sleep(50 * time.Millisecond)
+	if stallAccepts.Load() < 1 {
+		t.Fatal("the direct endpoint received no TCP connection")
+	}
+	if proxyAccepts.Load() != 0 {
+		t.Fatalf("the bypassed proxy received %d connections, want zero", proxyAccepts.Load())
+	}
+	entry, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
+	if err != nil || entry.State != store.MergeRepair || entry.Head != reviewed.Head || entry.Candidate != "" {
+		t.Fatalf("direct timeout did not preserve the reviewed delivery for repair: %+v, %v", entry, err)
+	}
+	if tip := sh(t, remote, "rev-parse", "refs/heads/dev"); tip != initialTip {
+		t.Fatalf("direct timeout moved target from %s to %s", initialTip, tip)
+	}
+	t.Logf("direct=%s accepted=%d proxy=%s accepted=%d state=repair target=%s",
+		stall.Addr(), stallAccepts.Load(), proxy.Addr(), proxyAccepts.Load(), initialTip)
 }
 
 func TestMergeQueueProxyConnectionRefusedRecoversOriginalDelivery(t *testing.T) {
@@ -771,6 +882,7 @@ type proxyRecoveryOptions struct {
 	curl              string
 	gitCheck          bool
 	refuseConnection  bool
+	gatewayTimeout    bool
 	requireViaRefusal bool
 }
 
@@ -807,6 +919,13 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 			}
 			requests.Add(1)
 			if !ready.Load() {
+				if opts.gatewayTimeout {
+					// Recoverable proxy-side gateway timeout: the tunnel response
+					// names the proxy hop, so the failure stays route-attributed.
+					time.Sleep(200 * time.Millisecond)
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
 				if opts.curl != "" {
 					select {
 					case <-r.Context().Done():
@@ -873,10 +992,17 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
 	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
 	var legacyCause, legacySkip string
-	if opts.curl != "" {
+	if opts.gatewayTimeout {
+		// Without --fail a failed CONNECT keeps the proxy-attributed
+		// diagnostic; with --fail it degrades to the unattributed
+		// application error, which the classifier table covers instead.
+		dependencyCheck = strconv.Quote(opts.curl) + " -q -ksS --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
+		expectedCause = "CONNECT tunnel failed, response 504"
+		expectedExit = "exit status 7"
+	} else if opts.curl != "" {
 		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
 		expectedCause = "curl: (28) Connection timed out after "
-		expectedExit = "exit status 28"
+		expectedExit = "status 28"
 	}
 	if opts.refuseConnection {
 		host, port, err := net.SplitHostPort(proxyAddr)
@@ -915,12 +1041,19 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	fi`
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
+	ambiguous := opts.curl != "" && !opts.refuseConnection && !opts.gatewayTimeout
 	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
 		strings.Contains(err.Error(), legacySkip) &&
 		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
 		t.Skip("libcurl reports the older direct-endpoint refusal spelling outside this classifier")
 	}
-	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
+	if ambiguous {
+		if !errors.Is(err, ErrNeedsRepair) ||
+			!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
+			strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
+			t.Fatalf("expected the ambiguous connect timeout on the repair route with a redacted cause, got %v (%d requests)", err, requests.Load())
+		}
+	} else if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
 		!(strings.Contains(err.Error(), expectedCause) || legacyCause != "" && strings.Contains(err.Error(), legacyCause)) ||
 		!strings.Contains(err.Error(), expectedExit) ||
 		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
@@ -934,7 +1067,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		t.Logf("proxy=%s reviewed=%s target=%s paused cause=%v", proxyAddr, reviewed.Head, initialTip, err)
 	case opts.curl != "":
 		if requests.Load() != 1 {
-			t.Fatalf("timed-out check sent %d CONNECTs, want one", requests.Load())
+			t.Fatalf("check sent %d CONNECTs, want one", requests.Load())
 		}
 	default:
 		if requests.Load() == 0 {
@@ -945,7 +1078,11 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		t.Fatalf("proxy failure reran the logical check: %q, %v", checks, err)
 	}
 	paused, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
-	if err != nil || paused.State != store.MergeQueued || paused.Head != reviewed.Head ||
+	wantPausedState := store.MergeQueued
+	if ambiguous {
+		wantPausedState = store.MergeRepair
+	}
+	if err != nil || paused.State != wantPausedState || paused.Head != reviewed.Head ||
 		paused.Ref != reviewed.Ref || paused.Candidate != "" {
 		t.Fatalf("original delivery was disturbed: %+v, %v", paused, err)
 	}
@@ -957,6 +1094,21 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		}
 	} else if tip != initialTip {
 		t.Fatalf("proxy failure moved target from %s to %s", initialTip, tip)
+	}
+	if ambiguous {
+		// Repair is terminal for the exact reviewed head: an explicit
+		// resubmission replays the stored repair without rerunning the
+		// check (the check is never probed or retried), and the reviewed
+		// delivery stays preserved for the ordinary repair workflow. The
+		// gateway-timeout variant below keeps the queued pause whose
+		// resubmission lands through the recovered proxy.
+		if _, err := q.Submit(t.Context(), reviewed); !errors.Is(err, ErrNeedsRepair) ||
+			!strings.Contains(err.Error(), expectedCause) || requests.Load() != 1 {
+			t.Fatalf("repair replay reran the check or lost the cause: %v (%d requests)", err, requests.Load())
+		}
+		t.Logf("proxy=%s reviewed=%s target=%s terminal repair replayed without rerun",
+			proxyAddr, reviewed.Head, initialTip)
+		return
 	}
 
 	// Turn the same loopback proxy healthy and explicitly resubmit the

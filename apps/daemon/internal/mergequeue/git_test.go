@@ -826,6 +826,13 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 }
 
 func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
+	// A generic curl (28) "Connection timed out after N milliseconds" is
+	// intentionally NOT proxy evidence even with a configured proxy: curl
+	// 8.18 emits the identical record for a bypassed direct TLS stall, a
+	// direct blackhole connect, and a hung proxy CONNECT, and the check
+	// runner cannot observe which route the child took. Only route-
+	// attributed diagnostics pause the queue; ambiguous timeouts take the
+	// recoverable repair route.
 	t.Setenv("https_proxy", "")
 	const tunnel = "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 407"
 	const curlConnectTimeout = "curl: (28) Connection timed out after 500 milliseconds"
@@ -871,10 +878,15 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached"},
 		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy,
 			wantDetail: "Proxy CONNECT aborted due to timeout"},
-		{name: "curl connection phase timeout with configured proxy", output: curlConnectTimeout, want: errCheckProxy,
-			wantDetail: "Connection timed out after 500 milliseconds"},
-		{name: "curl connection phase timeout after noisy output at EOF", output: noisy + curlConnectTimeout,
-			unterminated: true, want: errCheckProxy, wantDetail: curlConnectTimeout},
+		{name: "curl CONNECT gateway timeout", output: "curl: (7) CONNECT tunnel failed, response 504", want: errCheckProxy,
+			wantDetail: "CONNECT tunnel failed, response 504"},
+		{name: "Git CONNECT gateway timeout", output: "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 502", want: errCheckProxy,
+			wantDetail: "CONNECT tunnel failed, response 502"},
+		{name: "older libcurl gateway timeout", output: "curl: (56) Received HTTP code 503 from proxy after CONNECT", want: errCheckProxy,
+			wantDetail: "Received HTTP code 503 from proxy after CONNECT"},
+		{name: "ambiguous curl connect timeout without route evidence", output: curlConnectTimeout, want: ErrCheckFailed},
+		{name: "ambiguous curl connect timeout after noisy output at EOF", output: noisy + curlConnectTimeout,
+			unterminated: true, want: ErrCheckFailed},
 		{name: "SOCKS5 rejection", output: "curl: (7) User was rejected by the SOCKS5 server (1 1).", socks: true, want: errCheckProxy,
 			wantDetail: "User was rejected by the SOCKS5 server (1 1)."},
 		{name: "diagnostic after ordinary lines", output: noisy + tunnel, want: errCheckProxy,
@@ -885,6 +897,10 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "CONNECT tunnel failed, response 407"},
 		// Anything else stays an ordinary check failure.
 		{name: "application HTTP 407", output: "curl: (22) The requested URL returned error: 407", want: ErrCheckFailed},
+		{name: "application gateway timeout", output: "curl: (22) The requested URL returned error: 504", want: ErrCheckFailed},
+		{name: "proxy CONNECT response not recoverable by waiting", output: "curl: (7) CONNECT tunnel failed, response 404", want: ErrCheckFailed},
+		{name: "proxy CONNECT redirect not recoverable by waiting", output: "curl: (7) CONNECT tunnel failed, response 302", want: ErrCheckFailed},
+		{name: "proxy CONNECT auth failure with unexpected code", output: "curl: (7) Received HTTP code 401 from proxy after CONNECT", want: ErrCheckFailed},
 		{name: "plain application message", output: "application test expected CONNECT tunnel failed, response 407", want: ErrCheckFailed},
 		{name: "generic timeout", output: "Connection timed out after 500 milliseconds", want: ErrCheckFailed},
 		{name: "curl timeout without a connection phase", output: "curl: (28) Timeout was reached", want: ErrCheckFailed},
