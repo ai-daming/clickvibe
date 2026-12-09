@@ -50,8 +50,13 @@ If optional log details are unavailable, use the check summary and delegate loca
 Delegate the code, test, type, lint, or build fixes and their local checks to a worker,
 and check the reported evidence before reporting done. For a confirmed external service,
 billing, permission, missing secret, or infrastructure blocker, immediately return
-{"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
-Name the check and the human action needed. Omit credential values and private log content.
+{"status":"needs_input","question":"<concise plain-Chinese question>","options":[]}
+without inventing options. Name the CI repair phase, and write the question in concise
+plain Chinese as three short parts: the progress so far, the concrete blocked check, and
+the human recovery action plus why only a person can perform it. Avoid low-level jargon;
+name the failed check and the actionable recovery step in the question, and briefly
+explain a technical identifier only when it changes the decision. Give one bounded
+single-line redacted cause, and omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
@@ -66,7 +71,19 @@ func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []str
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings by delegating fixes and verification to workers.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries."
+	scoping := `Before dispatching, identify what can make useful progress now and what
+requires a prerequisite. Run work in parallel when it helps delivery or
+verification and each Worker has a distinct write scope and a clear,
+verifiable deliverable. Work can proceed against an agreed interface
+before the other side is implemented.
+
+Give each Worker the relevant context, file ownership, and expected
+evidence. Keep changes that must evolve together with one Worker.
+Integrate prerequisite commits before dispatching work that needs them.
+
+Use cv-worker talk to coordinate during execution and cv-worker send
+for formal changes to assignments. The Lead coordinates, decides, and
+integrates. Workers implement and test the changes.`
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -74,10 +91,10 @@ func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []str
 	baselinePolicy := fmt.Sprintf(`Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
 event, confirm no worker is running, then fetch origin/%s and merge it into the task
-branch in the Lead worktree. Resolve conflicts, run targeted integration checks on the
-merged result against the refreshed base, and report done again. Never rewrite published
-history. Once the branch has a PR, the daemon pushes without force. Sync by merging
-the base branch instead of rebasing.
+branch in the Lead worktree. Delegate any conflict fixes to a Worker, run targeted
+integration checks on the merged result against the refreshed base, and report done
+again. Never rewrite published history. Once the branch has a PR, the daemon pushes
+without force. Sync by merging the base branch instead of rebasing.
 Sync rounds do not consume review rounds; after %d consecutive drifts the task
 pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRounds)
 	checkBrief := ciRepairBrief
@@ -90,15 +107,24 @@ pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRou
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
 Read the repository and decide the plan. Delegate substantive code and test changes and
 change-appropriate verification using cv-worker spawn --label LABEL --task-file PATH
---files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. %s
+--files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. You coordinate and
+decide: integrate verified Worker commits and check the integrated result. Delegate all
+code and test edits, including small interface fixes and baseline or cherry-pick conflict
+fixes, to Workers.
+
+%s
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
 of the others. On a wake, use the event to check evidence and integrate verified worker commits,
-spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or continue
-an existing worker, or use abort to stop a turn and close to discard its worktree.
-Use status, list and logs to inspect evidence as needed. If work remains active after
-your decisions, end the turn so the daemon can wake you on the next event.
+spawn additional work, use cv-worker send WORKER_ID --message TEXT for formal instructions
+or to continue an existing worker; send is Lead-only. Use cv-worker talk WORKER_ID
+--message TEXT (or --message-file PATH) for free-form conversation with a worker on any
+topic; talk does not replace formal dispatch. Talk proactively or reply when useful.
+Proactively notify a Worker when its scope, interfaces, or dependencies change materially;
+that does not limit ordinary communication. Use abort to stop a turn and close to discard
+its worktree. Use status, list and logs to inspect evidence as needed. If work remains
+active after your decisions, end the turn so the daemon can wake you on the next event.
 New human input supersedes earlier queued Worker assignments. Check Worker status
 and issue a fresh send or spawn from the current context if that work should continue.
 
@@ -112,8 +138,8 @@ a new worker from the resulting Lead HEAD.
 
 Use base SHA %s as the integration scope reference for the assembled candidate, with
 git diff --check and a changed-file scope summary against that SHA. Run a quick compile
-or smoke check only where warranted. Make only targeted conflict or interface fixes.
-Send substantive issues or evidence gaps back to workers. The independent Reviewer
+or smoke check only where warranted. Delegate any remaining conflict or interface edits
+to a Worker. Send substantive issues or evidence gaps back to workers. The independent Reviewer
 owns comprehensive code review and change-appropriate independent verification. Use
 recorded Worker evidence for equivalent checks when its scope and assertions are adequate.
 
@@ -137,10 +163,16 @@ summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
-Steer or redispatch recoverable work. Use the same needs_input shape when a cherry-pick
-or baseline merge conflict or a failed worker reaches a human-owned blocker. Name the
-phase, give a specific single-line redacted cause and an actionable human request,
-and offer only options valid for the current state.
+Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
+Use the same needs_input shape when a cherry-pick or baseline merge conflict or a failed
+worker reaches a human-owned blocker. Write the question and every option in concise plain
+Chinese for the decision-maker: start with the progress, the concrete blocker, and why you
+cannot decide or fix it alone. Avoid low-level jargon; briefly explain a technical identifier
+only when it changes the decision. When several valid options exist, state each option's
+outcome and concrete trade-off and recommend one with a one-sentence reason so the human can
+confirm by reply. Name the phase, give a bounded specific single-line redacted cause and
+an actionable human request, omit credentials and private log content, and offer only
+options valid for the current state and pending effect.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
@@ -197,6 +229,7 @@ Local Pi sub-execution protocol:
 - If a Pi call times out or is interrupted (for example exit 130 or 124), inspect git status and git diff first to see what is already on disk, then send a smaller incremental pi --continue for the remaining gap instead of restarting the full brief from scratch.
 - Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
 	}
+	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
 	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
 	return prompt

@@ -1697,3 +1697,86 @@ func TestMergeColumnsMigrationFromDevV17(t *testing.T) {
 		t.Fatalf("guarded no-op upgrade kept task=%+v verification=%+v, error=%v", task, got, err)
 	}
 }
+
+// TestMigrateV25KeepsExistingExecutionColumns covers the rewound lineage case:
+// a database stamped v24 that already carries the execution clocks must open
+// without a duplicate-column error and keep its stamps.
+func TestMigrateV25KeepsExistingExecutionColumns(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTasks(t, db, "fixture/v25", Running)
+	tasks, _, err := db.Tasks(ctx, Filter{State: Running})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("running fixture: %+v (%v)", tasks, err)
+	}
+	task := tasks[0]
+	lead := Actor{ID: LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "pi"}
+	turn := ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
+	startedAt := time.Now().UTC().Truncate(time.Millisecond)
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		return tx.RecordActorTurnExecution(task.ID, lead.ID, turn.ID, startedAt, startedAt.Add(time.Minute))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("PRAGMA user_version=24")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("rewound v24 reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	var version int
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d (%v), want %d", version, err, schemaVersion)
+	}
+	turns, err := reopened.ActorTurns(ctx, task.ID, lead.ID)
+	if err != nil || len(turns) != 1 || !turns[0].ExecutionStartedAt.Equal(startedAt) {
+		t.Fatalf("existing execution stamp after migration: %+v (%v)", turns, err)
+	}
+	// A genuine v24 database without the clock columns gains them zeroed and
+	// keeps its existing run.
+	if err := reopened.Change(ctx, func(tx *Tx) error {
+		for _, column := range []string{"queue_started_at", "execution_started_at", "execution_deadline"} {
+			if _, err := tx.Exec("ALTER TABLE actor_turns DROP COLUMN " + column); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec("PRAGMA user_version=24")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v24, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("v24 reopen: %v", err)
+	}
+	defer func() { _ = v24.Close() }()
+	turns, err = v24.ActorTurns(ctx, task.ID, lead.ID)
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("v24 run retained: %+v (%v)", turns, err)
+	}
+	if got := turns[0]; !got.QueueStartedAt.IsZero() || !got.ExecutionStartedAt.IsZero() || !got.ExecutionDeadline.IsZero() {
+		t.Fatalf("v24 migration clocks = queue %s execution %s deadline %s", got.QueueStartedAt,
+			got.ExecutionStartedAt, got.ExecutionDeadline)
+	}
+}

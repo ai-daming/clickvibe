@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -11,6 +13,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// TestReloadOnSignalValidatesBeforePersisting drives one synchronous reload
+// per closed channel, so a plain local slice records the ordered Pi cap and
+// wake effects: the cap may only move after a successful apply and before
+// the scheduler wake.
 func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -25,7 +31,10 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 		{Repo: "Acme/Managed", MaxActiveTasks: 2},
 	}}, db)
 	reader := repos
-	run := func(body string, wantWake bool) {
+	var effects []string
+	setPiLimit := func(limit int) { effects = append(effects, fmt.Sprintf("pi=%d", limit)) }
+	wake := func() { effects = append(effects, "wake") }
+	run := func(body string, want ...string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -33,10 +42,10 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 		hup := make(chan os.Signal, 1)
 		hup <- syscall.SIGHUP
 		close(hup)
-		wakes := 0
-		reloadOnSignal(ctx, hup, path, repos, func() { wakes++ })
-		if wakes > 1 || (wakes == 1) != wantWake {
-			t.Fatalf("wake count = %d, want wake = %v", wakes, wantWake)
+		before := len(effects)
+		reloadOnSignal(ctx, hup, path, repos, setPiLimit, wake)
+		if got := effects[before:]; !slices.Equal(got, want) {
+			t.Fatalf("reload effects = %v, want %v", got, want)
 		}
 	}
 	check := func(wantNode, wantRepo int, wantVersion string) string {
@@ -52,16 +61,22 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 		return settings.ETag
 	}
 
-	run(`{"max_concurrent_tasks":0,"repos":[{"repo":"acme/managed","max_active_tasks":4}]}`, false)
+	run(`{"max_concurrent_tasks":0,"repos":[{"repo":"acme/managed","max_active_tasks":4}]}`)
 	check(3, 2, "")
-	run(`{"max_concurrent_tasks":6,"repos":[{"repo":"acme/managed","max_active_tasks":4},
-		{"repo":"acme/new","max_active_tasks":7}]}`, true)
+	run(`{"max_concurrent_tasks":6,"max_concurrent_pi_turns":2,"repos":[{"repo":"acme/managed","max_active_tasks":4},
+		{"repo":"acme/new","max_active_tasks":7}]}`, "pi=2", "wake")
 	version := check(6, 4, "")
 	if version == "" {
 		t.Fatal("valid reload did not persist node settings")
 	}
-	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","max_active_tasks":7},
-		{"repo":"acme/new","max_active_tasks":-1}]}`, false)
+	// The invalid repo cap keeps a valid Pi value, so the repo rule alone
+	// must block the cap move and the wake.
+	run(`{"max_concurrent_tasks":9,"max_concurrent_pi_turns":2,"repos":[{"repo":"acme/managed","max_active_tasks":7},
+		{"repo":"acme/new","max_active_tasks":-1}]}`)
+	check(6, 4, version)
+	// An invalid Pi value blocks otherwise valid node and repo updates too.
+	run(`{"max_concurrent_tasks":9,"max_concurrent_pi_turns":0,"repos":[{"repo":"acme/managed","max_active_tasks":7},
+		{"repo":"acme/new","max_active_tasks":7}]}`)
 	check(6, 4, version)
 
 	// Force a write failure while both the old node settings and repo caps remain readable.
@@ -72,7 +87,7 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","max_active_tasks":7}]}`, false)
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","max_active_tasks":7}]}`)
 	check(6, 4, version)
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		_, err := tx.Exec("DROP TRIGGER block_capacity")
@@ -81,8 +96,9 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","enabled":true}]}`, true)
+	// Omitting the Pi field reloads the documented default.
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","enabled":true}]}`, "pi=4", "wake")
 	check(9, 0, "")
-	run(`{"node_id":"ignored"}`, true)
+	run(`{"node_id":"ignored"}`, "pi=4", "wake")
 	check(3, 0, "")
 }
