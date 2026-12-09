@@ -30,29 +30,22 @@ type executionUsageDelta struct {
 }
 
 func executionProgressUsage(progress daemonclient.ProgressFrame) executionUsageDelta {
+	in, out := usageCounters(progress.TokensIn, progress.TokensOut)
 	return executionUsageDelta{progress.RunID, store.RunUsage{
 		Role: executionUsageRole(progress.Role), ActorID: progress.ActorID,
-		TokensIn: validUsageCounter(progress.TokensIn), TokensOut: validUsageCounter(progress.TokensOut),
+		TokensIn: in, TokensOut: out,
 	}}
 }
 
 func executionLifecycleUsage(event string, run daemonclient.RunLifecycle) executionUsageDelta {
 	source := uint8(executionModelStarted)
-	in, out := validUsageCounter(run.TokensIn), validUsageCounter(run.TokensOut)
+	in, out := usageCounters(run.TokensIn, run.TokensOut)
 	switch event {
 	case "run.finished":
 		source = executionModelFinished
 	case "run.model_resolved":
 		source = executionModelResolved
 		in, out = nil, nil
-	default:
-		// Run records carry zero-initialized counters at dispatch.
-		if in != nil && *in == 0 {
-			in = nil
-		}
-		if out != nil && *out == 0 {
-			out = nil
-		}
 	}
 	model, modelKey := executionUsageModel(run.Model)
 	finished := event == "run.finished"
@@ -110,6 +103,28 @@ func validUsageCounter(value *int64) *int64 {
 	return nil
 }
 
+// usageCounters normalizes one producer counter pair. Nil or negative
+// counters are absent, and a pair without any positive value is discarded
+// whole, so zero-initialized dispatch counters never render as observed
+// usage. An observed zero stays as the counterpart of a positive value.
+func usageCounters(in, out *int64) (*int64, *int64) {
+	in, out = validUsageCounter(in), validUsageCounter(out)
+	if (in == nil || *in == 0) && (out == nil || *out == 0) {
+		return nil, nil
+	}
+	return in, out
+}
+
+// normalizeRunUsage re-normalizes already stored counters, cleaning the
+// zero-only pairs and terminal flags older snapshots persisted as
+// observed usage before the pair rule existed.
+func normalizeRunUsage(run store.RunUsage) store.RunUsage {
+	run.TokensIn, run.TokensOut = usageCounters(run.TokensIn, run.TokensOut)
+	run.TerminalIn = run.TerminalIn && run.TokensIn != nil
+	run.TerminalOut = run.TerminalOut && run.TokensOut != nil
+	return run
+}
+
 func conflictingRunIdentity(current, update store.RunUsage) bool {
 	return (current.Role != "" && update.Role != "" && current.Role != update.Role) ||
 		(current.ActorID != "" && update.ActorID != "" && current.ActorID != update.ActorID)
@@ -149,6 +164,7 @@ func mergeRunUsage(current, update store.RunUsage) store.RunUsage {
 	if conflictingRunIdentity(current, update) {
 		return current
 	}
+	current, update = normalizeRunUsage(current), normalizeRunUsage(update)
 	if current.Role == "" {
 		current.Role = update.Role
 	}
@@ -168,6 +184,11 @@ func mergeUsageCounter(current *int64, terminal bool, update *int64, updateTermi
 	if terminal || update == nil {
 		return current, terminal
 	}
+	if *update == 0 && current != nil && *current > 0 {
+		// A previously positive observation survives any zero, even a
+		// confirmed terminal one.
+		return current, terminal
+	}
 	if updateTerminal || current == nil || *update > *current {
 		return update, updateTerminal
 	}
@@ -182,7 +203,19 @@ func FillExecutionUsage(card, previous *store.IntakeCard) {
 		return
 	}
 	for id, run := range previous.RunUsage {
-		card.RunUsage[id] = mergeRunUsage(card.RunUsage[id], run)
+		current := card.RunUsage[id]
+		if conflictingRunIdentity(current, run) {
+			continue
+		}
+		// Hydration reads in reverse event order. Preserve known earlier
+		// usage when a legacy final stored zero for that same counter.
+		if current.TokensIn != nil && *current.TokensIn == 0 && run.TokensIn != nil && *run.TokensIn > 0 {
+			current.TokensIn, current.TerminalIn = nil, false
+		}
+		if current.TokensOut != nil && *current.TokensOut == 0 && run.TokensOut != nil && *run.TokensOut > 0 {
+			current.TokensOut, current.TerminalOut = nil, false
+		}
+		card.RunUsage[id] = mergeRunUsage(current, run)
 	}
 }
 
@@ -257,8 +290,9 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 		}
 		model := executionModelLabel{label, key}
 		total := models[model]
-		total.in = addUsageCounter(total.in, validUsageCounter(run.TokensIn))
-		total.out = addUsageCounter(total.out, validUsageCounter(run.TokensOut))
+		in, out := usageCounters(run.TokensIn, run.TokensOut)
+		total.in = addUsageCounter(total.in, in)
+		total.out = addUsageCounter(total.out, out)
 		models[model] = total
 	}
 	if len(models) == 0 {
@@ -274,21 +308,23 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 	parts := make([]string, 0, n+1)
 	for _, key := range keys[:n] {
 		total := models[key]
+		var counters []string
+		if total.in != nil {
+			counters = append(counters, "入 "+mergedFormatTokens(*total.in))
+		}
+		if total.out != nil {
+			counters = append(counters, "出 "+mergedFormatTokens(*total.out))
+		}
 		text := key.label
-		switch {
-		case total.in != nil && total.out != nil:
-			text += " " + mergedFormatTokens(*total.in) + "/" + mergedFormatTokens(*total.out)
-		case total.in != nil:
-			text += " 入 " + mergedFormatTokens(*total.in)
-		case total.out != nil:
-			text += " 出 " + mergedFormatTokens(*total.out)
+		if len(counters) > 0 {
+			text += "，" + strings.Join(counters, " / ")
 		}
 		parts = append(parts, text)
 	}
 	if omitted := len(keys) - n; omitted > 0 {
 		parts = append(parts, fmt.Sprintf("+%d", omitted))
 	}
-	return " · 🪙 " + strings.Join(parts, ", ")
+	return "（" + strings.Join(parts, "；") + "）"
 }
 
 func addUsageCounter(total, value *int64) *int64 {

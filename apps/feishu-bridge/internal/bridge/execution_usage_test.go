@@ -2,7 +2,9 @@ package bridge
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,7 +29,7 @@ func TestExecutionUsageProjectionKeepsExactIdentityAndBoundedModels(t *testing.T
 	if got := ExecutionUsageSuffix(card, "worker", "actor", 3); got != "" {
 		t.Fatalf("unresolved or anonymous run attributed to another Worker: %q", got)
 	}
-	if got := ExecutionUsageSuffix(card, "worker", "", 1); got != " · 🪙 a 入 1.2K" {
+	if got := ExecutionUsageSuffix(card, "worker", "", 1); got != "（a，入 1.2K）" {
 		t.Fatalf("legacy exact-run usage = %q", got)
 	}
 	// An exact run can gain its identity from metadata. Conflicting
@@ -39,10 +41,10 @@ func TestExecutionUsageProjectionKeepsExactIdentityAndBoundedModels(t *testing.T
 	add(4, "actor", "b", nil, new(int64(0)))
 	add(5, "actor", "c", nil, nil)
 	add(6, "actor", "d", new(int64(25)), nil)
-	if got := ExecutionUsageSuffix(card, "worker", "actor", 6); got != " · 🪙 a 入 1.2K, b 出 0, c, +1" {
+	if got := ExecutionUsageSuffix(card, "worker", "actor", 6); got != "（a，入 1.2K；b；c；+1）" {
 		t.Fatalf("bounded aggregate = %q", got)
 	}
-	if got := ExecutionUsageSuffix(card, "worker", "other", 2); got != " · 🪙 a 入 3K" {
+	if got := ExecutionUsageSuffix(card, "worker", "other", 2); got != "（a，入 3K）" {
 		t.Fatalf("same model of a different worker = %q", got)
 	}
 	card.Workers = []store.ExecutionWorker{{RunID: 1}, {RunID: 6, ActorID: "actor"}}
@@ -60,12 +62,12 @@ func TestExecutionUsageProjectionKeepsExactIdentityAndBoundedModels(t *testing.T
 		t.Fatal(err)
 	}
 	if strings.Contains(string(payload), secret) || strings.ContainsAny(got, "\n\u202e") ||
-		!strings.Contains(got, "model [REDACTED] 入 50") {
+		!strings.Contains(got, "model [REDACTED]，入 50") {
 		t.Fatalf("unsafe model label projected: %q, ledger %s", got, payload)
 	}
-	parts := strings.Split(got, ", ")
-	if len(parts) != 3 || !slices.ContainsFunc(parts, func(s string) bool { return strings.HasSuffix(s, " 入 70") }) ||
-		!slices.ContainsFunc(parts, func(s string) bool { return strings.HasSuffix(s, " 入 80") }) {
+	parts := strings.Split(strings.TrimSuffix(got, "）"), "；")
+	if len(parts) != 3 || !slices.ContainsFunc(parts, func(s string) bool { return strings.HasSuffix(s, "，入 70") }) ||
+		!slices.ContainsFunc(parts, func(s string) bool { return strings.HasSuffix(s, "，入 80") }) {
 		t.Fatalf("distinct clipped models combined their totals: %q", got)
 	}
 }
@@ -88,7 +90,7 @@ func TestExecutionUsageLedgerOutlivesWorkerActivityWindow(t *testing.T) {
 	card := payload.IntakeCard
 	group := findExecutionGroup(card, "worker", "a", runs)
 	if len(card.RunUsage) != runs || group == nil || len(group.Events) != store.ExecutionGroupDetailLimit ||
-		ExecutionUsageSuffix(card, "worker", "a", runs) != " · 🪙 m 入 6.4K" {
+		ExecutionUsageSuffix(card, "worker", "a", runs) != "（m，入 6.4K）" {
 		t.Fatalf("activity capacity truncated accounting: runs=%d group=%+v suffix=%q",
 			len(card.RunUsage), group, ExecutionUsageSuffix(card, "worker", "a", runs))
 	}
@@ -119,6 +121,7 @@ func TestExecutionUsageMergedHistoryUsesExactRunAndMissingCounters(t *testing.T)
 					{"id": 8, "role": "worker", "actor_id": "a", "status": "done", "model": "beta", "tokens_out": 600},
 					{"id": 9, "role": "worker", "actor_id": "a", "status": "running", "model": "active", "tokens_in": 800},
 					{"id": 10, "role": "lead", "status": "done", "model": "alpha", "tokens_out": 1800},
+					{"id": 11, "role": "worker", "actor_id": "a", "status": "done", "model": "silent", "tokens_in": 0, "tokens_out": 0},
 				},
 			})
 		}),
@@ -153,15 +156,105 @@ func TestExecutionUsageMergedHistoryUsesExactRunAndMissingCounters(t *testing.T)
 		!slices.Equal(before.IntakeCard.Workers, card.Workers) {
 		t.Fatalf("merged hydration changed activities or added GETs: gets=%d %+v", gets, card)
 	}
-	if got := ExecutionUsageSuffix(card, "worker", "a", 8); got != " · 🪙 alpha 入 1.2K, beta 2K/600" {
+	if got := ExecutionUsageSuffix(card, "worker", "a", 8); got != "（alpha，入 1.2K；beta，入 2K / 出 600；silent）" {
 		t.Fatalf("merged Worker usage = %q", got)
 	}
-	if got := ExecutionUsageSuffix(card, "lead", "", 0); got != " · 🪙 alpha 出 1.8K" {
+	if got := ExecutionUsageSuffix(card, "lead", "", 0); got != "（alpha，出 1.8K）" {
 		t.Fatalf("merged Lead usage = %q", got)
 	}
 	for _, want := range []string{"🧑‍✈️ Lead(alpha) 出 1.8K", "🛠️ Worker(alpha) 入 1.2K"} {
 		if !strings.Contains(card.MergedTokens, want) {
 			t.Errorf("merged role/model overview missing %q in %q", want, card.MergedTokens)
 		}
+	}
+}
+
+func TestExecutionUsageProducerZeroCounters(t *testing.T) {
+	card := &store.IntakeCard{}
+	const model = "m"
+	readProgress := func(id int64, counters string) {
+		t.Helper()
+		var frame daemonclient.ProgressFrame
+		wire := fmt.Sprintf(`{"run_id":%d,"role":"worker","actor_id":"a",%s}`, id, counters)
+		if err := json.Unmarshal([]byte(wire), &frame); err != nil {
+			t.Fatal(err)
+		}
+		upsertExecutionUsage(card, executionProgressUsage(frame))
+	}
+	readFinished := func(id int64, counters string) {
+		t.Helper()
+		var frame daemonclient.RunLifecycle
+		wire := fmt.Sprintf(`{"run_id":%d,"role":"worker","actor_id":"a","status":"done","model":"m",%s}`, id, counters)
+		if err := json.Unmarshal([]byte(wire), &frame); err != nil {
+			t.Fatal(err)
+		}
+		upsertExecutionUsage(card, executionLifecycleUsage("run.finished", frame))
+	}
+	assertCounts := func(id int64, in, out *int64) {
+		t.Helper()
+		run := card.RunUsage[id]
+		if !reflect.DeepEqual(run.TokensIn, in) || !reflect.DeepEqual(run.TokensOut, out) {
+			t.Fatalf("run %d counter presence or values differ: %+v", id, run)
+		}
+	}
+
+	upsertExecutionUsage(card, executionLifecycleUsage("run.started", daemonclient.RunLifecycle{
+		RunID: 1, Role: "worker", ActorID: "a", Model: model,
+	}))
+	readProgress(1, `"tokens_in":0,"tokens_out":0`)
+	assertCounts(1, nil, nil)
+	readFinished(1, `"tokens_in":0,"tokens_out":0`)
+	assertCounts(1, nil, nil)
+	var history []daemonclient.TaskRun
+	if err := json.Unmarshal([]byte(`[
+		{"id":1,"role":"worker","actor_id":"a","status":"done","model":"m","tokens_in":0,"tokens_out":0},
+		{"id":2,"role":"worker","actor_id":"a","status":"done","model":"m","tokens_in":0,"tokens_out":0},
+		{"id":3,"role":"worker","actor_id":"a","status":"failed","model":"m","tokens_out":0},
+		{"id":4,"role":"worker","actor_id":"a","status":"done","model":"m","tokens_in":0,"tokens_out":0}
+	]`), &history); err != nil {
+		t.Fatal(err)
+	}
+	applyTerminalExecutionUsage(card, history[:3])
+	assertCounts(2, nil, nil)
+	assertCounts(3, nil, nil)
+	if got := ExecutionUsageSuffix(card, "worker", "a", 1); got != "（m）" {
+		t.Fatalf("zero-only producer frames should render model alone, got %q", got)
+	}
+
+	readProgress(4, `"tokens_in":1200,"tokens_out":0`)
+	readFinished(4, `"tokens_in":0,"tokens_out":0`)
+	assertCounts(4, new(int64(1200)), new(int64(0)))
+	applyTerminalExecutionUsage(card, history[3:])
+	assertCounts(4, new(int64(1200)), new(int64(0)))
+	readProgress(5, `"tokens_in":1400,"tokens_out":10`)
+	readFinished(5, `"tokens_in":0,"tokens_out":20`)
+	assertCounts(5, new(int64(1400)), new(int64(20)))
+	readProgress(6, `"tokens_in":0`)
+	assertCounts(6, nil, nil)
+	readFinished(6, `"tokens_out":18`)
+	assertCounts(6, nil, new(int64(18)))
+	if got := ExecutionUsageSuffix(card, "worker", "a", 4); got != "（m，入 2.6K / 出 38）" {
+		t.Fatalf("partial and known-zero aggregation = %q", got)
+	}
+	readProgress(7, `"tokens_in":700,"tokens_out":0`)
+	readFinished(7, `"tokens_in":750,"tokens_out":0`)
+	readProgress(7, `"tokens_in":800,"tokens_out":20`)
+	assertCounts(7, new(int64(750)), new(int64(0)))
+}
+
+func TestExecutionUsageLegacyZeroOnlySnapshot(t *testing.T) {
+	card := &store.IntakeCard{RunUsage: map[int64]store.RunUsage{
+		1: {Role: "worker", ActorID: "a", Model: "m", TokensIn: new(int64(0)), TokensOut: new(int64(0)),
+			TerminalIn: true, TerminalOut: true},
+	}}
+	if got := ExecutionUsageSuffix(card, "worker", "a", 1); got != "（m）" {
+		t.Fatalf("legacy zero-only usage rendered as observed: %q", got)
+	}
+	upsertExecutionUsage(card, executionProgressUsage(daemonclient.ProgressFrame{
+		Progress: daemonclient.Progress{RunID: 1, Role: "worker", ActorID: "a"},
+		TokensIn: new(int64(1200)), TokensOut: new(int64(0)),
+	}))
+	if got := ExecutionUsageSuffix(card, "worker", "a", 1); got != "（m，入 1.2K / 出 0）" {
+		t.Fatalf("legacy zero-only terminal flags blocked observed usage: %q", got)
 	}
 }

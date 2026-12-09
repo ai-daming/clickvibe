@@ -2577,10 +2577,10 @@ func TestExecutionUsageLifecycleSSE(t *testing.T) {
 		run         int64
 		want        string
 	}{
-		{"worker", "w-a", 10, " · 🪙 new-model, old-model 1.5K/75"},
-		{"worker", "w-b", 9, " · 🪙 b-model 出 600"},
-		{"lead", "", 0, " · 🪙 shared 入 3K"},
-		{"reviewer", "", 0, " · 🪙 shared 入 4K"},
+		{"worker", "w-a", 10, "（new-model；old-model，入 1.5K / 出 75）"},
+		{"worker", "w-b", 9, "（b-model，出 600）"},
+		{"lead", "", 0, "（shared，入 3K）"},
+		{"reviewer", "", 0, "（shared，入 4K）"},
 	} {
 		if got := ExecutionUsageSuffix(card, check.role, check.actor, check.run); got != check.want {
 			t.Errorf("%s %s usage = %q, want %q", check.role, check.actor, got, check.want)
@@ -2624,7 +2624,7 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 	})
 	_, withModel := latestExecutionCard(t, db, anchor)
 	if !slices.Equal(withModel.IntakeCard.Workers, legacy.IntakeCard.Workers) ||
-		ExecutionUsageSuffix(withModel.IntakeCard, "worker", "a", 1) != " · 🪙 known" {
+		ExecutionUsageSuffix(withModel.IntakeCard, "worker", "a", 1) != "（known）" {
 		t.Fatalf("metadata changed legacy Worker activity or invented counters: %+v", withModel.IntakeCard)
 	}
 	send("12", "run.progress", map[string]any{
@@ -2643,7 +2643,7 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 	})
 	waitItem, waitPayload := latestExecutionCard(t, db, anchor)
 	if !waitPayload.IntakeCard.WaitingForInput || waitPayload.Text != executionWaitingText ||
-		ExecutionUsageSuffix(waitPayload.IntakeCard, "worker", "a", 1) != " · 🪙 known 入 900" ||
+		ExecutionUsageSuffix(waitPayload.IntakeCard, "worker", "a", 1) != "（known，入 900）" ||
 		ExecutionUsageSuffix(waitPayload.IntakeCard, "lead", "", 0) != "" {
 		t.Fatalf("waiting snapshot changed its boundary: %s %+v", waitItem.Key, waitPayload.IntakeCard)
 	}
@@ -2670,8 +2670,8 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 	_, resumed := latestExecutionCard(t, db, resumedAnchor)
 	if len(resumed.IntakeCard.Workers) != 0 || len(resumed.IntakeCard.Groups) != 0 ||
 		!slices.Equal(timelineTexts(resumed.IntakeCard), []string{executionResumedText}) ||
-		ExecutionUsageSuffix(resumed.IntakeCard, "lead", "", 0) != " · 🪙 lead-known" ||
-		ExecutionUsageSuffix(resumed.IntakeCard, "worker", "a", 1) != " · 🪙 known 入 900" {
+		ExecutionUsageSuffix(resumed.IntakeCard, "lead", "", 0) != "（lead-known）" ||
+		ExecutionUsageSuffix(resumed.IntakeCard, "worker", "a", 1) != "（known，入 900）" {
 		t.Fatalf("resumed snapshot lost ledger or kept terminal Workers: %+v", resumed.IntakeCard)
 	}
 
@@ -2691,7 +2691,7 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 		"task_id": "t1", "run_id": 1, "role": "worker", "tokens_in": 9000,
 	})
 	lastItem, card := latestExecutionCard(t, db, resumedAnchor)
-	if ExecutionUsageSuffix(card.IntakeCard, "worker", "a", 3) != " · 🪙 known 入 1.1K" ||
+	if ExecutionUsageSuffix(card.IntakeCard, "worker", "a", 3) != "（known，入 1.1K）" ||
 		len(card.IntakeCard.Workers) != 1 || card.IntakeCard.Workers[0].Turn != 2 {
 		t.Fatalf("resumed task regressed or double-counted: %+v", card.IntakeCard)
 	}
@@ -2705,7 +2705,147 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 	})
 	_, secondTask := latestExecutionCard(t, db, fmt.Sprintf("%s/resume/%d", anchor, lastItem.ID))
 	if secondTask.ExecutionTaskID != "t2" || len(secondTask.IntakeCard.RunUsage) != 1 ||
-		ExecutionUsageSuffix(secondTask.IntakeCard, "worker", "a", 3) != " · 🪙 new" {
+		ExecutionUsageSuffix(secondTask.IntakeCard, "worker", "a", 3) != "（new）" {
 		t.Fatalf("different task inherited usage: %+v", secondTask)
+	}
+}
+
+func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, baseline, cardTask, role string
+		checkpoint                            string
+		differentTopic                        bool
+		wantPatch                             bool
+	}{
+		{"active", stateReviewing, stateReviewing, "t1", "worker", store.OutboxSent, false, true},
+		{"waiting Worker", stateNeedsInput, stateNeedsInput, "t1", "worker", "", false, true},
+		{"waiting Lead", stateNeedsInput, stateNeedsInput, "t1", "lead", "", false, false},
+		{"phase has moved on", stateRunning, stateMerged, "t1", "worker", "", false, false},
+		{"topic changed", stateRunning, stateRunning, "t1", "worker", "", true, false},
+		{"unconfirmed prior write", stateRunning, stateRunning, "t1", "worker", store.OutboxPending, false, false},
+		{"legacy card without task proof", stateRunning, stateRunning, "", "worker", "", false, false},
+		{"missing card", "", stateRunning, "", "worker", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, db := newTestService(t, testRoute("compact"))
+			binding := seedBinding(t, db, testIssue, testRequester, tc.baseline)
+			if err := db.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SetCursor(ctx, testNode, "20"); err != nil {
+				t.Fatal(err)
+			}
+			anchor := executionCardKey(testIssue)
+			card := &store.IntakeCard{
+				Anchor: anchor, Phase: tc.phase, CardOnly: true, LastExecutionEvent: 20,
+				Finished: tc.phase == stateNeedsInput, WaitingForInput: tc.phase == stateNeedsInput,
+				Workers:        []store.ExecutionWorker{{RunID: 8, ActorID: "a", Title: "🛠️ 同名", Status: "running", Activity: "正在思考"}},
+				ExecutionSteps: []store.ExecutionStep{{Text: "分支内容"}},
+			}
+			old := executionSnapshot{TaskRevision: 17, ReplyRevision: 5, BranchHighlight: "分支内容",
+				OutboundPayload: store.OutboundPayload{IntakeCard: card, ExecutionTaskID: tc.cardTask, ReplyTo: binding.RootMessageID}}
+			if card.WaitingForInput {
+				old.Text = executionWaitingText
+			}
+			root := binding.RootMessageID
+			if tc.differentTopic {
+				root = "om_previous_topic"
+				old.ReplyTo = root
+			}
+			seedKey := anchor
+			if tc.phase != "" {
+				enqueue := func(key string) {
+					t.Helper()
+					payload, err := json.Marshal(old)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.EnqueueOutbox(ctx, store.Outbox{Key: key, IssueKey: testIssue, Bot: binding.Bot,
+						ChatID: binding.ChatID, RootMessageID: root, ThreadID: binding.ThreadID, Payload: payload}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				enqueue(anchor)
+				if tc.checkpoint != "" {
+					if err := db.CompleteOutbox(ctx, anchor, "om_card"); err != nil {
+						t.Fatal(err)
+					}
+					seedKey = anchor + "/update/20"
+					enqueue(seedKey)
+					if claimed, err := db.BeginExecutionCardPatch(ctx, seedKey, "om_card"); err != nil || !claimed {
+						t.Fatalf("seed patch claim: claimed=%v err=%v", claimed, err)
+					}
+					if tc.checkpoint == store.OutboxSent {
+						if err := db.CompleteOutbox(ctx, seedKey, "om_card"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+
+			// A new coordinator resumes from the saved cursor with an empty
+			// task index. The stream gives it only model metadata.
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/events/stream" {
+					t.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if got := r.Header.Get("Last-Event-ID"); got != "20" {
+					t.Errorf("reconnect cursor = %q, want 20", got)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "id: 21\nevent: run.model_resolved\ndata: {\"task_id\":\"t1\",\"run_id\":8,\"role\":%q,\"actor_id\":\"a\",\"model\":\"resolved\"}\n\n", tc.role)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			client := daemonclient.New(testNode, srv.URL, "test-token", srv.Client())
+			svc.Owners[testRepo] = client
+			runCtx, stop := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- svc.RunNode(runCtx, client) }()
+			defer func() {
+				stop()
+				<-done
+			}()
+			waitFor(t, db, func() bool {
+				id, err := db.Cursor(ctx, testNode)
+				return err == nil && id == "21"
+			}, "metadata-only SSE cursor")
+
+			if !tc.wantPatch {
+				if tc.phase == "" {
+					if _, err := db.LatestExecutionCardProgress(ctx, anchor); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("metadata unexpectedly opened a card: %v", err)
+					}
+				} else if latest, _ := latestExecutionCard(t, db, anchor); latest.Key != seedKey {
+					t.Fatalf("metadata unexpectedly updated or resumed the card: %s", latest.Key)
+				}
+				key := executionUsageKey(taskRef{issueKey: testIssue, taskID: "t1"})
+				if checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, key); err != nil || !strings.Contains(string(checkpoint.Payload), "resolved") {
+					t.Fatalf("local-only metadata was lost: %s %v", checkpoint.Payload, err)
+				}
+				return
+			}
+			latest, err := db.LatestExecutionCardProgress(ctx, anchor)
+			if err != nil || latest.Key != anchor+"/update/21" {
+				t.Fatalf("metadata alone did not refresh the existing card: %s %v", latest.Key, err)
+			}
+			var refreshed executionSnapshot
+			if err := json.Unmarshal(latest.Payload, &refreshed); err != nil {
+				t.Fatal(err)
+			}
+			if refreshed.IntakeCard.Phase != tc.phase || refreshed.IntakeCard.Anchor != anchor ||
+				refreshed.IntakeCard.Finished != card.Finished || refreshed.IntakeCard.WaitingForInput != card.WaitingForInput ||
+				refreshed.TaskRevision != 17 || refreshed.ReplyRevision != 5 || refreshed.BranchHighlight != "分支内容" ||
+				!slices.Equal(refreshed.IntakeCard.Workers, card.Workers) || !slices.Equal(refreshed.IntakeCard.ExecutionSteps, card.ExecutionSteps) ||
+				refreshed.Text != old.Text || refreshed.ExecutionCardPatchMessageID != "" ||
+				refreshed.ReplyTo != binding.RootMessageID || latest.ThreadID != binding.ThreadID ||
+				ExecutionUsageSuffix(refreshed.IntakeCard, "worker", "a", 8) != "（resolved）" {
+				t.Fatalf("reconnect changed card state instead of refreshing its model: %s", latest.Payload)
+			}
+		})
 	}
 }

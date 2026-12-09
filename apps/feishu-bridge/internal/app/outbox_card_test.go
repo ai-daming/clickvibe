@@ -1344,7 +1344,7 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 	h.pollOutbox(t, ctx)
 
 	patch := fx.lastPatchContent()
-	if !strings.Contains(patch, "… 出 1.2K, +1") {
+	if !strings.Contains(patch, "…，出 1.2K；+1）") {
 		t.Fatalf("usage model cap missing from rendered group")
 	}
 	size := feishu.CardWireBytes(patch)
@@ -1564,7 +1564,7 @@ func executionUsageTestCard() *store.IntakeCard {
 	// does. The exact run must display the same usage in both places.
 	card.Workers[0].ActorID = ""
 	card.RunUsage = map[int64]store.RunUsage{
-		8:  {Role: "worker", ActorID: "w-1", Model: "alpha", TokensIn: new(int64(1200))},
+		8:  {Role: "worker", ActorID: "w-1", Model: "alpha", TokensIn: new(int64(1200)), TokensOut: new(int64(0))},
 		9:  {Role: "worker", ActorID: "w-1", Model: "beta_*<at>", TokensOut: new(int64(1_500_000))},
 		10: {Role: "lead", Model: "lead-model"},
 	}
@@ -1577,6 +1577,17 @@ func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
 	ctx := t.Context()
 	card := executionUsageTestCard()
 	card.CardOnly = true
+	at := card.Workers[0].UpdatedAt
+	card.Workers = append(card.Workers, store.ExecutionWorker{
+		RunID: 11, ActorID: "w-2", Title: "🛠️ 仅模型", Status: "running", Activity: "正在思考", UpdatedAt: at,
+	})
+	card.Groups = append(card.Groups, store.ExecutionGroup{
+		RunID: 11, ActorID: "w-2", Role: "worker", Title: "🛠️ 仅模型",
+		Events: []store.ExecutionStep{{Text: "已派发", At: at}},
+	})
+	card.RunUsage[11] = store.RunUsage{
+		Role: "worker", ActorID: "w-2", Model: "silent", TokensIn: new(int64(0)), TokensOut: new(int64(0)),
+	}
 	enqueue := func(key, result string) {
 		t.Helper()
 		payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: card})
@@ -1592,9 +1603,11 @@ func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
 	assertUsage := func(content, suffix, status string) {
 		t.Helper()
 		for _, want := range []string{
-			"🛠️ 组件接入（第 2 轮） · 23:46:13 · " + status + suffix,
+			"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · " + status,
 			"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
-			"🧑‍✈️ Lead · 🪙 lead-model",
+			"🛠️ 仅模型（silent） · 23:46:13 · 正在思考",
+			"🛠️ 仅模型（silent）\n23:46:13 · 已派发",
+			"🧑‍✈️ Lead（lead-model）",
 		} {
 			encoded, err := json.Marshal(want)
 			if err != nil || !strings.Contains(content, string(encoded[1:len(encoded)-1])) {
@@ -1602,14 +1615,14 @@ func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
 			}
 		}
 	}
-	const firstSuffix = " · 🪙 alpha 入 1.2K, beta_*＜at> 出 1.5M"
+	const firstSuffix = "（alpha，入 1.2K / 出 0；beta_*＜at>，出 1.5M）"
 	enqueue(execCardAnchor, "")
 	assertUsage(fx.createdCard(), firstSuffix, "正在思考")
 
 	usage := card.RunUsage[9]
 	usage.TokensOut = new(int64(1_600_000))
 	card.RunUsage[9] = usage
-	const secondSuffix = " · 🪙 alpha 入 1.2K, beta_*＜at> 出 1.6M"
+	const secondSuffix = "（alpha，入 1.2K / 出 0；beta_*＜at>，出 1.6M）"
 	enqueue(execCardUpdateKey, "")
 	assertUsage(fx.lastPatchContent(), secondSuffix, "正在思考")
 
@@ -1631,13 +1644,17 @@ func TestExecutionUsageFinalRejectionSendsHydratedText(t *testing.T) {
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
 	progress := executionUsageTestCard()
+	previous := progress.RunUsage[9]
+	previous.TokensIn = new(int64(400))
+	progress.RunUsage[9] = previous
 	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, progress, "")
 	if err := h.db.CompleteOutbox(ctx, execCardUpdateKey, execCardMessage); err != nil {
 		t.Fatal(err)
 	}
 	finalKey := execCardAnchor + "/update/state/ready_to_merge/3"
 	final := &store.IntakeCard{Anchor: execCardAnchor, Phase: "ready_to_merge", Finished: true,
-		RunUsage: map[int64]store.RunUsage{9: {Role: "worker", ActorID: "w-1", TokensOut: new(int64(2_000_000)), TerminalOut: true}},
+		RunUsage: map[int64]store.RunUsage{9: {Role: "worker", ActorID: "w-1",
+			TokensIn: new(int64(0)), TokensOut: new(int64(2_000_000)), TerminalIn: true, TerminalOut: true}},
 	}
 	result := "验证结束 · 等待合并审批"
 	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: final})
@@ -1651,16 +1668,16 @@ func TestExecutionUsageFinalRejectionSendsHydratedText(t *testing.T) {
 	h.pollOutbox(t, ctx)
 	h.pollOutbox(t, ctx)
 
-	suffix := " · 🪙 alpha 入 1.2K, beta_*＜at> 出 2M"
+	suffix := "（alpha，入 1.2K / 出 0；beta_*＜at>，入 400 / 出 2M）"
 	texts := fx.texts()
 	if fx.patches.Load() != 1 || fx.reads.Load() != 0 || len(texts) != 1 {
 		t.Fatalf("rejected PATCH disposition: PATCH=%d GET=%d texts=%q", fx.patches.Load(), fx.reads.Load(), texts)
 	}
 	for _, want := range []string{
 		result,
-		"🛠️ 组件接入（第 2 轮） · 23:46:13 · 正在思考" + suffix,
+		"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · 正在思考",
 		"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
-		"🧑‍✈️ Lead · 🪙 lead-model\n23:46:13 · 已开始",
+		"🧑‍✈️ Lead（lead-model）\n23:46:13 · 已开始",
 		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
 	} {
 		if !strings.Contains(texts[0], want) {

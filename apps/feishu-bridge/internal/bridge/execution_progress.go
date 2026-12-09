@@ -1297,6 +1297,29 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	return err
 }
 
+// canRefreshBoundExecutionCard admits a metadata-only refresh after stream
+// resume when the live task index is empty. The binding and latest card
+// must agree on the task, recipient, topic and phase.
+func canRefreshBoundExecutionCard(ref taskRef, latest store.Outbox, previous executionSnapshot, role string) bool {
+	card := previous.IntakeCard
+	if ref.state != "" || ref.taskID == "" || previous.ExecutionTaskID != ref.taskID ||
+		card == nil || !card.CardOnly || card.Phase != ref.lastNotifiedState || card.Anchor == "" {
+		return false
+	}
+	if !strings.EqualFold(latest.IssueKey, ref.issueKey) || latest.Bot != ref.bot || latest.ChatID != ref.chatID ||
+		ref.rootMessage == "" || latest.RootMessageID != ref.rootMessage || previous.ReplyTo != ref.rootMessage ||
+		latest.ThreadID != ref.threadID ||
+		(latest.Key != card.Anchor && !strings.HasPrefix(latest.Key, card.Anchor+"/update/")) {
+		return false
+	}
+	if latest.Status == store.OutboxParked ||
+		(latest.Status != store.OutboxSent && previous.ExecutionCardPatchMessageID != "") {
+		return false
+	}
+	return (executionActive(card.Phase) && !card.Finished && !card.WaitingForInput) ||
+		(card.Phase == stateNeedsInput && card.Finished && card.WaitingForInput && role == "worker")
+}
+
 // enqueueExecutionLine persists one execution snapshot. A non-zero notice
 // identity marks a transport notice, so consecutive identical notices share
 // one durable timeline group. Ordinary detail events flow into their
@@ -1429,6 +1452,13 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		return false, s.checkpointExecutionUsage(ctx, checkpointKey, ref, eventID, card)
 	}
 	if reply == nil && final == "" && !resumeCheck && !visual {
+		if usageChanged && canRefreshBoundExecutionCard(ref, latest, previous, usage.Role) {
+			previous.IntakeCard.RunUsage = card.RunUsage
+			previous.IntakeCard.LastExecutionEvent = card.LastExecutionEvent
+			previous.ExecutionCardPatchMessageID = ""
+			_, err := s.enqueueExecutionSnapshot(ctx, ref, previous.IntakeCard.Anchor+"/update/"+eventID, previous)
+			return false, err
+		}
 		if !canPatchUsage {
 			return saveUsageOnly()
 		}
@@ -1573,19 +1603,23 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: snapshot.BranchHighlight})
 	}
 	snapshot.Text, snapshot.ReplyTo, snapshot.IntakeCard = final, ref.rootMessage, &card
-	encoded, err := json.Marshal(snapshot)
-	if err != nil {
-		return false, fmt.Errorf("bridge: encode execution progress snapshot: %w", err)
-	}
-	enqueued, err := s.Store.EnqueueOutbox(ctx, store.Outbox{
-		Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
-		RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
-	})
+	enqueued, err := s.enqueueExecutionSnapshot(ctx, ref, key, snapshot)
 	if enqueued && fallbackReason != "" {
 		s.logger().Warn("execution reply summary unavailable; using fallback",
 			"issue_key", ref.issueKey, "reason", fallbackReason)
 	}
 	return enqueued && visual, err
+}
+
+func (s *Service) enqueueExecutionSnapshot(ctx context.Context, ref taskRef, key string, snapshot executionSnapshot) (bool, error) {
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		return false, fmt.Errorf("bridge: encode execution progress snapshot: %w", err)
+	}
+	return s.Store.EnqueueOutbox(ctx, store.Outbox{
+		Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
+		RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
+	})
 }
 
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task, reply *executionReply) error {

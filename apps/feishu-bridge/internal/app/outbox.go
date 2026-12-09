@@ -703,11 +703,13 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
 		}
-		prefix := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap) + " · "
+		title := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap)
+		title += bridge.ExecutionUsageSuffix(card, "worker", worker.ActorID, worker.RunID)
+		prefix := title + " · "
 		if !worker.UpdatedAt.IsZero() {
 			prefix += executionTime(worker.UpdatedAt) + " · "
 		}
-		lines = append(lines, prefix+status+bridge.ExecutionUsageSuffix(card, "worker", worker.ActorID, worker.RunID))
+		lines = append(lines, prefix+status)
 	}
 	return lines
 }

@@ -873,8 +873,8 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 }
 
 // Metadata can arrive before lazy task hydration or after the live index
-// drops a terminal task. The existing local binding permits a checkpoint
-// without a task detail request or a change to the card lifecycle.
+// drops a terminal task. Use the binding's persisted scope and phase to
+// verify any existing card refresh without a task detail request.
 func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, eventID, taskID string, usage executionUsageDelta) error {
 	if !usage.valid() {
 		return nil
@@ -896,7 +896,11 @@ func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, ev
 		if !ok || !strings.EqualFold(route.Repo, repo) {
 			return nil
 		}
-		ref = taskRef{taskID: taskID, issueKey: binding.IssueKey, mode: route.NotifyMode}
+		ref = taskRef{
+			taskID: taskID, issueKey: binding.IssueKey, mode: route.NotifyMode,
+			bot: binding.Bot, chatID: binding.ChatID, threadID: binding.ThreadID,
+			rootMessage: binding.RootMessageID, lastNotifiedState: binding.LastNotifiedState,
+		}
 	}
 	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
 	return err
