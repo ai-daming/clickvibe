@@ -33,6 +33,8 @@ type WorkerStatus struct {
 	LastAction   string   `json:"last_action,omitempty"`
 	ChangedFiles []string `json:"changed_files,omitempty"`
 	TurnID       int64    `json:"turn_id,omitempty"`
+	Phase        string   `json:"phase,omitempty"`
+	QueueWaitMS  int64    `json:"queue_wait_ms,omitempty"`
 }
 
 type workerCall struct {
@@ -225,8 +227,26 @@ func (rt *controllerActor) status(delivery string) WorkerStatus {
 		BaseSHA: a.BaseSHA, Delivery: delivery, Summary: a.LastSummary, LastAction: a.LastAction,
 		ChangedFiles: a.ChangedFiles,
 	}
-	if rt.latest != nil {
-		status.TurnID, status.LogPath = rt.latest.ID, rt.latest.LogPath
+	if turn := rt.latest; turn != nil {
+		status.TurnID, status.LogPath = turn.ID, turn.LogPath
+		if !turn.QueueStartedAt.IsZero() {
+			until := turn.ExecutionStartedAt
+			if until.IsZero() {
+				until = turn.FinishedAt
+			}
+			if until.IsZero() {
+				until = time.Now()
+			}
+			status.QueueWaitMS = max(0, until.Sub(turn.QueueStartedAt).Milliseconds())
+		}
+		if rt.turn != nil {
+			switch {
+			case !turn.ExecutionStartedAt.IsZero():
+				status.Phase = "executing"
+			case !turn.QueueStartedAt.IsZero():
+				status.Phase = "queued"
+			}
+		}
 	}
 	return status
 }
@@ -478,7 +498,17 @@ type workerEventPayload struct {
 	Workers         []workerSnapshot `json:"workers"`
 }
 
-func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor, event SessionEvent, kind, state, action string) error {
+func workerExecutionElapsed(turn store.ActorTurn, now time.Time) int64 {
+	if !turn.ExecutionStartedAt.IsZero() {
+		return max(0, now.Sub(turn.ExecutionStartedAt).Milliseconds())
+	}
+	if !turn.QueueStartedAt.IsZero() {
+		return 0
+	}
+	return max(0, now.Sub(turn.StartedAt).Milliseconds())
+}
+
+func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor, event SessionEvent, kind, state, action string, dropInputs ...int64) error {
 	if rt.turn == nil {
 		return nil
 	}
@@ -515,9 +545,12 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), OutOfScopeFiles: append([]string{}, outOfScope...),
 		Summary: actorTurnSummary(event), LogPath: turn.LogPath,
 		TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
-		DurationMS: time.Since(turn.StartedAt).Milliseconds(),
+		DurationMS: workerExecutionElapsed(turn, time.Now()),
 	}
 	return c.finishTurn(ctx, rt, event, state, action, func(tx *store.Tx) error {
+		if err := tx.DropWorkerMessages(c.task.ID, rt.actor.ID, dropInputs); err != nil {
+			return err
+		}
 		return c.enqueueWorkerResult(tx, kind, payload)
 	})
 }
@@ -534,7 +567,7 @@ func (c *TaskController) enqueueWorkerResult(tx *store.Tx, kind string, payload 
 		}
 		elapsed := int64(0)
 		if worker := c.actors[actor.ID]; worker != nil && actor.State == store.ActorRunning && worker.turn != nil {
-			elapsed = time.Since(worker.turn.StartedAt).Milliseconds()
+			elapsed = workerExecutionElapsed(*worker.turn, time.Now())
 		}
 		payload.Workers = append(payload.Workers, workerSnapshot{
 			WorkerID: actor.ID, Label: actor.Label, State: actor.State, ElapsedMS: elapsed, LastAction: actor.LastAction,
