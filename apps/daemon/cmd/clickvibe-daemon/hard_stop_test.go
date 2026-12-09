@@ -26,9 +26,7 @@ func TestHardStopTerminatesRunnerRetainedBySIGTERM(t *testing.T) {
 	fixture := newSmokeConfig(t)
 	root := filepath.Dir(fixture.path)
 	binary := filepath.Join(root, "clickvibe-daemon")
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
-	}
+	prepareDaemonFixture(t, ctx, binary)
 	meta, err := shimtest.Launch(t, ctx, binary, filepath.Join(root, "runtime"), shim.LaunchSpec{
 		ShimID: "disconnected-worker", TaskID: "orphaned-task", Role: "worker",
 		Kind: shim.KindDuplex, Path: "/bin/sleep", Args: []string{"30"}, Dir: root,

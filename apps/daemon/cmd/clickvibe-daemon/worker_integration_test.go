@@ -443,10 +443,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	defer cancel()
 	root := t.TempDir()
 	native := filepath.Join(root, "clickvibe-daemon")
-	build := exec.CommandContext(ctx, "go", "build", "-o", native, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, output)
-	}
+	prepareDaemonFixture(t, ctx, native)
 	git := func(dir string, args ...string) string {
 		t.Helper()
 		result, err := deliveryGit(ctx, dir, args...)

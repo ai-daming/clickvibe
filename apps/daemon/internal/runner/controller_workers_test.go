@@ -491,6 +491,9 @@ func TestWorkerDispatchAfterSQLiteReopen(t *testing.T) {
 	}
 	worker.finish(t, "continued")
 	h.awaitActor(t, workerID, store.ActorIdle)
+	// The worker result is queued in the same transaction as the idle state.
+	// Let the Lead receive it before completing the current turn.
+	h.awaitLeadMailboxEmpty(t)
 	for _, text := range []string{"queued before restart", "legacy before restart", "issued with no receipt"} {
 		assertWorkerMailboxOrder(t, h, workerID, inputTurn.ID, text, "explicit after restart")
 	}
