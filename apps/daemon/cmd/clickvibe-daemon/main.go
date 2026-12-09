@@ -219,9 +219,10 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
 	}
+	piTurns := runner.NewPiTurns(cfg.MaxConcurrentPiTurns)
 	agent := &runner.CLI{
 		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
-		PiTurns: runner.NewPiTurns(cfg.MaxConcurrentPiTurns), PiInferenceRetry: true,
+		PiTurns: piTurns, PiInferenceRetry: true,
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
@@ -305,7 +306,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}()
 	go func() {
 		defer close(reloadDone)
-		reloadOnSignal(ctx, hup, configPath, repos, runtime.RequestWake)
+		reloadOnSignal(ctx, hup, configPath, repos, piTurns.SetLimit, runtime.RequestWake)
 	}()
 	done := runtime.StartOwned(ctx, runCtx, adopted)
 	var serveErr error
@@ -364,8 +365,10 @@ func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
 
 // reloadOnSignal validates the entire hot configuration outside the reload
 // guard, then persists node capacity and publishes the repo baseline in one
-// guarded ApplyHotSettings before waking the scheduler.
-func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, wake func()) {
+// guarded ApplyHotSettings, moves the shared Pi turn cap, and only then
+// wakes the scheduler. Invalid settings and persistence failures leave the
+// node capacity, repo caps and Pi turn cap untouched.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, setPiLimit func(int), wake func()) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -386,7 +389,8 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %s", github.SummarizeDiagnostic(err.Error()))
 				continue
 			}
-			log.Printf("config reload applied: max_concurrent_tasks=%d", settings.Capacity)
+			setPiLimit(settings.MaxConcurrentPiTurns)
+			log.Printf("config reload applied: max_concurrent_tasks=%d max_concurrent_pi_turns=%d", settings.Capacity, settings.MaxConcurrentPiTurns)
 			if wake != nil {
 				wake()
 			}

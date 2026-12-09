@@ -907,26 +907,52 @@ func TestGitMergeQueueConfig(t *testing.T) {
 }
 
 func TestMaxConcurrentPiTurns(t *testing.T) {
+	const marker = "pi-turn-secret-marker"
+	wantErr := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		detail := err.Error()
+		if !strings.Contains(detail, "max_concurrent_pi_turns") ||
+			!strings.Contains(detail, "positive integer") ||
+			len(detail) > 200 ||
+			strings.Contains(detail, "\n") ||
+			strings.Contains(detail, marker) {
+			t.Fatalf("expected bounded single-line sanitized cause naming max_concurrent_pi_turns as positive integer, got %q", detail)
+		}
+	}
 	for _, tc := range []struct {
+		name  string
 		field string
 		want  int
 	}{
-		{"", 2},
-		{`,"max_concurrent_pi_turns":5`, 5},
-		{`,"max_concurrent_pi_turns":0`, 0},
-		{`,"max_concurrent_pi_turns":-1`, 0},
-		{`,"max_concurrent_pi_turns":null`, 0},
-		{`,"max_concurrent_pi_turns":1.5`, 0},
-		{`,"max_concurrent_pi_turns":"3"`, 0},
+		{"omitted uses default", "", 4},
+		{"explicit positive", `,"max_concurrent_pi_turns":5`, 5},
+		{"explicit two", `,"max_concurrent_pi_turns":2`, 2},
+		{"zero rejected", `,"max_concurrent_pi_turns":0`, 0},
+		{"negative rejected", `,"max_concurrent_pi_turns":-1`, 0},
+		{"null rejected", `,"max_concurrent_pi_turns":null`, 0},
+		{"fraction rejected", `,"max_concurrent_pi_turns":1.5`, 0},
+		{"string rejected", `,"max_concurrent_pi_turns":"3"`, 0},
+		{"overflow rejected", `,"max_concurrent_pi_turns":` + strings.Repeat("9", 30), 0},
+		{"secret string rejected", `,"max_concurrent_pi_turns":"` + strings.Repeat(marker, 50) + `"`, 0},
 	} {
-		t.Run(tc.field, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project"}]` + tc.field + `}`))
 			if tc.want == 0 {
-				if err == nil || !strings.Contains(err.Error(), "max_concurrent_pi_turns") {
-					t.Fatalf("expected validation error, got %v", err)
-				}
+				wantErr(t, err)
 			} else if err != nil || cfg.MaxConcurrentPiTurns != tc.want || cfg.MaxConcurrentTasks != 3 {
-				t.Fatalf("config limit = %d, tasks = %d, err = %v", cfg.MaxConcurrentPiTurns, cfg.MaxConcurrentTasks, err)
+				t.Fatalf("Parse config limit = %d, tasks = %d, err = %v", cfg.MaxConcurrentPiTurns, cfg.MaxConcurrentTasks, err)
+			}
+			got, err := ReloadSettings(writeTempConfig(t, `{"max_concurrent_tasks":5`+tc.field+`}`))
+			if tc.want == 0 {
+				wantErr(t, err)
+				if got.Capacity != 0 || got.RepoCaps != nil || got.MaxConcurrentPiTurns != 0 {
+					t.Fatalf("ReloadSettings expected empty settings, got %+v", got)
+				}
+			} else if err != nil || got.MaxConcurrentPiTurns != tc.want || got.Capacity != 5 {
+				t.Fatalf("ReloadSettings pi turns = %d, capacity = %d, err = %v", got.MaxConcurrentPiTurns, got.Capacity, err)
 			}
 		})
 	}

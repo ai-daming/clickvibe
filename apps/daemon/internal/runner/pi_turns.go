@@ -23,6 +23,20 @@ func NewPiTurns(limit int) *PiTurns {
 	return &PiTurns{limit: limit, changed: make(chan struct{})}
 }
 
+// SetLimit resizes the shared cap in place; config validation guarantees a
+// positive limit. Raising it wakes queued turns. Lowering it never cancels
+// active turns: new turns wait until releases bring the active count
+// strictly below the new limit.
+func (p *PiTurns) SetLimit(limit int) {
+	p.mu.Lock()
+	increased := limit > p.limit
+	p.limit = limit
+	if increased {
+		p.wake()
+	}
+	p.mu.Unlock()
+}
+
 // PauseAdmission lets startup account for all living turns before any
 // resumed controller can send new work.
 func (p *PiTurns) PauseAdmission() func() {
