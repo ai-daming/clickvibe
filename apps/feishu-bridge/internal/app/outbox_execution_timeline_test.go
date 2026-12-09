@@ -2,15 +2,19 @@ package app
 
 // Issue #417 app-loop tests: the monotonic execution-card timeline. A newer
 // visible topic message below the card stops open progress rows from
-// PATCHing the covered card (they complete without the optional write),
-// closure snapshots still patch the card they close, and the failure paths —
-// a refused reply-card create and an uncertain PATCH on the new anchor —
-// keep the established pending/park contracts with no replay and no PATCH
-// of the frozen old anchor.
+// PATCHing the covered card (they complete without the optional write and
+// wait for eligible progress), while covered final and accepted-reply rows
+// are replaced atomically with idempotent bottom-card creates so the status
+// and the reply stay visible without depending on another event; closures
+// with the card still at bottom keep patching in place, and the failure
+// paths — a refused reply-card create and an uncertain PATCH on the new
+// anchor — keep the established pending/park contracts with no replay and
+// no PATCH of the frozen old anchor.
 
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -52,8 +56,7 @@ func timelineMessage(t *testing.T, ctx context.Context, h *harness, messageID st
 
 // TestExecutionCardPatchStopsBelowVisibleMessage: a pending open progress
 // row whose card gained a visible topic message after enqueue completes
-// without the optional PATCH, while a pending closure row in the same topic
-// still patches the card it closes.
+// without the optional PATCH and waits for eligible progress.
 func TestExecutionCardPatchStopsBelowVisibleMessage(t *testing.T) {
 	fx := &execCardFixture{}
 	h := newExecCardHarness(t, fx)
@@ -62,8 +65,6 @@ func TestExecutionCardPatchStopsBelowVisibleMessage(t *testing.T) {
 
 	progressKey := timelineCardAnchor + "/update/41"
 	queueExecCardRow(t, ctx, h, progressKey, "", true)
-	closureKey := timelineCardAnchor + "/update/state/needs_input/7"
-	queueExecCardRow(t, ctx, h, closureKey, "等待补充信息", true)
 
 	// The visible message lands after enqueue, before dispatch.
 	timelineMessage(t, ctx, h, "om_user_reply")
@@ -72,29 +73,173 @@ func TestExecutionCardPatchStopsBelowVisibleMessage(t *testing.T) {
 	if status, receipt, marker := execCardRowState(t, ctx, h, progressKey); status != store.OutboxSent || receipt != "" || marker != "" {
 		t.Fatalf("covered progress row = %s %q %q, want completed without a PATCH", status, receipt, marker)
 	}
-	if status, receipt, _ := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != execCardMessage {
-		t.Fatalf("closure row = %s %q, want the patch receipt of the card it closes", status, receipt)
-	}
-	// Exactly one PATCH (the closure), zero readbacks.
-	if fx.patches.Load() != 1 || fx.reads.Load() != 0 {
-		t.Fatalf("PATCH=%d GET=%d, want 1/0", fx.patches.Load(), fx.reads.Load())
-	}
-	if last := fx.lastPatchContent(); last != "" && !containsRunes(last, "等待补充信息") {
-		t.Fatalf("patched content = %q", last)
+	if fx.patches.Load() != 0 || fx.reads.Load() != 0 {
+		t.Fatalf("PATCH=%d GET=%d, want 0/0", fx.patches.Load(), fx.reads.Load())
 	}
 
 	// Rows below newer conversation never grow: a fresh progress row on the
-	// covered anchor still completes without a PATCH (the patch attempt
-	// happens only when nothing intervenes — the app check is a backstop).
+	// covered anchor still completes without a PATCH and waits for
+	// eligible progress.
 	fresh := timelineCardAnchor + "/update/42"
 	queueExecCardRow(t, ctx, h, fresh, "", true)
 	h.pollOutbox(t, ctx)
 	if status, receipt, _ := execCardRowState(t, ctx, h, fresh); status != store.OutboxSent || receipt != "" {
 		t.Fatalf("fresh covered row = %s %q", status, receipt)
 	}
-	if fx.patches.Load() != 1 {
-		t.Fatalf("covered anchor was PATCHed again: %d", fx.patches.Load())
+	if fx.patches.Load() != 0 {
+		t.Fatalf("covered anchor was PATCHed: %d", fx.patches.Load())
 	}
+}
+
+// TestClosureStillPatchesWhenCardIsAtBottom preserves the first-closure
+// contract: with no visible conversation below, the closure snapshot still
+// patches the card it closes in place.
+func TestClosureStillPatchesWhenCardIsAtBottom(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	closureKey := timelineCardAnchor + "/update/state/needs_input/7"
+	queueExecCardRow(t, ctx, h, closureKey, "等待补充信息", true)
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("eligible closure row = %s %q, want the patch receipt", status, receipt)
+	}
+	if fx.patches.Load() != 1 || !containsRunes(fx.lastPatchContent(), "等待补充信息") {
+		t.Fatalf("PATCH=%d content=%q, want exactly the closure patch", fx.patches.Load(), fx.lastPatchContent())
+	}
+}
+
+// TestCoveredClosureReplacedWithBottomCard: a closure whose row was
+// enqueued while the card was still at bottom, but raced with a visible
+// topic message before dispatch, must never PATCH the covered card. The
+// first-claim transaction replaces it atomically with an idempotent bottom
+// card create carrying the final state, so the status stays visible below
+// the conversation even when no later event arrives.
+func TestCoveredClosureReplacedWithBottomCard(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	closureKey := timelineCardAnchor + "/update/state/needs_input/7"
+	queueExecCardRow(t, ctx, h, closureKey, "等待补充信息", true)
+	timelineMessage(t, ctx, h, "om_user_reply")
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered closure row = %s %q %q, want completed without a PATCH", status, receipt, marker)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("covered card was PATCHed by the closure: %d", fx.patches.Load())
+	}
+	if !strings.Contains(fx.logs.String(), "replaced with a bottom card create") {
+		t.Fatalf("replacement evidence missing: %q", fx.logs.String())
+	}
+	// No replacement card was delivered in this pass; deliver it now.
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() == 0 {
+		t.Fatal("bottom replacement card never posted")
+	}
+	if created := fx.createdCard(); !containsRunes(created, "等待补充信息") {
+		t.Fatalf("replacement card lost the final status: %q", created)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("replacement delivery PATCHed anything: %d", fx.patches.Load())
+	}
+	// Delivery retries converge: no duplicate bottom card, no PATCH.
+	delivered := fx.cardReplies.Load()
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() != delivered || fx.patches.Load() != 0 {
+		t.Fatalf("retry duplicated or patched: cards=%d patches=%d", fx.cardReplies.Load(), fx.patches.Load())
+	}
+}
+
+// TestCoveredQueuedReplyReplacedWithBottomCard: an accepted queued reply
+// whose patch row raced with a newer visible message keeps the reply and
+// the queued phase visible at the bottom — the replacement create carries
+// the reply step and the same-card reply marker, and nothing PATCHes the
+// covered card.
+func TestCoveredQueuedReplyReplacedWithBottomCard(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	replyKey := timelineCardAnchor + "/update/11"
+	replyPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "queued",
+			ReplyCard: true, LastExecutionEvent: 11,
+			ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}},
+		ExecutionTaskID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: replyKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	timelineMessage(t, ctx, h, "om_user_reply")
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, replyKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered reply row = %s %q %q, want completed without a PATCH", status, receipt, marker)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("covered card was PATCHed by the reply: %d", fx.patches.Load())
+	}
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() == 0 {
+		t.Fatal("bottom replacement card never posted")
+	}
+	created := fx.createdCard()
+	if !containsRunes(created, "收到回复（飞书）：用方案A") {
+		t.Fatalf("replacement card lost the reply: %q", created)
+	}
+	var rendered struct {
+		Header struct {
+			Title struct {
+				Content string `json:"content"`
+			} `json:"title"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal([]byte(created), &rendered); err != nil {
+		t.Fatal(err)
+	}
+	if rendered.Header.Title.Content != "等待调度" {
+		t.Fatalf("replacement card header = %q, want the queued phase", rendered.Header.Title.Content)
+	}
+	// The replacement carries the same-card reply marker so running and
+	// reviewing transitions keep updating it.
+	var snapshot store.OutboundPayload
+	row, err := h.db.OutboxItem(ctx, timelineCardAnchor+"/resume/"+strconv.FormatInt(replyRowID(t, ctx, h, replyKey), 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(row.Payload, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.IntakeCard == nil || !snapshot.IntakeCard.ReplyCard || snapshot.IntakeCard.Phase != "queued" ||
+		snapshot.IntakeCard.Anchor != row.Key || snapshot.IntakeCard.LastExecutionEvent != 11 ||
+		len(snapshot.IntakeCard.ExecutionSteps) != 1 {
+		t.Fatalf("replacement snapshot = %s %+v", row.Key, snapshot.IntakeCard)
+	}
+	// Delivery retries converge.
+	delivered := fx.cardReplies.Load()
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() != delivered || fx.patches.Load() != 0 {
+		t.Fatalf("retry duplicated or patched: cards=%d patches=%d", fx.cardReplies.Load(), fx.patches.Load())
+	}
+}
+
+func replyRowID(t *testing.T, ctx context.Context, h *harness, key string) int64 {
+	t.Helper()
+	row, err := h.db.OutboxItem(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int64(row.ID)
 }
 
 func containsRunes(s, sub string) bool {
@@ -305,9 +450,10 @@ func TestClaimRefusesCoveredCardAfterPrecheck(t *testing.T) {
 }
 
 // TestStaleProgressRowYieldsToClosure: a pending progress row created
-// before the anchor closed resolves without a PATCH once the closure's
-// receipt exists — the closed card is never re-opened by stale evidence,
-// and the final lifecycle status is untouched.
+// before the anchor closed resolves without a PATCH once newer conversation
+// exists, while the covered closure itself is replaced with a bottom card
+// create carrying the final state — the closed card is never re-opened by
+// stale evidence and the lifecycle status stays visible.
 func TestStaleProgressRowYieldsToClosure(t *testing.T) {
 	fx := &execCardFixture{}
 	h := newExecCardHarness(t, fx)
@@ -318,15 +464,20 @@ func TestStaleProgressRowYieldsToClosure(t *testing.T) {
 	queueExecCardRow(t, ctx, h, staleKey, "", true)
 	closureKey := timelineCardAnchor + "/update/state/needs_input/7"
 	queueExecCardRow(t, ctx, h, closureKey, "等待补充信息", true)
+	timelineMessage(t, ctx, h, "om_user_reply")
 
 	h.pollOutbox(t, ctx)
 	if status, receipt, marker := execCardRowState(t, ctx, h, staleKey); status != store.OutboxSent || receipt != "" || marker != "" {
 		t.Fatalf("stale row = %s %q %q, want superseded without a receipt", status, receipt, marker)
 	}
-	if status, receipt, _ := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != execCardMessage {
-		t.Fatalf("closure row = %s %q, want the patch receipt", status, receipt)
+	if status, receipt, _ := execCardRowState(t, ctx, h, closureKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("covered closure row = %s %q, want completed without a PATCH", status, receipt)
 	}
-	if fx.patches.Load() != 1 {
-		t.Fatalf("PATCH count = %d, want exactly the closure", fx.patches.Load())
+	h.pollOutbox(t, ctx)
+	if fx.patches.Load() != 0 {
+		t.Fatalf("PATCH count = %d, want zero", fx.patches.Load())
+	}
+	if created := fx.createdCard(); !containsRunes(created, "等待补充信息") {
+		t.Fatalf("bottom replacement lost the final status: %q", created)
 	}
 }

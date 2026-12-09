@@ -655,7 +655,11 @@ func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), 
 // raced closure still delivers its lifecycle status.
 func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, error) {
 	card := p.IntakeCard
-	if card == nil || card.Finished || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
+	// Every execution progress-card row is subject to the check — final and
+	// accepted-reply rows included; only their disposition differs (bottom
+	// replacement vs wait). Ordinary Intake rows keep the established
+	// supersession rules.
+	if card == nil || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
 		return false, nil
 	}
 	anchor, err := readOutboxTx(tx, card.Anchor)
@@ -671,6 +675,38 @@ func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, erro
 	}
 	root := EffectiveCardPatchRoot(p, item.RootMessageID, bindRoot)
 	return topicVisibleBelow(tx.ctx, tx, bot, chat, root, item.ThreadID, anchor.MessageID, anchor)
+}
+
+// replaceCoveredCardPatchTx converts a covered final or accepted-reply
+// patch row into an idempotent bottom-card create (issue #417 review): the
+// row's exact snapshot — final state, queued phase and reply step, reply
+// marker for same-card continuation — is re-anchored to
+// <firstAnchor>/resume/<row id>, a key derived from the covered row's own
+// identity so delivery retries insert-or-hit the same row and can never
+// duplicate. It reports whether the replacement was inserted; when the
+// resume row already exists the caller's supersession completes the covered
+// row unchanged and the earlier replacement still delivers the state.
+func replaceCoveredCardPatchTx(tx *Tx, item Outbox, p OutboundPayload, now time.Time) (bool, error) {
+	firstAnchor, _, _ := strings.Cut(p.IntakeCard.Anchor, "/resume/")
+	newKey := fmt.Sprintf("%s/resume/%d", firstAnchor, item.ID)
+	card := *p.IntakeCard
+	card.Anchor = newKey
+	card.Heartbeat = false
+	encoded, err := setPayloadField(item.Payload, intakeCardMarker, card)
+	if err != nil {
+		return false, fmt.Errorf("%w: covered card patch %s replacement refused: %v", ErrConflict, item.Key, err)
+	}
+	replacement := Outbox{
+		Key: newKey, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+		RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+	}
+	// Insert-or-hit: a retried delivery finds the earlier replacement and
+	// never creates a second bottom card.
+	added, err := enqueueOutboxTx(tx, replacement, now)
+	if err != nil {
+		return false, err
+	}
+	return added, nil
 }
 
 // supersedingCardEvidence is the supersession probe the PATCH checkpoint
@@ -1456,17 +1492,28 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			// first-claim transaction, after the effective recipient scope
 			// is resolved — a visible topic message admitted while the auth
 			// or gate work ran still stops the PATCH here, before any
-			// dispatch. Open progress rows only: merged and final rows keep
-			// their visibility (a raced closure still patches so the final
-			// lifecycle status is never dropped), and already-claimed or
-			// parked rows never reach this branch.
+			// dispatch. Already-claimed or parked rows never reach this
+			// branch. A covered final or accepted-reply row is replaced
+			// atomically with an idempotent bottom-card create so the status
+			// and the reply stay visible below the newer conversation even
+			// when no later event arrives; a covered plain progress
+			// checkpoint waits for eligible progress, whose fresh card
+			// inherits the persisted snapshot.
 			if !hit {
 				covered, err := executionPatchCoveredTx(tx, item, p)
 				if err != nil {
 					return err
 				}
 				if covered {
-					evidence, hit = "newer visible topic message below the card", true
+					replaced, err := replaceCoveredCardPatchTx(tx, item, p, s.now())
+					if err != nil {
+						return err
+					}
+					if replaced {
+						evidence, hit = "newer visible topic message below the card; replaced with a bottom card create", true
+					} else {
+						evidence, hit = "newer visible topic message below the card; progress waits for eligible progress", true
+					}
 				}
 			}
 			if hit {
