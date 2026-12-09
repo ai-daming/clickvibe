@@ -92,6 +92,9 @@ func (e *Engine) claimLeadDecision(ctx context.Context, task *store.Task, decisi
 		if stored.Status != store.LeadDecisionPending {
 			return errLeadDecisionNotClaimed
 		}
+		if current.ExecutionGeneration != task.ExecutionGeneration {
+			return store.ErrConflict
+		}
 		pending, err := tx.PendingActorMessages(task.ID, store.LeadActorID(task.ID))
 		if err != nil {
 			return err
@@ -234,6 +237,10 @@ func (e *Engine) settleLeadAction(ctx context.Context, task *store.Task, turnID 
 		current, err = tx.Task(task.ID)
 		if err != nil {
 			return err
+		}
+		// A successor owns its own journal and decision settlement.
+		if current.ExecutionGeneration != task.ExecutionGeneration {
+			return store.ErrConflict
 		}
 		decision, err := tx.LeadDecision(task.ID, turnID)
 		if err != nil {
