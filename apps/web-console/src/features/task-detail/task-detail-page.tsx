@@ -33,13 +33,15 @@ import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ExternalLink } from 'lucide-react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { ExternalMergeEvidence } from './external-merge-evidence'
 import { ProtectedPathsEvidence } from './protected-paths'
+import { ReviewEvidence } from './review-evidence'
 import { parseReviewReport } from './review-report'
 import { type ActionDrafts, type HeldResolutionView, TaskControls, updateDraft } from './task-controls'
 import { invalidateTaskQueries, taskActorsKey, taskDetailKey, useTaskActors, useTaskDetail } from './task-detail-api'
@@ -51,11 +53,13 @@ import {
   formatDuration,
   formatTimestamp,
   formatTokens,
+  httpsReviewLink,
   humanizeTaskState,
   latestActorRunId,
   matchTaskEvent,
   planTaskActions,
   resolveAttempt,
+  reviewReportBaseline,
   runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
@@ -63,6 +67,7 @@ import {
   type TaskDetailData,
   type TaskRun,
   type TaskState,
+  taskLeadReplies,
   taskStateTone,
   toControlSnapshot,
   validateActionText,
@@ -160,14 +165,45 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   // The context client keeps every read/write/refresh inside the provider tree.
   const queryClient = useQueryClient()
   const isDesktop = useIsDesktop()
-  const [tab, setTab] = useState<TabId>('controls')
+  const [searchParams] = useSearchParams()
+  const [tab, setTab] = useState<TabId>(() => (searchParams.get('tab') === 'logs' ? 'logs' : 'controls'))
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [drafts, setDrafts] = useState<ActionDrafts>({})
+  const [reviewDraft, setReviewDraft] = useState<{ scope: string; value: string } | null>(null)
+  const reviewAdmin = useSessionStore((state) => state.phase === 'ready' && state.user?.role === 'admin')
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   const detail = detailQuery.data ?? null
-  const snapshot = useMemo(() => (detail !== null ? toControlSnapshot(detail) : null), [detail])
-  const { write, submit, dismissFailure } = useTaskActions(taskId)
+  const { write, submit, dismissFailure, takeoverForbidden, staleTakeoverRevision } = useTaskActions(taskId)
+  const canReview = reviewAdmin && !takeoverForbidden && staleTakeoverRevision !== detail?.attention?.revision
+  const snapshot = useMemo(() => (detail !== null ? toControlSnapshot(detail, canReview) : null), [detail, canReview])
+  const takeover = detail?.attention?.review_takeover
+  // A held verdict opens fresh attention on the same review. Keep proof
+  // drafts for those requirements while submit uses the current attention.
+  const reviewScope = takeover
+    ? JSON.stringify([
+        takeover.pr_number,
+        takeover.candidate_sha,
+        takeover.base_branch,
+        takeover.base_sha,
+        takeover.issue_digest,
+        takeover.run_id,
+        takeover.requirements?.map(({ kind, name, command, command_from_evidence, description }) => [
+          kind,
+          name,
+          command,
+          command_from_evidence,
+          description,
+        ]),
+      ])
+    : ''
+  const actionDrafts = useMemo<ActionDrafts>(
+    () => ({
+      ...drafts,
+      review_takeover: reviewDraft?.scope === reviewScope ? reviewDraft.value : '',
+    }),
+    [drafts, reviewDraft, reviewScope],
+  )
 
   const snapshotFresh = detailQuery.isSuccess && detailQuery.fetchStatus === 'idle'
   const refreshFailed = detail !== null && detailQuery.isError
@@ -194,7 +230,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
     if (snapshot === null || !snapshotFresh) return {}
     const map: Partial<Record<TaskActionId, HeldResolutionView>> = {}
     for (const action of planTaskActions(snapshot)) {
-      const text = drafts[action.id] ?? ''
+      const text = actionDrafts[action.id] ?? ''
       const validated = validateActionText(action, text)
       if (!validated.ok) continue
       const hold = write.held.get(actionIntent(action, validated.value))
@@ -204,7 +240,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
       else if (resolution.kind === 'blocked') map[action.id] = { kind: 'blocked', reason: resolution.reason }
     }
     return map
-  }, [snapshot, snapshotFresh, drafts, write.held])
+  }, [snapshot, snapshotFresh, actionDrafts, write.held])
 
   // Recovery for an ambiguous failure is derived at RENDER time from the
   // CURRENT fresh snapshot under the exact submit policy: a later SSE or
@@ -528,11 +564,21 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                       heldResolutions={heldResolutions}
                       snapshotFresh={snapshotFresh}
                       approvalTarget={freshApproval ? target : undefined}
-                      drafts={drafts}
-                      onDraftChange={(actionId, value) =>
-                        setDrafts((previous) => updateDraft(previous, actionId, value))
-                      }
-                      onSubmit={(action, text) => void submit(action, text, detail)}
+                      drafts={actionDrafts}
+                      reviewTakeover={takeover}
+                      onDraftChange={(actionId, value) => {
+                        if (actionId === 'review_takeover') setReviewDraft({ scope: reviewScope, value })
+                        else setDrafts((previous) => updateDraft(previous, actionId, value))
+                      }}
+                      onSubmit={(action, text) => {
+                        void submit(action, text, detail).then((accepted) => {
+                          if (accepted && action.requiresText && action.id !== 'review_takeover') {
+                            setDrafts((previous) =>
+                              previous[action.id] === text ? updateDraft(previous, action.id, '') : previous,
+                            )
+                          }
+                        })
+                      }}
                       onDismissFailure={dismissFailure}
                     />
                   )
@@ -588,6 +634,12 @@ function TaskOverview({
   Markdown: ComponentType<{ children: string }>
   controls: ReactNode | null
 }) {
+  const replies = taskLeadReplies(detail.lead_replies, detail.id)
+  const prLink = httpsReviewLink(detail.pr_url)
+  const externalMerge =
+    detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
+  const report = detail.review_report
+  const reportCandidate = externalMerge && report ? reviewReportBaseline(report) : null
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2" aria-label="Task summary" data-testid="task-summary">
@@ -608,9 +660,9 @@ function TaskOverview({
               )}
             </span>
           )}
-          {detail.pr_url !== undefined && detail.pr_url !== '' && (
+          {prLink !== undefined && (
             <a
-              href={detail.pr_url}
+              href={prLink}
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-0.5 text-primary hover:underline"
@@ -637,6 +689,7 @@ function TaskOverview({
             {stripLegacyDiagnostic(detail.reconcile_reason)}
           </p>
         )}
+        {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
@@ -668,14 +721,24 @@ function TaskOverview({
             {protectedPaths}
           </div>
         )}
-        {detail.review_report !== undefined && detail.review_report !== '' && (
+        <ReviewEvidence detail={detail} onSelectRun={onSelectRun} />
+        {report && (
           <section
             aria-label="Review report"
             data-testid="review-report"
             className="rounded-lg border bg-background p-3"
           >
             <h3 className="mb-2 text-sm font-semibold">Review report</h3>
-            <ReviewReportMarkdown report={detail.review_report} Markdown={Markdown} />
+            {externalMerge && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                Report candidate ·{' '}
+                {reportCandidate ? <code className="wrap-anywhere">{reportCandidate}</code> : 'Unknown'}
+                {reportCandidate &&
+                  reportCandidate !== externalMerge.candidate_sha &&
+                  ' · differs from the merged candidate'}
+              </p>
+            )}
+            <ReviewReportMarkdown report={report} Markdown={Markdown} />
           </section>
         )}
       </section>
@@ -683,6 +746,20 @@ function TaskOverview({
       {/* Controls sit above the (unbounded) run history so actions stay
           reachable without scrolling past every run. */}
       {controls}
+      {replies.length > 0 && (
+        <section aria-label="Lead replies" aria-live="polite" className="flex min-w-0 flex-col gap-2">
+          <h2 className="text-sm font-semibold">Lead replies</h2>
+          {replies.map((reply) => (
+            <p
+              key={reply.decision_id}
+              className="wrap-anywhere rounded-lg border bg-background p-2 text-sm"
+              data-testid="lead-reply"
+            >
+              {reply.text}
+            </p>
+          ))}
+        </section>
+      )}
 
       <section className="flex min-w-0 flex-col gap-1.5" aria-label="Runs" data-testid="runs-section">
         <h2 className="text-sm font-semibold">

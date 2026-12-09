@@ -264,9 +264,9 @@ function makeCache(): QueryClient {
   return cache
 }
 
-function renderPage(cache: QueryClient = makeCache()): string {
+function renderPage(cache: QueryClient = makeCache(), url = '/tasks/t-abc'): string {
   return renderToString(
-    <MemoryRouter initialEntries={['/tasks/t-abc']}>
+    <MemoryRouter initialEntries={[url]}>
       <QueryClientProvider client={cache}>
         <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
       </QueryClientProvider>
@@ -349,6 +349,14 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('aria-controls="panel-logs"')
     expect(html).toContain('aria-controls="panel-actors"')
     expect(html).toContain('aria-controls="panel-details"')
+  })
+
+  it('opens Logs for the explicit task link and defaults to Controls for other query values', () => {
+    const logs = renderPage(makeCache(), '/tasks/t-abc?tab=logs')
+    expect(logs).toMatch(/aria-selected="true"[^>]*data-testid="tab-logs"/)
+    expect(logs).toMatch(/data-testid="panel-logs"[^>]*data-offscreen="false"/)
+    const other = renderPage(makeCache(), '/tasks/t-abc?tab=actors')
+    expect(other).toMatch(/aria-selected="true"[^>]*data-testid="tab-controls"/)
   })
 
   it('keeps every panel mounted so controls, drafts and the log panel survive tab toggles', () => {
@@ -934,5 +942,167 @@ describe('TaskDetailRoute adapter', () => {
     // The page shell still renders around it.
     expect(html).toContain('data-testid="task-detail-page"')
     expect(html).toContain('data-testid="back-link"')
+  })
+})
+
+it('renders ordinary verification deficits, legacy pending binding and safe saved review provenance', () => {
+  const binding = {
+    pr_number: 279,
+    candidate_sha: 'frozen-head',
+    base_sha: 'frozen-base',
+    base_branch: 'dev',
+    issue_digest: 'issue-digest',
+  }
+  const requirements = [
+    { kind: 'ci', name: 'console-ci', complete: false, deficit: 'Matching check required' },
+    { kind: 'manual', name: '<script>Browser QA</script>', command: 'pnpm test', complete: false },
+    {
+      kind: 'manual',
+      name: 'free-text-verification-2',
+      command_from_evidence: true,
+      description: 'Measure startup time.\nSave the <report>.',
+      complete: false,
+    },
+  ]
+  const markup = renderWithDetail({
+    pr_url: 'javascript:alert(1)',
+    review_verification_pending: true,
+    attention: { ...DETAIL.attention!, review_verification: { ...binding, requirements } },
+    human_review: {
+      ...binding,
+      attention_id: 6,
+      revision: 9,
+      submitter_id: 7,
+      verdict: 'changes_requested',
+      accepted: false,
+      requirements: null,
+      manual_evidence: [
+        {
+          name: 'Browser QA',
+          candidate_sha: 'frozen-head',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'https://example.com/result',
+        },
+        {
+          name: 'Another check',
+          candidate_sha: 'frozen-head',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'javascript:alert(2)',
+        },
+      ],
+    },
+  })
+  expect(markup).toContain('Matching check required')
+  expect(markup).toContain('&lt;script&gt;Browser QA&lt;/script&gt;')
+  expect(markup).toContain('Measure startup time.\nSave the &lt;report&gt;.')
+  expect(markup).toContain('等待重新验证')
+  expect(markup).toContain('要求修改')
+  expect(markup).toContain('href="https://example.com/result"')
+  expect(markup).not.toContain('javascript:')
+  expect(markup).toContain('data-testid="action-reply"')
+  expect(markup).not.toContain('data-testid="action-review_takeover"')
+})
+
+describe('merged task evidence', () => {
+  const externalMerge = {
+    source: 'github_external',
+    candidate_sha: 'a'.repeat(40),
+    merge_commit_sha: 'b'.repeat(40),
+    independent_review: 'missing',
+    acceptance_evidence: 'missing',
+    requirements: [],
+  } satisfies NonNullable<TaskDetailData['external_merge']>
+
+  it('keeps merged-candidate deficits separate from the retained report and human review', () => {
+    const humanCandidate = 'c'.repeat(40)
+    const reportCandidate = 'd'.repeat(40)
+    const verdict = JSON.stringify({ decision: 'APPROVE', baseline: reportCandidate, summary: 'Retained report.' })
+    const html = textOf(
+      renderWithDetail({
+        state: 'merged',
+        attention: null,
+        reviewed_sha: humanCandidate,
+        review_report: ['```json', verdict, '```'].join('\n'),
+        review_verification_pending: true,
+        external_merge: {
+          ...externalMerge,
+          requirements: [
+            {
+              kind: 'manual',
+              name: 'Browser QA',
+              command: 'pnpm test',
+              complete: false,
+              deficit: 'Requires a passing result on this candidate',
+            },
+            { kind: 'ci', name: 'Completed CI', complete: true },
+          ],
+        },
+        human_review: {
+          pr_number: 279,
+          candidate_sha: humanCandidate,
+          base_sha: 'e'.repeat(40),
+          base_branch: 'dev',
+          issue_digest: 'issue-digest',
+          attention_id: 6,
+          revision: 9,
+          submitter_id: 7,
+          verdict: 'pass',
+          accepted: true,
+          manual_evidence: [],
+          requirements: [],
+        },
+      }),
+    )
+    const landing = /data-testid="external-merge-evidence"[\s\S]*?<\/section>/.exec(html)?.[0]
+    const review = /data-testid="review-report"[\s\S]*?<\/section>/.exec(html)?.[0]
+    const human = /data-testid="human-review-evidence"[\s\S]*?<\/section>/.exec(html)?.[0]
+    expect(landing).toContain('GitHub (external)')
+    expect(landing).toContain(externalMerge.merge_commit_sha)
+    expect(landing).toContain(externalMerge.candidate_sha)
+    expect(landing).toContain(humanCandidate)
+    expect(landing).toContain('Independent review</dt><dd>Missing')
+    expect(landing).toContain('Acceptance evidence</dt><dd>Missing')
+    expect(landing).toContain('Browser QA')
+    expect(landing).toContain('pnpm test')
+    expect(landing).toContain('Requires a passing result on this candidate')
+    expect(landing).not.toContain('Completed CI')
+    expect(review).toContain(reportCandidate)
+    expect(review).toContain('differs from the merged candidate')
+    expect(review).toContain('Retained report.')
+    expect(review).not.toContain(humanCandidate)
+    expect(human).toContain(humanCandidate)
+    expect(html).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('data-testid="controls-list"')
+    expect(html).not.toContain('data-testid="attention-card"')
+    expect(html).not.toContain('等待重新验证')
+  })
+
+  it('distinguishes satisfied and unknown evidence without inferring a legacy report binding', () => {
+    const html = renderWithDetail({
+      state: 'merged',
+      attention: null,
+      external_merge: {
+        ...externalMerge,
+        independent_review: 'satisfied',
+        acceptance_evidence: 'unknown',
+      },
+    })
+    expect(html).toContain('Independent review</dt><dd>Satisfied')
+    expect(html).toContain('Acceptance evidence</dt><dd>Unknown')
+    expect(textOf(html)).toContain('Report candidate · Unknown')
+    expect(html).toContain('Approved with notes.')
+  })
+
+  it('preserves the ordinary merged detail when the external merge projection is absent', () => {
+    const html = textOf(renderWithDetail({ state: 'merged', attention: null }))
+    expect(html).toContain('data-state="merged"')
+    expect(html).toContain('href="/tasks"')
+    expect(html).toContain('href="https://github.com/ai-daming/clickvibe/pull/279"')
+    expect(html).toContain('Approved with notes.')
+    expect(html).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('external-merge-evidence')
+    expect(html).not.toContain('Report candidate')
   })
 })

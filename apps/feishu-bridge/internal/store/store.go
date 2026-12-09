@@ -145,6 +145,9 @@ func Open(path string) (*Store, error) {
 			_ = s.Close()
 			return nil, err
 		}
+	} else if err := s.Change(context.Background(), installIntakeOutboxIndexes); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("install Intake outbox indexes: %s", RootReactionPersistenceCause(err))
 	}
 	var mode string
 	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {

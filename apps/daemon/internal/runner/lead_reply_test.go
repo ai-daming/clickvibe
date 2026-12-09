@@ -203,8 +203,18 @@ func TestLeadReplySeedIgnoresOldAnswers(t *testing.T) {
 					if err := tx.NewAttention(task, hitl.KindNeedsInput, "Review blocker"); err != nil {
 						return err
 					}
-					_, err := hitl.Apply(ctx, tx, task.ID, "reply", hitl.ChannelControlAPI, []byte(`{"text":"continue"}`))
-					return err
+					if _, err := hitl.Apply(ctx, tx, task.ID, "reply", hitl.ChannelControlAPI, []byte(`{"text":"continue"}`)); err != nil {
+						return err
+					}
+					leadID := store.LeadActorID(task.ID)
+					messages, err := tx.PendingActorMessages(task.ID, leadID)
+					if err != nil {
+						return err
+					}
+					if len(messages) != 1 || messages[0].Kind != store.MailboxHumanReply {
+						return fmt.Errorf("expected one human reply in Lead mailbox, got %+v", messages)
+					}
+					return tx.MarkActorMessagesDelivered(task.ID, leadID, []int64{messages[0].ID})
 				}); err != nil {
 					t.Fatal(err)
 				}

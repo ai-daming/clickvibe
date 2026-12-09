@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +16,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/browserqa"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 	"github.com/google/uuid"
 )
 
@@ -43,6 +46,13 @@ const helpText = `Usage: cv-worker <command> [arguments]
   reply-recap --turn ID --message-file PATH
   ci-diagnose --head SHA
   browser-qa --scenario PATH [--timeout 1m]
+  record (--name NAME | --identifier NAME) --command CMD --result pass|fail --head SHA --scope PATH [--scope PATH]... [--artifact-index TEXT]
+
+    Record verification evidence under this worker's own registration.
+    Commit clean first (no staged, unstaged or untracked changes), then
+    take the full HEAD SHA, run the exact command, and report it from
+    that same HEAD: the daemon binds the evidence to that HEAD and
+    rejects dirty worktrees or a HEAD that changed between run and report.
 `
 
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
@@ -62,6 +72,9 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	if err != nil {
+		if args[0] == recordOp {
+			return recordDiagnostic("arguments", err.Error())
+		}
 		return err
 	}
 	// One stable UUID per CLI operation, replayed across transport
@@ -80,6 +93,19 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		return nil
 	}
 	resp, err := post(ctx, req)
+	if req.Op == recordOp {
+		switch {
+		case err != nil:
+			return recordDiagnostic("IPC", err.Error())
+		case resp.Error != "":
+			return recordDiagnostic("recording", resp.Error)
+		case resp.VerificationID <= 0:
+			return recordDiagnostic("IPC", "daemon returned no verification record")
+		default:
+			_, err := fmt.Fprintf(stdout, "verification evidence recorded as entry %d\n", resp.VerificationID)
+			return err
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -116,6 +142,10 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		return nil
 	}
 	return emitResults(stdout, resp, req.Op == "list")
+}
+
+func recordDiagnostic(phase, cause string) error {
+	return errors.New(github.SummarizeDiagnostic("Worker verification " + phase + ": " + redactToken(cause, os.Getenv(envToken))))
 }
 
 func replyRecapTransportDiagnostic(err error) error {
@@ -178,6 +208,56 @@ func cliRequest(op string, args []string) (Request, error) {
 			return req, err
 		}
 		req.Prompt = runlog.PublicReplyRecap(redactToken(message, os.Getenv(envToken)))
+	case recordOp:
+		nameFlag := flags.String("name", "", "verification identifier")
+		identifierFlag := flags.String("identifier", "", "verification identifier (alias of --name)")
+		command := flags.String("command", "", "exact verification command")
+		result := flags.String("result", "", "verification result: pass or fail")
+		var scopes repeatStrings
+		flags.Var(&scopes, "scope", "repository-relative scope path (repeatable)")
+		artifact := flags.String("artifact-index", "", "optional artifact index")
+		head := flags.String("head", "", "full HEAD SHA the command was run at")
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 {
+			return req, errors.New("worker: record does not accept positional arguments")
+		}
+		if (*nameFlag == "") == (*identifierFlag == "") {
+			return req, errors.New("worker: supply exactly one of --name and --identifier")
+		}
+		identifier := *nameFlag
+		if identifier == "" {
+			identifier = *identifierFlag
+		}
+		if strings.TrimSpace(identifier) == "" {
+			return req, errors.New("worker: record requires a nonempty verification identifier")
+		}
+		if strings.TrimSpace(*command) == "" {
+			return req, errors.New("worker: record requires --command with the exact verification command")
+		}
+		switch *result {
+		case "pass", "fail":
+		default:
+			return req, errors.New("worker: record requires --result pass or --result fail")
+		}
+		if len(scopes) == 0 {
+			return req, errors.New("worker: record requires at least one --scope repository-relative path")
+		}
+		for _, scope := range scopes {
+			if strings.TrimSpace(scope) == "" {
+				return req, errors.New("worker: --scope requires a repository-relative path")
+			}
+		}
+		*head = strings.ToLower(strings.TrimSpace(*head))
+		if !validHeadAssertion(*head) {
+			return req, errors.New("worker: record requires --head with a full commit SHA")
+		}
+		req.Verification = &runner.WorkerVerification{
+			Identifier: identifier, Command: *command, Result: verification.Result(*result),
+			Scopes: []string(scopes), ArtifactIndex: *artifact, ExpectedHead: *head,
+		}
+		return req, nil
 	case ciDiagnoseOp:
 		flags.StringVar(&req.Head, "head", "", "full candidate HEAD SHA")
 		if err := flags.Parse(args); err != nil {
@@ -324,6 +404,27 @@ func cliWorkerID(args []string) (string, error) {
 		return "", errors.New("worker: one worker ID is required")
 	}
 	return args[0], nil
+}
+
+// repeatStrings collects one value per repeated flag occurrence so a
+// record command can list scopes as --scope a --scope b.
+type repeatStrings []string
+
+func (r *repeatStrings) String() string { return strings.Join(*r, ",") }
+
+func (r *repeatStrings) Set(value string) error {
+	*r = append(*r, value)
+	return nil
+}
+
+// validHeadAssertion mirrors the daemon's full commit ID shape: 40 or 64
+// lowercase hex characters with a nonzero value.
+func validHeadAssertion(sha string) bool {
+	if len(sha) != 40 && len(sha) != 64 || strings.Trim(sha, "0") == "" {
+		return false
+	}
+	_, err := hex.DecodeString(sha)
+	return err == nil
 }
 
 func emitResults(stdout io.Writer, resp Response, asArray bool) error {

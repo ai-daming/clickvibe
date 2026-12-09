@@ -67,10 +67,81 @@ func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {
 			responses = append(responses, *response)
 		}
 	}
+	active, err := p.Store.GitHubActiveFeedbackTasks(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, task := range active {
+		response, err := p.pollActiveTask(ctx, task)
+		if err != nil {
+			errs = append(errs, p.feedbackError(ctx, task, "GitHub active task feedback", err))
+		} else if response != nil {
+			responses = append(responses, *response)
+		}
+	}
 	return responses, errors.Join(errs...)
 }
 
+// Poll only the task's source Issue. A command requiring an Attention
+// still follows the Attention path, including its trusted marker and revision.
+func (p *Poller) pollActiveTask(ctx context.Context, task store.Task) (*HumanResponse, error) {
+	if p.GitHub == nil {
+		return nil, nil
+	}
+	repo, err := p.Resolve(ctx, task.Repo)
+	if err != nil || !repo.Enabled || !repo.GitHubCommentFeedback || !strings.EqualFold(repo.Repo, task.Repo) {
+		return nil, err
+	}
+	bot, err := p.GitHub.Actor(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	if bot == "" {
+		return nil, errors.New("GitHub comment actor is not known")
+	}
+	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
+	receipts, err := p.commentReceipts(ctx, task, repo, bot, comments)
+	if err != nil {
+		return nil, err
+	}
+	for _, comment := range comments {
+		if _, seen := receipts[comment.ID]; seen || comment.ID <= 0 || !comment.CreatedAt.After(task.CreatedAt) ||
+			!authorized(comment.Author, bot, repo.AuthorizedResponders) {
+			continue
+		}
+		text := strings.TrimSpace(comment.Body)
+		if strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix) {
+			continue
+		}
+		action := "reply"
+		switch {
+		case text == "/cancel":
+			if task.State != store.Running || task.PendingEffect != "" {
+				continue
+			}
+			action = reconcile.Cancel
+		case strings.HasPrefix(text, "/steer "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/steer "))
+		case strings.HasPrefix(text, "/reply "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
+		case strings.HasPrefix(text, "/"):
+			continue
+		}
+		if text != "" {
+			return &HumanResponse{TaskID: task.ID, Action: action, Text: text, commentID: comment.ID}, nil
+		}
+	}
+	return nil, nil
+}
+
 func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (*HumanResponse, error) {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil, nil
+	}
 	task, err := p.Store.Task(ctx, attention.TaskID)
 	if err != nil {
 		return nil, err
@@ -105,18 +176,9 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		return nil, p.pollError(ctx, attention, task, "read GitHub issue comments", err)
 	}
 	marker := attentionMarker(attention)
-	var auditMarker string
-	if attention.Kind == KindReconcileRequired {
-		auditMarker = audit.ReconcileMarkerLine(task.ID, attention.Revision)
-	}
 	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
-	for i, comment := range comments {
-		id := strconv.FormatInt(comment.ID, 10)
-		if comment.ID <= 0 || !strings.EqualFold(comment.Author, bot) ||
-			(!hasMarkerLine(comment.Body, marker) && (auditMarker == "" || !hasMarkerLine(comment.Body, auditMarker))) ||
-			(existingRef != "" && existingRef != store.AttentionRefAttempted && existingRef != id) {
-			continue
-		}
+	if i := attentionPromptIndex(attention, bot, marker, comments); i >= 0 {
+		id := strconv.FormatInt(comments[i].ID, 10)
 		if existingRef != id {
 			var bound bool
 			err := p.Store.Change(ctx, func(tx *store.Tx) error {
@@ -135,12 +197,97 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, marker, comments[i+1:], task.PendingEffect), nil
+		receipts, err := p.commentReceipts(ctx, task, repo, bot, comments)
+		if err != nil {
+			return nil, p.feedbackError(ctx, task, "recover GitHub attention comment receipts", err)
+		}
+		remaining := comments[i+1:]
+		for j := 0; j < len(remaining); j++ {
+			if _, seen := receipts[remaining[j].ID]; seen {
+				continue
+			}
+			if response := firstResponse(attention, repo, bot, marker, remaining[j:j+1], task.PendingEffect); response != nil {
+				return response, nil
+			}
+		}
+		return nil, nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
 	}
 	return nil, p.ask(ctx, attention, repo, task)
+}
+
+// commentReceipts recovers one consumed comment per legacy resolution before
+// offering any new response. Reusing attention receipts makes the inferred ID
+// stable across polls and restarts, including when another copy of the text is
+// visible later. All comments are already sorted in the original poll order.
+func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo config.Repo, bot string, comments []github.Comment) (map[int64]struct{}, error) {
+	var receipts map[int64]struct{}
+	err := p.Store.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		receipts, err = tx.GitHubTaskCommentReceipts(task.ID)
+		if err != nil {
+			return err
+		}
+		legacy, err := tx.LegacyGitHubCommentAttentions(task.ID, ChannelGitHubComment)
+		if err != nil {
+			return err
+		}
+		for _, attention := range legacy {
+			marker := attentionMarker(attention)
+			for _, comment := range legacyReplyWindow(attention, task.CreatedAt, bot, marker, comments) {
+				if comment.CreatedAt.After(*attention.ResolvedAt) {
+					break
+				}
+				if _, seen := receipts[comment.ID]; seen || comment.ID <= 0 ||
+					!authorized(comment.Author, bot, repo.AuthorizedResponders) ||
+					attentionCommentText(comment.Body, marker) != attention.Response {
+					continue
+				}
+				if _, err := tx.RecordAttentionComment(attention.ID, comment.ID); err != nil {
+					return err
+				}
+				receipts[comment.ID] = struct{}{}
+				break
+			}
+		}
+		return nil
+	})
+	return receipts, err
+}
+
+// legacyReplyWindow uses the same trusted prompt boundary as the v14 poller.
+// If the row has no bound prompt, the task creation cutoff is the fallback.
+func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, marker string, comments []github.Comment) []github.Comment {
+	if i := attentionPromptIndex(attention, bot, marker, comments); i >= 0 {
+		return comments[i+1:]
+	}
+	ref := attention.ExternalRefs[commentRef]
+	if ref != "" && ref != store.AttentionRefAttempted {
+		// The original prompt may have been deleted or edited. Its ordering
+		// boundary cannot be reconstructed safely from text alone.
+		return nil
+	}
+	start := sort.Search(len(comments), func(i int) bool { return comments[i].CreatedAt.After(taskCreatedAt) })
+	return comments[start:]
+}
+
+func attentionPromptIndex(attention store.Attention, bot, marker string, comments []github.Comment) int {
+	ref := attention.ExternalRefs[commentRef]
+	bound := ref != "" && ref != store.AttentionRefAttempted
+	var auditMarker string
+	if attention.Kind == KindReconcileRequired {
+		auditMarker = audit.ReconcileMarkerLine(attention.TaskID, attention.Revision)
+	}
+	for i, comment := range comments {
+		if comment.ID > 0 && strings.EqualFold(comment.Author, bot) &&
+			(!bound || ref == strconv.FormatInt(comment.ID, 10)) &&
+			(hasMarkerLine(comment.Body, marker) || (auditMarker != "" && hasMarkerLine(comment.Body, auditMarker))) {
+			return i
+		}
+	}
+	return -1
 }
 
 func attentionMarker(attention store.Attention) string {
@@ -203,6 +350,9 @@ func renderLegacyProtectedApproval(line string) string {
 }
 
 func (p *Poller) Notify(ctx context.Context, attention store.Attention, task store.Task) error {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil
+	}
 	repo, err := p.Resolve(ctx, task.Repo)
 	if err != nil {
 		return err
@@ -214,6 +364,9 @@ func (p *Poller) Notify(ctx context.Context, attention store.Attention, task sto
 }
 
 func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task) error {
+	if attention.Kind == store.AttentionReviewTakeover {
+		return nil
+	}
 	var claimed bool
 	if err := p.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := matchingAttention(tx, attention)
@@ -330,9 +483,12 @@ func (p *Poller) pollError(ctx context.Context, attention store.Attention, task 
 	if attention.Kind != KindReconcileRequired {
 		return err
 	}
-	// A read can expire during backoff. Give the local privacy lookup a
-	// bounded context of its own so the final diagnostic can retain safe
-	// evidence from the failed attempt.
+	return p.feedbackError(ctx, task, operation, err)
+}
+
+func (p *Poller) feedbackError(ctx context.Context, task store.Task, operation string, err error) error {
+	// Give the local privacy lookup a bounded context of its own so a
+	// canceled poll can still report a safe cause.
 	privacyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	privacy, _ := audit.LoadPrivacy(privacyCtx, p.Store, task)
@@ -355,29 +511,42 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
-		// The exact live attention marker is a quoted anchor: it strips for
-		// reconcile and ordinary replies alike, and the reply prose is then
-		// judged normally. Any other reserved suffix — a foreign attention
-		// anchor or an audit marker — is never reply prose.
-		text := strings.TrimSpace(comment.Body)
-		start := strings.LastIndex(text, "\n") + 1
-		line := strings.TrimSpace(text[start:])
-		if line == marker {
-			text = strings.TrimSpace(text[:start])
-		} else if strings.HasSuffix(line, " -->") &&
-			(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {
-			continue
-		}
-		if text == "" || strings.Contains(text, markerPrefix) {
+		text := attentionCommentText(comment.Body, marker)
+		if text == "" {
 			continue
 		}
 		action := commandFor(attention.Kind, text, pendingEffect)
-		if action != "" {
+		if action == "reply" && strings.HasPrefix(text, "/reply ") {
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
+		}
+		if action != "" && text != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
-				Revision: attention.Revision, Action: action, Text: text}
+				Revision: attention.Revision, Action: action, Text: text, commentID: comment.ID}
 		}
 	}
 	return nil
+}
+
+// attentionCommentText normalizes a comment body into reply prose: the
+// exact live attention marker is a quoted anchor that strips for reconcile
+// and ordinary replies alike, and the reply prose is then judged normally.
+// Any other reserved suffix — a foreign attention anchor or an audit
+// marker — is never reply prose, and neither is empty prose nor a body
+// embedding a marker. An empty result means the comment is rejected.
+func attentionCommentText(body, marker string) string {
+	text := strings.TrimSpace(body)
+	start := strings.LastIndex(text, "\n") + 1
+	line := strings.TrimSpace(text[start:])
+	if line == marker {
+		text = strings.TrimSpace(text[:start])
+	} else if strings.HasSuffix(line, " -->") &&
+		(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {
+		return ""
+	}
+	if text == "" || strings.Contains(text, markerPrefix) {
+		return ""
+	}
+	return text
 }
 
 func authorized(author, bot string, responders []string) bool {
@@ -396,6 +565,8 @@ func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
 		return reconcile.Cancel
+	case (kind == KindNeedsInput || kind == KindReadyToMerge) && strings.HasPrefix(text, "/reply "):
+		return "reply"
 	case text == reconcile.RetryMergeCommand && kind != KindReconcileRequired:
 		return ""
 	case kind == KindNeedsInput:
@@ -420,6 +591,8 @@ func reconcileInstructions(task store.Task) string {
 	case effect.Allows(reconcile.ResolveUnmerged):
 		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
 			"After verifying the merge did not land and the matching PR is still open, reply with `" + reconcile.RetryMergeCommand + "` to retry the merge. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.UpdateGitHubMetadata:
+		return "Reply with `/resume` to check the recorded GitHub update. If the update is confirmed absent and the same authorized edit should continue, reply with `/resume --confirm`. You can also reply with `/cancel`."
 	case effect.Kind == reconcile.Push || effect.Kind == reconcile.CreatePR || effect.Kind == reconcile.UpdatePRBody:
 		return "Once prior runs are reconciled, reply with `/resume` to check the recorded result in the paused " + stage + " stage and continue delivery when the checks pass. You can also reply with `/cancel`."
 	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):

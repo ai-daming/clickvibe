@@ -4,6 +4,7 @@
   "max_attachment_mb": 20,
   "intake_debounce_ms": 2500,
   "skills_dir": "",
+  "web_console_base_url": "",
   "daemons": [
     {
       "node_id": "daming-ubuntu",
@@ -31,7 +32,6 @@
       "bot": "main-bot",
       "chat_id": "oc_mr1b_group_id",
       "repo": "1b-coach/mr-1b",
-      "base_branch": "main",
       "gh_config_dir": "/etc/clickvibe/gh-1b",
       "notify_mode": "compact",
       "allow_intake": true,
@@ -41,7 +41,6 @@
       "bot": "main-bot",
       "chat_id": "oc_clickvibe_group_id",
       "repo": "ai-daming/clickvibe",
-      "base_branch": "v2",
       "gh_config_dir": "/etc/clickvibe/gh-default",
       "notify_mode": "compact",
       "allow_intake": true,

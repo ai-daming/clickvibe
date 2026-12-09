@@ -236,7 +236,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
-		{name: "review-wait-resumes-review-without-lead", mode: "auto-if-green", reviewWait: true},
+		{name: "review-wait-returns-to-lead-before-review", mode: "auto-if-green", reviewWait: true},
 		{name: "pr-description-only-rework", mode: "auto-if-green", bodyOnly: true},
 		{name: "reconcile-lost-pr-body-edit-response", mode: "auto-if-green", bodyOnly: true, lostBodyEdit: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
@@ -247,6 +247,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			// Each scenario owns its temp root, store, and Git repositories.
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			root := t.TempDir()
@@ -420,6 +422,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 							patch = "CI repaired\n"
 							remote.pr.ChecksGreen = true
 						}
+						if scenario.reviewWait && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, "External test service restored") {
+								return Result{}, errors.New("review WAIT reply did not reach the Lead")
+							}
+							return Result{Text: `{"status":"review","summary":"Verified that the external test service recovered"}`}, nil
+						}
 						if reviews > 0 {
 							patch = "fixed\n"
 							if !strings.Contains(req.Prompt, "review verdict") {
@@ -559,9 +567,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 				if scenario.reviewWait {
 					attention, err := db.OpenAttention(ctx, final.ID)
 					if err != nil || !strings.Contains(attention.Prompt, "Restore the external test service") ||
-						final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewRounds != 0 ||
+						final.State != store.NeedsInput || final.ReviewRounds != 0 ||
 						leadCalls != 1 || reviews != 1 || remote.merged != 0 {
-						t.Fatalf("WAIT did not pause for a direct review retry: %+v, attention: %+v (%v)", final, attention, err)
+						t.Fatalf("WAIT did not pause for a human reply: %+v, attention: %+v (%v)", final, attention, err)
 					}
 					action, payload = "reply", []byte(`{"text":"External test service restored"}`)
 				} else if final.State != store.Reconcile || !strings.HasPrefix(final.PendingEffect, "update_pr_body:") ||
@@ -624,14 +632,15 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.OpenAttention(ctx, final.ID); !errors.Is(err, store.ErrNotFound) {
-					t.Fatalf("CI attention remained open: %v", err)
-				}
+				open, err := db.OpenAttention(ctx, final.ID)
 				if scenario.ciAction == "cancel" {
-					if resolved.State != store.Cancelled || remote.merged != 0 {
-						t.Fatalf("failed CI was not safely cancelled: %+v", resolved)
+					if resolved.State != store.Cancelled || remote.merged != 0 || !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("failed CI was not safely cancelled: %+v (%v)", resolved, err)
 					}
 					return
+				}
+				if err != nil || open.ID != attention.ID {
+					t.Fatalf("CI dialogue lost its attention: %+v (%v)", open, err)
 				}
 				repaired := dispatch()
 				if repaired.State != store.ReadyToMerge || repaired.PRNumber != final.PRNumber || remote.published != 1 ||
@@ -750,8 +759,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 			wantRounds, wantText := 2, "fixed"
 			if scenario.reviewWait {
 				wantRounds, wantText = 1, "draft"
-				if leadCalls != 1 || reviews != 2 {
-					t.Fatalf("WAIT restarted the Lead or skipped a review: %d Lead calls, %d reviews", leadCalls, reviews)
+				if leadCalls != 2 || reviews != 2 {
+					t.Fatalf("WAIT did not route through the Lead before the second review: %d Lead calls, %d reviews", leadCalls, reviews)
 				}
 			}
 			if scenario.bodyOnly {
@@ -1874,6 +1883,7 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 		succeedAt, landAt                int
 		alterRead                        func(*merge.PullRequest) error
 		cancel                           bool
+		stopDuringRead                   bool
 	}{
 		{name: "network error and landed write", failure: "connection reset by peer", events: "write read", landAt: 1},
 		{name: "transient 503 verified still needed", failure: "HTTP 503", events: "write read write read", succeedAt: 2},
@@ -1887,6 +1897,10 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "PR read failed: fixture read failure", alterRead: func(_ *merge.PullRequest) error {
 			return errors.New("fixture read failure")
 		}},
+		{name: "stop arrives but readback fails", failure: "HTTP 503", events: "write read", wantError: "PR read failed: fixture read failure",
+			stopDuringRead: true, alterRead: func(_ *merge.PullRequest) error {
+				return errors.New("fixture read failure")
+			}},
 		{name: "PR closed", failure: "HTTP 502", events: "write read", wantError: "open state changed", alterRead: func(pr *merge.PullRequest) error {
 			pr.State = "closed"
 			return nil
@@ -1944,6 +1958,11 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 						t.Fatalf("read used wrong PR identity: %s #%d", repo.Repo, number)
 					}
 					events = append(events, "read")
+					if tc.stopDuringRead {
+						if err := dialogueReply(ctx, f.db, task.ID, "Stop editing the PR body."); err != nil {
+							t.Fatal(err)
+						}
+					}
 					actual := pr
 					if tc.alterRead != nil {
 						err := tc.alterRead(&actual)

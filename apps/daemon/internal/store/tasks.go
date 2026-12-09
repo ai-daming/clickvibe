@@ -35,15 +35,20 @@ type Task struct {
 	CreatedAt              time.Time `json:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at"`
 	Revision               int64     `json:"revision"`
+	ExecutionGeneration    int64     `json:"-"`
 	ResumeState            string    `json:"-"`
 	LeadSessionID          string    `json:"lead_session_id,omitempty"`
 	PendingEffect          string    `json:"pending_effect,omitempty"`
 	ReviewedBaseSHA        string    `json:"reviewed_base_sha,omitempty"`
+	ReviewedIssueDigest    string    `json:"-"`
 	ReplyText              string    `json:"-"`
 	ReviewReport           string    `json:"review_report,omitempty"`
 	ApprovedSHA            string    `json:"-"`
 	ReconcileAction        string    `json:"-"`
 	SetupComplete          bool      `json:"-"`
+
+	ExternalMerge        *ExternalMerge        `json:"external_merge,omitempty"`
+	ReviewerVerification *ReviewerVerification `json:"-"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
@@ -51,7 +56,8 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	ci_repair_rounds, consecutive_design_trips, steering_json,
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
-	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch`
+	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
+	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -60,7 +66,7 @@ type rowScanner interface {
 func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
-	var dependencies, steering string
+	var dependencies, steering, externalMerge, reviewerVerification string
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
 		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &task.CIRepairRounds,
@@ -68,7 +74,9 @@ func readTask(row rowScanner) (Task, error) {
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
-		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
+		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
+		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
+		&task.ExecutionGeneration)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -78,6 +86,16 @@ func readTask(row rowScanner) (Task, error) {
 	}
 	if err := decode("task steering", steering, &task.Steering); err != nil {
 		return Task{}, err
+	}
+	if externalMerge != "" {
+		if err := decode("external merge", externalMerge, &task.ExternalMerge); err != nil {
+			return Task{}, err
+		}
+	}
+	if reviewerVerification != "" {
+		if err := decode("reviewer verification", reviewerVerification, &task.ReviewerVerification); err != nil {
+			return Task{}, err
+		}
 	}
 	return task, nil
 }
@@ -217,20 +235,42 @@ type HumanReply struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+type saveTransition int
+
+const (
+	genericSave saveTransition = iota
+	leadWaitSave
+	retainedReplySave
+)
+
 type taskUpdatedEvent struct {
 	*Task
 	HumanReply *HumanReply `json:"human_reply,omitempty"`
 }
 
 func (tx *Tx) SaveTask(task *Task) error {
-	return tx.saveTask(task, nil)
+	return tx.saveTask(task, nil, genericSave)
 }
 
 func (tx *Tx) SaveTaskWithHumanReply(task *Task, reply HumanReply) error {
-	return tx.saveTask(task, &reply)
+	return tx.saveTask(task, &reply, genericSave)
 }
 
-func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
+// SaveLeadWait preserves ownership when a Lead verdict waits for input
+// within the running stage. Other phase and operation changes use the
+// normal generation rules.
+func (tx *Tx) SaveLeadWait(task *Task) error {
+	return tx.saveTask(task, nil, leadWaitSave)
+}
+
+// SaveRetainedWorkerReply saves a reply whose caller verified a running
+// Worker in this transaction. Resuming the running stage uses the existing
+// slot and execution generation. A legacy wait can have an empty resume state.
+func (tx *Tx) SaveRetainedWorkerReply(task *Task, reply HumanReply) error {
+	return tx.saveTask(task, &reply, retainedReplySave)
+}
+
+func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition) error {
 	// Reload branch fields for the task and its event. Only discovery and the
 	// guarded correction write the declaration, and BindBaseBranch pins it.
 	steering, err := encode(task.Steering)
@@ -239,17 +279,50 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 	}
 	now := time.Now().UTC()
 	ciRepairRounds := task.ciRepairRoundsForSave()
+	externalMerge := ""
+	if task.ExternalMerge != nil {
+		externalMerge, err = encode(task.ExternalMerge)
+		if err != nil {
+			return err
+		}
+	}
+	reviewerVerification := ""
+	if task.ReviewerVerification != nil {
+		reviewerVerification, err = encode(task.ReviewerVerification)
+		if err != nil {
+			return err
+		}
+	}
+	// A claim, phase transition, or pending operation change invalidates
+	// earlier execution snapshots, including round trips to the same values.
+	// The Lead wait and retained reply also keep ownership when they only
+	// change the wait status within the running stage. Both endpoints are
+	// checked as part of this revision-CAS save.
+	leadWait := transition == leadWaitSave && task.State == NeedsInput && task.ResumeState == Running
+	retainedReply := transition == retainedReplySave && task.State == Running && task.ResumeState == ""
 	err = tx.QueryRow(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
-		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?
-		RETURNING base_branch, base_branch_error, effective_base_branch`,
+		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
+		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
+		execution_generation=execution_generation+CASE
+			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
+			WHEN ? AND state=? AND resume_state='' THEN 0
+			WHEN ? AND state=? AND resume_state IN (?, '') THEN 0
+			WHEN state<>? OR resume_state<>? THEN 1
+			ELSE 0 END
+		WHERE id=? AND revision=?
+		RETURNING base_branch, base_branch_error, effective_base_branch, execution_generation`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
-		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision).
-		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
+		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
+		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
+		task.PendingEffect, task.ReconcileAction,
+		leadWait, Running, retainedReply, NeedsInput, Running,
+		task.State, task.ResumeState, task.ID, task.Revision).
+		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch, &task.ExecutionGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	}
@@ -381,7 +454,10 @@ func (tx *Tx) eventSteering(taskID, steering string) ([]string, error) {
 	rows, err := tx.Query(`SELECT s.value FROM json_each(?) s
 		WHERE s.value NOT IN (SELECT response_text FROM attentions WHERE task_id=? AND kind=?
 			AND status='resolved' AND response_text<>'')
-		ORDER BY s.key`, steering, taskID, ReadyToMerge)
+		AND s.value NOT IN (SELECT json_extract(payload_json,'$.message') FROM actor_mailbox
+			WHERE task_id=? AND to_actor_id=? AND kind=? AND json_extract(payload_json,'$.phase')=?
+			AND json_extract(payload_json,'$.message') IS NOT NULL)
+		ORDER BY s.key`, steering, taskID, ReadyToMerge, taskID, LeadActorID(taskID), MailboxHumanReply, ReadyToMerge)
 	if err != nil {
 		return nil, err
 	}

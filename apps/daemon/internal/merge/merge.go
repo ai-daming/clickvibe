@@ -234,6 +234,17 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // merge commit's identity and ordered parents against the frozen pair
 // before any source-issue side effect.
 func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func() error) (PullRequest, error) {
+	if begin == nil {
+		return g.MergeWithSnapshot(ctx, repo, number, reviewedSHA, reviewedBaseSHA, fetchBase, nil)
+	}
+	return g.MergeWithSnapshot(ctx, repo, number, reviewedSHA, reviewedBaseSHA, fetchBase, func(PullRequest) error {
+		return begin()
+	})
+}
+
+// MergeWithSnapshot gives the final gate the same PR snapshot checked by the guard.
+func (g *Guard) MergeWithSnapshot(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func(PullRequest) error) (PullRequest, error) {
+
 	// Validate configuration and intent before any remote interaction.
 	base := strings.TrimSpace(repo.BaseBranch)
 	if repoKey(repo) == "" || number <= 0 {
@@ -325,7 +336,7 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 	if begin == nil {
 		return pr, fmt.Errorf("merge: persisting intent is required")
 	}
-	if err := begin(); err != nil {
+	if err := begin(pr); err != nil {
 		return pr, fmt.Errorf("merge: persist intent: %w", err)
 	}
 

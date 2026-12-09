@@ -62,7 +62,7 @@ export async function fetchTaskDetail(
     fetchImpl,
     signal,
   })
-  if (!isTaskDetail(data)) {
+  if (!isTaskDetail(data) || data.id !== taskId) {
     throw {
       kind: 'malformed',
       status: 200,
@@ -233,6 +233,7 @@ const WRITE_ENDPOINTS: ReadonlySet<string> = new Set([
   'resume',
   'resolve_unmerged',
   'cancel',
+  'review_takeover',
 ])
 
 export interface TaskActionInput {

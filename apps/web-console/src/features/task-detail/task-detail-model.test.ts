@@ -140,6 +140,9 @@ describe('effect capability helpers (mirrors reconcile.Effect)', () => {
     expect(describePendingEffect(parsePendingEffect(''))).toBe('')
     expect(describePendingEffect(parsePendingEffect('push:abc'))).toBe('Push pending: abc')
     expect(describePendingEffect(parsePendingEffect('update_pr_body:9'))).toBe('Update PR body pending: 9')
+    expect(describePendingEffect(parsePendingEffect('update_github_metadata:9'))).toBe(
+      'Update GitHub metadata pending: 9',
+    )
     expect(describePendingEffect(parsePendingEffect('weird:x'))).toContain('Unknown pending operation')
   })
 })
@@ -192,25 +195,25 @@ describe('planTaskActions state/effect table', () => {
     expect(missing.get('cancel')?.enabled).toBe(false)
   })
 
-  it('running: steer + ordinary cancel without pending effect only', () => {
+  it('running: reply + ordinary cancel without pending effect only', () => {
     const clean = planMap(withTask({ state: 'running' }))
-    expect([...clean.keys()].sort()).toEqual(['cancel', 'steer'])
-    expect(clean.get('steer')?.enabled).toBe(true)
-    expect(clean.get('steer')?.endpoint).toBe('steer')
-    expect(clean.get('steer')?.requiresText).toBe(true)
-    expect(clean.get('steer')?.binding).toBe(false)
+    expect([...clean.keys()].sort()).toEqual(['cancel', 'reply'])
+    expect(clean.get('reply')?.enabled).toBe(true)
+    expect(clean.get('reply')?.endpoint).toBe('reply')
+    expect(clean.get('reply')?.requiresText).toBe(true)
+    expect(clean.get('reply')?.binding).toBe(false)
     expect(clean.get('cancel')?.enabled).toBe(true)
     expect(clean.get('cancel')?.binding).toBe(false)
 
     const journaled = planMap(withTask({ state: 'running', pending_effect: 'push:abc' }))
     expect(journaled.get('cancel')?.enabled).toBe(false)
     expect(journaled.get('cancel')?.disabledReason).toContain('pending')
-    expect(journaled.get('steer')?.enabled).toBe(true)
+    expect(journaled.get('reply')?.enabled).toBe(true)
   })
 
-  it('reviewing: steer only, no cancel', () => {
+  it('reviewing: reply only, no cancel', () => {
     const plan = planMap(withTask({ state: 'reviewing' }))
-    expect([...plan.keys()]).toEqual(['steer'])
+    expect([...plan.keys()]).toEqual(['reply'])
   })
 
   it('queued and waiting_deps: ordinary cancel only, blocked by a pending effect', () => {
@@ -274,7 +277,7 @@ describe('planTaskActions state/effect table', () => {
   it('resume hints mirror the daemon contract per journaled kind', () => {
     const planFor = (effect: string) =>
       planMap(withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))))
-    for (const delivery of ['push:x', 'create_pr:x', 'update_pr_body:x']) {
+    for (const delivery of ['push:x', 'create_pr:x', 'update_pr_body:x', 'update_github_metadata:x']) {
       expect(planFor(delivery).get('resume')?.hint).toBe(
         'Checks the recorded result and continues delivery when the checks pass.',
       )
@@ -285,7 +288,15 @@ describe('planTaskActions state/effect table', () => {
     expect(planFor('close_issue:x').get('resume')?.hint).toContain('source-issue closure')
     // No hint anywhere advertises the retired confirm literal or a read-only
     // resume: plain resume verifies and continues delivery itself.
-    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'merge:x', 'verify_merge:x', 'close_issue:x']) {
+    for (const effect of [
+      'push:x',
+      'create_pr:x',
+      'update_pr_body:x',
+      'update_github_metadata:x',
+      'merge:x',
+      'verify_merge:x',
+      'close_issue:x',
+    ]) {
       const plan = planFor(effect)
       for (const action of plan.values()) {
         expect(action.hint).not.toContain('--confirm')
@@ -304,7 +315,15 @@ describe('planTaskActions state/effect table', () => {
     // prior plain resume is required.
     expect(resolve.hint).not.toContain('resume')
     // Delivery and inspection journals never render the control at all.
-    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'verify_merge:x', 'close_issue:x', '']) {
+    for (const effect of [
+      'push:x',
+      'create_pr:x',
+      'update_pr_body:x',
+      'update_github_metadata:x',
+      'verify_merge:x',
+      'close_issue:x',
+      '',
+    ]) {
       const plan = planMap(
         withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))),
       )
@@ -356,11 +375,11 @@ describe('buildActionRequest', () => {
     expect(JSON.parse(request.body)).toEqual({ attention_id: 42, revision: 11, text: 'ship it' })
   })
 
-  it('steer sends text and the task revision without attention binding', () => {
-    const steer = planMap(withTask({ state: 'running', revision: 7 })).get('steer')!
+  it('running reply sends text without attention binding', () => {
+    const steer = planMap(withTask({ state: 'running', revision: 7 })).get('reply')!
     const request = buildActionRequest(steer, withTask({ state: 'running' }), 'focus on tests')
-    expect(request.endpoint).toBe('steer')
-    expect(JSON.parse(request.body)).toEqual({ text: 'focus on tests', revision: 7 })
+    expect(request.endpoint).toBe('reply')
+    expect(JSON.parse(request.body)).toEqual({ text: 'focus on tests' })
   })
 
   it('approve_merge binds to the attention', () => {
@@ -427,7 +446,7 @@ describe('buildActionRequest', () => {
 
 describe('validateActionText', () => {
   it('requires non-empty trimmed text for text actions', () => {
-    const steer = planMap(withTask({ state: 'running' })).get('steer')!
+    const steer = planMap(withTask({ state: 'running' })).get('reply')!
     expect(validateActionText(steer, '   ')).toEqual({ ok: false, reason: expect.stringContaining('non-empty') })
     expect(validateActionText(steer, ' hi ')).toEqual({ ok: true, value: 'hi' })
   })
@@ -1230,9 +1249,9 @@ describe('describeActionRecovery', () => {
   })
 
   it('reports the disappeared action against the advanced state without a retry offer', () => {
-    const running = withTask({ state: 'running', revision: 12 }, withAttention(null, base))
-    const text = describeActionRecovery('Send reply', heldReply, running)
-    expect(text).toContain('no longer available while the task is running')
+    const merging = withTask({ state: 'merging', revision: 12 }, withAttention(null, base))
+    const text = describeActionRecovery('Send reply', heldReply, merging)
+    expect(text).toContain('no longer available while the task is merging')
     expect(text).toContain('review the refreshed task')
     expect(text).not.toContain('Idempotency-Key')
   })
@@ -1241,5 +1260,131 @@ describe('describeActionRecovery', () => {
     const text = describeActionRecovery('Send reply', heldReply, base)
     expect(text).not.toContain('\n')
     expect(text.length).toBeLessThanOrEqual(MAX_DIAGNOSTIC_CHARS + 4)
+  })
+})
+
+describe('independent review takeover', () => {
+  const binding = {
+    pr_number: 354,
+    candidate_sha: 'candidate',
+    base_sha: 'baseline',
+    base_branch: 'dev',
+    issue_digest: 'digest',
+  }
+  const review = {
+    ...binding,
+    run_id: 9,
+    reason: 'Review interrupted',
+    requirements: [{ kind: 'manual', name: 'Browser QA', command: 'pnpm test', complete: false }],
+  }
+  const open = snapshot({
+    task: { id: 't-1', state: 'needs_input', revision: 7, pr_number: 354, reviewed_base_sha: 'baseline' },
+    attention: { ...attention('review_takeover'), review_takeover: review },
+    reviewAdmin: true,
+  })
+
+  it('binds manual evidence and preserves the existing Lead reply', () => {
+    const plan = planMap(open)
+    expect(plan.get('reply')?.enabled).toBe(true)
+    expect(plan.has('approve_merge')).toBe(false)
+    const takeover = plan.get('review_takeover')!
+    expect(
+      JSON.parse(
+        buildActionRequest(
+          takeover,
+          open,
+          JSON.stringify({
+            verdict: 'pass',
+            summary: ' Verified in Chromium ',
+            links: { 0: 'https://example.com/result' },
+          }),
+        ).body,
+      ),
+    ).toEqual({
+      ...binding,
+      attention_id: 42,
+      revision: 7,
+      verdict: 'pass',
+      summary: 'Verified in Chromium',
+      manual_evidence: [
+        {
+          name: 'Browser QA',
+          candidate_sha: 'candidate',
+          command: 'pnpm test',
+          result: 'pass',
+          evidence_url: 'https://example.com/result',
+        },
+      ],
+    })
+    expect(
+      validateActionText(
+        takeover,
+        JSON.stringify({
+          verdict: 'pass',
+          summary: '',
+          links: { 0: 'javascript:alert(1)' },
+        }),
+      ).ok,
+    ).toBe(false)
+  })
+
+  it('offers submit only for an administrator on the current idle takeover', () => {
+    expect(planMap({ ...open, reviewAdmin: false }).has('review_takeover')).toBe(false)
+    expect(planMap({ ...open, activeRuns: 1 }).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ revision: 8 }, open)).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ state: 'queued' }, open)).has('review_takeover')).toBe(false)
+    expect(planMap(withTask({ pending_effect: 'merge:354' }, open)).has('review_takeover')).toBe(false)
+  })
+
+  it('sends complete free-text proof under the returned name and keeps declared commands exact', () => {
+    const freeText = {
+      kind: 'manual',
+      name: 'free-text-verification-2',
+      description: 'Measure startup time.',
+      command_from_evidence: true,
+      complete: false,
+    }
+    const mixed = {
+      ...open,
+      attention: {
+        ...attention('review_takeover'),
+        review_takeover: { ...review, requirements: [...review.requirements, freeText] },
+      },
+    }
+    const takeover = planMap(mixed).get('review_takeover')!
+    const draft = {
+      verdict: 'pass',
+      summary: '',
+      commands: { 0: 'wrong declared command', 1: './measure  --startup' },
+      links: { 0: 'https://example.com/declared' },
+    }
+    const build = (value: unknown) => JSON.parse(buildActionRequest(takeover, mixed, JSON.stringify(value)).body)
+    const held = build(draft)
+    expect(held).toMatchObject({ ...binding, attention_id: 42, revision: 7, verdict: 'pass' })
+    expect(held.manual_evidence).toEqual([
+      {
+        name: 'Browser QA',
+        candidate_sha: 'candidate',
+        command: 'pnpm test',
+        result: 'pass',
+        evidence_url: 'https://example.com/declared',
+      },
+    ])
+
+    const links = { ...draft.links, 1: 'https://example.com/measurement' }
+    expect(build({ ...draft, links }).manual_evidence).toEqual([
+      ...held.manual_evidence,
+      {
+        name: 'free-text-verification-2',
+        candidate_sha: 'candidate',
+        command: './measure  --startup',
+        result: 'pass',
+        evidence_url: links[1],
+      },
+    ])
+    expect(build({ ...draft, links, commands: { 1: '  ' } }).manual_evidence).toEqual(held.manual_evidence)
+    expect(
+      validateActionText(takeover, JSON.stringify({ ...draft, links, commands: { 1: './measure\nsecond line' } })).ok,
+    ).toBe(false)
   })
 })

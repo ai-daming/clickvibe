@@ -60,10 +60,13 @@ type intakeCardFixture struct {
 	patchStatus      int    // nonzero: respond with this refusal status
 	patchBody        string // body for patchStatus
 	failNextText     int    // first N text replies answer 500
+	dropFirstText    bool   // accept the first text reply and disconnect before acknowledgement
+	textReceipts     map[string]bool
 
 	mu          sync.Mutex
 	patchBodies []string // raw JSON per PATCH attempt
 	patchPaths  []string // Feishu target per PATCH attempt
+	appliedBody string   // last accepted body, including a lost acknowledgement
 	replyUUIDs  []string // idempotency uuid per text reply attempt
 	replyTo     []string // recipient message id per text reply attempt
 	replyTexts  []string // transmitted text content per text reply attempt
@@ -129,6 +132,24 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			http.Error(w, "busy", http.StatusInternalServerError)
 			return
 		}
+		if fx.dropFirstText {
+			fx.mu.Lock()
+			if fx.textReceipts == nil {
+				fx.textReceipts = make(map[string]bool)
+			}
+			first := len(fx.textReceipts) == 0
+			fx.textReceipts[body.UUID] = true
+			fx.mu.Unlock()
+			if first {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+		}
 		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_fallback_reply","root_id":"om_root"}}`)
 	})
 	patch := func(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +165,9 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			fx.mu.Lock()
 			fx.patchBodies = append(fx.patchBodies, string(wire))
 			fx.patchPaths = append(fx.patchPaths, r.URL.Path)
+			if (fx.dropFirstPatch && attempt == 1) || (fx.patchStatus == 0 && !(fx.rejectFirstPatch && attempt == 1)) {
+				fx.appliedBody = string(wire)
+			}
 			fx.mu.Unlock()
 			if fx.dropFirstPatch && attempt == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
@@ -1298,7 +1322,7 @@ func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
 			}
 			gh := &receiptCreateRecorder{}
 			svc := intake.New(intake.Options{Store: h.db, Routes: h.app.Config.Routes,
-				Agent: &oversizedReceiptAgent{}, GitHub: gh, AttachmentDir: t.TempDir(),
+				Agent: &oversizedReceiptAgent{}, GitHub: gh, DefaultBranch: fixtureDefaultBranch, AttachmentDir: t.TempDir(),
 				Download: func(context.Context, string, string, feishu.Resource, string, int64) (feishu.Attachment, error) {
 					return feishu.Attachment{}, fmt.Errorf("unexpected download")
 				}})
@@ -1805,5 +1829,315 @@ func TestIntakeClosureRecoveryIgnoresLegacyRowOutsideAnchorScope(t *testing.T) {
 					status, receipt, target, fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
 			}
 		})
+	}
+}
+
+const (
+	intakeFirstFailure = "notice:intake:in_244:analysis-retry:om_user"
+	intakeRetryBeat    = intakeCardAnchor + "/update/attempt/2/0"
+	intakeRetryFinal   = intakeFirstFailure + "/attempt/2"
+)
+
+func TestIntakeSameCardRetryDelivery(t *testing.T) {
+	checkIntakeRetryTerminalDelivery(t, intakeRetryFinal, "需求澄清：第二轮分析未完成。请补充信息或重新发送需求。", "已用时 20 秒")
+}
+
+func TestIntakeRecoveredReplyDelivery(t *testing.T) {
+	// Match noticeAndAdvance and TestIntakeRetryBatchExitSQLite: the
+	// terminal uses the reply key, with the original anchor and no phase.
+	const replyKey = "notice:intake:in_244:reply:om_user"
+	t.Run("supplement", func(t *testing.T) {
+		checkIntakeRetryTerminalDelivery(t, replyKey, "还需要确认登录按钮的位置。", "已用时 21 秒")
+	})
+	t.Run("branch_failure", func(t *testing.T) {
+		checkIntakeRetryTerminalDelivery(t, replyKey,
+			"建单目标分支校验失败（pi: target branch preparation failed: reference could not be checked (explicit branch \"release\")）。"+
+				"请需求提出人发送 /base-branch <分支名> 修正目标，或发送 /base-branch --default 使用仓库默认分支。",
+			"已用时 21 秒")
+	})
+}
+
+func checkIntakeRetryTerminalDelivery(t *testing.T, terminalKey, retryResult, terminalElapsed string) {
+	t.Helper()
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	queueIntakeCardRow(t, ctx, h, intakeCardAnchor, "", &store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+	h.pollOutbox(t, ctx)
+	queueIntakeCardRow(t, ctx, h, intakeFirstFailure, "第一轮分析未完成。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+	h.pollOutbox(t, ctx)
+	reopenStoreForTest(t, h)
+
+	lines := []string{"正在准备需求上下文", "正在分析这条需求", "第 2 轮分析", "已用时 20 秒"}
+	queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake", Timeline: lines})
+	h.pollOutbox(t, ctx)
+	lines[3] = terminalElapsed
+	queueIntakeCardRow(t, ctx, h, terminalKey, retryResult,
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, Timeline: lines})
+	h.pollOutbox(t, ctx)
+	reopenStoreForTest(t, h)
+	if err := h.db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+
+	for _, key := range []string{intakeCardAnchor, intakeFirstFailure, intakeRetryBeat, terminalKey} {
+		status, receipt, target := intakeCardRowState(t, ctx, h, key)
+		wantTarget := intakeCardMessage
+		if key == intakeCardAnchor {
+			wantTarget = ""
+		}
+		if status != store.OutboxSent || receipt != intakeCardMessage || target != wantTarget {
+			t.Errorf("%s: %s receipt=%q target=%q, want sent to %s", key, status, receipt, target, intakeCardMessage)
+		}
+	}
+	if fx.cardCreates.Load() != 1 || fx.patches.Load() != 3 || fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+		t.Fatalf("card POST=%d PATCH=%d text POST=%d GET=%d", fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+	}
+	if _, err := h.db.OutboxItem(ctx, intakeCardAnchor+"/recovery-close"); err != store.ErrNotFound {
+		t.Fatalf("acknowledged latest final got a redundant closure: %v", err)
+	}
+	for _, path := range fx.patchPaths {
+		if path != "/open-apis/im/v1/messages/"+intakeCardMessage {
+			t.Fatalf("PATCH target = %q", path)
+		}
+	}
+	if fx.appliedBody != fx.patchBodies[2] {
+		t.Fatal("loopback message did not retain the second terminal body")
+	}
+	for i, want := range [][]string{
+		{"本轮处理结束", "第一轮分析未完成。"},
+		{"点点正在分析需求", "第 2 轮分析", "已用时 20 秒"},
+		{"本轮处理结束", retryResult, "第 2 轮分析", terminalElapsed},
+	} {
+		var envelope struct{ Content string }
+		wire := fx.patchBodies[i]
+		if err := json.Unmarshal([]byte(wire), &envelope); err != nil || !json.Valid([]byte(envelope.Content)) {
+			t.Fatalf("PATCH %d malformed: %s (%v)", i, wire, err)
+		}
+		for _, part := range want {
+			encoded, err := json.Marshal(part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(envelope.Content, string(encoded[1:len(encoded)-1])) {
+				t.Errorf("PATCH %d missing %q: %s", i, part, envelope.Content)
+			}
+		}
+		t.Logf("patch_%d=%s", i+1, wire)
+	}
+}
+
+func TestIntakeRetryBlocksOlderAmbiguousHeartbeatOrFinal(t *testing.T) {
+	for _, heartbeat := range []bool{false, true} {
+		for _, responseLost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("heartbeat=%t/response_lost=%t", heartbeat, responseLost), func(t *testing.T) {
+				fx := &intakeCardFixture{dropFirstPatch: responseLost}
+				h := newIntakeCardHarness(t, fx)
+				ctx := t.Context()
+				seedDeliveredIntakeAnchor(t, ctx, h)
+				older := intakeFirstFailure
+				card := &store.IntakeCard{Anchor: intakeCardAnchor, Finished: true}
+				if heartbeat {
+					older = intakeCardAnchor + "/update/1"
+					card.Finished, card.Phase = false, "intake"
+				}
+				queueIntakeCardRow(t, ctx, h, older, "", card)
+				if responseLost {
+					h.pollOutbox(t, ctx)
+				} else if claimed, err := h.db.BeginExecutionCardPatch(ctx, older, intakeCardMessage); !claimed || err != nil {
+					t.Fatalf("old claim: %v %v", claimed, err)
+				}
+				queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "",
+					&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+				queueIntakeCardRow(t, ctx, h, intakeRetryFinal, "保留独立的分析反馈。",
+					&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+				reopenStoreForTest(t, h)
+				for range 2 {
+					h.pollOutbox(t, ctx)
+				}
+				if status, receipt, target := intakeCardRowState(t, ctx, h, older); status != store.OutboxParked ||
+					receipt != "" || target != intakeCardMessage {
+					t.Fatalf("ambiguous checkpoint: %s %q %q", status, receipt, target)
+				}
+				if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryBeat); status != store.OutboxSent ||
+					receipt != "" || target != "" {
+					t.Fatalf("blocked heartbeat: %s %q %q", status, receipt, target)
+				}
+				if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryFinal); status != store.OutboxSent ||
+					receipt != "om_fallback_reply" || target != "" {
+					t.Fatalf("retry final text receipt: %s %q %q", status, receipt, target)
+				}
+				var wantPatches int32
+				if responseLost {
+					wantPatches = 1
+				}
+				if fx.patches.Load() != wantPatches || fx.textReplies.Load() != 1 || fx.reads.Load() != 0 {
+					t.Fatalf("PATCH=%d text POST=%d GET=%d", fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestIntakeReopenedRetryClosureAndDelayedUpdates(t *testing.T) {
+	for _, outcome := range []string{"abandoned", "completed", "definitive refusal", "local enqueue failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			fx := &intakeCardFixture{}
+			h := newIntakeCardHarness(t, fx)
+			ctx := t.Context()
+			seedDeliveredIntakeAnchor(t, ctx, h)
+			queueIntakeCardRow(t, ctx, h, intakeFirstFailure, "第一轮分析未完成。",
+				&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+			h.pollOutbox(t, ctx)
+			queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "", &store.IntakeCard{
+				Anchor: intakeCardAnchor, Phase: "intake", Timeline: []string{"第 2 轮分析"},
+			})
+			h.pollOutbox(t, ctx)
+			finalKey := intakeCardAnchor + "/hold"
+			late := intakeCardAnchor + "/update/attempt/2/1"
+			switch outcome {
+			case "definitive refusal":
+				// Keep the attempt's PATCH checkpoint on a definite
+				// refusal, as older card-only rows can do.
+				finalKey = intakeRetryFinal
+				queueIntakeCardRow(t, ctx, h, finalKey, "", &store.IntakeCard{
+					Anchor: intakeCardAnchor, Finished: true,
+				})
+				if claimed, err := h.db.BeginExecutionCardPatch(ctx, finalKey, intakeCardMessage); !claimed || err != nil {
+					t.Fatalf("final claim: %v %v", claimed, err)
+				}
+				if err := h.db.CompleteOutbox(ctx, finalKey, ""); err != nil {
+					t.Fatal(err)
+				}
+			case "completed":
+				queueIntakeCardRow(t, ctx, h, finalKey, "已完成。", &store.IntakeCard{
+					Anchor: intakeCardAnchor, Finished: true, CardOnly: true,
+				})
+				h.pollOutbox(t, ctx)
+			case "local enqueue failure":
+				if err := h.db.Change(ctx, func(tx *store.Tx) error {
+					_, err := tx.Exec("CREATE TRIGGER fail_retry_final BEFORE INSERT ON outbox WHEN NEW.key='" +
+						intakeRetryFinal + "' BEGIN SELECT RAISE(ABORT, 'local queue failure'); END")
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: intakeRetryFinal}); err == nil ||
+					!strings.Contains(err.Error(), "local queue failure") {
+					t.Fatalf("fixture did not fail the retry final enqueue: %v", err)
+				}
+			}
+			reopenStoreForTest(t, h)
+			if err := h.db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+				t.Fatal(err)
+			}
+			if outcome != "completed" {
+				finalKey = intakeCardAnchor + "/recovery-close"
+			}
+			queueIntakeCardRow(t, ctx, h, late, "", &store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+			h.pollOutbox(t, ctx)
+			if status, receipt, _ := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxSent || receipt != intakeCardMessage {
+				t.Fatalf("latest final: %s %q", status, receipt)
+			}
+			if status, receipt, target := intakeCardRowState(t, ctx, h, late); status != store.OutboxSent || receipt != "" || target != "" {
+				t.Fatalf("delayed beat: %s %q %q", status, receipt, target)
+			}
+			if fx.patches.Load() != 3 || fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("PATCH=%d text POST=%d GET=%d", fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+		})
+	}
+}
+
+func TestIntakeRetryDelayedHeartbeatCannotOverwriteTerminal(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, intakeFirstFailure, "第一轮分析未完成。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+	h.pollOutbox(t, ctx)
+	queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+	queueIntakeCardRow(t, ctx, h, intakeRetryFinal, "第二轮分析未完成。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+	drop := execCardStoreFault(t, h, "NEW.key = '"+intakeRetryBeat+"' AND CAST(NEW.payload AS TEXT) LIKE '%execution_card_patch_message_id%'")
+	h.pollOutbox(t, ctx)
+	requireIntakeCardLog(t, fx, []string{"intake card patch claim failed: constraint violation", "phase=intake"},
+		[]string{execCardFaultMarker})
+	if status, receipt, marker := intakeCardRowState(t, ctx, h, intakeRetryBeat); status != store.OutboxPending ||
+		receipt != "" || marker != "" || fx.patches.Load() != 2 {
+		t.Fatalf("delayed heartbeat: %s %q %q PATCH=%d", status, receipt, marker, fx.patches.Load())
+	}
+	drop()
+	reopenStoreForTest(t, h)
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := intakeCardRowState(t, ctx, h, intakeRetryBeat); status != store.OutboxSent ||
+		receipt != "" || marker != "" || fx.patches.Load() != 2 {
+		t.Fatalf("stale heartbeat: %s %q %q PATCH=%d", status, receipt, marker, fx.patches.Load())
+	}
+	if status, receipt, marker := intakeCardRowState(t, ctx, h, intakeRetryFinal); status != store.OutboxSent ||
+		receipt != intakeCardMessage || marker != intakeCardMessage {
+		t.Fatalf("retry final: %s %q %q", status, receipt, marker)
+	}
+}
+
+func TestIntakeRetryBeginOutboxDiagnostic(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, intakeRetryFinal, "分析未完成。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+	drop := execCardStoreFault(t, h, "NEW.key = '"+intakeRetryFinal+"' AND NEW.first_attempt_at != OLD.first_attempt_at")
+	h.pollOutbox(t, ctx)
+	requireIntakeCardLog(t, fx, []string{"begin Intake card outbox failed", "phase=intake:finalize", "constraint violation"},
+		[]string{execCardFaultMarker})
+	if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryFinal); status != store.OutboxPending ||
+		receipt != "" || target != "" || fx.patches.Load() != 0 {
+		t.Fatalf("failed begin: %s %q %q PATCH=%d", status, receipt, target, fx.patches.Load())
+	}
+	drop()
+	h.pollOutbox(t, ctx)
+	if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryFinal); status != store.OutboxSent ||
+		receipt != intakeCardMessage || target != intakeCardMessage || fx.patches.Load() != 1 {
+		t.Fatalf("recovered begin: %s %q %q PATCH=%d", status, receipt, target, fx.patches.Load())
+	}
+}
+
+func TestIntakeRetryAnchorReadDiagnostic(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, intakeRetryBeat, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+	const private = "private-anchor-scan-value"
+	setTimestamp := func(value any) {
+		t.Helper()
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("UPDATE outbox SET created_at=? WHERE key=?", value, intakeCardAnchor)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTimestamp(private)
+	h.pollOutbox(t, ctx)
+	requireIntakeCardLog(t, fx,
+		[]string{"read Intake card anchor failed; kept pending", "phase=intake", "unknown persistence failure"},
+		[]string{private, "converting driver.Value"})
+	if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryBeat); status != store.OutboxPending ||
+		receipt != "" || target != "" || fx.auths.Load() != 0 || fx.patches.Load() != 0 {
+		t.Fatalf("failed anchor read: %s %q %q auth=%d PATCH=%d", status, receipt, target, fx.auths.Load(), fx.patches.Load())
+	}
+	setTimestamp(time.Now().UnixMilli())
+	h.pollOutbox(t, ctx)
+	if status, receipt, target := intakeCardRowState(t, ctx, h, intakeRetryBeat); status != store.OutboxSent ||
+		receipt != intakeCardMessage || target != intakeCardMessage || fx.patches.Load() != 1 {
+		t.Fatalf("recovered anchor read: %s %q %q PATCH=%d", status, receipt, target, fx.patches.Load())
 	}
 }

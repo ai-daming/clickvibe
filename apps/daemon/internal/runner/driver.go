@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,6 +67,9 @@ type SessionEvent struct {
 	// derived from (hot-upgrade.md §5.5). It is zero for direct pipes
 	// and lets the database dedup events re-emitted by a replay.
 	SourceSeq uint64
+	// EmittedAt is stamped when this driver queues the event. During journal
+	// replay it describes the new emission, independent of the original frame.
+	EmittedAt time.Time
 	// SourceIndex is the stable zero-based ordinal of the parsed line
 	// inside that raw frame, paired with SourceSeq. It is computed as
 	// lineOrdinal*4 plus an event-category code (activity=0,
@@ -402,6 +404,7 @@ func (d *stdioDriver) emit(ev SessionEvent) {
 
 // emitLocal queues an event with no source journal frame.
 func (d *stdioDriver) emitLocal(ev SessionEvent) {
+	ev.EmittedAt = time.Now()
 	d.queueMu.Lock()
 	d.queue = append(d.queue, ev)
 	d.queueMu.Unlock()
@@ -493,6 +496,9 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 				return err
 			}
 		} else {
+			if err := issueWorkerPrompt(requestCtx); err != nil {
+				return err
+			}
 			err := d.proto.steer(requestCtx, d, turn, content, mode)
 			if mode == SendQueue && errors.Is(err, ErrSteerUnsupported) {
 				if d.queueAfter(turn, content) {
@@ -556,6 +562,12 @@ func (d *stdioDriver) ready(ctx context.Context) error {
 func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	release, err := d.acquirePiTurn(ctx)
 	if err != nil {
+		return err
+	}
+	if err := issueWorkerPrompt(ctx); err != nil {
+		if release != nil {
+			release()
+		}
 		return err
 	}
 	completed := false
@@ -785,8 +797,8 @@ func (d *stdioDriver) Close() error {
 
 func (d *stdioDriver) readProcess() {
 	outputDone := make(chan error, 2)
-	go func() { outputDone <- d.scan(d.output, d.onLine) }()
-	go func() { outputDone <- d.scan(d.stderr, d.onStderr) }()
+	go func() { outputDone <- d.scan("stdout", d.output, d.onLine) }()
+	go func() { outputDone <- d.scan("stderr", d.stderr, d.onStderr) }()
 	wait := make(chan error, 1)
 	go func() { wait <- d.cmd.Wait() }()
 	var readErr, exitErr error
@@ -840,9 +852,8 @@ func (d *stdioDriver) readProcess() {
 	close(d.done)
 }
 
-func (d *stdioDriver) scan(file *os.File, consume func([]byte)) error {
-	scan := bufio.NewScanner(file)
-	scan.Buffer(make([]byte, 4096), maxLineBytes)
+func (d *stdioDriver) scan(stream string, file *os.File, consume func([]byte)) error {
+	scan := newAgentLineScanner(file, stream)
 	for scan.Scan() {
 		consume(scan.Bytes())
 	}
@@ -917,6 +928,12 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 // waitSingleTurn drains one turn's events until it finishes (or the
 // session exits). It is usable both after Send on a fresh session and
 // after attaching to a live one whose turn is already running.
+// terminalTurnError identifies a settled turn with no usable result. Caller-side
+// persistence, cancellation and transport errors keep their own recovery paths.
+type terminalTurnError struct{ error }
+
+func (e terminalTurnError) Unwrap() error { return e.error }
+
 func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Result, error) {
 	var model string
 	for {
@@ -958,13 +975,18 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 			case SessionTurnFinished:
 				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage, Model: model}
 				if event.Err != nil {
-					return res, event.Err
+					if event.Aborted {
+						return res, event.Err
+					}
+					// Providers can fail after emitting an ordinary assistant
+					// message. A failed turn cannot deliver a final result.
+					return res, terminalTurnError{event.Err}
 				}
 				if event.Aborted {
 					return res, errors.New("agent turn aborted")
 				}
 				if strings.TrimSpace(res.Text) == "" {
-					return res, errors.New("agent did not return a final result")
+					return res, terminalTurnError{errors.New("agent did not return a final result")}
 				}
 				if hooks.Trace != nil {
 					entry := runlog.Entry{
@@ -981,9 +1003,9 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 				return res, nil
 			case SessionExited:
 				if event.Err == nil {
-					return Result{}, errors.New("agent session exited cleanly before the awaited turn produced a result; no process error was reported — inspect the session journal and re-send the turn")
+					return Result{}, terminalTurnError{errors.New("agent session exited cleanly before producing a result")}
 				}
-				return Result{}, event.Err
+				return Result{}, terminalTurnError{event.Err}
 			}
 		}
 	}

@@ -127,6 +127,15 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	case stateReconcile:
 		return s.handleReconcileReply(ctx, binding, route, msg, client, detail)
 	case stateQueued, stateWaitingDeps:
+		if detail.State == stateQueued && detail.LeadConversation && detail.PendingEffect == "" &&
+			(validStateAttention(detail.Attention, detail.ID, stateNeedsInput) || validAttention(detail.Attention, detail.ID, kindReadyToMerge)) {
+			if _, _, command := slashAttempt(msg.Text); !command && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+				_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
+					Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
+				}, replyDiscussion, detail.Attention.Kind)
+				return err
+			}
+		}
 		return s.handleQueuedReply(ctx, binding, route, msg, detail)
 	default:
 		return s.enqueueHint(ctx, binding, msg,
@@ -134,7 +143,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	}
 }
 
-// handleRunningReply accepts explicit steering while the task is executing.
+// handleRunningReply routes discussion and explicit steering to the active task.
 func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -142,7 +151,7 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 			"任务正在执行中，暂不能取消。", "cancel-running")
 	}
 	if payload, ok := slashPayload(msg.Text, "/steer"); ok {
-		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "")
+		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "", "")
 		return err
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
@@ -153,11 +162,8 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	text := "任务正在执行中，进展会在本话题同步。"
-	if detail.State == stateReviewing {
-		text = "任务正在审查中，进展会在本话题同步。"
-	}
-	return s.enqueueRecovery(ctx, binding, route, msg, &detail, text, "phase-guidance")
+	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{Text: msg.Text}, replyDiscussion, "")
+	return err
 }
 
 // handleNeedsInputReply routes both ordinary text and explicit replies to
@@ -168,7 +174,7 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 			"当前阶段不接受取消。", "cancel-needsinput")
 	}
-	if !validAttention(detail.Attention, detail.ID, kindNeedsInput) {
+	if !validStateAttention(detail.Attention, detail.ID, detail.State) {
 		s.logger().Info("needs_input answer without matching open attention; consuming with stale prompt",
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -187,12 +193,18 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 	return err
 }
 
-// handleReadyToMergeReply accepts exact approval words and explicit rework.
-// Discussion, including questions, receives guidance for the open attention.
+// handleReadyToMergeReply preserves explicit approvals and sends other valid
+// discussion to the Lead against the current approval attention.
 func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if isApprovalWord(msg.Text) && !hasGuardDisqualifier(msg) {
-		return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
+	if isApprovalWord(msg.Text) {
+		if hasGuardDisqualifier(msg) && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+				"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
+		}
+		if !hasGuardDisqualifier(msg) {
+			return s.approveReadyToMerge(ctx, binding, route, msg, client, detail)
+		}
 	}
 	if payload, ok := slashPayload(msg.Text, "/reply"); ok {
 		if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
@@ -213,8 +225,10 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	return s.enqueueRecovery(ctx, binding, route, msg, &detail,
-		"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
+	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
+		Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
+	}, replyDiscussion, "")
+	return err
 }
 
 // approveReadyToMerge is the deterministic approval path for exact
@@ -350,6 +364,15 @@ func validAttention(a *daemonclient.Attention, taskID, kind string) bool {
 	return a != nil && a.ID > 0 && a.Revision > 0 && a.TaskID == taskID && a.Kind == kind && a.Status == "open"
 }
 
+// validStateAttention accepts the open attention kinds supported by a task state.
+func validStateAttention(a *daemonclient.Attention, taskID, state string) bool {
+	if state == stateNeedsInput && validAttention(a, taskID, kindReviewTakeover) {
+		return true
+	}
+	kind := attentionKindFor(state)
+	return kind != "" && validAttention(a, taskID, kind)
+}
+
 // repoOfIssueKey returns the lower-case owner/repo part of an issue key.
 func repoOfIssueKey(issueKey string) string {
 	repo, _, _ := strings.Cut(strings.TrimSpace(issueKey), "#")
@@ -415,13 +438,13 @@ func (s *Service) dispatchAttentionAction(ctx context.Context, binding *store.Bi
 			replyKind = replyRework
 		}
 	}
-	return s.dispatchAction(ctx, binding, msg, client, action, cmd, replyKind)
+	return s.dispatchAction(ctx, binding, msg, client, action, cmd, replyKind, attention.Kind)
 }
 
 // dispatchAction persists the action plan before reserving its dispatch.
 func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind string) (bool, error) {
-	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind)
+	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind, attentionKind string) (bool, error) {
+	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind, attentionKind)
 	if err != nil {
 		return false, err
 	}
@@ -551,7 +574,7 @@ func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Bin
 	}
 	text := uncertainActionHint(plan.Kind, cause)
 	if isNeedsInputPlan(plan) {
-		text = needsInputFailurePhase + text
+		text = replyFailurePhase(plan) + text
 	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 	if err == nil && ok && taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
@@ -612,6 +635,8 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		text = "已收到，修改意见已转达给 Lead。"
 	case actReply:
 		switch {
+		case plan.ReplyKind == replyDiscussion:
+			text = "已收到，Lead 会判断下一步如何处理。"
 		case plan.ReplyKind == replyRework && queuedResult:
 			text = "已安排返工，任务已重新排队处理你的修改意见。"
 		case plan.ReplyKind == replyRework:
@@ -627,7 +652,7 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 	default:
 		return nil
 	}
-	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel {
+	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue

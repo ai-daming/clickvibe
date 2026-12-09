@@ -122,6 +122,8 @@ CREATE INDEX idx_mailbox_pending ON actor_mailbox (to_actor_id, status, id);
 
 ---
 
+已接受的 Lead 决策按 turn 唯一。邮箱消息 ID 与 turn 的关联记录消费边界，私有决策 JSON 保留执行参数。事务同时写入公开答复和接受时间，供 SSE 与任务快照使用。恢复沿用既有 Actor、回合、会话和 shim 帧游标。较新输入可淘汰还未发出的受影响动作，已发出的操作按待确认记录先读回。
+
 ## 4. Runner 层：全双工 `SessionDriver` 协议
 
 彻底替换 `apps/daemon/internal/runner/agent.go` 中“一次性写入 stdin + EOF”的进程模型，统一抽象为全双工 `SessionDriver`。
@@ -219,6 +221,8 @@ sequenceDiagram
 
 ### 5.2 核心调度规则（无歧义契约）
 
+Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启动后负责理解意图、安排和验收 Worker 工作、集成候选并提交独立审查。任务的自然语言回复优先交给 Lead，即使回复的来源是 Reviewer 发出的阻断提示。Lead 利用既有任务上下文判断下一步。确认外部阻断时先核实事实，确认需要返工时继续安排 Worker，仅询问现状时可保留仍有效的审查。已授权的 GitHub 更新由 Daemon 执行并回读，相关结果进入任务记录。
+
 1. **单 Actor 防重入与事件合并（Coalescing）**：
    - 任何 Actor 在任意时刻最多只有 **1 个 `running` turn**。
    - 当 Actor 处于 `idle` 且 Mailbox 有 `pending` 消息时：一次性取出当前所有 `pending` 消息（按 `id` 升序打包成一条结构化输入），标记为 `delivered`，启动下一轮 turn。
@@ -260,6 +264,28 @@ sequenceDiagram
 ---
 
 ## 6. `cv-worker` CLI 契约（5 个正交原语）
+
+### 人工输入与 Worker 派单
+
+Lead mailbox 按 SQLite 消息 ID 记录 `human_reply` 和 `steer`。待收取的人工输入阻止新的
+Worker 指令。早于最近一条人工输入的待派单指令会持久化为 `dropped`。Lead 收取消息时
+`DeliverLeadTurnInputs` 记录该回合的有序输入，`acceptLeadDecision` 持久化交付或审查判定。
+收取消息、提交普通答复和恢复控制器都不会重新激活旧派单。Lead 可在 Worker 状态中看到
+被取代的工作，并根据当前上下文重新执行 `cv-worker send` 或 `spawn`。这一过程沿用既有的
+人工消息，无需再创建人工待办。
+
+`spawn` 在准备 worktree 前快照人工输入 ID，准备完成后在创建 Worker 和回合的事务中复核，
+并持久化初始任务。恢复空闲 Worker 或启动 interrupt 的替换回合时，创建回合的事务同样检查
+消息顺序。interrupt 的既有中止可先完成，替换提示仍需通过派单检查。
+
+派单的线性化点是发送提示前的 SQLite 提交。事务复核任务、阶段排空和人工输入顺序，并将本批
+Worker mailbox 从 `pending` 原子移出。该检查位于驱动启动和 Pi 并发槽位等待之后，也用于运行中
+的 steer。已提交派单的提示可在更新的人工消息到达后收到驱动确认，确认只将已派单行标记为
+`delivered`。如果驱动明确拒绝且未收到提示，原消息 ID 可恢复为 `pending`，下次依然按该 ID
+检查。结果不明的发送保留 `dropped`，恢复过程中无需重发。新格式的 Worker `pending` 行一定
+尚未派单。旧格式无法证明未派单的行保持保守处理。现有 Shim 回合锚点和 Lead 未确认消息的
+恢复检查继续适用。运行中的 Worker 仍由既有 `abort` 和 `close` 控制，已执行的 GitHub 写入
+仍由各自的读取核对日志处理。
 
 通过私有目录 IPC（沿用并升级 `apps/daemon/internal/worker/mailbox.go` 的 Task 级 endpoint，不再随单次 Lead 退出销毁）与 Daemon 通信。
 

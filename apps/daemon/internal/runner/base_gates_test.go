@@ -869,10 +869,10 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	if f.leadCalls != 3 {
 		t.Fatalf("Lead was not given a sync chance per drift: lead calls=%d", f.leadCalls)
 	}
-	// Real human reply: the drift counter resets and the Lead gets the reply.
+	// The drift counter survives dialogue and resets when Lead acts on it.
 	replied := f.hitl("reply", "please sync the newest base and finish")
-	if replied.BaseDriftRounds != 0 {
-		t.Fatalf("human reply did not reset the drift counter: %+v", replied)
+	if replied.BaseDriftRounds != 3 {
+		t.Fatalf("dialogue changed the drift counter: %+v", replied)
 	}
 	final = f.dispatch()
 	if final.State != store.Merged || f.host.published != 1 || f.host.merged != 1 {
@@ -1160,8 +1160,8 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 				t.Fatalf("merge endpoint calls=%d confirmed=%d, want exactly one acknowledged PUT",
 					f.host.mergeCalls, f.host.merged)
 			}
-			if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
-				t.Fatalf("issue I/O ran before the merge was proven: reads=%d close calls=%d",
+			if f.host.issueReads != 1 || f.host.issueCloseCalls != 0 {
+				t.Fatalf("expected only the pre-merge Issue contract read before merge proof: reads=%d close calls=%d",
 					f.host.issueReads, f.host.issueCloseCalls)
 			}
 			if f.agentRuns != 0 {

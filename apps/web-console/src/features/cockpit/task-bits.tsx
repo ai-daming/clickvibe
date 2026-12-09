@@ -1,11 +1,9 @@
 import { TriangleAlert } from 'lucide-react'
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Link } from 'react-router'
 import { ATTENTION_STATES, type AttentionRecord, isTerminalTaskState, type TaskRecord } from '@/api/tasks'
 import { Button } from '@/components/ui/button'
 import { type AttentionRecoveryFailure, attentionForTask } from '@/features/cockpit/event-cache'
 import { type ApiFailure, describeSessionFailure } from '@/lib/api-error'
-import { adjacentTaskIndex, resolveListKeyAction } from '@/lib/keyboard'
 import { cn } from '@/lib/utils'
 
 /** Display labels; unknown future states fall back to their raw value. */
@@ -68,30 +66,6 @@ export function byRecentUpdate(a: TaskRecord, b: TaskRecord): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
-// Scope single-key shortcuts to a focused task link in this list.
-function handleTaskListKeyDown(event: ReactKeyboardEvent<HTMLUListElement>) {
-  if (!(event.target instanceof HTMLAnchorElement)) return
-  const action = resolveListKeyAction({
-    key: event.key,
-    ctrlKey: event.ctrlKey,
-    metaKey: event.metaKey,
-    altKey: event.altKey,
-    shiftKey: event.shiftKey,
-    isComposing: event.nativeEvent.isComposing,
-    keyCode: event.nativeEvent.keyCode,
-    defaultPrevented: event.defaultPrevented,
-    target: event.target,
-  })
-  if (action === null) return
-  const links = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>(':scope > li > a'))
-  const current = links.indexOf(event.target)
-  const next = adjacentTaskIndex(current, links.length, action)
-  const target = links[next]
-  if (!target || next === current) return
-  event.preventDefault()
-  target.focus()
-}
-
 function TaskListItem({ task, attention }: { task: TaskRecord; attention: AttentionRecord | undefined }) {
   const target = task.effective_base_branch || task.base_branch
   return (
@@ -136,27 +110,16 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
 export function TaskList({
   tasks,
   attentions,
-  hint = true,
 }: {
   tasks: TaskRecord[]
   attentions: Record<string, AttentionRecord> | undefined
-  /** Show the j/k shortcut hint (single-column lists); the board renders one shared hint instead. */
-  hint?: boolean
 }) {
   return (
-    <div>
-      <ul className="space-y-2" onKeyDown={handleTaskListKeyDown} data-testid="task-list">
-        {tasks.map((task) => (
-          <TaskListItem key={task.id} task={task} attention={attentionForTask(attentions, task)} />
-        ))}
-      </ul>
-      {hint && tasks.length > 0 && (
-        <p className="mt-1 text-xs text-muted-foreground" data-testid="task-list-shortcut-hint">
-          <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move ·{' '}
-          <kbd className="font-mono">↵</kbd> open
-        </p>
-      )}
-    </div>
+    <ul className="space-y-2" data-testid="task-list">
+      {tasks.map((task) => (
+        <TaskListItem key={task.id} task={task} attention={attentionForTask(attentions, task)} />
+      ))}
+    </ul>
   )
 }
 

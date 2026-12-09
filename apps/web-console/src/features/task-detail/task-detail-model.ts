@@ -91,6 +91,7 @@ export type EffectKind =
   | 'push'
   | 'create_pr'
   | 'update_pr_body'
+  | 'update_github_metadata'
   | 'merge'
   | 'verify_merge'
   | 'close_issue'
@@ -99,6 +100,7 @@ export const EFFECT_KINDS: readonly Exclude<EffectKind, '' | 'invalid'>[] = [
   'push',
   'create_pr',
   'update_pr_body',
+  'update_github_metadata',
   'merge',
   'verify_merge',
   'close_issue',
@@ -131,6 +133,7 @@ const EFFECT_LABELS: Record<Exclude<EffectKind, '' | 'invalid'>, string> = {
   push: 'Push',
   create_pr: 'Create PR',
   update_pr_body: 'Update PR body',
+  update_github_metadata: 'Update GitHub metadata',
   merge: 'Merge',
   verify_merge: 'Verify merge',
   close_issue: 'Close issue',
@@ -166,6 +169,7 @@ function resumeHint(effect: PendingEffect): string {
     case 'push':
     case 'create_pr':
     case 'update_pr_body':
+    case 'update_github_metadata':
       return 'Checks the recorded result and continues delivery when the checks pass.'
     case 'merge':
       return 'Verifies the recorded merge result on GitHub.'
@@ -219,6 +223,66 @@ export interface ApprovalPaths {
   total: number
 }
 
+export interface ReviewBinding {
+  pr_number: number
+  candidate_sha: string
+  base_sha: string
+  base_branch: string
+  issue_digest: string
+}
+
+export interface ReviewRequirement {
+  kind: string
+  name: string
+  command?: string
+  command_from_evidence?: boolean
+  description?: string
+  complete: boolean
+  deficit?: string
+}
+
+export interface ReviewVerification extends ReviewBinding {
+  requirements: ReviewRequirement[] | null
+}
+
+export interface ReviewTakeover extends ReviewVerification {
+  run_id: number
+  reason: string
+}
+
+export type ReviewVerdict = 'pass' | 'changes_requested' | 'insufficient_evidence'
+
+export interface ManualReviewEvidence {
+  name: string
+  candidate_sha: string
+  command: string
+  result: string
+  evidence_url: string
+}
+
+export interface HumanReview extends ReviewVerification {
+  attention_id: number
+  revision: number
+  submitter_id: number
+  verdict: ReviewVerdict
+  requested_verdict?: ReviewVerdict
+  accepted: boolean
+  summary?: string
+  manual_evidence: ManualReviewEvidence[] | null
+}
+
+export type MergeEvidenceState = 'satisfied' | 'missing' | 'unknown'
+
+/** `store.ExternalMerge` JSON projection. */
+export interface ExternalMergeDetail {
+  source: 'github_external'
+  candidate_sha: string
+  merge_commit_sha: string
+  independent_review: MergeEvidenceState
+  acceptance_evidence: MergeEvidenceState
+  requirements: ReviewRequirement[]
+}
+
 /** `store.Attention` JSON projection. */
 export interface TaskAttention {
   id: number
@@ -234,6 +298,8 @@ export interface TaskAttention {
   response_text?: string
   /** Optional evidence validated separately from the approval snapshot. */
   protected_paths?: unknown
+  review_takeover?: ReviewTakeover
+  review_verification?: ReviewVerification
 }
 
 /**
@@ -273,9 +339,65 @@ export interface TaskRun {
   finished_at?: string
 }
 
+export interface TaskLeadReply {
+  task_id: string
+  turn_id: number
+  decision_id: number
+  status: string
+  text: string
+}
+
+export function taskLeadReplies(value: unknown, taskId: string): TaskLeadReply[] {
+  if (!Array.isArray(value)) return []
+  const replies = new Map<number, TaskLeadReply>()
+  for (const candidate of value as unknown[]) {
+    if (typeof candidate !== 'object' || candidate === null) continue
+    const reply = candidate as TaskLeadReply
+    if (
+      reply.task_id === taskId &&
+      Number.isSafeInteger(reply.turn_id) &&
+      reply.turn_id > 0 &&
+      Number.isSafeInteger(reply.decision_id) &&
+      reply.decision_id > 0 &&
+      typeof reply.status === 'string' &&
+      reply.status !== '' &&
+      typeof reply.text === 'string' &&
+      reply.text.trim() !== '' &&
+      !replies.has(reply.decision_id)
+    ) {
+      replies.set(reply.decision_id, reply)
+    }
+  }
+  return [...replies.values()]
+}
+
 export interface TaskDetailData extends TaskSnapshot {
+  lead_replies?: TaskLeadReply[]
+  lead_conversation?: boolean
+  human_review?: HumanReview
+  review_verification_pending?: boolean
+  external_merge?: ExternalMergeDetail
   runs: TaskRun[]
   attention: TaskAttention | null
+}
+
+/** Read the report’s own candidate from the daemon’s raw JSON or exact JSON fence. */
+export function reviewReportBaseline(raw: string): string | null {
+  let candidate = raw.trim()
+  if (candidate.startsWith('```json\n')) {
+    const body = candidate.slice('```json\n'.length)
+    if (!body.endsWith('\n```')) return null
+    candidate = body.slice(0, -'\n```'.length)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(candidate)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const { baseline } = parsed as Record<string, unknown>
+  return typeof baseline === 'string' && baseline.trim() !== '' ? baseline : null
 }
 
 /** Public actor view (internal/api task_actors.go — display fields only). */
@@ -316,15 +438,22 @@ export function activeRunCount(runs: readonly TaskRun[]): number {
 }
 
 /** Project a full task detail payload onto the control-policy snapshot. */
-export function toControlSnapshot(detail: {
-  id: string
-  state: string
-  revision: number
-  pending_effect?: string
-  reviewed_sha?: string
-  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
-  runs: readonly TaskRun[]
-}): ControlSnapshot {
+export function toControlSnapshot(
+  detail: {
+    id: string
+    state: string
+    revision: number
+    pending_effect?: string
+    reviewed_sha?: string
+    lead_conversation?: boolean
+    attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status' | 'review_takeover'> | null
+    runs: readonly TaskRun[]
+    pr_number?: number
+    reviewed_base_sha?: string
+    effective_base_branch?: string | undefined
+  },
+  reviewAdmin = false,
+): ControlSnapshot {
   return {
     task: {
       id: detail.id,
@@ -332,8 +461,13 @@ export function toControlSnapshot(detail: {
       revision: detail.revision,
       pending_effect: detail.pending_effect ?? '',
       reviewed_sha: detail.reviewed_sha ?? '',
+      pr_number: detail.pr_number ?? 0,
+      reviewed_base_sha: detail.reviewed_base_sha ?? '',
+      effective_base_branch: detail.effective_base_branch ?? '',
     },
     attention: detail.attention,
+    leadConversation: detail.lead_conversation === true,
+    reviewAdmin,
     activeRuns: activeRunCount(detail.runs),
   }
 }
@@ -342,10 +476,24 @@ export function toControlSnapshot(detail: {
 // Control policy (mirrors hitl.Apply's action switch)
 // ---------------------------------------------------------------------------
 
-export type TaskActionId = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
+export type TaskActionId =
+  | 'reply'
+  | 'steer'
+  | 'approve_merge'
+  | 'resume'
+  | 'resolve_unmerged'
+  | 'cancel'
+  | 'review_takeover'
 
 /** Wire endpoint segment: reply/steer are direct, everything else /actions/. */
-export type ActionEndpoint = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
+export type ActionEndpoint =
+  | 'reply'
+  | 'steer'
+  | 'approve_merge'
+  | 'resume'
+  | 'resolve_unmerged'
+  | 'cancel'
+  | 'review_takeover'
 
 export interface PlannedAction {
   id: TaskActionId
@@ -363,11 +511,23 @@ export interface PlannedAction {
 
 /** The snapshot slice the control policy reads. */
 export interface ControlSnapshot {
-  task: Pick<TaskSnapshot, 'id' | 'state' | 'revision' | 'pending_effect' | 'reviewed_sha'>
+  task: Pick<
+    TaskSnapshot,
+    | 'id'
+    | 'state'
+    | 'revision'
+    | 'pending_effect'
+    | 'reviewed_sha'
+    | 'pr_number'
+    | 'reviewed_base_sha'
+    | 'effective_base_branch'
+  >
+  reviewAdmin?: boolean
   /** Live open attention wire fields: the plan checks owner, status, kind, revision. */
-  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status'> | null
+  attention: Pick<TaskAttention, 'id' | 'task_id' | 'kind' | 'revision' | 'status' | 'review_takeover'> | null
   /** Runs with status starting/running (`tx.ActiveRuns` semantics). */
   activeRuns: number
+  leadConversation?: boolean
 }
 
 const NO_ATTENTION = 'Requires the open attention for this state'
@@ -378,7 +538,7 @@ const NOT_LIVE = 'The recorded attention is no longer open for this task; refres
  * embeds only the open attention, so a stale snapshot can carry a resolved
  * or foreign row that the daemon would refuse to resolve again.
  */
-type AttentionKind = 'needs_input' | 'ready_to_merge' | 'reconcile_required'
+type AttentionKind = 'review_takeover' | 'needs_input' | 'ready_to_merge' | 'reconcile_required'
 
 function liveAttentionFor(snapshot: ControlSnapshot, kind: AttentionKind): boolean {
   const attention = snapshot.attention
@@ -409,14 +569,33 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
 
   switch (task.state as TaskState) {
     case 'needs_input': {
-      const bound = liveAttentionFor(snapshot, 'needs_input')
+      const takeover = liveAttentionFor(snapshot, 'review_takeover')
+      const bound = takeover || liveAttentionFor(snapshot, 'needs_input')
       const reason = bound ? null : attentionReason(snapshot)
+      const review = snapshot.attention?.review_takeover
+      const canReview =
+        takeover &&
+        snapshot.reviewAdmin &&
+        review &&
+        Number.isSafeInteger(review.pr_number) &&
+        review.pr_number > 0 &&
+        review.candidate_sha &&
+        review.base_sha &&
+        review.base_branch &&
+        review.issue_digest &&
+        task.pr_number === review.pr_number &&
+        task.revision === snapshot.attention?.revision &&
+        task.reviewed_base_sha === review.base_sha &&
+        !task.reviewed_sha &&
+        !task.pending_effect &&
+        noActiveRuns &&
+        (!task.effective_base_branch || task.effective_base_branch === review.base_branch)
       return [
         {
           id: 'reply',
           endpoint: 'reply',
           label: 'Send reply',
-          hint: 'Answers the open request and resumes the task.',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
           binding: true,
           enabled: reason === null,
@@ -432,6 +611,20 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           enabled: reason === null,
           disabledReason: reason,
         },
+        ...(canReview
+          ? [
+              {
+                id: 'review_takeover' as const,
+                endpoint: 'review_takeover' as const,
+                label: '提交独立审查结论',
+                hint: '',
+                requiresText: true,
+                binding: true,
+                enabled: true,
+                disabledReason: null,
+              },
+            ]
+          : []),
       ]
     }
     case 'ready_to_merge': {
@@ -443,8 +636,8 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
         {
           id: 'reply',
           endpoint: 'reply',
-          label: 'Request rework',
-          hint: 'Sends the task back to the Lead for rework with your note.',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
           binding: true,
           enabled: reason === null,
@@ -476,12 +669,12 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
     case 'reviewing': {
       const plan: PlannedAction[] = [
         {
-          id: 'steer',
-          endpoint: 'steer',
-          label: 'Send steering',
-          hint: 'Delivers new guidance to the running task.',
+          id: 'reply',
+          endpoint: 'reply',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
           requiresText: true,
-          binding: false,
+          binding: liveAttentionFor(snapshot, 'needs_input') || liveAttentionFor(snapshot, 'ready_to_merge'),
           enabled: true,
           disabledReason: null,
         },
@@ -506,7 +699,7 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
     case 'queued':
     case 'waiting_deps': {
       const cancelReason = effect.kind === '' ? null : PENDING
-      return [
+      const plan: PlannedAction[] = [
         {
           id: 'cancel',
           endpoint: 'cancel',
@@ -518,6 +711,25 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           disabledReason: cancelReason,
         },
       ]
+      if (
+        task.state === 'queued' &&
+        snapshot.leadConversation &&
+        (liveAttentionFor(snapshot, 'needs_input') ||
+          liveAttentionFor(snapshot, 'review_takeover') ||
+          liveAttentionFor(snapshot, 'ready_to_merge'))
+      ) {
+        plan.unshift({
+          id: 'reply',
+          endpoint: 'reply',
+          label: 'Send reply',
+          hint: 'Send a message to the Lead about this task.',
+          requiresText: true,
+          binding: true,
+          enabled: true,
+          disabledReason: null,
+        })
+      }
+      return plan
     }
     case 'reconcile': {
       const bound = liveAttentionFor(snapshot, 'reconcile_required')
@@ -569,6 +781,33 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
   }
 }
 
+export function httpsReviewLink(value: string | undefined): string | undefined {
+  if (!value) return undefined
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href
+  } catch {
+    return undefined
+  }
+}
+
+export interface ReviewDraft {
+  verdict: ReviewVerdict
+  summary: string
+  links: Record<string, string>
+  commands?: Record<string, string>
+}
+
+const initialReviewDraft: ReviewDraft = { verdict: 'insufficient_evidence', summary: '', links: {} }
+
+export function readReviewDraft(raw: string): ReviewDraft {
+  try {
+    return raw ? (JSON.parse(raw) as ReviewDraft) : initialReviewDraft
+  } catch {
+    return initialReviewDraft
+  }
+}
+
 /**
  * Client-side text validation mirroring the daemon's Interpret/trim rules so
  * invalid submissions never reach the wire.
@@ -578,6 +817,38 @@ export function validateActionText(
   raw: string,
 ): { ok: true; value: string } | { ok: false; reason: string } {
   const value = raw.trim()
+  if (plan.id === 'review_takeover') {
+    const { verdict, summary, links, commands } = readReviewDraft(value)
+    if (!['pass', 'changes_requested', 'insufficient_evidence'].includes(verdict)) {
+      return { ok: false, reason: '请选择审查结论' }
+    }
+    if (new TextEncoder().encode(summary).length > 2048) {
+      return { ok: false, reason: '结论说明不能超过 2048 字节' }
+    }
+    if (
+      Object.values(commands ?? {}).some(
+        (command) => /[\r\n\0]/.test(command) || new TextEncoder().encode(command).length > 2048,
+      )
+    ) {
+      return { ok: false, reason: '实际执行的命令必须为单行且不能超过 2048 字节' }
+    }
+    const urls = Object.values(links)
+      .map((link) => link.trim())
+      .filter(Boolean)
+    if (
+      urls.length > 32 ||
+      urls.some(
+        (url) =>
+          !/^https:\/\/[^/?#@\\]+(?:[/?#]|$)/i.test(url) ||
+          !httpsReviewLink(url) ||
+          /[\r\n\0]/.test(url) ||
+          new TextEncoder().encode(url).length > 2048,
+      )
+    ) {
+      return { ok: false, reason: '请提供有效的 HTTPS 证据链接（最多 32 条）' }
+    }
+    return { ok: true, value }
+  }
   if (plan.requiresText) {
     return value !== '' ? { ok: true, value } : { ok: false, reason: 'Enter a non-empty message' }
   }
@@ -608,6 +879,22 @@ export function buildActionRequest(
     // Reply carries text first; steer sends the task revision as a hint.
     body = { ...body, ...(plan.id === 'reply' ? { text } : { text, revision: snapshot.task.revision }) }
   }
+  const review = snapshot.attention?.review_takeover
+  if (plan.id === 'review_takeover' && review) {
+    const { verdict, summary, links, commands } = readReviewDraft(text)
+    const { pr_number, candidate_sha, base_sha, base_branch, issue_digest } = review
+    const manual_evidence = (review.requirements ?? []).flatMap((requirement, index) => {
+      const { kind, name, command_from_evidence } = requirement
+      const command = command_from_evidence ? commands?.[index] : requirement.command
+      const evidence_url = links[index]?.trim()
+      return kind === 'manual' && command?.trim() && evidence_url
+        ? [{ name, candidate_sha, command, result: 'pass', evidence_url }]
+        : []
+    })
+    body = { ...body, pr_number, candidate_sha, base_sha, base_branch, issue_digest, verdict }
+    if (summary.trim()) body.summary = summary.trim()
+    if (manual_evidence.length) body.manual_evidence = manual_evidence
+  }
   return { endpoint: plan.endpoint, body: JSON.stringify(body) }
 }
 
@@ -627,6 +914,8 @@ export function matchTaskEvent(message: { event: string; data: string }, taskId:
   // never reach the JSON decoder, let alone trigger refreshes.
   switch (message.event) {
     case 'task.updated':
+    case 'task.lead_reply':
+    case 'task.lead_action':
     case 'attention.changed':
     case 'run.started':
     case 'run.resumed':
@@ -651,6 +940,8 @@ export function matchTaskEvent(message: { event: string; data: string }, taskId:
       // Actor mailbox deliveries can commit with task.updated as the only
       // frame, so actor states/summaries ride along with the task snapshot.
       return 'detail+actors'
+    case 'task.lead_reply':
+    case 'task.lead_action':
     case 'attention.changed':
       return 'detail'
     case 'run.started':

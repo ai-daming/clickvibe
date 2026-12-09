@@ -27,6 +27,8 @@ type actionPlan struct {
 	// re-queued task as continued work vs rework deterministically, including
 	// on replay. Empty for every other kind.
 	ReplyKind string `json:"reply_kind,omitempty"`
+	// AttentionKind preserves the reply phase if recovery runs after the task changes.
+	AttentionKind string `json:"attention_kind,omitempty"`
 }
 
 // actionJournalVersion is the encoded version of the pre-POST attempt journal.
@@ -34,15 +36,16 @@ const actionJournalVersion = "1"
 
 // Reply kinds for actReply plans.
 const (
-	replyAnswer = "answer"
-	replyRework = "rework"
+	replyAnswer     = "answer"
+	replyRework     = "rework"
+	replyDiscussion = "discussion"
 )
 
 // planAction loads the saved plan for this message or builds and saves a new
 // one. SaveAction is first-write-wins, so concurrent deliveries converge on
 // one plan.
 func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Binding,
-	action string, cmd daemonclient.Command, replyKind string) (*actionPlan, error) {
+	action string, cmd daemonclient.Command, replyKind, attentionKind string) (*actionPlan, error) {
 	key := store.ActionKey(msg.Bot, msg.MessageID)
 	raw, err := s.Store.LoadAction(ctx, key)
 	if err == nil {
@@ -64,6 +67,7 @@ func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Bi
 		Command:         cmd,
 		SourceMessageID: msg.MessageID,
 		ReplyKind:       replyKind,
+		AttentionKind:   attentionKind,
 	}
 	encoded, err := json.Marshal(plan)
 	if err != nil {

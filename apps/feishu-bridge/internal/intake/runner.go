@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -64,6 +65,8 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 
 	t := time.NewTicker(poll)
 	defer t.Stop()
+	var listFailures int
+	var nextList time.Time
 	for {
 		select {
 		case <-drain.Done():
@@ -75,10 +78,22 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 		if err := drain.Err(); err != nil {
 			return err
 		}
+		if time.Now().Before(nextList) {
+			continue
+		}
 		pending, err := s.be.ListPendingIntakes(drain)
 		if err != nil {
-			continue // transient store failure: quiet retry next tick
+			if drain.Err() != nil {
+				return drain.Err()
+			}
+			logIntakeStoreFailure("", "intake:list", err)
+			listFailures++
+			nextList = time.Now().Add(intakeBackoff(listFailures))
+			continue
 		}
+		listFailures = 0
+		listedCount := len(pending)
+		pending = s.appendIntakeCleanup(pending)
 		for i := range pending {
 			// Stop admitting mid-batch: a cancellation racing the loop must
 			// not launch more attempts.
@@ -86,7 +101,8 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 				return err
 			}
 			in := pending[i]
-			if in.State != StateCollecting {
+			cleanupOnly := i >= listedCount
+			if !cleanupOnly && in.State != StateCollecting {
 				// A live promoting row belongs to an in-flight attempt in
 				// this or another process; the app's startup recovery owns
 				// stale ones. Never auto-mark from the ticker.
@@ -109,7 +125,7 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 			// Launch without blocking the ticker: the semaphore is acquired
 			// inside the goroutine to keep processing parallelism bounded.
 			wg.Add(1)
-			go func(in store.Intake) {
+			go func(in store.Intake, cleanupOnly bool) {
 				defer wg.Done()
 				// Release the inflight marker on every exit path, including
 				// the drain-aware semaphore loss below.
@@ -132,74 +148,212 @@ func (s *Service) RunDrain(drain, op context.Context) error {
 				if err := drain.Err(); err != nil {
 					return
 				}
-				s.processIntake(op, in)
-			}(in)
+				s.processScheduledIntake(op, in.ID, cleanupOnly)
+			}(in, cleanupOnly)
 		}
 	}
 }
 
+// Leaving the pending list can mean a transition out of collecting or
+// simply that the last message was handled. Give outstanding card cleanup
+// a local-only pass in either case.
+func (s *Service) appendIntakeCleanup(pending []store.Intake) []store.Intake {
+	listed := make(map[string]bool, len(pending))
+	for _, in := range pending {
+		listed[in.ID] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, cards := range s.cardCleanup {
+		if listed[id] || s.inflight[id] {
+			continue
+		}
+		if cards.sweptAll && cards.final == nil {
+			delete(s.cardCleanup, id)
+		} else {
+			pending = append(pending, store.Intake{ID: id})
+		}
+	}
+	for id := range s.failureCount {
+		if !listed[id] && !s.inflight[id] && s.cardCleanup[id] == nil {
+			delete(s.failureCount, id)
+			delete(s.failureBackoff, id)
+		}
+	}
+	return pending
+}
+
 // deferFailure records a bounded backoff after an agent/store failure so
-// polling does not chatter. A failure that already backed off escalates to
-// the max window.
+// polling slows as consecutive failures accumulate, even after each deadline expires.
 func (s *Service) deferFailure(intakeID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur := s.failureBackoff[intakeID]
+	s.failureCount[intakeID]++
+	s.failureBackoff[intakeID] = time.Now().Add(intakeBackoff(s.failureCount[intakeID]))
+}
+
+func intakeBackoff(failures int) time.Duration {
 	next := backoffStep
-	if !cur.IsZero() && time.Now().Before(cur) {
-		next = backoffMax
+	for failure := 1; failure < failures && next < backoffMax; failure++ {
+		next = min(next*2, backoffMax)
 	}
-	s.failureBackoff[intakeID] = time.Now().Add(next)
+	return next
 }
 
 func (s *Service) clearFailure(intakeID string) {
 	s.mu.Lock()
 	delete(s.failureBackoff, intakeID)
+	delete(s.failureCount, intakeID)
 	s.mu.Unlock()
 }
 
 const (
-	backoffStep = 5 * time.Second
-	backoffMax  = 60 * time.Second
+	backoffStep             = 5 * time.Second
+	backoffMax              = 60 * time.Second
+	intakeIdleSweepInterval = 30 * time.Second
+	cardEnded               = "本轮分析已结束。"
+	cardStopped             = "本轮分析已中断。"
+	cardNewTurn             = "本轮分析已结束，点点会按最新消息继续处理。"
 )
+
+type intakeCardCleanup struct {
+	through       string
+	sweptAll      bool
+	nextIdleSweep time.Time
+	final         *intakeFinalCleanup
+}
+
+type intakeFinalCleanup struct {
+	through string
+	text    string
+	retry   bool
+	round   int // zero for replay before round selection
+}
+
+func logIntakeStoreFailure(id, phase string, err error) {
+	slog.Warn("intake store operation failed", "intake", id,
+		"phase", phase, "cause", store.RootReactionPersistenceCause(err))
+}
+
+func (s *Service) intakeStoreFailure(id, phase string, err error) {
+	logIntakeStoreFailure(id, phase, err)
+	s.deferFailure(id)
+}
+
+func (s *Service) forgetIntakeCleanup(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.cardCleanup, id)
+	delete(s.failureCount, id)
+	delete(s.failureBackoff, id)
+}
 
 // processIntake handles one debounced batch for a single intake. It is
 // never invoked concurrently for the same intake ID.
 func (s *Service) processIntake(ctx context.Context, in store.Intake) {
-	// Recheck batch state on fetch: the intake may have changed while queued.
-	fresh, err := s.be.IntakeByID(ctx, in.ID)
-	if err != nil || fresh == nil {
+	s.processScheduledIntake(ctx, in.ID, false)
+}
+
+func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanupOnly bool) {
+	if ctx.Err() != nil {
 		return
 	}
+	// Recheck batch state on fetch: the intake may have changed while queued.
+	fresh, err := s.be.IntakeByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && fresh == nil) {
+		s.forgetIntakeCleanup(id)
+		return
+	}
+	if err != nil {
+		s.intakeStoreFailure(id, "intake:read", err)
+		return
+	}
+	if fresh.State == StatePromoting {
+		return
+	}
+	s.mu.Lock()
+	cards := s.cardCleanup[id]
+	if cards == nil {
+		cards = &intakeCardCleanup{}
+		s.cardCleanup[id] = cards
+	}
+	s.mu.Unlock()
+
 	if fresh.State != StateCollecting {
-		if fresh.State != StatePromoting {
-			s.closeIntakeCards(ctx, fresh.ID, "", "本轮分析已结束。")
+		text := cardEnded
+		if cards.final != nil {
+			text = cards.final.text
+		}
+		if (cards.sweptAll && cards.final == nil) || s.closeIntakeCards(ctx, id, "", text) {
+			s.forgetIntakeCleanup(id)
 		}
 		return
 	}
-	in = *fresh
+	in := *fresh
+	if cards.final != nil && !s.finishIntakeCleanup(ctx, in.ID, cards) {
+		return
+	}
 
 	rows, err := s.be.Messages(ctx, in.ID)
 	if err != nil {
+		s.intakeStoreFailure(in.ID, "intake:messages", err)
 		return
 	}
 	batch := unhandledUserRows(rows)
 	if len(batch) == 0 {
-		s.closeIntakeCards(ctx, in.ID, "", "本轮分析已结束。")
+		if !cards.sweptAll && !s.closeIntakeCards(ctx, in.ID, "", cardEnded) {
+			return
+		}
+		cards.through, cards.sweptAll = "", true
+		s.clearFailure(in.ID)
+		return
+	}
+	// Even after a full sweep, a nonempty batch can have a final whose
+	// delivery still blocks recovery. Keep the sweep on exit eligible.
+	cards.sweptAll = false
+	if cleanupOnly {
+		// A user message arrived after the list read. Leave admission to
+		// the next poll with that message present in the pending list.
 		return
 	}
 	last := batch[len(batch)-1]
-	s.closeIntakeCards(ctx, in.ID, last.MessageID, "本轮分析已结束，点点会按最新消息继续处理。")
+	if cards.through != last.MessageID {
+		if !s.closeIntakeCards(ctx, in.ID, last.MessageID, cardNewTurn) {
+			return
+		}
+		cards.through = last.MessageID
+		cards.nextIdleSweep = time.Time{}
+	}
+	pendingPreflight := latestPreflightNotice(rows) >= 0
+	s.mu.Lock()
+	failuresBeforeBatch := s.failureCount[in.ID]
+	s.mu.Unlock()
+	round := 0
+	// Replay can change local delivery state before debounce. Actual work
+	// can also reopen a card for the same message, so it needs a fresh
+	// final sweep even when the initial supersession sweep was cached.
+	finalCleanupNeeded := false
 	defer func() {
+		if !finalCleanupNeeded {
+			return
+		}
 		settleCtx, cancel := settleContext(ctx)
 		defer cancel()
-		text := "本轮分析已结束。"
-		if ctx.Err() != nil {
-			text = "本轮分析已中断。"
+		final := &intakeFinalCleanup{
+			through: last.MessageID, text: cardEnded, round: round,
 		}
-		s.closeIntakeCards(settleCtx, in.ID, "", text)
+		if ctx.Err() != nil {
+			final.text = cardStopped
+		} else if !pendingPreflight {
+			s.mu.Lock()
+			final.retry = s.failureCount[in.ID] > failuresBeforeBatch
+			s.mu.Unlock()
+		}
+		cards.final = final
+		s.finishIntakeCleanup(settleCtx, in.ID, cards)
 	}()
 	if s.replaySummaryFailure(ctx, &in, rows, batch) {
+		finalCleanupNeeded = true
 		return
 	}
 	all := slices.DeleteFunc(rows, func(row store.Message) bool {
@@ -217,39 +371,55 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// and its receipt never synthesized or trusted. The payload itself is
 	// checked on the barrier's own reads below.
 	if markerIdx >= 0 && !feishu.FitsPlainOutgoingBudget(all[markerIdx].Text) {
+		finalCleanupNeeded = true
 		s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
 		return
 	}
 	if through, ok := unhandledPreflightBatch(all, markerIdx); ok {
+		finalCleanupNeeded = true
 		s.enqueuePreflightNotice(ctx, &in, all[markerIdx].Text, through)
 		return
 	}
 	if s.replayScopeReply(ctx, &in, all, batch) {
+		finalCleanupNeeded = true
 		return
 	}
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
+		s.sweepIdleIntakeCards(ctx, in.ID, cards)
 		return
 	}
 
 	if markerIdx < 0 {
-		// A durable rejection of this exact batch waits for new input. A
-		// later user turn changes the key, while restarts keep the history.
-		_, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, last.MessageID))
-		if err == nil {
+		round, err = s.intakeAnalysisRound(ctx, in, last.MessageID)
+		if err != nil {
+			s.intakeStoreFailure(in.ID, "intake:analysis", err)
 			return
 		}
-		if !errors.Is(err, store.ErrNotFound) {
-			slog.Warn("could not read intake analysis outcome", "intake", in.ID, "phase", "intake:analysis",
-				"error", ghDiagnostic(err.Error()))
-			s.deferFailure(in.ID)
+		if round == 0 {
+			if s.sweepIdleIntakeCards(ctx, in.ID, cards) {
+				s.clearFailure(in.ID)
+			}
 			return
 		}
 	}
 
 	atts, err := s.be.Attachments(ctx, in.ID)
 	if err != nil {
+		s.intakeStoreFailure(in.ID, "intake:attachments", err)
+		if !time.Now().Before(cards.nextIdleSweep) {
+			// The round is known, so an attachment read outage need not
+			// strand its abandoned anchor. Settle cleanup on the next
+			// admission, after the store backoff.
+			text := cardEnded
+			if ctx.Err() != nil {
+				text = cardStopped
+			}
+			cards.final = &intakeFinalCleanup{text: text}
+		}
 		return
 	}
+	round = max(round, 1)
+	finalCleanupNeeded = true
 	// Full ordered history including prior user turns and assistant replies
 	// so multi-turn pre-research sees the whole conversation; each turn
 	// carries its role and handled flag. The latest persisted preflight
@@ -263,7 +433,6 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// annotated. Internal delivery receipts are bookkeeping only and are
 	// filtered out of the model's turns entirely.
 	turns := make([]Turn, 0, len(all))
-	pendingPreflight := markerIdx >= 0
 	delivered := -1
 	noticeState := preflightNoticeUnproven
 	feedbackRecoveryKey := ""
@@ -323,15 +492,13 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		turns = append(turns, turn)
 	}
 
-	routeDefault := s.baseBranchFor(in)
-	override, malformedTarget := activeTargetBranch(all, in.RequesterOpenID, routeDefault)
+	target, malformedTarget := activeTargetBranch(all, in.RequesterOpenID)
 	var pendingQ string
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
 	req := Request{
 		Repo:             in.Repo,
-		BaseBranch:       routeDefault,
 		Turns:            turns,
 		PendingQuestion:  pendingQ,
 		GHConfigDir:      s.ghConfigDirFor(in),
@@ -345,24 +512,55 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	switch {
 	case veto:
 		req.checkRepo = false
-	case cancelRequested && (override != "" || malformedTarget):
+	case cancelRequested:
 		req.checkRepo = false
 	case malformedTarget:
 		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（需要一个有效的短分支名）。"+targetBranchCorrection, last.MessageID)
 		return
 	default:
-		if override != "" {
-			req.BaseBranch = override
-			req.explicitBranch = true
-			req.checkRepo = true
+		// A selected target can change which scope the requester must confirm,
+		// so resolve the default before authorizing a summary for that target.
+		if target == "" {
+			req.authority = s.authorizeSummary(ctx, in, req, all, batch)
 		}
-		req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+		if req.checkRepo || target != "" || req.authority.messageID != "" {
+			branch, err := s.resolveDefaultBranch(ctx, in.Repo)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.noticeAndAdvance(ctx, &in, "读取仓库默认分支失败（"+ghDiagnostic(err.Error())+
+						"）。请联系管理员检查 Daemon 仓库配置，恢复后在当前话题继续提交需求。", last.MessageID)
+				}
+				return
+			}
+			req.BaseBranch = branch
+			if target != "" {
+				if target != branch {
+					req.BaseBranch = target
+					req.explicitBranch = true
+					req.checkRepo = true
+				}
+				req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+			}
+		}
 	}
 	if req.authority.messageID != "" {
 		req.phase = phaseSummary
 		req.checkRepo = true
 	}
-	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
+	// Infrastructure failures can leave ordinary summary authorization
+	// pending for an exact requester repeat.
+	if _, codex := s.opts.Agent.(*CodexAgent); codex && req.phase == phaseSummary {
+		phase, err := s.summaryFailureCardPhase(ctx, in, last.MessageID)
+		if err != nil {
+			s.deferFailure(in.ID)
+			return
+		}
+		if phase == summarySnapshotRetryPhase || phase == summaryProviderAuthRetryPhase ||
+			phase == summaryProviderServerRetryPhase {
+			return
+		}
+	}
+	res, aerr, retryTimeline := s.intakeWithProgress(ctx, &in, last.MessageID, req, round)
 	if ctx.Err() != nil {
 		return
 	}
@@ -372,14 +570,17 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			cause := ghDiagnostic(aerr.Error())
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", "需求澄清", "error", cause)
 			reply = "需求澄清：本轮分析未完成（" + cause + "）。" + reply
+			if errors.Is(aerr, errCodexProviderAuth) {
+				reply += codexProviderAuthGuidance
+			}
 		}
-		s.noticeAndAdvance(ctx, &in, reply, last.MessageID)
+		s.noticeAndAdvance(ctx, &in, reply, last.MessageID, retryTimeline...)
 		return
 	}
 	var branchErr *branchPreparationError
 	if errors.As(aerr, &branchErr) {
 		cause := ghDiagnostic(branchErr.Error())
-		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（"+cause+"）。"+targetBranchCorrection, last.MessageID)
+		s.noticeAndAdvance(ctx, &in, "建单目标分支校验失败（"+cause+"）。"+targetBranchCorrection, last.MessageID, retryTimeline...)
 		return
 	}
 	summaryTimeout := req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "" &&
@@ -398,13 +599,60 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
 		}
+		if providerCause, guidance, retryPhase := codexProviderRecovery(aerr); providerCause != "" {
+			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, providerCause, guidance)
+			switch {
+			case pendingPreflight && noticeState != preflightNoticeProven:
+				s.noticeAndAdvance(ctx, &in, failure+"请先等待预检结果通知送达。", last.MessageID)
+			case req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "":
+				guide := "恢复后，请需求提出人原样重发刚才的建单指令。"
+				if scopeConfirmation(last.Text) {
+					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
+				}
+				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, retryPhase, round, retryTimeline)
+			case req.phase == phaseSummary:
+				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+summaryScopeRecovery(pendingPreflight))
+			case pendingPreflight:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请需求提出人说明预检尚未覆盖的具体差异，或明确确认关闭。", last.MessageID)
+			default:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请重新发送需求。", last.MessageID)
+			}
+			return
+		}
 		if summaryTimeout {
 			guide := "请需求提出人原样重发刚才的建单指令。"
 			if scopeConfirmation(last.Text) {
 				guide = "请需求提出人原样重发刚才的确认消息。"
 			}
-			s.recordAnalysisFailure(ctx, &in, last.MessageID,
-				fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase)
+			s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
+				fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase, round, retryTimeline)
+			return
+		}
+		var snapshotErr *codexSnapshotFailure
+		if errors.As(aerr, &snapshotErr) {
+			guide := "请管理员检查仓库快照读取环境。"
+			if snapshotErr.proxyAuth {
+				guide = "请管理员检查代理认证。"
+			}
+			failure := fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide)
+			switch {
+			case pendingPreflight && noticeState != preflightNoticeProven:
+				s.noticeAndAdvance(ctx, &in, failure+"请先等待预检结果通知送达。", last.MessageID)
+			case req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "":
+				guide := "恢复后，请需求提出人原样重发刚才的建单指令。"
+				if scopeConfirmation(last.Text) {
+					guide = "恢复后，请需求提出人原样重发刚才的确认消息。"
+				}
+				s.recordAnalysisRoundFailure(ctx, &in, last.MessageID, failure+guide, summarySnapshotRetryPhase, round, retryTimeline)
+			case req.phase == phaseSummary:
+				guide := "恢复后，请重新核对建单范围，再由需求提出人确认。"
+				if pendingPreflight {
+					guide = "恢复后，请说明预检尚未覆盖的具体差异，重新核对范围并确认。"
+				}
+				s.recordSummaryFailure(ctx, &in, last.MessageID, failure+guide)
+			default:
+				s.noticeAndAdvance(ctx, &in, failure+"恢复后，请重新发送需求。", last.MessageID)
+			}
 			return
 		}
 		if req.phase == phaseSummary && ctx.Err() == nil &&
@@ -417,8 +665,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			return
 		}
 		if !pendingPreflight {
-			s.analysisFailure(ctx, &in, last.MessageID,
-				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause))
+			s.recordAnalysisRoundFailure(ctx, &in, last.MessageID,
+				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause), "", round, retryTimeline)
 			return
 		}
 		s.analysisFailureForNotice(ctx, &in, last.MessageID,
@@ -430,11 +678,15 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		res = Result{Intent: IntentUnclear, Reply: "请需求提出人明确确认是否取消这条需求。"}
 	}
 
+	var override string
+	if req.explicitBranch {
+		override = req.BaseBranch
+	}
 	through := last.MessageID
 	switch res.Intent {
 	case IntentHold:
 		// Respect the wait and fold any progress already shown.
-		s.finishIntakeCard(ctx, &in, through, "hold", "已暂停这轮讨论。")
+		s.finishIntakeCard(ctx, &in, through, "hold", "已暂停这轮讨论。", retryTimeline...)
 		s.recordAssistantAndAdvance(ctx, &in, "", through)
 	case IntentCancel:
 		if err := s.be.TransitionIntake(ctx, in.ID, StateCollecting, StateCancelled); err != nil {
@@ -444,13 +696,13 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.deferFailure(in.ID)
 			return
 		}
-		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through)
+		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through, retryTimeline...)
 	case IntentComplete:
 		if len(buildIssueBody(&in, res.Draft, override)) > maxIssueBodyBytes {
-			s.noticeAndAdvance(ctx, &in, "建单摘要未完成（Issue 草稿超过正文长度上限）。请精简背景或附件转述，再核对新的建单范围。", through)
+			s.noticeAndAdvance(ctx, &in, "建单摘要未完成（Issue 草稿超过正文长度上限）。请精简背景或附件转述，再核对新的建单范围。", through, retryTimeline...)
 			return
 		}
-		s.handleComplete(ctx, &in, res, through, override)
+		s.handleComplete(ctx, &in, res, through, override, pendingPreflight)
 	case IntentAlreadySatisfied:
 		// Validated preflight hit: stop before dedupe/promotion, keep the
 		// intake collecting and hand the decision to the requester.
@@ -458,18 +710,18 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	default: // supplement / unclear
 		if res.Reply == "" {
 			// Fold any progress already shown for a silent result.
-			s.finishIntakeCard(ctx, &in, through, "silent", "")
+			s.finishIntakeCard(ctx, &in, through, "silent", "", retryTimeline...)
 			s.recordAssistantAndAdvance(ctx, &in, "", through)
 			return
 		}
 		if req.phase == phaseSummary {
-			s.noticeAndAdvance(ctx, &in, "建单摘要需要补充信息，请回答："+ghDiagnostic(res.Reply), through)
+			s.noticeAndAdvance(ctx, &in, "建单摘要需要补充信息，请回答："+ghDiagnostic(res.Reply), through, retryTimeline...)
 			return
 		}
 		if res.ScopeRestatement != "" {
 			if in.DuplicateIssueKey != "" {
 				if err := s.be.SetDuplicate(ctx, in.ID, ""); err != nil {
-					s.finishIntakeCard(ctx, &in, through, "duplicate-reset", "需求澄清未完成（"+ghDiagnostic(err.Error())+"），点点会重试。")
+					s.finishIntakeCard(ctx, &in, through, "duplicate-reset", "需求澄清未完成（"+ghDiagnostic(err.Error())+"），点点会重试。", retryTimeline...)
 					s.deferFailure(in.ID)
 					return
 				}
@@ -477,13 +729,87 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.recordScopeReply(ctx, &in, targetBranchScopePrefix(override)+scopeReplyText(res), through, scopeIntent)
 			return
 		}
-		s.noticeAndAdvance(ctx, &in, res.Reply, through)
+		s.noticeAndAdvance(ctx, &in, res.Reply, through, retryTimeline...)
 	}
+}
+
+// A final can park or fall back after the first sweep. Bound the idle
+// sweep rate independently of round reads, which can discover a usable
+// receipt on any poll. The store checks final and PATCH evidence atomically
+// when deciding whether to stage recovery.
+func (s *Service) sweepIdleIntakeCards(ctx context.Context, id string, cards *intakeCardCleanup) bool {
+	if time.Now().Before(cards.nextIdleSweep) {
+		return true
+	}
+	text := cardEnded
+	if ctx.Err() != nil {
+		text = cardStopped
+	}
+	settleCtx, cancel := settleContext(ctx)
+	defer cancel()
+	if !s.closeIntakeCards(settleCtx, id, "", text) {
+		return false
+	}
+	cards.nextIdleSweep = time.Now().Add(intakeIdleSweepInterval)
+	return true
+}
+
+func (s *Service) finishIntakeCleanup(ctx context.Context, id string, cards *intakeCardCleanup) bool {
+	final := cards.final
+	keepThrough := ""
+	if final.retry {
+		keep, err := s.keepRetryBatch(ctx, id, *final)
+		if err != nil {
+			s.intakeStoreFailure(id, "intake:close:verify", err)
+			return false
+		}
+		if keep {
+			keepThrough = final.through
+		}
+	}
+	if !s.closeIntakeCards(ctx, id, keepThrough, final.text) {
+		return false
+	}
+	cards.final = nil
+	cards.sweptAll = keepThrough == ""
+	if cards.sweptAll {
+		cards.nextIdleSweep = time.Now().Add(intakeIdleSweepInterval)
+	}
+	return true
+}
+
+// A retryable exit can leave the current card open for another attempt.
+// Local replay helpers can back off before round selection, so consult
+// the same receipt gate then.
+func (s *Service) keepRetryBatch(ctx context.Context, id string, final intakeFinalCleanup) (bool, error) {
+	if final.round == 1 {
+		return false, nil
+	}
+	current, err := s.be.IntakeByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || current == nil || current.State != StateCollecting {
+		return false, err
+	}
+	rows, err := s.be.Messages(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	batch := unhandledUserRows(rows)
+	if len(batch) == 0 || batch[len(batch)-1].MessageID != final.through || latestPreflightNotice(rows) >= 0 {
+		return false, nil
+	}
+	if final.round > 1 {
+		return true, nil
+	}
+	round, err := s.intakeAnalysisRound(ctx, *current, final.through)
+	return round > 1, err
 }
 
 // Publish snapshots in one topic card, retaining short-lived tool events
 // between updates. The first tool activity can surface before the heartbeat.
-func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, through string, req Request) (Result, error) {
+func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, through string, req Request, round int) (Result, error, []string) {
 	const firstUpdate = 20 * time.Second
 	const heartbeat = 2 * time.Minute
 	const cadence = 2 * time.Second
@@ -523,53 +849,66 @@ func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, thro
 	anchor := intakeCardKey(in.ID, through)
 	var lastSent time.Time
 	update := 0
-	publish := func(finalSnapshot bool) {
+	withTiming := func(lines []string, now time.Time) []string {
+		if round > 1 {
+			lines = append(lines, fmt.Sprintf("第 %d 轮分析", round))
+		}
+		return append(lines, fmt.Sprintf("已用时 %d 秒", int(now.Sub(started).Seconds())))
+	}
+	publish := func(finalSnapshot bool) []string {
 		now := time.Now()
 		mu.Lock()
 		latest := version
 		first := lastSent.IsZero()
 		skip := (first && (finalSnapshot || (!hasWork && now.Sub(started) < firstUpdate))) ||
 			(!first && latest == lastVersion && (finalSnapshot || now.Sub(lastSent) < heartbeat))
-		if skip {
-			mu.Unlock()
-			return
-		}
 		lines := append([]string(nil), timeline...)
 		mu.Unlock()
-		lines = append(lines, fmt.Sprintf("已用时 %d 秒", int(now.Sub(started).Seconds())))
+		lines = withTiming(lines, now)
+		if skip {
+			return lines
+		}
 		key := anchor
-		if !first {
+		if round > 1 {
+			key = fmt.Sprintf("%s/update/attempt/%d/%d", anchor, round, update)
+		} else if !first {
 			key = fmt.Sprintf("%s/update/%d", anchor, update)
 		}
 		// The final progress snapshot stays open until the completion card.
 		if err := s.enqueueIntakeCard(ctx, in, key, "", store.IntakeCard{Anchor: anchor, Timeline: lines, Phase: "intake"}); err != nil {
 			if ctx.Err() == nil {
-				slog.Warn("could not enqueue intake progress", "intake", in.ID, "error", err)
+				slog.Warn("could not enqueue intake progress", "intake", in.ID, "phase", "intake:progress",
+					"error", ghDiagnostic(err.Error()))
 			}
-			return
+			return lines
 		}
 		update++
 		lastSent, lastVersion = now, latest
+		return lines
 	}
 	for {
 		select {
 		case finished := <-done:
-			publish(true)
-			return finished.result, finished.err
+			lines := publish(true)
+			if round == 1 {
+				lines = nil // Keep legacy first-round history hydration.
+			}
+			return finished.result, finished.err, lines
 		case <-ctx.Done():
 			<-done
-			return Result{}, ctx.Err()
+			return Result{}, ctx.Err(), nil
 		case <-ticker.C:
 			publish(false)
 		}
 	}
 }
 
-func (s *Service) closeIntakeCards(ctx context.Context, id, keepThrough, text string) {
-	if err := s.be.CloseIntakeCards(ctx, id, keepThrough, text); err != nil && ctx.Err() == nil {
-		slog.Warn("could not enqueue abandoned Intake card closure", "intake", id,
-			"phase", "intake:close", "cause", store.RootReactionPersistenceCause(err))
+func (s *Service) closeIntakeCards(ctx context.Context, id, keepThrough, text string) bool {
+	if err := s.be.CloseIntakeCards(ctx, id, keepThrough, text); err != nil {
+		s.intakeStoreFailure(id, "intake:close", err)
+		return false
 	}
+	return true
 }
 
 func intakeCardKey(intakeID, through string) string {
@@ -585,22 +924,37 @@ func (s *Service) enqueueIntakeCard(ctx context.Context, in *store.Intake, key, 
 	return err
 }
 
-func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, through, suffix, text string) {
+func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, through, suffix, text string, timeline ...string) {
 	anchor := intakeCardKey(in.ID, through)
 	if _, err := s.be.OutboxItem(ctx, anchor); err != nil {
 		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
-			slog.Warn("could not look up intake progress card", "intake", in.ID, "error", err)
+			slog.Warn("could not look up intake progress card", "intake", in.ID, "phase", "intake:finalize",
+				"cause", store.RootReactionPersistenceCause(err))
 		}
 		return
 	}
 	if err := s.enqueueIntakeCard(ctx, in, anchor+"/"+suffix, text, store.IntakeCard{
-		Anchor: anchor, Finished: true, CardOnly: true,
+		Anchor: anchor, Finished: true, CardOnly: true, Timeline: timeline,
 	}); err != nil && ctx.Err() == nil {
-		slog.Warn("could not finalize intake card", "intake", in.ID, "error", err)
+		slog.Warn("could not finalize intake card", "intake", in.ID, "phase", "intake:finalize",
+			"cause", store.RootReactionPersistenceCause(err))
 	}
 }
 
-func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string) {
+const codexProviderAuthGuidance = "请联系管理员检查 Codex 服务密钥。"
+
+func codexProviderRecovery(err error) (cause, guidance, retryPhase string) {
+	if errors.Is(err, errCodexProviderAuth) {
+		return codexProviderAuthCause, codexProviderAuthGuidance, summaryProviderAuthRetryPhase
+	}
+	var serverErr *codexProviderServerFailure
+	if errors.As(err, &serverErr) {
+		return serverErr.Error(), "", summaryProviderServerRetryPhase
+	}
+	return "", "", ""
+}
+
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through, override string, pendingPreflight bool) {
 	if in.DuplicateIssueKey == "" {
 		issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
 		if err != nil {
@@ -618,6 +972,12 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				Candidates: issues,
 			})
 			if derr != nil {
+				if cause, guidance, _ := codexProviderRecovery(derr); cause != "" {
+					slog.Warn("intake dedupe failed", "intake", in.ID, "phase", "相似 Issue 核对", "error", cause)
+					s.recordSummaryFailure(ctx, in, through, "相似 Issue 核对未完成（"+cause+"）。"+
+						guidance+summaryScopeRecovery(pendingPreflight))
+					return
+				}
 				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成（"+ghDiagnostic(derr.Error())+"），点点会重试。")
 				s.deferFailure(in.ID)
 				return
@@ -685,7 +1045,11 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 // actor moved the intake — both are safe no-ops for this attempt.
 func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through string) bool {
 	if err := s.be.ClaimPromotion(ctx, in.ID, through); err != nil {
-		if !errors.Is(err, store.ErrConflict) {
+		if errors.Is(err, store.ErrConflict) {
+			s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
+		} else {
+			slog.Warn("could not claim intake promotion", "intake", in.ID, "phase", "intake:claim",
+				"error", ghDiagnostic(err.Error()))
 			s.deferFailure(in.ID)
 		}
 		return false
@@ -751,7 +1115,6 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
-		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
 	attachments, manual, ok := s.settleAttachmentUploads(ctx, in, plan, through, len(base))
@@ -809,7 +1172,6 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
-		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
 	if !s.completePromotion(ctx, in, ref, through, []string{fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)}) {
@@ -905,10 +1267,14 @@ func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cau
 // noticeAndAdvance enqueues a reply notice, records the assistant history
 // row, and advances the handled watermark only when the notice is durably
 // enqueued.
-func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
+func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string, timeline ...string) bool {
 	if err := s.enqueueIntakeCard(ctx, in, "notice:intake:"+in.ID+":reply:"+through, text, store.IntakeCard{
-		Anchor: intakeCardKey(in.ID, through), Finished: true,
+		Anchor: intakeCardKey(in.ID, through), Finished: true, Timeline: timeline,
 	}); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("could not enqueue intake reply", "intake", in.ID, "phase", "intake:reply",
+				"error", ghDiagnostic(err.Error()))
+		}
 		s.deferFailure(in.ID)
 		return false
 	}
@@ -936,11 +1302,21 @@ func (s *Service) recordAssistantAndAdvance(ctx context.Context, in *store.Intak
 	return true
 }
 
-func (s *Service) baseBranchFor(in store.Intake) string {
-	if r, ok := s.routeFor(in.Bot, in.ChatID); ok && r.BaseBranch != "" {
-		return r.BaseBranch
+func (s *Service) resolveDefaultBranch(ctx context.Context, repo string) (string, error) {
+	if s.opts.DefaultBranch == nil {
+		return "", errors.New("Daemon 仓库配置读取未配置")
 	}
-	return "main"
+	branch, err := s.opts.DefaultBranch(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	if branch == "" {
+		return "", errors.New("Daemon 仓库配置缺少 base_branch")
+	}
+	if err := validateBranch(ctx, branch); err != nil {
+		return "", err
+	}
+	return branch, nil
 }
 
 func (s *Service) ghConfigDirFor(in store.Intake) string {
@@ -1363,16 +1739,98 @@ func intakeAnalysisFailureKey(id, through string) string {
 	return "notice:intake:" + id + ":analysis-retry:" + through
 }
 
+func intakeAnalysisRoundKey(id, through string, round int) string {
+	key := intakeAnalysisFailureKey(id, through)
+	if round > 1 {
+		key += fmt.Sprintf("/attempt/%d", round)
+	}
+	return key
+}
+
+// A same-batch retry is gated by the acknowledged failure on the original
+// Feishu card. Plain feedback, uncertain delivery and definitive outcomes
+// retain their existing wait-for-input behavior. A missing terminal key
+// reuses the unfinished round even after the process restarts.
+func (s *Service) intakeAnalysisRound(ctx context.Context, in store.Intake, through string) (int, error) {
+	round, _, err := s.intakeAnalysisOutcome(ctx, in, through, true)
+	return round, err
+}
+
+// Requester repeats can use a recorded terminal outcome even after its card
+// has closed. Running another round on the same batch requires an open card.
+func (s *Service) intakeAnalysisOutcome(ctx context.Context, in store.Intake, through string, requireOpen bool) (int, string, error) {
+	anchorKey := intakeCardKey(in.ID, through)
+	var anchor store.Outbox
+	for round := 1; ; round++ {
+		row, err := s.be.OutboxItem(ctx, intakeAnalysisRoundKey(in.ID, through, round))
+		if errors.Is(err, store.ErrNotFound) {
+			return round, "", nil
+		}
+		if err != nil {
+			return 0, "", err
+		}
+		var p store.OutboundPayload
+		if row.Bot != in.Bot || row.ChatID != in.ChatID ||
+			json.Unmarshal(row.Payload, &p) != nil || p.ReplyTo != in.RootMessageID ||
+			p.IntakeCard == nil || p.IntakeCard.Anchor != anchorKey || !p.IntakeCard.Finished {
+			return 0, "", nil
+		}
+		if p.IntakeCard.Phase != "" {
+			return 0, p.IntakeCard.Phase, nil
+		}
+		if row.Status != store.OutboxSent || row.MessageID == "" || p.IntakeCard.CardOnly ||
+			(p.ExecutionCardPatchMessageID != "" && p.ExecutionCardPatchMessageID != row.MessageID) {
+			return 0, "", nil
+		}
+		if round == 1 {
+			anchor, err = s.be.OutboxItem(ctx, anchorKey)
+			if errors.Is(err, store.ErrNotFound) {
+				return 0, "", nil
+			}
+			if err != nil {
+				return 0, "", err
+			}
+			var ap store.OutboundPayload
+			if anchor.Status != store.OutboxSent || anchor.Bot != in.Bot || anchor.ChatID != in.ChatID ||
+				anchor.RootMessageID != in.RootMessageID ||
+				json.Unmarshal(anchor.Payload, &ap) != nil || ap.ReplyTo != in.RootMessageID ||
+				ap.IntakeCard == nil || ap.IntakeCard.Anchor != anchorKey || ap.IntakeCard.Finished ||
+				ap.IntakeCard.WaitingForInput || ap.IntakeCreateSkipped {
+				return 0, "", nil
+			}
+			if requireOpen {
+				for _, suffix := range []string{"/recovery-close", "/superseded"} {
+					closure, err := s.be.OutboxItem(ctx, anchorKey+suffix)
+					if err != nil && !errors.Is(err, store.ErrNotFound) {
+						return 0, "", err
+					}
+					var cp store.OutboundPayload
+					if err == nil && closure.Bot == in.Bot && closure.ChatID == in.ChatID &&
+						json.Unmarshal(closure.Payload, &cp) == nil && cp.ReplyTo == in.RootMessageID &&
+						cp.IntakeCard != nil && cp.IntakeCard.Anchor == anchorKey &&
+						cp.IntakeCard.Finished && cp.IntakeCard.Phase == "intake:close" {
+						return 0, "", nil
+					}
+				}
+			}
+		}
+		if anchor.MessageID != row.MessageID {
+			return 0, "", nil
+		}
+	}
+}
+
 // analysisFailure keeps history and attachments and reports a bounded
 // diagnostic even when analysis failed before the progress card appeared.
 func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through, text string) {
-	s.recordAnalysisFailure(ctx, in, through, text, "")
+	s.recordAnalysisRoundFailure(ctx, in, through, text, "", 1, nil)
 }
 
-func (s *Service) recordAnalysisFailure(ctx context.Context, in *store.Intake, through, text, phase string) {
-	if err := s.enqueueIntakeCard(ctx, in, intakeAnalysisFailureKey(in.ID, through), text, store.IntakeCard{
-		Anchor: intakeCardKey(in.ID, through), Finished: true, Phase: phase,
-	}); err != nil && ctx.Err() == nil {
+func (s *Service) recordAnalysisRoundFailure(ctx context.Context, in *store.Intake, through, text, phase string, round int, timeline []string) {
+	err := s.enqueueIntakeCard(ctx, in, intakeAnalysisRoundKey(in.ID, through, round), text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true, Phase: phase, Timeline: timeline,
+	})
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "phase", "intake:analysis",
 			"error", ghDiagnostic(err.Error()))
 	}

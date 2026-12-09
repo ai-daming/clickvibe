@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 )
 
 type codexProtocol struct {
@@ -102,15 +103,26 @@ func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, erro
 	if endpoint := cfg.Env["CLICKVIBE_WORKER_ENDPOINT"]; endpoint != "" {
 		root := cfg.Env["CLICKVIBE_WORKER_ROOT"]
 		expected := (Workspace{Dir: cfg.WorkDir}).WorkerRoot()
-		if !filepath.IsAbs(root) || root != expected || filepath.Dir(endpoint) != root {
-			return nil, fmt.Errorf("cv-worker endpoint must be inside the task worker root")
+		writable := expected
+		// A detached Worker gets write access to the task recording mailbox
+		// directory alone.
+		if actor, _, signed := strings.Cut(cfg.Env["CLICKVIBE_WORKER_CONTEXT"], "."); signed && strings.HasPrefix(actor, "w-") {
+			name, ok := strings.CutSuffix(filepath.Base(cfg.WorkDir), "-sub-"+actor)
+			if !ok || name == "" {
+				return nil, errors.New("Worker verification IPC: checkout does not match the registered actor")
+			}
+			expected = (Workspace{Dir: filepath.Join(filepath.Dir(cfg.WorkDir), name)}).WorkerRoot()
+			writable = endpoint
 		}
-		if cli.StateDir != "" {
-			if err := checkCodexGitDirectory(expected); err != nil {
-				return nil, managedPathError(cli.Proxy, "validate task worker root", expected, err)
+		if !filepath.IsAbs(root) || root != expected || filepath.Dir(endpoint) != root {
+			return nil, errors.New("cv-worker endpoint must be inside the task worker root")
+		}
+		if cli.StateDir != "" || writable == endpoint {
+			if err := checkCodexGitDirectory(writable); err != nil {
+				return nil, managedPathError(cli.Proxy, "validate task worker IPC", writable, err)
 			}
 		}
-		roots = append(roots, expected)
+		roots = append(roots, writable)
 	}
 	if cfg.managed.goCache != "" {
 		roots = append(roots, cfg.managed.goCache, cfg.managed.tempDir)
@@ -425,6 +437,7 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 	}
 	traceType, action := "turn", frame.Method
 	var summary string
+	var turnFailure error
 	switch frame.Method {
 	case "item/started", "item/completed":
 		switch ev.Item.Type {
@@ -477,6 +490,8 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 			traceType, action = "transport_notice", codexReconnectAction(ev.Error)
 		} else {
 			turn.parse.lastError = terminalErrorMessage(ev.Error)
+			cause := turn.parse.executionError(github.RedactDiagnostic(turn.parse.lastError))
+			raw = codexFailureTrace(raw, turn.parse.lastError, cause)
 		}
 	case "warning":
 		if fallback := codexFallbackAction(ev.Message); fallback != "" {
@@ -484,6 +499,14 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		}
 	case "turn/completed":
 		traceType = "result"
+		if ev.Turn.Status != "completed" && ev.Turn.Status != "interrupted" {
+			detail := terminalErrorMessage(ev.Turn.Error)
+			if detail == "" {
+				detail = turn.parse.lastError
+			}
+			turnFailure = turn.parse.executionError(github.RedactDiagnostic(detail))
+			raw = codexFailureTrace(raw, detail, turnFailure)
+		}
 	}
 	d.activity(turn, traceType, action, raw, summary)
 	if frame.Method == "turn/completed" {
@@ -495,11 +518,17 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		case "interrupted":
 			d.finish(turn, true, nil)
 		default:
-			detail := terminalErrorMessage(ev.Turn.Error)
-			if detail == "" {
-				detail = turn.parse.lastError
-			}
-			d.finish(turn, false, turn.parse.executionError(detail))
+			d.finish(turn, false, turnFailure)
 		}
 	}
+}
+
+func codexFailureTrace(raw json.RawMessage, detail string, cause error) json.RawMessage {
+	if !agentErrorSecret.MatchString(detail) && github.RedactDiagnostic(detail) == detail &&
+		github.RedactDiagnostic(string(raw)) == string(raw) {
+		return raw
+	}
+	// The native error can contain credentials in nested provider details.
+	safe, _ := json.Marshal(map[string]string{"error": github.SummarizeDiagnostic(cause.Error())})
+	return safe
 }

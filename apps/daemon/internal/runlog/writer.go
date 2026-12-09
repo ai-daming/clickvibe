@@ -30,9 +30,8 @@ type Entry struct {
 	// AnalysisSummary is explicitly public model commentary or a provider summary.
 	AnalysisSummary string `json:"-"`
 	// SourceSeq/SourceIndex carry the shim journal sequence of the frame that
-	// produced the entry. A non-zero SourceSeq routes the store progress
-	// record through the deduplicated sequenced path; the raw file always
-	// keeps every entry.
+	// produced the entry. A non-zero SourceSeq identifies a framed record
+	// within this run or actor turn.
 	SourceSeq   uint64 `json:"source_seq,omitempty"`
 	SourceIndex uint32 `json:"source_index,omitempty"`
 }
@@ -43,7 +42,44 @@ type Writer struct {
 	db           *store.Store
 	file         *os.File
 	closed       bool
+	framed       map[frameIdentity]struct{}
+	partialWrite error
 	lastProgress time.Time
+	// lastStreamProgress throttles high-frequency Codex stream deltas on
+	// their own cadence, independent of semantic progress activity.
+	lastStreamProgress time.Time
+	// maxTokensIn/maxTokensOut cache the cumulative usage maxima; a delta
+	// carrying increased usage is never suppressed.
+	maxTokensIn, maxTokensOut int
+}
+
+type traceObserverKey struct{}
+
+// TraceTiming reports the separately measured raw-file and SQLite progress
+// write durations for a single traced entry. Durations are only measured
+// when a trace observer is attached.
+type TraceTiming struct {
+	RawWrite               time.Duration
+	ProgressWrite          time.Duration
+	RawWriteAttempted      bool
+	ProgressWriteAttempted bool
+}
+
+// WithTraceObserver attaches a timing observer to ctx. The observer is
+// invoked exactly once per traced entry, after the writer's lock is
+// released, with no additional side effects.
+func WithTraceObserver(ctx context.Context, observe func(TraceTiming)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, traceObserverKey{}, observe)
+}
+
+func traceObserver(ctx context.Context) func(TraceTiming) {
+	if observe, ok := ctx.Value(traceObserverKey{}).(func(TraceTiming)); ok {
+		return observe
+	}
+	return nil
 }
 
 func Open(ctx context.Context, db *store.Store, root string, task store.Task, run store.Run, prompt string) (*Writer, error) {
@@ -147,36 +183,106 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 
 func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, int, int, any) error, checkpoint func() error) error {
 	entry = normalize(entry)
+	// The observer defer is registered before the mutex is acquired so Go's
+	// LIFO defer order releases the lock before invoking the observer.
+	observe := traceObserver(ctx)
+	var timing TraceTiming
+	if observe != nil {
+		defer func() { observe(timing) }()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return errors.New("runlog: writer closed")
 	}
-	if err := w.write(entry); err != nil {
-		return err
+	identity := frameIdentity{Seq: entry.SourceSeq, Index: entry.SourceIndex}
+	_, recorded := w.framed[identity]
+	if !recorded {
+		timing.RawWriteAttempted = true
+		var start time.Time
+		if observe != nil {
+			start = time.Now()
+		}
+		err := w.write(entry)
+		if observe != nil {
+			timing.RawWrite = time.Since(start)
+		}
+		if err != nil {
+			return err
+		}
+		if identity.Seq != 0 {
+			if w.framed == nil {
+				w.framed = make(map[frameIdentity]struct{})
+			}
+			w.framed[identity] = struct{}{}
+		}
 	}
+	// The file can be ahead of SQLite if the last owner stopped after
+	// appending. Replay must still reach the store's own cursor.
 	if ctx.Err() != nil {
 		return nil
 	}
 	if checkpoint != nil {
-		return checkpoint()
+		timing.ProgressWriteAttempted = true
+		var start time.Time
+		if observe != nil {
+			start = time.Now()
+		}
+		err := checkpoint()
+		if observe != nil {
+			timing.ProgressWrite = time.Since(start)
+		}
+		return err
 	}
-	// Preserve every native delta on disk without flooding the replay window
-	// with token and command output chunks from parallel agents.
-	if entry.Type != "thinking" {
+	// Throttle new native deltas. Already logged frames can have a missing
+	// SQLite checkpoint, so let the store decide whether to publish them.
+	// Private checkpoints, usage growth over the cached cumulative maxima,
+	// and semantic events are never suppressed. Codex stream deltas keep
+	// their own cadence, so the first delta publishes even when it follows
+	// normal semantic activity immediately.
+	var last *time.Time
+	if !recorded && entry.Type != "thinking" {
 		switch entry.Action {
 		case "message_update", "content_block_delta", "tool_execution_update", "item.updated":
+			// Legacy actions keep the original interval-only check unchanged.
 			if entry.TS.Sub(w.lastProgress) < 250*time.Millisecond {
 				return nil
 			}
+			last = &w.lastProgress
+		case "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+			"item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+			// New Codex delta actions add the cached usage-increase bypass.
+			if entry.TS.Sub(w.lastStreamProgress) < 250*time.Millisecond &&
+				entry.TokensIn <= w.maxTokensIn && entry.TokensOut <= w.maxTokensOut {
+				return nil
+			}
+			last = &w.lastStreamProgress
 		}
 	}
 	// The event and stored last_action share the same sanitized action.
 	action := publicAction(entry)
-	if err := progress(action, entry.TokensIn, entry.TokensOut, progressPayload(w.Run, entry, action)); err != nil {
+	timing.ProgressWriteAttempted = true
+	var start time.Time
+	if observe != nil {
+		start = time.Now()
+	}
+	err := progress(action, entry.TokensIn, entry.TokensOut, progressPayload(w.Run, entry, action))
+	if observe != nil {
+		timing.ProgressWrite = time.Since(start)
+	}
+	if err != nil {
 		return err
 	}
+	if entry.TokensIn > w.maxTokensIn {
+		w.maxTokensIn = entry.TokensIn
+	}
+	if entry.TokensOut > w.maxTokensOut {
+		w.maxTokensOut = entry.TokensOut
+	}
 	w.lastProgress = entry.TS
+	if last == &w.lastStreamProgress {
+		w.lastStreamProgress = entry.TS
+	}
 	return nil
 }
 
@@ -317,11 +423,11 @@ func (w *Writer) Finish(ctx context.Context, updated store.Run) error {
 
 // Reopen reattaches to an already-started run: the same NDJSON file is
 // reopened in append mode, no new run row or prompt file is created, and no
-// file is created or truncated. It fails closed unless the run exists in the
+// complete record is removed. It fails closed unless the run exists in the
 // store under the same task (indexed scope) and its recorded log path is the
 // expected regular file at absRoot/issueLogDir(task)/rawLogName(run) — the
-// same path Open computes — opened through os.OpenRoot so symlinks and
-// escaped paths are rejected.
+// same path Open computes. The file must be regular, and os.OpenRoot
+// confines directory traversal to the log root.
 func Reopen(ctx context.Context, db *store.Store, root string, run store.Run) (*Writer, error) {
 	if root == "" || run.ID <= 0 || run.TaskID == "" {
 		return nil, errors.New("runlog: reopen requires a run identity")
@@ -359,16 +465,11 @@ func Reopen(ctx context.Context, db *store.Store, root string, run store.Run) (*
 		return nil, err
 	}
 	defer scope.Close()
-	// OpenRoot rejects symlink traversal; an explicit Lstat additionally
-	// rejects any non-regular file, and O_APPEND never truncates or creates.
-	if info, lstatErr := os.Lstat(expected); lstatErr != nil || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("runlog: run %d log %s is missing or not a regular file", run.ID, rel)
-	}
-	file, err := scope.OpenFile(rel, os.O_WRONLY|os.O_APPEND, 0600)
+	file, framed, err := openRecoveredLog(ctx, scope, rel)
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{db: db, Run: stored, file: file}, nil
+	return &Writer{db: db, Run: stored, file: file, framed: framed}, nil
 }
 
 // Close syncs and closes the log file without finishing the run in the
@@ -402,19 +503,23 @@ func (w *Writer) finishLog(updated store.Run) error {
 }
 
 func (w *Writer) write(entry Entry) error {
+	if w.partialWrite != nil {
+		return w.partialWrite
+	}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 	n, err := w.file.Write(data)
-	if err != nil {
-		return err
+	if n != len(data) && err == nil {
+		err = io.ErrShortWrite
 	}
-	if n != len(data) {
-		return io.ErrShortWrite
+	if n > 0 && n < len(data) {
+		// Stop appending until reopen can remove the incomplete suffix.
+		w.partialWrite = err
 	}
-	return nil
+	return err
 }
 
 func sanitizePublic(text string) string {

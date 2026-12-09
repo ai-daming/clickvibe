@@ -34,6 +34,12 @@ func TestGitHubMutationsDoNotRetry(t *testing.T) {
 		{"update PR body", "pr edit 17 --repo testorg/project --body=Body", "update PR #17 body", func(c *Client) error {
 			return c.UpdatePRBody(ctx, repo, 17, "Body")
 		}},
+		{"update issue body", "api --hostname github.com repos/testorg/project/issues/17 --method PATCH -f body=Body", "update issue testorg/project#17 body", func(c *Client) error {
+			return c.UpdateIssueBody(ctx, repo, 17, "Body")
+		}},
+		{"update PR title", "pr edit 17 --repo testorg/project --title=Title", "update PR #17 title", func(c *Client) error {
+			return c.UpdatePRTitle(ctx, repo, 17, "Title")
+		}},
 		{"close issue", "api --hostname github.com repos/testorg/project/issues/17 --method PATCH", "close issue testorg/project#17", func(c *Client) error {
 			return c.CloseIssue(ctx, repo, 17)
 		}},

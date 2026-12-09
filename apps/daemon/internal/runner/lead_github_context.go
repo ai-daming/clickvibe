@@ -1,0 +1,117 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// leadGitHubEditContext seeds the Lead with current remote text only on a
+// human-input round that may authorize an explicit metadata change.
+func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, repo config.Repo) string {
+	var attention store.Attention
+	var eligible bool
+	var authorizationID int64
+	var carried string
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != task.Revision {
+			return store.ErrConflict
+		}
+		scope, err := tx.LatestGitHubScopeDecision(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err == nil {
+			for _, field := range []string{store.LeadEditIssueBody, store.LeadEditPRTitle} {
+				if carriedGitHubScope(tx, *task, scope.TurnID, field) == nil {
+					carried += fmt.Sprintf("\nAccepted GitHub authorization turn %d covers %s.", scope.TurnID, field)
+				}
+			}
+		}
+		attention, err = tx.LatestLeadGitHubAttention(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		pending, err := tx.HasPendingLeadReply(task.ID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			reply, err := tx.LatestLeadReply(task.ID)
+			if err != nil {
+				return err
+			}
+			if attention.Status == "open" && matchesLeadReplyAttention(attention, current, reply) {
+				authorizationID = attention.ID
+			}
+			eligible = authorizationID != 0 || (attention.Kind != store.AttentionReviewTakeover &&
+				reply.Message != "" && (reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment))
+		}
+		if attention.Status == "resolved" && validateLeadGitHubAuthorization(tx, attention, current, attention.ID) == nil {
+			eligible = true
+			authorizationID = attention.ID
+		}
+		return nil
+	})
+	if err != nil || (!eligible && carried == "") {
+		return ""
+	}
+	var prTitleContext string
+	if task.PRNumber > 0 {
+		if reader, ok := e.GitHub.(interface {
+			GetPRMetadata(context.Context, config.Repo, int) (merge.PullRequest, error)
+		}); ok {
+			pr, err := reader.GetPRMetadata(ctx, repo, task.PRNumber)
+			if err == nil {
+				err = verifyPRIdentity(task, repo, pr)
+			}
+			if err == nil && pr.State == "open" {
+				prTitleContext = fmt.Sprintf("\nCurrent GitHub PR title (read back): %q.", pr.Title)
+			} else if err != nil {
+				prTitleContext = "\nThe current PR title could not be verified: " + summarizeExecutionError(err.Error())
+			}
+		}
+	}
+	attentionContext := ""
+	if authorizationID > 0 {
+		attentionContext = fmt.Sprintf("Task attention for this human reply: %d. ", authorizationID)
+	}
+	return "\n\n" + attentionContext + prTitleContext + carried +
+		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, record github_authorization as an array of only its explicitly confirmed fields (issue_body, pr_title). " +
+		"Use an empty array on an answer interpreting human input that withdraws that authorization. Omit the property for ordinary dialogue. " +
+		"In a later done verdict cite the applicable authorization_turn_id inside github_edits. Tasks without a recorded scope can cite attention_id for an immediate change explicitly authorized by this turn's linked Attention reply. " +
+		"For each field include an expected and desired string, using the current GitHub text as expected. Preserve the current PR body unless it needs a separate change. " +
+		"Verify any claim that GitHub content already changed and keep private replies out of GitHub writes.\n"
+}
+
+// A Lead controller can stay alive with Workers while it awaits a human
+// decision. Re-read the affected GitHub evidence on that later turn rather
+// than relying on the Issue snapshot from controller creation.
+func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID string, repo config.Repo) (string, *string) {
+	task, err := e.Store.Task(ctx, taskID)
+	if err != nil {
+		return "\nCould not read the current task for the human reply: " + summarizeExecutionError(err.Error()), nil
+	}
+	metadata := e.leadGitHubEditContext(ctx, &task, repo)
+	if metadata == "" {
+		return "", nil
+	}
+	current, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
+	if err != nil {
+		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), nil
+	}
+	digest := ""
+	if validateReviewIssue(current, &task, repo) == nil {
+		digest = issueReviewDigest(current.Body)
+	}
+	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n", &digest
+}

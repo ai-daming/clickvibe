@@ -34,7 +34,10 @@ type payload struct {
 }
 
 // Apply advances one task and resolves its attention in the caller's transaction.
-func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []byte) (store.Task, error) {
+func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []byte) (store.Task, error) {
+	if action == store.ActionReviewTakeover {
+		return applyReviewTakeover(ctx, tx, id, channel, raw)
+	}
 	var input payload
 	if len(raw) != 0 {
 		if err := json.Unmarshal(raw, &input); err != nil {
@@ -52,6 +55,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	}
 	var attentionKind, actorKind string
 	var retainSlot, bindRecoveryAttention bool
+	// The phase the reply was submitted in, plus the phase it would have
+	// resumed, recorded verbatim in the mailbox payload for Lead routing.
+	originalPhase, originalResume := task.State, task.ResumeState
 	switch action {
 	case "reply":
 		if text == "" {
@@ -60,38 +66,47 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput
-			if task.ResumeState == "" {
-				task.ResumeState = store.Running
-			}
-			task.ReplyText = text
-			// Leaving needs_input is human recovery (daemon.md §6.3): a drift
-			// pause cleared here starts a fresh consecutive-drift count.
-			task.BaseDriftRounds = 0
-			if task.ResumeState == store.Running {
-				// Start a new streak while retaining the review and its round count.
-				task.ConsecutiveDesignTrips = 0
-				actorKind = "human_reply"
-				retainSlot, err = tx.HasRunningWorkers(id)
-				if err != nil {
-					return store.Task{}, err
-				}
+			retainSlot, err = tx.HasRunningWorkers(id)
+			if err != nil {
+				return store.Task{}, err
 			}
 		case store.ReadyToMerge:
 			attentionKind = KindReadyToMerge
-			task.Steering = append(task.Steering, text)
-			task.ResumeState = store.Running
-			task.ReviewedSHA, task.ApprovedSHA = "", ""
-			// Human rework from the merge queue is human intervention (§6.3);
-			// unlike approve_merge it restarts the delivery loop, so the
-			// consecutive-drift streak no longer applies.
-			task.BaseDriftRounds = 0
+		case store.Queued, store.Running, store.Reviewing:
+			// A reply can arrive during the temporary dispatch of an earlier
+			// question. Carry the retained blocker into the new mailbox entry.
+			open, err := tx.OpenAttention(id)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return store.Task{}, err
+			}
+			if phase := open.LeadReplyPhase(); phase != "" {
+				prior, err := tx.LatestLeadReply(id)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, err
+				}
+				if prior.AttentionID != nil && *prior.AttentionID == open.ID {
+					attentionKind = phase
+					originalPhase, originalResume = prior.Phase, prior.ResumePhase
+				}
+			}
+			if task.State == store.Queued && (task.ResumeState != store.Running || attentionKind == "") {
+				return store.Task{}, store.ErrConflict
+			}
 		default:
 			return store.Task{}, store.ErrConflict
 		}
-		task.State = store.Queued
-		if retainSlot {
-			task.State, task.ResumeState = store.Running, ""
+		actorKind = store.MailboxHumanReply
+		task.ReplyText = text
+		if originalPhase == store.ReadyToMerge {
+			task.Steering = append(task.Steering, text)
 		}
+		if task.State == store.NeedsInput || task.State == store.ReadyToMerge {
+			task.State, task.ResumeState = store.Queued, store.Running
+			if retainSlot {
+				task.State, task.ResumeState = store.Running, ""
+			}
+		}
+
 	case "steer":
 		if task.State != store.Running && task.State != store.Reviewing {
 			return store.Task{}, store.ErrConflict
@@ -100,7 +115,10 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, fmt.Errorf("%w: steering text is required", ErrInvalid)
 		}
 		task.Steering = append(task.Steering, text)
-		if task.State == store.Running {
+		if task.State == store.Reviewing {
+			actorKind = store.MailboxHumanReply
+			task.ReplyText = text
+		} else {
 			actorKind = "steer"
 		}
 	case "approve_merge":
@@ -181,8 +199,33 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			}
 			attentionKind = KindReconcileRequired
 		case store.Running, store.Queued, store.WaitingDeps:
-			if task.PendingEffect != "" || input.AttentionID != nil || input.Revision != nil {
+			if task.PendingEffect != "" {
 				return store.Task{}, store.ErrConflict
+			}
+			if input.AttentionID != nil || input.Revision != nil {
+				// A cancellation can still bind the exact paused blocker while
+				// its natural reply is queued or being discussed.
+				attention, err := tx.OpenAttention(id)
+				if errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, store.ErrConflict
+				}
+				if err != nil {
+					return store.Task{}, err
+				}
+				if attention.LeadReplyPhase() == "" || task.State == store.WaitingDeps {
+					return store.Task{}, store.ErrConflict
+				}
+				previous, err := tx.LatestLeadReply(id)
+				if errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, store.ErrConflict
+				}
+				if err != nil {
+					return store.Task{}, err
+				}
+				if previous.AttentionID == nil || *previous.AttentionID != attention.ID {
+					return store.Task{}, store.ErrConflict
+				}
+				attentionKind = attention.LeadReplyPhase()
 			}
 		default:
 			return store.Task{}, store.ErrConflict
@@ -193,6 +236,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		return store.Task{}, fmt.Errorf("%w: unsupported action", ErrInvalid)
 	}
 
+	var attentionID *int64
 	if attentionKind != "" {
 		attention, err := tx.OpenAttention(id)
 		if errors.Is(err, store.ErrNotFound) {
@@ -201,7 +245,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if err != nil {
 			return store.Task{}, err
 		}
-		if attention.Kind != attentionKind ||
+		if (attention.Kind != attentionKind && attention.LeadReplyPhase() != attentionKind) ||
 			(bindRecoveryAttention && attention.Revision != task.Revision) ||
 			(input.AttentionID != nil && *input.AttentionID != attention.ID) ||
 			(input.Revision != nil && *input.Revision != attention.Revision) {
@@ -220,26 +264,48 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if text == "" {
 			text = action
 		}
-		if err := tx.ResolveAttention(attention, channel, text); err != nil {
+		explicitClose := action == "reply" && attentionKind == KindNeedsInput &&
+			(channel == ChannelControlAPI || channel == ChannelGitHubComment) && store.IsNoChangesConfirmation(text)
+		if action != "reply" || explicitClose {
+			if err := tx.ResolveAttention(attention, channel, text); err != nil {
+				return store.Task{}, err
+			}
+		}
+		if explicitClose {
+			task.BaseDriftRounds = 0
+			if originalResume != store.Reviewing {
+				task.ConsecutiveDesignTrips = 0
+			}
+		}
+		attentionID = &attention.ID
+	}
+	if action == reconcile.Cancel && attentionKind == "" {
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return store.Task{}, err
+		}
+		if attention.LeadReplyPhase() != "" {
+			if err := tx.ResolveAttention(attention, channel, action); err != nil {
+				return store.Task{}, err
+			}
 		}
 	}
 	if actorKind != "" {
-		lead, err := tx.Actor(id, store.LeadActorID(id))
-		if err == nil && lead.State != "closed" {
-			body, err := json.Marshal(map[string]string{"message": text})
-			if err != nil {
-				return store.Task{}, err
-			}
-			if _, err := tx.EnqueueActorMessage(store.ActorMessage{TaskID: id, ToActorID: lead.ID, Kind: actorKind, Payload: body}); err != nil {
-				return store.Task{}, err
-			}
-		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		reply := store.LeadReply{Message: text, Phase: originalPhase, ResumePhase: originalResume, AttentionID: attentionID}
+		if channel == ChannelControlAPI || channel == ChannelGitHubComment {
+			reply.Channel = channel
+		}
+		if err := mailLeadReply(tx, id, actorKind, reply); err != nil {
 			return store.Task{}, err
 		}
 	}
 	if action == "reply" {
-		err = tx.SaveTaskWithHumanReply(&task, displayReply(channel, input.ReplySource, text))
+		reply := displayReply(channel, input.ReplySource, text)
+		if retainSlot {
+			err = tx.SaveRetainedWorkerReply(&task, reply)
+		} else {
+			err = tx.SaveTaskWithHumanReply(&task, reply)
+		}
 	} else {
 		err = tx.SaveTask(&task)
 	}
@@ -247,6 +313,35 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		return store.Task{}, err
 	}
 	return task, nil
+}
+
+func mailLeadReply(tx *store.Tx, taskID, kind string, reply store.LeadReply) error {
+	leadID := store.LeadActorID(taskID)
+	lead, err := tx.Actor(taskID, leadID)
+	if errors.Is(err, store.ErrNotFound) && (kind == store.MailboxHumanReply || kind == store.MailboxIndependentReview) {
+		// Legacy tasks can predate the Lead actor. Reserve its stable ID
+		// with the mailbox entry; the controller binds its worktree.
+		lead = store.Actor{ID: leadID, TaskID: taskID, Role: "lead", Label: "lead", State: store.ActorIdle}
+		err = tx.CreateActor(&lead)
+	} else if errors.Is(err, store.ErrNotFound) {
+		// Running steering is also retained in Task.Steering.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if lead.State == store.ActorClosed {
+		return fmt.Errorf("%w: task Lead is closed", store.ErrConflict)
+	}
+	if kind != store.MailboxHumanReply {
+		reply = store.LeadReply{Message: reply.Message}
+	}
+	body, err := json.Marshal(reply)
+	if err != nil {
+		return err
+	}
+	_, err = tx.EnqueueActorMessage(store.ActorMessage{TaskID: taskID, ToActorID: leadID, Kind: kind, Payload: body})
+	return err
 }
 
 func isBaseBranchCorrectionPause(task store.Task, attention store.Attention) bool {
@@ -295,7 +390,7 @@ func EffectPhase(kind reconcile.Kind) string {
 	switch kind {
 	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
 		return store.Merging
-	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody, reconcile.UpdateGitHubMetadata:
 		return store.Running
 	default:
 		return ""

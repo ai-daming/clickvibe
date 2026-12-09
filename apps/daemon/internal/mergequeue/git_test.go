@@ -3,6 +3,7 @@ package mergequeue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,13 +289,13 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 
 	// Tracked mutation fails with ErrCheckFailed.
 	err = mq.Check(t.Context(), cand, "echo tampered >> a.txt")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "modified tracked state") {
 		t.Fatalf("tracked mutation: got %v, want ErrCheckFailed", err)
 	}
 
 	// HEAD mutation fails.
 	err = mq.Check(t.Context(), cand, "git commit -qam x")
-	if !errors.Is(err, ErrCheckFailed) {
+	if !errors.Is(err, ErrCheckFailed) || !strings.Contains(err.Error(), "mutated HEAD") {
 		t.Fatalf("HEAD mutation: got %v, want ErrCheckFailed", err)
 	}
 
@@ -324,6 +325,126 @@ func TestCheckTrackedStateAndDiagnostics(t *testing.T) {
 	err = mq.Check(ctx, cand, "sleep 30 & wait")
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 5*time.Second {
 		t.Fatalf("check with child process did not stop at its deadline: %v after %s", err, time.Since(start))
+	}
+}
+
+func TestCheckFailureAfterVerboseOutput(t *testing.T) {
+	mq, remote, seed := newFixture(t)
+	headA := pushChange(t, seed, "task-a", "a.txt")
+	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: headA}})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer cand.Close()
+
+	// Verbose successful-looking output on both streams, well past the
+	// check buffer capacity (two lines of 16 and 15 bytes per iteration,
+	// so the loop emits over twice that capacity), then the real
+	// actionable failure, a generic FAIL marker and trailing chatter. The
+	// actionable cause must survive into the check error even when it is
+	// buried under a wall of success output.
+	prologue := fmt.Sprintf(`
+i=0
+while [ "$i" -lt %d ]; do
+	printf 'ok build %%06d\n' "$i"
+	printf 'ok test %%06d\n' "$i" >&2
+	i=$((i+1))
+done
+`, checkOutputLimit/16+100)
+	script := prologue + `
+echo "error: link failed: unresolved symbol mergequeue.Check" >&2
+echo "--- FAIL: unknown"
+echo "teardown: coverage data written"
+exit 3
+`
+	err = mq.Check(t.Context(), cand, script)
+	if !errors.Is(err, ErrCheckFailed) {
+		t.Fatalf("failing check after verbose output: got %v, want ErrCheckFailed", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "link failed") {
+		t.Fatalf("diagnostic must keep the actionable cause after verbose output, got %q", msg)
+	}
+
+	err = mq.Check(t.Context(), cand, prologue+`
+printf '%s\n' '--- FAIL: TestExample (0.00s)' '    example_test.go:42: got 0, want 1' 'FAIL'
+printf 'FAIL\texample.test/pkg\t0.010s\n'
+exit 1
+`)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("wrong failure kind: %v", err)
+	}
+	if !strings.Contains(failure.tail, "TestExample") || !strings.Contains(failure.tail, "got 0, want 1") {
+		t.Fatal("captured tail lost the failing case or its assertion")
+	}
+	if !strings.Contains(failure.summary, "got 0, want 1") {
+		t.Fatalf("summary lost the assertion: %q", failure.summary)
+	}
+}
+
+func TestCheckCompilerCauseAfterVerboseOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		cause  string
+		rollup string
+	}{
+		{
+			name: "undefined symbol",
+			files: map[string]string{
+				"go.mod":    "module broken.test/pkg\n\ngo 1.22\n",
+				"broken.go": "package broken\n\nvar _ = missingSymbol\n",
+			},
+			cause:  "broken.go:3:9: undefined: missingSymbol",
+			rollup: "FAIL broken.test/pkg [build failed]",
+		},
+		{
+			name: "missing import",
+			files: map[string]string{
+				"go.mod":     "module broken.test/pkg\n\ngo 1.22\n",
+				"missing.go": "package broken\n\nimport _ \"example.invalid/missing\"\n",
+			},
+			cause:  "missing.go:3:8: no required module provides package example.invalid/missing; to add it:",
+			rollup: "FAIL broken.test/pkg [setup failed]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mq, remote, seed := newFixture(t)
+			head := pushChange(t, seed, "task-a", "a.txt")
+			cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: head}})
+			if err != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			defer cand.Close()
+			for name, contents := range tc.files {
+				if err := os.WriteFile(filepath.Join(cand.Dir, name), []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Each success line is 16 bytes, so the prologue exceeds the capture capacity.
+			err = mq.Check(t.Context(), cand, fmt.Sprintf(`
+i=0
+while [ "$i" -lt %d ]; do
+	printf 'ok build %%06d\n' "$i"
+	i=$((i+1))
+done
+GOWORK=off GOFLAGS= GOPROXY=off GOTOOLCHAIN=local go test ./...
+`, checkOutputLimit/16+100))
+			var failure *checkFailure
+			if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+				t.Fatalf("integration check misclassified: %v", err)
+			}
+			if !strings.Contains(failure.tail, tc.cause) || !strings.Contains(failure.tail, tc.rollup) {
+				t.Fatal("captured tail lost the compiler diagnostic or build rollup")
+			}
+			if strings.Contains(failure.tail, "ok build 000000") || len(failure.tail) > checkOutputLimit {
+				t.Fatalf("prologue not clipped: tail has %d bytes", len(failure.tail))
+			}
+			if strings.TrimPrefix(failure.summary, "./") != tc.cause {
+				t.Fatalf("summary = %q, want compiler cause %q", failure.summary, tc.cause)
+			}
+		})
 	}
 }
 

@@ -18,12 +18,11 @@
 //  5. populated cockpit + Live stream + real attention.changed prompt
 //  6. unmodified j/k inside the cockpit search (defaultPrevented false,
 //     synthetic values still applied)
-//  7. j/k task-row focus movement with modifier guard
 //  8. global Ctrl/Cmd+K chord, palette search, Enter navigation
 //  9. desktop task detail: actor forest, mailbox, real Trace/log evidence
 // 10. Reply write: exactly one real fixture POST, exact body + cookie +
-//     Idempotency-Key in the ledger, UI success (rev 12, Running, Steer)
-// 11. Steer write: exactly one real fixture POST, exact body, UI recovery
+//     Idempotency-Key in the ledger, UI success (rev 12, Running, reply control)
+// 11. Running reply write: exactly one real fixture POST, exact body, UI recovery
 // 12. Settings showing the node config (backends, capacity, repo override)
 // 13. 390px mobile task detail fullscreen, no horizontal overflow
 // 14. manifest + referenced icons
@@ -44,7 +43,7 @@ import {
 const THEME_KEY = 'clickvibe.console.theme'
 const BAD_PASSWORD = 'qa-fixture-invalid-password'
 let invalidLoginCalls = 0
-const STEER_TEXT = 'Keep the lazy chunk out of the critical path.'
+const RUNNING_REPLY_TEXT = 'Keep the lazy chunk out of the critical path.'
 const REPO = 'ai-daming/clickvibe'
 const REPO_PATH = '/api/v1/repos/' + REPO + '/config'
 const RUN_LOG_PAGE = '/api/v1/tasks/' + TASK_ID + '/runs/' + LATEST_RUN_ID + '/logs?offset=0&limit=200'
@@ -372,7 +371,6 @@ async function stageCockpit(ui) {
   check((grouped.running?.length ?? 0) === 1, 'Board running count')
   check((grouped.merged?.length ?? 0) === 1, 'Board merged count')
   check(ui.q('task-item-qa-build')?.textContent.includes('Compile console'), 'Board task title missing')
-  check(ui.visible(ui.q('task-list-shortcut-hint')), 'j/k hint missing')
   check(ui.visible(ui.q('node-card')), 'Node status card missing')
   check(ui.text('node-id') === 'qa-node', 'Node card id ' + ui.text('node-id'))
   check((ui.text('node-slots-usage') ?? '').startsWith('1/3'), 'Node card slots ' + ui.text('node-slots-usage'))
@@ -390,25 +388,6 @@ async function stageSearchGuard(ui) {
   ui.fill('tasks-search', '')
   await waitFor('search cleared restores the board', () => ui.q('tasks-board')?.querySelectorAll('a').length === 4)
   check(ui.doc().activeElement === search, 'Search lost focus during filtering')
-}
-
-/** Stage 7: j/k moves focus across focused task rows; modifiers stay untouched. */
-async function stageRowKeys(ui) {
-  const build = ui.q('task-item-qa-build')
-  const live = ui.q('task-item-qa-live')
-  const list = build?.closest('ul')
-  check(list?.dataset.testid === 'task-list', 'Board rows are not in the keyboard task list')
-  build.focus()
-  check(ui.doc().activeElement === build, 'Row did not take focus')
-  const down = ui.key(build, 'j')
-  check(down.defaultPrevented, 'j on a task row was not consumed')
-  check(ui.doc().activeElement === live, 'j did not move focus to the next row')
-  const up = ui.key(live, 'k')
-  check(up.defaultPrevented, 'k on a task row was not consumed')
-  check(ui.doc().activeElement === build, 'k did not move focus back')
-  const chorded = ui.key(build, 'j', { ctrlKey: true })
-  check(!chorded.defaultPrevented, 'Modified j was consumed')
-  check(ui.doc().activeElement === build, 'Modified j moved focus')
 }
 
 /** Stage 8: global Ctrl/Cmd+K chord, palette search, Enter navigation. */
@@ -557,58 +536,61 @@ async function stageReplyWrite(ui) {
   // replaced the reply control and no error surfaced.
   await waitFor('revision bumped to 12', () => ui.text('task-revision') === 'rev 12')
   await waitFor('controls now Running', () => ui.text('controls-state') === 'Running')
-  await waitFor('steer control available', () => ui.visible(ui.q('action-steer')))
+  await waitFor('reply control available', () => ui.visible(ui.q('action-reply')))
   await waitFor('attention card resolved away', () => !ui.q('attention-card'))
-  await waitFor('reply settled clean', () => !ui.q('action-error') && ui.q('action-reply') === null)
+  await waitFor('reply settled clean', () => !ui.q('action-error') && ui.q('action-text-reply')?.value === '')
   check((await requests()).filter((entry) => entry.method === 'POST').length === 1, 'Reply issued extra writes')
 }
 
-/** Stage 11a: Steer textarea guard — j/k untouched, draft preserved to send. */
-async function stageSteerGuard(ui) {
-  await waitFor('steer control rendered', () => ui.visible(ui.q('action-steer')))
-  assertEditableGuard(ui, 'action-text-steer', STEER_TEXT)
-  await waitFor('steer control enabled by the draft', () => {
-    const button = ui.q('action-steer')
+/** Stage 11a: Running reply textarea guard — j/k untouched, draft preserved to send. */
+async function stageRunningReplyGuard(ui) {
+  await waitFor('reply control rendered', () => ui.visible(ui.q('action-reply')))
+  assertEditableGuard(ui, 'action-text-reply', RUNNING_REPLY_TEXT)
+  await waitFor('reply control enabled by the draft', () => {
+    const button = ui.q('action-reply')
     return ui.visible(button) && !button.disabled
   })
-  check(ui.q('action-text-steer')?.value === STEER_TEXT, 'Steer draft did not survive the guard')
+  check(ui.q('action-text-reply')?.value === RUNNING_REPLY_TEXT, 'Running reply draft did not survive the guard')
 }
 
-/** Stage 11b: Steer — exactly one real POST with the running-state body. */
-async function stageSteerWrite(ui) {
-  await waitFor('steer draft ready to send', () => {
-    const button = ui.q('action-steer')
-    return ui.visible(button) && !button.disabled && ui.q('action-text-steer')?.value === STEER_TEXT
+/** Stage 11b: Running reply — exactly one real POST with the running-state body. */
+async function stageRunningReplyWrite(ui) {
+  await waitFor('running reply draft ready to send', () => {
+    const button = ui.q('action-reply')
+    return ui.visible(button) && !button.disabled && ui.q('action-text-reply')?.value === RUNNING_REPLY_TEXT
   })
-  await ui.click('action-steer')
-  await waitFor('steer POST in the ledger', async () =>
-    (await requests()).some((entry) => entry.method === 'POST' && entry.path === `/api/v1/tasks/${TASK_ID}/steer`),
+  await ui.click('action-reply')
+  await waitFor(
+    'running reply POST in the ledger',
+    async () => (await requests()).filter((entry) => entry.method === 'POST').length === 2,
   )
-  await waitFor('steer settled clean and controls recovered', () => {
-    const steer = ui.q('action-steer')
-    return steer?.textContent.trim() === 'Send steering' && !steer.disabled && !ui.q('action-error')
+  await waitFor('running reply settled clean and controls recovered', () => {
+    const button = ui.q('action-reply')
+    return (
+      button?.textContent.trim() === 'Send reply' && ui.q('action-text-reply')?.value === '' && !ui.q('action-error')
+    )
   })
   const posts = (await requests()).filter((entry) => entry.method === 'POST')
-  check(posts.length === 2, 'Total writes after Steer: ' + JSON.stringify(posts.map((p) => p.path)))
-  const steer = posts.find((entry) => entry.path === `/api/v1/tasks/${TASK_ID}/steer`)
-  check(steer, 'Steer POST path ' + steer?.path)
+  check(posts.length === 2, 'Total writes after the running reply: ' + JSON.stringify(posts.map((p) => p.path)))
+  const runningReply = posts[1]
+  check(runningReply?.path === `/api/v1/tasks/${TASK_ID}/reply`, 'Running reply POST path ' + runningReply?.path)
   const problems = []
-  if (!hasSession(steer)) problems.push('authorization')
-  if (!steer.contentType.startsWith('application/json')) problems.push('content-type')
-  if (!UUID_PATTERN.test(steer.idempotencyKey ?? '')) problems.push('idempotency key')
-  const body = JSON.parse(steer.body)
-  if (body.text !== STEER_TEXT || body.revision !== 12 || Object.keys(body).length !== 2) {
-    problems.push('body ' + steer.body)
+  if (!hasSession(runningReply)) problems.push('authorization')
+  if (!runningReply.contentType.startsWith('application/json')) problems.push('content-type')
+  if (!UUID_PATTERN.test(runningReply.idempotencyKey ?? '')) problems.push('idempotency key')
+  const body = JSON.parse(runningReply.body)
+  if (body.text !== RUNNING_REPLY_TEXT || Object.keys(body).length !== 1) {
+    problems.push('body ' + runningReply.body)
   }
   const keys = posts.map((entry) => entry.idempotencyKey)
   if (new Set(keys).size !== keys.length) problems.push('duplicated Idempotency-Key')
-  check(problems.length === 0, 'Steer POST problems: ' + problems.join('; '))
-  // Steer must leave the running snapshot untouched, settled without error.
+  check(problems.length === 0, 'Running reply POST problems: ' + problems.join('; '))
+  // The running reply advances the fixture revision and settles without error.
   await waitFor(
-    'steer kept the running snapshot',
-    () => ui.text('task-revision') === 'rev 12' && ui.text('controls-state') === 'Running',
+    'reply kept the running snapshot',
+    () => ui.text('task-revision') === 'rev 13' && ui.text('controls-state') === 'Running',
   )
-  check(!ui.q('action-error'), 'Steer rendered an error: ' + (ui.text('action-error-message') ?? ''))
+  check(!ui.q('action-error'), 'Running reply rendered an error: ' + (ui.text('action-error-message') ?? ''))
 }
 
 /** Stage 12: Settings shows the node config. */
@@ -704,8 +686,8 @@ async function stageMobileDetail(mobile) {
     check(mobile.visible(mobile.q(id)), 'Task tab missing: ' + id)
   }
   await waitFor('mobile badge running', () => mobile.q('task-state-badge')?.dataset.state === 'running')
-  await waitFor('mobile revision rev 12', () => mobile.text('task-revision') === 'rev 12')
-  await waitFor('mobile steer control', () => mobile.visible(mobile.q('action-text-steer')))
+  await waitFor('mobile revision rev 13', () => mobile.text('task-revision') === 'rev 13')
+  await waitFor('mobile reply control', () => mobile.visible(mobile.q('action-text-reply')))
   check(mobile.visible(mobile.q('stream-status')), 'Mobile stream pill missing')
   const page = mobile.q('task-detail-page')
   const rect = page.getBoundingClientRect()
@@ -829,9 +811,9 @@ async function stageLedger() {
   const posts = entries.filter((entry) => entry.method === 'POST')
   if (posts.length !== 2) problems.push('expected 2 writes, saw ' + JSON.stringify(posts.map((p) => p.path)))
   const reply = posts.find((entry) => entry.path === `/api/v1/tasks/${TASK_ID}/reply`)
-  const steer = posts.find((entry) => entry.path === `/api/v1/tasks/${TASK_ID}/steer`)
+  const runningReply = posts[1]
   if (!reply) problems.push('missing reply POST')
-  if (!steer) problems.push('missing steer POST')
+  if (runningReply?.path !== `/api/v1/tasks/${TASK_ID}/reply`) problems.push('missing running reply POST')
   const keys = posts.map((entry) => entry.idempotencyKey)
   if (new Set(keys).size !== posts.length) problems.push('duplicated Idempotency-Keys')
   // Reads stay inside the exact set the sequence justifies; the stats and
@@ -870,13 +852,12 @@ async function run() {
   await verify('valid sign-in', () => stageSignIn(desk))
   await verify('cockpit and live', () => stageCockpit(desk))
   await verify('search j-k guard', () => stageSearchGuard(desk))
-  await verify('task rows j-k', () => stageRowKeys(desk))
   const visitBefore = await verify('palette enter', () => stagePalette(desk))
   await verify('task detail desktop', () => stageDetailDesktop(desk, visitBefore))
   await verify('reply textarea guard', () => stageReplyGuard(desk))
   await verify('reply write', () => stageReplyWrite(desk))
-  await verify('steer textarea guard', () => stageSteerGuard(desk))
-  await verify('steer write', () => stageSteerWrite(desk))
+  await verify('running reply textarea guard', () => stageRunningReplyGuard(desk))
+  await verify('running reply write', () => stageRunningReplyWrite(desk))
   await verify('settings node config', () => stageSettings(desk))
   await verify('settings theme dark', () => stageSettingsTheme(desk))
   const mobile = await verify('mobile cockpit', () => stageMobileCockpit())

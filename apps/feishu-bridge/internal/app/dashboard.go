@@ -242,6 +242,8 @@ func dashboardPendingEffectReason(pendingEffect string) string {
 		return "核对原因：待创建 PR"
 	case "update_pr_body":
 		return "核对原因：待更新 PR 描述"
+	case "update_github_metadata":
+		return "核对原因：待核实 Issue 正文或 PR 标题更新"
 	default:
 		return ""
 	}

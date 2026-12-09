@@ -23,6 +23,7 @@ type Page struct {
 }
 
 const maxLimit = 1000
+const maxRawLineBytes = 16 << 20
 
 func Read(root string, run store.Run, offset, limit int) (Page, error) {
 	offset, limit = max(0, offset), min(maxLimit, max(1, limit))
@@ -139,7 +140,7 @@ func scan(root, path string, read func([]byte) bool) error {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16<<20)
+	sc.Buffer(make([]byte, 0, 64*1024), maxRawLineBytes)
 	sc.Split(completeLine)
 	for sc.Scan() {
 		line := sc.Bytes()

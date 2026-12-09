@@ -15,8 +15,14 @@
  *   reuses the same Idempotency-Key; the key/body choice stays in the page.
  */
 
-import type { HeldActionRetry, PlannedAction, TaskActionId, TaskState } from './task-detail-model'
-import { describePendingEffect, humanizeTaskState, parsePendingEffect, validateActionText } from './task-detail-model'
+import type { HeldActionRetry, PlannedAction, ReviewTakeover, TaskActionId, TaskState } from './task-detail-model'
+import {
+  describePendingEffect,
+  humanizeTaskState,
+  parsePendingEffect,
+  readReviewDraft,
+  validateActionText,
+} from './task-detail-model'
 
 /** Controlled drafts keyed by action id; owned by the page. */
 export type ActionDrafts = Readonly<Record<string, string>>
@@ -38,6 +44,7 @@ export type HeldResolutionView = { kind: 'reuse' } | { kind: 'blocked'; reason: 
 
 export interface TaskControlsProps {
   state: TaskState
+  reviewTakeover?: ReviewTakeover | undefined
   /** Pending-effect journal record, shown for context in reconcile states. */
   pendingEffect: string
   plan: PlannedAction[]
@@ -71,7 +78,7 @@ export function updateDraft(drafts: ActionDrafts, actionId: TaskActionId, value:
  */
 function preservedDraftOf(failure: ActionFailureView, plan: PlannedAction[], drafts: ActionDrafts): string | null {
   const draft = drafts[failure.actionId] ?? ''
-  if (draft === '') return null
+  if (draft === '' || failure.actionId === 'review_takeover') return null
   const action = plan.find((candidate) => candidate.id === failure.actionId)
   if (action !== undefined && action.requiresText) return null
   return draft
@@ -90,6 +97,7 @@ function globalDisabledReason(busyAction: TaskActionId | null, snapshotFresh: bo
  */
 export function TaskControls({
   state,
+  reviewTakeover,
   pendingEffect,
   plan,
   busyAction,
@@ -184,7 +192,22 @@ export function TaskControls({
             const title = heldBlocked ? reason : finalDisabled ? reason || textBlocker || '' : action.hint
             return (
               <li key={action.id} className="flex min-w-0 flex-col gap-1" data-action-item={action.id}>
-                {action.requiresText && (
+                {action.id === 'review_takeover' && reviewTakeover && (
+                  <>
+                    <ReviewVerdictFields
+                      takeover={reviewTakeover}
+                      draft={draft}
+                      disabled={disabled}
+                      onChange={(value) => onDraftChange(action.id, value)}
+                    />
+                    {textBlocker && (
+                      <p role="status" className="text-xs text-red-700 dark:text-red-400">
+                        {textBlocker}
+                      </p>
+                    )}
+                  </>
+                )}
+                {action.requiresText && action.id !== 'review_takeover' && (
                   <label
                     className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground"
                     htmlFor={`action-input-${action.id}`}
@@ -250,5 +273,83 @@ export function TaskControls({
         </ul>
       )}
     </section>
+  )
+}
+
+function ReviewVerdictFields({
+  takeover,
+  draft,
+  disabled,
+  onChange,
+}: {
+  takeover: ReviewTakeover
+  draft: string
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  const value = readReviewDraft(draft)
+  const inputClass = 'w-full rounded-md border border-input bg-background px-2 py-1.5 text-foreground'
+  return (
+    <fieldset disabled={disabled} className="space-y-2 rounded-md border border-border p-2 text-xs">
+      <legend className="px-1 font-medium">独立审查结论</legend>
+      <label className="block space-y-1">
+        结论
+        <select
+          className={inputClass}
+          value={value.verdict}
+          data-testid="review-verdict"
+          onChange={(event) => onChange(JSON.stringify({ ...value, verdict: event.target.value }))}
+        >
+          <option value="insufficient_evidence">证据不足，继续等待</option>
+          <option value="pass">通过</option>
+          <option value="changes_requested">要求修改</option>
+        </select>
+      </label>
+      <label className="block space-y-1">
+        说明（可选）
+        <textarea
+          className={inputClass}
+          rows={2}
+          maxLength={2048}
+          value={value.summary}
+          onChange={(event) => onChange(JSON.stringify({ ...value, summary: event.target.value }))}
+        />
+      </label>
+      {(takeover.requirements ?? []).map(({ kind, name, command, command_from_evidence }, index) =>
+        kind === 'manual' && (command_from_evidence || command) ? (
+          <fieldset key={JSON.stringify([kind, name, command])} className="space-y-1 wrap-anywhere">
+            <legend>{name}</legend>
+            <label className="block space-y-1">
+              {command_from_evidence ? '实际执行的命令' : '指定命令'}
+              <input
+                type="text"
+                className={inputClass}
+                maxLength={2048}
+                data-testid={`review-evidence-command-${index}`}
+                value={command_from_evidence ? (value.commands?.[index] ?? '') : command}
+                readOnly={!command_from_evidence}
+                onChange={(event) =>
+                  onChange(JSON.stringify({ ...value, commands: { ...value.commands, [index]: event.target.value } }))
+                }
+              />
+            </label>
+            <label className="block space-y-1">
+              通过证据（HTTPS）
+              <input
+                type="url"
+                className={inputClass}
+                maxLength={2048}
+                placeholder="https://"
+                data-testid={`review-evidence-url-${index}`}
+                value={value.links[index] ?? ''}
+                onChange={(event) =>
+                  onChange(JSON.stringify({ ...value, links: { ...value.links, [index]: event.target.value } }))
+                }
+              />
+            </label>
+          </fieldset>
+        ) : null,
+      )}
+    </fieldset>
   )
 }

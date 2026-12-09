@@ -3,11 +3,14 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
 )
 
 // handleListTasks serves GET /api/v1/tasks with repo/state/needs_attention
@@ -30,20 +33,45 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		s.mapError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks, "stream_cursor": strconv.FormatInt(latest, 10)})
+	ctx := r.Context()
+	branches := make(map[string]string)
+	snapshots := make([]taskSnapshot, 0, len(tasks))
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		snapshots = append(snapshots, taskSnapshot{
+			Task: task, DefaultBaseBranch: s.taskDefaultBaseBranch(ctx, task.Repo, branches),
+		})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": snapshots, "stream_cursor": strconv.FormatInt(latest, 10)})
+}
+
+type taskSnapshot struct {
+	store.Task
+	DefaultBaseBranch string `json:"default_base_branch"`
 }
 
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
-	store.Task
-	Runs      []store.Run     `json:"runs"`
-	RunTree   []store.RunNode `json:"run_tree"`
-	Attention *taskAttention  `json:"attention"`
+	taskSnapshot
+	Runs             []store.Run               `json:"runs"`
+	RunTree          []store.RunNode           `json:"run_tree"`
+	Attention        *taskAttention            `json:"attention"`
+	HumanReview      *store.HumanReview        `json:"human_review,omitempty"`
+	UnboundReview    bool                      `json:"review_verification_pending,omitempty"`
+	LeadReplies      []store.AcceptedLeadReply `json:"lead_replies,omitempty"`
+	LeadConversation bool                      `json:"lead_conversation,omitempty"`
 }
 
 type taskAttention struct {
 	store.Attention
-	ProtectedPaths *approvalPaths `json:"protected_paths,omitempty"`
+	ProtectedPaths *approvalPaths            `json:"protected_paths,omitempty"`
+	Verification   *store.ReviewVerification `json:"review_verification,omitempty"`
+	ReviewTakeover *store.ReviewTakeover     `json:"review_takeover,omitempty"`
 }
 
 type approvalPaths struct {
@@ -77,7 +105,7 @@ func projectTaskAttention(a *store.Attention) *taskAttention {
 	if a == nil {
 		return nil
 	}
-	projected := &taskAttention{Attention: a.WithoutProtectedPaths()}
+	projected := &taskAttention{Attention: a.WithoutProtectedPaths(), ReviewTakeover: a.ReviewTakeover(), Verification: a.ReviewVerification()}
 	if paths := redactedApprovalPaths(a.ProtectedPaths()); len(paths) > 0 {
 		projected.ProtectedPaths = &approvalPaths{Paths: approvalPathPrefix(paths, false), Total: len(paths)}
 	}
@@ -130,8 +158,30 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		s.mapError(w, err)
 		return
 	}
+	ctx := r.Context()
+	replies, continuing, err := s.taskConversation(ctx, task, attention)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	verdict, err := s.store.LatestHumanReview(ctx, task.ID)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	branch := s.taskDefaultBaseBranch(ctx, task.Repo, nil)
+	if ctx.Err() != nil {
+		return
+	}
 	writeJSON(w, http.StatusOK, taskDetail{
-		Task: task, Runs: runs, RunTree: store.BuildRunTree(runs), Attention: projectTaskAttention(attention),
+		taskSnapshot:     taskSnapshot{Task: task, DefaultBaseBranch: branch},
+		Runs:             runs,
+		RunTree:          store.BuildRunTree(runs),
+		Attention:        projectTaskAttention(attention),
+		HumanReview:      verdict,
+		UnboundReview:    task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
+		LeadReplies:      replies,
+		LeadConversation: continuing,
 	})
 }
 
@@ -147,10 +197,11 @@ func (s *server) handleGetTaskRuns(w http.ResponseWriter, r *http.Request) {
 // allowedActions are the explicit actions accepted on
 // POST /api/v1/tasks/{id}/actions/{action}.
 var allowedActions = map[string]bool{
-	"approve_merge":    true,
-	"resume":           true,
-	"resolve_unmerged": true,
-	"cancel":           true,
+	store.ActionReviewTakeover: true,
+	"approve_merge":            true,
+	"resume":                   true,
+	"resolve_unmerged":         true,
+	"cancel":                   true,
 }
 
 // handleTaskAction serves POST /api/v1/tasks/{id}/actions/{action}. Unknown
@@ -191,6 +242,10 @@ func (s *server) runAction(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 
+	if action == store.ActionReviewTakeover {
+		s.runReviewTakeover(w, r, id, body)
+		return
+	}
 	s.writeIdempotent(w, r, body, func(ctx context.Context, tx *store.Tx) (writeResult, error) {
 		task, err := s.opts.ApplyAction(ctx, tx, id, action, body)
 		if err != nil {
@@ -198,4 +253,72 @@ func (s *server) runAction(w http.ResponseWriter, r *http.Request, action string
 		}
 		return jsonResult(http.StatusOK, map[string]any{"task": task})
 	}, nil)
+}
+
+func (s *server) runReviewTakeover(w http.ResponseWriter, r *http.Request, id string, body []byte) {
+	if _, ok := webauth.VerifiedAdmin(r.Context()); !ok {
+		writeError(w, http.StatusForbidden, "review_forbidden", store.ErrReviewForbidden.Error())
+		return
+	}
+	input, err := store.ParseReviewSubmission(body)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	identity := requestIdentityFor(r, body)
+	if identity.key != "" {
+		cached, found, err := s.lookupJournalCommitted(r.Context(), identity)
+		if err != nil {
+			s.mapError(w, err)
+			return
+		}
+		if found {
+			writeIdempotentResult(w, r.Method, cached, true)
+			return
+		}
+	}
+	task, _, attention, err := s.store.TaskDetails(r.Context(), id)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if attention == nil || !input.Matches(task, *attention) {
+		// A concurrent request may have committed after the first lookup.
+		s.writeIdempotent(w, r, body, func(context.Context, *store.Tx) (writeResult, error) {
+			return writeResult{}, store.ErrReviewStale
+		}, nil)
+		return
+	}
+	if s.opts.CheckReviewTakeover == nil || s.opts.ApplyAction == nil {
+		writeError(w, http.StatusServiceUnavailable, "review_unavailable", "Review takeover: verification is unavailable. Retry when the daemon is ready.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	observation, err := s.opts.CheckReviewTakeover(ctx, task, input.ReviewBinding)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			s.mapError(w, store.ErrReviewStale)
+		} else {
+			cause := github.SummarizeDiagnostic(err.Error())
+			writeError(w, http.StatusServiceUnavailable, "review_unavailable",
+				"Review takeover could not verify the live candidate. Retry after resolving the read failure. "+cause)
+		}
+		return
+	}
+	verified := store.WithReviewObservation(r.Context(), observation)
+	s.writeIdempotent(w, r.WithContext(verified), body, func(ctx context.Context, tx *store.Tx) (writeResult, error) {
+		task, err := s.opts.ApplyAction(ctx, tx, id, store.ActionReviewTakeover, body)
+		if err != nil {
+			return writeResult{}, err
+		}
+		attention, err := tx.OpenAttention(id)
+		var projected *taskAttention
+		if err == nil {
+			projected = projectTaskAttention(&attention)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return writeResult{}, err
+		}
+		return jsonResult(http.StatusOK, map[string]any{"task": task, "attention": projected})
+	}, s.opts.Wake)
 }

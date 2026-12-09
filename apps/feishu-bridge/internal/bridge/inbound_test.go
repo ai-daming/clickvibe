@@ -222,9 +222,9 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			wantHintKey: testActKey,
 		},
 		{
-			name: "running question gets a guidance hint", taskState: "running", sender: testOther,
-			text: "现在做到哪一步了", wantMutations: 0,
-			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
+			name: "running question goes to Lead", taskState: "running", sender: testOther,
+			text: "现在做到哪一步了", wantMutations: 1, wantPath: "/reply",
+			wantHintKey: testActKey,
 		},
 		{
 			name: "running cancel is not steering", taskState: "running", sender: testApprover,
@@ -308,10 +308,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "lgtm", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "ready_to_merge mixed request is guidance", taskState: "ready_to_merge",
+			name: "ready_to_merge mixed request goes to Lead", taskState: "ready_to_merge",
 			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
-			text: "合并之前把按钮改蓝", wantMutations: 0,
-			wantHintKey: "hint:" + testIssue + ":phase-guidance:",
+			text: "合并之前把按钮改蓝", wantMutations: 1, wantPath: "/reply",
+			wantHintKey: testActKey,
 		},
 		{
 			name:      "ready_to_merge without attention gives stale prompt, no fallback steer",

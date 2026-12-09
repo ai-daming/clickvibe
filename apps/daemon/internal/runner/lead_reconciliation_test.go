@@ -599,6 +599,7 @@ func concludeFixture(t *testing.T, number int) (*Engine, *reconHost, *reconWorkt
 	w := newWorktrees(t, origin)
 	ws := mustPrepare(t, w, number)
 	repo := testRepo("unused")
+	repo.Roles.Lead.Backend = config.BackendCodex
 	task := newReconTask(t, db, ws.Branch, func(latest *store.Task) {
 		latest.IssueNumber = number
 		latest.PRNumber = number
@@ -643,7 +644,24 @@ func completeNoChangesTurn(t *testing.T, db *store.Store, task store.Task, repo 
 	var turn store.ActorTurn
 	if err := db.Change(t.Context(), func(tx *store.Tx) error {
 		actor := newLeadActor(task.ID, repo, filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions"), ws)
-		if err := tx.CreateActor(&actor); err != nil {
+		if _, err := tx.Actor(task.ID, actor.ID); errors.Is(err, store.ErrNotFound) {
+			if err := tx.CreateActor(&actor); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if err := tx.HydrateLeadActor(&actor); err != nil {
+			return err
+		}
+		messages, err := tx.PendingActorMessages(task.ID, actor.ID)
+		if err != nil {
+			return err
+		}
+		ids := make([]int64, 0, len(messages))
+		for _, message := range messages {
+			ids = append(ids, message.ID)
+		}
+		if err := tx.MarkActorMessagesDelivered(task.ID, actor.ID, ids); err != nil {
 			return err
 		}
 		turn = store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
@@ -991,7 +1009,7 @@ func TestEngineRunKeepsCancellationWhenCleanupFails(t *testing.T) {
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return lead }}
 	var logs bytes.Buffer
 	oldLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(oldLogger) })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

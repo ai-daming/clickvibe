@@ -20,12 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -50,17 +52,50 @@ func (e *Engine) BeginGitQueuePublish(ctx context.Context) (context.Context, fun
 	return e.beginEffect(ctx)
 }
 
+// CheckQueuedReviewIssue verifies the approved task against the live Issue
+// after integration checks, just before the queue records a fresh publish.
+func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQueueEntry) error {
+	task, err := e.Store.Task(ctx, entry.TaskID)
+	if err != nil {
+		return err
+	}
+	admitted := task.State == store.Merging || (task.State == store.Queued && task.ResumeState == store.Merging)
+	if !admitted || task.ReviewedSHA != entry.Head {
+		return store.ErrConflict
+	}
+	repo, err := e.ResolveRepo(ctx, task.Repo)
+	if err != nil {
+		return err
+	}
+	if task.EffectiveBaseBranch != "" {
+		repo.BaseBranch = task.EffectiveBaseBranch
+	}
+	proceed, err := e.validateLandingReview(ctx, &task, repo, nil, entry.Base, entry.State == store.MergePublishing)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		return store.ErrConflict
+	}
+	return nil
+}
+
 // gitQueueRepairEvent is the redacted mailbox payload for a queue repair or
 // a moved reviewed head. It names the exact head, the lane and a bounded,
 // redacted summary plus a concrete reproduction or sync instruction — never
 // a hosted-CI attribution.
+type gitQueueDiagnostic struct {
+	Path string `json:"path"`
+}
+
 type gitQueueRepairEvent struct {
-	Lane    string `json:"lane"`
-	Branch  string `json:"branch"`
-	Ref     string `json:"ref"`
-	Head    string `json:"head"`
-	Reason  string `json:"reason"`
-	Summary string `json:"summary"`
+	Lane       string              `json:"lane"`
+	Branch     string              `json:"branch"`
+	Ref        string              `json:"ref"`
+	Head       string              `json:"head"`
+	Reason     string              `json:"reason"`
+	Summary    string              `json:"summary"`
+	Diagnostic *gitQueueDiagnostic `json:"diagnostic,omitempty"`
 }
 
 // queueAwareReviewerPrompt replaces the false green-CI premise for queue
@@ -115,6 +150,10 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
+		if err != nil || !proceed {
+			return err
+		}
 		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
@@ -135,6 +174,7 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	}
 
 	req := queueRequest(repo, task)
+	started := time.Now()
 	result, err := e.MergeQueue.Submit(ctx, req)
 	if err != nil {
 		// ErrNeedsRepair and ErrChangeMoved route with bounded work; every
@@ -150,6 +190,12 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("%w: the queue returned no valid landing candidate for %s",
 			mergequeue.ErrPublishUnknown, shortSHA(task.ReviewedSHA))
 	}
+	// Native Git queue landing observed (#378). Submit may return a durable
+	// proven prior result, so this is an honest observation boundary naming
+	// the Git-proven candidate — it never claims a hosted CI wait, and the
+	// queue keeps its own integration/publish phases.
+	logPhaseTiming(task, "queue_landing_observed", started,
+		"candidate", result.Candidate)
 	return e.finalizeQueueLanding(ctx, task, repo)
 }
 
@@ -203,6 +249,10 @@ func (e *Engine) routeQueueRepair(ctx context.Context, task *store.Task, repo co
 	req mergequeue.Request, cause error, reason string) error {
 	limit := repo.MaxCIRepairRounds
 	summary := summarizeExecutionError(cause.Error())
+	var diagnostic *gitQueueDiagnostic
+	if path := runlog.MergeCheckDiagnosticPath(e.LogRoot, task.ID, mergequeue.RepairDiagnosticID(cause)); path != "" {
+		diagnostic = &gitQueueDiagnostic{Path: path}
+	}
 	var updated store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
@@ -240,6 +290,9 @@ func (e *Engine) routeQueueRepair(ctx context.Context, task *store.Task, repo co
 			}
 			prompt := fmt.Sprintf("合并队列集成失败。HEAD %s。原因：%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。",
 				shortSHA(req.Head), summary, budget)
+			if diagnostic != nil {
+				prompt += fmt.Sprintf(" 检查日志：%q。", diagnostic.Path)
+			}
 			return tx.NewAttention(current, store.NeedsInput, prompt)
 		}
 		// The event lands only on an existing Lead actor: a missing actor is
@@ -250,7 +303,7 @@ func (e *Engine) routeQueueRepair(ctx context.Context, task *store.Task, repo co
 		}
 		payload, err := json.Marshal(gitQueueRepairEvent{
 			Lane: req.Lane, Branch: req.Branch, Ref: req.Ref, Head: req.Head,
-			Reason: reason, Summary: summary,
+			Reason: reason, Summary: summary, Diagnostic: diagnostic,
 		})
 		if err != nil {
 			return err

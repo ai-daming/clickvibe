@@ -101,6 +101,9 @@ type Options struct {
 	Agent              Agent
 	GitHub             GitHub
 
+	// DefaultBranch reads the repository default from its owning Daemon.
+	DefaultBranch func(ctx context.Context, repo string) (string, error)
+
 	// Download is the Feishu resource downloader provided by the transport
 	// owner. Required.
 	Download Download
@@ -119,11 +122,13 @@ type Service struct {
 	opts Options
 	be   Backend
 
-	// mu guards all per-service mutable state (in-flight intakes and the
-	// failure backoff) with ONE lock; there is no global lock anywhere.
+	// mu guards scheduling and the card cleanup map. An admitted attempt
+	// owns its cleanup entry until it releases the in-flight marker.
 	mu             sync.Mutex
 	inflight       map[string]bool
 	failureBackoff map[string]time.Time
+	failureCount   map[string]int
+	cardCleanup    map[string]*intakeCardCleanup
 }
 
 // New returns a Service without touching the network or spawning
@@ -143,6 +148,8 @@ func New(opts Options) *Service {
 		be:             opts.backend,
 		inflight:       map[string]bool{},
 		failureBackoff: map[string]time.Time{},
+		failureCount:   map[string]int{},
+		cardCleanup:    map[string]*intakeCardCleanup{},
 	}
 }
 

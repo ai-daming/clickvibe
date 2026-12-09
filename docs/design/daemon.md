@@ -14,9 +14,9 @@
 - **省强模型额度的异构动态执行**：强模型（Codex / Gemini 4 Neon）担任 **Lead Agent** 与独立 **Reviewer**；脏活累活通过内置 **`cv-worker`** 动态并行派发给便宜管够的模型（如 `pi` + `glm-5.3-flash`）。
 - **端到端可观测性**：所有 Lead / Worker / Reviewer 形成带 `parent_run_id` 的 **Run Tree**，双层日志同时服务于 **未来看板（人）** 与 **Lead Agent（动态诊断纠偏）**。
 - **按需人工介入（HITL）**。Control API 提供 SSE 和 HTTP，仓库可以独立启用 GitHub 评论反馈。关键歧义、手动合并审批或异常对账时需要人工处理。
+- **多入口需求收集。** 仓库所属 Daemon 托管 [Intake](intake.md)，供飞书和 Web Console 提交需求、澄清范围并确认建单。只读故障恢复使用已持久化的授权。建单成功后交给现有 Issue 发现和执行链路。
 
 ### 非目标（Out of Scope）
-- 不托管需求前期对话（Intake）或私有草稿队列；
 - 不支持优先级插队与「现在开始」；
 - 不内置飞书 SDK（飞书由独立可选的 `apps/feishu-bridge` 通过 SSE + HTTP 接入）。
 
@@ -130,7 +130,7 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
 
-配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
+配置后，Daemon 为 Intake、Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
@@ -204,17 +204,17 @@ stateDiagram-v2
   running --> merged: 已知 PR 核对确认已合入 (启动预检 / ErrNoChanges 重查 / no_changes 结单核对 · 仅 PRNumber>0 · 严格 PR 身份核对 · 清理过期 reconcile/pending 元数据)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
   running --> needs_input: done 后 ErrNoChanges 重查确认无已合并 PR (查询成功 · 人工给具体修改请求或显式结单 · 不盲重试 reconcile；查询失败保留双诊断同样停 needs_input)
-  needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
+  needs_input --> queued: 收到自然语言答复 (持久化并交给 Lead · 领单后由 Lead 决定后续)
 
   running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
   queued --> reviewing: 领单恢复审查 (占 1 槽位)
-  reviewing --> running: CHANGES_REQUIRED (有返工轮次)、CI 失败且有自动修复额度，或严格基线校验发现 base_branch 推进
+  reviewing --> running: CHANGES_REQUIRED、可自动修复的 CI 失败、基线推进，或需要 Lead 处理自然语言回复
   reviewing --> needs_input: WAIT、返工达审查上限、连续设计熔断、连续基线漂移达上限，或 CI 修复禁用或耗尽
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
   reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
   ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
-  ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
+  ready_to_merge --> running: 收到自然语言回复，由 Lead 判断是否返工
   merging --> queued: 基线推进时排队恢复 Lead 同步，审查失效时排队恢复 Review
   merging --> ready_to_merge: 命中受保护路径或无法核实变更文件 (发 HITL / 释放槽位)
   merging --> merged: 合并守卫通过并合并成功
@@ -242,6 +242,7 @@ stateDiagram-v2
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
 | `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
+| `lead_public_replies` | `turn_id (PK)`, `task_id`, `status`, `text`, `accepted_at` | 与 Lead 决策同事务接受的公开答复，独立于 SSE 保留窗口 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
 
 ---
@@ -354,8 +355,8 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
 - **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
-  - `needs_input` 态：任意非空回复作为答复并继续；
-  - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
+  - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
+  - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
   - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
   - 对 `push`、`create_pr` 和 `update_pr_body`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
@@ -364,6 +365,16 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先遮蔽凭据（包括显式私钥赋值和 PEM 私钥块），再折叠为单行，最长 120 个 Unicode 码点（含省略号）。Attention 和执行上下文保留原始答复。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 - 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
+
+#### Lead 决策与公开答复
+
+自然语言回复按任务进入 Lead 邮箱。提交决策时，同一事务记录本轮消费边界、决策、已脱敏的用户答复及接受时间，并发布 `task.lead_reply`。后续动作通过具有相同 task、turn 和 decision ID 的 `task.lead_action` 报告进度。普通答疑保留既有 Attention 和审批版本。显式审批、取消、恢复继续走原授权校验。
+
+任务详情从持久化的公开答复投影读取该任务最近 250 条，按时间顺序返回。终态任务也可以读回。SSE 保持原有窗口和消息形状。迁移只回填仍存在且与决策匹配的旧公开事件，已淘汰且未持久化的答复无法恢复。
+
+#### Lead 协调已授权的 GitHub 更新
+
+Lead 负责理解任务意图并决定 GitHub 上需要同步的已确认内容。Worker 实现实质性代码和测试改动，Lead 核对并集成。Daemon 将写入限定在任务绑定的 Issue、PR 和已授权字段，执行写前核对、意图记录、写入与回读。结果不明时先对账；部分成功时保留已确认结果，只恢复尚未结算的操作。Reviewer 使用当前验收契约与实际候选的快照独立审查。要求修改验收语义的回复先由 Lead 处理并落实，已失效的审查结果不得用于合并。
 
 #### GitHub 审计里程碑
 
@@ -404,6 +415,10 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | | `POST /api/v1/tasks/{id}/actions/{action}` | `approve_merge` / `resume` / `resolve_unmerged` / `cancel` |
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
+
+仓库配置 PUT 可提交非空的 Git 短分支名 `base_branch`，在进程内校验与 Intake 和分支高亮兼容的名称语法。先前保存的分支名仍可读取，可携带当前 ETag 提交有效名称替换。显式值作为仓库默认目标分支持久化到 SQLite，并在后续省略该字段的 PUT 和重启后保留。未设置分支覆盖的仓库（包括旧的覆盖记录）沿用当前加载的文件配置，其他字段的 PUT 不会固化继承值。仓库配置 GET 返回生效的 `config.base_branch`，分支变化会更新 ETag。PUT 使用 `If-Match` 做乐观锁比较，带幂等键的成功更新与响应记录在同一事务提交，原样重放返回已保存的响应。GET 读取到无效的已保存覆盖或遇到存储错误时，分别返回固定的 `invalid_saved_repo_override` 或 `repo_config_storage_unavailable` 原因。Intake 在当前话题提示联系管理员，Bridge 对存储故障执行限时的读取重试。
+
+任务列表、任务详情和携带任务快照的 `task.updated` 事件在任务对象顶层返回字符串 `default_base_branch`。读取任务或发送事件时，Daemon 使用仓库配置接口的同一生效配置（含运行时覆写）。历史任务和重放事件也使用读取时的配置。仓库已移除或配置无法读取时，该字段为空字符串，任务仍可读取。列表和每批 SSE 事件按仓库复用本地配置读取结果。事件游标和其他字段沿用持久化事件，任务已绑定的目标仍由 `effective_base_branch` 表示。
 
 维护预览和创建接收最多 1 MiB 的 JSON 请求，包含 `repo`、`playbook_id`、`target_scope` 和可选的 `non_goals`、`extra_constraints` 字符串数组。仓库名最多 140 字节，目标范围最多 200 字节，两个数组各最多 10 项、每项最多 500 字节。范围和条目遵守 OpenAPI 中的单行 UTF-8 规则。格式与字段错误返回 `400`，未托管的仓库返回 `404`，请求体超限返回 `413`。
 

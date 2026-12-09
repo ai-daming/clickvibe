@@ -52,6 +52,8 @@ sudo install -d -o clickvibe -g clickvibe -m 0700 /var/lib/clickvibe/pi
 
 ### 3. 二进制、配置与启动
 
+先升级并启动各仓库所属的 Daemon。此版本的 Bridge 需要 Daemon 提供仓库配置读取接口 `GET /api/v1/repos/{owner}/{repo}/config`，以及任务列表、详情和 SSE 任务对象中的 `default_base_branch`。升级时从已部署的 `feishu-bridge.json` 删除 `routes[].base_branch`，保留各路由的 `gh_config_dir`。在 Daemon 中维护仓库的 `base_branch`，Intake 读取包含运行时覆盖的生效值。
+
 ```sh
 # 交叉编译静态二进制（amd64/arm64）：始终从仓库根目录进入本模块目录执行，
 # 使下方相对的 dist/ 与 deploy/ 安装命令保持一致

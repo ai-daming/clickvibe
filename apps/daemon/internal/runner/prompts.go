@@ -99,6 +99,8 @@ spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or c
 an existing worker, or use abort to stop a turn and close to discard its worktree.
 Use status, list and logs to inspect evidence as needed. If work remains active after
 your decisions, end the turn so the daemon can wake you on the next event.
+New human input supersedes earlier queued Worker assignments. Check Worker status
+and issue a fresh send or spawn from the current context if that work should continue.
 
 Check worker evidence against the assignment: reported results, verification limits,
 changed files, and commit. Review any reported out_of_scope_files before integrating.
@@ -112,17 +114,14 @@ Use base SHA %s as the integration scope reference for the assembled candidate, 
 git diff --check and a changed-file scope summary against that SHA. Run a quick compile
 or smoke check only where warranted. Make only targeted conflict or interface fixes.
 Send substantive issues or evidence gaps back to workers. The independent Reviewer
-owns comprehensive code review, full regressions, and the UI acceptance gate. Do not
-review full worker diffs or repeat verified full test suites or Browser QA.
+owns comprehensive code review and change-appropriate independent verification. Use
+recorded Worker evidence for equivalent checks when its scope and assertions are adequate.
 
 Match verification to the change. For bug fixes, require the worker to reproduce the bug
 before the fix and rerun the same reproduction afterward when feasible, and disclose any
 verification limits. Support performance claims with measured, reproducible before/after
 results under comparable conditions. Require concrete evidence for claimed invariants.
 For verification, lightweight checks suffice for simple docs or copy changes.
-For changes with UI acceptance criteria, the worker runs "$CLICKVIBE_BROWSER_QA" browser-qa --help, then uses
-a local scenario and records the tested revision, assertions, JSON report and screenshot
-path; check that evidence instead of rerunning the scenario.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
 notifications, assign the worker these requirements: keep scheduling-only remote lookups
 out of execution hot paths, bound every failure to a single-line secret-redacted cause
@@ -145,7 +144,19 @@ and offer only options valid for the current state.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
-Only done enters daemon delivery and review. Return
+Interpret every natural-language reply in its task context. The daemon mailbox
+identifies the originating phase and, when applicable, the specific attention.
+When a reply requests or authorizes implementation, dispatch Worker work
+and report done once the integrated change is verified. If the user reports an
+external prerequisite was handled, check the current evidence before advancing.
+If the evidence still shows a blocker, explain what remains and return
+{"status":"answer","summary":"<answer and concrete remaining blocker>"}.
+Also use answer for a pure question that leaves the existing decision, candidate
+and acceptance rules intact. If the exact recorded candidate is ready for
+independent re-review based on verified evidence, return
+{"status":"review","summary":"<why the recorded candidate is ready>"}.
+The daemon uses the existing review gate for review. Use done after implementation.
+Return
 {"status":"no_changes","summary":"<why no code changes were made>"} only when the
 current turn received a fresh human needs_input reply consisting exactly of
 「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
@@ -178,7 +189,7 @@ Local Pi sub-execution protocol:
 - Act as the supervising subagent in this detached worktree.
 - Keep each Pi invocation small and focused on code edits plus minimal fast verification (targeted compile or single-test run):
   pi --provider %s --model %s -p -- "<focused task brief>"
-- Do NOT put full-suite regressions, long -race loops, or Browser QA / Playwright runs inside a Pi invocation; run those heavy checks yourself after Pi exits.
+- Run full-suite regressions and long -race loops yourself after Pi exits.
 - For multi-file or multi-step assignments, split the work into 2-3 short, scoped Pi calls instead of one oversized brief so a single call does not sit idle or hit command timeouts.
 - After each Pi call exits, inspect git status and git diff and run targeted checks yourself.
 - If gaps or test failures remain, drive short, surgical follow-ups with:
@@ -186,7 +197,8 @@ Local Pi sub-execution protocol:
 - If a Pi call times out or is interrupted (for example exit 130 or 124), inspect git status and git diff first to see what is already on disk, then send a smaller incremental pi --continue for the remaining gap instead of restarting the full brief from scratch.
 - Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
 	}
-	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
+	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
+	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
 	return prompt
 }
 
@@ -203,7 +215,27 @@ const legacyReviewerChecks = `The daemon starts this review only after the requi
 this exact candidate passed, so treat the frozen base and head SHAs and the attached CI
 snapshot as the CI record.`
 
+// pendingReviewerChecks replaces the legacy green-CI premise only when the
+// required checks are genuinely pending at reviewer startup (#380). It keeps
+// the verdict unblocked and honest: hosted checks are neither duplicated nor
+// replaced, an APPROVE stays provisional until the daemon independently
+// observes the same candidate's required checks green, and every independent
+// verification the Issue mandates stays required exactly as written.
+const pendingReviewerChecks = `The required GitHub checks for this exact candidate are still pending:
+the daemon started this review while the hosted CI runs. Do not wait for, trigger,
+or rerun hosted checks. The daemon independently observes the same candidate's
+required checks green before it finalizes any approval, so an APPROVE code verdict
+stays provisional until then. This pending CI proves no coverage, local runs never
+satisfy required CI gates, and every independent verification the Issue mandates
+stays required exactly as written. Pending checks alone do not justify duplicating
+their hosted jobs locally.`
+
 func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+	if !pr.ChecksGreen && pr.ChecksPending {
+		// #380: only a genuinely pending hosted-CI snapshot replaces the
+		// legacy green premise; the queue premise stays queue-specific.
+		return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, pendingReviewerChecks)
+	}
 	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, legacyReviewerChecks)
 }
 
@@ -214,18 +246,21 @@ func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequ
 Produce its two-layer Chinese report and structured verdict. The daemon owns the PR and merge.
 The daemon fetched the attached GitHub snapshot, including the PR title and body, for
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
+Use the attached Issue body as the active acceptance contract. The human reply
+provides context for the Lead's handoff. For a change to the acceptance criteria,
+verify the agreed meaning against the current Issue body.
 You are in an independent writable temporary worktree at the exact HEAD, and temporary
 outputs are allowed. %s For relevant passing jobs, read the candidate workflow
 steps or available run evidence to confirm what they cover. Cite the job that covers
 each build, typecheck, or test check instead of rerunning it. A green rollup,
 a job name, or evidence for another candidate or baseline does not prove that coverage.
-Continue the independent diff, test-assertion, and acceptance review, and run targeted
-checks only for missing evidence, material risks, prior blocker reproductions, or
-explicit independent acceptance the issue requires, recording commands and actual
-results. For real browser acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help
-describes how to reproduce the local scenario in this worktree and record the evidence
-against the candidate HEAD. Pending, failed, missing, or stale CI proves no coverage,
-and local runs never satisfy required CI gates.
+Continue the independent diff, test-assertion, and acceptance review. Reuse VALID_LOCAL
+only for an equivalent command with adequate declared paths, dependencies and test
+assertions. Run targeted checks when scope or assertions are questionable, work spans
+modules with integration risk, results conflict, evidence is MISSING or STALE, a prior blocker needs
+reproduction, or the Issue requires independent execution. Record the actual commands
+and results and cite reused records by ID. Required CI and Manual evidence gates still
+apply. Pending, failed, missing, or stale CI proves no coverage.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
@@ -246,11 +281,10 @@ Give the concrete blocker and available numbers immediately after that. Say
 what happened in the same check on the base or say if the base was not checked.
 State whether the blocker is new, already present, or of unknown origin.
 Explain any necessary jargon.
-End with the options actually available now. Give each option a verbatim
-Chinese reply for this thread, with the actual decision or evidence to supply,
-or the action to finish before asking for another review. A reply returns the
-task to review with all gates still in force. Offer only plain-text replies
-that provide the needed information or report that the blocker is resolved.
+End with any useful decision, evidence, or external action still needed.
+If an example reply is helpful, give a short example in Chinese. The Lead
+receives the human reply, verifies the relevant facts, and decides what to do
+before a review can start. Existing review and merge gates still apply.
 Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
 Use findings objects with a brief summary. For each verified anchor, include the
 repository-relative path and a single positive integer line on the right side

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -99,6 +100,13 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		if err := runlog.RemoveTaskRunLogs(m.Repos.Config.LogRoot, task, runs); err != nil {
 			return err
 		}
+	}
+	if err := runlog.RemoveMergeCheckDiagnostics(m.Repos.Config.LogRoot, task.ID); err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return fmt.Errorf("remove merge check diagnostics: %s", github.SummarizeDiagnostic(err.Error()))
 	}
 	return m.Repos.Store.MarkTerminalResourcesCleaned(ctx, task)
 }

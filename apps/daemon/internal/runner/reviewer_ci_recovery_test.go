@@ -558,10 +558,15 @@ func (f *reviewRunWorktrees) ContainsBase(context.Context, Workspace, string) (b
 // reviewRunGitHub serves the candidate issue for the reviewer prompt.
 type reviewRunGitHub struct {
 	*fakeReviewGitHub
+	issueKey    string
+	issueNumber int
 }
 
-func (f *reviewRunGitHub) GetIssue(_ context.Context, repo config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: repo.Repo, Number: 21, Title: "fixture title", Body: "fixture body"}, nil
+func (f *reviewRunGitHub) GetIssue(_ context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+	if key != f.issueKey {
+		return discovery.Issue{}, fmt.Errorf("unexpected issue request %q", key)
+	}
+	return discovery.Issue{Repo: repo.Repo, Number: f.issueNumber, State: "open", Title: "fixture title", Body: "fixture body"}, nil
 }
 
 // gatedReviewerClose proves the CI handoff committed — Close only runs on the
@@ -621,7 +626,8 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
 			engine.Worktrees = &reviewRunWorktrees{fakeReviewWorktrees: worktrees, wsDir: wsDir,
 				branch: task.Branch}
-			host := &reviewRunGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub)}
+			host := &reviewRunGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+				issueKey: task.IssueKey, issueNumber: task.IssueNumber}
 			engine.GitHub = host
 			session := &gatedReviewerClose{
 				fakeDetachable: &fakeDetachable{events: make(chan SessionEvent, 4), pid: 42,
@@ -699,8 +705,12 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 			// still tracked and blocked.
 			select {
 			case <-session.entered:
+			case err := <-runErrs:
+				current, _, attention, readErr := engine.Store.TaskDetails(ctx, task.ID)
+				t.Fatalf("review execution returned before the gated close: %v, state=%s, attention=%+v, state read error=%v",
+					err, current.State, attention, readErr)
 			case <-time.After(5 * time.Second):
-				t.Fatal("the committed teardown never reached the gated close")
+				t.Fatalf("the committed teardown never reached the gated close:\n%s", logs.String())
 			}
 			run, rerr := engine.latestRun(ctx, task.ID, roleReview)
 			if rerr != nil || run == nil {
@@ -841,17 +851,16 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 					t.Fatalf("the deferred queued successor row was mutated: %+v", routed)
 				}
 			}
-			if tc.repair == 1 || tc.replyWhen == "before" {
+			if tc.repair == 1 {
 				if _, aerr := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(aerr, store.ErrNotFound) {
 					t.Fatalf("the deferred outcome must not open attention over the committed route: %v", aerr)
 				}
 			} else {
 				// The pre-reply needs_input route keeps exactly its correlated
 				// attention; no reconcile attention was added.
-				attentions, aerr := engine.Store.OpenAttentions(ctx)
-				if aerr != nil || len(attentions) != 1 || attentions[0].TaskID != task.ID ||
-					attentions[0].Kind != store.NeedsInput || !attentions[0].HasReviewerCIHandoff() {
-					t.Fatalf("the deferred outcome changed the open attention: %+v (%v)", attentions, aerr)
+				attention, aerr := engine.Store.OpenAttention(ctx, task.ID)
+				if aerr != nil || attention.Kind != store.NeedsInput || !attention.HasReviewerCIHandoff() {
+					t.Fatalf("the deferred outcome changed the open attention: %+v (%v)", attention, aerr)
 				}
 			}
 			if worktrees.cleanups != 0 {

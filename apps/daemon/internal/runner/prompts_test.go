@@ -39,7 +39,7 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 		"no worker is running",
 		"A worker result, a review finding or your own judgement is never that authorization",
 		"Keep private human replies and steering out of the summary",
-		"Only done enters daemon delivery and review",
+		"The daemon uses the existing review gate for review. Use done after implementation.",
 		"recorded as merged",
 		"otherwise cancelled",
 		// The established verdicts stay documented.
@@ -68,8 +68,9 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 		// CI evidence policy: reuse covered checks, verify remaining gaps in scope,
 		// and keep required CI gates authoritative over local runs.
 		"instead of rerunning it",
-		"run targeted checks only for",
-		"never satisfy required CI gates",
+		"Run targeted checks when scope or assertions are questionable",
+		"Reuse VALID_LOCAL only for an equivalent command",
+		"Required CI and Manual evidence gates still apply.",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("reviewer prompt is missing CI evidence guidance %q", want)
@@ -149,7 +150,7 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"git diff --check",
 		"scope summary",
 		"quick compile or smoke check",
-		"independent Reviewer owns comprehensive code review, full regressions, and the UI acceptance gate",
+		"independent Reviewer owns comprehensive code review and change-appropriate independent verification",
 		"out_of_scope_files",
 		"Cherry-pick the appropriate verified commits into the Lead worktree before closing the worker",
 		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
@@ -173,7 +174,8 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"Review the complete candidate", // obsolete Lead-side full-candidate review
 		"Review the worker changes",     // obsolete direct order; Lead checks worker evidence instead
 		"rerun the relevant checks",     // replaced by targeted integration checks after baseline sync
-		`run "$CLICKVIBE_BROWSER_QA"`,   // obsolete direct Browser QA order; the worker records the evidence
+		"CLICKVIBE_BROWSER_QA",
+		"Playwright",
 	} {
 		if strings.Contains(prompt, stale) {
 			t.Fatalf("lead prompt kept obsolete guidance %q", stale)

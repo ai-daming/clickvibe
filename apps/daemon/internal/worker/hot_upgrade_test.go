@@ -143,7 +143,7 @@ func TestPostFallsBackToMailboxOnSocketPermissionError(t *testing.T) {
 	defer cancel()
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveMailbox(ctx, dir, "tok", func(_ context.Context, _ string, req Request) (Response, error) {
+		serveErr <- serveMailbox(ctx, dir, taskAuthorization{lead: "tok"}, func(_ context.Context, _ string, req Request) (Response, error) {
 			return Response{Results: []runner.WorkerStatus{{WorkerID: "w-1"}}}, nil
 		})
 	}()
@@ -277,7 +277,7 @@ func TestErrorMessagesNeverExposeToken(t *testing.T) {
 	defer cancel()
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveMailbox(ctx, dir, token, func(context.Context, string, Request) (Response, error) {
+		serveErr <- serveMailbox(ctx, dir, taskAuthorization{lead: token}, func(context.Context, string, Request) (Response, error) {
 			return Response{}, errors.New("spawn failed near " + token + " and " + token + " again")
 		})
 	}()
@@ -493,7 +493,7 @@ func TestBaselineEnvelopeWithoutRequestIDUsesFileName(t *testing.T) {
 	var got atomic.Value
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveMailbox(ctx, dir, "tok", func(_ context.Context, id string, _ Request) (Response, error) {
+		serveErr <- serveMailbox(ctx, dir, taskAuthorization{lead: "tok"}, func(_ context.Context, id string, _ Request) (Response, error) {
 			got.Store(id)
 			return Response{}, nil
 		})
@@ -643,7 +643,7 @@ func TestDurableMailboxRetainsUnansweredClaimForReclaim(t *testing.T) {
 	if err := writeAtomic(root, request, dupData); err != nil {
 		t.Fatal(err)
 	}
-	if err := reclaimMailbox(endpoint, token); err != nil {
+	if err := reclaimMailbox(endpoint, taskAuthorization{lead: token}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := root.Lstat(claim); !errors.Is(err, os.ErrNotExist) {

@@ -51,28 +51,38 @@ const (
 // must reach its outcome with PATCHes only, and the counter proves zero
 // GETs. It also captures the app log for safe-cause assertions.
 type execCardFixture struct {
-	logs          bytes.Buffer
-	auths         atomic.Int32
-	patches       atomic.Int32
-	reads         atomic.Int32
-	textReplies   atomic.Int32 // ordinary text sends on the topic root
-	dropFirst     bool         // apply the card, then tear the connection
-	failFirstAuth bool         // first tenant-token request answers 503
-	patchStatus   int          // nonzero: respond with this refusal/5xx status
-	patchBody     string       // body for patchStatus, or a malformed 200 body
+	logs              bytes.Buffer
+	auths             atomic.Int32
+	patches           atomic.Int32
+	reads             atomic.Int32
+	textReplies       atomic.Int32 // ordinary text sends on the topic root
+	dropFirst         bool         // apply the card, then tear the connection
+	failFirstAuth     bool         // first tenant-token request answers 503
+	patchStatus       int          // nonzero: respond with this refusal/5xx status
+	patchBody         string       // body for patchStatus, or a malformed 200 body
+	firstPatchStatus  int
+	firstPatchBody    string
+	firstPatchTimeout bool
+	allowTerminal     bool
+	cardReplies       atomic.Int32
 	// patchAccept is the card header the PATCH handler requires inside the
 	// content (default: the reviewing header); merged compact rows set the
 	// merged header instead. lastPatch captures the last applied content
 	// for layout assertions.
 	patchAccept string
+	// onTextReply inspects the durable row before the HTTP success response.
+	onTextReply func(ctx context.Context, db *store.Store, uuid, text string)
 	patchMu     sync.Mutex
 	lastPatch   string
 
 	replyMu    sync.Mutex
 	replyTexts []string // transmitted text content per text reply attempt
+	createCard string   // transmitted interactive reply content
 }
 
 func (fx *execCardFixture) acceptHeader() string {
+	fx.patchMu.Lock()
+	defer fx.patchMu.Unlock()
 	if fx.patchAccept != "" {
 		return fx.patchAccept
 	}
@@ -97,6 +107,12 @@ func (fx *execCardFixture) texts() []string {
 	return append([]string(nil), fx.replyTexts...)
 }
 
+func (fx *execCardFixture) createdCard() string {
+	fx.replyMu.Lock()
+	defer fx.replyMu.Unlock()
+	return fx.createCard
+}
+
 func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 	t.Helper()
 	h := newHarness(t)
@@ -114,17 +130,31 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPatch:
+			attempt := fx.patches.Add(1)
 			var body struct {
 				Content string `json:"content"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Content, fx.acceptHeader()) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+				!strings.Contains(body.Content, fx.acceptHeader()) && !(fx.allowTerminal && strings.Contains(body.Content, "本轮处理结束")) {
 				http.Error(w, "missing reviewing header", http.StatusBadRequest)
 				return
 			}
 			// Model a committed PATCH whose response is then shaped per case.
-			fx.patches.Add(1)
 			fx.recordPatch(body.Content)
-			if fx.dropFirst && fx.patches.Load() == 1 {
+			if attempt == 1 && fx.firstPatchTimeout {
+				<-r.Context().Done()
+				return
+			}
+			if attempt == 1 && fx.firstPatchStatus != 0 {
+				w.WriteHeader(fx.firstPatchStatus)
+				body := fx.firstPatchBody
+				if body == "" {
+					body = `{"code":19000,"msg":"token=secret-fixture\n` + strings.Repeat("private-body", 500) + `"}`
+				}
+				fmt.Fprint(w, body)
+				return
+			}
+			if fx.dropFirst && attempt == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
@@ -156,6 +186,7 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		w.Header().Set("Content-Type", "application/json")
 		var body struct {
 			MsgType string `json:"msg_type"`
+			UUID    string `json:"uuid"`
 			Content string `json:"content"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -170,19 +201,34 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 			fx.replyMu.Lock()
 			fx.replyTexts = append(fx.replyTexts, text)
 			fx.replyMu.Unlock()
+			if fx.onTextReply != nil {
+				fx.onTextReply(r.Context(), h.db, body.UUID, text)
+			}
+		} else {
+			fx.cardReplies.Add(1)
+			fx.replyMu.Lock()
+			fx.createCard = body.Content
+			fx.replyMu.Unlock()
+			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"`+execCardMessage+`","root_id":"om_root1"}}`)
+			return
 		}
 		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	h.app.Bots[testBotName] = feishu.New(feishu.Options{AppID: "cli_exec_card", AppSecret: "local-test-secret", Domain: srv.URL})
+	opts := feishu.Options{AppID: "cli_exec_card", AppSecret: "local-test-secret", Domain: srv.URL}
+	if fx.firstPatchTimeout {
+		opts.HTTPClient = srv.Client()
+		opts.HTTPClient.Timeout = 300 * time.Millisecond
+	}
+	h.app.Bots[testBotName] = feishu.New(opts)
 	return h
 }
 
 // queueExecCardRow enqueues the anchor card row (completed with receipt
 // om_phase) plus one pending reviewing update row, mirroring the reviewer
 // repro of a phase PATCH whose acknowledgement may be lost.
-func queueExecCardRow(t *testing.T, ctx context.Context, h *harness, updateKey, text string, cardOnly bool) {
+func queueExecCardRow(t *testing.T, ctx context.Context, h *harness, updateKey, text string, cardOnly bool, heartbeat ...bool) {
 	t.Helper()
 	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
 		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "running"}})
@@ -195,8 +241,13 @@ func queueExecCardRow(t *testing.T, ctx context.Context, h *harness, updateKey, 
 	if err := h.db.CompleteOutbox(ctx, execCardAnchor, execCardMessage); err != nil {
 		t.Fatal(err)
 	}
-	payload, err = json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: text,
-		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: cardOnly, Phase: "reviewing", Finished: text != ""}})
+	update := store.OutboundPayload{ReplyTo: "om_root1", Text: text,
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: cardOnly, Phase: "reviewing", Finished: text != ""}}
+	if len(heartbeat) > 0 && heartbeat[0] {
+		update.IntakeCard.Heartbeat = true
+		update.ExecutionTaskID = "t1"
+	}
+	payload, err = json.Marshal(update)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1200,6 +1251,8 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	const issue = testRepo + "#288"
 	now := time.Date(2026, 12, 6, 1, 2, 3, 0, time.UTC)
+	var advance atomic.Int64
+	h.app.Bridge.Now = func() time.Time { return now.Add(time.Duration(advance.Load())) }
 	task := daemonclient.Task{ID: "t1", Repo: testRepo, IssueKey: issue, IssueNumber: 288,
 		State: "running", Revision: 1, Title: "Grouped progress", UpdatedAt: now}
 	h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
@@ -1214,46 +1267,84 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	}()
 	h.daemon.sendTaskUpdated(t, "1", task)
 	seq := 1
-	sendThinking := func(role, actor, label, summary string) {
+	sendFrame := func(kind string, payload any) {
 		t.Helper()
 		seq++
-		progress := daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
-			ActorID: actor, Attempt: 1, Label: label, Type: "thinking", AnalysisSummary: summary,
-			TS: now.Add(time.Duration(seq) * time.Second)}
-		data, err := json.Marshal(progress)
+		data, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: %s\n\n", seq, data)
+		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", seq, kind, data)
 	}
-	sendCommand := func(role, actor, fields string) {
+	runs := make(map[string]daemonclient.RunLifecycle)
+	start := func(role, actor, label string) {
+		run := daemonclient.RunLifecycle{TaskID: "t1", Role: role, RunID: int64(seq + 1),
+			ActorID: actor, Attempt: 1, Label: label, StartedAt: now}
+		sendFrame("run.started", run)
+		runs[actor] = run
+	}
+	sendThinking := func(actor, summary string) {
+		run := runs[actor]
+		sendFrame("run.progress", daemonclient.Progress{TaskID: run.TaskID, Role: run.Role,
+			RunID: run.RunID, ActorID: actor, Attempt: run.Attempt, Label: run.Label,
+			Type: "thinking", AnalysisSummary: summary, TS: now.Add(time.Duration(seq+1) * time.Second)})
+	}
+	sendCommand := func(actor, fields string) {
+		run := runs[actor]
 		seq++
 		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: "+
 			`{"task_id":"t1","run_id":%d,"role":%q,"actor_id":%q,"attempt":1,"ts":%q,%s}`+"\n\n",
-			seq, seq, role, actor, now.Add(time.Duration(seq)*time.Second).Format(time.RFC3339), fields)
+			seq, run.RunID, run.Role, actor, now.Add(time.Duration(seq)*time.Second).Format(time.RFC3339), fields)
 	}
+	start("lead", "lead", "")
+	start("reviewer", "review", "")
+	const workers = 16
+	for i := range workers {
+		start("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i))
+	}
+	anchor := "execution-card:" + issue
+	lastStart := seq
 	// The activity was passed as public commentary by an older producer.
 	// Each secret part has a distinct marker to catch partial masking.
 	const liveSummary = `Quiet lead activity · API_KEY = "liveHead288 \"quoted\"` + "\n" + `liveTail288" retained`
-	sendThinking("lead", "lead", "", liveSummary)
-	sendThinking("reviewer", "review", "", "Quiet reviewer activity")
+	sendThinking("lead", liveSummary)
+	sendThinking("review", "Quiet reviewer activity")
 	// Use the producer's raw JSON fields, including the omitted kind on
 	// the safe action, to exercise SSE decoding and outgoing PATCH text.
-	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"test"`)
-	sendCommand("reviewer", "review", `"type":"bash","action":"bash","command_kind":"test"`)
-	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"build"`)
-	sendCommand("reviewer", "review", `"type":"bash","action":"bash go install example.invalid/tool@latest"`)
-	const workers = 16
+	sendCommand("lead", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("review", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("lead", `"type":"bash","action":"bash","command_kind":"build"`)
+	sendCommand("review", `"type":"bash","action":"bash go install example.invalid/tool@latest"`)
 	for i := range workers {
-		sendThinking("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i))
+		sendThinking(fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker detail %02d", i))
 	}
 	waitFor(t, "busy execution SSE cursor", func() bool {
 		cursor, err := h.db.Cursor(ctx, testNodeID)
 		return err == nil && cursor == strconv.Itoa(seq)
 	})
-	item, err := h.db.LatestExecutionCardProgress(ctx, "execution-card:"+issue)
-	if err != nil {
-		t.Fatal(err)
+	before, err := h.db.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil || !strings.HasSuffix(before.Key, "/update/"+strconv.Itoa(lastStart)) {
+		t.Fatalf("burst wrote before cadence: %s, %v", before.Key, err)
+	}
+	advance.Store(int64(45 * time.Second))
+	var item store.Outbox
+	until := time.NewTimer(8 * time.Second)
+	defer until.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for item.ID == 0 {
+		select {
+		case <-until.C:
+			t.Fatal("coordinator did not flush the final burst")
+		case <-tick.C:
+			row, err := h.db.LatestExecutionCardProgress(ctx, anchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(row.Key, "/update/"+strconv.Itoa(seq)) {
+				item = row
+			}
+		}
 	}
 	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted"} {
 		if strings.Contains(string(item.Payload), forbidden) {
@@ -1266,8 +1357,10 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	h.feishu.mu.Lock()
 	defer h.feishu.mu.Unlock()
 	patch := ""
+	patches := 0
 	for _, card := range h.feishu.cards {
 		if card.method == http.MethodPatch {
+			patches++
 			patch = card.content
 		}
 	}
@@ -1275,7 +1368,7 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+	if patches != 1 || patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
 		t.Fatalf("unexpected PATCH wire size: %d bytes", len(wire))
 	}
 	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted", "运行测试 ·", "运行构建 ·", "go test", "pnpm"} {
@@ -1307,22 +1400,31 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 	// Twenty three-line groups overflow the wire budget, but all fit with
 	// their latest activity. Keep each event marker ahead of the line cap.
 	var groups []store.ExecutionGroup
+	usage := make(map[int64]store.RunUsage)
 	for i := range 20 {
 		events := make([]store.ExecutionStep, 0, 3)
 		for j := range 3 {
 			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300), At: at})
 		}
+		actor := "w-" + strconv.Itoa(i)
+		for j := range 4 {
+			usage[int64(i*4+j+1)] = store.RunUsage{Role: "worker", ActorID: actor,
+				Model: fmt.Sprintf("m%d_%s", j, strings.Repeat("字", 120)), TokensOut: new(int64(1234))}
+		}
 		groups = append(groups, store.ExecutionGroup{
-			Role: "worker", ActorID: "w-" + strconv.Itoa(i), RunID: int64(i + 1),
+			Role: "worker", ActorID: actor, RunID: int64(i*4 + 4),
 			Title: "🛠️ 大组" + strconv.Itoa(i), Events: events,
 		})
 	}
 	card := groupedTestCard()
-	card.Groups = groups
+	card.Groups, card.RunUsage = groups, usage
 	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "")
 	h.pollOutbox(t, ctx)
 
 	patch := fx.lastPatchContent()
+	if !strings.Contains(patch, "…，出 1.2K；+1）") {
+		t.Fatalf("usage model cap missing from rendered group")
+	}
 	size := feishu.CardWireBytes(patch)
 	if size >= feishu.MaxCardWireBytes {
 		t.Fatalf("twice-encoded card size = %d reached the %d ceiling", size, feishu.MaxCardWireBytes)
@@ -1387,10 +1489,12 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 }
 
 func TestExecutionCardAckLossGroupedParksWithoutSend(t *testing.T) {
-	fx := &execCardFixture{dropFirst: true}
+	fx := &execCardFixture{dropFirst: true, patchAccept: "等待合并审批"}
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
-	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, groupedTestCard(), "")
+	card := executionUsageTestCard()
+	card.Phase, card.Finished = "ready_to_merge", true
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "验证结束 · 等待合并审批")
 	h.pollOutbox(t, ctx)
 
 	// The uncertain outcome parks the grouped row exactly once with its
@@ -1407,6 +1511,16 @@ func TestExecutionCardAckLossGroupedParksWithoutSend(t *testing.T) {
 	}
 	if got := fx.reads.Load(); got != 0 {
 		t.Fatalf("GETs=%d, want 0", got)
+	}
+
+	item, err := h.db.OutboxItem(ctx, execCardUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil || payload.IntakeCard == nil ||
+		len(payload.IntakeCard.RunUsage) != 3 || payload.ArchivedExecutionCard != nil {
+		t.Fatalf("parked snapshot lost usage or converted: %s error=%v", item.Payload, err)
 	}
 
 	h.pollOutbox(t, ctx)
@@ -1520,4 +1634,145 @@ func TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory(t *testing.T) 
 			t.Fatalf("final's own groups missing: %s", patch)
 		}
 	})
+}
+
+func executionUsageTestCard() *store.IntakeCard {
+	card := groupedTestCard()
+	// Legacy transport details can know the actor before the Worker row
+	// does. The exact run must display the same usage in both places.
+	card.Workers[0].ActorID = ""
+	card.RunUsage = map[int64]store.RunUsage{
+		8:  {Role: "worker", ActorID: "w-1", Model: "alpha", TokensIn: new(int64(1200)), TokensOut: new(int64(0))},
+		9:  {Role: "worker", ActorID: "w-1", Model: "beta_*<at>", TokensOut: new(int64(1_500_000))},
+		10: {Role: "lead", Model: "lead-model"},
+	}
+	return card
+}
+
+func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	card := executionUsageTestCard()
+	card.CardOnly = true
+	at := card.Workers[0].UpdatedAt
+	card.Workers = append(card.Workers, store.ExecutionWorker{
+		RunID: 11, ActorID: "w-2", Title: "🛠️ 仅模型", Status: "running", Activity: "正在思考", UpdatedAt: at,
+	})
+	card.Groups = append(card.Groups, store.ExecutionGroup{
+		RunID: 11, ActorID: "w-2", Role: "worker", Title: "🛠️ 仅模型",
+		Events: []store.ExecutionStep{{Text: "已派发", At: at}},
+	})
+	card.RunUsage[11] = store.RunUsage{
+		Role: "worker", ActorID: "w-2", Model: "silent", TokensIn: new(int64(0)), TokensOut: new(int64(0)),
+	}
+	enqueue := func(key, result string) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName,
+			ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		h.pollOutbox(t, ctx)
+	}
+	assertUsage := func(content, suffix, status string) {
+		t.Helper()
+		for _, want := range []string{
+			"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · " + status,
+			"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
+			"🛠️ 仅模型（silent） · 23:46:13 · 正在思考",
+			"🛠️ 仅模型（silent）\n23:46:13 · 已派发",
+			"🧑‍✈️ Lead（lead-model）",
+		} {
+			encoded, err := json.Marshal(want)
+			if err != nil || !strings.Contains(content, string(encoded[1:len(encoded)-1])) {
+				t.Fatalf("Feishu card missing %q in %s", want, content)
+			}
+		}
+	}
+	const firstSuffix = "（alpha，入 1.2K / 出 0；beta_*＜at>，出 1.5M）"
+	enqueue(execCardAnchor, "")
+	assertUsage(fx.createdCard(), firstSuffix, "正在思考")
+
+	usage := card.RunUsage[9]
+	usage.TokensOut = new(int64(1_600_000))
+	card.RunUsage[9] = usage
+	const secondSuffix = "（alpha，入 1.2K / 出 0；beta_*＜at>，出 1.6M）"
+	enqueue(execCardUpdateKey, "")
+	assertUsage(fx.lastPatchContent(), secondSuffix, "正在思考")
+
+	card.Phase, card.Finished = "merged", true
+	card.MergedTokens = "🪙 Token：🛠️ Worker(alpha) 入 1.2K · 🛠️ Worker(beta) 出 1.6M"
+	fx.patchMu.Lock()
+	fx.patchAccept = mergedCardHeader
+	fx.patchMu.Unlock()
+	enqueue(execCardAnchor+"/update/state/merged/3", "已合并交付")
+	merged := fx.lastPatchContent()
+	assertUsage(merged, secondSuffix, "正在思考")
+	if !strings.Contains(merged, card.MergedTokens) || fx.patches.Load() != 2 || fx.textReplies.Load() != 0 {
+		t.Fatalf("merged overview or patch counts missing: patches=%d text=%d %s", fx.patches.Load(), fx.textReplies.Load(), merged)
+	}
+}
+
+func TestExecutionUsageFinalRejectionSendsHydratedText(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "等待合并审批", patchStatus: http.StatusBadRequest, patchBody: `{"code":230099,"msg":"rejected"}`}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	progress := executionUsageTestCard()
+	previous := progress.RunUsage[9]
+	previous.TokensIn = new(int64(400))
+	progress.RunUsage[9] = previous
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, progress, "")
+	if err := h.db.CompleteOutbox(ctx, execCardUpdateKey, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := execCardAnchor + "/update/state/ready_to_merge/3"
+	final := &store.IntakeCard{Anchor: execCardAnchor, Phase: "ready_to_merge", Finished: true,
+		RunUsage: map[int64]store.RunUsage{9: {Role: "worker", ActorID: "w-1",
+			TokensIn: new(int64(0)), TokensOut: new(int64(2_000_000)), TerminalIn: true, TerminalOut: true}},
+	}
+	result := "验证结束 · 等待合并审批"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: result, IntakeCard: final})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: finalKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	suffix := "（alpha，入 1.2K / 出 0；beta_*＜at>，入 400 / 出 2M）"
+	texts := fx.texts()
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 || len(texts) != 1 {
+		t.Fatalf("rejected PATCH disposition: PATCH=%d GET=%d texts=%q", fx.patches.Load(), fx.reads.Load(), texts)
+	}
+	for _, want := range []string{
+		result,
+		"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · 正在思考",
+		"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
+		"🧑‍✈️ Lead（lead-model）\n23:46:13 · 已开始",
+		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+	} {
+		if !strings.Contains(texts[0], want) {
+			t.Errorf("fallback missing %q in %q", want, texts[0])
+		}
+	}
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != store.OutboxSent || persisted.Text != texts[0] || persisted.IntakeCard != nil ||
+		persisted.ExecutionCardPatchMessageID != "" || persisted.ArchivedExecutionCard == nil ||
+		len(persisted.ArchivedExecutionCard.RunUsage) != 3 || len(persisted.ArchivedExecutionCard.Groups) != 2 {
+		t.Fatalf("durable fallback payload or history: status=%s payload=%s", item.Status, item.Payload)
+	}
 }

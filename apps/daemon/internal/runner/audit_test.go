@@ -938,7 +938,7 @@ func TestExecutionAuditChangesRequiredSurvivesAuditEnqueueFailure(t *testing.T) 
 	}
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	const privatePhrase = "synthetic private trigger phrase"
 	const privateToken = "ghp_SyntheticTriggerToken"
@@ -1021,7 +1021,7 @@ func TestExecutionAuditReviewVerdictBoundariesCommitMilestones(t *testing.T) {
 	}{
 		{"wait", fmt.Sprintf(`{"decision":"WAIT","baseline":%q,"summary":"blocked","decisionBrief":"needs input"}`,
 			reviewCandidateHEAD), "manual", 3, 0, store.NeedsInput, store.Reviewing, 0, store.AuditWait,
-			"needs_input", "审查遇到需要人工处理的阻断。处理后回复即可重新审查。"},
+			"needs_input", "审查暂停。请回复情况，Lead 会核对后决定是否复审。"},
 		{"changes-escalated", changesVerdictText("over the limit"),
 			"manual", 1, 0, store.NeedsInput, store.Running, 1, store.AuditChangesRequired,
 			"needs_input", "达到配置的审查轮次上限。请确认如何处理以下审查发现。"},

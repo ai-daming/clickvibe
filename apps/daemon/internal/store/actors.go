@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -41,13 +42,16 @@ type Actor struct {
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 	ClosedAt         time.Time
+
+	// VerificationIssueDigest is an immutable Worker assignment snapshot.
+	VerificationIssueDigest string
 }
 
 // LeadActorID distinguishes the stable Lead actor across task mailboxes.
 func LeadActorID(taskID string) string { return taskID + ":lead" }
 
 const actorFields = `id,task_id,role,label,backend,model,session_id,session_dir,worktree_path,base_sha,target_files_json,
-	state,pid,process_start_time,last_action,last_summary,changed_files_json,created_at,updated_at,closed_at`
+	state,pid,process_start_time,last_action,last_summary,changed_files_json,created_at,updated_at,closed_at,verification_issue_digest`
 
 func (s *Store) Actor(ctx context.Context, taskID, id string) (Actor, error) {
 	return readActor(s.db.QueryRowContext(ctx, "SELECT "+actorFields+" FROM task_actors WHERE task_id=? AND id=?", taskID, id))
@@ -104,7 +108,7 @@ func readActor(row rowScanner) (Actor, error) {
 	var createdAt, updatedAt, closedAt int64
 	err := row.Scan(&a.ID, &a.TaskID, &a.Role, &a.Label, &a.Backend, &a.Model, &a.SessionID, &a.SessionDir,
 		&a.WorktreePath, &a.BaseSHA, &targets, &a.State, &a.PID, &a.ProcessStartTime, &a.LastAction,
-		&a.LastSummary, &changed, &createdAt, &updatedAt, &closedAt)
+		&a.LastSummary, &changed, &createdAt, &updatedAt, &closedAt, &a.VerificationIssueDigest)
 	if err != nil {
 		return Actor{}, ifMissing(err)
 	}
@@ -139,10 +143,10 @@ func (tx *Tx) CreateActor(a *Actor) error {
 		return err
 	}
 	res, err := tx.Exec(`INSERT INTO task_actors (`+actorFields+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
 		a.ID, a.TaskID, a.Role, a.Label, a.Backend, a.Model, a.SessionID,
 		a.SessionDir, a.WorktreePath, a.BaseSHA, targets, a.State, 0, "",
-		a.LastAction, a.LastSummary, changed, ns(a.CreatedAt), ns(a.UpdatedAt), 0)
+		a.LastAction, a.LastSummary, changed, ns(a.CreatedAt), ns(a.UpdatedAt), 0, a.VerificationIssueDigest)
 	if err != nil {
 		return err
 	}
@@ -186,16 +190,30 @@ func (tx *Tx) SaveActor(a *Actor) error {
 
 // ResolveActorModel records the actual model for a running actor, guarded by
 // the exact turn that reported it. Actor-backed history reads this same row.
+// Live resolution publishes run.model_resolved in the same transaction.
+// When the caller supplies the terminal status it is about to persist,
+// run.finished carries the resolved model.
 func (tx *Tx) ResolveActorModel(turn ActorTurn, reported string) (string, error) {
 	reported = strings.TrimSpace(reported)
 	var model string
-	err := tx.QueryRow(`UPDATE task_actors SET model=CASE
-			WHEN ? NOT IN ('','default') AND trim(model) IN ('','default') THEN ? ELSE model END
-		WHERE task_id=? AND id=? AND state='running'
-		AND EXISTS(SELECT 1 FROM actor_turns WHERE id=? AND task_id=? AND actor_id=? AND status='running')
-		RETURNING model`, reported, reported, turn.TaskID, turn.ActorID,
-		turn.ID, turn.TaskID, turn.ActorID).Scan(&model)
-	return model, ifMissing(err)
+	const active = ` WHERE task_id=? AND id=? AND state='running'
+		AND EXISTS(SELECT 1 FROM actor_turns WHERE id=? AND task_id=? AND actor_id=? AND status='running')`
+	err := tx.QueryRow("UPDATE task_actors SET model=?"+active+" AND trim(model) IN ('','default') AND ? NOT IN ('','default') RETURNING model",
+		reported, turn.TaskID, turn.ActorID,
+		turn.ID, turn.TaskID, turn.ActorID, reported).Scan(&model)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRow("SELECT model FROM task_actors"+active,
+			turn.TaskID, turn.ActorID, turn.ID, turn.TaskID, turn.ActorID).Scan(&model)
+		return model, ifMissing(err)
+	}
+	if err != nil {
+		return "", err
+	}
+	switch turn.Status {
+	case TurnDone, TurnAborted, TurnFailed:
+		return model, nil
+	}
+	return model, tx.emitRunModelResolved(turn.TaskID, turn.ID, model)
 }
 
 // ResetActorSession drops the durable backend session identity of the Lead
@@ -216,6 +234,36 @@ func (tx *Tx) ResetActorSession(taskID, id string) error {
 		return err
 	}
 	return requireOne(result)
+}
+
+// HydrateLeadActor binds the configured Lead identity to an existing legacy
+// idle placeholder actor: a canonical Lead row created by an older HITL
+// transaction with an empty worktree path and backend. The explicit UPDATE
+// matches only that blank idle placeholder on the canonical task lead ID, so
+// the actor's session identity, turn history and mailbox are preserved while
+// the configured backend, model, session directory, worktree and base SHA are
+// bound. A missing placeholder, a non-idle actor, a non-canonical identity or
+// an incomplete new identity is refused.
+func (tx *Tx) HydrateLeadActor(a *Actor) error {
+	if a.ID == "" || a.TaskID == "" || a.ID != LeadActorID(a.TaskID) {
+		return fmt.Errorf("%w: lead hydration requires the canonical lead actor identity", ErrConflict)
+	}
+	if a.State != ActorIdle || strings.TrimSpace(a.Backend) == "" || strings.TrimSpace(a.WorktreePath) == "" {
+		return fmt.Errorf("%w: lead hydration requires an idle actor with a backend and worktree", ErrConflict)
+	}
+	now := time.Now().UTC()
+	result, err := tx.Exec(`UPDATE task_actors SET backend=?, model=?, session_dir=?, worktree_path=?, base_sha=?, updated_at=?
+		WHERE task_id=? AND id=? AND role='lead' AND state=? AND TRIM(backend)='' AND TRIM(worktree_path)=''`,
+		a.Backend, a.Model, a.SessionDir, a.WorktreePath, a.BaseSHA, ns(now),
+		a.TaskID, a.ID, ActorIdle)
+	if err != nil {
+		return err
+	}
+	if err := requireOne(result); err != nil {
+		return err
+	}
+	a.UpdatedAt = now
+	return nil
 }
 
 func fileList(paths []string) []string {

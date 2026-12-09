@@ -555,7 +555,7 @@ func reviewApprovalLayers(report string) (string, string) {
 func detectReviewPause(prompt string) (phase, body string) {
 	heading, rest, _ := strings.Cut(prompt, "\n")
 	switch heading {
-	case reviewWaitHeading:
+	case reviewWaitHeading, reviewwait.LeadReplyHeading:
 		phase = feishu.PhaseReviewWait
 	case reviewRoundLimitHeading:
 		phase = feishu.PhaseReviewRoundLimit

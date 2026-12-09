@@ -24,14 +24,15 @@ const (
 )
 
 type actorOperation struct {
-	kind                string
-	ids                 []int64
-	reply               chan workerResponse
-	cancel              context.CancelFunc
-	cancelAdmission     context.CancelFunc
-	initialWorkerPrompt string
-	seedLead            bool
-	done                chan struct{}
+	kind            string
+	ids             []int64
+	reply           chan workerResponse
+	cancel          context.CancelFunc
+	cancelAdmission context.CancelFunc
+	worker          *workerTurnDispatch
+	seedLead        bool
+	issueDigest     *string
+	done            chan struct{}
 }
 
 type actorStop struct {
@@ -81,6 +82,8 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	}
 	if rt.actor.ID == c.leadID {
 		cfg.Env = c.config.LeadEnv
+	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
+		cfg.Env = c.workerEnv(rt.actor)
 	}
 	return cfg
 }
@@ -292,14 +295,52 @@ func (c *TaskController) leadSessionResetDue(rt *controllerActor) bool {
 }
 
 func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMessage, initial bool, reply chan workerResponse) error {
+	if rt.actor.Role == "worker" {
+		var err error
+		messages, err = c.prepareWorkerDispatch(rt, messages)
+		if err != nil || len(messages) == 0 {
+			return err
+		}
+	}
 	var initialPrompt string
 	if initial {
 		initialPrompt = c.config.LeadPrompt
 		if c.config.LeadIssueUnavailable {
 			initialPrompt = resumeLeadPrompt(c.config.Repo, c.task, c.config.Workspace.BaseSHA)
+		} else {
+			c.workerIssueDigest = c.config.VerificationIssueDigest
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	var worker *workerTurnDispatch
+	if rt.actor.Role == "worker" {
+		worker = &workerTurnDispatch{ids: ids, taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal}
+	}
+	var refreshedDigest *string
+	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
+		refreshCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+		replyContext, digest := c.config.LeadReplyContext(refreshCtx)
+		prompt += replyContext
+		refreshedDigest = digest
+		cancel()
+	}
+	if rt.turn != nil {
+		if interrupt {
+			c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
+			return nil
+		}
+		if rt.deferSteer {
+			answerWorker(reply, workerResponse{status: rt.status("queued")})
+			return nil
+		}
+	}
+	if rt.actor.ID == c.leadID {
+		digest := c.workerIssueDigest
+		if refreshedDigest != nil {
+			digest = *refreshedDigest
+		}
+		prompt += c.workerVerificationWake(messages, digest)
+	}
 	if rt.turn == nil {
 		var recap bool
 		if rt.actor.ID == c.leadID {
@@ -316,7 +357,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		// a new round can arrive with mailbox input, so the decision keys on
 		// the seed boundary, never on the mailbox trigger alone.
 		rt.resetSession = initial && c.leadSessionResetDue(rt)
-		if err := c.beginTurn(rt, trigger, &prompt, false, recap); err != nil {
+		if err := c.beginTurn(rt, trigger, &prompt, false, recap, worker); err != nil {
 			return err
 		}
 		if initial {
@@ -325,26 +366,26 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if rt.actor.ID == c.leadID && trigger != "system_nudge" {
 			c.noProgress = 0
 		}
-		return c.launchTurn(rt, prompt, ids, initial)
-	}
-	if interrupt {
-		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
-		return nil
-	}
-	if rt.deferSteer {
-		answerWorker(reply, workerResponse{status: rt.status("queued")})
-		return nil
+		err := c.launchTurn(rt, prompt, ids, initial, worker)
+		if err == nil && rt.operation != nil {
+			rt.operation.issueDigest = refreshedDigest
+		}
+		return err
 	}
 	c.startOperation(rt, actorSteer, ids, reply, func(ctx context.Context, driver SessionDriver) error {
 		if steer, ok := driver.(interface {
 			SendRunning(context.Context, string, SendMode) error
 		}); ok {
-			return steer.SendRunning(ctx, prompt, SendSteer)
+			return c.sendActorPrompt(ctx, driver, worker, func(ctx context.Context) error {
+				return steer.SendRunning(ctx, prompt, SendSteer)
+			})
 		}
 		// A driver without a strict running-turn operation must defer the
 		// message to avoid accidentally opening a second, unrecorded turn.
 		return ErrSteerUnsupported
 	})
+	rt.operation.worker = worker
+	rt.operation.issueDigest = refreshedDigest
 	return nil
 }
 
@@ -405,7 +446,10 @@ func (c *TaskController) hasFreshLeadReply(previous *store.ActorTurn) (bool, err
 	return true, nil
 }
 
-func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64, seedLead bool) error {
+func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64, seedLead bool, worker *workerTurnDispatch) error {
+	if worker != nil {
+		worker.handoff = c.handoffSignal
+	}
 	var initialize bool
 	cfg := c.sessionConfig(rt)
 	if rt.driver == nil {
@@ -435,6 +479,9 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 				defer cancel()
 			}
 			if err := driver.Start(startCtx, cfg); err != nil {
+				if worker != nil {
+					return workerDispatchError{phase: "Worker session startup", cause: err}
+				}
 				return err
 			}
 		}
@@ -444,14 +491,14 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 		if d, ok := driver.(DetachableSession); ok {
 			d.SetTurnAnchor(anchor)
 		}
-		return driver.Send(ctx, prompt, SendSteer)
+		return c.sendActorPrompt(ctx, driver, worker, func(ctx context.Context) error {
+			return driver.Send(ctx, prompt, SendSteer)
+		})
 	}
 	if pi {
 		c.startOperationTimeout(rt, actorLaunch, ids, nil, 0, work)
 		rt.operation.seedLead = seedLead
-		if rt.actor.Role == "worker" && rt.turn.TriggerKind == "initial" {
-			rt.operation.initialWorkerPrompt = prompt
-		}
+		rt.operation.worker = worker
 		return nil
 	}
 	if initialize {
@@ -460,10 +507,12 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 			// actor command window must not cut it off, so a fresh Codex
 			// launch runs without that extra cap (Send still bounds turns).
 			c.startOperationTimeout(rt, actorLaunch, ids, nil, 0, work)
+			rt.operation.worker = worker
 			return nil
 		}
 	}
 	c.startOperation(rt, actorLaunch, ids, nil, work)
+	rt.operation.worker = worker
 	return nil
 }
 
@@ -544,6 +593,7 @@ func (c *TaskController) receive(update actorUpdate) error {
 		if event.Kind != SessionExited {
 			rt.lastActivity = time.Now()
 		}
+		rt.timing.observeEvent(event)
 		if rt.operation != nil && (event.Kind == SessionTurnFinished || event.Kind == SessionExited || len(rt.events) > 0) {
 			rt.events = append(rt.events, event)
 			return nil
@@ -559,14 +609,26 @@ func (c *TaskController) receive(update actorUpdate) error {
 func (c *TaskController) finishOperation(rt *controllerActor, operationErr error) error {
 	op := rt.operation
 	rt.operation = nil
+	if op.issueDigest != nil {
+		switch {
+		case operationErr == nil:
+			c.workerIssueDigest = *op.issueDigest
+		case errors.Is(operationErr, ErrSteerUnsupported), errors.Is(operationErr, ErrSessionIdle):
+			// The new Issue body was not delivered.
+		default:
+			c.workerIssueDigest = ""
+		}
+	}
 	eventErr := c.saveDriverIdentity(c.ctx, rt)
 	switch op.kind {
 	case actorLaunch:
-		if errors.Is(operationErr, errPiAdmission) && (rt.stop != nil || c.quiescing) {
+		if (errors.Is(operationErr, errPiAdmission) && (rt.stop != nil || c.quiescing)) ||
+			(op.worker != nil && workerDispatchDeferred(operationErr)) {
 			if rt.stop != nil {
 				return errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
 			}
-			return errors.Join(eventErr, c.finishUnsentPiTurn(rt, op))
+			eventErr = errors.Join(eventErr, c.finishUnsentTurn(rt, op, operationErr))
+			break
 		}
 		if operationErr != nil {
 			rt.blocked = true
@@ -575,19 +637,31 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 			event := SessionEvent{Err: operationErr, Model: reportedSessionModel(rt.driver)}
 			eventErr = errors.Join(eventErr, c.releaseDriver(c.ctx, rt), c.finishFromEvent(rt, event))
 		} else {
-			eventErr = errors.Join(eventErr, c.markDelivered(rt, op.ids))
+			eventErr = errors.Join(eventErr, c.finishActorSend(rt, op, true))
 		}
 	case actorSteer:
 		switch {
 		case operationErr == nil:
-			eventErr = errors.Join(eventErr, c.markDelivered(rt, op.ids))
+			eventErr = errors.Join(eventErr, c.finishActorSend(rt, op, true))
 			answerWorker(op.reply, workerResponse{status: rt.status("steered"), err: eventErr})
 		case errors.Is(operationErr, ErrSteerUnsupported), errors.Is(operationErr, ErrSessionIdle):
+			eventErr = errors.Join(eventErr, c.finishActorSend(rt, op, false))
 			rt.deferSteer = true
+			answerWorker(op.reply, workerResponse{status: rt.status("queued")})
+		case op.worker != nil && workerDispatchDeferred(operationErr):
+			rt.mailDirty = true
 			answerWorker(op.reply, workerResponse{status: rt.status("queued")})
 		default:
 			rt.deferSteer = true
-			answerWorker(op.reply, workerResponse{status: rt.status("queued"), err: operationErr})
+			delivery := "queued"
+			if op.worker != nil && op.worker.issued {
+				delivery = "uncertain"
+				operationErr = workerDispatchError{
+					phase: "Worker steer outcome uncertain (inspect the active turn before issuing another command)",
+					cause: operationErr,
+				}
+			}
+			answerWorker(op.reply, workerResponse{status: rt.status(delivery), err: operationErr})
 		}
 	case actorAbort:
 		if operationErr != nil && !errors.Is(operationErr, ErrSessionIdle) {
@@ -614,34 +688,53 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 	return eventErr
 }
 
-// The new owner can deliver the pending mailbox again because no prompt was
-// sent. A Worker spawn's assignment has no mailbox entry until this point.
-func (c *TaskController) finishUnsentPiTurn(rt *controllerActor, op *actorOperation) error {
-	action := "handoff"
-	if op.seedLead {
-		action = leadAdmissionHandoff
-	}
-	var extra func(*store.Tx) error
-	if op.initialWorkerPrompt != "" {
-		extra = func(tx *store.Tx) error {
-			return c.enqueueTx(tx, rt.actor.ID, c.leadID, "steer", false, map[string]string{"message": op.initialWorkerPrompt})
+// The prompt stayed in its original mailbox position. A subsequent scan
+// applies the same eligibility check even across a controller handoff.
+func (c *TaskController) finishUnsentTurn(rt *controllerActor, op *actorOperation, cause error) error {
+	action, summary := "worker_dispatch_deferred", "Worker prompt issue deferred: "+cause.Error()
+	if c.handoffRequested() {
+		action = "handoff"
+		if op.worker == nil {
+			summary = "Pi turn admission interrupted by daemon handoff"
+		}
+		if op.seedLead {
+			action = leadAdmissionHandoff
 		}
 	}
 	return c.finishTurn(c.ctx, rt, SessionEvent{
-		Aborted: true, Text: "Pi turn admission interrupted by daemon handoff",
-	}, store.ActorIdle, action, extra)
+		Aborted: true, Text: summary,
+	}, store.ActorIdle, action, nil)
 }
 
-func (c *TaskController) markDelivered(rt *controllerActor, ids []int64) error {
-	if len(ids) == 0 {
+func (c *TaskController) finishActorSend(rt *controllerActor, op *actorOperation, delivered bool) error {
+	if len(op.ids) == 0 || (!delivered && op.worker == nil) {
 		return nil
 	}
-	return c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
-		return tx.MarkActorMessagesDelivered(c.task.ID, rt.actor.ID, ids)
+	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		if rt.actor.ID == c.leadID {
+			if rt.turn == nil {
+				return store.ErrConflict
+			}
+			return tx.DeliverLeadTurnInputs(*rt.turn, op.ids)
+		}
+		if !op.worker.issued {
+			return nil
+		}
+		return tx.SettleIssuedWorkerMessages(c.task.ID, rt.actor.ID, op.ids, delivered)
 	})
+	if err != nil && op.worker != nil {
+		return workerDispatchError{phase: "Worker dispatch settlement", cause: err}
+	}
+	return err
 }
 
 func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) error {
+	if rt.timing != nil && event.Kind == SessionTurnFinished && !event.EmittedAt.IsZero() {
+		// Terminal queue wait is exactly the terminal event's driver-stamped
+		// emission time until it enters sessionEvent, before any worker work.
+		rt.timing.TerminalQueueMeasured = true
+		rt.timing.TerminalQueueWait = time.Since(event.EmittedAt)
+	}
 	switch event.Kind {
 	case SessionExited:
 		return errors.Join(c.releaseDriver(c.ctx, rt), c.finishExited(rt, event))
@@ -676,7 +769,11 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 		if rt.replyRecap == replyRecapPending {
 			trace = rt.log.TracePrivate
 		}
-		if err := trace(c.ctx, c.config.Store, entry); err != nil {
+		traceCtx := rt.traceCtx
+		if traceCtx == nil {
+			traceCtx = c.ctx
+		}
+		if err := trace(traceCtx, c.config.Store, entry); err != nil {
 			return err
 		}
 	}
@@ -789,6 +886,7 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	turn.Summary = actorTurnSummary(event)
 	actor := rt.actor
 	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
+	txStart := time.Now()
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
 		if reported := persistedModel(actor.Backend, event); !store.ModelUnresolved(reported) && store.ModelUnresolved(actor.Model) {
 			model, err := tx.ResolveActorModel(turn, reported)
@@ -805,15 +903,25 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 		}
 		return nil
 	})
+	if rt.timing != nil {
+		rt.timing.StoreTxDuration = time.Since(txStart)
+	}
 	if err != nil {
 		return err
 	}
+	logStart := time.Now()
 	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
+	if rt.timing != nil {
+		rt.timing.FinishDuration = time.Since(logStart)
+	}
 	if rt.replyRecap != replyRecapNone {
 		rt.log.ClearReplyRecapMarker()
 		rt.replyRecap = replyRecapNone
 	}
 	rt.turn, rt.latest, rt.log = nil, &turn, nil
+	// One slog.Info line per completed turn, after the raw log is finished.
+	rt.timing.report()
+	rt.timing, rt.traceCtx = nil, nil
 	if turn.Status == store.TurnDone {
 		// Keep the context-evidence anchor current for the next seed boundary.
 		rt.lastDone = rt.latest
@@ -874,7 +982,7 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		messages, readErr := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
 		switch {
 		case readErr != nil:
-			err = readErr
+			err = workerDispatchError{phase: "Worker replacement mailbox read", cause: readErr}
 		case len(messages) == 0:
 			err = errors.New("replacement steering is no longer pending")
 		default:

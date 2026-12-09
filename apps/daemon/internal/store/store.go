@@ -42,14 +42,15 @@ var (
 )
 
 type Store struct {
-	db                *sql.DB
-	lock              *os.File
-	retention         int
-	watchMu           sync.Mutex
-	watches           map[string]map[chan struct{}]struct{}
-	unattachedRunners atomic.Pointer[unattachedRunnerCounts]
-	holdsMu           sync.Mutex
-	holds             map[string]string
+	db                  *sql.DB
+	lock                *os.File
+	retention           int
+	watchMu             sync.Mutex
+	watches             map[string]map[chan struct{}]struct{}
+	unattachedRunners   atomic.Pointer[unattachedRunnerCounts]
+	holdsMu             sync.Mutex
+	holds               map[string]string
+	failedFinalizations map[string]int64
 }
 
 func Open(path string, retention int) (*Store, error) {

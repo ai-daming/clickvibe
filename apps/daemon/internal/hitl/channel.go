@@ -15,6 +15,7 @@ type HumanResponse struct {
 	Revision    int64
 	Action      string
 	Text        string
+	commentID   int64
 }
 
 type FeedbackChannel interface {
@@ -25,6 +26,7 @@ type FeedbackChannel interface {
 
 // ControlAPI opens an attention and publishes it to SSE in the same
 // transaction as the task transition. Its ingress pushes responses to Apply.
+// A reconcile pause requires the caller's current task revision.
 //
 // ProduceReconcileEvidence, when set, binds fresh reconcile pause evidence
 // inside the transition transaction: it receives the in-transaction task
@@ -52,11 +54,14 @@ func (c ControlAPI) Notify(ctx context.Context, att store.Attention, task store.
 	default:
 		return ErrInvalid
 	}
-	if c.ProduceReconcileEvidence == nil || att.Kind != KindReconcileRequired {
+	if att.Kind != KindReconcileRequired {
 		return c.Store.SetAttention(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt)
 	}
+	if c.ProduceReconcileEvidence == nil {
+		return c.Store.SetAttentionFrom(ctx, task, waiting, att.Kind, att.Prompt, nil)
+	}
 	produce := c.ProduceReconcileEvidence
-	return c.Store.SetAttentionEvidence(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt,
+	return c.Store.SetAttentionFrom(ctx, task, waiting, att.Kind, att.Prompt,
 		func(tx *store.Tx, current store.Task) (string, error) {
 			return produce(ctx, tx, current, att)
 		})
@@ -86,12 +91,43 @@ func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChann
 	responses, pollErr := channel.PollResponses(ctx)
 	errs := []error{pollErr}
 	for _, response := range responses {
-		raw, err := json.Marshal(payload{Text: response.Text, AttentionID: &response.AttentionID, Revision: &response.Revision})
+		input := payload{Text: response.Text}
+		if response.AttentionID != 0 {
+			input.AttentionID, input.Revision = &response.AttentionID, &response.Revision
+		}
+		raw, err := json.Marshal(input)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		err = db.Change(ctx, func(tx *store.Tx) error {
+			if channel.Name() == ChannelGitHubComment && response.commentID > 0 {
+				if response.AttentionID == 0 {
+					current, err := tx.Task(response.TaskID)
+					if err != nil {
+						return err
+					}
+					if current.State != store.Running && current.State != store.Reviewing {
+						return store.ErrConflict
+					}
+					if _, err := tx.OpenAttention(response.TaskID); !errors.Is(err, store.ErrNotFound) {
+						if err != nil {
+							return err
+						}
+						return store.ErrConflict
+					}
+				}
+				fresh, err := tx.RecordGitHubTaskComment(response.TaskID, response.commentID)
+				if err != nil || !fresh {
+					return err
+				}
+				if response.AttentionID != 0 {
+					fresh, err = tx.RecordAttentionComment(response.AttentionID, response.commentID)
+					if err != nil || !fresh {
+						return err
+					}
+				}
+			}
 			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged" || response.Action == "cancel" && attentionRequiresReconcile(tx, response.TaskID)) {
 				if err := beforeResolve(ctx, tx, response.TaskID); err != nil {
 					return err
