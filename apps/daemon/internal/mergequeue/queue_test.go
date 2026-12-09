@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -706,26 +707,42 @@ func relayTunnel(client net.Conn, clientIn io.Reader, upstream net.Conn) {
 
 func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
 	t.Run("http-407-quiet-prefix", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "http", "", true, false)
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", cleanPrefix: true})
 	})
 	t.Run("http-407-after-oversized-build-output", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "http",
-			`awk 'BEGIN { for (i=0; i<400; i++) print "integration check preparing dependency cache and build configuration" }'`, false, false)
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http",
+			buildOutput: `awk 'BEGIN { for (i=0; i<400; i++) print "integration check preparing dependency cache and build configuration" }'`})
 	})
 	t.Run("http-407-without-final-newline", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "http", "", false, true)
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", stripNewline: true})
 	})
 	t.Run("socks5h-auth-rejected-then-accepted", func(t *testing.T) {
-		testMergeQueueProxyRecovery(t, "socks5h", "", false, false)
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "socks5h"})
 	})
 }
 
-func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, cleanPrefix, stripNewline bool) {
+func TestMergeQueueProxyConnectTimeoutRecoversOriginalDelivery(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy timeout fixture requires curl: %v", err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl})
+}
+
+type proxyRecoveryOptions struct {
+	scheme       string
+	buildOutput  string
+	cleanPrefix  bool
+	stripNewline bool
+	curl         string // When set, stall CONNECT until curl's connection timeout.
+}
+
+func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	t.Helper()
 	git, remote, seed := newFixture(t)
 	q, _, _ := testQueue(t)
 	first, reviewed := testRequest(0), testRequest(1)
-	if cleanPrefix {
+	if opts.cleanPrefix {
 		first.Head = pushChange(t, seed, first.TaskID, "first.txt")
 	}
 	reviewed.Head = pushChange(t, seed, reviewed.TaskID, "independently-reviewed.txt")
@@ -737,12 +754,14 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	var requests atomic.Int32
 	var proxyURL string
 	expectedCause := "CONNECT tunnel failed, response 407"
+	expectedExit := "exit status 128"
 	credentials := proxyFixtureUser + ":" + proxyFixturePassword + "@"
-	if scheme == "socks5h" {
+	if opts.scheme == "socks5h" {
 		expectedCause = "User was rejected by the SOCKS5 server (1 1)."
 		proxyURL = "socks5h://" + credentials +
 			startSOCKS5AuthFixture(t, &ready, &requests, dependency.Listener.Addr().String())
 	} else {
+		release := make(chan struct{})
 		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect || r.Host != proxyFixtureHost+":443" {
 				http.Error(w, "unexpected proxy request", http.StatusBadRequest)
@@ -750,6 +769,13 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 			}
 			requests.Add(1)
 			if !ready.Load() {
+				if opts.curl != "" {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
 				w.Header().Set("Proxy-Authenticate", `Basic realm="review-fixture"`)
 				w.WriteHeader(http.StatusProxyAuthRequired)
 				return
@@ -776,6 +802,7 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 			relayTunnel(client, rw, upstream)
 		}))
 		t.Cleanup(proxy.Close)
+		t.Cleanup(func() { close(release) })
 		proxyURL = strings.Replace(proxy.URL, "http://", "http://"+credentials, 1)
 	}
 	git.Proxy = config.Proxy{URL: proxyURL}
@@ -788,7 +815,7 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	// The quiet variant queues a clean prefix first: only the later
 	// cumulative prefix needs the dependency, so the first prefix can
 	// land while the second pauses on the rejecting proxy.
-	if cleanPrefix {
+	if opts.cleanPrefix {
 		if _, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
 			Lane: first.Lane, TaskID: first.TaskID, Ref: first.Ref, Head: first.Head,
 		}); err != nil {
@@ -798,7 +825,12 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	reviewed.Remote, reviewed.Branch = remote, "dev"
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
 	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
-	if stripNewline {
+	if opts.curl != "" {
+		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
+		expectedCause = "curl: (28) Connection timed out after "
+		expectedExit = "exit status 28"
+	}
+	if opts.stripNewline {
 		dependencyCheck = `output=$(` + dependencyCheck + ` 2>&1)
 		status=$?
 		printf '%s' "$output" >&2
@@ -806,15 +838,18 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	}
 	reviewed.CheckCommand = `if test -f independently-reviewed.txt; then
 		printf 'check\n' >> "$REVIEW_CHECK_LOG" || exit
-		` + buildOutput + `
+		` + opts.buildOutput + `
 		` + dependencyCheck + `
 	fi`
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
 	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) || requests.Load() == 0 ||
-		!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), "exit status 128") ||
+		!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
 		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
-		t.Fatalf("expected rejected %s with a redacted infrastructure cause, got %v (%d requests)", scheme, err, requests.Load())
+		t.Fatalf("expected %s proxy failure with a redacted cause, got %v (%d requests)", opts.scheme, err, requests.Load())
+	}
+	if opts.curl != "" && requests.Load() != 1 {
+		t.Fatalf("timed-out check sent %d CONNECTs, want one", requests.Load())
 	}
 	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\n" {
 		t.Fatalf("proxy failure reran the logical check: %q, %v", checks, err)
@@ -825,7 +860,7 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 		t.Fatalf("original delivery was disturbed: %+v, %v", paused, err)
 	}
 	tip := sh(t, remote, "rev-parse", "refs/heads/dev")
-	if cleanPrefix {
+	if opts.cleanPrefix {
 		sh(t, remote, "merge-base", "--is-ancestor", first.Head, tip)
 		if files := sh(t, remote, "ls-tree", "-r", "--name-only", tip); strings.Contains(files, "independently-reviewed.txt") {
 			t.Fatal("the failed prefix reached the target")
@@ -838,17 +873,20 @@ func testMergeQueueProxyRecovery(t *testing.T, scheme, buildOutput string, clean
 	// original request: the preserved head must land as an ancestor of
 	// the target through the working tunnel.
 	ready.Store(true)
-	rejectedRequests := requests.Load()
+	failedRequests := requests.Load()
 	result, err := q.Submit(t.Context(), reviewed)
-	if err != nil || requests.Load() <= rejectedRequests || result.Candidate != sh(t, remote, "rev-parse", "refs/heads/dev") {
+	if err != nil || requests.Load() <= failedRequests || result.Candidate != sh(t, remote, "rev-parse", "refs/heads/dev") {
 		t.Fatalf("original Submit did not land through the working proxy: %+v, %v", result, err)
+	}
+	if opts.curl != "" && requests.Load() != failedRequests+1 {
+		t.Fatalf("recovered curl check sent %d CONNECTs, want one", requests.Load()-failedRequests)
 	}
 	sh(t, remote, "merge-base", "--is-ancestor", reviewed.Head, result.Candidate)
 	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\ncheck\n" {
 		t.Fatalf("expected one check per explicit submission: %q, %v", checks, err)
 	}
 
-	if !cleanPrefix {
+	if !opts.cleanPrefix && opts.curl == "" {
 		return
 	}
 	failing := reviewed

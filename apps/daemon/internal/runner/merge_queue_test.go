@@ -615,12 +615,26 @@ func TestQueueProtectedBranchRequiresExactApproval(t *testing.T) {
 }
 
 func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
-	// Inject the check's Git diagnostic. The mergequeue fixture exercises
-	// the actual CONNECT failure, while this test drives the runner and HITL.
+	t.Run("CONNECT authentication", func(t *testing.T) {
+		testQueueCheckProxyPauseAndResume(t, "fatal: unable to access 'https://dependency.invalid/repo.git/': CONNECT tunnel failed, response 407",
+			"CONNECT tunnel failed, response 407", "128")
+	})
+	t.Run("curl connection timeout", func(t *testing.T) {
+		const diagnostic = "curl: (28) Connection timed out after 500 milliseconds"
+		testQueueCheckProxyPauseAndResume(t, diagnostic, diagnostic, "28")
+	})
+}
+
+func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status string) {
+	t.Helper()
+	// Inject the diagnostic here to exercise runner and HITL recovery. The
+	// mergequeue tests exercise the actual CONNECT failures.
+	t.Setenv("QUEUE_PROXY_DIAGNOSTIC", diagnostic)
+	t.Setenv("QUEUE_PROXY_EXIT_STATUS", status)
 	t.Setenv("QUEUE_PROXY_READY", filepath.Join(t.TempDir(), "ready"))
 	f := newQueueEndToEndFixture(t, `if test ! -f "$QUEUE_PROXY_READY"; then
-		printf '%s\n' "fatal: unable to access 'https://dependency.invalid/repo.git/': CONNECT tunnel failed, response 407" "$https_proxy" >&2
-		exit 128
+		printf '%s\n' "$QUEUE_PROXY_DIAGNOSTIC" "$https_proxy" >&2
+		exit "$QUEUE_PROXY_EXIT_STATUS"
 	fi`)
 	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
 	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{
@@ -653,7 +667,7 @@ func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
 	attention, err := f.db.OpenAttention(f.ctx, admitted.ID)
 	if err != nil || attention.Kind != hitl.KindReconcileRequired ||
 		attention.Prompt != paused.ReconcileReason || !strings.Contains(attention.Prompt, "合并交付") ||
-		!strings.Contains(attention.Prompt, "CONNECT tunnel failed, response 407") ||
+		!strings.Contains(attention.Prompt, cause) || !strings.Contains(attention.Prompt, "exit status "+status) ||
 		strings.Contains(attention.Prompt, "queue-fixture-") || strings.ContainsAny(attention.Prompt, "\r\n") {
 		t.Fatalf("unexpected reconcile attention: %+v (%v)", attention, err)
 	}

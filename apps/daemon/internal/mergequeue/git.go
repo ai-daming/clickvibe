@@ -58,8 +58,8 @@ var (
 	// mutated tracked state or HEAD in the candidate worktree.
 	ErrCheckFailed = errors.New("mergequeue: integration check failed")
 
-	// errCheckProxy indicates a recognized proxy failure during Check.
-	errCheckProxy = errors.New("mergequeue: check blocked by proxy failure")
+	// errCheckProxy indicates a network failure that leaves the change queued.
+	errCheckProxy = errors.New("mergequeue: check blocked by network failure")
 )
 
 // ConflictError reports a merge conflict at the zero-based change index.
@@ -157,10 +157,11 @@ var (
 	oidPattern = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z|\A[0-9a-fA-F]{64}\z`)
 	// matches the machine-readable porcelain rejection line:
 	// "!\t<old>:<new>\t[rejected] (stale info)"
-	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
-	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
-	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
-	checkSOCKSReject  = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
+	staleInfoPattern        = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
+	checkCurlError          = regexp.MustCompile(`^curl: \([0-9]+\) `)
+	checkCurlConnectTimeout = regexp.MustCompile(`^Connection timed out after [0-9]+ milliseconds$`)
+	checkConnectError       = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
+	checkSOCKSReject        = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
 )
 
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
@@ -555,7 +556,7 @@ func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
 // Check runs the shell command inside the candidate worktree and fails on
 // canceled checks, failed checks, tracked changes to the index or worktree,
 // or a HEAD mutation. Untracked build output is allowed. Check failures
-// wrap ErrCheckFailed. Recognized proxy failures and context cancellation
+// wrap ErrCheckFailed. Recognized network failures and context cancellation
 // are reported separately so the coordinator can preserve the queued change.
 func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
@@ -618,8 +619,7 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	return nil
 }
 
-// proxyDiagMatcher extracts a concrete proxy cause from a Git/libcurl line.
-// Generic connection failures must name the configured endpoint.
+// proxyDiagMatcher extracts a network failure cause when a proxy is configured.
 func proxyDiagMatcher(proxyURL string) func(string) string {
 	proxy, err := url.Parse(proxyURL)
 	if err != nil || proxy.Hostname() == "" {
@@ -644,6 +644,11 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 			_, detail, _ = strings.Cut(rest, "': ")
 		} else if prefix := checkCurlError.FindString(line); prefix != "" {
 			detail = strings.TrimPrefix(line, prefix)
+			// Curl's bare connection timeout can also come from a direct
+			// origin connection when the check bypasses the configured proxy.
+			if prefix == "curl: (28) " && checkCurlConnectTimeout.MatchString(detail) {
+				return line
+			}
 		}
 		switch detail {
 		case "CONNECT tunnel failed, response 407", "Received HTTP code 407 from proxy after CONNECT",

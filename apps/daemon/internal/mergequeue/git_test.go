@@ -663,6 +663,7 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	const tunnel = "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 407"
+	const curlConnectTimeout = "curl: (28) Connection timed out after 500 milliseconds"
 	const progress = "ordinary check progress\n"
 	noisy := strings.Repeat(progress, checkOutputLimit/len(progress)+1)
 	httpProxy := config.Proxy{URL: "http://fixture-user:fixture-password@proxy.invalid:3128"}
@@ -691,6 +692,10 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached"},
 		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy,
 			wantDetail: "Proxy CONNECT aborted due to timeout"},
+		{name: "curl connection phase timeout with configured proxy", output: curlConnectTimeout, want: errCheckProxy,
+			wantDetail: "Connection timed out after 500 milliseconds"},
+		{name: "curl connection phase timeout after noisy output at EOF", output: noisy + curlConnectTimeout,
+			unterminated: true, want: errCheckProxy, wantDetail: curlConnectTimeout},
 		{name: "SOCKS5 rejection", output: "curl: (7) User was rejected by the SOCKS5 server (1 1).", socks: true, want: errCheckProxy,
 			wantDetail: "User was rejected by the SOCKS5 server (1 1)."},
 		{name: "diagnostic after ordinary lines", output: noisy + tunnel, want: errCheckProxy,
@@ -702,7 +707,14 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		// Anything else stays an ordinary check failure.
 		{name: "application HTTP 407", output: "curl: (22) The requested URL returned error: 407", want: ErrCheckFailed},
 		{name: "plain application message", output: "application test expected CONNECT tunnel failed, response 407", want: ErrCheckFailed},
-		{name: "generic timeout", output: "curl: (28) Connection timed out after 100 milliseconds", want: ErrCheckFailed},
+		{name: "generic timeout", output: "Connection timed out after 500 milliseconds", want: ErrCheckFailed},
+		{name: "curl timeout without a connection phase", output: "curl: (28) Timeout was reached", want: ErrCheckFailed},
+		{name: "operation timeout after connection", output: "curl: (28) Operation timed out after 500 milliseconds with 0 bytes received", want: ErrCheckFailed},
+		{name: "connection timeout with unrelated curl code", output: strings.Replace(curlConnectTimeout, "(28)", "(56)", 1), want: ErrCheckFailed},
+		{name: "Git timeout without a proxy endpoint", output: "fatal: unable to access 'https://dependency.invalid/': Connection timed out after 500 milliseconds", want: ErrCheckFailed},
+		{name: "connection timeout with a prefix", output: "test log: " + curlConnectTimeout, want: ErrCheckFailed},
+		{name: "connection timeout with a suffix", output: curlConnectTimeout + " during transfer", want: ErrCheckFailed},
+		{name: "curl connection timeout without configured proxy", output: curlConnectTimeout, disabled: true, want: ErrCheckFailed},
 		{name: "different host", output: "curl: (7) Failed to connect to dependency.invalid port 3128 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "different port", output: "curl: (7) Failed to connect to proxy.invalid port 8080 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "TLS reset naming the proxy", output: "curl: (35) OpenSSL SSL_connect: Connection reset in connection to proxy.invalid port 3128", want: ErrCheckFailed},
