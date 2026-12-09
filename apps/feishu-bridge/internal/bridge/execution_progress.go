@@ -1393,7 +1393,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			return false, err
 		}
 	}
-	if ref.localActivity {
+	if ref.localProgress != nil {
 		// A missing card still needs live discovery. With an existing card,
 		// an unproven scope can only checkpoint the counters.
 		if first {
@@ -1480,6 +1480,10 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		card.LastExecutionEvent = id
 	}
 
+	if ref.localProgress != nil {
+		*ref.localProgress = ref.state
+	}
+
 	knownRun := card.RunUsage[usage.runID]
 	var priorWorkers []store.ExecutionWorker
 	if old != nil && !otherTask {
@@ -1519,7 +1523,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		return false, s.checkpointExecutionUsage(ctx, checkpointKey, ref, eventID, card)
 	}
 	if reply == nil && final == "" && !resumeCheck && !visual {
-		if usageChanged && !ref.localActivity {
+		if usageChanged && ref.localProgress == nil {
 			proven, err := s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
 			if err != nil {
 				return false, err

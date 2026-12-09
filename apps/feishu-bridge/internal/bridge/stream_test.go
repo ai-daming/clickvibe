@@ -3122,3 +3122,161 @@ func TestExecutionUsageActivityKeepsColdDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionUsageReconnectProgressModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, progressType, action string
+		unconfirmed, finished            bool
+	}{
+		{name: "verbose", mode: "verbose", progressType: "thinking"},
+		{name: "verbose unconfirmed", mode: "verbose", progressType: "thinking", unconfirmed: true},
+		{name: "verbose without detail", mode: "verbose", progressType: "turn"},
+		{name: "transport", mode: "compact", progressType: "transport_notice", action: "reconnect 2/5"},
+		{name: "verbose transport", mode: "verbose", progressType: "transport_notice", action: "reconnect 2/5"},
+		{name: "transport unconfirmed", mode: "compact", progressType: "transport_notice", action: "reconnect 2/5", unconfirmed: true},
+		{name: "transport after finish", mode: "compact", progressType: "transport_notice", action: "reconnect 2/5", finished: true},
+		{name: "quiet transport", mode: "quiet", progressType: "transport_notice", action: "reconnect 2/5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := testRoute(tc.mode)
+			svc, db := newTestService(t, route)
+			clock := newFakeClock()
+			svc.Now = clock.Now
+			task := testTask(stateRunning)
+			binding := seedBinding(t, db, testIssue, testRequester, task.State)
+			if err := db.UpdateBindingTask(ctx, testIssue, testNode, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			ref := svc.executionTaskRef(route, binding, &task)
+			// A quiet route can inherit a card from the previous route mode.
+			ref.mode = "compact"
+			warm := &nodeState{taskIndex: map[string]taskRef{task.ID: ref}}
+			run := daemonclient.RunLifecycle{TaskID: task.ID, RunID: 8, Role: "worker", ActorID: "actor-a", Model: "m"}
+			sendRunFrame(t, svc, warm, "19", "run.started", run)
+			anchor := executionCardKey(testIssue)
+			if tc.unconfirmed {
+				if eligible, err := db.BeginOutbox(ctx, anchor); err != nil || !eligible {
+					t.Fatalf("begin unconfirmed create: eligible=%v err=%v", eligible, err)
+				}
+			} else if err := db.CompleteOutbox(ctx, anchor, "om_card"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.finished {
+				run.Status = "done"
+				sendRunFrame(t, svc, warm, "20", "run.finished", run)
+			}
+			before, previous := latestExecutionCard(t, db, anchor)
+			gets := 0
+			client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/"+task.ID {
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+					gets++
+					http.Error(w, "fixture detail service unavailable", http.StatusServiceUnavailable)
+				}),
+			})
+			svc.Owners[testRepo] = client
+			cold := &nodeState{
+				client: client, taskIndex: make(map[string]taskRef),
+				progress: make(map[string]*progressWindow), revs: make(map[string]int64),
+			}
+			send := func(id string, spent int64, elapsed int64) {
+				t.Helper()
+				data, err := json.Marshal(map[string]any{
+					"task_id": task.ID, "run_id": 8, "role": "worker", "actor_id": "actor-a",
+					"type": tc.progressType, "action": tc.action, "tokens_in": spent, "elapsed_ms": elapsed,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = svc.handleEvent(ctx, cold, daemonclient.Event{ID: id, Type: "run.progress", Data: data})
+				if gets != 0 || err != nil {
+					t.Fatalf("progress %s detail GETs=%d error=%v", id, gets, err)
+				}
+			}
+			send("21", 1200, 1200)
+			send("22", 1500, 51200)
+			if len(cold.taskIndex) != 0 {
+				t.Fatalf("local progress populated the live index: %+v", cold.taskIndex)
+			}
+			latest, after := latestExecutionCard(t, db, anchor)
+			if tc.unconfirmed || tc.mode == "quiet" {
+				clock.Advance(defaultProgressAfter)
+				if err := svc.flushProgressWindows(ctx, cold); err != nil {
+					t.Fatal(err)
+				}
+				if latest.Key != before.Key || len(cold.progress) != 0 || cold.transportNext != 0 {
+					t.Fatalf("unconfirmed or quiet progress queued a notification: %s", latest.Key)
+				}
+				if got := countKeys(t, db, "progress:"); got != 0 {
+					t.Fatalf("unconfirmed or quiet progress queued %d summaries", got)
+				}
+				if tc.unconfirmed {
+					checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, executionUsageKey(ref))
+					if err != nil || !strings.Contains(string(checkpoint.Payload), `"tokens_in":1500`) {
+						t.Fatalf("counter checkpoint=%s error=%v", checkpoint.Payload, err)
+					}
+				}
+				return
+			}
+			total := after.IntakeCard.RunUsage[8].TokensIn
+			if latest.Key != anchor+"/update/22" || total == nil || *total != 1500 {
+				t.Fatalf("second frame did not persist counters: %s", latest.Payload)
+			}
+			group := findExecutionGroup(after.IntakeCard, "worker", "actor-a", 8)
+			if tc.finished {
+				if cold.transportNext != 0 || !slices.Equal(after.IntakeCard.Workers, previous.IntakeCard.Workers) ||
+					!reflect.DeepEqual(after.IntakeCard.Groups, previous.IntakeCard.Groups) {
+					t.Fatalf("transport revived finished run: %s", latest.Payload)
+				}
+			} else if tc.action != "" {
+				if cold.transportNext != 1 || group == nil ||
+					!slices.Equal(groupTexts(*group), []string{"已派发", "连接重试中（2/5）"}) ||
+					group.Events[1].Count > 1 || !slices.Equal(after.IntakeCard.Workers, previous.IntakeCard.Workers) {
+					t.Fatalf("transport repeat escaped the throttle or changed worker status: %s", latest.Payload)
+				}
+			} else if tc.progressType == "thinking" {
+				workers := after.IntakeCard.Workers
+				if len(workers) != 1 || workers[0].Status != "running" || workers[0].Activity != "正在思考" ||
+					group == nil || !slices.Contains(groupTexts(*group), "正在思考") {
+					t.Fatalf("verbose card lost worker status or activity: %s", latest.Payload)
+				}
+			}
+			if tc.mode != "verbose" || tc.action != "" {
+				if len(cold.progress) != 0 {
+					t.Fatal("unexpected periodic aggregate")
+				}
+				return
+			}
+			clock.Advance(defaultProgressAfter)
+			if err := svc.flushProgressWindows(ctx, cold); err != nil {
+				t.Fatal(err)
+			}
+			item, err := db.OutboxItem(ctx, "progress:"+testIssue+":21")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := decodePayload(t, item).Text
+			if item.RootMessageID != binding.RootMessageID || item.ThreadID != binding.ThreadID ||
+				!strings.Contains(body, testIssue) || !strings.Contains(body, "1 个执行单元") ||
+				!strings.Contains(body, "51 秒") || !strings.Contains(body, "https://github.com/"+testRepo+"/issues/7") {
+				t.Fatalf("incorrect scoped verbose summary: %+v %q", item, body)
+			}
+			send("23", 1600, 53000)
+			task.Title = "Authoritative issue title"
+			sendRunFrame(t, svc, cold, "24", "task.updated", task)
+			clock.Advance(defaultProgressAfter)
+			if err := svc.flushProgressWindows(ctx, cold); err != nil {
+				t.Fatal(err)
+			}
+			if body := outboxText(t, db, "progress:"+testIssue+":23"); !strings.Contains(body, task.Title) {
+				t.Fatalf("lifecycle did not restore the authoritative title: %q", body)
+			}
+			if gets != 0 {
+				t.Fatalf("verbose progress or lifecycle caused %d detail GETs", gets)
+			}
+		})
+	}
+}
