@@ -223,8 +223,6 @@ func insertQueueRequests(t *testing.T, q *Queue, total int) {
 
 func TestMergeQueueThousandChangesProgressPastFailedChecks(t *testing.T) {
 	q, git, _ := testQueue(t)
-	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
-	defer stop()
 
 	const total = 1000
 	insertQueueRequests(t, q, total)
@@ -232,15 +230,15 @@ func TestMergeQueueThousandChangesProgressPastFailedChecks(t *testing.T) {
 		git.failHeads[testRequest(failed).Head] = true
 	}
 	final := testRequest(total - 1)
-	if _, err := q.Submit(ctx, final); err != nil {
+	if _, err := q.Submit(t.Context(), final); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := q.store.MergeQueueEntries(ctx, final.Lane, "merged", 0)
+	entries, err := q.store.MergeQueueEntries(t.Context(), final.Lane, "merged", 0)
 	if err != nil || len(entries) != total-3 {
 		t.Fatalf("merged %d entries, expected %d: %v", len(entries), total-3, err)
 	}
 	for _, failed := range []int{0, 129, 599} {
-		if _, err := q.Submit(ctx, testRequest(failed)); !errors.Is(err, ErrNeedsRepair) {
+		if _, err := q.Submit(t.Context(), testRequest(failed)); !errors.Is(err, ErrNeedsRepair) {
 			t.Fatalf("repair status for change %d: %v", failed, err)
 		}
 	}

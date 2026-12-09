@@ -571,7 +571,7 @@ paths:
         - $ref: '#/components/parameters/TaskId'
       responses:
         '200':
-          description: Task 字段直接内嵌，附带 runs、run_tree 与 attention
+          description: Task 字段直接内嵌，附带 runs、run_tree、attention 以及已有的公开 Lead 答复
           content:
             application/json:
               schema:
@@ -813,6 +813,7 @@ paths:
         Last-Event-ID 头优先于 after 查询参数；两者均为非负 int64 十进制字符串。
         事件 ID 单调持久化。先读取 GET /tasks，使用快照的 stream_cursor 订阅其后的事件。游标超出窗口时发送 resync 控制帧（reason:cursor_outside_window，
         无 id，附 stream_cursor），随后连接关闭，客户端应重新拉取 GET /tasks。
+        客户端可通过 GET /api/v1/tasks/{id} 的 lead_replies 读回公开答复。SSE 的 task.lead_reply 不含 accepted_at。
       operationId: streamEvents
       parameters:
         - name: Last-Event-ID
@@ -833,6 +834,10 @@ paths:
               x-event-data-schemas:
                 task.updated:
                   $ref: '#/components/schemas/TaskUpdatedEvent'
+                task.lead_reply:
+                  $ref: '#/components/schemas/LeadReplyEvent'
+                task.lead_action:
+                  $ref: '#/components/schemas/LeadActionEvent'
                 attention.changed:
                   $ref: '#/components/schemas/Attention'
                 run.started:
@@ -1293,6 +1298,47 @@ components:
                 - $ref: '#/components/schemas/Attention'
                 - type: 'null'
               description: 无未决 Attention 时为 null
+
+            lead_replies:
+              type: array
+              maxItems: 250
+              description: 最近接受的公开 Lead 答复，按接受时间升序排列。终态任务也可读回。无答复时省略。
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/LeadReplyEvent'
+                  - type: object
+                    required: [accepted_at]
+                    properties:
+                      accepted_at: { type: string, format: date-time }
+            lead_conversation:
+              type: boolean
+              description: 当前排队任务仍可对原有效 Attention 继续对话时为 true，其余情况省略。
+
+    LeadReplyEvent:
+      type: object
+      required: [task_id, turn_id, decision_id, status, text]
+      properties:
+        task_id: { type: string }
+        turn_id: { type: integer, format: int64 }
+        decision_id: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [answer, needs_input, done, review, no_changes]
+        text:
+          type: string
+          description: 限长、脱敏的单行公开答复。
+
+    LeadActionEvent:
+      type: object
+      required: [task_id, turn_id, decision_id, status]
+      properties:
+        task_id: { type: string }
+        turn_id: { type: integer, format: int64 }
+        decision_id: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [started, completed, superseded, uncertain]
+        outcome: { type: string }
 
     TaskActors:
       type: object

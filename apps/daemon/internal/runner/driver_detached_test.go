@@ -1005,7 +1005,13 @@ exec "$CV_DRIVER_FIXTURE" -test.run '^TestSessionDriverHelper$'
 				t.Fatalf("reattach active %s turn: %v", backend, err)
 			}
 			attDrv := att.(*stdioDriver)
-			t.Cleanup(func() { _ = attDrv.Close() })
+			// The registered runtime cleanup stops the shim and verifies
+			// process exit after the reattached driver releases its transport.
+			t.Cleanup(func() {
+				if err := attDrv.Detach(); err != nil {
+					t.Errorf("detach reattached %s driver during fixture cleanup: %v", backend, err)
+				}
+			})
 			attEvents := collectEvents(attDrv)
 			replayed := attEvents.waitFor(t, SessionTurnStarted, 5*time.Second)
 			if replayed.SourceSeq == 0 {

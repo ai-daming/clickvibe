@@ -217,7 +217,7 @@ func TestRouteLeadAnswerRestoresReadyToMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no restored open attention: %v", err)
 	}
-	if attention.Kind != store.AttentionReadyToMerge || attention.ID == attentionID {
+	if attention.Kind != store.AttentionReadyToMerge || attention.ID != attentionID {
 		t.Fatalf("restored attention mismatch: id=%d kind=%s", attention.ID, attention.Kind)
 	}
 	if paths := attention.ProtectedPaths(); len(paths) != 1 || paths[0] != "internal/secret.go" {

@@ -244,6 +244,12 @@ esac
 	if scan.Code != http.StatusAccepted {
 		t.Fatalf("request discovery: %d %s", scan.Code, scan.Body)
 	}
+	// Run discovery with admissions paused so the new task stays queued.
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		return tx.SetNodeDrain(store.DrainTask)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := runtime.Start(ctx)
 	t.Cleanup(func() { cancel(); <-done })

@@ -2,7 +2,6 @@ package intake
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"slices"
@@ -15,10 +14,13 @@ import (
 )
 
 const (
-	summaryTimeoutPhase         = "intake-summary-timeout"
-	summaryFailureIntent        = "intake-summary-failure"
-	summaryFailurePrefix        = "summary-failure:"
-	documentedScopeConfirmation = "按刚才说的范围建 issue"
+	summaryTimeoutPhase             = "intake-summary-timeout"
+	summarySnapshotRetryPhase       = "intake-summary-snapshot-retry"
+	summaryProviderAuthRetryPhase   = "intake-summary-provider-auth-retry"
+	summaryProviderServerRetryPhase = "intake-summary-provider-server-retry"
+	summaryFailureIntent            = "intake-summary-failure"
+	summaryFailurePrefix            = "summary-failure:"
+	documentedScopeConfirmation     = "按刚才说的范围建 issue"
 )
 
 // scopeConfirmation matches the canonical and documented whole replies only.
@@ -39,6 +41,13 @@ func summaryTimedOut(err error) bool {
 	}
 	cause := strings.TrimPrefix(err.Error(), "pi: ")
 	return errors.Is(err, context.DeadlineExceeded) || strings.HasPrefix(cause, "timeout after ")
+}
+
+func summaryScopeRecovery(pendingPreflight bool) string {
+	if pendingPreflight {
+		return "恢复后，请说明预检尚未覆盖的具体差异，等新的范围回复送达后由需求提出人确认。"
+	}
+	return "恢复后，请重新核对建单范围，等新的范围回复送达后由需求提出人确认。"
 }
 
 // Persist the rejected summary before advancing the batch or enqueueing
@@ -84,8 +93,9 @@ func (s *Service) deliverSummaryFailure(ctx context.Context, in *store.Intake, t
 	s.clearFailure(in.ID)
 }
 
-// A retry only carries forward a pre-write timeout of the preceding exact
-// decision. All the pending user messages must be copies of that decision.
+// A retry only carries forward the preceding exact decision after a
+// recorded pre-write timeout, snapshot failure, or provider failure. All pending user messages
+// must be copies of that decision.
 // The initial direct request may have files. A repeat cannot introduce any.
 func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, req Request, rows, batch []store.Message) bool {
 	if req.PendingPreflight || in.DuplicateIssueKey != "" || len(batch) < 2 {
@@ -123,20 +133,18 @@ func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, re
 			return false
 		}
 	}
-	previous := batch[len(batch)-2].MessageID
-	item, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, previous))
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
-			slog.Warn("could not read summary timeout outcome", "intake", in.ID,
-				"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
-		}
-		return false
+	phase, _ := s.summaryFailureCardPhase(ctx, in, batch[len(batch)-2].MessageID)
+	return phase == summaryTimeoutPhase || phase == summarySnapshotRetryPhase ||
+		phase == summaryProviderAuthRetryPhase || phase == summaryProviderServerRetryPhase
+}
+
+func (s *Service) summaryFailureCardPhase(ctx context.Context, in store.Intake, through string) (string, error) {
+	_, phase, err := s.intakeAnalysisOutcome(ctx, in, through, false)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("could not read summary retry outcome", "intake", in.ID,
+			"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
 	}
-	var payload store.OutboundPayload
-	return item.Bot == in.Bot && item.ChatID == in.ChatID &&
-		json.Unmarshal(item.Payload, &payload) == nil && payload.ReplyTo == in.RootMessageID &&
-		payload.IntakeCard != nil && payload.IntakeCard.Anchor == intakeCardKey(in.ID, previous) &&
-		payload.IntakeCard.Finished && payload.IntakeCard.Phase == summaryTimeoutPhase
+	return phase, err
 }
 
 // Discussion has its own wire format so draft and duplicate fields are
