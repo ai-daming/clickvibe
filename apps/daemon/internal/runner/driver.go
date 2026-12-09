@@ -167,6 +167,17 @@ type stdioDriver struct {
 	carryOut       []byte
 	carryErr       []byte
 	carryIn        []byte
+	// carryOutTS/carryErrTS/carryInTS keep the trusted journal timestamp
+	// of the frame that last appended to each per-stream line carry, so a
+	// line completed by a later frame or flushed at EOF still reports the
+	// original evidence time. lineTS mirrors the trusted journal
+	// timestamp of the frame data currently being split into lines; the
+	// single subscription goroutine writes and consumes it, and direct
+	// pipe readers never set it, so their stderr keeps arrival time.
+	carryOutTS time.Time
+	carryErrTS time.Time
+	carryInTS  time.Time
+	lineTS     time.Time
 
 	done      chan struct{}
 	stop      chan struct{}
@@ -882,10 +893,15 @@ func (d *stdioDriver) onStderr(line []byte) {
 		kind := "stderr"
 		if wait, ok := strings.CutPrefix(detail, "clickvibe-pi-cooldown: "); ok {
 			if ref, cause, ok := piCooldownReport(wait); ok {
-				if p := d.cli.PiTurns; p != nil {
-					p.piCooldown(d.cli.StateDir).cool(ref, time.Now().Add(piCooldownTTL), cause)
+				// Journaled stderr replays its original evidence time, so a
+				// report adopted after a daemon restart neither resurrects an
+				// expired cooldown nor extends a live one; direct stderr
+				// arrives in real time and keeps the full TTL.
+				evidence := d.lineTS
+				if evidence.IsZero() {
+					evidence = time.Now()
 				}
-				if d.turn != nil {
+				if p := d.cli.PiTurns; p != nil && p.piCooldown(d.cli.StateDir).cool(ref, evidence.Add(piCooldownTTL), cause) && d.turn != nil {
 					d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
 						TS: time.Now(), Type: "waiting", Action: "cooling " + ref + " after " + cause,
 					}})

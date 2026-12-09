@@ -1147,6 +1147,11 @@ func (c *TaskController) reclaimAfter() time.Duration {
 }
 
 func (c *TaskController) workerTurnTimeout() time.Duration {
+	// Test harnesses fix a short deadline before Run starts; the value is
+	// immutable while the controller loop owns the turn windows.
+	if c.workerTurnLimit > 0 {
+		return c.workerTurnLimit
+	}
 	minutes := c.config.Repo.WorkerTurnTimeoutMinutes
 	if minutes <= 0 {
 		minutes = 20

@@ -593,8 +593,10 @@ func TestWorkerAdoptedWithPendingCommandChecksRecoveredMailbox(t *testing.T) {
 
 // startPiFallbackController starts one detached controller whose Worker role
 // carries the opt-in Pi backup model, with the Lead served by the mock
-// detached session and Workers running the real managed Pi launcher.
-func startPiFallbackController(t *testing.T, cli CLI, ds *DetachedSessions) (*TaskController, *store.Store, store.Task) {
+// detached session and Workers running the real managed Pi launcher. Options
+// run before Run starts, so any value they configure stays immutable while
+// the controller's own event loop owns it.
+func startPiFallbackController(t *testing.T, cli CLI, ds *DetachedSessions, options ...func(*TaskController)) (*TaskController, *store.Store, store.Task) {
 	t.Helper()
 	db, task, repo, root := newDetachedStore(t)
 	repo.Roles.Worker.Model = "zai-coding-cn/glm-5.3-flash"
@@ -604,6 +606,9 @@ func startPiFallbackController(t *testing.T, cli CLI, ds *DetachedSessions) (*Ta
 	cfg := detachedConfig(db, task, repo, root, func(err error) { ready <- err })
 	cfg.Detached = ds
 	c := NewTaskController(cfg)
+	for _, option := range options {
+		option(c)
+	}
 	exit := make(chan error, 1)
 	go func() { _, err := c.Run(ctx); exit <- err }()
 	t.Cleanup(func() {
@@ -716,37 +721,47 @@ func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	// One Worker failure reaches the Lead result mailbox with both model
-	// references and bounded redacted causes.
-	payload := func() json.RawMessage {
-		pending, err := db.ListActorMessages(t.Context(), task.ID, 50)
-		if err != nil {
-			t.Fatal(err)
+	// Exactly one Worker failure reaches the Lead result mailbox for this
+	// specific Worker turn, naming both models with two independent bounded
+	// redacted limit causes (the primary's structured 1302 code and the
+	// backup's plain HTTP 429).
+	var stalledPayload json.RawMessage
+	failed, err := db.ListActorMessages(t.Context(), task.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range failed {
+		if message.Kind != "worker_failed" || message.ToActorID != store.LeadActorID(task.ID) {
+			continue
 		}
-		for _, message := range pending {
-			if message.Kind != "worker_failed" || message.ToActorID != store.LeadActorID(task.ID) {
-				continue
-			}
-			var body struct {
-				Summary string `json:"summary"`
-			}
-			if json.Unmarshal(message.Payload, &body) != nil {
-				t.Fatalf("worker_failed payload = %s", message.Payload)
-			}
-			summary := body.Summary
-			for _, want := range []string{"zai-coding-cn/glm-5.3-flash", "deepseek/deepseek-flash", "provider rate limit"} {
-				if !strings.Contains(summary, want) {
-					t.Fatalf("Lead mailbox summary missing %s: %q", want, summary)
-				}
-			}
-			if strings.ContainsFunc(summary, unicode.IsControl) || len(summary) > 300 || strings.Contains(summary, "fixture-key") {
-				t.Fatalf("Lead mailbox summary is not one bounded redacted line: %q", summary)
-			}
-			return message.Payload
+		if stalledPayload != nil {
+			t.Fatalf("Lead received a second worker_failed result: %s", message.Payload)
 		}
-		return nil
-	}()
-	if payload == nil {
+		var body struct {
+			WorkerID string `json:"worker_id"`
+			Summary  string `json:"summary"`
+		}
+		if json.Unmarshal(message.Payload, &body) != nil {
+			t.Fatalf("worker_failed payload = %s", message.Payload)
+		}
+		if body.WorkerID != status.WorkerID {
+			t.Fatalf("worker_failed result belongs to %s, want %s", body.WorkerID, status.WorkerID)
+		}
+		summary := body.Summary
+		for _, want := range []string{
+			"zai-coding-cn/glm-5.3-flash: HTTP 429 provider rate limit (code 1302)",
+			"deepseek/deepseek-flash: HTTP 429 provider rate limit",
+		} {
+			if !strings.Contains(summary, want) {
+				t.Fatalf("Lead mailbox summary missing independent cause %s: %q", want, summary)
+			}
+		}
+		if strings.ContainsFunc(summary, unicode.IsControl) || len(summary) > 300 || strings.Contains(summary, "fixture-key") {
+			t.Fatalf("Lead mailbox summary is not one bounded redacted line: %q", summary)
+		}
+		stalledPayload = message.Payload
+	}
+	if stalledPayload == nil {
 		t.Fatal("no worker_failed message reached the Lead mailbox")
 	}
 	if got := int(zaiRequests.Load()); got != 1 {
@@ -866,9 +881,22 @@ func TestWorkerPiFallbackSuccessSharedCooldownAndExpiry(t *testing.T) {
 	}
 	runtimeDir := t.TempDir()
 	shimtest.RegisterRuntime(t, runtimeDir)
-	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	// Regression: a relative state path used to hand the launcher the same
+	// relative cooldown location, which detached Pi resolved against each
+	// Worker worktree instead of the daemon directory, so Worker B never saw
+	// Worker A's evidence. The daemon must resolve one absolute location
+	// shared by its own reader and every shim-side writer.
+	t.Chdir(t.TempDir())
+	const state = "state"
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(state, "pi-cooldown.json")
 	turns := NewPiTurns(2)
 	turns.cooldown = newPiCooldown(shared)
+	if resolved := turns.cooldown.path(); !filepath.IsAbs(resolved) {
+		t.Fatalf("cooldown path %q is not daemon-absolute", resolved)
+	}
 	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
 	ds := NewDetachedSessions(cli, runtimeDir, binary)
 	newSession := ds.New
@@ -943,11 +971,12 @@ func TestWorkerPiFallbackSuccessSharedCooldownAndExpiry(t *testing.T) {
 }
 
 // TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot drives the controller's
-// worker-turn deadline against a real Pi Worker whose loopback provider
-// hangs in flight: the deadline aborts the turn exactly once, the Lead
-// receives exactly one terminal stalled result, neither provider sees an
-// additional attempt after the timeout, and a fresh Worker obtains the same
-// PiTurns slot and completes.
+// own event loop against a real Pi Worker whose loopback provider hangs in
+// flight: the pre-start total turn deadline expires inside the controller's
+// serial loop, which aborts the turn exactly once, delivers exactly one
+// terminal stalled result to the Lead, makes no further inference, and lets
+// a fresh Worker reuse the same PiTurns slot. The test never touches
+// controller-owned state from its own goroutine.
 func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
 	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
 		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
@@ -1011,8 +1040,13 @@ func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
 		}
 		return newSession(id)
 	}
-	c, db, task := startPiFallbackController(t, cli, ds)
-	c.config.Repo.WorkerTurnTimeoutMinutes = 1
+	// A short turn deadline is fixed before Run starts and stays immutable
+	// while the controller's serial loop owns it; it must stay longer than
+	// real Pi startup plus the first provider call.
+	const turnTimeout = 8 * time.Second
+	c, db, task := startPiFallbackController(t, cli, ds, func(c *TaskController) {
+		c.workerTurnLimit = turnTimeout
+	})
 
 	spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
 	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "timeout", Prompt: "Use the model fixture.", TargetFiles: []string{"timeout"}})
@@ -1020,31 +1054,19 @@ func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
 	if err != nil || status.State != store.ActorRunning {
 		t.Fatalf("spawned %+v: %v", status, err)
 	}
+	// Wait only on the test-owned provider counter: the in-flight request
+	// proves the turn started and the deadline is armed on the controller's
+	// own loop, which fires it without any direct state access from here.
 	deadline := time.Now().Add(40 * time.Second)
-	for {
-		rt := c.actors[status.WorkerID]
-		if rt != nil && rt.turn != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("worker turn did not start in time")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	deadline = time.Now().Add(40 * time.Second)
 	for int(zaiRequests.Load()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("provider never saw the in-flight inference")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Fire the turn deadline: two minutes on the books against a one-minute
-	// timeout, while the Lead stays well inside its idle reclaim window.
-	rt := c.actors[status.WorkerID]
-	rt.turn.StartedAt = time.Now().Add(-2 * time.Minute)
-	if err := c.onDeadline(time.Now()); err != nil {
-		t.Fatalf("onDeadline: %v", err)
-	}
+	// The controller's event loop expires the total turn deadline on its
+	// own: the held inference keeps the turn running past turnTimeout while
+	// the Lead stays well inside its idle reclaim window.
 	awaitWorkerState(t, db, task, status.WorkerID, store.ActorFailed)
 
 	// Exactly one terminal stalled result reached the Lead, and no provider

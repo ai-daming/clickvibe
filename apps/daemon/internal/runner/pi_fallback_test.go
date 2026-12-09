@@ -18,8 +18,71 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 )
+
+// TestPiCooldownReplayUsesOriginalEvidenceTime replays journaled stderr
+// cooldown reports through the detached frame path exactly like a daemon
+// restart adopting a Worker, including the legacy stderr-only line format:
+// an expired report resurrects no cooldown, a live report cools only for its
+// original remaining TTL, and replayed evidence never overrides fresher
+// state.
+func TestPiCooldownReplayUsesOriginalEvidenceTime(t *testing.T) {
+	state := t.TempDir()
+	turns := NewPiTurns(1)
+	driver := newStdioDriver(CLI{StateDir: state, PiTurns: turns}, SessionConfig{Role: config.Role{Backend: config.BackendPi}}, nil)
+	driver.initReplayState(1, 1)
+	const model = "zai-coding-cn/glm-5.3-flash"
+	data := []byte("clickvibe-pi-cooldown: " + model + " HTTP 429 provider rate limit\n")
+	expired := shim.Frame{Seq: 1, TS: time.Now().Add(-2 * piCooldownTTL), Stream: "stderr", Data: data}
+	driver.beginFrame(expired)
+	if err := driver.onShimFrame(expired); err != nil {
+		t.Fatal(err)
+	}
+	driver.endFrame(expired)
+	if until, ok := turns.piCooldown(state).cooled(model); ok {
+		t.Fatalf("expired replay resurrected a cooldown: report age %s, remaining %s",
+			time.Since(expired.TS).Round(time.Second), time.Until(until).Round(time.Second))
+	}
+	// The same evidence still live keeps only its original remaining TTL.
+	live := shim.Frame{Seq: 2, TS: time.Now().Add(-piCooldownTTL / 2), Stream: "stderr", Data: data}
+	driver.beginFrame(live)
+	if err := driver.onShimFrame(live); err != nil {
+		t.Fatal(err)
+	}
+	driver.endFrame(live)
+	if until, ok := turns.piCooldown(state).cooled(model); !ok || time.Until(until) > piCooldownTTL/2+time.Second {
+		t.Fatalf("live replayed evidence cooled %s, want only the original remaining TTL (~%s)",
+			time.Until(until).Round(time.Second), (piCooldownTTL / 2).Round(time.Second))
+	}
+	// Fresher evidence recorded since the journaled report is never overridden.
+	fresher := time.Now().Add(piCooldownTTL).UnixMilli()
+	turns.piCooldown(state).entries[model] = piCooldownEntry{Until: fresher, Cause: "fresher evidence"}
+	again := shim.Frame{Seq: 3, TS: live.TS, Stream: "stderr", Data: data}
+	driver.beginFrame(again)
+	if err := driver.onShimFrame(again); err != nil {
+		t.Fatal(err)
+	}
+	driver.endFrame(again)
+	if got := turns.piCooldown(state).entries[model]; got.Until != fresher || got.Cause != "fresher evidence" {
+		t.Fatalf("replayed evidence overrode fresher state: %+v", got)
+	}
+}
+
+// TestPiCooldownDirectStderrKeepsArrivalTime pins the direct stderr path:
+// without journal metadata a reported rate limit cools for the full TTL from
+// arrival.
+func TestPiCooldownDirectStderrKeepsArrivalTime(t *testing.T) {
+	state := t.TempDir()
+	turns := NewPiTurns(1)
+	driver := newStdioDriver(CLI{StateDir: state, PiTurns: turns}, SessionConfig{Role: config.Role{Backend: config.BackendPi}}, nil)
+	driver.onStderr([]byte("clickvibe-pi-cooldown: deepseek/deepseek-flash HTTP 429 provider rate limit\n"))
+	until, ok := turns.piCooldown(state).cooled("deepseek/deepseek-flash")
+	if !ok || time.Until(until) < piCooldownTTL-time.Second {
+		t.Fatalf("direct stderr report cooled %s, want a full TTL", time.Until(until).Round(time.Second))
+	}
+}
 
 func TestPiCooldownExtendOnlyAndExpiry(t *testing.T) {
 	c := newPiCooldown("")

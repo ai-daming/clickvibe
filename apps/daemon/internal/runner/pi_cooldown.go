@@ -47,6 +47,18 @@ type PiCooldown struct {
 }
 
 func newPiCooldown(path string) *PiCooldown {
+	// The daemon owns the location: detached Pi children run with their
+	// Worker worktree as the current directory, so a relative state path
+	// would make the launcher read and write a different file than the
+	// daemon. Resolve once, relative to the daemon's own directory, and
+	// share the single absolute location between the daemon-side reader
+	// and every shim-side writer. Empty stays memory-only and already
+	// absolute paths are kept as they are.
+	if path != "" && !filepath.IsAbs(path) {
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
+	}
 	c := &PiCooldown{entries: map[string]piCooldownEntry{}, file: path}
 	c.load()
 	return c
@@ -59,24 +71,27 @@ func (c *PiCooldown) path() string {
 
 // cool records rate-limit evidence until the requested expiry. A live entry
 // is never shortened: only a strictly later expiry replaces one, so
-// concurrent reports cannot race a cooldown down.
-func (c *PiCooldown) cool(model string, until time.Time, cause string) {
+// concurrent reports cannot race a cooldown down. It reports whether the
+// model is cooled at least until the requested expiry afterwards, so stale
+// replayed evidence that has no effect stays silent.
+func (c *PiCooldown) cool(model string, until time.Time, cause string) bool {
 	provider, id, qualified := strings.Cut(model, "/")
 	if !qualified || strings.TrimSpace(provider) == "" || strings.TrimSpace(id) == "" || strings.ContainsFunc(model, unicode.IsControl) {
-		return
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
 	if !until.After(now) {
-		return
+		return false
 	}
 	if existing, ok := c.entries[model]; ok && time.UnixMilli(existing.Until).After(until) && time.UnixMilli(existing.Until).After(now) {
-		return
+		return true // fresher evidence already covers this request
 	}
 	c.entries[model] = piCooldownEntry{Until: until.UnixMilli(), Cause: piCooldownCause(cause)}
 	c.prune(now)
 	c.persist()
+	return true
 }
 
 // prune drops expired entries and bounds storage to the latest-expiring

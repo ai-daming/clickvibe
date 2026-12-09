@@ -1232,6 +1232,52 @@ func TestDetachedUnitFrameLineSourceIndex(t *testing.T) {
 	}
 }
 
+// TestDetachedUnitStderrLineOriginalTime proves the frame and line handling
+// carries the trusted journal timestamp into cooldown evidence: lines sharing
+// one frame cool from that frame's original time, a line fragmented across
+// two frames carries the completing frame's time, and an EOF flush of an
+// unterminated line reports the last contributing frame's time — so adopted
+// cooldowns never restart from consumption time.
+func TestDetachedUnitStderrLineOriginalTime(t *testing.T) {
+	state := t.TempDir()
+	turns := NewPiTurns(1)
+	d := newStdioDriver(CLI{StateDir: state, PiTurns: turns}, SessionConfig{Role: config.Role{Backend: "pi"}}, piProtocol{})
+	d.transport = &detachedTransport{}
+	d.initReplayState(1, 10)
+	base := time.Now().Add(-5 * time.Minute) // original evidence times stay live under the TTL
+	shared := shim.Frame{Seq: 1, TS: base, Stream: "stderr", Data: []byte(
+		"clickvibe-pi-cooldown: zai-coding-cn/glm-a HTTP 429 provider rate limit\n" +
+			"clickvibe-pi-cooldown: deepseek/deepseek-b HTTP 429 provider rate limit\n")}
+	if err := d.onShimFrame(shared); err != nil {
+		t.Fatal(err)
+	}
+	part := shim.Frame{Seq: 2, TS: base.Add(time.Minute), Stream: "stderr", Data: []byte("clickvibe-pi-cooldown: zai-coding-cn/glm-c HTTP 429 prov")}
+	if err := d.onShimFrame(part); err != nil {
+		t.Fatal(err)
+	}
+	completing := shim.Frame{Seq: 3, TS: base.Add(2 * time.Minute), Stream: "stderr", Data: []byte("ider rate limit\n")}
+	if err := d.onShimFrame(completing); err != nil {
+		t.Fatal(err)
+	}
+	trailing := shim.Frame{Seq: 4, TS: base.Add(3 * time.Minute), Stream: "stderr", Data: []byte("clickvibe-pi-cooldown: deepseek/deepseek-d HTTP 429 provider rate limit")}
+	if err := d.onShimFrame(trailing); err != nil {
+		t.Fatal(err)
+	}
+	d.flushCarries()
+	want := map[string]time.Time{
+		"zai-coding-cn/glm-a": shared.TS,
+		"deepseek/deepseek-b": shared.TS,
+		"zai-coding-cn/glm-c": completing.TS,
+		"deepseek/deepseek-d": trailing.TS,
+	}
+	for ref, frameTS := range want {
+		got := turns.piCooldown(state).entries[ref]
+		if got.Until != frameTS.Add(piCooldownTTL).UnixMilli() {
+			t.Fatalf("%s cooled until %v, want its original frame time plus the TTL", ref, got.Until)
+		}
+	}
+}
+
 // TestDetachedUnitIdleNoHistoricalEmission: an idle attach replays the
 // full journal for state, but emits no historical turn events and sends
 // nothing to the child.
