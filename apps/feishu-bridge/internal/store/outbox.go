@@ -2277,8 +2277,10 @@ func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, lat
 // on the row's actual bound topic. The initial refusal fallback row and its
 // sent text are never touched. Only update rows of the refused anchor's own
 // update span with a closure/wait state qualify; a row naming a different
-// task than the proof row is refused (never fold or stage a foreign task).
-// A persistence failure leaves the closure row pending, so the next poll
+// task, or pointing at another effective recipient/topic than the proof
+// row, is refused (never fold or stage a foreign task, and the derived text
+// only lands on the refused chain's own topic). A persistence failure leaves
+// the closure row pending, so the next poll
 // re-observes the stranded state and retries the conversion deterministically.
 func (s *Store) PrepareExecutionClosureTextFallback(ctx context.Context, key, text string) error {
 	if strings.TrimSpace(text) == "" {
@@ -2320,6 +2322,32 @@ func (s *Store) PrepareExecutionClosureTextFallback(ctx context.Context, key, te
 		// compatible within the same anchor.
 		if p.ExecutionTaskID != "" && proofPayload.ExecutionTaskID != "" && p.ExecutionTaskID != proofPayload.ExecutionTaskID {
 			return fmt.Errorf("%w: execution closure text fallback %s refused: foreign task %s on refused anchor %s", ErrConflict, key, p.ExecutionTaskID, card.Anchor)
+		}
+		// Effective recipient/topic scope: the derived bottom text must land
+		// on the topic the refused chain lived on (the no-anchor-eligibility
+		// dispatch branch also runs on wrong-topic anchors). The sender's
+		// topic rule applies to both rows and recipients resolve against the
+		// binding; blank legacy bot/chat columns stay compatible.
+		closureRoot := p.ReplyTo
+		if closureRoot == "" {
+			closureRoot = item.RootMessageID
+		}
+		proofRoot := proofPayload.ReplyTo
+		if proofRoot == "" {
+			proofRoot = proof.RootMessageID
+		}
+		closureBot, closureChat, _, err := effectiveOutboxScopeTx(tx, item)
+		if err != nil {
+			return err
+		}
+		proofBot, proofChat, _, err := effectiveOutboxScopeTx(tx, proof)
+		if err != nil {
+			return err
+		}
+		if closureRoot == "" || closureRoot != proofRoot ||
+			(closureBot != "" && proofBot != "" && closureBot != proofBot) ||
+			(closureChat != "" && proofChat != "" && closureChat != proofChat) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: foreign topic or recipient on refused anchor %s", ErrConflict, key, card.Anchor)
 		}
 		replyTo := p.ReplyTo
 		if replyTo == "" {

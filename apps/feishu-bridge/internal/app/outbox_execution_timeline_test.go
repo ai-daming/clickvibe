@@ -970,20 +970,37 @@ func TestRefusedQueuedCreateKeepsBacklogLifecycleOrder(t *testing.T) {
 	}
 
 	h.pollOutbox(t, ctx)
-	// The refusal resolved: create and backlog all completed without a write
-	// against the frozen anchor, and only the derived fallback is pending.
-	for _, k := range []string{key, key + "/update/state/running/3", finalKey} {
+	// The refusal resolved: the create and the plain running progress row
+	// complete without a write against the frozen anchor. The eligible final
+	// row stays pending while the initial fallback row is pending — a pending
+	// first fallback is not proof of delivery, so the closure decides only
+	// against the durable outcome (issue #417 review F3 rework).
+	for _, k := range []string{key, key + "/update/state/running/3"} {
 		if status, receipt, _ := execCardRowState(t, ctx, h, k); status != store.OutboxSent || receipt != "" {
 			t.Fatalf("refused-create backlog row %s = %s %q, want sent without a receipt", k, status, receipt)
 		}
+	}
+	if status, _, _ := execCardRowState(t, ctx, h, finalKey); status != store.OutboxPending {
+		t.Fatalf("eligible final row decided against a pending fallback = %s", status)
 	}
 	if fx.patches.Load() != 0 || fx.cardReplies.Load() != 1 {
 		t.Fatalf("backlog wrote beside the refusal: PATCH=%d cards=%d", fx.patches.Load(), fx.cardReplies.Load())
 	}
 
+	// Poll 2: the fallback's first dispatch folds the still-pending final
+	// row (the refresh selects the newest applicable snapshot regardless of
+	// completion status) and delivers one visible text. The final row has a
+	// lower outbox id, so it dispatched before the fallback this poll and
+	// waits one more round.
 	h.pollOutbox(t, ctx)
 	if fx.textReplies.Load() != 1 {
 		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	// Poll 3: the final row now decides against the sent receipt — folded,
+	// silent, one message.
+	h.pollOutbox(t, ctx)
+	if status, _, _ := execCardRowState(t, ctx, h, finalKey); status != store.OutboxSent {
+		t.Fatalf("folded final row never resolved = %s", status)
 	}
 	texts := fx.texts()
 	// The fallback folds the newest lifecycle status: the final row's
@@ -1495,21 +1512,25 @@ func TestRefusedAnchorFoldedClosureSurvivesAmbiguousSend(t *testing.T) {
 	if view := outboxPayloadText(t, ctx, h, store.ExecutionFallbackKeyPrefix+key); !containsRunes(view.Text, "任务已取消") {
 		t.Fatalf("refresh did not fold the closure before the attempt: %q", view.Text)
 	}
-
-	// The closure's own dispatch sees the fold and stays silent: no second
+	// The closure's own dispatch in this poll saw the pending initial
+	// fallback and waited: no decision against a pending row, no second
 	// identity, no duplicate below the eventual send.
-	h.pollOutbox(t, ctx)
-	if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
-		t.Fatalf("folded closure row = %s %q", status, receipt)
+	if status, _, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxPending {
+		t.Fatalf("closure decided against a pending fallback = %s", status)
 	}
 	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); !isNotFoundTest(err) {
-		t.Fatalf("folded closure staged a duplicate row: %v", err)
+		t.Fatalf("folded closure staged a duplicate row while waiting: %v", err)
 	}
-	// The retry delivers the same folded text exactly once.
+	// The retry delivers the same folded text exactly once, and the closure
+	// — dispatched after the resolved receipt in that poll — decides folded:
+	// silent, one message.
 	h.pollOutbox(t, ctx)
 	texts := fx.texts()
 	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") || !containsRunes(texts[0], "任务已取消") {
 		t.Fatalf("retried send lost the folded closure or duplicated: %q", texts)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("folded closure row = %s %q", status, receipt)
 	}
 	h.pollOutbox(t, ctx)
 	if len(fx.texts()) != 1 || fx.patches.Load() != 0 {
@@ -1807,5 +1828,259 @@ func TestRefusedAnchorClosureConversionFailureStaysPending(t *testing.T) {
 	h.pollOutbox(t, ctx)
 	if len(fx.texts()) != 2 || fx.patches.Load() != 0 {
 		t.Fatalf("re-poll duplicated: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+	}
+}
+
+// ageOutboxAttempt stamps (or re-stamps) one pending row's first attempt
+// instant, simulating a dispatch that began at the given age.
+func ageOutboxAttempt(t *testing.T, ctx context.Context, h *harness, key string, age time.Duration) {
+	t.Helper()
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
+			time.Now().Add(-age).UnixMilli(), key, store.OutboxPending)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRefusedAnchorClosureWaitsThroughRepeatedQueuedSendFailures pins the
+// delivery ordering (issue #417 review rework): the queued fallback text
+// keeps failing ambiguously after dispatch began, so the closure must wait —
+// the terminal can never be sent first with the older queued text landing
+// below it on a later retry. When the queued text finally succeeds it lands
+// first, and the closure stages below it, delivered exactly once.
+func TestRefusedAnchorClosureWaitsThroughRepeatedQueuedSendFailures(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	key := timelineCardAnchor + "/resume/2"
+	fx.failNextCardReply.Store(true)
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	h.pollOutbox(t, ctx)
+	// The dispatch began before the closure existed: the text is immutable
+	// and carries only the queued claim.
+	ageOutboxAttempt(t, ctx, h, store.ExecutionFallbackKeyPrefix+key, time.Second)
+	cancelKey := queueExecutionClosureRow(t, ctx, h, key, "cancelled", "任务已取消", 13, false)
+
+	// Two ambiguous send failures in a row: the closure waits, nothing
+	// stages, nothing lands.
+	for poll := 2; poll <= 3; poll++ {
+		fx.failNextTextReply.Store(true)
+		h.pollOutbox(t, ctx)
+		if len(fx.texts()) != 0 {
+			t.Fatalf("poll %d delivered during the outage: %q", poll, fx.texts())
+		}
+		if status, _, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxPending {
+			t.Fatalf("poll %d decided the closure against a pending fallback = %s", poll, status)
+		}
+		if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); !isNotFoundTest(err) {
+			t.Fatalf("poll %d staged the terminal during the outage: %v", poll, err)
+		}
+	}
+
+	// The queued text succeeds: it lands first (sent receipt), and only then
+	// does the closure — dispatched after it in the same sequential poll —
+	// stage below the resolved receipt, never the other way around.
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, store.ExecutionFallbackKeyPrefix+key); status != store.OutboxSent || receipt == "" {
+		t.Fatalf("queued fallback = %s %q, want sent with a receipt", status, receipt)
+	}
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); err != nil {
+		t.Fatalf("closure did not stage against the resolved receipt: %v", err)
+	}
+
+	// Poll: the derived terminal delivers exactly once, below the claim.
+	h.pollOutbox(t, ctx)
+	texts := fx.texts()
+	if len(texts) != 2 || !containsRunes(texts[0], "已重新排队") || !containsRunes(texts[1], "任务已取消") {
+		t.Fatalf("terminal did not land once below the queued claim: %q", texts)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("closure row = %s %q, want sent without a receipt", status, receipt)
+	}
+	h.pollOutbox(t, ctx)
+	if len(fx.texts()) != 2 || fx.patches.Load() != 0 {
+		t.Fatalf("re-poll duplicated: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+	}
+}
+
+// TestRefusedAnchorClosureDeliversAfterStaleRefreshSend pins the pending-is-
+// not-proof hole (issue #417 review rework): the first-dispatch refresh
+// cannot persist its fold (store fault), so the initial fallback sends its
+// stale staged text. The closure never trusted that pending state: it
+// decides against the sent receipt and stages its own durable terminal,
+// delivered exactly once.
+func TestRefusedAnchorClosureDeliversAfterStaleRefreshSend(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	key := timelineCardAnchor + "/resume/2"
+	fx.failNextCardReply.Store(true)
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	h.pollOutbox(t, ctx)
+	cancelKey := queueExecutionClosureRow(t, ctx, h, key, "cancelled", "任务已取消", 13, false)
+
+	// The fault fires exactly on the refresh's payload write of the initial
+	// fallback row, so the fold cannot persist and the staged stale text
+	// sends instead.
+	fallbackKey := store.ExecutionFallbackKeyPrefix + key
+	dropFault := execCardStoreFault(t, h,
+		"NEW.key = '"+fallbackKey+"' AND CAST(NEW.payload AS TEXT) <> CAST(OLD.payload AS TEXT)")
+	h.pollOutbox(t, ctx)
+	dropFault()
+
+	if status, receipt, _ := execCardRowState(t, ctx, h, fallbackKey); status != store.OutboxSent || receipt == "" {
+		t.Fatalf("stale fallback = %s %q, want sent with a receipt", status, receipt)
+	}
+	if view := outboxPayloadText(t, ctx, h, fallbackKey); containsRunes(view.Text, "任务已取消") {
+		t.Fatalf("refresh fold unexpectedly persisted: %q", view.Text)
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "已重新排队") {
+		t.Fatalf("stale first send wrong: %q", texts)
+	}
+	// The fallback resolved durably (sent receipt) before anything else was
+	// decided: the closure staged against that receipt in the same
+	// sequential poll.
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); err != nil {
+		t.Fatalf("closure did not stage against the resolved receipt: %v", err)
+	}
+
+	// The closure decides against the sent receipt and stages; the terminal
+	// delivers exactly once below the stale claim.
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	texts = fx.texts()
+	if len(texts) != 2 || !containsRunes(texts[0], "已重新排队") || !containsRunes(texts[1], "任务已取消") {
+		t.Fatalf("terminal did not land once below the stale claim: %q", texts)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("closure row = %s %q", status, receipt)
+	}
+	h.pollOutbox(t, ctx)
+	if len(fx.texts()) != 2 || fx.patches.Load() != 0 {
+		t.Fatalf("re-poll duplicated: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+	}
+}
+
+// TestRefusedAnchorClosureParkedFallbackDecisions pins the parked branch of
+// the decision: a parked initial fallback is a durable disposition. A parked
+// payload that already carries the identical terminal is a recoverable
+// record and keeps the closure silent; a parked payload carrying only the
+// older state stages the terminal under its separate key.
+func TestRefusedAnchorClosureParkedFallbackDecisions(t *testing.T) {
+	t.Run("folded parked record keeps the closure silent", func(t *testing.T) {
+		fx := &execCardFixture{rejectNextReviewCreate: true}
+		h := newExecCardHarness(t, fx)
+		ctx := t.Context()
+		queueTimelineAnchor(t, ctx, h)
+		key := timelineCardAnchor + "/resume/2"
+		fx.failNextCardReply.Store(true)
+		queueReplyCardRow(t, ctx, h, key, key, "queued")
+		h.pollOutbox(t, ctx)
+		cancelKey := queueExecutionClosureRow(t, ctx, h, key, "cancelled", "任务已取消", 13, false)
+		// First dispatch folds the closure, stamps the attempt, and the send
+		// fails ambiguously.
+		fx.failNextTextReply.Store(true)
+		h.pollOutbox(t, ctx)
+		if view := outboxPayloadText(t, ctx, h, store.ExecutionFallbackKeyPrefix+key); !containsRunes(view.Text, "任务已取消") {
+			t.Fatalf("refresh did not fold the closure: %q", view.Text)
+		}
+		// Past the retry deadline the initial parks instead of retrying.
+		ageOutboxAttempt(t, ctx, h, store.ExecutionFallbackKeyPrefix+key, 56*time.Minute)
+		h.pollOutbox(t, ctx)
+		parked, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key)
+		if err != nil || parked.Status != store.OutboxParked {
+			t.Fatalf("parked fallback = %+v, %v", parked, err)
+		}
+		// The parked identical terminal payload is the recoverable record:
+		// the closure completes silently, nothing new lands.
+		if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
+			t.Fatalf("closure against parked terminal = %s %q, want silent completion", status, receipt)
+		}
+		if len(fx.texts()) != 0 {
+			t.Fatalf("parked branch delivered: %q", fx.texts())
+		}
+		if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); !isNotFoundTest(err) {
+			t.Fatalf("parked terminal duplicated under a second key: %v", err)
+		}
+		h.pollOutbox(t, ctx)
+		if len(fx.texts()) != 0 || fx.patches.Load() != 0 {
+			t.Fatalf("re-poll delivered or patched: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+		}
+	})
+	t.Run("old-state parked record stages the terminal", func(t *testing.T) {
+		fx := &execCardFixture{rejectNextReviewCreate: true}
+		h := newExecCardHarness(t, fx)
+		ctx := t.Context()
+		queueTimelineAnchor(t, ctx, h)
+		key := timelineCardAnchor + "/resume/2"
+		fx.failNextCardReply.Store(true)
+		queueReplyCardRow(t, ctx, h, key, key, "queued")
+		h.pollOutbox(t, ctx)
+		// The dispatch began before the closure existed and never succeeded;
+		// the payload carries only the queued claim.
+		ageOutboxAttempt(t, ctx, h, store.ExecutionFallbackKeyPrefix+key, 56*time.Minute)
+		cancelKey := queueExecutionClosureRow(t, ctx, h, key, "cancelled", "任务已取消", 13, false)
+		h.pollOutbox(t, ctx)
+		parked, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key)
+		if err != nil || parked.Status != store.OutboxParked {
+			t.Fatalf("parked fallback = %+v, %v", parked, err)
+		}
+		if view := outboxPayloadText(t, ctx, h, store.ExecutionFallbackKeyPrefix+key); containsRunes(view.Text, "任务已取消") {
+			t.Fatalf("parked payload unexpectedly carries the terminal: %q", view.Text)
+		}
+		// The old-state parked record must not swallow the closure: the
+		// terminal stages under its separate key and delivers once.
+		if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+cancelKey); err != nil {
+			t.Fatalf("terminal not staged against the old-state park: %v", err)
+		}
+		h.pollOutbox(t, ctx)
+		texts := fx.texts()
+		if len(texts) != 1 || !containsRunes(texts[0], "任务已取消") {
+			t.Fatalf("terminal did not deliver once: %q", texts)
+		}
+		if status, receipt, _ := execCardRowState(t, ctx, h, cancelKey); status != store.OutboxSent || receipt != "" {
+			t.Fatalf("closure row = %s %q", status, receipt)
+		}
+		h.pollOutbox(t, ctx)
+		if len(fx.texts()) != 1 || fx.patches.Load() != 0 {
+			t.Fatalf("re-poll duplicated: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+		}
+	})
+}
+
+// TestRefusedAnchorClosureOnForeignTopicStaysSilent pins the topic scope of
+// the refusal proof: a closure row pointing at another effective topic than
+// the refused chain keeps the ordinary silent completion — the derived text
+// never lands on a foreign topic.
+func TestRefusedAnchorClosureOnForeignTopicStaysSilent(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	anchor := refusedReplyAnchorWithQueuedText(t, ctx, h, fx)
+	key := fmt.Sprintf("%s/update/state/cancelled/13", anchor)
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_other_root", ExecutionTaskID: "t1",
+		Text: "任务已取消",
+		IntakeCard: &store.IntakeCard{Anchor: anchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_other_root", ThreadID: "om_other_thread", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, key); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("foreign-topic closure = %s %q, want silent completion", status, receipt)
+	}
+	if len(fx.texts()) != 1 || fx.patches.Load() != 0 {
+		t.Fatalf("foreign-topic closure wrote: texts=%d PATCH=%d", len(fx.texts()), fx.patches.Load())
+	}
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key); !isNotFoundTest(err) {
+		t.Fatalf("foreign-topic closure staged a row: %v", err)
 	}
 }

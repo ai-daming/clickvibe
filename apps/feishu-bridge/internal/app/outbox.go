@@ -556,35 +556,42 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 // card and the plain silent completion made the later terminal state
 // invisible. Proof of the refused chain is the anchor's durable refusal
 // fallback row (execution-fallback:<anchor>) carrying the archived snapshot
-// — never a missing message id alone — and a row naming a different task
-// than the proof never folds or stages. The decision, in order:
+// — never a missing message id alone — and a row naming a different task or
+// pointing at another effective recipient/topic than the proof never folds
+// or stages (the no-anchor-eligibility branch also runs on wrong-topic
+// anchors). The decision, in order:
 //
-//  1. Fold: the initial fallback's durable payload text already equals the
-//     fold-render of THIS closure (the first-dispatch refresh folded it as
-//     its newest source), so the state is visible in that text once; the
-//     row completes silently. A pending never-attempted initial fallback
-//     folds the same way: its first-dispatch refresh selects the newest
-//     applicable row of the span regardless of completion status, so the
-//     closure reaches the topic with that send ("fold once"); a pending
-//     first fallback is not proof of delivery, but it is the documented
-//     first-dispatch fold boundary, not a new silent loss.
-//  2. Supersede: a newer eligible closure row of the same anchor/task
+//  1. Wait: while the same-scope initial fallback row is still pending —
+//     attempted or not — the closure row stays pending and decides nothing:
+//     a pending fallback is not proof of delivery, its payload can still
+//     change (the first-dispatch refresh), and its send may still be in
+//     flight. Outbox dispatch retries the lower-id initial first on every
+//     poll, so the wait is bounded by its own retry deadline (park).
+//  2. Fold: once the initial fallback resolved durably (a sent receipt or
+//     a parked disposition), its payload text is final. If it already
+//     equals the fold-render of THIS closure (the first-dispatch refresh
+//     folded it as its newest source), the state is visible in that sent
+//     text — or recoverable in the parked terminal record — exactly once;
+//     the row completes silently. A parked payload carrying only the older
+//     state does not swallow the closure: it stages instead.
+//  3. Supersede: a newer eligible closure row of the same anchor/task
 //     exists — the older closure stays silent so an outdated status never
 //     lands below the later one; the newer row carries the state.
-//  3. Stage: convert the row durably (PrepareExecutionClosureTextFallback)
+//  4. Stage: convert the row durably (PrepareExecutionClosureTextFallback)
 //     so the closure appears once at the bottom under its own stable
-//     identity, atomically with the undeliverable row's disposition. The
-//     initial sent text row is never rewritten, the frozen card is never
-//     PATCHed, and a failed conversion leaves the closure row pending for
-//     a deterministic insert-or-hit retry — never replayed, never
-//     permanently swallowed (an attempted-but-ambiguous initial fallback
-//     keeps its immutable text, and a closure it does not already carry
-//     still stages its own row).
+//     identity, atomically with the undeliverable row's disposition, and
+//     only after the initial text resolved — the terminal can never be
+//     sent first with the older queued text landing below it on a later
+//     retry. The initial sent text row is never rewritten, the frozen card
+//     is never PATCHed, and a failed conversion leaves the closure row
+//     pending for a deterministic insert-or-hit retry — never replayed,
+//     never permanently swallowed.
 //
 // Every read is a bounded point read or update-span walk; no new Feishu
 // phase and no scheduling read is introduced. The helper returns whether it
 // took ownership of the row's completion; false falls back to the ordinary
-// silent completion (no proof, foreign task, ordinary progress rows).
+// silent completion (no proof, foreign task or topic, ordinary progress
+// rows).
 func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Outbox, card *store.IntakeCard, p *store.OutboundPayload, completeEmpty func()) bool {
 	phase := cardDeliveryPhase(card, item.Key)
 	fallback, err := a.Store.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+card.Anchor)
@@ -606,18 +613,38 @@ func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Ou
 	if p.ExecutionTaskID != "" && fb.ExecutionTaskID != "" && p.ExecutionTaskID != fb.ExecutionTaskID {
 		return false // foreign task on a refused anchor: never fold or stage
 	}
-	// Fold-render: exactly what the initial fallback's first-dispatch refresh
-	// would have persisted had it folded this closure as its newest source.
-	// Equality with the durable payload text proves the state is already
-	// visible in that text (the text is immutable once dispatch began), with
-	// no new metadata and regardless of restarts or older persisted rows.
+	// Effective recipient/topic scope: the derived bottom text must land on
+	// the topic the refused chain lived on. The sender's topic rule applies
+	// to both rows (PendingOutbox already filled the binding's blank raw
+	// root); blank legacy bot/chat columns stay compatible.
+	closureRoot := p.ReplyTo
+	if closureRoot == "" {
+		closureRoot = item.RootMessageID
+	}
+	proofRoot := fb.ReplyTo
+	if proofRoot == "" {
+		proofRoot = fallback.RootMessageID
+	}
+	if closureRoot == "" || closureRoot != proofRoot ||
+		(fallback.Bot != "" && item.Bot != "" && fallback.Bot != item.Bot) ||
+		(fallback.ChatID != "" && item.ChatID != "" && fallback.ChatID != item.ChatID) {
+		return false // foreign topic or recipient: keep the silent contract
+	}
+	if fallback.Status == store.OutboxPending {
+		// A pending initial fallback — attempted or not — is not proof of
+		// delivery and its payload can still change: decide nothing yet, the
+		// lower-id initial retries first on every poll.
+		return true
+	}
+	// The initial fallback resolved durably (sent receipt or parked
+	// disposition): its payload text is final. Fold-render exactly what the
+	// first-dispatch refresh would have persisted had it folded this closure
+	// as its newest source; equality proves the state is already visible in
+	// that sent text, or recoverable in the parked terminal record, once —
+	// with no new metadata and regardless of restarts or older rows.
 	closure := item
 	if foldText := executionCreateFallbackText(fb.ArchivedExecutionCard, &fb, &closure, true); foldText == fb.Text {
 		completeEmpty()
-		return true
-	}
-	if fallback.Status == store.OutboxPending && fallback.FirstAttemptAt.IsZero() {
-		completeEmpty() // fold once at the initial fallback's first dispatch
 		return true
 	}
 	newer, err := a.Store.NewerExecutionClosureExists(ctx, item, card.Anchor, p.ExecutionTaskID)

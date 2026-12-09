@@ -2572,6 +2572,47 @@ func TestPrepareExecutionClosureTextFallbackConversion(t *testing.T) {
 		t.Fatalf("foreign-task closure staged a row: %v", err)
 	}
 
+	// A closure pointing at another effective topic never converts: the
+	// derived text only lands on the refused chain's own topic.
+	foreignTopicKey := anchor + ExecutionCardUpdateInfix + "state/cancelled/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	foreignTopicPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_other_root", ExecutionTaskID: "t1", Text: "任务已取消",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignTopicKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_other_root", ThreadID: "ot_other", Payload: foreignTopicPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignTopicKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-topic closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignTopicKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-topic closure staged a row: %v", err)
+	}
+	foreignRow, err := db.OutboxItem(ctx, foreignTopicKey)
+	if err != nil || foreignRow.Status != OutboxPending {
+		t.Fatalf("foreign-topic closure row changed: %+v %v", foreignRow, err)
+	}
+
+	// A closure resolving to another effective recipient never converts.
+	foreignChatKey := anchor + ExecutionCardUpdateInfix + "state/cancelled/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	foreignChatPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "任务已取消",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignChatKey, Bot: "bot", ChatID: "oc_elsewhere",
+		RootMessageID: "om_topic_root", Payload: foreignChatPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignChatKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-recipient closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignChatKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-recipient closure staged a row: %v", err)
+	}
+
 	// An anchor without refusal proof (plain sent row, no fallback) is never
 	// enough: a missing message id alone proves nothing.
 	bareAnchor := executionTestAnchor + "/resume/9"
