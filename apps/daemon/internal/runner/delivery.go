@@ -32,7 +32,11 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 
 func (e *Engine) afterConfirmedPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
 	ctx = context.WithValue(ctx, downstreamDeliveryKey{}, true)
-	if err := e.deliverLeadGitHubEdits(ctx, task, repo, head, false); err != nil {
+	// afterPush and the recovered-push continuation both proved the remote
+	// branch tip immediately before this call: the proof carries into the
+	// metadata reads so a lagging projection converges without a duplicate
+	// branch lookup.
+	if err := e.deliverLeadGitHubEdits(ctx, task, repo, head, false, true); err != nil {
 		if errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errInvalidLeadGitHubEdits) || errors.Is(err, errUndeliveredLeadInput) {
 			routed, routeErr := e.returnUnsentMetadataToLead(ctx, task, head, err)
 			if routed && !errors.Is(err, errUndeliveredLeadInput) {
@@ -477,7 +481,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			if err := e.confirmPushedBranch(ctx, task, repo, effect.Identity); err != nil {
 				return err
 			}
-			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true); err != nil {
+			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true, true); err != nil {
 				if !errors.Is(err, errUndeliveredLeadInput) && !errors.Is(err, errLeadMetadataConflict) {
 					return err
 				}

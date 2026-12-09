@@ -1721,3 +1721,26 @@ func TestIssue375QueueKeepsPinnedReviewBoundary(t *testing.T) {
 			current, f.reviews, f.host.mergeCalls, err)
 	}
 }
+
+// The base mismatch verdict keeps the ErrStaleReview classification but its
+// wording must name the base SHAs only, never the HEAD mismatch text the
+// sentinel carries.
+func TestReviewBaseMismatchNamesTheMovedBaseOnly(t *testing.T) {
+	pr := merge.PullRequest{Number: 17, BaseSHA: reviewMovedBase}
+	err := reviewBaseMismatch(pr, reviewFrozenBase)
+	if !errors.Is(err, merge.ErrStaleReview) {
+		t.Fatalf("base mismatch lost the stale review classification: %v", err)
+	}
+	want := fmt.Sprintf("review base moved: PR #%d base SHA expected %s, got %s",
+		17, snapshotSHA(reviewFrozenBase), snapshotSHA(reviewMovedBase))
+	if err.Error() != want {
+		t.Fatalf("base mismatch wording = %q, want %q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), "head") {
+		t.Fatalf("base mismatch wording still claims a HEAD difference: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), snapshotSHA(reviewFrozenBase)) ||
+		!strings.Contains(err.Error(), snapshotSHA(reviewMovedBase)) {
+		t.Fatalf("base mismatch lost the expected/actual base SHA summaries: %q", err.Error())
+	}
+}

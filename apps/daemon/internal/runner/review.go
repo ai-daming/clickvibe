@@ -1402,7 +1402,22 @@ func (e *Engine) gateReviewCIState(readCtx, ctx context.Context, task *store.Tas
 	return nil
 }
 
+// reviewBaseMismatchError carries the base-only wording for a stale review
+// base: the wrapped merge.ErrStaleReview text claims a HEAD mismatch, so the
+// classification stays errors.Is-compatible while the message names the
+// expected and actual base SHAs.
+type reviewBaseMismatchError struct {
+	number        int
+	expected, got string
+}
+
+func (e reviewBaseMismatchError) Error() string {
+	return fmt.Sprintf("review base moved: PR #%d base SHA expected %s, got %s", e.number, e.expected, e.got)
+}
+
+func (e reviewBaseMismatchError) Unwrap() error { return merge.ErrStaleReview }
+
 func reviewBaseMismatch(pr merge.PullRequest, expected string) error {
-	return fmt.Errorf("%w: PR #%d base SHA expected %s, got %s", merge.ErrStaleReview,
-		pr.Number, snapshotSHA(expected), snapshotSHA(pr.BaseSHA))
+	return reviewBaseMismatchError{number: pr.Number,
+		expected: snapshotSHA(expected), got: snapshotSHA(pr.BaseSHA)}
 }
