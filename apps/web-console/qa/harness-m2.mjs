@@ -1,5 +1,6 @@
 import { ACTOR_ID, LATEST_RUN_ID } from '/qa/task-detail-fixture.mjs'
 import { FIXTURE_PASSWORD, FIXTURE_USERNAME, hasSession, REDACTION_PROBE } from './auth-helpers.mjs'
+import { taskRepos } from './m2-fixture.mjs'
 
 const repo = 'ai-daming/clickvibe'
 const repoPath = '/api/v1/repos/' + repo + '/config'
@@ -33,6 +34,46 @@ const promptText = (ui, id) => ui.text('task-attention-prompt-' + id)
 const queueStates = (ui) =>
   [...ui.q('attention-queue').querySelectorAll(testId('task-state-badge'))].map((el) => el.dataset.state).sort()
 
+// --- #421 project-filter coverage helpers ---------------------------------
+/** Second fixture project: the repo filter regression needs two repos. */
+const SITE_REPO = 'ai-daming/clickvibe-site'
+/** Sorted board-item ids (the attention queue section excluded). */
+const boardItemIds = (ui) =>
+  [...ui.doc.querySelectorAll('[data-testid^="task-item-"]')]
+    .filter((item) => !ui.q('attention-queue').contains(item))
+    .map((item) => item.dataset.testid)
+const boardSignature = (ui) => boardItemIds(ui).sort().join(',')
+const ALL_BOARD = 'task-item-build,task-item-done,task-item-input,task-item-merge,task-item-reconcile'
+
+/** Exact project-filter contract: native select, label, default, dedup. */
+function checkProjectFilter(ui) {
+  const select = ui.q('tasks-repo-filter')
+  check(select, 'The tasks-repo-filter control is missing from the tasks controls')
+  check(select.localName === 'select', 'The project filter must be a native select')
+  check(!select.disabled, 'The project filter must stay enabled')
+  const label = select.getAttribute('aria-label') ?? [...select.labels].map((node) => node.textContent.trim())[0] ?? ''
+  check(label === 'Filter by project', 'Project filter accessible label: ' + label)
+  const options = [...select.options].map((option) => [option.value, option.textContent])
+  check(
+    options.length === taskRepos.length + 1,
+    'The project options must deduplicate the snapshot repos: ' + JSON.stringify(options),
+  )
+  check(
+    JSON.stringify(options[0]) === JSON.stringify(['', 'All projects']),
+    'The project filter must default to the empty value labeled "All projects": ' + JSON.stringify(options[0]),
+  )
+  check(
+    JSON.stringify([...options.slice(1)].sort()) ===
+      JSON.stringify([...taskRepos.map((value) => [value, value])].sort()),
+    'Project options must be exactly the snapshot repos as value and label: ' + JSON.stringify(options.slice(1)),
+  )
+  check(
+    JSON.stringify(taskRepos) === JSON.stringify([repo, SITE_REPO]),
+    'Fixture project repos: ' + JSON.stringify(taskRepos),
+  )
+  return select
+}
+
 /** Fixture facts shared by the stream-resync stages and the final audit. */
 const f1 = {}
 
@@ -40,8 +81,8 @@ function check(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-async function waitFor(description, predicate) {
-  const until = performance.now() + 4000
+async function waitFor(description, predicate, timeout = 4000) {
+  const until = performance.now() + timeout
   while (performance.now() < until) {
     const result = predicate()
     if (result) return result
@@ -131,6 +172,21 @@ async function openConsole(width) {
       // cancellation never surfaces as net::ERR_ABORTED. Non-200s and every
       // other request keep the original streaming response.
       return new win.Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
+    }
+    if (
+      url.origin === win.location.origin &&
+      url.pathname === '/api/v1/tasks' &&
+      (init?.method ?? 'GET') === 'GET' &&
+      response.status === 200 &&
+      Number(response.headers.get('X-QA-Managed-Status')) === 503
+    ) {
+      // Opt-in failed list read: convert the fixture's managed 200 into the
+      // real status so the tasks query fails without polluting the browser's
+      // network diagnostics. Every other request keeps its response.
+      return new win.Response(await response.text(), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      })
     }
     const status = Number(response.headers.get('X-QA-Managed-Status'))
     if (
@@ -367,6 +423,141 @@ async function cockpit(ui) {
     'The detail visit must add exactly one detail/actors/log-page GET: ' +
       JSON.stringify(delta.map(({ method, path }) => method + ' ' + path)),
   )
+}
+
+// --- #421: the project (repo) filter --------------------------------------
+// The select must offer exactly the snapshot's distinct repos plus the empty
+// "All projects" default; the options survive constrained results; narrowing
+// works in both views while the attention queue stays independent; search,
+// state and project combine through the existing filtered-empty notice.
+async function repoFilter(ui) {
+  const { doc, q, fill, click, navigate, visible } = ui
+  await navigate('/tasks', 'tasks-page')
+  await waitFor('board after returning from the detail route', () => visible(q('tasks-board')))
+  const select = checkProjectFilter(ui)
+  check(select.value === '', 'The project filter must default to All projects')
+  check(boardSignature(ui) === ALL_BOARD, 'Default project must show every task: ' + boardSignature(ui))
+  check(
+    queueStates(ui).join(',') === 'needs_input,ready_to_merge,reconcile',
+    'Unexpected queue before project filtering: ' + queueStates(ui).join(','),
+  )
+
+  fill('tasks-repo-filter', SITE_REPO)
+  await waitFor('second-project board', () => boardSignature(ui) === 'task-item-build,task-item-done')
+  check(select.value === SITE_REPO, 'The narrowed board lost the selected project')
+  checkProjectFilter(ui)
+  check(
+    queueStates(ui).join(',') === 'needs_input,ready_to_merge,reconcile',
+    'The attention queue must ignore the project filter: ' + queueStates(ui).join(','),
+  )
+  check((promptText(ui, 'input') ?? '').startsWith('Needs input: '), 'The open prompt must survive project filtering')
+
+  fill('tasks-repo-filter', repo)
+  await waitFor(
+    'primary-project board',
+    () => boardSignature(ui) === 'task-item-input,task-item-merge,task-item-reconcile',
+  )
+  fill('tasks-repo-filter', '')
+  await waitFor('default project restored', () => boardSignature(ui) === ALL_BOARD)
+
+  // Both views must honor the project filter.
+  fill('tasks-repo-filter', SITE_REPO)
+  await waitFor(
+    'second-project board before the view toggle',
+    () => boardSignature(ui) === 'task-item-build,task-item-done',
+  )
+  await click('tasks-view-list')
+  await waitFor(
+    'list honors the project filter',
+    () =>
+      !q('tasks-board') &&
+      q('tasks-view-list').getAttribute('aria-pressed') === 'true' &&
+      boardSignature(ui) === 'task-item-build,task-item-done',
+  )
+  await click('tasks-view-board')
+  await waitFor(
+    'board honors the project filter again',
+    () =>
+      visible(q('tasks-board')) &&
+      q('tasks-view-board').getAttribute('aria-pressed') === 'true' &&
+      boardSignature(ui) === 'task-item-build,task-item-done',
+  )
+
+  // Three-way filtering shares the existing notices and keeps the options.
+  fill('tasks-search', 'Live build')
+  await waitFor('search narrows first', () => boardSignature(ui) === 'task-item-build')
+  checkProjectFilter(ui)
+  fill('tasks-state-filter', 'running')
+  await waitFor('search + project + state combined', () => boardSignature(ui) === 'task-item-build')
+  check(!q('tasks-filtered-empty'), 'The combined result must render')
+  fill('tasks-state-filter', 'queued')
+  await waitFor('combined filters render the shared empty notice', () => visible(q('tasks-filtered-empty')))
+  check(boardSignature(ui) === '', 'The empty notice must replace every board card')
+  checkProjectFilter(ui)
+  check(select.value === SITE_REPO, 'The empty notice lost the selected project')
+
+  // Full restoration, then keyboard access.
+  fill('tasks-search', '')
+  fill('tasks-state-filter', 'all')
+  fill('tasks-repo-filter', '')
+  await waitFor('filters fully restored', () => boardSignature(ui) === ALL_BOARD && !q('tasks-filtered-empty'))
+  select.focus()
+  check(doc.activeElement === select, 'The project filter must be keyboard-focusable')
+}
+
+// --- #421: failed list reads keep their distinct state ---------------------
+// With the cached snapshot gone stale, navigating back remounts the query;
+// three managed 503s (initial attempt + the two bounded retries) must
+// surface the shared error card — never the filter row, board or empty
+// notices — and the explicit retry recovers with the project filter intact.
+async function repoQueryFailure(ui) {
+  const { q, text, click, navigate, visible } = ui
+  await post('/qa/m2/tasks503', { count: 3 })
+  await sleep(16000) // outlast the 15s staleTime for a deterministic remount refetch
+  await navigate('/tasks', 'tasks-page')
+  await waitFor('failed tasks query renders its error card', () => visible(q('tasks-error')), 10000)
+  check(!q('tasks-filtered-empty') && !q('tasks-empty'), 'A failed query must not render filter/empty notices')
+  check(!q('tasks-board'), 'A failed query must not render the board')
+  const message = text('tasks-error-message')
+  check(
+    message.includes('503') && message.includes('***') && !message.includes(REDACTION_PROBE),
+    'Unsafe failed-list cause: ' + message,
+  )
+  await click('tasks-error-retry')
+  await waitFor(
+    'recovered board after the explicit retry',
+    () => visible(q('tasks-board')) && visible(q('tasks-repo-filter')),
+  )
+  check(!q('tasks-error'), 'The error card must clear after recovery')
+  const select = checkProjectFilter(ui)
+  check(select.value === '', 'The recovered project filter must start from the default')
+  check(boardSignature(ui) === ALL_BOARD, 'Recovered board must show every task: ' + boardSignature(ui))
+}
+
+async function mobileRepoFilter(ui) {
+  const { doc, q, fill, visible } = ui
+  await waitFor(
+    'mobile board with the default project',
+    () => visible(q('tasks-board')) && boardSignature(ui) === ALL_BOARD,
+  )
+  const select = checkProjectFilter(ui)
+  check(select.value === '', 'Mobile project filter must default to All projects')
+  fill('tasks-repo-filter', SITE_REPO)
+  await waitFor('mobile second-project board', () => boardSignature(ui) === 'task-item-build,task-item-done')
+  checkProjectFilter(ui)
+  check(
+    queueStates(ui).join(',') === 'needs_input,ready_to_merge,reconcile',
+    'Mobile attention queue must ignore the project filter: ' + queueStates(ui).join(','),
+  )
+  check(
+    (promptText(ui, 'input') ?? '').length > 0 && (promptText(ui, 'reconcile') ?? '').length > 0,
+    'Mobile prompts must survive project filtering',
+  )
+  noOverflow(ui)
+  fill('tasks-repo-filter', '')
+  await waitFor('mobile default project restored', () => boardSignature(ui) === ALL_BOARD)
+  select.focus()
+  check(doc.activeElement === select, 'Mobile project filter must be keyboard-focusable')
 }
 
 // --- F1: retention resync, same-cursor hydration, audited detail recovery -
@@ -641,7 +832,13 @@ async function mobileControls(ui) {
     'Controls do not overflow at 390px: ' + wrapper.scrollWidth + '/' + wrapper.clientWidth,
   )
   check(wrapper.scrollLeft <= 8, 'Controls should start near the left edge: ' + wrapper.scrollLeft)
-  const controls = ['tasks-search', 'tasks-state-filter', 'tasks-view-board', 'tasks-view-list'].map((id) => q(id))
+  const controls = [
+    'tasks-search',
+    'tasks-state-filter',
+    'tasks-repo-filter',
+    'tasks-view-board',
+    'tasks-view-list',
+  ].map((id) => q(id))
   // Keyboard accessibility: focusing the trailing control scrolls it into
   // view inside the wrapper.
   const list = q('tasks-view-list')
@@ -872,6 +1069,7 @@ async function run() {
   await verify('desktop live', () => live(desktop))
   await verify('desktop drain', () => drain(desktop, 3))
   await verify('cockpit', () => cockpit(desktop))
+  await verify('repo filter', () => repoFilter(desktop))
   await verify('desktop repo', async () => {
     await desktop.navigate('/settings', 'settings-page')
     await saveRepo(desktop, 'desktop-edit')
@@ -901,6 +1099,7 @@ async function run() {
     await desktop.click('stats-range-7d')
     await waitFor('7-day tokens restored', () => desktop.text('stats-tokens-total') === '120')
   })
+  await verify('repo filter failure', () => repoQueryFailure(desktop))
 
   await post('/qa/m2/gate', { detail: true })
   const reserved = await post('/qa/m2/attention', {
@@ -917,6 +1116,7 @@ async function run() {
   await verify('mobile same cursor', () => mobileSameCursor(mobile))
   await verify('mobile layout', () => mobileLayout(mobile))
   await verify('mobile controls', () => mobileControls(mobile))
+  await verify('mobile repo filter', () => mobileRepoFilter(mobile))
   await verify('mobile live', () => live(mobile))
   await verify('mobile drain', () => drain(mobile, 5))
   await verify('mobile repo', async () => {
