@@ -34,6 +34,39 @@ var commitOIDPattern = regexp.MustCompile(`\A[0-9a-f]{40}\z`)
 // every exact commit GET: malformed identifiers never reach the transport.
 func ValidCommitOID(s string) bool { return commitOIDPattern.MatchString(s) }
 
+// CheckBase reads the authoritative Git tip and checks the frozen baseline
+// when one exists. An empty baseline lets callers apply their ancestry
+// policy to the observed tip. The caller owns the lock and state transition.
+func CheckBase(ctx context.Context, frozen string, fetch func(context.Context) (string, error)) (string, error) {
+	current, err := fetch(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrFetchBase, err)
+	}
+	if strings.TrimSpace(current) == "" {
+		return "", fmt.Errorf("%w: missing fetched SHA", ErrFetchBase)
+	}
+	if frozen != "" && current != frozen {
+		return current, &BaseBranchStaleError{CurrentSHA: current, ReviewedSHA: frozen}
+	}
+	return current, nil
+}
+
+func diagnosticOID(oid string) string {
+	if !ValidCommitOID(oid) {
+		return "<invalid>"
+	}
+	return oid[:12]
+}
+
+func diagnosticState(state string) string {
+	switch state {
+	case "open", "closed", "merged":
+		return state
+	default:
+		return "<invalid>"
+	}
+}
+
 // Sentinel errors returned by Guard.Merge.
 var (
 	// ErrStaleReview is returned when the PR's current HEAD no longer matches
@@ -284,7 +317,7 @@ func (g *Guard) MergeWithSnapshot(ctx context.Context, repo config.Repo, number 
 
 	// Wrong base is a definitive refusal with no writes.
 	if pr.BaseBranch != base {
-		return pr, fmt.Errorf("%w: pr #%d targets %q, want %q", ErrWrongBase, number, pr.BaseBranch, base)
+		return pr, fmt.Errorf("%w: pr #%d base branch mismatch", ErrWrongBase, number)
 	}
 
 	// Definitive state gates, evaluated before base verification. A merge
@@ -295,33 +328,25 @@ func (g *Guard) MergeWithSnapshot(ctx context.Context, repo config.Repo, number 
 		if pr.HeadSHA == reviewedSHA {
 			return pr, nil
 		}
-		return pr, fmt.Errorf("%w: pr already merged with head %s, reviewed %s", ErrUnknownOutcome, pr.HeadSHA, reviewedSHA)
+		return pr, fmt.Errorf("%w: pr already merged with head %s, reviewed %s", ErrUnknownOutcome, diagnosticOID(pr.HeadSHA), diagnosticOID(reviewedSHA))
 	}
 	if pr.State != "open" {
-		return pr, fmt.Errorf("%w: pr state %q", ErrUnknownOutcome, pr.State)
+		return pr, fmt.Errorf("%w: pr state %s", ErrUnknownOutcome, diagnosticState(pr.State))
 	}
 
 	// Strict baseline verification (§6.4): the authoritative origin/<base>
 	// head is fetched while holding the (repo, base) lock, before intent is
 	// persisted or any write happens. Drift outranks stale heads, conflicts
 	// and CI so a simultaneously drifted merge takes the Lead sync route.
-	currentBase, err := fetchBase(ctx)
+	currentBase, err := CheckBase(ctx, reviewedBaseSHA, fetchBase)
 	if err != nil {
-		// Unavailable evidence is not drift: report the fetch failure with its
-		// own cause and let the caller decide (never *BaseBranchStaleError).
-		return pr, fmt.Errorf("%w: pr #%d: %w", ErrFetchBase, number, err)
-	}
-	if strings.TrimSpace(currentBase) == "" {
-		return pr, fmt.Errorf("%w: pr #%d: missing fetched SHA", ErrFetchBase, number)
-	}
-	if currentBase != reviewedBaseSHA {
-		return pr, &BaseBranchStaleError{CurrentSHA: currentBase, ReviewedSHA: reviewedBaseSHA}
+		return pr, fmt.Errorf("merge: verify Git base for PR #%d: %w", number, err)
 	}
 	// The PR snapshot's base SHA is consistency evidence only (GitHub caches
 	// it); the fetched head above is authoritative. When drift is confirmed it
 	// is reported first; failing that, any disagreement still fails closed.
 	if pr.BaseSHA != "" && pr.BaseSHA != currentBase {
-		return pr, fmt.Errorf("%w: pr #%d base sha %s disagrees with fetched origin %s", ErrUnknownOutcome, number, pr.BaseSHA, currentBase)
+		return pr, fmt.Errorf("%w: pr #%d base sha %s disagrees with fetched origin %s", ErrUnknownOutcome, number, diagnosticOID(pr.BaseSHA), diagnosticOID(currentBase))
 	}
 
 	if err := g.check(pr, reviewedSHA); err != nil {
@@ -356,13 +381,13 @@ func (g *Guard) MergeWithSnapshot(ctx context.Context, repo config.Repo, number 
 		return pr, fmt.Errorf("%w: pr #%d: readback observed PR #%d", ErrUnknownOutcome, number, fresh.Number)
 	}
 	if fresh.State != "merged" {
-		return pr, fmt.Errorf("%w: pr #%d: readback observed state %q after the acknowledged merge", ErrUnknownOutcome, number, fresh.State)
+		return pr, fmt.Errorf("%w: pr #%d: readback observed state %s after the acknowledged merge", ErrUnknownOutcome, number, diagnosticState(fresh.State))
 	}
 	if fresh.HeadSHA != reviewedSHA {
-		return pr, fmt.Errorf("%w: pr #%d: readback observed head %q, reviewed %q", ErrUnknownOutcome, number, fresh.HeadSHA, reviewedSHA)
+		return pr, fmt.Errorf("%w: pr #%d: readback observed head %s, reviewed %s", ErrUnknownOutcome, number, diagnosticOID(fresh.HeadSHA), diagnosticOID(reviewedSHA))
 	}
 	if fresh.BaseBranch != base {
-		return pr, fmt.Errorf("%w: pr #%d: readback observed base %q, want %q", ErrUnknownOutcome, number, fresh.BaseBranch, base)
+		return pr, fmt.Errorf("%w: pr #%d: readback observed a different base branch", ErrUnknownOutcome, number)
 	}
 	return fresh, nil
 }
@@ -373,9 +398,9 @@ func (g *Guard) MergeWithSnapshot(ctx context.Context, repo config.Repo, number 
 // already passed in Merge.
 func (g *Guard) check(pr PullRequest, reviewedSHA string) error {
 	if pr.HeadSHA != reviewedSHA {
-		return ErrStaleReview
+		return fmt.Errorf("%w: expected %s, got %s", ErrStaleReview, diagnosticOID(reviewedSHA), diagnosticOID(pr.HeadSHA))
 	}
-	if pr.Conflicting {
+	if pr.IsDraft || pr.Conflicting {
 		return ErrConflict
 	}
 	if pr.ChecksPending {

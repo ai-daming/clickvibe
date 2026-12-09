@@ -1806,6 +1806,19 @@ func TestResumeDeliveryEffects(t *testing.T) {
 			if stored.ReviewedBaseSHA != frozen {
 				t.Fatalf("frozen baseline changed: %+v", stored)
 			}
+			if tc.effect == "push" || tc.wantCreates > 0 {
+				wantBranchReads, wantFinds := 1, 0
+				if tc.effect == "push" && !tc.remoteBranch {
+					wantBranchReads++ // Check for the old push before replaying it.
+				}
+				if tc.effect == "create_pr" {
+					wantFinds++ // Resolve the previous create before replaying it.
+				}
+				if f.host.branchReads != wantBranchReads || f.host.finds != wantFinds {
+					t.Fatalf("recovery reads: branch=%d discovery=%d, want %d and %d",
+						f.host.branchReads, f.host.finds, wantBranchReads, wantFinds)
+				}
+			}
 			if err != nil || stored.State != store.Reviewing || stored.PRNumber != 17 || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
 				f.host.branchHead(strictIssueBranch) != head {
 				t.Fatalf("did not advance the delivered candidate: %+v, %v", stored, err)
@@ -1881,10 +1894,13 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 	for _, tc := range []struct {
 		name, failure, events, wantError string
 		succeedAt, landAt                int
+		lagRead                          bool
 		alterRead                        func(*merge.PullRequest) error
 		cancel                           bool
 		stopDuringRead                   bool
 	}{
+		{name: "acknowledged write with stale head", events: "write read read", succeedAt: 1, lagRead: true},
+		{name: "lost acknowledgement with stale head", failure: "HTTP 503", events: "write read read", landAt: 1, lagRead: true},
 		{name: "network error and landed write", failure: "connection reset by peer", events: "write read", landAt: 1},
 		{name: "transient 503 verified still needed", failure: "HTTP 503", events: "write read write read", succeedAt: 2},
 		{name: "client timeout and landed write", failure: clientTimeout, events: "write read", landAt: 1},
@@ -1894,10 +1910,10 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 		{name: "403", failure: "HTTP 403", events: "write", wantError: "HTTP 403"},
 		{name: "404", failure: "HTTP 404", events: "write", wantError: "HTTP 404"},
 		{name: "422", failure: "HTTP 422", events: "write", wantError: "HTTP 422"},
-		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "PR read failed: fixture read failure", alterRead: func(_ *merge.PullRequest) error {
+		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "fixture read failure", alterRead: func(_ *merge.PullRequest) error {
 			return errors.New("fixture read failure")
 		}},
-		{name: "stop arrives but readback fails", failure: "HTTP 503", events: "write read", wantError: "PR read failed: fixture read failure",
+		{name: "stop arrives but readback fails", failure: "HTTP 503", events: "write read", wantError: "read delivery PR #17: fixture read failure",
 			stopDuringRead: true, alterRead: func(_ *merge.PullRequest) error {
 				return errors.New("fixture read failure")
 			}},
@@ -1933,7 +1949,8 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			})
 			task := f.claimQueued()
 			pr := merge.PullRequest{Number: task.PRNumber, URL: "https://github.com/testorg/project/pull/17",
-				HeadSHA: head, HeadBranch: task.Branch, BaseBranch: f.repo.BaseBranch, State: "open", Body: "Old body"}
+				HeadSHA: head, HeadBranch: task.Branch, BaseBranch: f.repo.BaseBranch, State: "open", Body: "Old body",
+				SameRepositoryHead: true}
 			wantBody := buildPRBody(&task)
 			intent := "update_pr_body:" + head
 
@@ -1951,19 +1968,24 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			defer cancel()
 
 			var events []string
-			writes := 0
+			writes, reads := 0, 0
 			f.engine.GitHub = prBodyTestHost{
 				get: func(_ context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 					if repo.Repo != f.repo.Repo || number != task.PRNumber {
 						t.Fatalf("read used wrong PR identity: %s #%d", repo.Repo, number)
 					}
 					events = append(events, "read")
+					reads++
 					if tc.stopDuringRead {
 						if err := dialogueReply(ctx, f.db, task.ID, "Stop editing the PR body."); err != nil {
 							t.Fatal(err)
 						}
 					}
 					actual := pr
+					if tc.lagRead && reads == 1 {
+						actual.HeadSHA = strings.Repeat("a", 40)
+						actual.Body = "Body from the stale candidate"
+					}
 					if tc.alterRead != nil {
 						err := tc.alterRead(&actual)
 						return actual, err
@@ -1992,7 +2014,7 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 					return writeErr
 				},
 			}
-			err := f.engine.syncPRBody(ctx, &task, f.repo, pr, head)
+			err := f.engine.syncPRBody(ctx, &task, f.repo, pr, head, true)
 			if got := strings.Join(events, " "); got != tc.events {
 				t.Fatalf("calls = %q, want %q (err=%v)", got, tc.events, err)
 			}
@@ -2266,4 +2288,40 @@ func TestCommitMergedTaskDurablyEnqueuesMergedMilestone(t *testing.T) {
 			t.Fatal("conflicting transition must not reach the transport")
 		}
 	})
+}
+
+func TestDeliveryReplayFrozenBaseChangeWithAncestry(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	frozen := f.originBase()
+	head := f.commitCandidate("candidate already contains new base")
+	f.seedPR17()
+	f.host.frozenBase = frozen
+	f.git(f.origin, "update-ref", "refs/heads/main", head, frozen)
+	intent := "update_pr_body:" + head
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, f.host.pr.URL
+		task.PRBody, task.ReviewedBaseSHA, task.ReviewRounds = "Body to replay", frozen, 2
+		task.PendingEffect = intent
+	})
+	task := f.claimQueued()
+	task, err := f.db.UpdateTask(f.ctx, task.ID, store.Running, func(t *store.Task) error {
+		t.ReconcileAction = "resume"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.engine.recoverEffect(f.ctx, &task, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.db.Task(f.ctx, task.ID)
+	if err != nil || current.State != store.Running || current.PendingEffect != "" ||
+		current.ReconcileAction != "" || current.ReviewedBaseSHA != "" || current.ReviewRounds != 2 ||
+		current.BaseDriftRounds != 1 || current.PRNumber != 17 || f.host.bodyEdits != 0 {
+		t.Fatalf("replay did not retire the stale frozen intent: task=%+v body edits=%d err=%v", current, f.host.bodyEdits, err)
+	}
+	mail, err := f.db.PendingActorMessages(f.ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(mail) != 1 || mail[0].Kind != store.MailboxBaseBranchStale {
+		t.Fatalf("drift mailbox = %+v, error = %v", mail, err)
+	}
 }
