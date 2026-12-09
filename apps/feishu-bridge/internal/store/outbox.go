@@ -772,6 +772,24 @@ func replacePayloadText(payload []byte, text string) ([]byte, error) {
 const intakeCardKeyPrefix = "notice:intake:"
 const intakeCardClosurePhase = "intake:close"
 
+// mergedExecutionCardPhase is the terminal daemon state whose execution
+// card renders the compact merged layout. It is the only CardOnly snapshot
+// the definite-rejection text fallback may convert (issue #395).
+const mergedExecutionCardPhase = "merged"
+
+// MergedExecutionCardFallback checks the stored payload shape for the
+// definite-rejection fallback. Hydrated history can enrich the rendering
+// after eligibility has been established.
+func (p OutboundPayload) MergedExecutionCardFallback() bool {
+	card := p.IntakeCard
+	if card == nil || p.Text == "" || p.ExecutionTaskID == "" || len(card.RunUsage) == 0 {
+		return false
+	}
+	return card.Finished && card.CardOnly && !card.WaitingForInput &&
+		card.Phase == mergedExecutionCardPhase &&
+		strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
+}
+
 // The dedicated recovery key permits one closure opportunity per anchor.
 const (
 	intakeRecoveryCloseSuffix       = "/recovery-close"
@@ -1482,23 +1500,15 @@ func (o Outbox) CanStagePreflightRecovery() bool {
 // verifies the row is a progress-card update (decodeCardPatchUpdate shapes)
 // that is still pending, whose durable ExecutionCardPatchMessageID equals
 // messageID exactly (the same target BeginExecutionCardPatch journaled),
-// and whose card is finished, not CardOnly and carries nonempty text — the
-// app's exact fallback precondition — then removes ONLY the intake_card and
-// execution_card_patch_message_id keys from the payload. An optional
-// CardPatchFallback applies in that same transaction: its Text replaces the
-// payload text — the app passes the exact rendered fallback (final text
-// plus sanitized sections) so the send now and on every retry delivers that
-// identical text — and its History snapshot, or the original IntakeCard of
-// an execution anchor when History is nil, is archived under
-// archived_execution_card as display-only history. Text, routing, reaction
-// and unknown fields otherwise survive byte-exact and the row key (the
-// Feishu client UUID) is untouched, so the next poll delivers an ordinary
-// retryable text send with the existing outbox semantics: no second card
-// PATCH can be attempted and the durable final text cannot be lost. Status
-// transitions and receipts are never touched. A missing row is ErrNotFound;
-// any other row — unfinished, CardOnly, text-less, unclaimed,
-// different-target, non-update, anchor-keyed, already parked or sent — is
-// ErrConflict and is left untouched.
+// and whose payload is a finished text-bearing card or an eligible
+// merged CardOnly execution reply. For that merged reply the caller must
+// supply the rendered text and matching card history.
+//
+// Conversion removes the card and dispatch marker. Supplied text replaces
+// the original result, and the execution history is archived for display.
+// The row retains its routing, idempotency key, status, receipt and other
+// payload fields. Missing rows return ErrNotFound. Ineligible rows return
+// ErrConflict without changing the payload.
 func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallback ...CardPatchFallback) error {
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("card patch text fallback requires the claimed feishu message id")
@@ -1523,7 +1533,13 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 			return fmt.Errorf("%w: card patch text fallback %s claimed for %s, not %s",
 				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
 		case !card.Finished || card.CardOnly || p.Text == "":
-			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			if item.Root || !p.MergedExecutionCardFallback() {
+				return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			}
+			if len(fallback) == 0 || strings.TrimSpace(fallback[0].Text) == "" ||
+				fallback[0].History == nil || fallback[0].History.Anchor != card.Anchor {
+				return fmt.Errorf("%w: card patch text fallback %s refused: merged card-only row requires rendered text and archived history", ErrConflict, key)
+			}
 		}
 		return convertCardPatchToTextTx(tx, item, p, fallback...)
 	})

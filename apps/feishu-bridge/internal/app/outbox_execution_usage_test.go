@@ -1,0 +1,165 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
+	const (
+		root         = "om_root1"
+		thread       = "om_thread"
+		mergedKey    = execCardAnchor + "/update/state/merged/2"
+		workerSuffix = "交付验证（worker-model，入 1.2K / 出 20）"
+		leadSuffix   = "Lead（lead-model，入 900）"
+	)
+	for _, tc := range []struct {
+		name    string
+		dropAck bool
+	}{
+		{name: "definite rejection"},
+		{name: "acknowledgement loss", dropAck: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{
+				patchAccept: mergedCardHeader, patchStatus: http.StatusBadRequest, dropFirst: tc.dropAck,
+				patchBody: `{"code":230099,"msg":"fixture rejection Bearer private-response-token"}`,
+			}
+			uuid := fmt.Sprintf("%x", sha256.Sum256([]byte(mergedKey)))[:50]
+			var fallbackRequests atomic.Int32
+			fx.onTextReply = func(ctx context.Context, db *store.Store, gotUUID, text string) {
+				if gotUUID != uuid {
+					return
+				}
+				fallbackRequests.Add(1)
+				row, err := db.OutboxItem(ctx, mergedKey)
+				if err != nil {
+					t.Errorf("read fallback during Feishu text request: %v", err)
+					return
+				}
+				var p store.OutboundPayload
+				if err := json.Unmarshal(row.Payload, &p); err != nil {
+					t.Errorf("decode fallback during Feishu text request: %v", err)
+					return
+				}
+				if row.Status != store.OutboxPending || row.MessageID != "" ||
+					row.Bot != testBotName || row.ChatID != testChatID || row.ThreadID != thread ||
+					row.RootMessageID != root || p.ReplyTo != root || p.Text != text ||
+					p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" ||
+					p.ArchivedExecutionCard == nil || p.ArchivedExecutionCard.RunUsage[8].Model != "worker-model" ||
+					p.ArchivedExecutionCard.RunUsage[9].Model != "lead-model" {
+					t.Errorf("fallback was not durably converted with its text, history and routing before send: %+v %s", row, row.Payload)
+				}
+			}
+			h := newExecCardHarness(t, fx)
+			ctx, stop := context.WithCancel(t.Context())
+			running := daemonclient.Task{
+				ID: testTaskID, Repo: testRepo, IssueKey: testRepo + "#17", IssueNumber: 17,
+				State: "running", Revision: 1, Title: "交付验证", UpdatedAt: time.Now(),
+			}
+			const rootKey = "fixture-established-execution-topic"
+			if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+				IssueKey: running.IssueKey, TaskID: running.ID, DaemonNodeID: testNodeID,
+				Bot: testBotName, ChatID: testChatID, RootMessageID: root, ThreadID: thread,
+			}, store.Outbox{Key: rootKey, Bot: testBotName, ChatID: testChatID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.CompleteOutbox(ctx, rootKey, root, thread); err != nil {
+				t.Fatal(err)
+			}
+			merged := running
+			merged.State, merged.Revision = "merged", 2
+			h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(daemonclient.TaskDetail{Task: merged})
+			})
+			done := make(chan error, 1)
+			go func() { done <- h.app.Bridge.RunNode(ctx, h.app.Nodes[testNodeID]) }()
+			defer func() { stop(); <-done }()
+			waitCursor := func(want string) {
+				t.Helper()
+				waitFor(t, "execution SSE "+want, func() bool {
+					got, err := h.db.Cursor(ctx, testNodeID)
+					return err == nil && got == want
+				})
+			}
+
+			h.daemon.sendTaskUpdated(t, "1", running)
+			h.daemon.sse <- "id: 2\nevent: run.started\ndata: " +
+				`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","label":"交付验证","model":"worker-model","tokens_in":1200,"tokens_out":20}` + "\n\n"
+			waitCursor("2")
+			h.pollOutbox(t, ctx)
+			if fx.createdCard() == "" || fx.textReplies.Load() != 1 {
+				t.Fatalf("running execution did not create its card and ordinary start notice: replies=%q", fx.texts())
+			}
+			h.daemon.sse <- "id: 3\nevent: run.started\ndata: " +
+				`{"task_id":"t1","run_id":9,"role":"lead","model":"lead-model","tokens_in":900}` + "\n\n"
+			h.daemon.sendTaskUpdated(t, "4", merged)
+			waitCursor("4")
+			row, err := h.db.OutboxItem(ctx, mergedKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snapshot store.OutboundPayload
+			if err := json.Unmarshal(row.Payload, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if row.Status != store.OutboxPending || snapshot.ExecutionTaskID != running.ID ||
+				snapshot.IntakeCard == nil || !snapshot.IntakeCard.CardOnly || !snapshot.IntakeCard.Finished {
+				t.Fatalf("expected a production merged execution card snapshot: %+v %s", row, row.Payload)
+			}
+
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+			status, receipt, marker := execCardRowState(t, ctx, h, mergedKey)
+			texts := fx.texts()
+			if fx.patches.Load() != 1 || fx.reads.Load() != 0 ||
+				!strings.Contains(fx.lastPatchContent(), workerSuffix) || !strings.Contains(fx.lastPatchContent(), leadSuffix) {
+				t.Fatalf("wrong Feishu PATCH activity: PATCH=%d GET=%d body=%q", fx.patches.Load(), fx.reads.Load(), fx.lastPatchContent())
+			}
+			if !strings.Contains(strings.Join(texts, "\n"), "🎉 已合并交付，本次需求完成。") {
+				t.Fatalf("ordinary merge notice missing: %q", texts)
+			}
+			if tc.dropAck {
+				if status != store.OutboxParked || receipt != "" || marker != execCardMessage ||
+					fallbackRequests.Load() != 0 || len(texts) != 2 {
+					t.Fatalf("ack loss disposition: status=%q receipt=%q marker=%q fallback=%d texts=%q",
+						status, receipt, marker, fallbackRequests.Load(), texts)
+				}
+				requireSafeExecCardLog(t, fx, []string{"phase=merged", "feishu patch execution card: connection"}, "parked for human verification")
+			} else {
+				if status != store.OutboxSent || receipt != "om_sent_new" || marker != "" ||
+					fallbackRequests.Load() != 1 || len(texts) != 3 {
+					t.Fatalf("rejection disposition: status=%q receipt=%q marker=%q fallback=%d texts=%q",
+						status, receipt, marker, fallbackRequests.Load(), texts)
+				}
+				var matching int
+				for _, text := range texts {
+					if strings.Contains(text, workerSuffix) && strings.Contains(text, leadSuffix) {
+						matching++
+					}
+				}
+				if matching != 1 {
+					t.Fatalf("expected one text with both usage suffixes: %q", texts)
+				}
+				requireSafeExecCardLog(t, fx, []string{"phase=merged", "status=400", "code=230099"}, "execution card patch rejected")
+			}
+			if log := fx.logs.String(); strings.Contains(log, "private-response-token") || strings.Contains(log, workerSuffix) {
+				t.Fatalf("PATCH diagnostics exposed an HTTP body: %q", log)
+			}
+			t.Logf("Feishu PATCH=%d readback GET=%d ordinary text=2 fallback text=%d, outbox=%s",
+				fx.patches.Load(), fx.reads.Load(), fallbackRequests.Load(), status)
+		})
+	}
+}

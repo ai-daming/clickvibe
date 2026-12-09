@@ -179,6 +179,10 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		log = log.With("phase", "lead-reply:send")
 	} else if store.IsPreflightRecoveryKey(item.Key) {
 		log = log.With("phase", "preflight:recovery-text")
+	} else if p.ArchivedExecutionCard != nil {
+		// A converted card row (definite-rejection or superseded fallback):
+		// ordinary text retries keep a bounded phase in every log line.
+		log = log.With("phase", "execution:fallback-text")
 	}
 	var sent feishu.SentMessage
 	if item.Root {
@@ -269,6 +273,7 @@ func cardDeliveryPhase(card *store.IntakeCard, key string) string {
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p *store.OutboundPayload) bool {
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
+	mergedFallback := !item.Root && p.MergedExecutionCardFallback()
 	phrases := cardPatchWording(execution)
 	phase := cardDeliveryPhase(card, item.Key)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
@@ -398,8 +403,11 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// persist it inside the claim transaction and the definite-rejection
 	// conversion inside its own.
 	fallback := ""
-	if cardPatchTextBearing(card, p) {
+	if cardPatchTextBearing(card, p) || (mergedFallback && root != "") {
 		fallback = cardFallbackText(card, p.Text, len(p.MentionOpenIDs))
+		if mergedFallback && fallback == content.Result {
+			fallback = ""
+		}
 	}
 	if !store.CardPatchRootEligible(anchor, root, execution, item.IssueKey) ||
 		anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID {
@@ -514,12 +522,17 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	if fallback != "" && (strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) || len(card.RunUsage) != 0) {
 		durableFallback.History = card
 	}
+	textBearing := cardPatchTextBearing(card, p)
+	var supersededFallback store.CardPatchFallback
+	if textBearing {
+		supersededFallback = durableFallback
+	}
 	claimed := false
 	phase := cardDeliveryPhase(card, item.Key)
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
-		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, durableFallback)
+		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, supersededFallback)
 		if err != nil {
 			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) {
 				return err
@@ -541,15 +554,15 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	case err == nil:
 		complete(messageID)
 	case errors.Is(err, feishu.ErrIntakeCardRejected):
-		// Feishu definitively processed and refused the write, so no
-		// uncertainty remains and the prior fallback rules apply unchanged.
+		// Feishu definitively processed and refused the write. Eligible
+		// merged CardOnly rows carry pre-rendered text for this branch.
 		// The typed cause carries the bounded status and Feishu code.
 		warning := phrases.rejected()
 		if card.Phase == "intake:close" {
 			warning = "remote Intake card closure unconfirmed after PATCH rejection"
 		}
 		a.logger().Warn(warning, "key", item.Key, "phase", phase, "error", err)
-		if cardPatchTextBearing(card, p) {
+		if claimed && (textBearing || (card.CardOnly && fallback != "")) {
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and
 			// recipient survive byte-exact, so the send stays idempotent.
@@ -567,6 +580,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 				return true
 			}
 			p.Text = fallback
+			p.ArchivedExecutionCard = durableFallback.History
 			return false
 		}
 		complete("")
@@ -578,7 +592,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// The checkpoint refused the first claim before any reservation or
 		// request; the transaction already resolved the durable state (a
 		// text-bearing final left it converted to ordinary text).
-		if cardPatchTextBearing(card, p) {
+		if textBearing {
 			// Ordinary stale finals keep the durable text fallback — the
 			// exact rendered fallback already persisted by the claim
 			// transaction: the ordinary send proceeds below with the row's
@@ -589,6 +603,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 					"key", item.Key, "phase", phase, "cause", err.Error())
 			}
 			p.Text = fallback
+			p.ArchivedExecutionCard = durableFallback.History
 			return false
 		}
 		// Stale progress (and card-only finals): mark locally done without

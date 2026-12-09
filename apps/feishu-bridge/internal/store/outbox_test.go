@@ -1547,6 +1547,88 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 	}
 }
 
+func TestPrepareCardPatchTextFallbackMergedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*OutboundPayload)
+		superseded  bool
+		noRendering bool
+	}{
+		{name: "claimed merged execution"},
+		{name: "superseded before dispatch", superseded: true},
+		{name: "live progress", change: func(p *OutboundPayload) {
+			p.IntakeCard.Finished, p.IntakeCard.Phase = false, "running"
+		}},
+		{name: "other final", change: func(p *OutboundPayload) { p.IntakeCard.Phase = "cancelled" }},
+		{name: "missing task", change: func(p *OutboundPayload) { p.ExecutionTaskID = "" }},
+		{name: "missing usage", change: func(p *OutboundPayload) { p.IntakeCard.RunUsage = nil }},
+		{name: "missing rendering", noRendering: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openTestStore(t)
+			const key = executionTestAnchor + "/update/state/merged/3"
+			p := OutboundPayload{
+				ExecutionTaskID: "t1", ReplyTo: "om_topic_root", Text: "已合并交付",
+				IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: "merged", CardOnly: true, Finished: true,
+					RunUsage: map[int64]RunUsage{7: {Role: "worker", ActorID: "a", Model: "known", TokensIn: new(int64(1200))}}},
+			}
+			if tc.change != nil {
+				tc.change(&p)
+			}
+			payload, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedOutboxRow(t, db, key, payload)
+			const rendered = "已合并交付\n🛠️ 组件接入（known，入 1.2K）"
+			fallback := CardPatchFallback{Text: rendered, History: p.IntakeCard}
+			if tc.noRendering {
+				fallback = CardPatchFallback{}
+			}
+			if tc.superseded {
+				newer := executionTestAnchor + "/update/900"
+				outboxEvidenceRow(t, db, newer, executionTestAnchor, "main-bot", "oc_group", true)
+				if err := db.CompleteOutbox(ctx, newer, executionTestCardMsg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			claimed, err := db.BeginExecutionCardPatch(ctx, key, executionTestCardMsg, fallback)
+			if tc.superseded {
+				if claimed || !errors.Is(err, ErrOutboxSuperseded) {
+					t.Fatalf("superseded row unexpectedly claimed: %v, %v", claimed, err)
+				}
+			} else if err != nil || !claimed {
+				t.Fatalf("claim: %v, %v", claimed, err)
+			}
+			err = db.PrepareCardPatchTextFallback(ctx, key, executionTestCardMsg, fallback)
+			wantConversion := tc.change == nil && !tc.superseded && !tc.noRendering
+			if wantConversion && err != nil || !wantConversion && !errors.Is(err, ErrConflict) {
+				t.Fatalf("conversion=%v, got %v", wantConversion, err)
+			}
+			item, err := db.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved OutboundPayload
+			if err := json.Unmarshal(item.Payload, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if wantConversion {
+				if saved.IntakeCard != nil || saved.ExecutionCardPatchMessageID != "" || saved.Text != rendered ||
+					saved.ArchivedExecutionCard == nil || saved.ArchivedExecutionCard.RunUsage[7].Model != "known" ||
+					saved.ReplyTo != p.ReplyTo || item.Bot != "main-bot" || item.ChatID != "oc_group" ||
+					item.Status != OutboxPending || item.MessageID != "" {
+					t.Fatalf("conversion lost text, history or routing: %+v payload=%s", item, item.Payload)
+				}
+			} else if saved.IntakeCard == nil || saved.Text != p.Text || saved.ArchivedExecutionCard != nil ||
+				(tc.superseded && saved.ExecutionCardPatchMessageID != "") {
+				t.Fatalf("refusal unexpectedly converted the row: %s", item.Payload)
+			}
+		})
+	}
+}
+
 // TestBeginExecutionCardPatchSupersededPersistsFallbackText pins the stale
 // conversion leg: the refusing first claim converts the text-bearing final
 // inside its transaction to the exact rendered fallback, not the original

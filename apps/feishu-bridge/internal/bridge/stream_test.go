@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -687,7 +688,9 @@ func TestVerboseProgressAggregation(t *testing.T) {
 			}
 		}
 		must(daemon.sendEvent("11", "run.progress", daemonclientProgress(1, 1000)))
-		must(daemon.sendEvent("12", "run.progress", daemonclientProgress(2, 51200)))
+		counters := daemonclientProgress(2, 51200)
+		counters["tokens_in"] = 1200
+		must(daemon.sendEvent("12", "run.progress", counters))
 		// Fold the frames before advancing the injected clock: the window's
 		// anchor timestamp comes from that clock.
 		waitFor(t, st, func() bool {
@@ -2711,27 +2714,60 @@ func TestExecutionUsageResumeReopenAndTaskScope(t *testing.T) {
 }
 
 func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
-	for _, tc := range []struct {
+	testExecutionUsageReconnect(t, false)
+}
+
+func TestExecutionUsageReconnectCounters(t *testing.T) {
+	testExecutionUsageReconnect(t, true)
+}
+
+func testExecutionUsageReconnect(t *testing.T, counterOnly bool) {
+	t.Helper()
+	type scenario struct {
 		name, phase, baseline, cardTask, role string
 		checkpoint                            string
-		differentTopic                        bool
-		wantPatch                             bool
-	}{
-		{"active", stateReviewing, stateReviewing, "t1", "worker", store.OutboxSent, false, true},
-		{"waiting Worker", stateNeedsInput, stateNeedsInput, "t1", "worker", "", false, true},
-		{"waiting Lead", stateNeedsInput, stateNeedsInput, "t1", "lead", "", false, false},
-		{"phase has moved on", stateRunning, stateMerged, "t1", "worker", "", false, false},
-		{"topic changed", stateRunning, stateRunning, "t1", "worker", "", true, false},
-		{"unconfirmed prior write", stateRunning, stateRunning, "t1", "worker", store.OutboxPending, false, false},
-		{"legacy card without task proof", stateRunning, stateRunning, "", "worker", "", false, false},
-		{"missing card", "", stateRunning, "", "worker", "", false, false},
-	} {
+		differentTopic, wantPatch, draft      bool
+	}
+	scenarios := []scenario{
+		{"active", stateReviewing, stateReviewing, "t1", "worker", store.OutboxSent, false, true, false},
+		{"waiting Worker", stateNeedsInput, stateNeedsInput, "t1", "worker", "", false, true, false},
+		{"waiting Lead", stateNeedsInput, stateNeedsInput, "t1", "lead", "", false, false, false},
+		{"phase has moved on", stateRunning, stateMerged, "t1", "worker", "", false, false, false},
+		{"topic changed", stateRunning, stateRunning, "t1", "worker", "", true, false, false},
+		{"unconfirmed prior write", stateRunning, stateRunning, "t1", "worker", store.OutboxPending, false, false, false},
+		{"legacy card without task proof", stateRunning, stateRunning, "", "worker", "", false, false, false},
+		{"missing card", "", stateRunning, "", "worker", "", false, false, false},
+	}
+	if counterOnly {
+		scenarios = append(scenarios,
+			scenario{name: "undispatched topic and card", phase: stateRunning,
+				baseline: stateRunning, cardTask: "t1", role: "worker", wantPatch: true, draft: true},
+			scenario{name: "draft with different topic", phase: stateRunning, baseline: stateRunning,
+				cardTask: "t1", role: "worker", differentTopic: true, draft: true},
+		)
+	}
+	for _, tc := range scenarios {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			svc, db := newTestService(t, testRoute("compact"))
-			binding := seedBinding(t, db, testIssue, testRequester, tc.baseline)
-			if err := db.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
-				t.Fatal(err)
+			route := testRoute("compact")
+			svc, db := newTestService(t, route)
+			var binding *store.Binding
+			if tc.draft {
+				var err error
+				binding, err = db.ReserveExternalBinding(ctx, store.Binding{
+					IssueKey: testIssue, DaemonNodeID: testNode, TaskID: "t1", Bot: route.Bot, ChatID: route.ChatID,
+				}, store.Outbox{Key: "test-pending-topic", Bot: route.Bot, ChatID: route.ChatID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.RecordNotification(ctx, testIssue, tc.baseline, 0, store.Outbox{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				binding = seedBinding(t, db, testIssue, testRequester, tc.baseline)
+				if err := db.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := db.SetCursor(ctx, testNode, "20"); err != nil {
 				t.Fatal(err)
@@ -2747,6 +2783,12 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 				OutboundPayload: store.OutboundPayload{IntakeCard: card, ExecutionTaskID: tc.cardTask, ReplyTo: binding.RootMessageID}}
 			if card.WaitingForInput {
 				old.Text = executionWaitingText
+			}
+			eventType, fields, wantSuffix, checkpointValue := "run.model_resolved", `"model":"resolved"`, "（resolved）", "resolved"
+			if counterOnly {
+				eventType, fields = "run.progress", `"type":"turn","tokens_in":1200,"tokens_out":20`
+				wantSuffix, checkpointValue = "（existing-model，入 1.2K / 出 20）", `"tokens_in":1200`
+				card.RunUsage = map[int64]store.RunUsage{8: {Role: tc.role, ActorID: "a", Model: "existing-model"}}
 			}
 			root := binding.RootMessageID
 			if tc.differentTopic {
@@ -2785,8 +2827,12 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 			}
 
 			// A new coordinator resumes from the saved cursor with an empty
-			// task index. The stream gives it only model metadata.
+			// task index. The stream gives it only usage metadata.
+			var detailReads atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") {
+					detailReads.Add(1)
+				}
 				if r.URL.Path != "/api/v1/events/stream" {
 					t.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -2796,7 +2842,7 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 					t.Errorf("reconnect cursor = %q, want 20", got)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprintf(w, "id: 21\nevent: run.model_resolved\ndata: {\"task_id\":\"t1\",\"run_id\":8,\"role\":%q,\"actor_id\":\"a\",\"model\":\"resolved\"}\n\n", tc.role)
+				fmt.Fprintf(w, "id: 21\nevent: %s\ndata: {\"task_id\":\"t1\",\"run_id\":8,\"role\":%q,\"actor_id\":\"a\",%s}\n\n", eventType, tc.role, fields)
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
 			}))
@@ -2814,6 +2860,10 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 				id, err := db.Cursor(ctx, testNode)
 				return err == nil && id == "21"
 			}, "metadata-only SSE cursor")
+			if got := detailReads.Load(); got != 0 {
+				t.Fatalf("%s issued %d task detail GETs", eventType, got)
+			}
+			t.Logf("%s resumed at cursor 20 and saved 21 with zero task detail GETs", eventType)
 
 			if !tc.wantPatch {
 				if tc.phase == "" {
@@ -2824,7 +2874,7 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 					t.Fatalf("metadata unexpectedly updated or resumed the card: %s", latest.Key)
 				}
 				key := executionUsageKey(taskRef{issueKey: testIssue, taskID: "t1"})
-				if checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, key); err != nil || !strings.Contains(string(checkpoint.Payload), "resolved") {
+				if checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, key); err != nil || !strings.Contains(string(checkpoint.Payload), checkpointValue) {
 					t.Fatalf("local-only metadata was lost: %s %v", checkpoint.Payload, err)
 				}
 				return
@@ -2843,8 +2893,8 @@ func TestExecutionUsageReconnectMetadataRefresh(t *testing.T) {
 				!slices.Equal(refreshed.IntakeCard.Workers, card.Workers) || !slices.Equal(refreshed.IntakeCard.ExecutionSteps, card.ExecutionSteps) ||
 				refreshed.Text != old.Text || refreshed.ExecutionCardPatchMessageID != "" ||
 				refreshed.ReplyTo != binding.RootMessageID || latest.ThreadID != binding.ThreadID ||
-				ExecutionUsageSuffix(refreshed.IntakeCard, "worker", "a", 8) != "（resolved）" {
-				t.Fatalf("reconnect changed card state instead of refreshing its model: %s", latest.Payload)
+				ExecutionUsageSuffix(refreshed.IntakeCard, "worker", "a", 8) != wantSuffix {
+				t.Fatalf("reconnect changed card state instead of refreshing its usage: %s", latest.Payload)
 			}
 		})
 	}

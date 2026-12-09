@@ -65,6 +65,8 @@ type execCardFixture struct {
 	// merged header instead. lastPatch captures the last applied content
 	// for layout assertions.
 	patchAccept string
+	// onTextReply inspects the durable row before the HTTP success response.
+	onTextReply func(ctx context.Context, db *store.Store, uuid, text string)
 	patchMu     sync.Mutex
 	lastPatch   string
 
@@ -123,6 +125,7 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPatch:
+			attempt := fx.patches.Add(1)
 			var body struct {
 				Content string `json:"content"`
 			}
@@ -131,9 +134,8 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 				return
 			}
 			// Model a committed PATCH whose response is then shaped per case.
-			fx.patches.Add(1)
 			fx.recordPatch(body.Content)
-			if fx.dropFirst && fx.patches.Load() == 1 {
+			if fx.dropFirst && attempt == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
@@ -165,6 +167,7 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		w.Header().Set("Content-Type", "application/json")
 		var body struct {
 			MsgType string `json:"msg_type"`
+			UUID    string `json:"uuid"`
 			Content string `json:"content"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -179,6 +182,9 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 			fx.replyMu.Lock()
 			fx.replyTexts = append(fx.replyTexts, text)
 			fx.replyMu.Unlock()
+			if fx.onTextReply != nil {
+				fx.onTextReply(r.Context(), h.db, body.UUID, text)
+			}
 		} else {
 			fx.replyMu.Lock()
 			fx.createCard = body.Content

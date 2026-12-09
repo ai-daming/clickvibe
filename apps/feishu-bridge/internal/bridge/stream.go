@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -358,6 +359,14 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				}
 				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
+		} else {
+			activity = executionActivity(progress)
+			if activity == "" && (frame.TokensIn != nil || frame.TokensOut != nil) {
+				// Aggregate for indexed verbose tasks and use only local
+				// binding and card state to project the counters.
+				s.recordProgress(st, ev.ID, &progress)
+				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
+			}
 		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
 			// Lazy live hydration: resumed streams skip the snapshot, so the
@@ -368,7 +377,6 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		}
 		if kind == transportUnknown {
 			s.recordProgress(st, ev.ID, &progress)
-			activity = executionActivity(progress)
 			if activity == "" {
 				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
@@ -901,9 +909,73 @@ func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, ev
 			bot: binding.Bot, chatID: binding.ChatID, threadID: binding.ThreadID,
 			rootMessage: binding.RootMessageID, lastNotifiedState: binding.LastNotifiedState,
 		}
+		if (usage.TokensIn != nil || usage.TokensOut != nil) &&
+			ref.rootMessage == "" && ref.threadID == "" && executionActive(ref.lastNotifiedState) {
+			if err := s.restoreDraftExecutionRef(ctx, &ref); err != nil {
+				return err
+			}
+		}
 	}
 	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
 	return err
+}
+
+// A topic awaiting its root receipt can have an execution card draft. Recover
+// its active context only from undispatched rows in the exact binding scope.
+func (s *Service) restoreDraftExecutionRef(ctx context.Context, ref *taskRef) error {
+	firstAnchor := executionCardKey(ref.issueKey)
+	latest, err := s.Store.LatestExecutionCardProgress(ctx, firstAnchor)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	draft := func(row store.Outbox) bool {
+		return row.Status == store.OutboxPending && !row.Root && row.MessageID == "" && row.FirstAttemptAt.IsZero() &&
+			row.IssueKey == ref.issueKey && row.Bot == ref.bot && row.ChatID == ref.chatID &&
+			row.RootMessageID == "" && row.ThreadID == ""
+	}
+	if !draft(latest) {
+		return nil
+	}
+	var snapshot executionSnapshot
+	if err := json.Unmarshal(latest.Payload, &snapshot); err != nil {
+		return err
+	}
+	card := snapshot.IntakeCard
+	if snapshot.ExecutionTaskID != ref.taskID || snapshot.ReplyTo != "" || snapshot.Text != "" ||
+		snapshot.ExecutionCardPatchMessageID != "" || card == nil || !card.CardOnly ||
+		card.Finished || card.WaitingForInput || card.Phase != ref.lastNotifiedState || card.Anchor != firstAnchor {
+		return nil
+	}
+	if latest.Key != firstAnchor {
+		if !strings.HasPrefix(latest.Key, firstAnchor+"/update/") {
+			return nil
+		}
+		anchor, err := s.Store.OutboxItem(ctx, firstAnchor)
+		if isNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !draft(anchor) {
+			return nil
+		}
+		var original executionSnapshot
+		if err := json.Unmarshal(anchor.Payload, &original); err != nil {
+			return err
+		}
+		if original.ExecutionTaskID != ref.taskID || original.ReplyTo != "" ||
+			original.ExecutionCardPatchMessageID != "" || original.IntakeCard == nil ||
+			original.IntakeCard.Anchor != firstAnchor || !original.IntakeCard.CardOnly {
+			return nil
+		}
+	}
+	ref.state = card.Phase
+	ref.branchHighlight = snapshot.BranchHighlight
+	return nil
 }
 
 func (s *Service) recordExecutionRun(ctx context.Context, st *nodeState, eventID, taskID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) error {
