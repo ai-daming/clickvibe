@@ -336,7 +336,7 @@ func TestPiFallbackSwitchAfterRateLimit(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(cfg.WorkDir, "tool-count")); err != nil || string(got) != "once\n" {
 		t.Fatalf("tool effect = %q, %v", got, err)
 	}
-	if zaiCapture.count() != 5 { // one tool loop plus the exhausted rate-limited attempt
+	if zaiCapture.count() != 2 { // one tool loop plus the single armed rate-limited attempt
 		t.Fatalf("primary requests = %d", zaiCapture.count())
 	}
 	if deepseekCapture.count() != 1 {
@@ -391,17 +391,20 @@ func TestPiFallbackBothLimited(t *testing.T) {
 	if ev.Err == nil || ev.Aborted {
 		t.Fatalf("turn = %+v", ev)
 	}
+	if zaiCapture.count() != 1 || deepseekCapture.count() != 1 {
+		t.Fatalf("armed routes must each see exactly one request: zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
 	cause := ev.Err.Error()
 	for _, want := range []string{"zai-coding-cn/glm-5.3-flash", "deepseek/deepseek-flash", "provider rate limit"} {
 		if !strings.Contains(cause, want) {
 			t.Fatalf("failure cause missing %s: %q", want, cause)
 		}
 	}
+	if strings.Contains(cause, "unavailable") {
+		t.Fatalf("both attempts have evidence; cause must not say unavailable: %q", cause)
+	}
 	if strings.ContainsFunc(cause, unicode.IsControl) || len(cause) > 600 || strings.Contains(cause, secret) {
 		t.Fatalf("failure cause is not one bounded redacted line: %q", cause)
-	}
-	if zaiCapture.count() != 4 || deepseekCapture.count() != 4 {
-		t.Fatalf("request counts zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
 	}
 	data, err := os.ReadFile(shared)
 	if err != nil {
@@ -468,9 +471,14 @@ func TestPiFallbackCooledModelsAreSkipped(t *testing.T) {
 
 	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
 	cooldown := shared
-	// A separate Worker process persisted rate-limit evidence moments ago.
-	document := fmt.Sprintf(`{"entries":{"zai-coding-cn/glm-5.3-flash":{"until":%d,"cause":"HTTP 429 provider rate limit after 4 attempts"}}}`,
-		time.Now().Add(1200*time.Millisecond).UnixMilli())
+	// The shared file also carries expired filler entries beyond the reader's
+	// cap; only live evidence may survive the bound.
+	var entries []string
+	for filler := 0; filler < 40; filler++ {
+		entries = append(entries, fmt.Sprintf(`"filler/model-%03d":{"until":%d,"cause":"expired"}`, filler, time.Now().Add(-time.Minute).UnixMilli()))
+	}
+	entries = append(entries, fmt.Sprintf(`"zai-coding-cn/glm-5.3-flash":{"until":%d,"cause":"HTTP 429 provider rate limit after 4 attempts"}`, time.Now().Add(1200*time.Millisecond).UnixMilli()))
+	document := fmt.Sprintf(`{"entries":{%s}}`, strings.Join(entries, ","))
 	if err := os.WriteFile(cooldown, []byte(document), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -645,5 +653,217 @@ func TestPiFallbackAbortStopsAlternate(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+// TestPiFallbackPure400With1302Switches isolates the structured Zhipu 1302
+// trigger: a definitive HTTP 400 carrying code 1302 (after the existing
+// classifier guards) routes the failed inference to the backup on the first
+// attempt, with no same-model replay on either route.
+func TestPiFallbackPure400With1302Switches(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiJSONError(w, http.StatusBadRequest, `{"error":{"code":"1302","message":"busy"}}`)
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err != nil || ev.Text != "fixture success" {
+		t.Fatalf("turn = %+v", ev)
+	}
+	if zaiCapture.count() != 1 || deepseekCapture.count() != 1 {
+		t.Fatalf("armed routes must each see exactly one request: zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+	data, err := os.ReadFile(shared)
+	if err != nil || !strings.Contains(string(data), "zai-coding-cn/glm-5.3-flash") {
+		t.Fatalf("cooldown file = %s, %v", data, err)
+	}
+}
+
+// TestPiFallbackArmedSkipsAmbiguousLimiterProse verifies that armed slots
+// keep the strict evidence bar: legacy broader limiter prose (HTTP 503 with
+// a limiter message) neither retries the same model nor triggers the backup,
+// records no cooldown, and fails the turn once.
+func TestPiFallbackArmedSkipsAmbiguousLimiterProse(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiStatus(w, http.StatusServiceUnavailable, "text/plain; charset=utf-8", "Too many requests, retry later")
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		t.Error("ambiguous limiter prose must not reach the backup")
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err == nil || !strings.Contains(ev.Err.Error(), "provider rate limit") {
+		t.Fatalf("turn = %+v", ev)
+	}
+	if zaiCapture.count() != 1 || deepseekCapture.count() != 0 {
+		t.Fatalf("ambiguous prose replayed: zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+	if _, err := os.Stat(shared); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ambiguous prose recorded cooldown: %v", err)
+	}
+}
+
+// TestPiFallbackPrimaryExpiresDuringBackupLimit verifies the retry edge: a
+// turn that began on the backup (primary cooling) whose backup request is
+// rate limited considers the primary again once its live cooldown has
+// expired, instead of rejecting with an unavailable cause.
+func TestPiFallbackPrimaryExpiresDuringBackupLimit(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiFixtureStream(w, `{"content":"primary recovered"}`, "stop")
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		// Hold the backup answer until the primary's short cooldown expires.
+		time.Sleep(1200 * time.Millisecond)
+		writePiJSONError(w, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy"}}`)
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	document := fmt.Sprintf(`{"entries":{"zai-coding-cn/glm-5.3-flash":{"until":%d,"cause":"HTTP 429 provider rate limit after 4 attempts"}}}`,
+		time.Now().Add(900*time.Millisecond).UnixMilli())
+	if err := os.WriteFile(shared, []byte(document), 0600); err != nil {
+		t.Fatal(err)
+	}
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err != nil || ev.Text != "primary recovered" {
+		t.Fatalf("turn = %+v", ev)
+	}
+	if deepseekCapture.count() != 1 || zaiCapture.count() != 1 {
+		t.Fatalf("route attempts deepseek=%d zai=%d", deepseekCapture.count(), zaiCapture.count())
+	}
+}
+
+// TestPiFallbackBackupLimitDeclinesWhilePrimaryCooling verifies that a turn
+// which started on the backup and whose backup request is rate limited
+// reports the live primary cooldown cause rather than an unavailable cause,
+// and cools the backup for other Workers.
+func TestPiFallbackBackupLimitDeclinesWhilePrimaryCooling(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		t.Error("cooling primary must not be consulted")
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiJSONError(w, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy"}}`)
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	document := fmt.Sprintf(`{"entries":{"zai-coding-cn/glm-5.3-flash":{"until":%d,"cause":"HTTP 429 provider rate limit after 4 attempts"}}}`,
+		time.Now().Add(time.Minute).UnixMilli())
+	if err := os.WriteFile(shared, []byte(document), 0600); err != nil {
+		t.Fatal(err)
+	}
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err == nil {
+		t.Fatalf("turn = %+v", ev)
+	}
+	cause := ev.Err.Error()
+	for _, want := range []string{"deepseek/deepseek-flash", "provider rate limit", "zai-coding-cn/glm-5.3-flash", "cooling"} {
+		if !strings.Contains(cause, want) {
+			t.Fatalf("failure cause missing %s: %q", want, cause)
+		}
+	}
+	if strings.Contains(cause, "unavailable") {
+		t.Fatalf("live primary cooldown must be reported, not unavailable: %q", cause)
+	}
+	if zaiCapture.count() != 0 || deepseekCapture.count() != 1 {
+		t.Fatalf("attempts zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+	data, err := os.ReadFile(shared)
+	if err != nil || !strings.Contains(string(data), "deepseek/deepseek-flash") {
+		t.Fatalf("cooldown file = %s, %v", data, err)
+	}
+}
+
+// TestPiCooldownBoundsStorageAndFiltersExpired verifies that shared cooldown
+// storage stays bounded: expired entries are dropped before any cap, the
+// bound keeps the latest-expiring evidence, extend-only updates survive, and
+// persisted files never carry expired entries.
+func TestPiCooldownBoundsStorageAndFiltersExpired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	c := newPiCooldown(path)
+	for i := 0; i < piCooldownMaxEntries+28; i++ {
+		c.cool(fmt.Sprintf("provider/model-%03d", i), time.Now().Add(time.Duration(i+1)*time.Minute), "HTTP 429 provider rate limit")
+	}
+	if len(c.entries) != piCooldownMaxEntries {
+		t.Fatalf("entries = %d, want bounded %d", len(c.entries), piCooldownMaxEntries)
+	}
+	if _, ok := c.entries["provider/model-000"]; ok {
+		t.Fatal("bound dropped the latest-expiring entry instead of the earliest")
+	}
+	if _, ok := c.entries[fmt.Sprintf("provider/model-%03d", piCooldownMaxEntries+27)]; !ok {
+		t.Fatal("latest entry was dropped by the bound")
+	}
+	// An expired entry never survives persistence or a reload.
+	c.entries["provider/expired"] = piCooldownEntry{Until: time.Now().Add(-time.Minute).UnixMilli(), Cause: "stale"}
+	c.cool("provider/fresh", time.Now().Add(2*time.Hour), "HTTP 429 provider rate limit")
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "provider/expired") {
+		t.Fatalf("persisted file kept an expired entry: %s, %v", data, err)
+	}
+	reloaded := newPiCooldown(path)
+	if len(reloaded.entries) != piCooldownMaxEntries {
+		t.Fatalf("reloaded entries = %d, want bounded %d", len(reloaded.entries), piCooldownMaxEntries)
+	}
+	if _, ok := reloaded.entries["provider/fresh"]; !ok {
+		t.Fatal("fresh live entry lost across reload")
+	}
+	if _, ok := reloaded.entries["provider/expired"]; ok {
+		t.Fatal("expired entry was adopted from the file")
 	}
 }

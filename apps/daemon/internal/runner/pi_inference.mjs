@@ -48,7 +48,9 @@ AgentSession.prototype._handlePostAgentRun = function () {
         return true;
     }
     if (message?.stopReason === 'error' && cv) {
-        cvNote(`alternate not attempted: armed=${cv.armed} rateLimit=${isRateLimitCause(message.errorMessage)} virtual=${isVirtualModel(this.agent?.state?.model)} msg=${boundedCause(message.errorMessage).slice(0, 120)}`);
+        // Fixed local categories only: provider or exception text never
+        // reaches this diagnostic channel.
+        cvNote(`alternate not attempted: armed=${cv.armed} rateLimit=${isRateLimitCause(message.errorMessage)} virtual=${isVirtualModel(this.agent?.state?.model)}`);
     }
     if (message?.stopReason === 'error') this.clearQueue();
     // A terminal provider error ends this turn, even when a steer arrived
@@ -127,9 +129,9 @@ function classify(status, body) {
         || /^\s*(?:error:\s*)?(?:(?:invalid|unsupported|unknown) (?:request )?parameter\b|(?:the )?(?:request )?parameter\b[^\r\n]{0,80}\bis invalid\b)/i.test(message)) {
         return ['invalid inference parameter', false];
     }
-    if (code === '1302') return ['provider rate limit (code 1302)', true];
+    if (code === '1302') return ['provider rate limit (code 1302)', true, true];
     if (status === 429 || hasCode(/^(rate_limit_exceeded|rate_limit_error|too_many_requests)$/i)) {
-        return ['provider rate limit', true];
+        return ['provider rate limit', true, status === 429];
     }
     // Some providers send an uncoded limiter message with HTTP 400. Require
     // the whole diagnostic so echoed input and appended details cannot match.
@@ -137,16 +139,17 @@ function classify(status, body) {
         const diagnostic = message.trim();
         if (/^(?:rate limit exceeded|too many requests|request frequency limit exceeded)(?:[,.] (?:please )?(?:retry|try again) later)?[.!]?$/i.test(diagnostic)
             || /^(?:请求过于频繁[，,]请稍后重试|您的账户已达到速率限制[，,]请您控制请求频率)[。！.!]?$/.test(diagnostic)) {
-            return ['provider rate limit', true];
+            return ['provider rate limit', true, false];
         }
     }
     if (status >= 500 && /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$|rate[ _-]?limit(?:ed|.{0,32}(?:exceed|reach|retry))|too many requests|request frequency limit/i.test(message)) {
-        return ['provider rate limit', true];
+        return ['provider rate limit', true, false];
     }
     return ['provider rejected the inference request', false];
 }
 
 function inferenceFetch(fetch, turnSignal) {
+    const armed = cv?.armed === true;
     const wrapped = async (input, init) => {
         // Provider fetch options can also be used for auxiliary reads. Only
         // retry inference POSTs with a body the SDK has already materialized.
@@ -168,18 +171,24 @@ function inferenceFetch(fetch, turnSignal) {
                     signal?.throwIfAborted();
                 }
             }
-            const [cause, retry] = classify(response.status, body);
+            const [cause, retry, strict] = classify(response.status, body);
             const status = response.status;
-            if (!retry || attempt === maxAttempts) {
-                const suffix = retry ? ` after ${attempt} attempts` : '';
+            // Armed routes never replay the same model: the first definite
+            // HTTP 429 or structured 1302 that passes the classifier guards
+            // ends the attempt with the switch marker so the route can fail
+            // the inference over once, while broader legacy limiter matches
+            // end it without retries or a switch. Unarmed sessions keep the
+            // bounded same-model retry ladder.
+            if (!retry || attempt === maxAttempts || armed) {
+                const suffix = !armed && retry ? ` after ${attempt} attempts` : '';
                 // Preserve the HTTP status for SDK classification and keep
                 // arbitrary upstream bodies and headers out of Pi diagnostics.
                 // The marker field lets the fallback gate recognize this
                 // exact managed-fetch verdict after SDK rewrapping; it is
-                // emitted only when a backup route is configured, so the
-                // legacy single-model diagnostic is unchanged.
+                // emitted only for a strict armed verdict, so the legacy
+                // single-model diagnostic is unchanged.
                 const error = { message: `HTTP ${status} ${cause}${suffix}` };
-                if (cv?.armed && retry) error.code = 'clickvibe_rate_limited';
+                if (armed && strict) error.code = 'clickvibe_rate_limited';
                 return new Response(JSON.stringify({ error }), {
                     status,
                     headers: { 'content-type': 'application/json' },
@@ -202,6 +211,7 @@ function inferenceFetch(fetch, turnSignal) {
 const cooldownTtlMs = 10 * 60 * 1000;
 const cooldownCeilingMs = 24 * 60 * 60 * 1000;
 const cooldownMaxEntries = 32;
+const cooldownMaxScanEntries = 256;
 const maxCauseChars = 200;
 
 function boundedCause(value) {
@@ -241,6 +251,10 @@ const cv = fallbackModel && primaryModel && fallbackModel.ref !== primaryModel.r
     turn: undefined,
     armed: false,
     notes: new Set(),
+    // Per failed inference: the failed message identity, the bounded causes
+    // each physical model produced, bounded by the two actual routes.
+    failedKey: null,
+    attempts: null,
 } : undefined;
 
 if (cv) {
@@ -284,8 +298,8 @@ function cvRegister(runtime) {
         });
         cv.armed = true;
         cvNote(`backup route ${cv.fallback.ref} armed for ${cv.primary.ref}`);
-    } catch (error) {
-        cvNote(`backup route for ${cv.primary.ref} could not be registered: ${boundedCause(error?.message)}`);
+    } catch {
+        cvNote('backup route registration rejected');
     }
 }
 
@@ -310,12 +324,17 @@ function readCooldownFile() {
         const parsed = JSON.parse(readFileSync(cv.cooldownPath, 'utf8'));
         const entries = parsed && typeof parsed.entries === 'object' && parsed.entries ? parsed.entries : {};
         const map = new Map();
+        const now = Date.now();
+        let scanned = 0;
         for (const [ref, entry] of Object.entries(entries)) {
-            if (map.size >= cooldownMaxEntries) break;
+            // Expired entries are dropped before any cap, and the scan itself
+            // stays bounded against oversized files.
+            if (map.size >= cooldownMaxEntries || scanned >= cooldownMaxScanEntries) break;
+            scanned++;
             if (typeof ref !== 'string' || !splitModelRef(ref) || /[\p{C}\p{Zs}]/u.test(ref)) continue;
-            if (!entry || typeof entry.until !== 'number' || !Number.isFinite(entry.until) || entry.until <= 0) continue;
+            if (!entry || typeof entry.until !== 'number' || !Number.isFinite(entry.until) || entry.until <= now) continue;
             map.set(ref, {
-                until: Math.min(Math.floor(entry.until), Date.now() + cooldownCeilingMs),
+                until: Math.min(Math.floor(entry.until), now + cooldownCeilingMs),
                 cause: boundedCause(entry.cause),
             });
         }
@@ -352,39 +371,75 @@ const pick = (which, request) => ({
     state: { route: which },
 });
 
-function bothLimitedDiag(limitRef, limitCause, otherRef, otherEntry) {
-    return boundedCause(`rate limit on ${limitRef}: ${limitCause}; ${otherRef} ${otherEntry ? otherEntry.cause : 'unavailable'}`);
+function bothLimitedDiag(limitRef, limitCause, otherRef, otherCause, otherCooled) {
+    // Both rate-limit causes only when there is evidence for both; a live
+    // cooldown on the other route is reported as its own bounded cause.
+    const parts = [`rate limit on ${limitRef}: ${limitCause}`];
+    if (otherCause) parts.push(`${otherRef}: ${otherCause}`);
+    else if (otherCooled) parts.push(`${otherRef} cooling: ${otherCooled.cause}`);
+    else parts.push(`${otherRef} unavailable`);
+    return boundedCause(parts.join('; '));
+}
+function coolingDiag(currentModel, currentCooled, other, otherCooled, otherTried, otherCause) {
+    const parts = [`${currentModel.ref} cooling: ${currentCooled.cause}`];
+    if (otherCooled) parts.push(`${other.ref} cooling: ${otherCooled.cause}`);
+    else if (otherCause) parts.push(`${other.ref}: ${otherCause}`);
+    else parts.push(`${other.ref} unavailable`);
+    return boundedCause(parts.join('; '));
 }
 function cvRoute(runtime, request) {
+    const modelOf = (which) => (which === 'fallback' ? cv.fallback : cv.primary);
+    const reason = request.reason;
     // Later new turns prefer the recovered primary; a turn keeps the model
-    // that answered its first request through tool follow-ups.
-    if (request.reason === 'user') cv.turn = undefined;
-    if (request.reason !== 'retry') {
-        if (request.reason === 'continuation' && cv.turn) return pick(cv.turn, request);
-        const cooled = cooledCause(cv.primary.ref);
-        if (!cooled || !cv.armed) {
-            cv.turn = 'primary';
-            return pick('primary', request);
-        }
-        const alternate = cooledCause(cv.fallback.ref);
-        if (!alternate) {
-            cv.turn = 'fallback';
-            cvNote(`primary ${cv.primary.ref} is cooling; starting on backup ${cv.fallback.ref}`);
-            return pick('fallback', request);
-        }
-        throw new Error(boundedCause(`both routes are cooling: ${cv.primary.ref} ${cooled.cause}; ${cv.fallback.ref} ${alternate.cause}`));
+    // that answered its first request through tool follow-ups while that
+    // model can still run.
+    if (reason === 'user') {
+        cv.turn = undefined;
+        cv.failedKey = null;
+        cv.attempts = null;
     }
-    // The failed inference carries a classifier-confirmed rate limit.
-    const current = cv.turn === 'fallback' ? cv.fallback : cv.primary;
+    let attempts = cv.attempts;
+    if (reason === 'retry' && request.failed) {
+        if (cv.failedKey !== request.failed.message) {
+            cv.failedKey = request.failed.message;
+            attempts = cv.attempts = new Map();
+        }
+    } else {
+        cv.failedKey = null;
+        cv.attempts = null;
+        attempts = null;
+    }
+    if (reason !== 'retry') {
+        const which = reason === 'continuation' && cv.turn ? cv.turn : 'primary';
+        const current = modelOf(which);
+        const other = which === 'fallback' ? cv.primary : cv.fallback;
+        const currentCooled = cv.armed ? cooledCause(current.ref) : undefined;
+        if (!currentCooled) return pick(which, request);
+        const otherCooled = cooledCause(other.ref);
+        const otherTried = attempts ? attempts.has(other.ref) : false;
+        if (cv.armed && !otherCooled && !otherTried) {
+            cv.turn = which === 'fallback' ? 'primary' : 'fallback';
+            cvNote(`model ${current.ref} is cooling; continuing on ${modelOf(cv.turn).ref}`);
+            return pick(cv.turn, request);
+        }
+        throw new Error(coolingDiag(current, currentCooled, other, otherCooled, otherTried, otherTried ? attempts?.get(other.ref) : undefined));
+    }
+    // The failed inference carries a classifier-confirmed strict rate limit.
+    const current = modelOf(cv.turn === 'fallback' ? 'fallback' : 'primary');
     const other = cv.turn === 'fallback' ? cv.primary : cv.fallback;
-    cool(current.ref, request.failed.message?.errorMessage);
+    const cause = rateLimitCauseOf(request.failed.message?.errorMessage);
+    attempts.set(current.ref, cause);
+    // The shared cooldown is marked immediately on the confirmed verdict.
+    cool(current.ref, cause);
     const otherCooled = cooledCause(other.ref);
-    if (!cv.armed || cv.turn === 'fallback' || otherCooled) {
-        throw new Error(bothLimitedDiag(current.ref, rateLimitCauseOf(request.failed.message?.errorMessage), other.ref, otherCooled));
+    const otherTried = attempts.has(other.ref);
+    const otherCause = attempts.get(other.ref);
+    if (!cv.armed || otherTried || otherCooled || !runtime.hasConfiguredAuth(other.provider)) {
+        throw new Error(bothLimitedDiag(current.ref, cause, other.ref, otherCause, otherCooled));
     }
-    cv.turn = 'fallback';
-    cvNote(`switching to backup ${cv.fallback.ref} after ${current.ref} rate limit`);
-    return pick('fallback', request);
+    cv.turn = other === cv.fallback ? 'fallback' : 'primary';
+    cvNote(`routing to ${other.ref} after ${current.ref} rate limit`);
+    return pick(cv.turn, request);
 }
 
 // fallbackActive gates the single alternate attempt: the failed inference is

@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,7 +73,32 @@ func (c *PiCooldown) cool(model string, until time.Time, cause string) {
 		return
 	}
 	c.entries[model] = piCooldownEntry{Until: until.UnixMilli(), Cause: piCooldownCause(cause)}
+	c.prune(now)
 	c.persist()
+}
+
+// prune drops expired entries and bounds storage to the latest-expiring
+// evidence. Kept entries are never shortened; only whole expired or
+// soonest-expiring entries are removed.
+func (c *PiCooldown) prune(now time.Time) {
+	for model, entry := range c.entries {
+		if !time.UnixMilli(entry.Until).After(now) {
+			delete(c.entries, model)
+		}
+	}
+	if len(c.entries) <= piCooldownMaxEntries {
+		return
+	}
+	models := make([]string, 0, len(c.entries))
+	for model := range c.entries {
+		models = append(models, model)
+	}
+	slices.SortFunc(models, func(i, j string) int {
+		return cmp.Compare(c.entries[i].Until, c.entries[j].Until)
+	})
+	for _, model := range models[:len(models)-piCooldownMaxEntries] {
+		delete(c.entries, model)
+	}
 }
 
 // cooled reports the live cooldown for a model, if any. Expired entries are
@@ -92,7 +119,16 @@ func (c *PiCooldown) persist() {
 	if c.file == "" {
 		return
 	}
-	data, err := json.Marshal(map[string]map[string]piCooldownEntry{"entries": c.entries})
+	// Persisted files carry live entries only; expiry is filtered before the
+	// bounded reader on the Pi side consumes them.
+	now := time.Now()
+	live := make(map[string]piCooldownEntry, len(c.entries))
+	for model, entry := range c.entries {
+		if time.UnixMilli(entry.Until).After(now) {
+			live[model] = entry
+		}
+	}
+	data, err := json.Marshal(map[string]map[string]piCooldownEntry{"entries": live})
 	if err != nil {
 		return
 	}
