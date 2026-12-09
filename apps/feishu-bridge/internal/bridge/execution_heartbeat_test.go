@@ -118,7 +118,7 @@ func flushDueExecutionProgress(t *testing.T, svc *Service, node *nodeState) {
 	t.Helper()
 	now := svc.now()
 	for _, window := range node.execution {
-		if due := window.since.Add(executionHeartbeatInterval); due.After(now) {
+		if due := window.since.Add(store.ExecutionHeartbeatInterval); due.After(now) {
 			now = due
 		}
 	}
@@ -161,7 +161,7 @@ func TestExecutionHeartbeatColdReplayAndUntimedFallback(t *testing.T) {
 	node = newNode() // coordinator restart, same persisted card
 	sendRunFrame(t, svc, node, "11", "run.progress", p)
 	sendRunFrame(t, svc, node, "12", "run.progress", p) // timestamp replay with a newer SSE id
-	clock.Advance(executionHeartbeatInterval)
+	clock.Advance(store.ExecutionHeartbeatInterval)
 	flushDueExecutionProgress(t, svc, node)
 	if n := countKeys(t, st, anchor); n != 2 {
 		t.Fatalf("cold replays grew outbox to %d rows", n)
@@ -233,5 +233,112 @@ func TestExecutionHeartbeatActionlessCannotOpenCardOrSendSummary(t *testing.T) {
 	}
 	if countKeys(t, st, executionCardKey(testIssue)) != 0 || countKeys(t, st, "progress:") != 0 {
 		t.Fatalf("cardless liveness queued outbound work: %v", pendingKeys(t, st))
+	}
+}
+
+func TestExecutionHeartbeatRecoversMissingActorStartsAfterResync(t *testing.T) {
+	originalTick := defaultProgressFlushEvery
+	defaultProgressFlushEvery = 5 * time.Millisecond
+	t.Cleanup(func() { defaultProgressFlushEvery = originalTick })
+	svc, db := newTestService(t, testRoute("verbose"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	daemon := newMockDaemon()
+	task := testTask(stateReviewing)
+	seedBinding(t, db, testIssue, testRequester, task.State)
+	if err := db.UpdateBindingTask(t.Context(), testIssue, testNode, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(task, nil)
+	daemon.setSnapshot([]daemonclient.Task{task}, "10")
+	startRunNode(t, svc, daemon)
+	cursor := func(id string) {
+		t.Helper()
+		waitFor(t, db, func() bool {
+			current, err := db.Cursor(t.Context(), testNode)
+			return err == nil && current == id
+		}, "SSE cursor "+id)
+	}
+	send := func(id, kind string, payload any) {
+		t.Helper()
+		if err := daemon.sendEvent(id, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+		cursor(id)
+	}
+	cursor("10")
+	at := clock.Now()
+	old := daemonclient.RunLifecycle{TaskID: task.ID, RunID: 30, Role: "worker", ActorID: "worker-a", Attempt: 1, StartedAt: at}
+	send("11", "run.started", old)
+	old.Status, old.FinishedAt = "completed", at.Add(time.Second)
+	send("12", "run.finished", old)
+	anchor := executionCardKey(testIssue)
+	baseCount := countKeys(t, db, anchor)
+
+	daemon.setSnapshot([]daemonclient.Task{task}, "20")
+	if err := daemon.sendFrame("event: resync\ndata: {\"reason\":\"cursor_outside_window\",\"stream_cursor\":\"20\"}\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	cursor("20")
+	daemon.setFailure("/tasks/"+task.ID, 503) // recovery should only use the card and SSE frame
+	worker := daemonclient.Progress{TaskID: task.ID, RunID: 31, Role: "worker", ActorID: old.ActorID, Attempt: 2,
+		TS: at.Add(5 * time.Second), ElapsedMS: 3000, Type: "thinking", AnalysisSummary: "继续执行测试"}
+	reviewer := daemonclient.Progress{TaskID: task.ID, RunID: 32, Role: "reviewer", ActorID: "review-new", Attempt: 1,
+		TS: at.Add(6 * time.Second), ElapsedMS: 2000, Type: "thinking", AnalysisSummary: "检查审查结果"}
+	send("21", "run.progress", reviewer)
+	send("22", "run.progress", worker)
+	late := worker
+	late.RunID, late.Attempt, late.TS, late.AnalysisSummary = old.RunID, old.Attempt, at.Add(9*time.Second), "旧回合"
+	send("23", "run.progress", late)
+	sameTurn := worker
+	sameTurn.RunID, sameTurn.TS = 33, at.Add(10*time.Second)
+	send("24", "run.progress", sameTurn)
+	olderObservation := worker
+	olderObservation.RunID, olderObservation.Attempt, olderObservation.TS = 34, 3, at.Add(4*time.Second)
+	send("25", "run.progress", olderObservation)
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	key := anchor + "/update/22"
+	waitFor(t, db, func() bool {
+		_, err := db.OutboxItem(t.Context(), key)
+		return err == nil
+	}, "heartbeat from both runs whose starts the snapshot skipped")
+	_, p := latestExecutionCard(t, db, anchor)
+	card := p.IntakeCard
+	if card.Anchor != anchor || p.Text != "" || !card.Heartbeat || len(card.ActiveRuns) != 2 ||
+		countKeys(t, db, anchor) != baseCount+1 || countKeys(t, db, "progress:") != 0 {
+		t.Fatalf("unexpected recovery card or outbox: %+v, %v", card, pendingKeys(t, db))
+	}
+	for _, got := range card.ActiveRuns {
+		want := worker
+		if got.Role == "reviewer" {
+			want = reviewer
+		}
+		if got.RunID != want.RunID || got.Finished || !got.LastObservedAt.Equal(want.TS) ||
+			got.ElapsedMS != want.ElapsedMS || got.Activity != "正在思考 · "+want.AnalysisSummary {
+			t.Fatalf("recovered run = %+v, want %+v", got, want)
+		}
+	}
+
+	send("26", "run.finished", daemonclient.RunLifecycle{
+		TaskID: task.ID, RunID: reviewer.RunID, Role: reviewer.Role, ActorID: reviewer.ActorID, Attempt: reviewer.Attempt,
+		Status: "completed", FinishedAt: at.Add(11 * time.Second),
+	})
+	reviewer.TS = at.Add(12 * time.Second)
+	send("27", "run.progress", reviewer)
+	worker.TS, worker.ElapsedMS = at.Add(13*time.Second), 11000
+	send("28", "run.progress", worker)
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	waitFor(t, db, func() bool {
+		_, err := db.OutboxItem(t.Context(), anchor+"/update/28")
+		return err == nil
+	}, "heartbeat from the still-active worker")
+	_, p = latestExecutionCard(t, db, anchor)
+	for _, run := range p.IntakeCard.ActiveRuns {
+		if run.RunID == reviewer.RunID && (!run.Finished || !run.LastObservedAt.Equal(at.Add(11*time.Second))) {
+			t.Fatalf("late reviewer progress changed completed run: %+v", run)
+		}
+	}
+	if countKeys(t, db, anchor) != baseCount+3 || countKeys(t, db, "progress:") != 0 {
+		t.Fatalf("unexpected snapshots after reviewer completion: %v", pendingKeys(t, db))
 	}
 }

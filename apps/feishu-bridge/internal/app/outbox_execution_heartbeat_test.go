@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -15,14 +16,18 @@ func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
 		name, cause, status string
 		httpStatus          int
 		timeout             bool
+		body                string
 	}{
-		{"confirmed refusal", "status=403", store.OutboxSent, http.StatusForbidden, false},
-		{"rate limit", "status=429", store.OutboxParked, http.StatusTooManyRequests, false},
-		{"server failure", "status=503", store.OutboxParked, http.StatusServiceUnavailable, false},
-		{"timeout", "timeout", store.OutboxParked, 0, true},
+		{"confirmed refusal", "status=403", store.OutboxSent, http.StatusForbidden, false, ""},
+		{"unconfirmed 429", "status=429", store.OutboxParked, http.StatusTooManyRequests, false, ""},
+		{"confirmed 429", "status=429 code=99991400", store.OutboxSent, http.StatusTooManyRequests, false,
+			`{"code":99991400,"msg":"token=secret-fixture\nprivate-body"}`},
+		{"server failure", "status=503", store.OutboxParked, http.StatusServiceUnavailable, false, ""},
+		{"timeout", "timeout", store.OutboxParked, 0, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := &execCardFixture{firstPatchStatus: tc.httpStatus, firstPatchTimeout: tc.timeout, allowTerminal: true}
+			fx := &execCardFixture{firstPatchStatus: tc.httpStatus, firstPatchTimeout: tc.timeout,
+				firstPatchBody: tc.body, allowTerminal: true}
 			h := newExecCardHarness(t, fx)
 			ctx := t.Context()
 			heartbeat := execCardAnchor + "/update/20"
@@ -43,6 +48,12 @@ func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
 			current := execCardAnchor + "/update/21"
 			queueExecCardRow(t, ctx, h, current, "", true, true)
 			h.pollOutbox(t, ctx)
+			if status, _, marker := execCardRowState(t, ctx, h, current); status != store.OutboxPending ||
+				marker != "" || fx.patches.Load() != 1 {
+				t.Fatalf("failure did not enforce cooldown: status=%s marker=%q PATCHes=%d", status, marker, fx.patches.Load())
+			}
+			expireHeartbeatCooldown(t, h, heartbeat, current)
+			h.pollOutbox(t, ctx)
 			status, receipt, marker = execCardRowState(t, ctx, h, current)
 			if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage || fx.patches.Load() != 2 {
 				t.Fatalf("current heartbeat state %q/%q/%q, PATCHes %d", status, receipt, marker, fx.patches.Load())
@@ -59,6 +70,24 @@ func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
 					status, receipt, marker, fx.patches.Load(), fx.cardReplies.Load(), fx.textReplies.Load(), fx.reads.Load())
 			}
 		})
+	}
+}
+
+func expireHeartbeatCooldown(t *testing.T, h *harness, claimed, deferred string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", h.app.Config.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// Move the durable dispatch and its deferred poll together. Exact
+	// midpoint and boundary checks use the store's injected clock.
+	if _, err := raw.ExecContext(t.Context(), `UPDATE outbox SET payload=CASE WHEN key=?
+		THEN json_set(CAST(payload AS TEXT), '$.execution_heartbeat_dispatch_ms', ?)
+		ELSE json_remove(CAST(payload AS TEXT), '$.execution_heartbeat_not_before_ms') END
+		WHERE key IN (?, ?)`, claimed, time.Now().Add(-store.ExecutionHeartbeatInterval).UnixMilli(),
+		claimed, deferred); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -170,7 +199,7 @@ func TestExecutionRunSummaryGuardsLegacyAndOversizedMetadata(t *testing.T) {
 		t.Fatalf("expected 1 run line, got %d: %q", len(lines), lines)
 	}
 	if strings.ContainsAny(lines[0], "\r\n") || strings.Contains(lines[0], "hidden-fixture") || strings.Contains(lines[0], "private-token") || strings.Contains(lines[0], "/private/file") || strings.Contains(lines[0], `C:\private\file`) || len([]rune(lines[0])) > 260 {
-		t.Fatalf("oversized multiline metadata not bounded/sanitized: %q", lines[1])
+		t.Fatalf("oversized multiline metadata not bounded/sanitized: %q", lines[0])
 	}
 	// Legacy layout: no runs on final cards, or on non-active phases.
 	for _, phase := range []struct {
@@ -192,5 +221,42 @@ func TestExecutionRunSummaryGuardsLegacyAndOversizedMetadata(t *testing.T) {
 	}
 	if summary := cardSummaryLines(card); len(summary) != 1 {
 		t.Fatalf("cardSummaryLines should keep run lines ahead of empty worker summary, got %q", summary)
+	}
+}
+
+func TestExecutionHeartbeatDelayedDeliveryRespectsPatchCadence(t *testing.T) {
+	fx := &execCardFixture{allowTerminal: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	first, second := execCardAnchor+"/update/20", execCardAnchor+"/update/21"
+	queueExecCardRow(t, ctx, h, first, "", true, true)
+	// Age the enqueued snapshot without advancing the dispatch clock. The
+	// next enqueue is at the producer's cadence boundary.
+	raw, err := sql.Open("sqlite", h.app.Config.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(ctx, "UPDATE outbox SET created_at=? WHERE key=?",
+		time.Now().Add(-store.ExecutionHeartbeatInterval).UnixMilli(), first); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	if fx.patches.Load() != 1 {
+		t.Fatalf("first delayed PATCH count = %d", fx.patches.Load())
+	}
+	queueExecCardRow(t, ctx, h, second, "", true, true)
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if status, _, marker := execCardRowState(t, ctx, h, second); fx.patches.Load() != 1 ||
+		status != store.OutboxPending || marker != "" {
+		t.Fatalf("second heartbeat escaped cooldown: PATCHes=%d, status=%s marker=%q", fx.patches.Load(), status, marker)
+	}
+	terminal := execCardAnchor + "/update/state/cancelled/3"
+	queueHeartbeatTerminal(t, h, terminal)
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, terminal); fx.patches.Load() != 2 ||
+		status != store.OutboxSent || receipt != execCardMessage || fx.cardReplies.Load() != 0 || fx.textReplies.Load() != 0 {
+		t.Fatalf("terminal was blocked: PATCHes=%d, status=%s receipt=%q", fx.patches.Load(), status, receipt)
 	}
 }

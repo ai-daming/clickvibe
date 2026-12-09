@@ -61,6 +61,7 @@ type execCardFixture struct {
 	patchStatus       int          // nonzero: respond with this refusal/5xx status
 	patchBody         string       // body for patchStatus, or a malformed 200 body
 	firstPatchStatus  int
+	firstPatchBody    string
 	firstPatchTimeout bool
 	allowTerminal     bool
 	cardReplies       atomic.Int32
@@ -135,7 +136,11 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 			}
 			if attempt == 1 && fx.firstPatchStatus != 0 {
 				w.WriteHeader(fx.firstPatchStatus)
-				fmt.Fprint(w, `{"code":19000,"msg":"token=secret-fixture\n`+strings.Repeat("private-body", 500)+`"}`)
+				body := fx.firstPatchBody
+				if body == "" {
+					body = `{"code":19000,"msg":"token=secret-fixture\n` + strings.Repeat("private-body", 500) + `"}`
+				}
+				fmt.Fprint(w, body)
 				return
 			}
 			if fx.dropFirst && fx.patches.Load() == 1 {

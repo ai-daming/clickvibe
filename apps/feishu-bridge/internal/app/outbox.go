@@ -290,7 +290,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	content := feishu.IntakeCardContent{
 		Summary: cardSummaryLines(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
-		Groups: cardGroups(card), Execution: hasExecutionCardContent(card),
+		Groups: cardGroups(card), Execution: hasExecutionCardContent(card), Heartbeat: card.Heartbeat,
 	}
 	if execution && a.Config != nil {
 		content.LogsURL = a.Config.TaskLogsURL(p.ExecutionTaskID)
@@ -514,7 +514,8 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
 		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, fallback)
 		if err != nil {
-			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) {
+			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) ||
+				errors.Is(err, store.ErrExecutionHeartbeatDeferred) {
 				return err
 			}
 			// The raw store error can embed driver SQL, trigger messages,
@@ -533,6 +534,8 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	switch {
 	case err == nil:
 		complete(messageID)
+	case errors.Is(err, store.ErrExecutionHeartbeatDeferred):
+		return true
 	case errors.Is(err, feishu.ErrIntakeCardRejected):
 		// Feishu definitively processed and refused the write, so no
 		// uncertainty remains and the prior fallback rules apply unchanged.

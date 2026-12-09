@@ -18,11 +18,12 @@ import (
 // taskIndex entries are pruned when tasks reach a terminal state, progress
 // windows are deleted on every flush tick.
 type nodeState struct {
-	client    *daemonclient.Client
-	resynced  bool
-	taskIndex map[string]taskRef          // daemon task id -> bound task reference
-	progress  map[string]*progressWindow  // issue key -> aggregation window
-	execution map[string]*executionWindow // daemon task id -> current card projection
+	client         *daemonclient.Client
+	resynced       bool
+	taskIndex      map[string]taskRef          // daemon task id -> bound task reference
+	progress       map[string]*progressWindow  // issue key -> aggregation window
+	execution      map[string]*executionWindow // daemon task id -> current card projection
+	snapshotCursor int64                       // resume floor for progress without a run start
 	// Keep the burst window bounded even during a long-running task.
 	transport     [128]recentTransportNotice
 	transportNext int
@@ -309,7 +310,11 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 		if !validEventID(snap.Cursor) {
 			return nil // daemon did not expose a valid snapshot cursor yet
 		}
-		return s.Store.SetCursor(ctx, st.client.ID(), snap.Cursor)
+		if err := s.Store.SetCursor(ctx, st.client.ID(), snap.Cursor); err != nil {
+			return err
+		}
+		st.snapshotCursor, _ = strconv.ParseInt(snap.Cursor, 10, 64)
+		return nil
 	})
 }
 

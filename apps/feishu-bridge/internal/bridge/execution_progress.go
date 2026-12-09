@@ -1390,6 +1390,9 @@ func (s *Service) enqueueExecutionSnapshot(ctx context.Context, ref taskRef, eve
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
+			if previous.ExecutionTaskID == "" || previous.ExecutionTaskID == ref.taskID {
+				card.RetiredRunID = old.RetiredRunID
+			}
 			if final != "" && old.Finished && final == previous.Text && previous.BranchHighlight == ref.branchHighlight {
 				return false, nil
 			}
@@ -1623,8 +1626,9 @@ func foldExecutionRun(card *store.IntakeCard, update store.ExecutionRun, progres
 	}
 	if update.RunID > previous.RunID {
 		if progress {
-			return false // a known actor's new run needs its lifecycle start
+			return false // a new run needs a lifecycle start or explicit recovery
 		}
+		card.RetiredRunID = max(card.RetiredRunID, previous.RunID)
 		update.ElapsedMS = observedRuntime(update)
 		card.ActiveRuns[index] = update
 		return true
@@ -1696,7 +1700,11 @@ func syncExecutionWorkerRun(card *store.IntakeCard, runID int64) {
 		run.LastObservedAt = worker.UpdatedAt
 	}
 	card.ActiveRuns = slices.DeleteFunc(card.ActiveRuns, func(old store.ExecutionRun) bool {
-		return old.Role == "worker" && (old.RunID == runID || worker.ActorID != "" && old.ActorID == worker.ActorID)
+		sameActor := old.Role == "worker" && worker.ActorID != "" && old.ActorID == worker.ActorID
+		if sameActor && old.RunID != runID {
+			card.RetiredRunID = max(card.RetiredRunID, old.RunID)
+		}
+		return old.Role == "worker" && old.RunID == runID || sameActor
 	})
 	card.ActiveRuns = append(card.ActiveRuns, run)
 }
@@ -1722,6 +1730,7 @@ func trimExecutionRuns(card *store.IntakeCard) {
 				oldest = i
 			}
 		}
+		card.RetiredRunID = max(card.RetiredRunID, card.ActiveRuns[oldest].RunID)
 		card.ActiveRuns = slices.Delete(card.ActiveRuns, oldest, oldest+1)
 	}
 }

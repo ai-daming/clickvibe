@@ -13,8 +13,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-const executionHeartbeatInterval = 45 * time.Second
-
 // progressWindow aggregates run.progress frames for one bound task. Verbose
 // mode must never forward raw progress lines (design §4): frames fold into a
 // periodic ≥45s summary counting unique runs and elapsed time. firstEventID
@@ -257,17 +255,25 @@ func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, re
 		return nil
 	}
 	delete(st.progress, ref.issueKey)
-	if !window.matches(ref) || id <= card.LastExecutionEvent || role == "" || progress.RunID == 0 {
+	if !window.matches(ref) || id <= max(card.LastExecutionEvent, st.snapshotCursor) || role == "" || progress.RunID <= 0 {
 		return nil
 	}
 	if worker != nil && reconcileExecutionOutcome(card, *worker, *detail) {
 		card.LastExecutionEvent, window.dirty = id, true
 		return nil
 	}
-	if !seedExecutionProgressRun(card, update) && (activity == "" || !legacyExecutionProgressCanStart(card, update)) {
-		return nil
+	recovered := false
+	if !seedExecutionProgressRun(card, update) {
+		if update.ActorID != "" {
+			recovered = canRecoverExecutionRun(card, update)
+			if !recovered {
+				return nil
+			}
+		} else if activity == "" || !legacyExecutionProgressCanStart(card, update) {
+			return nil
+		}
 	}
-	if !foldExecutionRun(card, update, true) {
+	if !foldExecutionRun(card, update, !recovered) {
 		return nil
 	}
 	if activity != "" {
@@ -275,16 +281,60 @@ func (s *Service) recordExecutionProgress(ctx context.Context, st *nodeState, re
 		// action in the worker summary.
 		if worker != nil && executionEmptyThinking(activity) {
 			match := matchExecutionWorker(card.Workers, *worker)
-			if old := match.sameRun.Activity; old != "" && !executionEmptyThinking(old) {
+			if old := match.sameRun.Activity; match.sameRun.RunID == worker.RunID && old != "" && !executionEmptyThinking(old) {
 				worker.Activity, worker.UpdatedAt = old, match.sameRun.UpdatedAt
 			}
 		}
 		applyExecutionLine(card, line, progress.TS, worker, detail, store.ExecutionNotice{})
+	} else if recovered && worker != nil {
+		updateExecutionWorker(card, *worker)
 	}
 	syncExecutionWorkerRun(card, update.RunID)
 	card.LastExecutionEvent = id
 	window.dirty = true
 	return nil
+}
+
+// A snapshot can skip run.started. Admit a missing actor run from ordered,
+// timed progress only when the retained lifecycle evidence permits it.
+func canRecoverExecutionRun(card *store.IntakeCard, run store.ExecutionRun) bool {
+	if run.RunID <= card.RetiredRunID || run.Turn <= 0 || run.LastObservedAt.IsZero() ||
+		run.ElapsedMS < 0 || run.ElapsedMS > int64((1<<63-1)/time.Millisecond) {
+		return false
+	}
+	start := run.LastObservedAt.Add(-time.Duration(run.ElapsedMS) * time.Millisecond)
+	follows := func(id int64, turn int, at time.Time) bool {
+		return run.RunID > id && run.Turn > turn && run.LastObservedAt.After(at) && !start.Before(at)
+	}
+	for _, previous := range card.ActiveRuns {
+		if run.RunID == previous.RunID || previous.ActorID == run.ActorID &&
+			(previous.Role != run.Role || !follows(previous.RunID, previous.Turn, previous.LastObservedAt)) {
+			return false
+		}
+	}
+	for _, worker := range card.Workers {
+		if run.RunID == worker.RunID || worker.ActorID == run.ActorID &&
+			(run.Role != "worker" || !follows(worker.RunID, worker.Turn, worker.UpdatedAt)) {
+			return false
+		}
+	}
+	for _, group := range card.Groups {
+		if group.RunID == run.RunID {
+			if group.Role != run.Role || group.ActorID != "" && group.ActorID != run.ActorID {
+				return false
+			}
+			for _, step := range group.Events {
+				head, _, _ := strings.Cut(step.Text, " · ")
+				if head == "已完成" || head == "未完成" {
+					return false
+				}
+			}
+		} else if group.Role == run.Role && group.ActorID == run.ActorID &&
+			!follows(group.RunID, 0, executionGroupLastAt(group)) {
+			return false
+		}
+	}
+	return true
 }
 
 func reconcileExecutionOutcome(card *store.IntakeCard, worker store.ExecutionWorker, detail executionDetail) bool {
@@ -348,7 +398,7 @@ func seedExecutionProgressRun(card *store.IntakeCard, run store.ExecutionRun) bo
 }
 
 func legacyExecutionProgressCanStart(card *store.IntakeCard, run store.ExecutionRun) bool {
-	if run.ActorID != "" || len(card.ActiveRuns) >= store.ExecutionRunLimit {
+	if run.RunID <= card.RetiredRunID || run.ActorID != "" || len(card.ActiveRuns) >= store.ExecutionRunLimit {
 		return false
 	}
 	for _, previous := range card.ActiveRuns {
@@ -376,7 +426,7 @@ func (window *executionWindow) matches(ref taskRef) bool {
 func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now time.Time) error {
 	var firstErr error
 	for taskID, window := range st.execution {
-		if !window.dirty || now.Sub(window.since) < executionHeartbeatInterval {
+		if !window.dirty || now.Sub(window.since) < store.ExecutionHeartbeatInterval {
 			continue
 		}
 		ref := st.taskIndex[taskID]

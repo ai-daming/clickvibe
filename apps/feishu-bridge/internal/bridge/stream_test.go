@@ -878,7 +878,7 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移",
 		Type: "bash", Action: `bash cd web && rg -l 'Dialog|Drawer' src/ | head -30`})
 	waitForCursor("18")
-	clock.Advance(executionHeartbeatInterval)
+	clock.Advance(store.ExecutionHeartbeatInterval)
 	waitFor(t, st, func() bool { return latest().IntakeCard.LastExecutionEvent == 18 }, "coalesced worker activity")
 	open := latest()
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {

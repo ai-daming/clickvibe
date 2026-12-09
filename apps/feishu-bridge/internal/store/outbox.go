@@ -31,6 +31,13 @@ type Outbox struct {
 	Status         string    `json:"status"`
 }
 
+// ExecutionHeartbeatInterval applies to both enqueue and PATCH admission.
+const ExecutionHeartbeatInterval = 45 * time.Second
+
+// ErrExecutionHeartbeatDeferred leaves a current heartbeat unclaimed until
+// the previous attempt's cooldown expires.
+var ErrExecutionHeartbeatDeferred = errors.New("execution heartbeat cooldown")
+
 // OutboundPayload is the JSON body carried by an outbox row. The Feishu
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
@@ -188,6 +195,8 @@ type IntakeCard struct {
 	// lifecycle and progress frames. A liveness-only refresh advances its
 	// timing without rewriting the last action. Legacy snapshots omit it.
 	ActiveRuns []ExecutionRun `json:"active_runs,omitempty"`
+	// RetiredRunID bounds missing-start recovery after old run evidence is dropped.
+	RetiredRunID int64 `json:"retired_run_id,omitempty"`
 }
 
 // ExecutionRunLimit bounds the active projection and its rendered summary.
@@ -648,8 +657,9 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 			" WHERE o.status = ?"+
 			" AND "+pendingOutboxSelectable+
 			" AND "+pendingOutboxAttentionReady+
+			" AND "+pendingExecutionHeartbeatReady+
 			" ORDER BY o.id LIMIT ?",
-		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), limit)
+		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), ms(now), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -677,6 +687,10 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 	}
 	return out, rows.Err()
 }
+
+const pendingExecutionHeartbeatReady = `CASE WHEN o.key GLOB 'execution-card:*' AND json_valid(CAST(o.payload AS TEXT)) THEN
+	COALESCE(json_extract(CAST(o.payload AS TEXT), '$.execution_heartbeat_not_before_ms'), 0) <= ?
+	ELSE true END`
 
 // BeginOutbox durably marks the start of a Feishu send attempt for the
 // item's first attempt and reports eligibility. It returns false when the
@@ -747,16 +761,36 @@ func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
 }
 
 func stampPayloadMarkerValue(payload []byte, key, marker string) ([]byte, error) {
+	return stampPayloadField(payload, key, marker)
+}
+
+func stampPayloadField(payload []byte, key string, value any) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, err
 	}
-	quoted, err := json.Marshal(marker)
+	quoted, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
 	fields[key] = quoted
 	return json.Marshal(fields)
+}
+
+// heartbeatCooldown looks across the task's resumed anchors. Every claim
+// counts, including a definite refusal and an uncertain dispatch.
+func heartbeatCooldown(tx *Tx, p OutboundPayload) (int64, error) {
+	firstAnchor, _, _ := strings.Cut(p.IntakeCard.Anchor, "/resume/")
+	var last int64
+	err := tx.QueryRow(`SELECT COALESCE(MAX(CASE WHEN json_valid(CAST(payload AS TEXT)) THEN
+		CASE WHEN json_extract(CAST(payload AS TEXT), '$.execution_task_id') = ?
+		THEN json_extract(CAST(payload AS TEXT), '$.execution_heartbeat_dispatch_ms') END END), 0)
+		FROM outbox WHERE key >= ? AND key < ?`,
+		p.ExecutionTaskID, firstAnchor+"/", firstAnchor+"0").Scan(&last)
+	if last == 0 || err != nil {
+		return 0, err
+	}
+	return last + ExecutionHeartbeatInterval.Milliseconds(), nil
 }
 
 // removePayloadKeys removes the named top-level keys from the payload's
@@ -1125,8 +1159,9 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 	}
 	first := false
 	var superseded error
+	var deferred bool
 	err := s.Change(ctx, func(tx *Tx) error {
-		first, superseded = false, nil
+		first, superseded, deferred = false, nil, false
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
@@ -1194,9 +1229,29 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 				// Commit the (possibly converted) state, then report.
 				return nil
 			}
+			payload := item.Payload
+			if card.Heartbeat {
+				due, err := heartbeatCooldown(tx, p)
+				if err != nil {
+					return err
+				}
+				now := s.now()
+				if due > ms(now) {
+					_, err = tx.Exec(`UPDATE outbox SET payload=json_set(CAST(payload AS TEXT),
+						'$.execution_heartbeat_not_before_ms', ?) WHERE key=? AND status=?`,
+						due, key, OutboxPending)
+					deferred = true
+					return err
+				}
+				// Round up so millisecond storage cannot shorten the interval.
+				payload, err = stampPayloadField(payload, "execution_heartbeat_dispatch_ms", ms(now.Add(time.Millisecond-time.Nanosecond)))
+				if err != nil {
+					return err
+				}
+			}
 			// Journal the target on the durable snapshot that will be
 			// patched, without touching status or receipt fields.
-			encoded, err := stampPayloadMarker(item.Payload, messageID)
+			encoded, err := stampPayloadMarker(payload, messageID)
 			if err != nil {
 				return fmt.Errorf("%w: execution card patch %s refused: %v", ErrConflict, key, err)
 			}
@@ -1227,6 +1282,9 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		// Reported only after the transaction — including any stale
 		// text-bearing conversion — committed successfully.
 		return false, superseded
+	}
+	if deferred {
+		return false, ErrExecutionHeartbeatDeferred
 	}
 	return first, nil
 }
