@@ -125,6 +125,70 @@ func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
 	}
 }
 
+func TestAdoptedEffectExitProtectsSuccessor(t *testing.T) {
+	ctx := t.Context()
+	db, adopted := claimFinalizationFixture(t)
+	journaled, err := db.UpdateTask(ctx, adopted.ID, store.Running, func(task *store.Task) error {
+		task.PendingEffect = "push:fixture-head"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit := store.EffectExecutionError{
+		TaskID: adopted.ID, ClaimGeneration: adopted.ExecutionGeneration,
+		EffectGeneration: journaled.ExecutionGeneration, Cause: context.DeadlineExceeded,
+	}
+	if _, err := db.UpdateTask(ctx, adopted.ID, store.Running, func(task *store.Task) error {
+		task.State, task.ResumeState = store.Queued, store.Running
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	successor, ok, err := db.Claim(ctx, 1, []string{adopted.Repo})
+	if err != nil || !ok || successor.ID != adopted.ID || successor.State != journaled.State ||
+		successor.PendingEffect != journaled.PendingEffect || successor.ExecutionGeneration <= journaled.ExecutionGeneration {
+		t.Fatalf("successor did not reclaim the same journal: claimed=%t err=%v", ok, err)
+	}
+	assertUnchanged := func(expected store.Task) {
+		t.Helper()
+		current, err := db.Task(ctx, expected.ID)
+		if err != nil || !reflect.DeepEqual(current, expected) {
+			t.Fatalf("unowned journal exit changed successor: %v", err)
+		}
+		if _, err := db.OpenAttention(ctx, expected.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("unowned journal exit changed Attention: %v", err)
+		}
+		if slots, err := db.ActiveCount(ctx); err != nil || slots != 1 {
+			t.Fatalf("unowned journal exit changed successor's slot: %d (%v)", slots, err)
+		}
+	}
+	// An old exit cannot settle an untracked successor or a scheduler-owned
+	// parked reclaim, even if the successor has the same phase and intent.
+	finishTask(ctx, db, adopted, exit, false)
+	assertUnchanged(successor)
+	finishTask(ctx, db, successor, exit, true)
+	assertUnchanged(successor)
+
+	// Proof of a committed journal only counts when the scheduler also
+	// knows its originating claim.
+	newJournal, err := db.UpdateTask(ctx, successor.ID, store.Running, func(task *store.Task) error {
+		task.PendingEffect = "push:successor-head"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit.ClaimGeneration, exit.EffectGeneration = successor.ExecutionGeneration, newJournal.ExecutionGeneration
+	finishTask(ctx, db, adopted, exit, false)
+	assertUnchanged(newJournal)
+	finishTask(ctx, db, successor, exit, true)
+	current, err := db.Task(ctx, successor.ID)
+	if err != nil || current.State != store.Reconcile || current.PendingEffect != newJournal.PendingEffect {
+		t.Fatalf("registered reclaim did not pause its own journal: %v", err)
+	}
+}
+
 type blockedFinalizationCause struct {
 	entered chan struct{}
 	release <-chan struct{}

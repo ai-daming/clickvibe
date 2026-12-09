@@ -617,6 +617,12 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 }
 
 func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
+	t.Run("original claim", func(t *testing.T) { testDispatchFailedFinalizationReleasesSlot(t, false) })
+	t.Run("owned push journal", func(t *testing.T) { testDispatchFailedFinalizationReleasesSlot(t, true) })
+}
+
+func testDispatchFailedFinalizationReleasesSlot(t *testing.T, journalDuringExecution bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
@@ -664,11 +670,13 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 		t.Fatalf("fixture mailbox: %+v (%v)", original, err)
 	}
 	const pending = "push:fixture-head"
-	if _, err := db.UpdateTask(ctx, id, store.Queued, func(t *store.Task) error {
-		t.PendingEffect = pending
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	if !journalDuringExecution {
+		if _, err := db.UpdateTask(ctx, id, store.Queued, func(t *store.Task) error {
+			t.PendingEffect = pending
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var logs bytes.Buffer
 	logger := log.Writer()
@@ -676,7 +684,7 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 	defer log.SetOutput(logger)
 
 	first := make(chan store.Task, 1)
-	release := make(chan struct{})
+	release := make(chan error, 1)
 	next := make(chan store.Task, 1)
 	done := make(chan struct{})
 	go func() {
@@ -686,11 +694,11 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 				if task.ID == id {
 					first <- task
 					select {
-					case <-release:
+					case err := <-release:
+						return err
 					case <-ctx.Done():
 						return ctx.Err()
 					}
-					return fmt.Errorf("base fetch failed: %w\nBearer fixtureSecret", context.DeadlineExceeded)
 				}
 				next <- task
 				<-ctx.Done()
@@ -709,12 +717,24 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 	}
 	saved, err := db.UpdateTask(ctx, id, store.Running, func(task *store.Task) error {
 		task.LeadSessionID = "refreshed-session"
+		if journalDuringExecution {
+			task.PendingEffect = pending
+		}
 		return nil
 	})
 	if err != nil || saved.Revision <= claimed.Revision {
 		t.Fatalf("same-execution writes: %+v (%v)", saved, err)
 	}
-	close(release)
+	operation := "base fetch failed"
+	if journalDuringExecution {
+		operation = "push candidate failed"
+	}
+	exit := fmt.Errorf("%s: %w\nBearer fixtureSecret", operation, context.DeadlineExceeded)
+	if journalDuringExecution {
+		exit = store.EffectExecutionError{TaskID: id, ClaimGeneration: claimed.ExecutionGeneration,
+			EffectGeneration: saved.ExecutionGeneration, Cause: exit}
+	}
+	release <- exit
 	select {
 	case second := <-next:
 		if second.IssueNumber != 2 {
@@ -755,7 +775,7 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 	cancel()
 	<-done
 	output := logs.String()
-	if !strings.Contains(output, "running stage: base fetch failed: context deadline exceeded") ||
+	if !strings.Contains(output, "running stage: "+operation+": context deadline exceeded") ||
 		!strings.Contains(output, "persist reconcile pause: SQLite error (code 1811)") ||
 		strings.Contains(output, "private stored value") || strings.Contains(output, "fixtureSecret") ||
 		strings.Contains(output, "/resume") || strings.Count(output, "\n") != 1 {

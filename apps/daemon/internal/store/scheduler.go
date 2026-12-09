@@ -145,6 +145,19 @@ type PausePersistenceError struct {
 
 func (e PausePersistenceError) Error() string { return e.Diagnostic }
 
+// EffectExecutionError carries the generations on either side of a committed
+// effect journal admission. The scheduler checks the first against its own
+// registered claim and the second against the durable task at finalization.
+type EffectExecutionError struct {
+	TaskID           string
+	ClaimGeneration  int64
+	EffectGeneration int64
+	Cause            error
+}
+
+func (e EffectExecutionError) Error() string { return e.Cause.Error() }
+func (e EffectExecutionError) Unwrap() error { return e.Cause }
+
 // StorageDiagnostic reports only driver metadata. SQLite error messages can
 // include stored values or the text supplied by a database trigger.
 func StorageDiagnostic(err error) (string, bool) {

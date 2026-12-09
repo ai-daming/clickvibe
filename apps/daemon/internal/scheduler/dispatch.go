@@ -196,6 +196,16 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		log.Printf("task %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.", task.ID, persistence.Diagnostic)
 		return
 	}
+	// An effect error can advance the finalization snapshot only from the
+	// claim registered under sessionsMu, including a parked reclaim.
+	generation := task.ExecutionGeneration
+	var effect store.EffectExecutionError
+	if errors.As(err, &effect) {
+		if effect.TaskID != task.ID || effect.ClaimGeneration != task.ExecutionGeneration {
+			return
+		}
+		generation = effect.EffectGeneration
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -218,7 +228,7 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		// Check ownership and pause in the same transaction. A scheduler
 		// reclaim updates the registered claim for the existing controller
 		// under sessionsMu; a claim outside that session leaves it stale.
-		if !store.IsActive(current.State) || current.ExecutionGeneration != task.ExecutionGeneration {
+		if !store.IsActive(current.State) || current.ExecutionGeneration != generation {
 			return nil
 		}
 		if reclaimed && err == nil && current.PendingEffect == "" {
@@ -242,7 +252,7 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		if errors.Is(finalizeErr, store.ErrConflict) || errors.Is(finalizeErr, store.ErrNotFound) || ctx.Err() != nil {
 			return
 		}
-		db.HoldFailedFinalization(task.ID, task.ExecutionGeneration)
+		db.HoldFailedFinalization(task.ID, generation)
 		log.Printf("task %s %s stage: %s. %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.",
 			task.ID, task.State, diagnosticText(), operation, store.FinalizationDiagnostic(finalizeErr))
 		return

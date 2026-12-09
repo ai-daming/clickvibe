@@ -73,6 +73,9 @@ func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo c
 		return err
 	}
 	defer leave()
+	// The decision transaction checks this generation and returns the
+	// committed journal snapshot before PushSHA can run.
+	claimGeneration := task.ExecutionGeneration
 	if err := e.claimLeadDecision(ctx, task, decision, func(t *store.Task) {
 		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
 		t.PendingEffect = "push:" + head
@@ -81,7 +84,10 @@ func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo c
 		return err
 	}
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
-		return err
+		return store.EffectExecutionError{
+			TaskID: task.ID, ClaimGeneration: claimGeneration,
+			EffectGeneration: task.ExecutionGeneration, Cause: err,
+		}
 	}
 	return e.afterPush(context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID), task, repo, head)
 }

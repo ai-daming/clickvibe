@@ -1160,3 +1160,247 @@ func testAdoptedLeadTimeoutReleasesSlot(t *testing.T, reply string, retainedBloc
 		t.Fatalf("pending reply delivery was not persisted: %+v (%v)", delivered, err)
 	}
 }
+
+type adoptedPushTimeoutWorktrees struct {
+	*fakeWorktrees
+	pushes        int
+	beforeTimeout func() error
+}
+
+func (*adoptedPushTimeoutWorktrees) Commit(context.Context, Workspace) (string, error) {
+	return "fixture-candidate", nil
+}
+
+func (*adoptedPushTimeoutWorktrees) FetchBase(_ context.Context, _ config.Repo, ws Workspace) (string, error) {
+	return ws.BaseSHA, nil
+}
+
+func (w *adoptedPushTimeoutWorktrees) PushSHA(context.Context, config.Repo, Workspace, string) error {
+	w.pushes++
+	if err := w.beforeTimeout(); err != nil {
+		return err
+	}
+	return fmt.Errorf("push candidate: %w\nBearer fixturePushSecret %s", context.DeadlineExceeded, strings.Repeat("x", 500))
+}
+
+func TestAdoptedPushTimeoutReleasesSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	const branch = "cv/issue-63"
+	dir, head := initGitWorkspace(t, root, branch)
+	ws := Workspace{Dir: dir, Branch: branch, BaseSHA: head}
+	worktrees := &adoptedPushTimeoutWorktrees{fakeWorktrees: &fakeWorktrees{t: t}}
+	task := newResumeTask(t, db, repo.Repo, branch, 63)
+	now := time.Now()
+	if err := db.CommitDiscovery(ctx, task.Repo, now, []store.Task{
+		{Repo: task.Repo, IssueKey: task.Repo + "#64", IssueNumber: 64, State: store.Queued, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, actor, active, "already sent")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var prior store.Attention
+	var cursor int64
+	worktrees.beforeTimeout = func() error {
+		// A normal done verdict retires its dialogue blocker on admission.
+		// Seed an open blocker during the push to exercise replacement at
+		// finalization while the committed push generation remains current.
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if current.PendingEffect != "push:fixture-candidate" {
+				return errors.New("push called before its intent was durable")
+			}
+			return tx.NewAttention(current, store.NeedsInput, "Retained blocker fixture")
+		}); err != nil {
+			return err
+		}
+		var err error
+		prior, err = db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		_, cursor, _, err = db.Events(ctx, 0)
+		return err
+	}
+	host := &reconHost{t: t, failIssue: true}
+	lead := newMockDetached()
+	engine := &Engine{
+		Store: db, LogRoot: logs, Worktrees: worktrees, GitHub: host,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || meta.ActorID != actor.ID || cfg.WorkDir != ws.Dir {
+					return nil, errors.New("unexpected Lead adoption identity")
+				}
+				return lead, nil
+			},
+		},
+	}
+	ready, done, adoptedDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	go func() {
+		err := engine.ResumeActors(ctx, task,
+			[]shim.Meta{{TaskID: task.ID, ActorID: actor.ID, Role: "lead", ShimPID: 4242}},
+			func(err error) { ready <- err })
+		done <- err
+		adoptedDone <- err
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatalf("could not adopt Lead: %v", err)
+	}
+	dispatchCtx, stopDispatch := context.WithCancel(ctx)
+	admit := make(chan struct{})
+	next := make(chan store.Task, 1)
+	stopped := make(chan struct{})
+	changed, unwatch := db.WatchTask(task.ID)
+	defer unwatch()
+	go func() {
+		defer close(stopped)
+		scheduler.DispatchOwnedWithClaim(dispatchCtx, dispatchCtx, db, func(ctx context.Context, exclusions store.ClaimExclusion) (store.Task, bool, error) {
+			select {
+			case <-admit:
+				return db.ClaimExcluding(ctx, 1, []string{task.Repo}, exclusions)
+			default:
+				return store.Task{}, false, nil
+			}
+		}, func(ctx context.Context, current store.Task) error {
+			next <- current
+			<-ctx.Done()
+			return ctx.Err()
+		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+	}()
+	defer func() { stopDispatch(); <-stopped }()
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	exit := nextValue(t, ctx, done)
+	if !errors.Is(exit, context.DeadlineExceeded) || worktrees.pushes != 1 {
+		t.Fatalf("expected exactly one push with an uncertain outcome: calls=%d exit=%v", worktrees.pushes, exit)
+	}
+	var paused store.Task
+	var opened store.Attention
+	for {
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			paused, err = tx.Task(task.ID)
+			if err != nil || paused.State != store.Reconcile {
+				return err
+			}
+			opened, err = tx.OpenAttention(task.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if paused.State == store.Reconcile {
+			break
+		}
+		nextValue(t, ctx, changed)
+	}
+	if paused.ResumeState != store.Running || paused.PendingEffect != "push:fixture-candidate" ||
+		opened.Kind != store.AttentionReconcile || opened.ID == prior.ID || opened.Revision != paused.Revision ||
+		opened.Prompt != paused.ReconcileReason {
+		t.Fatal("push intent and replacement reconcile Attention did not settle together")
+	}
+	if !strings.Contains(opened.Prompt, "running stage: push candidate: context deadline exceeded") ||
+		strings.Contains(opened.Prompt, "fixturePushSecret") || strings.ContainsAny(opened.Prompt, "\r\n") ||
+		len([]rune(opened.Prompt)) > 300 {
+		t.Fatalf("invalid reconcile diagnostic: %q", opened.Prompt)
+	}
+	phase, cause, bound := audit.PauseEvidence(opened)
+	if !bound || phase != store.Running || !strings.Contains(cause.String(), "deadline exceeded") ||
+		strings.Contains(cause.String(), "fixturePushSecret") || strings.ContainsAny(cause.String(), "\r\n") {
+		t.Fatal("unsafe or missing outbound pause evidence")
+	}
+	events, _, _, err := db.Events(ctx, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attentions []store.Attention
+	for _, event := range events {
+		if event.TaskID == task.ID && event.Type == "attention.changed" {
+			var att store.Attention
+			if err := json.Unmarshal(event.Payload, &att); err != nil {
+				t.Fatal(err)
+			}
+			attentions = append(attentions, att)
+		}
+	}
+	if len(attentions) != 2 || attentions[0].ID != prior.ID || attentions[0].Status != "resolved" ||
+		attentions[0].Revision != prior.Revision || attentions[0].ResolvedAt == nil ||
+		attentions[0].ResolvedByChannel != "" || attentions[0].Response != "" ||
+		attentions[1].ID != opened.ID || attentions[1].Status != "open" ||
+		attentions[1].Revision != paused.Revision || attentions[1].Kind != store.AttentionReconcile {
+		t.Fatal("reconcile did not retire the retained blocker and publish its replacement")
+	}
+	if slots, err := db.ActiveCount(ctx); err != nil || slots != 0 {
+		t.Fatalf("finalized push still occupies capacity: slots=%d err=%v", slots, err)
+	}
+	close(admit)
+	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 64 {
+		t.Fatalf("unexpected next claim: issue=%d", claimed.IssueNumber)
+	}
+	stopDispatch()
+	<-stopped
+
+	// Resume must read the result of the first push. A different remote tip
+	// precludes replay even after the authorized recovery claim.
+	readBacks := 0
+	host.branchSHA = func(branch string) (string, bool, error) {
+		if branch != task.Branch || worktrees.pushes != 1 {
+			t.Fatal("recovery read the wrong branch or replayed before readback")
+		}
+		readBacks++
+		return "different-remote-commit", true, nil
+	}
+	apply := func(action, command string) error {
+		return db.Change(ctx, func(tx *store.Tx) error {
+			body := fmt.Sprintf(`{"text":%q,"attention_id":%d,"revision":%d}`, command, opened.ID, opened.Revision)
+			_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, []byte(body))
+			return err
+		})
+	}
+	if err := apply("resolve_unmerged", "/resolve-unmerged"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("push pause accepted an unrelated recovery command: %v", err)
+	}
+	if err := apply("resume", "/resume"); err != nil {
+		t.Fatalf("valid push recovery rejected: %v", err)
+	}
+	resumed, claimed, err := db.Claim(ctx, 2, []string{task.Repo})
+	if err != nil || !claimed || resumed.ID != task.ID {
+		t.Fatalf("claim after push recovery authorization: claimed=%t err=%v", claimed, err)
+	}
+	if err := engine.Run(ctx, resumed); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := db.Task(ctx, task.ID)
+	if err != nil || readBacks != 1 || worktrees.pushes != 1 || recovered.State != store.Reconcile ||
+		recovered.PendingEffect != paused.PendingEffect || !strings.Contains(recovered.ReconcileReason, "different commit") {
+		t.Fatalf("recovery did not stop after proving the conflicting remote tip: reads=%d pushes=%d state=%s err=%v",
+			readBacks, worktrees.pushes, recovered.State, err)
+	}
+}
