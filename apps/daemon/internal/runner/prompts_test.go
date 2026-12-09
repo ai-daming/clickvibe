@@ -278,3 +278,88 @@ func TestWorkerAssignmentPromptDocumentsTeamAndTalk(t *testing.T) {
 		}
 	}
 }
+
+// Issue #418: an ordinary material decision speaks plain Chinese to the
+// decision-maker, leads with progress/blocker/why-human, explains technical
+// identifiers only when they change the decision, and states each option's
+// outcome and trade-off with one explicit recommendation. Recoverable work
+// stays with the Lead instead of being escalated.
+func TestLeadPromptNeedsInputPlainChineseDecisionContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// The existing wire shape stays documented unchanged.
+		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
+		// Plain-language, decision-oriented question contract.
+		"Write the question and every option in concise plain Chinese",
+		"start with the progress, the concrete blocker, and why you cannot decide or fix it alone",
+		"Avoid low-level jargon",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Options carry outcomes, trade-offs, and one explicit recommendation.
+		"state each option's outcome and concrete trade-off",
+		"recommend one with a one-sentence reason so the human can confirm by reply",
+		// Recoverable work stays with the Lead instead of the human.
+		"Steer or redispatch recoverable work yourself; escalate only when a human must decide or act",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing plain-Chinese needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: needs_input triggered by a human-owned blocker (cherry-pick or
+// baseline merge conflict, failed worker) still names the phase, keeps one
+// bounded redacted cause without credentials or private log content, gives an
+// actionable human request, and offers only options valid for the current
+// state and pending effect.
+func TestLeadPromptNeedsInputHumanOwnedFailureContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
+		"Name the phase",
+		"specific single-line redacted cause",
+		"an actionable human request",
+		"omit credentials and private log content",
+		"offer only options valid for the current state and pending effect",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing human-owned failure needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: a confirmed external CI blocker escalates immediately with the
+// existing options:[] JSON compatibility and no invented options; the question
+// is concise plain Chinese naming the failed check and the human recovery
+// step, with one bounded redacted cause and the remote-write safeguard kept.
+func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
+	// The brief is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(ciRepairBrief), " ")
+	for _, want := range []string{
+		// Immediate escalation keeps the existing JSON compatibility: confirmed
+		// external blockers go out with empty options.
+		"immediately return",
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+		// The question is plain Chinese naming the check, the human recovery
+		// step, and why only a person can perform it.
+		"concise plain Chinese",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"Name the failed check and the actionable recovery step in the question",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Redaction and remote-write safeguards stay intact.
+		"single-line redacted cause",
+		"omit credential values and private log content",
+		"The daemon owns all remote writes",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("ci repair brief is missing external blocker needs_input guidance %q", want)
+		}
+	}
+}
