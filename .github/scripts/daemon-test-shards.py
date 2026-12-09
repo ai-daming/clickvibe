@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 
 # The longest packages benefit from spreading their top-level tests across
 # workers. Every subtest stays with its parent.
@@ -131,10 +132,15 @@ def main():
         scratch = Path(temp)
         binaries = scratch / "bin"
         binaries.mkdir()
-        subprocess.run(["go", "test", "-c", "-o", f"{binaries}/", "./..."],
+        compile_started = monotonic()
+        # The workflow runs the full go vet job alongside this build.
+        subprocess.run(["go", "test", "-vet=off", "-c", "-o", f"{binaries}/", "./..."],
                        cwd=module, check=True)
         shards = discover_shards(module, binaries, args.workers)
+        print(f"Compiled test binaries and listed tests in {monotonic() - compile_started:.2f}s", flush=True)
+        test_started = monotonic()
         outcomes = run_shards(shards, repository, scratch, args.workers)
+        print(f"Ran test shards in {monotonic() - test_started:.2f}s", flush=True)
 
     if args.results:
         args.results.write_text(json.dumps(outcomes) + "\n")

@@ -42,7 +42,12 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/clickvibe-daemon" ./cmd/clickvibe-daemon &
           build_pid=$!
           status=0
-          python3 ../../.github/scripts/daemon-test-shards.py || status=1
+          export CLICKVIBE_TEST_DAEMON="$RUNNER_TEMP/clickvibe-daemon-fixture"
+          if time go build -o "$CLICKVIBE_TEST_DAEMON" ./cmd/clickvibe-daemon; then
+            python3 ../../.github/scripts/daemon-test-shards.py || status=1
+          else
+            status=1
+          fi
           wait "$vet_pid" || status=1
           wait "$build_pid" || status=1
           exit "$status"
