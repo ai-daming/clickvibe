@@ -247,7 +247,7 @@ func TestIntakeOutboxDispatchEvidenceWithUnrelatedExecutionHistory(t *testing.T)
 			if tc.mixed {
 				p.IntakeCard = &IntakeCard{Anchor: "notice:intake:another:card:m", Finished: true}
 			}
-			payload, err := stampPayloadMarkerValue(intakePlanPayload(t, p), "intake_final_anchor", anchor)
+			payload, err := setPayloadField(intakePlanPayload(t, p), "intake_final_anchor", anchor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -313,7 +313,7 @@ func TestIntakeOutboxOlderClosureGateWithMixedPayload(t *testing.T) {
 	finalKey := "notify:org/repo:older-final"
 	insertIntakePlanRow(t, db, older, intakePlanBot, intakePlanChat, OutboxSent, intakePlanTarget, intakePlanProgress(t, older))
 	insertIntakePlanRow(t, db, newer, intakePlanBot, intakePlanChat, OutboxPending, "", intakePlanProgress(t, newer))
-	payload, err := stampPayloadMarkerValue(intakePlanPayload(t, OutboundPayload{
+	payload, err := setPayloadField(intakePlanPayload(t, OutboundPayload{
 		ReplyTo:    intakePlanRoot,
 		IntakeCard: &IntakeCard{Anchor: "notice:intake:another:card:m", Finished: true},
 	}), "intake_final_anchor", older)
