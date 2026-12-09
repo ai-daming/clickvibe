@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 func TestSessionDriverProtocol(t *testing.T) {
@@ -261,4 +264,148 @@ func TestSessionDriverHelper(t *testing.T) {
 
 func fixtureMessage(text string) map[string]any {
 	return map[string]any{"role": "assistant", "content": []map[string]string{{"type": "text", "text": text}}}
+}
+
+func TestStdioScanLargeNDJSON(t *testing.T) {
+	const wantLineBytes = 1111392
+	prefix := `{"method":"item/completed","params":{"threadId":"th-large","turnId":"turn-large","item":{"type":"agentMessage","text":"`
+	suffix := `"}}}`
+	line := prefix + strings.Repeat("x", wantLineBytes-len(prefix)-len(suffix)) + suffix
+	if len(line) != wantLineBytes {
+		t.Fatalf("fixture line = %d bytes, want exactly %d", len(line), wantLineBytes)
+	}
+	if !json.Valid([]byte(line)) {
+		t.Fatal("fixture line must be valid Codex NDJSON")
+	}
+
+	path := filepath.Join(t.TempDir(), "codex-large.ndjson")
+	if err := os.WriteFile(path, append([]byte(line), '\n'), 0600); err != nil {
+		t.Fatalf("write fixture file: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open fixture file: %v", err)
+	}
+	defer f.Close()
+
+	d := newStdioDriver(CLI{}, SessionConfig{Role: config.Role{Backend: "codex"}}, &codexProtocol{})
+	var deliveries [][]byte
+	if err := d.scan("stdout", f, func(chunk []byte) {
+		deliveries = append(deliveries, append([]byte(nil), chunk...))
+	}); err != nil {
+		t.Fatalf("scan of a %d-byte NDJSON line failed: %v", wantLineBytes, err)
+	}
+	if len(deliveries) != 1 {
+		t.Fatalf("scanner delivered %d lines, want exactly 1", len(deliveries))
+	}
+	if string(deliveries[0]) != line {
+		t.Fatalf("scanner delivered %d bytes, want the full %d-byte Codex NDJSON line (no truncation)", len(deliveries[0]), wantLineBytes)
+	}
+}
+
+func TestStdioScanLineTooLong(t *testing.T) {
+	line := strings.Repeat("x", (32<<20)+1)
+	path := filepath.Join(t.TempDir(), "agent-oversize.ndjson")
+	if err := os.WriteFile(path, append([]byte(line), '\n'), 0600); err != nil {
+		t.Fatalf("write fixture file: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open fixture file: %v", err)
+	}
+	defer f.Close()
+
+	d := newStdioDriver(CLI{}, SessionConfig{Role: config.Role{Backend: "codex"}}, &codexProtocol{})
+	deliveries := 0
+	err = d.scan("stderr", f, func([]byte) {
+		deliveries++
+	})
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("error must wrap bufio.ErrTooLong, got: %v", err)
+	}
+	if !strings.HasPrefix(err.Error(), "read agent stream: stderr line reached 33554433 bytes (limit 33554432)") {
+		t.Fatalf("unexpected stderr read error: %v", err)
+	}
+	if deliveries != 0 {
+		t.Fatalf("oversized line delivered %d times", deliveries)
+	}
+}
+
+func TestPiDirectOutputOverflow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	d := newStdioDriver(CLI{}, SessionConfig{Role: config.Role{Backend: "pi"}}, piProtocol{})
+	d.turn = &driverTurn{done: make(chan struct{})}
+	defer d.Close()
+
+	const diagnostic = "ordinary stderr diagnostic"
+	const payloadMarker = "secret-payload-marker"
+	// Wait for the trace hook to acknowledge stderr before overflowing stdout.
+	cmd := exec.Command("sh", "-c", `
+		read -r request || exit 1
+		printf '%s\n' '{"id":"1","type":"response","success":true,"data":{"sessionId":"session"}}'
+		printf '%s\n' "$1" >&2
+		read -r ack || exit 1
+		printf '%s' "$2"
+		head -c "$((33554433 - ${#2}))" /dev/zero
+	`, "pi-overflow-fixture", diagnostic, payloadMarker)
+	sysproc.SetProcessGroup(cmd)
+	if err := d.launch(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	sawStderr := false
+	_, err := waitSingleTurn(ctx, d, Hooks{Trace: func(entry runlog.Entry) error {
+		if entry.Type == "stderr" && entry.Action == diagnostic {
+			sawStderr = true
+			_, err := d.input.WriteString("continue\n")
+			return err
+		}
+		return nil
+	}})
+	if !sawStderr {
+		t.Fatal("ordinary stderr was not observed before overflow")
+	}
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("direct terminal cause must wrap bufio.ErrTooLong, got %v", err)
+	}
+	message := err.Error()
+	if !strings.Contains(message, "read agent stream: stdout line reached 33554433 bytes (limit 33554432)") ||
+		strings.Contains(message, payloadMarker) || strings.ContainsAny(message, "\r\n") || len(message) > 160 {
+		t.Fatalf("unexpected direct terminal cause: %q", message)
+	}
+}
+
+func TestACPTextAccumulationLimit(t *testing.T) {
+	const limit = 1 << 20
+	const prefix = `{"method":"session/update","params":{"sessionId":"acp-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`
+	const suffix = `"}}}}`
+	payload := strings.Repeat("x", limit-1)
+	state := parseState{backend: "acp"}
+	d := newStdioDriver(CLI{}, SessionConfig{Role: config.Role{Backend: "acp"}}, &acpProtocol{})
+	d.session = "acp-session"
+	turn := &driverTurn{}
+	d.turn = turn
+	for _, part := range []string{payload, "y", "z"} {
+		line := []byte(prefix + part + suffix)
+		var event cliEvent
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		err := state.consume(event, Hooks{})
+		if part == "z" {
+			if err == nil || err.Error() != "agent result exceeds size limit" {
+				t.Fatalf("ACP adapter overflow error = %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		d.onLine(line)
+	}
+	want := payload + "y"
+	if got := state.acpText.String(); got != want {
+		t.Errorf("ACP adapter accumulated %d bytes, want the original %d bytes", len(got), len(want))
+	}
+	if got := turn.chunks.String(); got != want {
+		t.Errorf("ACP driver accumulated %d bytes, want the original %d bytes", len(got), len(want))
+	}
 }

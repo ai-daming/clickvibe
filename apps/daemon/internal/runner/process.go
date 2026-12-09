@@ -103,8 +103,7 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 		return callback(line)
 	}
 	drainStdout := func() error {
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 4096), maxLineBytes)
+		sc := newAgentLineScanner(stdout, "stdout")
 		for sc.Scan() {
 			if err := trace(onLine, sc.Bytes()); err != nil {
 				return err
@@ -159,4 +158,47 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 		return fmt.Errorf("agent process exited: %w", err)
 	}
 	return nil
+}
+
+type outputLineOverflow struct {
+	stream       string
+	reached      int
+	limit        int
+	unterminated bool
+	cause        error
+}
+
+func (e *outputLineOverflow) Error() string {
+	suffix := ""
+	if e.unterminated {
+		suffix = " without a newline"
+	}
+	message := fmt.Sprintf("%s line reached %d bytes%s (limit %d)", e.stream, e.reached, suffix, e.limit)
+	if e.cause != nil {
+		message += ": " + e.cause.Error()
+	}
+	return message
+}
+
+func (e *outputLineOverflow) Unwrap() error { return e.cause }
+
+func newAgentLineScanner(r io.Reader, stream string) *bufio.Scanner {
+	scan := bufio.NewScanner(r)
+	// Reserve room for CRLF, or for lookahead on an unterminated line.
+	scan.Buffer(make([]byte, 4096), maxAgentLineBytes+2)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, line, err := bufio.ScanLines(data, atEOF)
+		reached := len(line)
+		if line == nil && len(data) > maxAgentLineBytes {
+			// A trailing CR may be part of a delimiter split across reads.
+			reached = len(bytes.TrimSuffix(data, []byte{'\r'}))
+		}
+		if reached > maxAgentLineBytes {
+			return 0, nil, &outputLineOverflow{
+				stream: stream, reached: reached, limit: maxAgentLineBytes, cause: bufio.ErrTooLong,
+			}
+		}
+		return advance, line, err
+	})
+	return scan
 }

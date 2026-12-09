@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -798,8 +797,8 @@ func (d *stdioDriver) Close() error {
 
 func (d *stdioDriver) readProcess() {
 	outputDone := make(chan error, 2)
-	go func() { outputDone <- d.scan(d.output, d.onLine) }()
-	go func() { outputDone <- d.scan(d.stderr, d.onStderr) }()
+	go func() { outputDone <- d.scan("stdout", d.output, d.onLine) }()
+	go func() { outputDone <- d.scan("stderr", d.stderr, d.onStderr) }()
 	wait := make(chan error, 1)
 	go func() { wait <- d.cmd.Wait() }()
 	var readErr, exitErr error
@@ -853,9 +852,8 @@ func (d *stdioDriver) readProcess() {
 	close(d.done)
 }
 
-func (d *stdioDriver) scan(file *os.File, consume func([]byte)) error {
-	scan := bufio.NewScanner(file)
-	scan.Buffer(make([]byte, 4096), maxLineBytes)
+func (d *stdioDriver) scan(stream string, file *os.File, consume func([]byte)) error {
+	scan := newAgentLineScanner(file, stream)
 	for scan.Scan() {
 		consume(scan.Bytes())
 	}
