@@ -10,9 +10,9 @@
 
 `apps/feishu-bridge` 是一个**独立运行的 Go 单二进制服务**，同时承担两个角色，且对 `apps/daemon` **零代码侵入、零共享数据库**：
 
-1. **上游需求入口（Feishu Intake → GitHub Issue）**：
-   - 群内 `@Bot` 开话题并立即收到回执，可继续补充文字、图文混排、截图和文件。先轻量澄清业务范围，获得提出人授权后再做只读总结、查重和建单；
-   - 建单产物直接落到 **GitHub Issue**，先落库话题绑定，再调用 `POST /api/v1/discovery/scan` 唤醒归属节点的 `apps/daemon` 秒级领单。
+1. **上游需求入口（Feishu → Daemon Intake）**
+   - 群内 `@Bot` 开话题，可继续补充文字、图文混排、截图和文件。Bridge 转发消息和可信送达回执，在原话题呈现 [Daemon Intake](intake.md) 的澄清、确认、恢复状态和 Issue 链接。
+   - Daemon 托管授权、模型调用、仓库读取、查重和建单。Bridge 保存 GitHub Issue 与原话题的绑定，沿用既有任务发现及通知机制。
 2. **下游反馈与审批通路（Daemon SSE ↔ 飞书话题）**：
    - 订阅一个或多个 `apps/daemon` 节点的 `GET /api/v1/events/stream`（`Last-Event-ID` 断点续传）；
    - 按 `quiet / compact(默认) / verbose` 三档通知模式将进展推回对应飞书话题（**1 Issue = 1 话题**），并将群成员在话题内的回复翻译为 Daemon Control API 调用（`/reply`、`/steer`、`/actions/*`）。
@@ -20,8 +20,8 @@
 ```mermaid
 flowchart LR
   User["飞书群成员 (含非技术人员)"] <-->|"WebSocket 长连接 (无需公网域名)"| Bridge["apps/feishu-bridge (Go 单二进制)"]
-  Bridge -->|"授权后整理需求、查重并创建 Issue"| GH["GitHub Issues"]
-  Bridge <-->|"SSE 订阅事件 + HTTP 动作 (scan/reply/steer/approve)"| Daemon["apps/daemon (N 台节点)"]
+  Bridge <-->|"HTTP Intake、Control API 与 SSE"| Daemon["apps/daemon (N 台节点)"]
+  Daemon -->|"授权后查重、创建 Issue"| GH["GitHub Issues"]
   GH <-->|"自动发现 / 交付 PR / 自动或人工合并"| Daemon
 ```
 
@@ -73,6 +73,7 @@ apps/feishu-bridge/
   "max_attachment_mb": 20,
   "intake_debounce_ms": 2500,
   "skills_dir": "",
+  "web_console_base_url": "",
   "daemons": [
     {
       "node_id": "daming-ubuntu",
@@ -126,6 +127,8 @@ apps/feishu-bridge/
 
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
 
+可选的 `web_console_base_url` 指向群成员可访问的 Web Console。Console 部署在站点根路径，配置使用绝对 HTTP(S) 源地址，可指定端口并加末尾的 `/`，例如 `https://console.example.com` 或 `http://console.example.com:8080/`。配置拒绝部署路径前缀、用户信息、查询参数和片段。执行卡片用已绑定的任务 ID 构造 `/tasks/:id?tab=logs` 链接，移动端打开日志标签，桌面端沿用三列布局。配置为空或旧快照缺少有效任务 ID 时省略日志按钮。
+
 Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)，分别用于阶段 1 的轻量澄清和阶段 2 的业务草稿整理。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。配置目录不可读，或提供的覆盖资产缺失、不可读或无效时，启动报错。Pi 后端使用 `--no-skills`，以只读方式处理需求素材；Codex 后端把同样的内置协议文本直接嵌入提示，并以私有 HOME/CODEX_HOME 与生成配置启动 CLI，绝不读取操作者自己的 Codex 配置、鉴权或指令档案（详见第 6.6 节）。收到有效授权和草稿后，Bridge 负责校验、查重和渲染，由 Go 执行 GitHub 建单和回读。
 
 ---
@@ -135,7 +138,7 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 | 通知事件 | `quiet`（安静） | **`compact`（精简 · 默认）** | `verbose`（详细） |
 |---|---|---|---|
 | 新 Issue 领单开始（建话题） | 不发 | **发 1 条短消息**（建立话题 + Issue 链接） | 发（建立话题 + Issue 链接） |
-| 开发、独立审查与合并进度 | 不发 | 在原话题更新当前进度卡片，人工处理后恢复执行时发新卡 | 同样更新进度卡片，并按 ≥ 45 秒聚合汇报执行单元与耗时 |
+| 开发、独立审查与合并进度 | 不发 | 在原话题更新当前进度卡片，人工处理后恢复执行时发新卡 | 同样更新进度卡片；无卡片时兼容旧版无时间戳的聚合汇报 |
 | 独立 Review 打回 & 自动热修 | 不发 | 不发（自动修好不打扰） | 发简短摘要 |
 | `needs_input`（需人工追问） | **发** | **发**（@提出人，说人话提问） | **发** |
 | `ready_to_merge`（PR 就绪待批） | **发** | **发**（人话改动摘要 + PR 链接 + 提示可回「批准」或直接提修改意见） | **发** |
@@ -146,7 +149,10 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 - 单条飞书文本严格截断在 **≤ 3500 字符**（超长尾部附 GitHub Issue/PR 链接）；
 - 进度卡片在顶部显示 Worker 编号、最近动作及北京时间。可展开的时间线用 🧑‍✈️ Lead、🛠️ Worker 和 🔍 Review 标记动作，最多保留最近 16 组有效动作，连续重复动作合并为时段与次数。`rg`、`grep`、`ls`、`find` 等文件查找动作显示搜索命令与参数，较长命令会截断。模型提供公开分析摘要或进度说明时，会显示在时间线里。等待人工输入期间，后台 Worker 的动作继续更新在当前进度卡。答复补充问题、人工核对后恢复、待合并时要求返工或批准后，任务重新进入活跃阶段会在原话题发一张新卡。新卡展示仍在运行的 Worker 和恢复后的进度，此前的执行记录保留在上一张卡里；
 - 已绑定任务的人工答复事件可带 `human_reply`。Bridge 校验所属节点、话题绑定和任务版本后，将渠道标签与脱敏、单行化、最多 120 字符的摘要作为纯文本追加到现有进度卡的 outbox 快照。Bridge 在折叠和截断前遮蔽历史元数据中的显式私钥赋值及 PEM 私钥块，发送前也过滤已有执行卡快照的显示字段。排队时卡片显示「等待调度」，恢复执行的新卡沿用同一条记录。缺少可用摘要时沿用「已收到回复，继续执行」。静默路由继续按原规则投递；
-- `verbose` 模式严禁逐条转发 `run.progress` SSE，必须按单任务 ≥ 45 秒聚合合并；
+- 已有活跃执行卡的任务按单任务至少间隔 **45 秒**合并普通 `run.progress` 并原位更新。协调器定时提交突发后的最后一批变化，即使没有后续帧。Lead、Worker 和 Reviewer 的运行耗时取开始时间到最近观察时间，或使用有效的 `elapsed_ms`；最近活跃时间取 Daemon 事件时间并显示为北京时间。仅有活跃证据时保留上一条可读动作。静默、重复或更早的观察不会触发心跳。没有事件时间的帧无法更新最近活跃时间；
+- Bridge 重启后从已持久化的执行快照继续。SSE 重同步跳过 `run.started` 时，现有活跃卡可以用新进度帧的事件序号、时间与执行单元身份补认该回合。遇到已结束、已被新回合取代或早于保留边界的执行记录时，忽略对应的迟到帧。进程中断时，尚未提交到 outbox 的内存合并批次可能丢失，下一条有效观察可继续刷新；
+- 同一任务的两次心跳 PATCH 调度至少间隔 **45 秒**，从已有出站记录的调度时间计算，恢复后换卡也沿用此间隔。冷却期间，未调度的心跳留在 outbox，只有最新快照可继续调度。生命周期和终态更新可以立即发送。已调度的心跳不会重放，明确的飞书限流拒绝也计入冷却；
+- 开始、完成和阶段转换及时更新。任务离开活跃阶段后停止心跳；已有的人机交互和恢复卡保持原投递方式。心跳只更新同一任务和阶段的现有卡片。已有卡片时，`verbose` 的普通进度随卡片合并。飞书的 PATCH 继续采用单次调度和持久化确认记录；结果不明确时保留待核对记录，后续最新快照仍可更新同一条消息；
 - 所有发送走 `outbox` 表按语义幂等键（如 `notify:<issue_key>:<state>:<attention_id>`）去重；
 - 收到 Daemon SSE `resync` 时，拉取 `GET /api/v1/tasks` 快照并比对 `thread_bindings.last_notified_state`，**只对状态发生新跃迁的任务补发通知**，严禁重连时重刷历史旧任务。
 - 每个绑定话题的根消息由 Bot 维护一枚状态表情：执行中为 `StatusInFlight`，等待人工输入（`needs_input` / `ready_to_merge`）为 `OneSecond`（等待），异常核对为 `ERROR`，已合并为 `DONE`，取消则移除 Bot 自有表情；`emoji_type` 取值以[官方表情列表](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)为准。表情期望值仅本地落库，由独立的动态 reaction 投递循环幂等送达，与文本/进度卡的 `outbox` 发送互不阻塞；需求路由确认所用的静态 `OK` 表情不受影响。
@@ -177,6 +183,8 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 ---
 
 ## 6. 飞书多轮需求收集与建单（Intake 详细规格）
+
+新入口以 [Daemon Intake](intake.md) 和 [Control API](../contracts/daemon-api.openapi.yaml) 为准。切换后，旧会话、授权和草稿留在原处。旧话题不能继续建单。已有 Issue 的话题绑定继续承担执行通知。以下 Bridge 本地 Intake 细节用于理解旧版行为和核对历史写入。
 
 ### 6.1 开场回执、持续收集与防抖
 

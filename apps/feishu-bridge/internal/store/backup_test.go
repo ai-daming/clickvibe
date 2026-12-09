@@ -331,3 +331,115 @@ func TestBridgeReadOnlyReadsVersionedDatabaseWithoutMigrating(t *testing.T) {
 		t.Fatalf("read-only read disturbed version: %d (%v)", version, err)
 	}
 }
+
+func seedBridgeV2WithoutIntakeIndexes(t *testing.T, path string) {
+	t.Helper()
+	raw, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(baseSchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 2;
+		INSERT INTO outbox(key, payload, created_at) VALUES
+		('historical-malformed', CAST('{"password":"private"' AS BLOB), 1),
+		('historical-text', CAST('{"reply_to":"om_old","intake_final_anchor":"notice:intake:old:card:m"}' AS BLOB), 2)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireBridgeV2IntakeIndexes(t *testing.T, db *Store, want int) {
+	t.Helper()
+	var version, indexes int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
+		t.Fatalf("user_version = %d (%v), want 2", version, err)
+	}
+	if err := db.db.QueryRow(`SELECT count(*) FROM sqlite_master
+		WHERE type='index' AND name IN ('outbox_intake_card_anchor', 'outbox_intake_final_anchor')`).Scan(&indexes); err != nil || indexes != want {
+		t.Fatalf("Intake outbox indexes = %d (%v), want %d", indexes, err, want)
+	}
+	for key, want := range map[string]string{
+		"historical-malformed": `{"password":"private"`,
+		"historical-text":      `{"reply_to":"om_old","intake_final_anchor":"notice:intake:old:card:m"}`,
+	} {
+		item, err := db.OutboxItem(t.Context(), key)
+		if err != nil || string(item.Payload) != want || item.Status != OutboxPending {
+			t.Fatalf("historical row %s changed: %+v (%v)", key, item, err)
+		}
+	}
+}
+
+func TestBridgeV2IntakeIndexesOnWritableOpenOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.sqlite")
+	seedBridgeV2WithoutIntakeIndexes(t, path)
+
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	requireBridgeV2IntakeIndexes(t, reader, 0)
+	if _, err := os.Stat(path + ".lock"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("readonly open created lock or stat failed: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		writer, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireBridgeV2IntakeIndexes(t, writer, 2)
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err = OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	requireBridgeV2IntakeIndexes(t, reader, 2)
+	if snapshots := bridgeSnapshotPaths(t, path); len(snapshots) != 0 {
+		t.Fatalf("v2 index installation created a migration snapshot: %v", snapshots)
+	}
+}
+
+func TestBridgeV2IntakeIndexFailureRollsBackAndReleasesLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.sqlite")
+	seedBridgeV2WithoutIntakeIndexes(t, path)
+	raw, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// Force the second CREATE INDEX to fail after the first one succeeds.
+	if _, err := raw.Exec("CREATE TABLE outbox_intake_final_anchor (name TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := Open(path)
+	if err == nil {
+		writer.Close()
+		t.Fatal("Open unexpectedly installed indexes with an index name collision")
+	}
+	if want := "install Intake outbox indexes: sqlite failure code=1"; err.Error() != want {
+		t.Fatalf("Open error = %q, want %q", err, want)
+	}
+	requireBridgeV2IntakeIndexes(t, &Store{db: raw}, 0)
+	if _, err := raw.Exec("DROP TABLE outbox_intake_final_anchor"); err != nil {
+		t.Fatal(err)
+	}
+	writer, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	requireBridgeV2IntakeIndexes(t, writer, 2)
+	if snapshots := bridgeSnapshotPaths(t, path); len(snapshots) != 0 {
+		t.Fatalf("v2 index failure or recovery created a migration snapshot: %v", snapshots)
+	}
+}

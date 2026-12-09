@@ -163,6 +163,7 @@ type Config struct {
 	Listen               string      `json:"listen"`
 	ControlToken         string      `json:"-"`
 	Proxy                Proxy       `json:"-"`
+	IntakeAgent          IntakeAgent `json:"-"`
 	LoginProxy           *LoginProxy `json:"-"`
 	MaxConcurrentTasks   int         `json:"max_concurrent_tasks"`
 	MaxConcurrentPiTurns int         `json:"max_concurrent_pi_turns"`
@@ -246,6 +247,7 @@ type rawDoc struct {
 	SkillsDir            string            `json:"skills_dir"`
 	Listen               string            `json:"listen"`
 	Proxy                json.RawMessage   `json:"proxy,omitempty"`
+	IntakeAgent          IntakeAgent       `json:"intake_agent,omitempty"`
 	LoginProxy           *LoginProxy       `json:"login_proxy,omitempty"`
 	MaxConcurrentTasks   *int              `json:"max_concurrent_tasks"`
 	MaxConcurrentPiTurns json.RawMessage   `json:"max_concurrent_pi_turns"`
@@ -409,6 +411,10 @@ func Parse(data []byte) (Config, error) {
 	}
 	cfg.ControlToken = strings.TrimSpace(os.Getenv(ControlTokenEnv))
 	cfg.Proxy, err = parseProxy(raw.Proxy)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.IntakeAgent, err = normalizeIntakeAgent(raw.IntakeAgent)
 	if err != nil {
 		return Config{}, err
 	}

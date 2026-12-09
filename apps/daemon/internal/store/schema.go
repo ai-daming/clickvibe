@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 21
+const schemaVersion = 24
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -869,6 +869,21 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 21:
+			if err := migrateV22(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 22:
+			if err := migrateV23(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 23:
+			if err := migrateV24(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -907,6 +922,67 @@ func migrateV19(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 19")
+	return err
+}
+
+// migrateV22 appends the execution generation counter behind the SaveTask
+// CAS guard. Legacy rows start with a zero generation; databases that
+// already carry the column (rewound mixed-shape lineages) skip the add and
+// keep their counters.
+func migrateV22(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "execution_generation")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 22")
+	return err
+}
+
+// migrateV23 creates the intake_sessions table backing the Feishu intake
+// scheduler. Sessions are keyed by connector and conversation so a given
+// chat can only carry one active intake session.
+func migrateV23(tx *Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS intake_sessions (
+		id TEXT PRIMARY KEY,
+		owner TEXT NOT NULL,
+		connector TEXT NOT NULL,
+		conversation TEXT NOT NULL,
+		repo TEXT NOT NULL,
+		status TEXT NOT NULL,
+		next_at INTEGER NOT NULL,
+		data BLOB NOT NULL,
+		UNIQUE(connector, conversation)
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_due ON intake_sessions(next_at) WHERE next_at > 0"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_repo ON intake_sessions(repo COLLATE NOCASE)"); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 23")
+	return err
+}
+
+// migrateV24 preserves diagnostic IDs on databases that already carry the column.
+func migrateV24(tx *Tx) error {
+	var hasDiagnosticID bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('merge_queue')
+		WHERE name='diagnostic_id')`).Scan(&hasDiagnosticID); err != nil {
+		return err
+	}
+	if !hasDiagnosticID {
+		if _, err := tx.Exec(`ALTER TABLE merge_queue ADD COLUMN diagnostic_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`PRAGMA user_version = 24`)
 	return err
 }
 

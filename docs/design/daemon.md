@@ -14,9 +14,9 @@
 - **省强模型额度的异构动态执行**：强模型（Codex / Gemini 4 Neon）担任 **Lead Agent** 与独立 **Reviewer**；脏活累活通过内置 **`cv-worker`** 动态并行派发给便宜管够的模型（如 `pi` + `glm-5.3-flash`）。
 - **端到端可观测性**：所有 Lead / Worker / Reviewer 形成带 `parent_run_id` 的 **Run Tree**，双层日志同时服务于 **未来看板（人）** 与 **Lead Agent（动态诊断纠偏）**。
 - **按需人工介入（HITL）**。Control API 提供 SSE 和 HTTP，仓库可以独立启用 GitHub 评论反馈。关键歧义、手动合并审批或异常对账时需要人工处理。
+- **多入口需求收集。** 仓库所属 Daemon 托管 [Intake](intake.md)，供飞书和 Web Console 提交需求、澄清范围并确认建单。只读故障恢复使用已持久化的授权。建单成功后交给现有 Issue 发现和执行链路。
 
 ### 非目标（Out of Scope）
-- 不托管需求前期对话（Intake）或私有草稿队列；
 - 不支持优先级插队与「现在开始」；
 - 不内置飞书 SDK（飞书由独立可选的 `apps/feishu-bridge` 通过 SSE + HTTP 接入）。
 
@@ -130,7 +130,7 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
 
-配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
+配置后，Daemon 为 Intake、Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 

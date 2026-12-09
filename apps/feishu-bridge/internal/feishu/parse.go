@@ -59,6 +59,7 @@ func (c *Client) parseEvent(event *larkim.P2MessageReceiveV1) *Message {
 		ChatID:       strings.TrimSpace(ptrStr(msg.ChatId)),
 		ChatType:     chatType,
 		RootID:       strings.TrimSpace(ptrStr(msg.RootId)),
+		ParentID:     strings.TrimSpace(ptrStr(msg.ParentId)),
 		ThreadID:     strings.TrimSpace(ptrStr(msg.ThreadId)),
 		Kind:         strings.TrimSpace(ptrStr(msg.MessageType)),
 	}

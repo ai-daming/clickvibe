@@ -4,6 +4,7 @@
   "max_attachment_mb": 20,
   "intake_debounce_ms": 2500,
   "skills_dir": "",
+  "web_console_base_url": "",
   "daemons": [
     {
       "node_id": "daming-ubuntu",
