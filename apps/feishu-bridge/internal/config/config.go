@@ -457,7 +457,7 @@ func ValidateReminder(r AttentionReminder) error {
 // Validate checks identifiers, references, uniqueness and URL forms.
 func (c Config) Validate() error {
 	if c.WebConsoleBaseURL != "" && webConsoleBase(c.WebConsoleBaseURL) == nil {
-		return errors.New("web_console_base_url must be an absolute HTTP(S) URL without credentials, query, or fragment")
+		return errors.New("web_console_base_url must be an absolute HTTP(S) origin with only an optional trailing slash and no credentials, query, or fragment")
 	}
 	if strings.TrimSpace(c.Database) == "" {
 		return errors.New("database path is required")
@@ -614,8 +614,8 @@ func validateRepo(repo string) error {
 	return nil
 }
 
-// TaskLogsURL returns the configured task detail link. Task IDs are a single
-// identifier segment, so persisted data cannot change the configured route.
+// TaskLogsURL returns a task detail link at the console origin root.
+// A task ID must be a single identifier segment.
 func (c Config) TaskLogsURL(taskID string) string {
 	base := webConsoleBase(c.WebConsoleBaseURL)
 	if base == nil || !identifierRe.MatchString(taskID) {
@@ -635,8 +635,7 @@ func webConsoleBase(raw string) *url.URL {
 	}
 	base, err := url.Parse(raw)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil ||
-		base.RawPath != "" || strings.ContainsAny(base.Path, "\\?#") ||
-		strings.ContainsFunc(base.Path, unicode.IsControl) {
+		base.RawPath != "" || (base.Path != "" && base.Path != "/") {
 		return nil
 	}
 	host := base.Hostname()

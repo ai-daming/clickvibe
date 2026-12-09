@@ -8,8 +8,70 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestExecutionHeartbeatPatchRedactsPathsAfterColons(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+
+	const readablePrefix = "读取配置：[REDACTED] 完成 "
+	const activityLimit = 120
+	wantClipped := readablePrefix + strings.Repeat("续", activityLimit-len([]rune(readablePrefix))) + "…"
+	payload, err := json.Marshal(store.OutboundPayload{
+		ExecutionTaskID: "t1",
+		ReplyTo:         "om_root1",
+		IntakeCard: &store.IntakeCard{
+			Anchor: execCardAnchor, Phase: "reviewing", CardOnly: true, Heartbeat: true,
+			ActiveRuns: []store.ExecutionRun{
+				{Role: "reviewer", RunID: 1, Activity: "读取配置：/home/agent/private-unix-cn/credentials.json 完成 " + strings.Repeat("续", 200) + "尾部截断哨兵"},
+				{Role: "worker", RunID: 2, Activity: `Read:/srv/private-unix-en/build.log, drive:C:\Users\private-drive\vault.log，UNC：\\private-filer\share\plan.ini 已处理`},
+				{Role: "lead", RunID: 3, Activity: "查看 docs/notes/relative.md 及 https://example.test:8443/docs/label:/public"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	heartbeat := execCardAnchor + "/update/30"
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: heartbeat, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	status, receipt, marker := execCardRowState(t, ctx, h, heartbeat)
+	if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage || fx.patches.Load() != 1 ||
+		fx.cardReplies.Load() != 0 || fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+		t.Fatalf("heartbeat %q/%q/%q with PATCHes=%d card replies=%d text replies=%d GETs=%d",
+			status, receipt, marker, fx.patches.Load(), fx.cardReplies.Load(), fx.textReplies.Load(), fx.reads.Load())
+	}
+	card := fx.lastPatchContent()
+	for _, private := range []string{
+		"private-unix-cn", "credentials.json", "private-unix-en", "build.log", "private-drive",
+		"vault.log", "private-filer", "plan.ini", "尾部截断哨兵",
+	} {
+		if strings.Contains(card, private) {
+			t.Errorf("PATCH exposed fixture value %q", private)
+		}
+	}
+	for _, want := range []string{
+		wantClipped,
+		"Read:[REDACTED], drive:[REDACTED]，UNC：[REDACTED] 已处理",
+		"查看 docs/notes/relative.md 及 https://example.test:8443/docs/label:/public",
+	} {
+		if !strings.Contains(card, want) {
+			t.Errorf("PATCH missing %q: %s", want, card)
+		}
+	}
+	if size := feishu.CardWireBytes(card); size > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+		t.Errorf("PATCH exceeds wire budget: %d bytes", size)
+	}
+}
 
 func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
 	for _, tc := range []struct {
@@ -126,7 +188,9 @@ func queueHeartbeatTerminal(t *testing.T, h *harness, key string) {
 func TestExecutionCardLogsLinkUsesConfiguredTaskTarget(t *testing.T) {
 	for _, tc := range []struct{ name, base, task, want string }{
 		{"absent base", "", "t1", ""},
-		{"configured", "https://console.example.test/ui/", "t1", "https://console.example.test/ui/tasks/t1?tab=logs"},
+		{"HTTPS origin", "https://console.example.test:8443/", "t1", "https://console.example.test:8443/tasks/t1?tab=logs"},
+		{"HTTP origin", "http://console.example.test", "t1", "http://console.example.test/tasks/t1?tab=logs"},
+		{"unsupported prefix", "https://console.example.test/ui/", "t1", ""},
 		{"legacy snapshot", "https://console.example.test", "", ""},
 		{"invalid task", "https://console.example.test", "../private", ""},
 	} {
@@ -136,13 +200,10 @@ func TestExecutionCardLogsLinkUsesConfiguredTaskTarget(t *testing.T) {
 			h.app.Config.WebConsoleBaseURL = tc.base
 			ctx := t.Context()
 			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
-			payload, err := json.Marshal(struct {
-				store.OutboundPayload
-				TaskID string `json:"execution_task_id,omitempty"`
-			}{
-				OutboundPayload: store.OutboundPayload{ReplyTo: "om_root1",
-					IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "reviewing"}},
-				TaskID: tc.task,
+			payload, err := json.Marshal(store.OutboundPayload{
+				ExecutionTaskID: tc.task,
+				ReplyTo:         "om_root1",
+				IntakeCard:      &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "reviewing"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -154,6 +215,7 @@ func TestExecutionCardLogsLinkUsesConfiguredTaskTarget(t *testing.T) {
 			h.pollOutbox(t, ctx)
 			card := fx.lastPatchContent()
 			if fx.patches.Load() != 1 || strings.Contains(card, "查看实时日志") != (tc.want != "") ||
+				strings.Contains(card, `"default_url":`) != (tc.want != "") ||
 				(tc.want != "" && !strings.Contains(card, `"default_url":"`+tc.want+`"`)) {
 				t.Fatalf("unexpected card %s, PATCHes %d", card, fx.patches.Load())
 			}

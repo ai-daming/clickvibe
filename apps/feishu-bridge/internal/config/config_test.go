@@ -685,31 +685,49 @@ func TestReminderClockGrammar(t *testing.T) {
 }
 
 func TestWebConsoleTaskLogsURL(t *testing.T) {
+	cfg := loadBase(t)
+	if link := cfg.TaskLogsURL("t1"); link != "" {
+		t.Errorf("absent configuration produced %q", link)
+	}
 	for _, base := range []string{
 		"file://console.example", "https://user:secret@example.test", "https://example.test?token=secret",
 		"https://example.test/#secret", "https://user:secret@bad host", "https://:80", "https://example.test:70000",
-		"https://example..test", "https://[invalid]", "https://example.test/console%2fprivate",
+		"https://example..test", "https://[invalid]",
+		"https://example.test/console", "https://example.test/console/",
+		"https://example.test//tasks", "https://example.test/./console", "https://example.test/..",
+		"https://example.test/console%2fprivate", "https://example.test/%2fconsole",
 		"https://example.test/console\\private",
 	} {
-		cfg := Config{WebConsoleBaseURL: base}
-		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "web_console_base_url") || strings.Contains(err.Error(), "secret") {
+		cfg.WebConsoleBaseURL = base
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "web_console_base_url") ||
+			!strings.Contains(err.Error(), "origin") || strings.Contains(err.Error(), base) ||
+			strings.Contains(err.Error(), "secret") || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 200 {
 			t.Errorf("invalid URL must give a safe configuration error, got %v", err)
 		}
 		if link := cfg.TaskLogsURL("a-b_1"); link != "" {
-			t.Errorf("invalid URL produced %q", link)
+			t.Error("unvalidated base produced a task link")
 		}
 	}
 
-	cfg := Config{WebConsoleBaseURL: "https://example.test:8443/console/"}
-	if link := cfg.TaskLogsURL("a-b_1"); link != "https://example.test:8443/console/tasks/a-b_1?tab=logs" {
-		t.Fatalf("unexpected task link %q", link)
+	for _, tc := range []struct{ base, want string }{
+		{"https://example.test:8443", "https://example.test:8443/tasks/a-b_1?tab=logs"},
+		{"https://example.test:8443/", "https://example.test:8443/tasks/a-b_1?tab=logs"},
+		{"http://console.example.test", "http://console.example.test/tasks/a-b_1?tab=logs"},
+		{"http://console.example.test/", "http://console.example.test/tasks/a-b_1?tab=logs"},
+	} {
+		cfg.WebConsoleBaseURL = tc.base
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("origin root %q must validate on the baseline config, got %v", tc.base, err)
+		}
+		if link := cfg.TaskLogsURL("a-b_1"); link != tc.want {
+			t.Fatalf("base %q: unexpected task link %q, want %q", tc.base, link, tc.want)
+		}
 	}
+
+	cfg.WebConsoleBaseURL = "https://example.test:8443"
 	for _, taskID := range []string{"", "..", "a/b", "a%2fb", "a?token=secret", "//external.test"} {
 		if link := cfg.TaskLogsURL(taskID); link != "" {
 			t.Errorf("unsafe task ID produced %q", link)
 		}
-	}
-	if link := (Config{}).TaskLogsURL("t1"); link != "" {
-		t.Errorf("absent configuration produced %q", link)
 	}
 }

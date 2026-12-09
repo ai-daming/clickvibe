@@ -127,7 +127,7 @@ apps/feishu-bridge/
 
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
 
-可选的 `web_console_base_url` 指向群成员可访问的 Web Console，可带部署路径前缀，例如 `https://console.example.com/clickvibe`。配置需为绝对 HTTP(S) URL，用户信息、查询参数及片段均不允许。执行卡片用已绑定的任务 ID 构造 `/tasks/:id?tab=logs` 链接，移动端打开日志标签，桌面端沿用三列布局。配置为空或旧快照缺少有效任务 ID 时省略日志按钮。
+可选的 `web_console_base_url` 指向群成员可访问的 Web Console。Console 部署在站点根路径，配置使用绝对 HTTP(S) 源地址，可指定端口并加末尾的 `/`，例如 `https://console.example.com` 或 `http://console.example.com:8080/`。配置拒绝部署路径前缀、用户信息、查询参数和片段。执行卡片用已绑定的任务 ID 构造 `/tasks/:id?tab=logs` 链接，移动端打开日志标签，桌面端沿用三列布局。配置为空或旧快照缺少有效任务 ID 时省略日志按钮。
 
 Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)，分别用于阶段 1 的轻量澄清和阶段 2 的业务草稿整理。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。配置目录不可读，或提供的覆盖资产缺失、不可读或无效时，启动报错。Pi 后端使用 `--no-skills`，以只读方式处理需求素材；Codex 后端把同样的内置协议文本直接嵌入提示，并以私有 HOME/CODEX_HOME 与生成配置启动 CLI，绝不读取操作者自己的 Codex 配置、鉴权或指令档案（详见第 6.6 节）。收到有效授权和草稿后，Bridge 负责校验、查重和渲染，由 Go 执行 GitHub 建单和回读。
 

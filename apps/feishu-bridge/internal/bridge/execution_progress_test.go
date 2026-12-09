@@ -745,6 +745,37 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	}
 }
 
+func TestRedactExecutionPathsKeepsColonsReadableAndURLsIntact(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"失败原因:/home/agent/secrets/build.log 已退出", "失败原因:[REDACTED] 已退出"},
+		{"编译失败：/home/agent/secrets/build.log 请检查", "编译失败：[REDACTED] 请检查"},
+		{"error:C:\\Users\\dev\\vault.log", "error:[REDACTED]"},
+		{"driver:C:/Users/private/file.txt done", "driver:[REDACTED] done"},
+		{"错误：C:\\Users\\dev\\vault.log 已处理", "错误：[REDACTED] 已处理"},
+		{"unc:\\\\filer\\share\\plan.ini", "unc:[REDACTED]"},
+		{"run:/srv/private/run.log 后续说明保留", "run:[REDACTED] 后续说明保留"},
+		{"日志：/srv/private/app.log。继续", "日志：[REDACTED]。继续"},
+		{"log:/var/private/app.log, continue", "log:[REDACTED], continue"},
+		// Pre-existing boundaries keep working alongside the new colon ones.
+		{"结果 /home/agent/secrets/old.log 保留", "结果 [REDACTED] 保留"},
+		{"失败 C:\\Windows\\temp 展开", "失败 [REDACTED] 展开"},
+		// Relative paths stay readable even directly behind a colon.
+		{"查看 ./docs/notes.md 与 src/app.ts", "查看 ./docs/notes.md 与 src/app.ts"},
+		{"reason:./relative/keep.md", "reason:./relative/keep.md"},
+		// Normal URLs — including scheme, port and path — stay intact.
+		{"https://example.com:8443/api/v1/items?tab=logs", "https://example.com:8443/api/v1/items?tab=logs"},
+		{"See https://example.com:8443/docs/label:/public", "See https://example.com:8443/docs/label:/public"},
+		{"日志：https://example.com/docs/guide.md", "日志：https://example.com/docs/guide.md"},
+		{"http://example.com/path", "http://example.com/path"},
+		// Clock-style colons never start a path.
+		{"mid:12:30 与 18:02:30 保持", "mid:12:30 与 18:02:30 保持"},
+	} {
+		if got := RedactExecutionPaths(tc.in); got != tc.want {
+			t.Errorf("RedactExecutionPaths(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestExecutionFailureRedactsShortBearer(t *testing.T) {
 	svc, st := newTestService(t)
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
