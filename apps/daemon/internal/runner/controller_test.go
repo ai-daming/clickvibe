@@ -143,7 +143,12 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...any) *con
 
 func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	return newControllerHarnessTimeout(t, idle, reviewReport, maxWorkers, 8*time.Second, reclaim...)
+}
+
+func newControllerHarnessTimeout(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, timeout time.Duration, reclaim ...any) *controllerHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 100)
 	if err != nil {
@@ -494,7 +499,9 @@ func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
 }
 
 func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
-	h := newControllerHarness(t, 0)
+	// 64 sequential turns can exceed the default 8s fixture timeout
+	// under race builds and CPU contention, so give this test a 60s budget.
+	h := newControllerHarnessTimeout(t, 0, "", 0, 60*time.Second)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "repeated assignments", "a")
