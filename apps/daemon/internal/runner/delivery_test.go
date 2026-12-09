@@ -247,6 +247,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			// Each scenario owns its temp root, store, and Git repositories.
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			root := t.TempDir()
