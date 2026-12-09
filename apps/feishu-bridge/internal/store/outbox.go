@@ -2067,50 +2067,46 @@ func executionRoundCreateSegment(firstAnchor, key string) bool {
 // foreign task or another topic's round is not ordering evidence for this
 // conversation. ErrNotFound when no qualifying round exists; iteration
 // errors outrank the negative answer.
-// aliasedOutboxColumns mirrors outboxColumns with the outbox table alias
-// used by joined fence reads; scanOutbox scans positionally.
-const aliasedOutboxColumns = "o.id,o.key,o.bot,o.chat_id,o.thread_id,o.root_message_id,o.issue_key," +
-	"o.message_id,o.payload,o.root,o.first_attempt_at,o.status,o.created_at"
-
 // newerRoundEvidenceQuery walks one conversation's resumed-round span with
 // the same binding-aware effective-recipient filter the delivery pending
 // query applies (PendingOutbox): raw rows with blank bot/chat inherit the
 // thread binding, so routing-equivalent rounds fence and explicitly
 // mismatched recipients do not. The last column is the binding-resolved
 // raw root for the effective-topic comparison.
-const newerRoundEvidenceQuery = "SELECT " + aliasedOutboxColumns +
+var newerRoundEvidenceQuery = "SELECT " + outboxPrefix("o.", outboxColumns) +
 	", CASE WHEN b.bot != '' THEN COALESCE(b.root_message_id,'') ELSE '' END" +
 	newerOutboxInRecipient +
 	" AND o.key >= ? AND o.key < ?" +
 	" ORDER BY o.id DESC"
 
-// executionRoundSuperseding reports whether one same-scope newer round
-// create row carries qualifying superseding evidence (issue #417 review
-// F5): a confirmed Feishu card receipt, or a definitively refused create
-// whose matched durable refusal fallback row (execution-fallback:<row
-// key>, archived snapshot anchored on the same round) took responsibility
-// for the newer state. A sent row without a receipt and without that
-// replacement — a plain progress create resolved into the silent refusal
-// contract — proves nothing about what the topic shows and is not
-// evidence, and neither is a merely pending or parked round.
-func (s *Store) executionRoundSuperseding(ctx context.Context, candidate Outbox) bool {
-	if candidate.Status != OutboxSent {
-		return false
-	}
-	if candidate.MessageID != "" {
-		return true
-	}
+// executionRoundReplacementPayload reads one candidate round's matched
+// durable refusal fallback payload (execution-fallback:<row key>); a
+// missing row reports ErrNotFound like every other store read.
+func (s *Store) executionRoundReplacementPayload(ctx context.Context, key string) ([]byte, error) {
 	var payload []byte
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT payload FROM outbox WHERE key = ?", ExecutionFallbackKeyPrefix+candidate.Key,
+		"SELECT payload FROM outbox WHERE key = ?", key,
 	).Scan(&payload); err != nil {
-		return false
+		return nil, ifMissing(err)
 	}
+	return payload, nil
+}
+
+// executionRoundReplacementTookResponsibility reports whether one durable
+// refusal-fallback payload actually took responsibility for the candidate
+// round's newer state (issue #417 review F5): a pure text fallback with no
+// live card, a nonblank status text, and an archived snapshot anchored on
+// exactly this round. Delivery state never matters — pending or parked
+// replacements keep their genuine recovery responsibility; only durable
+// existence with the expected shape does.
+func executionRoundReplacementTookResponsibility(candidate Outbox, payload []byte) bool {
 	var p OutboundPayload
-	if json.Unmarshal(payload, &p) != nil || p.ArchivedExecutionCard == nil {
+	if json.Unmarshal(payload, &p) != nil || p.IntakeCard != nil ||
+		p.ArchivedExecutionCard == nil || p.ArchivedExecutionCard.Anchor != candidate.Key ||
+		strings.TrimSpace(p.Text) == "" {
 		return false
 	}
-	return p.ArchivedExecutionCard.Anchor == candidate.Key
+	return true
 }
 
 // NewerExecutionRoundEvidence returns the newest same-scope resumed-round
@@ -2133,19 +2129,37 @@ func (s *Store) executionRoundSuperseding(ctx context.Context, candidate Outbox)
 // is not ordering evidence for this conversation. ErrNotFound when no
 // qualifying round exists; iteration errors outrank the negative answer.
 func (s *Store) NewerExecutionRoundEvidence(ctx context.Context, firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string) (Outbox, error) {
-	rows, err := s.db.QueryContext(ctx, newerRoundEvidenceQuery,
+	return newerExecutionRoundEvidence(ctx,
+		func(query string, args ...any) (*sql.Rows, error) {
+			return s.db.QueryContext(ctx, query, args...)
+		},
+		s.executionRoundReplacementPayload,
+		firstAnchor, taskID, afterID, scope, scopeRoot)
+}
+
+// newerExecutionRoundEvidence carries the seams of the evidence walk (the
+// same function-typed style as hasNewerExecutionCardUpdate): the bounded
+// key-range walk and the per-candidate replacement point read are plain
+// function values, so tests can exercise every proof branch — a real
+// missing replacement, a replacement that fails shape checks, and SQLite
+// or context read failures, which must propagate instead of collapsing
+// into "no evidence".
+func newerExecutionRoundEvidence(ctx context.Context,
+	query func(string, ...any) (*sql.Rows, error),
+	replacementPayload func(context.Context, string) ([]byte, error),
+	firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string,
+) (Outbox, error) {
+	rows, err := query(newerRoundEvidenceQuery,
 		afterID, scope.Bot, scope.ChatID, firstAnchor+"/resume/", firstAnchor+"/resume0")
 	if err != nil {
 		return Outbox{}, err
 	}
 	// The single-connection pool forbids nested queries while rows are
-	// open, so the scope-filtered candidates are collected first and the
-	// superseding-evidence point reads run after the walk closes.
-	type roundCandidate struct {
-		row      Outbox
-		bindRoot string
-	}
-	var candidates []roundCandidate
+	// open, so the scope-filtered candidates are collected first; the
+	// deferred close guarantees release on every exit and the explicit
+	// close below hands the connection back before the point reads.
+	defer rows.Close()
+	var candidates []Outbox
 	for rows.Next() {
 		var bindRoot string
 		candidate, err := scanOutboxExtra(rows, &bindRoot)
@@ -2178,7 +2192,7 @@ func (s *Store) NewerExecutionRoundEvidence(ctx context.Context, firstAnchor, ta
 		if scopeRoot != "" && candRoot != "" && scopeRoot != candRoot {
 			continue
 		}
-		candidates = append(candidates, roundCandidate{row: candidate, bindRoot: bindRoot})
+		candidates = append(candidates, candidate)
 	}
 	if err := rows.Err(); err != nil {
 		return Outbox{}, err
@@ -2186,12 +2200,30 @@ func (s *Store) NewerExecutionRoundEvidence(ctx context.Context, firstAnchor, ta
 	rows.Close()
 	// Newest first: the walk order already holds, and ANY qualifying round
 	// in the span counts — a newer still-pending round never masks an older
-	// one's confirmed delivery.
+	// one's confirmed delivery. Qualifying evidence is a confirmed Feishu
+	// card receipt, or a definitively refused create (sent without a
+	// receipt) whose matched durable replacement took responsibility for
+	// the newer state; anything not sent is unproven and proves nothing. A
+	// real missing replacement (ErrNotFound) proves the round shows
+	// nothing; every other read failure propagates — an undecided fence
+	// never collapses into "no evidence".
 	for _, candidate := range candidates {
-		if !s.executionRoundSuperseding(ctx, candidate.row) {
+		switch {
+		case candidate.Status != OutboxSent:
 			continue
+		case candidate.MessageID != "":
+			return candidate, nil
 		}
-		return candidate.row, nil
+		payload, err := replacementPayload(ctx, ExecutionFallbackKeyPrefix+candidate.Key)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return Outbox{}, err
+		}
+		if executionRoundReplacementTookResponsibility(candidate, payload) {
+			return candidate, nil
+		}
 	}
 	return Outbox{}, ErrNotFound
 }

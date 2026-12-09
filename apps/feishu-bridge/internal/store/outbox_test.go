@@ -2,15 +2,17 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 )
 
 const (
@@ -2987,4 +2989,105 @@ func TestExecutionRoundFencePlanIsIndexBound(t *testing.T) {
 		t.Fatalf("round fence plan is not index-bound: %s", joined)
 	}
 	t.Logf("round fence plan: %s", joined)
+}
+
+// TestNewerExecutionRoundEvidenceProofBranches pins the replacement-proof
+// decision of the cross-round fence (issue #417 review F5) through the
+// walk's function seams: a real missing replacement proves nothing, a
+// replacement that fails shape checks proves nothing, and any SQLite or
+// context read failure propagates instead of collapsing into "no
+// evidence" — an undecided fence must never release the guarded stale
+// text as if the topic above were empty.
+func TestNewerExecutionRoundEvidenceProofBranches(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	candidate := seedExecutionRoundCreate(t, db, executionTestAnchor, 30, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, candidate.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+	realQuery := func(query string, args ...any) (*sql.Rows, error) {
+		return db.db.QueryContext(ctx, query, args...)
+	}
+	fallbackPayload := func(text, anchor string, liveCard bool) []byte {
+		t.Helper()
+		p := OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: text}
+		if liveCard {
+			p.IntakeCard = &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued"}
+		} else {
+			p.ArchivedExecutionCard = &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued"}
+		}
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+
+	// A real missing replacement proves the round shows nothing.
+	if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) { return nil, ErrNotFound },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing replacement = %v, want ErrNotFound", err)
+	}
+
+	// A SQLite or context read failure propagates — it is never collapsed
+	// into "no evidence".
+	proofErr := errors.New("sqlite: disk I/O error")
+	if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) { return nil, proofErr },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, proofErr) {
+		t.Fatalf("replacement read failure = %v, want propagated", err)
+	}
+
+	// Walk failures propagate the same way.
+	walkErr := errors.New("sqlite: interrupted")
+	if _, err := newerExecutionRoundEvidence(ctx,
+		func(string, ...any) (*sql.Rows, error) { return nil, walkErr },
+		func(context.Context, string) ([]byte, error) { return nil, ErrNotFound },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, walkErr) {
+		t.Fatalf("walk failure = %v, want propagated", err)
+	}
+
+	// Shape negatives: undecodable payload, a live card, a wrong archived
+	// anchor and a blank status text each prove nothing.
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"undecodable", []byte("{not json")},
+		{"live card", fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, true)},
+		{"foreign anchor", fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", executionTestAnchor+"/resume/other", false)},
+		{"blank text", fallbackPayload("   ", candidate.Key, false)},
+	} {
+		if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+			func(context.Context, string) ([]byte, error) { return tc.payload, nil },
+			executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s replacement fenced: %v", tc.name, err)
+		}
+	}
+
+	// A matched replacement with the expected text-fallback shape qualifies
+	// regardless of its delivery state — pending or parked recovery keeps
+	// its responsibility, and only the durable payload is inspected.
+	delivered, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) {
+			return fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, false), nil
+		},
+		executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || delivered.Key != candidate.Key {
+		t.Fatalf("matched replacement did not fence: %+v %v", delivered, err)
+	}
+
+	// The production wrapper walks the real store with the real lookup and
+	// reaches the same verdict for a genuinely stored replacement.
+	storedPayload := fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, false)
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + candidate.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: storedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != candidate.Key {
+		t.Fatalf("stored replacement did not fence: %+v %v", round, err)
+	}
 }
