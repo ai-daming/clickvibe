@@ -423,7 +423,7 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		// serialized back to the Lead.
 		if err != nil {
 			message := redactToken(err.Error(), token)
-			if req.Op == recordOp {
+			if req.Op == recordOp || req.Op == talkOp || req.Op == teamOp {
 				message = github.SummarizeDiagnostic(message)
 			}
 			resp = Response{Error: message}
@@ -573,6 +573,55 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		defer m.requests.Done()
 		recordID, err := recorder.RecordVerification(ctx, actorID, id, *req.Verification)
 		return Response{VerificationID: recordID}, err
+	case talkOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		recipient := req.WorkerID
+		if recipient != "lead" && !strings.HasPrefix(recipient, "w-") {
+			return Response{}, errors.New("talk recipient must be lead or a w-* worker")
+		}
+		if err := validMessage(req.Prompt); err != nil {
+			return Response{}, err
+		}
+		talker, ok := controller.(interface {
+			Talk(context.Context, string, string, string, string) (runner.TalkReceipt, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker talk IPC: talk is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker talk IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		receipt, err := talker.Talk(ctx, actorID, recipient, id, req.Prompt)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Talk: &receipt}, nil
+	case teamOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		team, ok := controller.(interface {
+			Team(context.Context, string) (runner.TeamSnapshot, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker team IPC: team is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker team IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		snapshot, err := team.Team(ctx, actorID)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Team: &snapshot}, nil
 	case ciDiagnoseOp:
 		return m.ciDiagnose(ctx, taskID, token, req)
 	case replyRecapOp:

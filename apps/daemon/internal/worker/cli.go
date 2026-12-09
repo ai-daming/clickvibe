@@ -37,6 +37,8 @@ const helpText = `Usage: cv-worker <command> [arguments]
 
   spawn --label LABEL --task-file PATH [--files a,b]
   send WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
+  talk RECIPIENT (--message TEXT | --message-file PATH)
+  team
   abort WORKER_ID
   close WORKER_ID
   list
@@ -111,6 +113,18 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if resp.Error != "" {
 		return fmt.Errorf("worker: %s", resp.Error)
+	}
+	switch req.Op {
+	case talkOp:
+		if resp.Talk == nil {
+			return errors.New("worker: daemon returned no talk result")
+		}
+		return json.NewEncoder(stdout).Encode(resp.Talk)
+	case teamOp:
+		if resp.Team == nil {
+			return errors.New("worker: daemon returned no team result")
+		}
+		return json.NewEncoder(stdout).Encode(resp.Team)
 	}
 	if req.Op == ciDiagnoseOp {
 		if resp.CIDiagnostics == "" {
@@ -312,6 +326,44 @@ func cliRequest(op string, args []string) (Request, error) {
 		if *messageFile != "" {
 			req.Prompt, err = readTaskFile(*messageFile)
 			return req, err
+		}
+	case talkOp:
+		message := flags.String("message", "", "chat message to the recipient")
+		messageFile := flags.String("message-file", "", "file containing the chat message")
+		if err := flags.Parse(flagsFirst(args)); err != nil {
+			return req, err
+		}
+		var messages int
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "message" || f.Name == "message-file" {
+				messages++
+			}
+		})
+		if messages != 1 || (strings.TrimSpace(*message) == "" && *messageFile == "") {
+			return req, errors.New("worker: supply exactly one of --message and --message-file")
+		}
+		positional := flags.Args()
+		recipient := ""
+		var err error
+		if len(positional) == 1 && positional[0] == "lead" {
+			// The task Lead is a direct chat recipient; worker-to-worker
+			// chats use their w-* IDs.
+			recipient = positional[0]
+		} else if recipient, err = cliWorkerID(positional); err != nil {
+			return req, err
+		}
+		req.WorkerID, req.Prompt = recipient, *message
+		if *messageFile != "" {
+			content, err := readTaskFile(*messageFile)
+			req.Prompt = content
+			return req, err
+		}
+	case teamOp:
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 {
+			return req, errors.New("worker: team does not accept arguments")
 		}
 	case "logs":
 		flags.IntVar(&req.Tail, "tail", defaultTail, "recent log entries")

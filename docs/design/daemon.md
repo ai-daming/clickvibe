@@ -257,17 +257,19 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
-| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker` 委派给 Worker。Lead 可自由使用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
+| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要；可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通或答复。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行
 
 [Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
 
+团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；`cv-worker team` 可按需读取实时名册 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 每项含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`，并随 Worker 加入、结束或关闭更新。`cv-worker send` 只承载正式派单或纠偏；`cv-worker talk` 允许 Worker 使用 `lead` 或同任务 Worker ID、Lead 使用 Worker ID 进行任意话题的自由沟通（含问候和简短答复），回复可选。`talk` 可唤醒空闲 Lead；运行中 Worker 在当前 turn 内收到，空闲 Worker 保留到下一次执行。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
+
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
-- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
@@ -481,7 +483,7 @@ Reviewer 的 CI handoff 已提交、但本地清理尚未完成时，Store 暂�
 1. **执行内核切换（`Lead Agent + cv-worker`）**：
    - 将 `roles.orchestrator` 收敛为 `roles.lead`，移除/替换静态 Wave JSON 编排路径；
    - 在 `cmd/clickvibe-daemon` 接通 `cv-worker` 的任务级端点。命令和运行中 Worker 的并发规则见 [Actor 编排规格](./actor-orchestration.md)；
-   - Lead 提示词明确「省强模型原则」：除极小改动外优先用 `cv-worker` 派给便宜 Worker 并行干活，逆风时按需查 `cv-worker logs` 纠偏。
+   - Lead 提示词明确「省强模型原则」：所有源码/测试修复（含极小冲突）都通过 `cv-worker` 委派给便宜 Worker，Lead 只做协调、决策、集成与验证；Lead 可自由用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker，逆风时按需查 `cv-worker logs` 纠偏。
 2. **双层日志与 Run Tree 可观测性**：
    - `task_runs` 增加 `parent_run_id`、`label`、`prompt_path`、`target_files_json`、`changed_files_json`、`log_path`；
    - Lead / Worker / Reviewer 过程流落盘为规范 NDJSON 文件，并实时发布 `run.started` / `run.progress` / `run.finished` / `run.resumed` SSE 事件；
