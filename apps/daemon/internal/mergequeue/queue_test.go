@@ -754,6 +754,13 @@ func TestMergeQueueProxyGatewayTimeoutPreservesDelivery(t *testing.T) {
 	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl, gatewayTimeout: true})
 }
 
+// checkGenericCurlTimeoutText is the bare timeout text that genuine curl
+// emits identically for a bypassed direct stall, a hung proxy CONNECT, and a
+// proxy endpoint connect timeout (verified with the local curl). The
+// route-blind repair pair below pins that this text alone never pauses the
+// queue; only route-attributed diagnostics do.
+const checkGenericCurlTimeoutText = "curl: (28) Connection timed out after "
+
 // TestMergeQueueDirectOriginTimeoutRoutesToRepair matches the reviewer's
 // route-control fixture with the local curl: the configured proxy endpoint
 // is a distinct loopback listener that receives nothing, while a stall
@@ -815,7 +822,7 @@ func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err = q.Submit(t.Context(), reviewed)
 	if !errors.Is(err, ErrNeedsRepair) ||
-		!strings.Contains(err.Error(), "curl: (28) Connection timed out after ") ||
+		!strings.Contains(err.Error(), checkGenericCurlTimeoutText) ||
 		!strings.Contains(err.Error(), "exited with status 28") ||
 		strings.Contains(err.Error(), proxyFixtureUser) || strings.Contains(err.Error(), proxyFixturePassword) ||
 		strings.ContainsAny(err.Error(), "\r\n") {
@@ -1001,7 +1008,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		expectedExit = "exit status 7"
 	} else if opts.curl != "" {
 		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
-		expectedCause = "curl: (28) Connection timed out after "
+		expectedCause = checkGenericCurlTimeoutText
 		expectedExit = "status 28"
 	}
 	if opts.refuseConnection {
