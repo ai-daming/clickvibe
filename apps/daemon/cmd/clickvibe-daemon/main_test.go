@@ -469,6 +469,27 @@ func blockFixturePortWithForeignListener(t *testing.T, fixture smokeConfig) {
 	t.Cleanup(func() { _ = server.Close() })
 }
 
+// TestSmokeListenerConflictClassification pins the retry boundary: the
+// daemon's bounded listener-conflict cause is the only recoverable startup
+// failure, so every unrelated startup exit (config, store, deadline) is
+// surfaced immediately with its own bounded cause instead of being retried.
+func TestSmokeListenerConflictClassification(t *testing.T) {
+	bind := "clickvibe-daemon: control API TCP listener: listen tcp 127.0.0.1:41000: bind: address already in use"
+	if !smokeListenerConflict(bind) {
+		t.Fatalf("lost probe-port bind race must stay recoverable: %q", bind)
+	}
+	for _, cause := range []string{
+		"config: node_id is required",
+		"sqlite did not enter WAL mode: delete",
+		"child did not become ready: context deadline exceeded",
+		"clickvibe-daemon: control API TCP listener: listen tcp 127.0.0.1:1: permission denied",
+	} {
+		if smokeListenerConflict(cause) {
+			t.Fatalf("unrelated startup failure must not be retried: %q", cause)
+		}
+	}
+}
+
 func TestDaemonRestartIgnoresForeignListenerOnProbePort(t *testing.T) {
 	fixture := newSmokeConfig(t)
 	blockFixturePortWithForeignListener(t, fixture)
