@@ -34,7 +34,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: apps/daemon/go.mod
-          cache-dependency-path: apps/daemon/go.sum
+          cache-dependency-path: |
+            apps/daemon/go.sum
+            .github/scripts/daemon-test-shards.py
       - name: Vet, test in 12 parallel lanes, and build
         run: |
           go vet ./... &
@@ -42,12 +44,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/clickvibe-daemon" ./cmd/clickvibe-daemon &
           build_pid=$!
           status=0
-          export CLICKVIBE_TEST_DAEMON="$RUNNER_TEMP/clickvibe-daemon-fixture"
-          if time go build -o "$CLICKVIBE_TEST_DAEMON" ./cmd/clickvibe-daemon; then
-            python3 ../../.github/scripts/daemon-test-shards.py || status=1
-          else
-            status=1
-          fi
+          python3 ../../.github/scripts/daemon-test-shards.py \
+            --fixture "$RUNNER_TEMP/clickvibe-daemon-fixture" || status=1
           wait "$vet_pid" || status=1
           wait "$build_pid" || status=1
           exit "$status"

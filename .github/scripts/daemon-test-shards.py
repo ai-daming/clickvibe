@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the daemon's full Go suite in isolated shards on one Linux runner."""
+"""Run the daemon's full Go suite in separate test processes on one Linux runner."""
 
 import argparse
 from collections import Counter
@@ -12,7 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import threading
 from time import monotonic
 
 # The longest packages benefit from spreading their top-level tests across
@@ -71,25 +70,19 @@ def discover_shards(module, binaries, workers):
     return [shard for group in split + whole for shard in group]
 
 
-def run_shards(shards, repository, scratch, workers):
-    lane = threading.local()
-
+def run_shards(shards, test2json, workers):
     def run(shard):
-        if not hasattr(lane, "checkout"):
-            lane.checkout = Path(tempfile.mkdtemp(dir=scratch)) / "repo"
-            subprocess.run(["cp", "-a", repository, lane.checkout], check=True)
-
         pattern = "^(" + "|".join(map(re.escape, shard.tests)) + ")$"
         if not shard.tests:
             pattern = "^$"
         command = [
-            "go", "tool", "test2json", "-p", shard.package, shard.binary,
+            test2json, "-p", shard.package, shard.binary,
             "-test.v=test2json", "-test.count=1", "-test.timeout=10m",
             "-test.paniconexit0", "-test.run", pattern,
         ]
         result = subprocess.run(
-            command, cwd=lane.checkout / shard.directory.relative_to(repository),
-            env={**os.environ, "GOMAXPROCS": "2"},
+            command, cwd=shard.directory,
+            env={**os.environ, "GOMAXPROCS": "1"},
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
 
@@ -124,6 +117,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--results", type=Path)
+    parser.add_argument("--fixture", type=Path)
     args = parser.parse_args()
     repository = Path(__file__).resolve().parents[2]
     module = repository / "apps" / "daemon"
@@ -132,14 +126,29 @@ def main():
         scratch = Path(temp)
         binaries = scratch / "bin"
         binaries.mkdir()
+        test2json = scratch / "test2json"
         compile_started = monotonic()
-        # The workflow runs the full go vet job alongside this build.
-        subprocess.run(["go", "test", "-vet=off", "-c", "-o", f"{binaries}/", "./..."],
-                       cwd=module, check=True)
-        shards = discover_shards(module, binaries, args.workers)
-        print(f"Compiled test binaries and listed tests in {monotonic() - compile_started:.2f}s", flush=True)
+        with ThreadPoolExecutor(max_workers=2) as preparation:
+            tool = preparation.submit(
+                subprocess.run, ["go", "build", "-o", test2json, "cmd/test2json"],
+                cwd=module, check=True,
+            )
+            if args.fixture:
+                fixture = preparation.submit(
+                    subprocess.run, ["go", "build", "-o", args.fixture, "./cmd/clickvibe-daemon"],
+                    cwd=module, check=True,
+                )
+            # The workflow runs the full go vet job alongside this build.
+            subprocess.run(["go", "test", "-vet=off", "-c", "-o", f"{binaries}/", "./..."],
+                           cwd=module, check=True)
+            shards = discover_shards(module, binaries, args.workers)
+            tool.result()
+            if args.fixture:
+                fixture.result()
+                os.environ["CLICKVIBE_TEST_DAEMON"] = str(args.fixture.resolve())
+        print(f"Built test binaries and fixtures in {monotonic() - compile_started:.2f}s", flush=True)
         test_started = monotonic()
-        outcomes = run_shards(shards, repository, scratch, args.workers)
+        outcomes = run_shards(shards, test2json, args.workers)
         print(f"Ran test shards in {monotonic() - test_started:.2f}s", flush=True)
 
     if args.results:
