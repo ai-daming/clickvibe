@@ -17,17 +17,39 @@ export function readBranchName(value: unknown): string | undefined {
   return value
 }
 
+/**
+ * Deterministic local check from existing fields only, mirroring the
+ * daemon's execution-time target validation (runner.validateTargetBranch):
+ * a declaration naming the task's own source branch — the bound head or the
+ * 'clickvibe/issue-<n>' name the daemon derives before the head is even
+ * persisted — can never be a valid target, so the queued task is rejected
+ * before it runs. The display parse applies the same rule so a queued task
+ * with no bound target yet does not badge a declaration the daemon will
+ * refuse. Bound targets stay authoritative and are never re-checked here.
+ */
+function isSelfTargetBranch(declared: string, branch: string | undefined, issueNumber: unknown): boolean {
+  if (declared === branch) return true
+  if (typeof issueNumber !== 'number' || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) return false
+  return declared === `clickvibe/issue-${issueNumber}`
+}
+
 export function readTaskBranches(task: {
   branch?: unknown
+  issue_number?: unknown
   base_branch?: unknown
   effective_base_branch?: unknown
   default_base_branch?: unknown
   base_branch_error?: unknown
 }) {
   const diagnostic = typeof task.base_branch_error === 'string' ? task.base_branch_error : undefined
+  const branch = readBranchName(task.branch)
+  const declared = readBranchName(task.base_branch)
+  // A locally self-targeting declaration renders as no valid declaration
+  // (like a daemon diagnostic) — never as an explicit target badge.
+  const rejected = declared !== undefined && !diagnostic && isSelfTargetBranch(declared, branch, task.issue_number)
   return {
-    branch: readBranchName(task.branch),
-    base_branch: diagnostic || task.base_branch === '' ? '' : readBranchName(task.base_branch),
+    branch,
+    base_branch: diagnostic || task.base_branch === '' || rejected ? '' : declared,
     effective_base_branch: readBranchName(task.effective_base_branch),
     default_base_branch: readBranchName(task.default_base_branch),
     base_branch_error: diagnostic,
@@ -38,21 +60,31 @@ export function readTaskBranches(task: {
  * The daemon persists the protected approval target as the redacted summary
  * of a validated base branch: a plain short ref ('release/v2'), a
  * credential-redacted marker ('release/[REDACTED]'), or the summarizer's
- * truncation output — the first 240 runes with '...' appended. A full marker
- * must read as a short ref once whole redaction spans are replaced. A
- * truncation prefix need only complete to a short ref with one filler
- * character: the cutoff can land right after a '/' (the ellipsis rides a
- * slash) or inside the redaction placeholder, leaving a partial span.
- * Anything else — glob rules like 'release/*', malformed full markers —
- * never comes from that producer and must not render as a branch marker.
+ * truncation output — exactly the first 240 Unicode code points with '...'
+ * appended (the cut happens after redaction, so each '[REDACTED]' placeholder
+ * counts in full toward the 240). A full marker must read as a short ref once
+ * whole redaction spans are replaced. A truncation prefix must carry exactly
+ * the producer's 240 code points — measured on the original marker, before
+ * replacing redactions — and need only complete to a short ref with one
+ * filler character: the cutoff can land right after a '/' (the ellipsis rides
+ * a slash) or inside the redaction placeholder, leaving a partial span.
+ * Anything else — implausibly short ellipses like 'release/v2...', overlong
+ * cuts, glob rules like 'release/*', malformed full markers — never comes
+ * from that producer and must not render as a branch marker.
  */
 const PARTIAL_REDACTION_SPANS = ['[REDACTED', '[REDACTE', '[REDACT', '[REDAC', '[REDA', '[RED', '[RE', '[R', '[']
+
+/** The summarizer truncates to this many code points before appending '...'. */
+const PRODUCER_TRUNCATION_CODE_POINTS = 240
 
 export function readBranchMarker(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const redacted = value.replaceAll('[REDACTED]', 'redacted')
   if (readBranchName(redacted) !== undefined) return value
-  if (!redacted.endsWith('...')) return undefined
+  if (!value.endsWith('...')) return undefined
+  // Only a producer-sized cut is a truncation: count code points on the
+  // original marker ('[REDACTED]' is longer than its replacement here).
+  if ([...value.slice(0, -3)].length !== PRODUCER_TRUNCATION_CODE_POINTS) return undefined
   let prefix = redacted.slice(0, -3)
   const fragment = PARTIAL_REDACTION_SPANS.find((span) => prefix.endsWith(span))
   if (fragment !== undefined) prefix = prefix.slice(0, -fragment.length)

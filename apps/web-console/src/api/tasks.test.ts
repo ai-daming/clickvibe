@@ -6,6 +6,7 @@ import {
   isCursorString,
   maxCursor,
   parseTaskDetail,
+  parseTaskRecord,
   parseTasksSnapshot,
   taskDetailPath,
 } from './tasks'
@@ -90,6 +91,35 @@ describe('parseTasksSnapshot', () => {
       '',
     ])
     expect(snapshot.tasks.every((task) => task.id === TASK.id && task.state === TASK.state)).toBe(true)
+  })
+
+  it('blanks a self-targeting declaration and keeps a different-task declaration (F6)', () => {
+    // Queued rows have no bound branch yet: the deterministic
+    // clickvibe/issue-<n> name must still defeat the declaration, and the
+    // projected default stays readable for the plain display.
+    const queued = {
+      ...TASK,
+      state: 'queued',
+      branch: '',
+      base_branch: 'clickvibe/issue-269',
+      default_base_branch: 'release/v2',
+      effective_base_branch: undefined,
+    }
+    const tasks = [
+      { ...TASK, branch: 'work/269', base_branch: 'work/269' },
+      queued,
+      { ...TASK, branch: 'work/269', base_branch: 'clickvibe/issue-271' },
+      { ...TASK, branch: 'work/269', base_branch: 'release/requested' },
+    ].map((task) => parseTaskRecord(task))
+    expect(tasks.map((task) => task?.base_branch)).toEqual(['', '', 'clickvibe/issue-271', 'release/requested'])
+    expect(parseTaskRecord(queued)).toMatchObject({
+      branch: '',
+      base_branch: '',
+      default_base_branch: 'release/v2',
+      effective_base_branch: undefined,
+    })
+    const snapshot = parseTasksSnapshot({ tasks: [queued], stream_cursor: '12' })
+    expect(snapshot.tasks[0]).toMatchObject({ base_branch: '', default_base_branch: 'release/v2' })
   })
 
   it('carries a valid snapshot default and degrades safely on invalid or empty projections', () => {
@@ -276,6 +306,51 @@ describe('flattened task detail (attention recovery source)', () => {
       okFetch({ ...TASK, default_base_branch: 'release/v2', attention: { ...ATTENTION } }),
     )
     expect(detail.task.default_base_branch).toBe('release/v2')
+  })
+
+  it('blanks a self-targeting declaration on the flattened detail GET (F6)', () => {
+    const detail = parseTaskDetail({
+      ...TASK,
+      branch: 'clickvibe/issue-269',
+      base_branch: 'clickvibe/issue-269',
+      default_base_branch: 'release/v2',
+      attention: null,
+    })
+    expect(detail.task).toMatchObject({
+      branch: 'clickvibe/issue-269',
+      base_branch: '',
+      default_base_branch: 'release/v2',
+    })
+  })
+
+  it('keeps genuine producer truncation markers and drops implausibly short ones (F7)', async () => {
+    const truncation = 'a'.repeat(229) + '/[REDACTED]...'
+    for (const [protected_branch, kept] of [
+      [truncation, truncation],
+      ['release/[REDACTED]', 'release/[REDACTED]'],
+      ['release/v2...', undefined],
+      ['release/*', undefined],
+    ] as const) {
+      const detail = await fetchTaskDetail(
+        TASK.id,
+        okFetch({
+          ...TASK,
+          state: 'ready_to_merge',
+          reviewed_sha: 'reviewed-commit',
+          attention: {
+            ...ATTENTION,
+            kind: 'ready_to_merge',
+            prompt_text: 'Persisted approval reason',
+            external_refs: { protected_branch, pause_cause_v2: 'kept' },
+          },
+        }),
+      )
+      expect(detail.attention?.external_refs).toEqual({
+        pause_cause_v2: 'kept',
+        ...(kept && { protected_branch: kept }),
+      })
+      expect(detail.attention?.prompt_text).toBe('Persisted approval reason')
+    }
   })
 
   it('treats an explicit null attention as none and rejects malformed payloads', () => {

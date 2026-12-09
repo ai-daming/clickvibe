@@ -150,6 +150,45 @@ describe('fetchTaskDetail', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('blanks self-targeting declarations while preserving approval eligibility (F6)', async () => {
+    const approvalBody = (branches: Record<string, unknown>) => ({
+      ...DETAIL,
+      ...branches,
+      state: 'ready_to_merge',
+      reviewed_sha: 'reviewed-commit',
+      default_base_branch: 'release/v2',
+      attention: {
+        ...DETAIL.attention,
+        kind: 'ready_to_merge',
+        prompt_text: 'Persisted approval reason',
+        external_refs: { protected_branch: 'release/v2' },
+      },
+    })
+    for (const branches of [
+      { branch: 'clickvibe/issue-270', base_branch: 'clickvibe/issue-270' },
+      { branch: 'work/270', base_branch: 'work/270' },
+    ]) {
+      const { fetchImpl } = fetchOnce(jsonResponse(200, approvalBody(branches)))
+      const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+      // The false declaration renders as none; the plain default survives.
+      expect(detail.base_branch).toBe('')
+      expect(detail.branch).toBe(branches.branch)
+      expect(detail.default_base_branch).toBe('release/v2')
+      // Merge eligibility never depends on the blanked declaration.
+      expect(planTaskActions(toControlSnapshot(detail)).map(({ id, enabled }) => [id, enabled])).toEqual([
+        ['reply', true],
+        ['approve_merge', true],
+        ['cancel', true],
+      ])
+    }
+    // A different task's branch stays a valid explicit declaration.
+    const { fetchImpl } = fetchOnce(
+      jsonResponse(200, approvalBody({ branch: 'work/270', base_branch: 'clickvibe/issue-271' })),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+    expect(detail.base_branch).toBe('clickvibe/issue-271')
+  })
+
   it('carries the snapshot default and keeps glob evidence out of the parsed refs', async () => {
     const { fetchImpl } = fetchOnce(
       jsonResponse(200, {

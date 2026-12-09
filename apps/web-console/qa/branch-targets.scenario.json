@@ -6,10 +6,11 @@
   },
   "steps": [
     { "action": "click", "selector": "#verify" },
-    { "action": "expect_text", "selector": "#cockpit", "text": "PASS explicit default badge and plain ordinary, projected and malformed bound targets" },
+    { "action": "expect_text", "selector": "#cockpit", "text": "PASS explicit default badge and plain ordinary, projected, malformed and self-targeted rows" },
     { "action": "expect_text", "selector": "#approval", "text": "PASS styled explicit default in header, saved approval evidence and target-specific action" },
     { "action": "expect_text", "selector": "#malformed", "text": "PASS malformed metadata stays plain and preserves the reviewed approval without warnings" },
-    { "action": "expect_text", "selector": "#stream", "text": "PASS stream default projections with revision-bound cache behavior" },
+    { "action": "expect_text", "selector": "#stream", "text": "PASS stream default and self-target projections with revision-bound cache behavior" },
+    { "action": "expect_text", "selector": "#self-detail", "text": "PASS self-target declaration stays plain on the detail view" },
     { "action": "expect_text", "selector": "#settings", "text": "PASS default and read-only rules with no extra reads or writes" }
   ]
 }

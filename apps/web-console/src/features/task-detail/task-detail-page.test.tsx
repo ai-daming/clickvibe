@@ -947,6 +947,55 @@ describe('TaskDetailPage branch target display (F4/F5)', () => {
     expect(equal).toContain('Approve merge into integration')
   })
 
+  it('omits the false explicit badge and warning for a self-targeting declaration (F6)', () => {
+    const html = textOf(
+      renderWithDetail({
+        // Production parses through fetchTaskDetail → readTaskBranches, so
+        // seed the parsed projection of a declared self-target: the queued
+        // task names its own (derived) head as the target.
+        ...readTaskBranches({
+          branch: DETAIL.branch,
+          issue_number: DETAIL.issue_number,
+          base_branch: DETAIL.branch,
+          default_base_branch: 'release/v2',
+        }),
+        state: 'ready_to_merge',
+        attention: { ...approval, external_refs: { protected_branch: 'release/v2' } },
+      }),
+    )
+    // The projected default renders plain; the declaration is gone.
+    expect(html).toContain('clickvibe/issue-270 → release/v2')
+    expect(html).not.toMatch(/Explicit target|rounded-full[^>]*>release\/v2</)
+    // Protection evidence still names the target; the false explicit warning
+    // is omitted while the approval stays offered for the default.
+    expect(html).toContain('Protected branch approval required for release/v2')
+    expect(html).toContain('Approve merge into release/v2')
+    expectEnabledApproval(html)
+  })
+
+  it('renders genuine producer truncation markers and drops implausibly short ones (F7)', () => {
+    const truncation = 'a'.repeat(229) + '/[REDACTED]...'
+    const kept = textOf(
+      renderWithDetail({
+        base_branch: '',
+        state: 'ready_to_merge',
+        attention: { ...approval, external_refs: readAttentionRefs({ protected_branch: truncation }) },
+      }),
+    )
+    expect(kept).toContain(`Protected branch approval required for ${truncation}`)
+    expectEnabledApproval(kept)
+    const short = textOf(
+      renderWithDetail({
+        base_branch: '',
+        state: 'ready_to_merge',
+        attention: { ...approval, external_refs: readAttentionRefs({ protected_branch: 'release/v2...' }) },
+      }),
+    )
+    expect(short).not.toMatch(/Protected branch|release\/v2\.\.\./)
+    // The approval itself stays eligible without the false marker.
+    expectEnabledApproval(short)
+  })
+
   it('degrades safely on invalid or empty projections', () => {
     for (const default_base_branch of ['release/*', '']) {
       const html = textOf(

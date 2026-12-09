@@ -221,8 +221,54 @@ function branchTargetTasks() {
         base_branch: '',
         default_base_branch: 'release/v2',
       },
+      {
+        // F6: the declaration names this queued task's own derived head
+        // (clickvibe/issue-275) — locally invalid, never an explicit badge.
+        ...FULL_TASKS[1],
+        id: 'qa-self',
+        issue_number: 275,
+        issue_key: 'ai-daming/clickvibe#275',
+        branch: 'work/275',
+        title: 'Issue-number self-target task',
+        base_branch: 'clickvibe/issue-275',
+        default_base_branch: 'release/v2',
+      },
+      {
+        // F6: the declaration names the bound source branch itself.
+        ...FULL_TASKS[1],
+        id: 'qa-issued',
+        issue_number: 276,
+        issue_key: 'ai-daming/clickvibe#276',
+        branch: 'fixture/qa-issued',
+        title: 'Head-name self-target task',
+        base_branch: 'fixture/qa-issued',
+        default_base_branch: 'release/v2',
+      },
     ],
     stream_cursor: '0',
+  }
+}
+
+/** Ready-to-merge detail whose declaration self-targets its own head (F6). */
+function selfTargetDetail() {
+  const detail = mergeTaskDetail()
+  return {
+    ...detail,
+    id: 'qa-self',
+    issue_number: 275,
+    issue_key: 'ai-daming/clickvibe#275',
+    title: 'Issue-number self-target task',
+    branch: 'work/275',
+    base_branch: 'clickvibe/issue-275',
+    effective_base_branch: undefined,
+    default_base_branch: 'release/v2',
+    attention: {
+      ...detail.attention,
+      task_id: 'qa-self',
+      prompt_text: 'Persisted approval prompt for the projected default.',
+      external_refs: { protected_branch: 'release/v2' },
+      protected_paths: { paths: ['infra/deploy.yml'], total: 1 },
+    },
   }
 }
 
@@ -331,6 +377,7 @@ function emitSse(kind, taskId, runId, query = new URLSearchParams()) {
       if (base === undefined) return { error: { code: 'unknown_task', message: 'no branch-targets row: ' + taskId } }
       const revision = Number(query.get('revision') ?? '0')
       const frame = { ...base, revision, default_base_branch: query.get('default') ?? '' }
+      if (query.has('base')) frame.base_branch = query.get('base')
       for (const client of [...sseClients]) writeSseFrame(client, 'task.updated', frame)
       return {
         emitted: kind,
@@ -436,7 +483,8 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
     else if (mode === 'branch-targets' && (taskId === MERGE_TASK_ID || taskId === PROTECTED_TASK_ID)) {
       sendJSON(res, 200, branchTargetDetail(taskId === PROTECTED_TASK_ID))
-    } else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
+    } else if (mode === 'branch-targets' && taskId === 'qa-self') sendJSON(res, 200, selfTargetDetail())
+    else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
     else if (taskId === EXTERNAL_MERGE_TASK_ID) sendJSON(res, 200, externalMergeTaskDetail())
     else if (taskId === PROTECTED_TASK_ID) {
       const paths = protectedPathsByRevision[protectedRevision]
@@ -456,7 +504,11 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskActors())
-    else if (taskId === PROTECTED_TASK_ID || taskId === EXTERNAL_MERGE_TASK_ID)
+    else if (
+      taskId === PROTECTED_TASK_ID ||
+      taskId === EXTERNAL_MERGE_TASK_ID ||
+      (mode === 'branch-targets' && taskId === 'qa-self')
+    )
       sendJSON(res, 200, { ...mergeTaskActors(), task_id: taskId })
     else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskActors())

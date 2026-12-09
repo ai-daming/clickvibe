@@ -205,13 +205,51 @@ describe('snapshot commit and live updates', () => {
       event('6', 'attention.changed', frame(1, { protected_branch: 'release/*', pause_cause_v2: 'kept' })),
     )
     expect(getTaskAttention('t-abc')?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+    // A genuine producer truncation keeps exactly 240 code points before the
+    // suffix; implausibly short ellipses like 'release/v2...' are dropped.
+    const truncation = 'a'.repeat(229) + '/[REDACTED]...'
     ingestStreamEvent(
-      event('7', 'attention.changed', frame(2, { protected_branch: 'release/[REDACTED]...', pause_cause_v2: 'kept' })),
+      event('7', 'attention.changed', frame(2, { protected_branch: truncation, pause_cause_v2: 'kept' })),
     )
     expect(getTaskAttention('t-abc')?.external_refs).toEqual({
-      protected_branch: 'release/[REDACTED]...',
+      protected_branch: truncation,
       pause_cause_v2: 'kept',
     })
+    ingestStreamEvent(
+      event('8', 'attention.changed', frame(3, { protected_branch: 'release/[REDACTED]...', pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+  })
+
+  it('blanks a self-targeting declaration folded from the stream and keeps other declarations (F6)', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued' })], streamCursor: '5' })
+    // A queued task declaring its own deterministic future head is locally
+    // invalid: the row folds without the declaration and keeps the default.
+    ingestStreamEvent(
+      event('6', 'task.updated', {
+        ...task({ revision: 6, branch: '' }),
+        base_branch: 'clickvibe/issue-269',
+        default_base_branch: 'release/v2',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, base_branch: '', default_base_branch: 'release/v2' })
+    // A declaration naming the bound head is equally self-targeted.
+    ingestStreamEvent(
+      event('7', 'task.updated', {
+        ...task({ revision: 7, branch: 'fixture/qa-build' }),
+        base_branch: 'fixture/qa-build',
+        default_base_branch: 'release/v2',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7, branch: 'fixture/qa-build', base_branch: '' })
+    // Different-task and ordinary declarations fold unchanged.
+    ingestStreamEvent(
+      event('8', 'task.updated', {
+        ...task({ revision: 8, branch: 'fixture/qa-build' }),
+        base_branch: 'clickvibe/issue-271',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8, base_branch: 'clickvibe/issue-271' })
   })
 
   it('commits a snapshot (null tasks normalized) and applies newer task events live', () => {

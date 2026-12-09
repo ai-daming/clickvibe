@@ -57,7 +57,10 @@ document.getElementById('verify').addEventListener('click', async (event) => {
       fillAuthInput(frame, 'auth-username', FIXTURE_USERNAME)
       fillAuthInput(frame, 'auth-password', FIXTURE_PASSWORD)
       get('sign-in').click()
-      await waitFor(() => row(MERGE_TASK_ID) && row(PROTECTED_TASK_ID) && row('qa-build'), 'Cockpit tasks missing')
+      await waitFor(
+        () => row(MERGE_TASK_ID) && row(PROTECTED_TASK_ID) && row('qa-build') && row('qa-self') && row('qa-issued'),
+        'Cockpit tasks missing',
+      )
       const explicit = Array.from(row(MERGE_TASK_ID).querySelectorAll('span')).find(
         (element) => element.textContent === 'Explicit target release/v2',
       )
@@ -79,8 +82,29 @@ document.getElementById('verify').addEventListener('click', async (event) => {
       assert(projected?.getClientRects().length > 0, 'projected default target missing for qa-default')
       assert(!hasBadgeStyle(projected), 'projected default styled as a badge for qa-default')
       assert(!/Explicit target/i.test(row('qa-default').textContent), 'false target badge for qa-default')
+      // F6: a declaration targeting the task's own source branch — by bound
+      // head name or by the deterministic issue head — never badges. The
+      // queued tasks have no bound target, so the projected default stays
+      // plain text.
+      for (const id of ['qa-self', 'qa-issued']) {
+        const selfRow = row(id)
+        assert(selfRow, `self-target task row missing for ${id}`)
+        const falseBadge = Array.from(selfRow.querySelectorAll('span')).find((element) =>
+          /^Explicit target/.test(element.textContent),
+        )
+        assert(!falseBadge, `self-target shown as an explicit badge for ${id}`)
+        assert(
+          !/clickvibe\/issue-275|fixture\/qa-issued/.test(selfRow.textContent),
+          `declared self-target leaked for ${id}`,
+        )
+        const plain = Array.from(selfRow.querySelectorAll('span, p')).find(
+          (element) => element.textContent === 'release/v2',
+        )
+        assert(plain?.getClientRects().length > 0, `projected default missing for ${id}`)
+        assert(!hasBadgeStyle(plain), `self-target default styled as a badge for ${id}`)
+      }
     },
-    'PASS explicit default badge and plain ordinary, projected and malformed bound targets',
+    'PASS explicit default badge and plain ordinary, projected, malformed and self-targeted rows',
   )
 
   await verify(
@@ -151,9 +175,50 @@ document.getElementById('verify').addEventListener('click', async (event) => {
         () => !/release\/v\d/.test(row('qa-default')?.textContent ?? 'pending'),
         'authoritative empty projection kept the stale default',
       )
+      // F6 on the stream: a self-target declaration folded from a live frame
+      // never badges, while a different-task declaration still does.
+      await emit({
+        kind: 'projection',
+        task_id: 'qa-issued',
+        revision: '4',
+        default: 'release/v2',
+        base: 'fixture/qa-issued',
+      })
+      await waitFor(() => row('qa-issued')?.textContent.includes('release/v2'), 'stream self-target fold missing')
+      assert(!/Explicit target|fixture\/qa-issued/.test(row('qa-issued').textContent), 'stream self-target badged')
+      await emit({
+        kind: 'projection',
+        task_id: 'qa-issued',
+        revision: '5',
+        default: 'release/v2',
+        base: 'clickvibe/issue-277',
+      })
+      await waitFor(
+        () => /Explicit target clickvibe\/issue-277/.test(row('qa-issued')?.textContent ?? 'pending'),
+        'valid stream declaration lost its badge',
+      )
       assert(!(await requests()).some(({ path }) => path === repoPath), 'the stream fold read repository configuration')
     },
-    'PASS stream default projections with revision-bound cache behavior',
+    'PASS stream default and self-target projections with revision-bound cache behavior',
+  )
+
+  await verify(
+    'self-detail',
+    async () => {
+      // F6 on the detail GET: the false declaration is omitted, the projected
+      // default renders plain and the approval stays offered for it.
+      row('qa-self')?.click()
+      await waitFor(() => get('attention-card'), 'self-target detail missing')
+      const branches = query('[data-testid="task-issue-key"] + span')
+      assert(branches?.textContent === 'work/275 → release/v2', `self-target header wrong: ${branches?.textContent}`)
+      assert(!hasBadgeStyle(branches.lastElementChild ?? branches), 'self-target header styled as a badge')
+      const card = get('attention-card').textContent
+      assert(!/explicit target/i.test(card), 'false explicit warning on the self-target detail')
+      assert(/protected branch/i.test(card), 'protection evidence missing')
+      assert(approve()?.textContent === 'Approve merge into release/v2', 'self-target approval label missing')
+      assert(!(await requests()).some(({ path }) => path === repoPath), 'task views read repository configuration')
+    },
+    'PASS self-target declaration stays plain on the detail view',
   )
 
   await verify(
