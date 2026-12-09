@@ -571,6 +571,7 @@ func (c *TaskController) receive(update actorUpdate) error {
 		if event.Kind != SessionExited {
 			rt.lastActivity = time.Now()
 		}
+		rt.timing.observeEvent(event)
 		if rt.operation != nil && (event.Kind == SessionTurnFinished || event.Kind == SessionExited || len(rt.events) > 0) {
 			rt.events = append(rt.events, event)
 			return nil
@@ -696,6 +697,12 @@ func (c *TaskController) finishActorSend(rt *controllerActor, op *actorOperation
 }
 
 func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) error {
+	if rt.timing != nil && event.Kind == SessionTurnFinished && !event.EmittedAt.IsZero() {
+		// Terminal queue wait is exactly the terminal event's driver-stamped
+		// emission time until it enters sessionEvent, before any worker work.
+		rt.timing.TerminalQueueMeasured = true
+		rt.timing.TerminalQueueWait = time.Since(event.EmittedAt)
+	}
 	switch event.Kind {
 	case SessionExited:
 		return errors.Join(c.releaseDriver(c.ctx, rt), c.finishExited(rt, event))
@@ -730,7 +737,11 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 		if rt.replyRecap == replyRecapPending {
 			trace = rt.log.TracePrivate
 		}
-		if err := trace(c.ctx, c.config.Store, entry); err != nil {
+		traceCtx := rt.traceCtx
+		if traceCtx == nil {
+			traceCtx = c.ctx
+		}
+		if err := trace(traceCtx, c.config.Store, entry); err != nil {
 			return err
 		}
 	}
@@ -843,6 +854,7 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	turn.Summary = actorTurnSummary(event)
 	actor := rt.actor
 	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
+	txStart := time.Now()
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
 		if reported := persistedModel(actor.Backend, event); !store.ModelUnresolved(reported) && store.ModelUnresolved(actor.Model) {
 			model, err := tx.ResolveActorModel(turn, reported)
@@ -859,15 +871,25 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 		}
 		return nil
 	})
+	if rt.timing != nil {
+		rt.timing.StoreTxDuration = time.Since(txStart)
+	}
 	if err != nil {
 		return err
 	}
+	logStart := time.Now()
 	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
+	if rt.timing != nil {
+		rt.timing.FinishDuration = time.Since(logStart)
+	}
 	if rt.replyRecap != replyRecapNone {
 		rt.log.ClearReplyRecapMarker()
 		rt.replyRecap = replyRecapNone
 	}
 	rt.turn, rt.latest, rt.log = nil, &turn, nil
+	// One slog.Info line per completed turn, after the raw log is finished.
+	rt.timing.report()
+	rt.timing, rt.traceCtx = nil, nil
 	if turn.Status == store.TurnDone {
 		// Keep the context-evidence anchor current for the next seed boundary.
 		rt.lastDone = rt.latest

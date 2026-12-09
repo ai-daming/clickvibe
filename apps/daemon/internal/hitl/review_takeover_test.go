@@ -31,28 +31,53 @@ func TestReviewTakeoverChangesRequestedWriteBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(store.ReviewSubmission{
+	passRaw, err := json.Marshal(store.ReviewSubmission{
+		ReviewBinding: binding, AttentionID: attention.ID, Revision: attention.Revision,
+		Verdict: "pass", Summary: "Checks look fine to me.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changesRaw, err := json.Marshal(store.ReviewSubmission{
 		ReviewBinding: binding, AttentionID: attention.ID, Revision: attention.Revision,
 		Verdict: "changes_requested", Summary: "Cover the missing failure path.",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	apply := func(ctx context.Context, channel string) error {
+	apply := func(ctx context.Context, channel string, raw []byte) error {
 		return db.Change(ctx, func(tx *store.Tx) error {
 			_, err := Apply(ctx, tx, task.ID, store.ActionReviewTakeover, channel, raw)
 			return err
 		})
 	}
 	observed := store.WithReviewObservation(ctx, store.ReviewObservation{TaskID: task.ID, Binding: binding, Head: binding.CandidateSHA})
-	if err := apply(observed, ChannelControlAPI); !errors.Is(err, store.ErrReviewForbidden) {
+	if err := apply(observed, ChannelControlAPI, changesRaw); !errors.Is(err, store.ErrReviewForbidden) {
 		t.Fatalf("unverified write = %v", err)
 	}
-	authorized := webauth.WithVerifiedAdmin(observed, admin.User.ID)
-	if err := apply(authorized, ChannelGitHubComment); !errors.Is(err, store.ErrReviewForbidden) {
+	// The fixture Issue declares no named CI requirement, yet the runner
+	// snapshot reports pending or failing hosted checks on the live candidate.
+	notGreen := store.WithReviewObservation(ctx, store.ReviewObservation{
+		TaskID: task.ID, Binding: binding, Head: binding.CandidateSHA, HostedChecksNotGreen: true,
+	})
+	authorized := webauth.WithVerifiedAdmin(notGreen, admin.User.ID)
+	if err := apply(authorized, ChannelGitHubComment, changesRaw); !errors.Is(err, store.ErrReviewForbidden) {
 		t.Fatalf("comment write = %v", err)
 	}
-	if err := apply(authorized, ChannelControlAPI); err != nil {
+	// A human pass must not accept or persist while hosted checks are not
+	// green, even without named CI requirements in the Issue.
+	if err := apply(authorized, ChannelControlAPI, passRaw); !errors.Is(err, store.ErrReviewChecksNotGreen) {
+		t.Fatalf("pass under not-green hosted checks = %v", err)
+	}
+	audit, err := db.LatestHumanReview(ctx, task.ID)
+	if err != nil || audit != nil {
+		t.Fatalf("audit after rejected pass = %+v (%v)", audit, err)
+	}
+	reopened, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || reopened.ID != attention.ID || reopened.Revision != attention.Revision {
+		t.Fatalf("attention after rejected pass = %+v (%v)", reopened, err)
+	}
+	if err := apply(authorized, ChannelControlAPI, changesRaw); err != nil {
 		t.Fatal(err)
 	}
 	current, err := db.Task(ctx, task.ID)
@@ -63,11 +88,11 @@ func TestReviewTakeoverChangesRequestedWriteBoundary(t *testing.T) {
 	if err != nil || len(messages) != 1 || messages[0].Kind != store.MailboxIndependentReview {
 		t.Fatalf("Lead mailbox = %+v (%v)", messages, err)
 	}
-	audit, err := db.LatestHumanReview(ctx, task.ID)
+	audit, err = db.LatestHumanReview(ctx, task.ID)
 	if err != nil || audit == nil || audit.Verdict != "changes_requested" || audit.SubmitterID != admin.User.ID {
 		t.Fatalf("human verdict audit = %+v (%v)", audit, err)
 	}
-	if err := apply(authorized, ChannelControlAPI); !errors.Is(err, store.ErrReviewStale) {
+	if err := apply(authorized, ChannelControlAPI, changesRaw); !errors.Is(err, store.ErrReviewStale) {
 		t.Fatalf("duplicate writes = %v", err)
 	}
 }

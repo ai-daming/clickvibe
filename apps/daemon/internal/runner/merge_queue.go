@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -167,6 +168,7 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	}
 
 	req := queueRequest(repo, task)
+	started := time.Now()
 	result, err := e.MergeQueue.Submit(ctx, req)
 	if err != nil {
 		// ErrNeedsRepair and ErrChangeMoved route with bounded work; every
@@ -182,6 +184,12 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("%w: the queue returned no valid landing candidate for %s",
 			mergequeue.ErrPublishUnknown, shortSHA(task.ReviewedSHA))
 	}
+	// Native Git queue landing observed (#378). Submit may return a durable
+	// proven prior result, so this is an honest observation boundary naming
+	// the Git-proven candidate — it never claims a hosted CI wait, and the
+	// queue keeps its own integration/publish phases.
+	logPhaseTiming(task, "queue_landing_observed", started,
+		"candidate", result.Candidate)
 	return e.finalizeQueueLanding(ctx, task, repo)
 }
 
