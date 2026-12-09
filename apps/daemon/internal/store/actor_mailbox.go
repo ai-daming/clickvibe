@@ -18,21 +18,29 @@ const (
 	MailboxBaseBranchStale = "base_branch_stale"
 	// MailboxCIChecksFailed reports failed CI checks to the Lead.
 	MailboxCIChecksFailed = "ci_checks_failed"
+	// MailboxReviewOutcome carries a gated independent review verdict.
+	MailboxReviewOutcome = "review_outcome"
 	// MailboxHumanReply carries a natural-language human reply or steer to the
 	// Lead. Unlike the plain pending-mailbox kinds it carries the originating
 	// phase so the Lead can route the reply to the right worker turn.
 	MailboxHumanReply = "human_reply"
+	// MailboxSteer carries human steering to Lead or Lead steering to a Worker.
+	MailboxSteer = "steer"
+	// MailboxWorkerCommand has a durable issue step. Worker steering rows
+	// written before that protocol used MailboxSteer.
+	MailboxWorkerCommand = "worker_command"
 )
 
 // LeadReply is the typed payload of a MailboxHumanReply message. Phase records
 // the task phase the reply was submitted in, ResumePhase the phase the task
-// will resume when the Lead acts, and AttentionID the attention the reply
-// resolved (nil when the reply needed no attention).
+// would resume after human intervention, and AttentionID the linked blocker,
+// if any. Older entries can refer to a blocker resolved by the reply.
 type LeadReply struct {
 	Message     string `json:"message"`
 	Phase       string `json:"phase,omitempty"`
 	ResumePhase string `json:"resume_phase,omitempty"`
 	AttentionID *int64 `json:"attention_id,omitempty"`
+	Channel     string `json:"channel,omitempty"`
 }
 
 type ActorMessage struct {
@@ -94,6 +102,15 @@ func (tx *Tx) HasPendingLeadReply(taskID string) (bool, error) {
 	return count > 0, err
 }
 
+// WorkerInputBoundary returns the newest human input to Lead across all
+// dispositions and whether any such input still awaits receipt.
+func (tx *Tx) WorkerInputBoundary(taskID string) (latestID int64, pending bool, err error) {
+	err = tx.QueryRow(`SELECT COALESCE(MAX(id),0), COALESCE(MAX(status='pending'),0)
+		FROM actor_mailbox WHERE task_id=? AND to_actor_id=? AND kind IN (?,?)`,
+		taskID, LeadActorID(taskID), MailboxHumanReply, MailboxSteer).Scan(&latestID, &pending)
+	return latestID, pending, err
+}
+
 // MatchesLatestLeadReply verifies the exact natural reply associated with an
 // attention. A later mailbox-only reply supersedes it even with identical text.
 func (tx *Tx) MatchesLatestLeadReply(attention Attention) (bool, error) {
@@ -124,13 +141,25 @@ func (tx *Tx) RoutePendingLeadReply(task *Task) (bool, error) {
 	return true, nil
 }
 
+// IsNoChangesConfirmation is the exact existing human closure vocabulary.
+func IsNoChangesConfirmation(text string) bool {
+	return text == "无需继续改动，结单" || text == "暂不修复"
+}
+
+func (tx *Tx) LatestLeadReply(taskID string) (LeadReply, error) {
+	return tx.latestLeadReply(taskID, " AND status IN ('pending','delivered')")
+}
+
 // LastDeliveredLeadReply returns the newest delivered MailboxHumanReply payload
 // for the task's Lead actor, or ErrNotFound when none has been delivered.
 func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
+	return tx.latestLeadReply(taskID, " AND status='delivered'")
+}
+
+func (tx *Tx) latestLeadReply(taskID, filter string) (LeadReply, error) {
 	var data string
 	err := tx.QueryRow(`SELECT payload_json FROM actor_mailbox
-		WHERE task_id=? AND to_actor_id=? AND kind=? AND status='delivered'
-		ORDER BY id DESC LIMIT 1`,
+		WHERE task_id=? AND to_actor_id=? AND kind=?`+filter+` ORDER BY id DESC LIMIT 1`,
 		taskID, LeadActorID(taskID), MailboxHumanReply).Scan(&data)
 	if err != nil {
 		return LeadReply{}, ifMissing(err)
@@ -140,6 +169,26 @@ func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
 		return LeadReply{}, err
 	}
 	return reply, nil
+}
+
+// LegacyLeadReplyForTurn is used for a turn whose live session predates
+// delivery correlation. It cannot reach a reply delivered in an older turn.
+func (tx *Tx) LegacyLeadReplyForTurn(taskID string, turnID int64) (LeadReply, error) {
+	var data string
+	err := tx.QueryRow(`SELECT m.payload_json FROM actor_mailbox m JOIN actor_turns t
+		ON t.task_id=m.task_id AND t.actor_id=m.to_actor_id
+		WHERE t.task_id=? AND t.id=? AND m.to_actor_id=? AND m.kind=? AND m.status='delivered'
+		AND m.delivered_at>=t.started_at AND m.delivered_at<=t.finished_at
+		ORDER BY m.id DESC LIMIT 1`, taskID, turnID, LeadActorID(taskID), MailboxHumanReply).Scan(&data)
+	if err == sql.ErrNoRows {
+		return LeadReply{}, nil
+	}
+	if err != nil {
+		return LeadReply{}, err
+	}
+	var reply LeadReply
+	err = json.Unmarshal([]byte(data), &reply)
+	return reply, err
 }
 
 func collectActorMessages(rows *sql.Rows) ([]ActorMessage, error) {
@@ -228,4 +277,49 @@ func (s *Store) DropActorMessages(ctx context.Context, taskID, actorID string) e
 func (tx *Tx) DropActorMessages(taskID, actorID string) error {
 	_, err := tx.Exec("UPDATE actor_mailbox SET status='dropped' WHERE task_id=? AND to_actor_id=? AND status='pending'", taskID, actorID)
 	return err
+}
+
+// DropWorkerMessages removes exactly these pending messages from automatic
+// dispatch. The caller either supersedes them or reserves them before sending.
+func (tx *Tx) DropWorkerMessages(taskID, actorID string, ids []int64) error {
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE actor_mailbox SET status='dropped'
+			WHERE task_id=? AND to_actor_id=? AND id=? AND status='pending'`, taskID, actorID, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SettleIssuedWorkerMessages resolves dropped messages after their outbound
+// send. delivered=true acknowledges delivery: dropped becomes delivered and
+// stamped with a delivery time. delivered=false rewinds dropped back to
+// pending so the mailbox replays the message — only valid when the caller can
+// prove the send never reached the session; anything less certain must stay
+// dropped for explicit reconciliation. Every restore signals the task so
+// watchers rescan the re-pended messages.
+func (tx *Tx) SettleIssuedWorkerMessages(taskID, actorID string, ids []int64, delivered bool) error {
+	now := ns(time.Now().UTC())
+	status := "delivered"
+	if !delivered {
+		status, now = "pending", 0
+	}
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE actor_mailbox SET status=?,delivered_at=?
+			WHERE task_id=? AND to_actor_id=? AND id=? AND status='dropped'`, status, now, taskID, actorID, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+	}
+	if !delivered && len(ids) != 0 {
+		tx.signalTask(taskID)
+	}
+	return nil
 }

@@ -938,7 +938,7 @@ func TestExecutionAuditChangesRequiredSurvivesAuditEnqueueFailure(t *testing.T) 
 	}
 	var logs bytes.Buffer
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	const privatePhrase = "synthetic private trigger phrase"
 	const privateToken = "ghp_SyntheticTriggerToken"

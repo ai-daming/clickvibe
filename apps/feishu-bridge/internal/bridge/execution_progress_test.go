@@ -540,7 +540,7 @@ func TestExecutionActorTurnsCollapseRowsAndRejectStaleFrames(t *testing.T) {
 	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Status != "completed" ||
 		len(card.IntakeCard.ExecutionSteps) != 0 ||
 		!slices.Equal(groupTexts(*findExecutionGroup(card.IntakeCard, "worker", "w-1", 9)),
-			[]string{"未完成 · exit 1: token [REDACTED] rejected", "已派发", "已完成 · 交付完成"}) || countKeys(t, st, anchor+"/update/") != 4 {
+			[]string{"未完成 · exit 1: token [REDACTED] rejected", "已派发", "已完成 · 交付完成"}) || countKeys(t, st, anchor+"/update/") != 3 {
 		t.Fatalf("post-terminal frames mutated the card: key=%s card=%+v keys=%v",
 			item.Key, card.IntakeCard, pendingKeys(t, st))
 	}
@@ -560,7 +560,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -572,6 +572,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	// misleading global run id is dropped, and no actor turn is claimed.
 	sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, Attempt: 3, Type: "bash", Action: "bash npm run build"})
+	flushDueExecutionProgress(t, svc, node)
 	_, card := latestExecutionCard(t, st, anchor)
 	workers := card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].RunID != 8 || workers[0].Activity != "运行构建 · npm run build" ||
@@ -584,6 +585,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	// duplicating it, and the identity persists in the stored JSON.
 	sendRunFrame(t, svc, node, "102", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Type: "thinking"})
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	workers = card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].ActorID != "w-1" || workers[0].Turn != 1 ||
@@ -653,6 +655,7 @@ func TestExecutionTerminalLegacyRunEnrichesWithoutRestarting(t *testing.T) {
 				sendRunFrame(t, svc, node, "13", tc.event, daemonclient.Progress{
 					TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2,
 					Type: "thinking", TS: finishedAt.Add(time.Minute)})
+				flushDueExecutionProgress(t, svc, node)
 			}
 
 			item, after := latestExecutionCard(t, st, anchor)
@@ -742,6 +745,131 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	}
 }
 
+func TestRedactExecutionPathsKeepsColonsReadableAndURLsIntact(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"失败原因:/home/agent/secrets/build.log 已退出", "失败原因:[REDACTED] 已退出"},
+		{"编译失败：/home/agent/secrets/build.log 请检查", "编译失败：[REDACTED] 请检查"},
+		{"error:C:\\Users\\dev\\vault.log", "error:[REDACTED]"},
+		{"driver:C:/Users/private/file.txt done", "driver:[REDACTED] done"},
+		{"错误：C:\\Users\\dev\\vault.log 已处理", "错误：[REDACTED] 已处理"},
+		{"unc:\\\\filer\\share\\plan.ini", "unc:[REDACTED]"},
+		{"run:/srv/private/run.log 后续说明保留", "run:[REDACTED] 后续说明保留"},
+		{"日志：/srv/private/app.log。继续", "日志：[REDACTED]。继续"},
+		{"log:/var/private/app.log, continue", "log:[REDACTED], continue"},
+		// Pre-existing boundaries keep working alongside the new colon ones.
+		{"结果 /home/agent/secrets/old.log 保留", "结果 [REDACTED] 保留"},
+		{"失败 C:\\Windows\\temp 展开", "失败 [REDACTED] 展开"},
+		// Relative paths stay readable even directly behind a colon.
+		{"查看 ./docs/notes.md 与 src/app.ts", "查看 ./docs/notes.md 与 src/app.ts"},
+		{"reason:./relative/keep.md", "reason:./relative/keep.md"},
+		// Normal URLs — including scheme, port and path — stay intact.
+		{"https://example.com:8443/api/v1/items?tab=logs", "https://example.com:8443/api/v1/items?tab=logs"},
+		{"See https://example.com:8443/docs/label:/public", "See https://example.com:8443/docs/label:/public"},
+		{"日志：https://example.com/docs/guide.md", "日志：https://example.com/docs/guide.md"},
+		{"http://example.com/path", "http://example.com/path"},
+		// Clock-style colons never start a path.
+		{"mid:12:30 与 18:02:30 保持", "mid:12:30 与 18:02:30 保持"},
+	} {
+		if got := RedactExecutionPaths(tc.in); got != tc.want {
+			t.Errorf("RedactExecutionPaths(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRedactExecutionPathsShellEscapes(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"escaped spaces before a real parenthesis",
+			`读取：(/srv/private\ dir/file\ name.pem) 完成`, `读取：([REDACTED]) 完成`},
+		{"escaped tab before a real tab",
+			"open /srv/private\\\tfile.pem\tthen", "open [REDACTED]\tthen"},
+		{"paired backslashes before a real space",
+			`open /srv/private\\ then`, `open [REDACTED] then`},
+		{"odd backslash run escapes space",
+			`open /srv/private\\\ file.pem then`, `open [REDACTED] then`},
+		{"escaped brackets and quote before a real bracket",
+			`open [/srv/private\[dir\]\"file.pem] then`, `open [[REDACTED]] then`},
+		{"escaped punctuation before a prose comma",
+			`open /srv/private\!, then`, `open [REDACTED], then`},
+		{"paired backslashes before a prose comma",
+			`open /srv/private\\, then`, `open [REDACTED], then`},
+		{"Windows separators and real whitespace",
+			`open C:\private\ then \\server\share\ then`, `open [REDACTED] then [REDACTED] then`},
+		{"file URI before real whitespace",
+			`open file:///srv/private%20directory then`, `open [REDACTED] then`},
+		{"relative path and web URL",
+			`open ./docs/work\ notes.md then http://example.test/guide%20notes`,
+			`open ./docs/work\ notes.md then http://example.test/guide%20notes`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactExecutionPaths(tc.in)
+			if got != tc.want {
+				t.Fatalf("RedactExecutionPaths(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if twice := RedactExecutionPaths(got); twice != got {
+				t.Errorf("redacting %q again = %q", got, twice)
+			}
+		})
+	}
+}
+
+func TestExecutionPathBoundariesInSSEProjection(t *testing.T) {
+	const marker = "private-canary"
+	const publicURL = "https://example.test:8443/docs/label:/public"
+	const boundedPrefix = "读取配置：「[REDACTED]」 完成 "
+	cases := []struct{ name, action, want string }{
+		{"quoted Windows", `读取配置："C:\Program Files\private-canary.txt" 完成`, `读取配置："[REDACTED]" 完成`},
+		{"file URI", "读取配置：file:///var/private-canary.txt 完成", "读取配置：[REDACTED] 完成"},
+		{"quoted web URL", "参见“" + publicURL + "”读取配置：/var/private-canary.txt 完成",
+			"参见“" + publicURL + "”读取配置：[REDACTED] 完成"},
+		{"quoted POSIX", "读取「/var/local entries/private-canary.txt」及 ./docs/notes.md",
+			"读取「[REDACTED]」及 ./docs/notes.md"},
+		{"quoted UNC", `读取 ‘\\server\fixture share\private-canary.txt’ 完成`, "读取 ‘[REDACTED]’ 完成"},
+		{"quoted file authority", "读取『FiLe://localhost/C:/Program Files/private-canary.txt』完成",
+			"读取『[REDACTED]』完成"},
+		{"remote file authority", "读取 FILE://fixture-host/shared/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"ASCII quote followed by path", `参见 "` + publicURL + `"/var/private-canary.txt 及 "相对路径"`,
+			`参见 "` + publicURL + `"[REDACTED] 及 "相对路径"`},
+		{"balanced parentheses", "参见 (HTTPS://[::1]:8443/wiki/File_(format))/var/private-canary.txt 完成",
+			"参见 (HTTPS://[::1]:8443/wiki/File_(format))[REDACTED] 完成"},
+		{"web URL followed by CJK punctuation", "参见 " + publicURL + "。/var/private-canary.txt 完成",
+			"参见 " + publicURL + "。[REDACTED] 完成"},
+		{"web URL adjacent to prose", "参见" + publicURL + "，以及 文档/说明.md",
+			"参见" + publicURL + "，以及 文档/说明.md"},
+		{"missing web authority", "读取 https:///var/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"drive in web authority", "读取 https://C:/private-canary.txt 完成", "读取 [REDACTED] 完成"},
+		{"backslash in web token", `读取 https://example.test\private-canary.txt 完成`, "读取 [REDACTED] 完成"},
+		{"clipped closing quote", "读取 “/var/local entries/private-canary.txt", "读取 “[REDACTED]"},
+		{"redaction before clipping",
+			"读取配置：「/var/" + strings.Repeat("内", 180) + " private-canary.txt」 完成 " + strings.Repeat("续", 180) + "末尾",
+			boundedPrefix + strings.Repeat("续", 160-len([]rune(boundedPrefix))) + "…"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t)
+			ref := taskRef{taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+			node := &nodeState{taskIndex: map[string]taskRef{"t1": ref}, progress: map[string]*progressWindow{}}
+			sendRunFrame(t, svc, node, "1", "run.progress", daemonclient.Progress{
+				TaskID: "t1", Role: "worker", ActorID: "w-1", RunID: 8, Attempt: 1,
+				Type: "tool_error", Action: tc.action, TS: time.Now(),
+			})
+			item, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+			if replies := countKeys(t, st, "progress:"); replies != 0 {
+				t.Fatalf("SSE projection queued %d standalone replies", replies)
+			}
+			if strings.Contains(string(item.Payload), marker) {
+				t.Fatal("stored SSE projection contains a synthetic private suffix")
+			}
+			group := findExecutionGroup(payload.IntakeCard, "worker", "w-1", 8)
+			if group == nil || len(group.Events) != 1 || group.Events[0].Text != tc.want {
+				t.Fatalf("stored activity = %+v, want %q", group, tc.want)
+			}
+			if got := RedactExecutionPaths(group.Events[0].Text); got != tc.want {
+				t.Errorf("redacting projected activity again = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExecutionFailureRedactsShortBearer(t *testing.T) {
 	svc, st := newTestService(t)
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -821,7 +949,7 @@ func TestExecutionActorIdentityEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -878,6 +1006,7 @@ func TestExecutionActorIdentityEdges(t *testing.T) {
 	// the activity.
 	sendRunFrame(t, svc, node, "105", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 13, Attempt: 5, Type: "bash", Action: "bash go test ./..."})
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	workers = card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].RunID != 13 || workers[0].ActorID != "w-1" ||
@@ -1165,8 +1294,9 @@ func TestExecutionGroupRollingInterleaved(t *testing.T) {
 	// notice reset it, so a fresh marker event lands despite the untouched
 	// worker row activity.
 	frame("17", "w-1", 8, 1, "thinking", "", base.Add(6*time.Second))
+	flushDueExecutionProgress(t, svc, node)
 	item, card := latestExecutionCard(t, st, anchor)
-	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Activity != "正在思考" {
+	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Activity != "运行测试 · go test ./internal/runner" {
 		t.Fatalf("notice must reset the per-group marker dedup: %s %+v", item.Key, card.IntakeCard.Workers)
 	}
 	w1 = findExecutionGroup(card.IntakeCard, "worker", "w-1", 8)
@@ -1176,6 +1306,7 @@ func TestExecutionGroupRollingInterleaved(t *testing.T) {
 
 	// The other actor's window stays independent across the interleaving.
 	frame("18", "w-2", 9, 1, "thinking", "", base.Add(7*time.Second))
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	if !slices.Equal(groupTexts(*findExecutionGroup(card.IntakeCard, "worker", "w-1", 8)),
 		[]string{"运行测试 · go test ./internal/runner", "连接重试中（2/5）", "正在思考"}) ||
@@ -1232,7 +1363,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor + "/update/100", Payload: payload}); err != nil {
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, IssueKey: testIssue, Payload: payload}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1248,6 +1379,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		node, _ := newNode()
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 1, Type: "thinking", TS: at.Add(2 * time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		bound := findExecutionGroup(card.IntakeCard, "worker", "w-1", 12)
 		if len(card.IntakeCard.Groups) != 1 || bound == nil || bound.ActorID != "w-1" ||
@@ -1272,6 +1404,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2,
 			Label: "组件接入", Type: "bash", Action: "bash go test ./...", TS: at.Add(time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		actor := findExecutionGroup(card.IntakeCard, "worker", "w-1", 9)
 		legacy := findExecutionGroup(card.IntakeCard, "worker", "", 9)
@@ -1290,6 +1423,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		node, _ := newNode()
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 1, Type: "thinking", TS: at.Add(time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		if got := timelineTexts(card.IntakeCard); len(got) != 1 || got[0] != "Worker #12（组件接入） · 正在分析" {
 			t.Fatalf("legacy steps lost: %q", got)
@@ -1321,5 +1455,87 @@ func TestExecutionWorkerSendPrivacyStaysHidden(t *testing.T) {
 	// The exported read-side sanitizer also strips the private payload.
 	if got := SanitizeSummary(`cv-worker send "请审查 `+secret+`"`, 200); strings.Contains(got, secret) {
 		t.Fatalf("read-side sanitize leaked the payload: %q", got)
+	}
+}
+
+func TestExecutionUsageReconnectDraftReceiptProof(t *testing.T) {
+	const root, thread, receipt = "om_bound", "omt_bound", "om_card"
+	type locators struct{ root, thread, reply string }
+	explicit := locators{root, thread, root}
+	for _, tc := range []struct {
+		name                      string
+		anchor, latest            locators
+		anchorReceipt, receipt    string
+		patchTarget, latestStatus string
+		attemptedAnchor, want     bool
+	}{
+		{name: "pending pre-root update", anchorReceipt: receipt, latestStatus: store.OutboxPending, want: true},
+		{name: "receipted pre-root update", anchorReceipt: receipt, receipt: receipt, patchTarget: receipt, want: true},
+		{name: "explicit update with blank anchor locators", latest: explicit, anchorReceipt: receipt, receipt: receipt, patchTarget: receipt, want: true},
+		{name: "contradictory latest root behind matching reply", latest: locators{"om_other", thread, root}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory latest thread", latest: locators{root, "omt_other", root}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory latest reply", latest: locators{root, thread, "om_other"}, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor root behind matching reply", anchor: locators{"om_other", "", root}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor thread", anchor: locators{"", "omt_other", ""}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "contradictory anchor reply", anchor: locators{"", "", "om_other"}, latest: explicit, anchorReceipt: receipt, receipt: receipt},
+		{name: "uncertain anchor create", attemptedAnchor: true, latestStatus: store.OutboxPending},
+		{name: "sent-empty anchor", latestStatus: store.OutboxPending},
+		{name: "whitespace anchor receipt", anchorReceipt: " ", latestStatus: store.OutboxPending},
+		{name: "sent-empty latest update", anchorReceipt: receipt},
+		{name: "mismatched receipts", anchorReceipt: receipt, receipt: "om_other", patchTarget: "om_other"},
+		{name: "receipt disagrees with dispatch target", anchorReceipt: receipt, receipt: receipt, patchTarget: "om_other"},
+		{name: "pending journaled PATCH", anchorReceipt: receipt, patchTarget: receipt, latestStatus: store.OutboxPending},
+		{name: "parked journaled PATCH", anchorReceipt: receipt, patchTarget: receipt, latestStatus: store.OutboxParked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := testRoute("compact")
+			svc, db := newTestService(t, route)
+			ref := taskRef{
+				taskID: "t1", issueKey: testIssue, bot: route.Bot, chatID: route.ChatID,
+				rootMessage: root, threadID: thread, lastNotifiedState: stateReviewing,
+			}
+			anchorKey := executionCardKey(ref.issueKey)
+			row := func(key string, loc locators) store.Outbox {
+				return store.Outbox{
+					Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
+					RootMessageID: loc.root, ThreadID: loc.thread,
+				}
+			}
+			snapshot := func(phase string, loc locators) executionSnapshot {
+				return executionSnapshot{OutboundPayload: store.OutboundPayload{
+					ExecutionTaskID: ref.taskID, ReplyTo: loc.reply,
+					IntakeCard: &store.IntakeCard{Anchor: anchorKey, CardOnly: true, Phase: phase},
+				}}
+			}
+			original := row(anchorKey, tc.anchor)
+			payload, err := json.Marshal(snapshot(stateRunning, tc.anchor))
+			if err != nil {
+				t.Fatal(err)
+			}
+			original.Payload = payload
+			if _, err := db.EnqueueOutbox(ctx, original); err != nil {
+				t.Fatal(err)
+			}
+			if tc.attemptedAnchor {
+				if begun, err := db.BeginOutbox(ctx, anchorKey); !begun || err != nil {
+					t.Fatalf("begin anchor create: begun=%v err=%v", begun, err)
+				}
+			} else if err := db.CompleteOutbox(ctx, anchorKey, tc.anchorReceipt); err != nil {
+				t.Fatal(err)
+			}
+
+			latest := row(anchorKey+"/update/20", tc.latest)
+			latest.Status, latest.MessageID = tc.latestStatus, tc.receipt
+			if latest.Status == "" {
+				latest.Status = store.OutboxSent
+			}
+			previous := snapshot(stateReviewing, tc.latest)
+			previous.ExecutionCardPatchMessageID = tc.patchTarget
+			proven, err := svc.proveBoundExecutionCard(ctx, ref, latest, previous, "worker")
+			if err != nil || proven != tc.want {
+				t.Fatalf("proven=%v, want %v, err=%v", proven, tc.want, err)
+			}
+		})
 	}
 }

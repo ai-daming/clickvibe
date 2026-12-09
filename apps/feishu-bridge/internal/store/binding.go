@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -57,6 +59,33 @@ func (s *Store) BindingByIssue(ctx context.Context, key string) (*Binding, error
 		return nil, err
 	}
 	return &binding, nil
+}
+
+// BindingByDaemonTask requires an unambiguous binding for the node and task.
+func (s *Store) BindingByDaemonTask(ctx context.Context, nodeID, taskID string) (*Binding, error) {
+	if nodeID == "" || taskID == "" {
+		return nil, ErrNotFound
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+bindingColumns+
+		" FROM thread_bindings WHERE daemon_node_id=? AND task_id=? LIMIT 2", nodeID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	binding, err := scanBinding(rows)
+	if err != nil {
+		return nil, err
+	}
+	if rows.Next() {
+		return nil, ErrConflict
+	}
+	return &binding, rows.Err()
 }
 
 // BindingByThread resolves a binding inside the bot/chat scope by root
@@ -281,4 +310,43 @@ func (s *Store) ClearDeferredTask(ctx context.Context, nodeID, taskID string) er
 	_, err := s.db.ExecContext(ctx,
 		"DELETE FROM deferred_tasks WHERE node_id=? AND task_id=?", nodeID, taskID)
 	return err
+}
+
+// BindRemoteIntake atomically connects an accepted Daemon Issue to its
+// original Feishu topic and queues both the user receipt and discovery scan.
+// The legacy scan key covers both creation and reuse of an existing issue.
+func (s *Store) BindRemoteIntake(ctx context.Context, b Binding, receipt Outbox) error {
+	key, err := canonicalIssueKey(b.IssueKey)
+	if err != nil {
+		return err
+	}
+	receiptKey, err := canonicalIssueKey(receipt.IssueKey)
+	if err != nil {
+		return err
+	}
+	if b.Bot == "" || b.ChatID == "" || b.RootMessageID == "" || b.RequesterOpenID == "" || receipt.Root || receipt.Bot != b.Bot || receipt.ChatID != b.ChatID || receipt.RootMessageID != b.RootMessageID || receiptKey != key {
+		return ErrConflict
+	}
+	b.IssueKey = key
+	receipt.IssueKey = key
+	repo, _, _ := strings.Cut(key, "#")
+	scanPayload, err := json.Marshal(OutboundPayload{ScanRepo: repo})
+	if err != nil {
+		return err
+	}
+	scan := Outbox{
+		Key: "scan:" + key, Bot: b.Bot, ChatID: b.ChatID, RootMessageID: b.RootMessageID,
+		ThreadID: b.ThreadID, IssueKey: key, Payload: scanPayload,
+	}
+	now := s.now()
+	return s.Change(ctx, func(tx *Tx) error {
+		if err := upsertTrustedBinding(tx, b, Intake{}, now); err != nil {
+			return err
+		}
+		if _, err := enqueueOutboxTx(tx, receipt, now); err != nil {
+			return err
+		}
+		_, err := enqueueOutboxTx(tx, scan, now)
+		return err
+	})
 }

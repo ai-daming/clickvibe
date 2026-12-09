@@ -9,14 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	// Embed the IANA timezone database so attention_reminder.timezone
 	// validation and scheduling work in static (CGO_ENABLED=0) single-binary
@@ -34,13 +37,27 @@ const (
 	NotifyVerbose = "verbose"
 )
 
+// Intake backends accepted by IntakeAgent.Backend (issue #358 adds codex
+// alongside the original Pi backend). The backend key may be omitted, which
+// selects DefaultIntakeBackend.
+const (
+	IntakeBackendPi    = "pi"
+	IntakeBackendCodex = "codex"
+)
+
+// DefaultCodexIntakeModel is the model used when the codex backend is
+// explicitly selected and model is omitted: the sentinel "default" lets the
+// Codex CLI pick its own default model, mirroring the Daemon Lead role
+// default.
+const DefaultCodexIntakeModel = "default"
+
 // Defaults applied by Load when optional fields are omitted.
 const (
 	DefaultMaxAttachmentMB         = 20
 	DefaultIntakeDebounceMS        = 2500
 	DefaultIntakeTimeoutSeconds    = 1200
 	DefaultFetchMinIntervalSeconds = 60
-	DefaultIntakeBackend           = "pi"
+	DefaultIntakeBackend           = IntakeBackendPi
 	DefaultIntakeModel             = "zai/glm-5.3-flash"
 	DefaultFeishuDomain            = "https://open.feishu.cn"
 	DefaultNotifyMode              = NotifyCompact
@@ -137,7 +154,13 @@ const maxReminderMinAge = 10 * 365 * 24 * 60
 // IntakeAgent configures the read-only research agent used while collecting
 // a request before an issue is filed.
 type IntakeAgent struct {
-	Backend                 string `json:"backend"`
+	// Backend selects the coding agent: "pi" (also the default when the key
+	// is omitted) or "codex" (issue #358). Unknown values are rejected.
+	Backend string `json:"backend"`
+	// Model is backend-specific: a provider-qualified model id for "pi",
+	// an explicit Codex model name or "default" for "codex". Omitted under
+	// the codex backend resolves to DefaultCodexIntakeModel; omitted
+	// otherwise resolves to DefaultIntakeModel.
 	Model                   string `json:"model"`
 	WorkCacheDir            string `json:"work_cache_dir"`
 	TimeoutSeconds          int    `json:"timeout_seconds"`
@@ -146,15 +169,16 @@ type IntakeAgent struct {
 
 // Config is the parsed feishu-bridge configuration.
 type Config struct {
-	Database         string         `json:"database"`
-	AttachmentDir    string         `json:"attachment_dir"`
-	SkillsDir        string         `json:"skills_dir,omitempty"`
-	MaxAttachmentMB  int            `json:"max_attachment_mb"`
-	IntakeDebounceMS int            `json:"intake_debounce_ms"`
-	Daemons          []Daemon       `json:"daemons"`
-	Bots             map[string]Bot `json:"bots"`
-	Routes           []Route        `json:"routes"`
-	IntakeAgent      IntakeAgent    `json:"intake_agent"`
+	Database          string         `json:"database"`
+	AttachmentDir     string         `json:"attachment_dir"`
+	SkillsDir         string         `json:"skills_dir,omitempty"`
+	WebConsoleBaseURL string         `json:"web_console_base_url,omitempty"`
+	MaxAttachmentMB   int            `json:"max_attachment_mb"`
+	IntakeDebounceMS  int            `json:"intake_debounce_ms"`
+	Daemons           []Daemon       `json:"daemons"`
+	Bots              map[string]Bot `json:"bots"`
+	Routes            []Route        `json:"routes"`
+	IntakeAgent       IntakeAgent    `json:"intake_agent"`
 	// FrontDeskReportDirs is retained for strict decoding of legacy JSON.
 	//
 	// Deprecated: This field is ignored.
@@ -297,7 +321,14 @@ func (c *Config) applyDefaults() {
 		agent.Backend = DefaultIntakeBackend
 	}
 	if agent.Model == "" {
-		agent.Model = DefaultIntakeModel
+		// Pi keeps the provider-qualified default; an explicitly selected
+		// codex backend (issue #358) delegates model choice to the Codex CLI
+		// default instead of inheriting the Pi model.
+		if agent.Backend == IntakeBackendCodex {
+			agent.Model = DefaultCodexIntakeModel
+		} else {
+			agent.Model = DefaultIntakeModel
+		}
 	}
 	if agent.WorkCacheDir == "" && dbDir != "" {
 		agent.WorkCacheDir = filepath.Join(dbDir, "intake-repos")
@@ -425,6 +456,9 @@ func ValidateReminder(r AttentionReminder) error {
 
 // Validate checks identifiers, references, uniqueness and URL forms.
 func (c Config) Validate() error {
+	if c.WebConsoleBaseURL != "" && webConsoleBase(c.WebConsoleBaseURL) == nil {
+		return errors.New("web_console_base_url must be an absolute HTTP(S) origin with only an optional trailing slash and no credentials, query, or fragment")
+	}
 	if strings.TrimSpace(c.Database) == "" {
 		return errors.New("database path is required")
 	}
@@ -444,11 +478,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("intake_debounce_ms must not exceed %d", durationMSLimit)
 	}
 	agent := c.IntakeAgent
-	if agent.Backend != DefaultIntakeBackend {
-		return fmt.Errorf("intake_agent.backend %q is not supported; only %q", agent.Backend, DefaultIntakeBackend)
-	}
-	if agent.Backend == "" {
-		return errors.New("intake_agent.backend is required")
+	switch agent.Backend {
+	case IntakeBackendPi, IntakeBackendCodex:
+	default:
+		// The empty backend (Validate called without applyDefaults) also
+		// lands here and is rejected as unsupported.
+		return fmt.Errorf("intake_agent.backend %q is not supported; only %q or %q", agent.Backend, IntakeBackendPi, IntakeBackendCodex)
 	}
 	if agent.Model == "" {
 		return errors.New("intake_agent.model is required")
@@ -577,6 +612,49 @@ func validateRepo(repo string) error {
 		return fmt.Errorf("repo name %q is not a valid GitHub repository name", name)
 	}
 	return nil
+}
+
+// TaskLogsURL returns a task detail link at the console origin root.
+// A task ID must be a single identifier segment.
+func (c Config) TaskLogsURL(taskID string) string {
+	base := webConsoleBase(c.WebConsoleBaseURL)
+	if base == nil || !identifierRe.MatchString(taskID) {
+		return ""
+	}
+	target := base.JoinPath("tasks", taskID)
+	target.RawQuery = "tab=logs"
+	return target.String()
+}
+
+var webConsoleHost = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?$`)
+
+func webConsoleBase(raw string) *url.URL {
+	if raw == "" || len(raw) > 1024 || strings.ContainsAny(raw, "\\?#") ||
+		strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return nil
+	}
+	base, err := url.Parse(raw)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil ||
+		base.RawPath != "" || (base.Path != "" && base.Path != "/") {
+		return nil
+	}
+	host := base.Hostname()
+	if strings.HasPrefix(base.Host, "[") {
+		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return nil
+		}
+	} else if !webConsoleHost.MatchString(host) || strings.Contains(host, "..") {
+		return nil
+	}
+	if strings.HasSuffix(base.Host, ":") {
+		return nil
+	}
+	if port := base.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil
+		}
+	}
+	return base
 }
 
 func validateBaseURL(field, raw string) error {

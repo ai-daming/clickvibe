@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 14
+const schemaVersion = 23
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -629,6 +629,123 @@ func migrateLegacyAuditPending(tx *Tx) error {
 	}
 	return nil
 }
+
+const migrationV15 = `
+CREATE TABLE IF NOT EXISTS attention_comment_receipts (
+	attention_id INTEGER NOT NULL REFERENCES attentions(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (attention_id,comment_id)
+);
+CREATE TABLE IF NOT EXISTS lead_turn_inputs (
+	turn_id INTEGER NOT NULL REFERENCES actor_turns(id),
+	message_id INTEGER NOT NULL REFERENCES actor_mailbox(id),
+	PRIMARY KEY (turn_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS lead_decisions (
+	turn_id INTEGER PRIMARY KEY REFERENCES actor_turns(id),
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	action TEXT NOT NULL CHECK (action IN ('answer','needs_input','done','review','no_changes')),
+	decision_json TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('pending','started','completed','superseded','uncertain')),
+	outcome TEXT NOT NULL DEFAULT '',
+	effect TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS lead_unsettled_decision ON lead_decisions(task_id)
+	WHERE status IN ('pending','started','uncertain');
+PRAGMA user_version = 15;
+`
+
+func migrateV16(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"authorization_turn_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"repo", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM pragma_table_info('lead_github_edits') WHERE name=?
+		)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE lead_github_edits ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS github_task_comment_receipts (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	comment_id INTEGER NOT NULL,
+	PRIMARY KEY (task_id, comment_id)
+);
+PRAGMA user_version = 16;
+`)
+	return err
+}
+
+// Recover only the verbatim public projection still in the SSE window.
+const migrationV17 = `
+CREATE TABLE lead_public_replies (
+ turn_id INTEGER PRIMARY KEY REFERENCES lead_decisions(turn_id),
+ task_id TEXT NOT NULL REFERENCES tasks(id),
+ status TEXT NOT NULL,
+ text TEXT NOT NULL,
+ accepted_at INTEGER NOT NULL
+);
+WITH events AS (
+ SELECT id, task_id, run_id, created_at,
+        CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload
+ FROM api_events WHERE type='task.lead_reply'
+)
+INSERT INTO lead_public_replies(turn_id,task_id,status,text,accepted_at)
+SELECT d.turn_id,d.task_id,d.action,json_extract(e.payload,'$.text'),e.created_at
+FROM events e JOIN lead_decisions d ON d.task_id=e.task_id AND d.turn_id=e.run_id
+WHERE json_extract(e.payload,'$.task_id')=d.task_id
+ AND json_type(e.payload,'$.turn_id')='integer'
+ AND json_extract(e.payload,'$.turn_id')=d.turn_id
+ AND json_type(e.payload,'$.decision_id')='integer'
+ AND json_extract(e.payload,'$.decision_id')=d.turn_id
+ AND json_extract(e.payload,'$.status')=d.action
+ AND json_type(e.payload,'$.text')='text'
+ AND e.created_at>0
+ORDER BY e.id
+ON CONFLICT(turn_id) DO NOTHING;
+CREATE INDEX lead_public_replies_by_task ON lead_public_replies(task_id,accepted_at,turn_id);
+PRAGMA user_version = 17;
+`
+
+// verification_records stores append-only evidence by task, source and
+// daemon-supplied request ID.
+const migrationV20 = `
+CREATE TABLE IF NOT EXISTS verification_records (
+	id INTEGER PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	source TEXT NOT NULL CHECK (source IN ('ci','worker','reviewer','human')),
+	request_id TEXT NOT NULL,
+	evidence_json TEXT NOT NULL,
+	UNIQUE (task_id, source, request_id)
+);
+CREATE INDEX IF NOT EXISTS verification_records_by_task ON verification_records (task_id, id);
+PRAGMA user_version = 20;
+`
+
+// Worker actors retain the Issue snapshot they started with across adoption.
+// Older mixed-shape databases may already contain the column.
+func migrateV21(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors')
+		WHERE name='verification_issue_digest')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE task_actors ADD COLUMN verification_issue_digest TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 21")
+	return err
+}
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -717,12 +834,135 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 14:
+			if _, err := tx.Exec(migrationV15); err != nil {
+				return err
+			}
+			fallthrough
+		case 15:
+			if err := migrateV16(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 16:
+			if _, err := tx.Exec(migrationV17); err != nil {
+				return err
+			}
+			fallthrough
+		case 17:
+			if err := migrateV18(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 18:
+			if err := migrateV19(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 19:
+			if _, err := tx.Exec(migrationV20); err != nil {
+				return err
+			}
+			fallthrough
+		case 20:
+			if err := migrateV21(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 21:
+			if err := migrateV22(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 22:
+			if err := migrateV23(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+// migrateV18 appends the task-durable external merge state on top of the
+// incoming v17 boundary. An empty column preserves the absence of state on
+// legacy rows.
+func migrateV18(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "external_merge_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN external_merge_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 18")
+	return err
+}
+
+// migrateV19 appends the Reviewer verification snapshot. An empty column
+// preserves the absence of a snapshot on legacy rows.
+func migrateV19(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "reviewer_verification_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN reviewer_verification_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 19")
+	return err
+}
+
+// migrateV22 appends the execution generation counter behind the SaveTask
+// CAS guard. Legacy rows start with a zero generation; databases that
+// already carry the column (rewound mixed-shape lineages) skip the add and
+// keep their counters.
+func migrateV22(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "execution_generation")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN execution_generation INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 22")
+	return err
+}
+
+// migrateV23 creates the intake_sessions table backing the Feishu intake
+// scheduler. Sessions are keyed by connector and conversation so a given
+// chat can only carry one active intake session.
+func migrateV23(tx *Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS intake_sessions (
+		id TEXT PRIMARY KEY,
+		owner TEXT NOT NULL,
+		connector TEXT NOT NULL,
+		conversation TEXT NOT NULL,
+		repo TEXT NOT NULL,
+		status TEXT NOT NULL,
+		next_at INTEGER NOT NULL,
+		data BLOB NOT NULL,
+		UNIQUE(connector, conversation)
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_due ON intake_sessions(next_at) WHERE next_at > 0"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_intake_sessions_repo ON intake_sessions(repo COLLATE NOCASE)"); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 23")
+	return err
 }
 
 func migrateV3(tx *Tx) error {

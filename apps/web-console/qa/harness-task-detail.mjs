@@ -838,15 +838,21 @@ function installActionWrapper(frame) {
         return Promise.resolve(errorResponse(500, 'internal_error', 'verifier crashed for password=fixture-secret'))
       }
       if (state.post === 'lost-response') {
-        // Forward the write to the real fixture server, confirm it applied,
-        // then discard the response: the page must treat the outcome as
-        // unknown and recover through the snapshot GET readback.
+        // Discard only the first receipt, after the fixture applies the write.
+        // Later POSTs reach the fixture and return their real receipts.
+        state.post = 'passthrough'
         return originalFetch(input, init).then(async (response) => {
           if (response.ok) {
             const payload = await response.json()
             state.appliedRevision = payload && payload.task ? payload.task.revision : null
           }
-          throw new TypeError('Failed to fetch')
+          // Synthetic cause: the secret near the head, a newline, and a tail
+          // far past the console's 280-char diagnostic bound, to exercise
+          // redaction and single-line normalization of the surfaced failure.
+          throw new TypeError(
+            'Failed to fetch\npassword=fixture-secret\nsynthetic lost-response padding: ' +
+              '0123456789abcdef'.repeat(24),
+          )
         })
       }
     }
@@ -880,7 +886,11 @@ async function beginActionFlow(rules) {
   await emit('updated')
   await waitFor(() => {
     const refreshing = q(FRAME_390, '[data-testid="controls-stale"]') !== null
-    return !refreshing && q(FRAME_390, '[data-testid="action-reply"]') !== null
+    return (
+      !refreshing &&
+      textOf(FRAME_390, '[data-testid="task-revision"]') === 'rev 11' &&
+      q(FRAME_390, '[data-testid="action-reply"]') !== null
+    )
   }, Boolean)
   // A previous flow's failure note must not leak into this flow's assertions.
   if (q(FRAME_390, '[data-testid="action-error-dismiss"]') !== null) {
@@ -907,9 +917,6 @@ function assertRedacted(problems, diagnostic) {
   if (!diagnostic.includes('password=***')) problems.push('secret not redacted')
   if (diagnostic.includes('fixture-secret')) problems.push('secret leaked')
 }
-
-const realReplyPosts = (entries) =>
-  countMatching(entries, (entry) => entry.method === 'POST' && entry.path === `/api/v1/tasks/${TASK_ID}/reply`)
 
 // --- F2 409: definitive conflict, redacted cause, no unconditional retry -----
 async function flowConflict409() {
@@ -994,58 +1001,113 @@ async function flowReplay500() {
   }
 }
 
-// --- F2 lost response: write applied, response discarded, query refreshes ---
+// --- F4 lost response: the applied reply stays blocked after readback -------
 async function flowLostResponse() {
   try {
     const state = await beginActionFlow({ post: 'lost-response' })
-    typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
-    clickIn(FRAME_390, '[data-testid="action-reply"]')
-    await waitFor(
-      () => textOf(FRAME_390, '[data-testid="action-error-message"]'),
-      (text) => text.length > 0,
-    )
-    const diagnostic = textOf(FRAME_390, '[data-testid="action-error-message"]')
+    const input = '[data-testid="action-text-reply"]'
+    const button = '[data-testid="action-reply"]'
+    const blocked = '[data-testid="action-retry-blocked"][data-action="reply"]'
+    const visibleText = (selector) => {
+      const element = q(FRAME_390, selector)
+      return element?.checkVisibility() ? element.innerText.trim().replace(/\s+/g, ' ') : ''
+    }
+    const freshRunning = (revision) =>
+      textOf(FRAME_390, '[data-testid="task-revision"]') === 'rev ' + revision &&
+      visibleText('[data-testid="controls-state"]') === 'Running' &&
+      visibleText('[data-testid="task-state-badge"]') === 'Running' &&
+      q(FRAME_390, '[data-testid="controls-stale"]') === null
+
+    const oldBody = JSON.stringify({ attention_id: 42, revision: 11, text: REPLY_TEXT })
+    const newText = 'Please include the route in the smoke test.'
+    const newBody = JSON.stringify({ text: newText })
+    const expectReplyPosts = async (bodies) => {
+      const recorded = (await requests()).filter(
+        (entry) => entry.method === 'POST' && entry.path === `/api/v1/tasks/${TASK_ID}/reply`,
+      )
+      if (state.posts.length !== bodies.length || recorded.length !== bodies.length) {
+        throw new Error(
+          `expected ${bodies.length} reply POSTs, saw ${state.posts.length} in browser and ${recorded.length} on wire`,
+        )
+      }
+      for (const [index, body] of bodies.entries()) {
+        const sent = state.posts[index]
+        const received = recorded[index]
+        if (
+          sent.body !== body ||
+          received.body !== body ||
+          !UUID_PATTERN.test(sent.key ?? '') ||
+          received.idempotencyKey !== sent.key ||
+          !hasSession(received) ||
+          !received.contentType.startsWith('application/json')
+        ) {
+          throw new Error(`reply POST ${index + 1} had unexpected body, key, or authentication`)
+        }
+      }
+    }
+
+    typeInto(FRAME_390, input, REPLY_TEXT)
+    clickIn(FRAME_390, button)
+    await waitFor(() => freshRunning(12) && visibleText(blocked) !== '', Boolean)
+    const diagnosticSelector = '[data-testid="action-error-message"]'
+    const diagnostic = textOf(FRAME_390, diagnosticSelector)
     const problems = []
+    if (!visibleText(diagnosticSelector)) problems.push('failure reason was not visible')
     if (!diagnostic.includes('could not be confirmed')) problems.push('no unconfirmed framing')
     if (!diagnostic.includes('outcome is unknown')) problems.push('no unknown-outcome framing')
-    if (!diagnostic.includes('Failed to fetch')) problems.push('real cause missing')
+    if (!diagnostic.includes('Failed to fetch')) problems.push('transport cause missing')
     if (diagnostic.includes('Idempotency-Key')) problems.push('original failure offered replay on an advanced task')
     assertBoundedSingleLine(problems, diagnostic)
+    assertRedacted(problems, diagnostic)
+    if (diagnostic.length > 280 || !diagnostic.endsWith('…')) problems.push('long transport cause was not clipped')
     if (diagnostic.includes(FIXTURE_PASSWORD)) problems.push('password echoed back')
-    // The write DID reach the fixture before the response was discarded.
-    if (state.appliedRevision !== 12) problems.push('fixture did not record the applied write')
-    if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
-    // The invalidated task query refreshes status and phase in order.
-    await waitFor(
-      () => textOf(FRAME_390, '[data-testid="task-revision"]'),
-      (text) => text === 'rev 12',
-    )
-    // Recovery is described from the CURRENT fresh snapshot: the reply action
-    // is gone in the Running phase, so no retry offer is rendered.
-    await waitFor(
-      () => textOf(FRAME_390, '[data-testid="action-recovery"]'),
-      (text) => text.includes('no longer available while the task is running'),
-    )
-    if (textOf(FRAME_390, '[data-testid="controls-state"]') !== 'Running') {
-      problems.push('controls did not reach Running')
+
+    const guidance =
+      "Send reply is paused because the previous attempt's outcome is unknown and the task changed " +
+      '(revision 11 → 12). Review the refreshed task before sending a new instruction.'
+    if (visibleText(blocked) !== guidance || visibleText('[data-testid="action-recovery"]') !== guidance) {
+      problems.push('missing fresh-snapshot recovery guidance')
     }
-    if (q(FRAME_390, '[data-testid="action-steer"]') === null) problems.push('steer control missing')
-    if (q(FRAME_390, '[data-testid="action-text-reply"]') !== null) {
-      problems.push('answered reply control still offered')
+    const draft = q(FRAME_390, input)
+    if (!draft?.checkVisibility() || draft.value !== REPLY_TEXT || draft.disabled) {
+      problems.push('original draft was not preserved in the editable textarea')
     }
-    if (q(FRAME_390, '[data-testid="action-retry-note"]') !== null) {
+    if (q(FRAME_390, '[data-testid="action-error-draft"]') !== null) problems.push('unexpected read-only draft')
+    if (q(FRAME_390, '[data-testid="attention-card"]') !== null) problems.push('resolved attention still displayed')
+    if (!q(FRAME_390, button)?.disabled || visibleText(button) !== 'Send reply') {
+      problems.push('original draft did not disable the visible reply button')
+    }
+    if (q(FRAME_390, '[data-testid="action-retry-note"]') !== null)
       problems.push('stale replay note on an advanced task')
-    }
-    // The preserved draft stays visible read-only inside the alert.
-    if (q(FRAME_390, '[data-testid="action-error-draft"]') === null) problems.push('preserved draft missing')
-    if (!textOf(FRAME_390, '[data-testid="action-error-draft"]').includes(REPLY_TEXT)) {
-      problems.push('preserved draft lost its text')
-    }
-    const recorded = await requests()
-    if (realReplyPosts(recorded) !== 1) problems.push('expected one real POST, saw ' + realReplyPosts(recorded))
-    if (state.detailGets < 1) problems.push('refresh GET through the task query missing')
+    if (state.appliedRevision !== 12) problems.push('fixture did not apply the original POST')
+    if (state.detailGets !== 1) problems.push(`expected one readback GET, saw ${state.detailGets}`)
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
-    mark('m-lost-response', true, 'lost response ok')
+    clickIn(FRAME_390, button)
+    await expectReplyPosts([oldBody])
+
+    // Changes to outer whitespace still express the same intent.
+    const paddedOld = `  ${REPLY_TEXT}\n`
+    typeInto(FRAME_390, input, paddedOld)
+    await waitFor(() => q(FRAME_390, input)?.value === paddedOld && visibleText(blocked) === guidance, Boolean)
+    if (!q(FRAME_390, button)?.disabled) throw new Error('whitespace-only edit enabled a replay')
+    clickIn(FRAME_390, button)
+    await expectReplyPosts([oldBody])
+
+    typeInto(FRAME_390, input, `  ${newText}\n`)
+    await waitFor(() => q(FRAME_390, button)?.disabled === false, Boolean)
+    if (visibleText(blocked) !== '') throw new Error('new draft still showed the old reply block')
+    clickIn(FRAME_390, button)
+    await waitFor(
+      () =>
+        freshRunning(13) && q(FRAME_390, input)?.value === '' && q(FRAME_390, '[data-testid="action-error"]') === null,
+      Boolean,
+    )
+    // Keep observing briefly after the second readback for automatic retries.
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800))
+    await expectReplyPosts([oldBody, newBody])
+    if (state.posts[0].key === state.posts[1].key) throw new Error('new draft reused the old idempotency key')
+    if (state.detailGets !== 2) throw new Error(`expected two refresh GETs in total, saw ${state.detailGets}`)
+    mark('m-lost-response', true, 'lost response reconciled, old reply blocked, new reply sent once')
   } catch (error) {
     mark('m-lost-response', false, 'lost response FAIL: ' + error.message)
   }
@@ -1122,7 +1184,7 @@ async function flowWrite() {
     if (JSON.stringify(body) !== JSON.stringify(expected)) problems.push('body ' + post.body)
     await waitFor(() => textOf(FRAME_390, '[data-testid="task-revision"]') === 'rev 12', Boolean)
     await waitFor(() => textOf(FRAME_390, '[data-testid="controls-state"]') === 'Running', Boolean)
-    if (q(FRAME_390, '[data-testid="action-steer"]') === null) problems.push('running controls missing')
+    if (q(FRAME_390, '[data-testid="action-reply"]') === null) problems.push('running controls missing')
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
     mark('m-write', true, 'legal write ok')
   } catch (error) {

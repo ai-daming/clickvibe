@@ -1,14 +1,99 @@
 package intake
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestCodexTerminalSummaryAfterClarificationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, cause, guidance string
+		err                          error
+	}{
+		{"provider", summaryProviderAuthRetryPhase, "HTTP 401", "检查 Codex 服务密钥", errCodexProviderAuth},
+		{"server", summaryProviderServerRetryPhase, "HTTP 500", "", &codexProviderServerFailure{status: 500}},
+		{"snapshot", summarySnapshotRetryPhase, "407", "检查代理认证", &codexSnapshotFailure{
+			phase: "snapshot", cause: "proxy authentication failed (407)", proxyAuth: true,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				fs, gh := newFakeStore(), &fakeGH{}
+				in := pfSeedIntake(t, fs, "codex-terminal-round")
+				generic := &retryExitAgent{err: errors.New("generic clarification failure")}
+				s, _, _ := newTestService(t, scopeDeliveryReadFailure{fs}, generic, gh)
+				pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, "修复导出按钮", false)
+				s.recordScopeReply(ctx, &in, "修复导出按钮。请回复确认建单。", "scope", scopeIntent)
+				deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
+				addConfirmation := func(id string) {
+					t.Helper()
+					at := time.Now().Add(-time.Second)
+					if _, err := fs.AddMessage(ctx, store.Message{
+						IntakeID: in.ID, MessageID: id, Role: RoleUser, SenderOpenID: in.RequesterOpenID,
+						Text: confirmIssueText, SentAt: at, CreatedAt: at,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				const decision, receipt = "confirmation", "om_intake_card"
+				addConfirmation(decision)
+				s.processIntake(ctx, in)
+				anchor := intakeCardKey(in.ID, decision)
+				first := intakeAnalysisRoundKey(in.ID, decision, 1)
+				setRetryTestReceipt(t, ctx, fs, anchor, store.OutboxSent, receipt)
+				setRetryTestReceipt(t, ctx, fs, first, store.OutboxSent, receipt)
+				prior, err := fs.OutboxItem(ctx, first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal := &summaryFailureAgent{err: tc.err}
+				// Once the delivered-scope read recovers, the same decision can authorize a summary.
+				s, _, _ = newTestService(t, fs, terminal, gh)
+				s.processIntake(ctx, in)
+				if generic.runs != 1 || terminal.callCount() != 1 || terminal.calls[0].phase != phaseSummary {
+					t.Fatalf("round 2 did not reach authorized summary: calls=%+v", terminal.calls)
+				}
+				final, err := fs.OutboxItem(ctx, intakeAnalysisRoundKey(in.ID, decision, 2))
+				var p store.OutboundPayload
+				if err != nil || json.Unmarshal(final.Payload, &p) != nil || p.IntakeCard == nil ||
+					p.IntakeCard.Phase != tc.phase || !p.IntakeCard.Finished || p.IntakeCard.Anchor != anchor ||
+					!strings.Contains(p.Text, "建单摘要") || !strings.Contains(p.Text, tc.cause) ||
+					!strings.Contains(p.Text, tc.guidance) || !strings.Contains(p.Text, "需求提出人原样重发刚才的确认消息") ||
+					(tc.guidance == "" && strings.Contains(p.Text, "服务密钥")) ||
+					strings.ContainsAny(p.Text, "\r\n") || strings.Contains(p.Text, "点点会重试") {
+					t.Errorf("round 2 terminal notice: %s, %v", final.Payload, err)
+				}
+				if current, err := fs.OutboxItem(ctx, first); err != nil ||
+					current.Status != prior.Status || current.MessageID != prior.MessageID || !bytes.Equal(current.Payload, prior.Payload) {
+					t.Errorf("round 1 receipt changed: %+v, %v", current, err)
+				}
+				s, _, _ = newTestService(t, fs, terminal, gh)
+				s.processIntake(ctx, in)
+				if terminal.callCount() != 1 || gh.createCount() != 0 || len(gh.cfgDirs) != 0 {
+					t.Errorf("terminal failure replay: calls=%d, creates=%d, GitHub=%v", terminal.callCount(), gh.createCount(), gh.cfgDirs)
+				}
+				addConfirmation("repeat")
+				restored := &summaryFailureAgent{res: completeResult("repeat")}
+				restored.res.DecisionSenderOpenID = in.RequesterOpenID
+				s, _, _ = newTestService(t, fs, restored, gh)
+				s.processIntake(ctx, in)
+				if restored.callCount() != 1 || restored.calls[0].phase != phaseSummary ||
+					restored.calls[0].authority.messageID != "repeat" || gh.createCount() != 1 {
+					t.Errorf("exact repeat failed to recover authorization: calls=%+v creates=%d", restored.calls, gh.createCount())
+				}
+			})
+		})
+	}
+}
 
 type summaryFailureAgent struct {
 	fakeAgent
@@ -143,6 +228,82 @@ func TestRunnerSummaryTimeoutRequiresExactFreshOwnerDecision(t *testing.T) {
 func (a *summaryFailureAgent) Intake(_ context.Context, req Request) (Result, error) {
 	a.calls = append(a.calls, req)
 	return a.res, a.err
+}
+
+func TestCodexProviderAuthPreflightAndDedupeNotices(t *testing.T) {
+	for _, pf := range []struct {
+		name, status, keyAdvice string
+		err                     error
+	}{
+		{"auth", "HTTP 401", "请联系管理员检查 Codex 服务密钥", errCodexProviderAuth},
+		{"server500", "HTTP 500", "", &codexProviderServerFailure{status: 500}},
+	} {
+		for _, name := range []string{"preflight delivery pending", "preflight authorized summary", "dedupe"} {
+			t.Run(pf.name+"/"+name, func(t *testing.T) {
+				ctx := t.Context()
+				fs, gh := newFakeStore(), &fakeGH{}
+				be := &failedSummaryNoticeStore{fakeStore: fs}
+				agent := &summaryFailureAgent{err: pf.err}
+				s, _, _ := newTestService(t, be, agent, gh)
+				in := pfSeedIntake(t, fs, "provider-"+pf.name)
+				decision, phase, guidance := confirmIssueText, "需求澄清", "等待预检结果通知送达"
+				var dedupeCalls int
+				wantPhase, wantReads := phaseDiscussion, 0
+				if name != "dedupe" {
+					pfAddUser(t, fs, in.ID, "original", in.RequesterOpenID, "请支持导出", true)
+					pfAddMarker(t, fs, in.ID, "original", "已核对：支持 UTF-8 导出")
+				}
+				switch name {
+				case "preflight authorized summary":
+					pfSeedDeliveredNotice(t, fs, in.ID, "original")
+					pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, "还要支持 GBK 编码的导出", false)
+					s.recordScopeReply(ctx, &in, "还要支持 GBK 编码的导出。请回复确认建单。", "scope", scopeIntent)
+					deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
+					phase, guidance, wantPhase = "建单摘要", "差异", phaseSummary
+				case "dedupe":
+					phase, guidance, wantPhase, wantReads = "相似 Issue 核对", "范围", phaseSummary, 1
+					decision = "请新建 Issue：修复导出按钮坏了"
+					agent.err = nil
+					agent.res = Result{Intent: IntentComplete, DecisionMessageID: "decision",
+						DecisionSenderOpenID: in.RequesterOpenID, Draft: pfValidDraft("修复导出按钮")}
+					agent.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
+						dedupeCalls++
+						return DedupeResult{}, pf.err
+					}
+					gh.issues = []IssueRef{{Number: 1, Title: "导出"}}
+					be.failOnce = true
+				}
+				pfAddUser(t, fs, in.ID, "decision", in.RequesterOpenID, decision, false)
+				s.processIntake(ctx, in)
+				if name == "dedupe" {
+					if _, err := fs.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, "decision")); !errors.Is(err, store.ErrNotFound) {
+						t.Fatalf("expected injected notice enqueue failure: %v", err)
+					}
+				}
+				s, _, _ = newTestService(t, be, agent, gh)
+				s.processIntake(ctx, in)
+				notices := fs.noticeTexts()
+				if len(notices) == 0 {
+					t.Fatal("missing persisted provider notice")
+				}
+				notice := notices[len(notices)-1]
+				if !strings.Contains(notice, phase) || !strings.Contains(notice, guidance) ||
+					!strings.Contains(notice, pf.keyAdvice) || !strings.Contains(notice, pf.status) ||
+					(pf.keyAdvice == "" && strings.Contains(notice, "服务密钥")) ||
+					strings.Contains(notice, "点点会重试") ||
+					(name == "preflight delivery pending" && strings.Contains(notice, confirmIssueText)) {
+					t.Fatalf("unexpected persisted guidance: %q", notice)
+				}
+				fresh, err := fs.IntakeByID(ctx, in.ID)
+				if err != nil || fresh.State != StateCollecting || fresh.DuplicateIssueKey != "" ||
+					agent.callCount() != 1 || agent.calls[0].phase != wantPhase ||
+					len(gh.cfgDirs) != wantReads || gh.createCount() != 0 || dedupeCalls != wantReads {
+					t.Fatalf("unexpected replay or promotion: state=%+v err=%v turns=%+v dedupe=%d GitHub=%v creates=%d",
+						fresh, err, agent.calls, dedupeCalls, gh.cfgDirs, gh.createCount())
+				}
+			})
+		}
+	}
 }
 
 func TestSummaryFailurePreservesCollectingHistoryAndFiles(t *testing.T) {

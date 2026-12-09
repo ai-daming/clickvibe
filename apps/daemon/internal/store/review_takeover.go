@@ -80,10 +80,19 @@ func (tx *Tx) RecordHumanReview(a Attention, verdict HumanReview) error {
 
 // LatestHumanReview reads the durable audit from resolved takeover attentions.
 func (s *Store) LatestHumanReview(ctx context.Context, taskID string) (*HumanReview, error) {
+	return readHumanReview(s.db.QueryRowContext(ctx, latestHumanReviewQuery, taskID, AttentionReviewTakeover, ReviewTakeoverChannel))
+}
+
+func (tx *Tx) LatestHumanReview(taskID string) (*HumanReview, error) {
+	return readHumanReview(tx.QueryRow(latestHumanReviewQuery, taskID, AttentionReviewTakeover, ReviewTakeoverChannel))
+}
+
+const latestHumanReviewQuery = `SELECT response_text FROM attentions
+	WHERE task_id=? AND kind=? AND resolved_by_channel=? ORDER BY id DESC LIMIT 1`
+
+func readHumanReview(row rowScanner) (*HumanReview, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT response_text FROM attentions
-		WHERE task_id=? AND kind=? AND resolved_by_channel=? ORDER BY id DESC LIMIT 1`,
-		taskID, AttentionReviewTakeover, ReviewTakeoverChannel).Scan(&raw)
+	err := row.Scan(&raw)
 	if err = ifMissing(err); errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -105,6 +114,11 @@ var (
 	ErrReviewForbidden = errors.New("sign in with a Web Console administrator account to submit an independent verdict")
 	ErrReviewStale     = fmt.Errorf("%w: refresh task details and verify the live PR, target base and Issue before resubmitting", ErrConflict)
 	ErrReviewPayload   = errors.New("provide the current attention ID, revision, candidate binding and a supported verdict")
+	// ErrReviewChecksNotGreen rejects a human pass while required hosted checks
+	// on the candidate are pending or failing; changes_requested stays accepted
+	// so code feedback remains early. Wraps ErrConflict, mapping to the
+	// existing 409 class without a wire-level change.
+	ErrReviewChecksNotGreen = fmt.Errorf("%w: required hosted CI checks are pending or failing on this candidate; wait for checks to go green before submitting pass, or submit changes_requested", ErrConflict)
 )
 
 type ReviewSubmission struct {
@@ -161,6 +175,10 @@ type ReviewObservation struct {
 	Head         string
 	Jobs         []string
 	Requirements []review.Requirement
+	// HostedChecksNotGreen reports pending or failing required hosted checks
+	// on the live candidate (!ChecksGreen || ChecksPending). Only the
+	// non-queue runner sets it; the native queue leaves it false.
+	HostedChecksNotGreen bool
 }
 
 // WithReviewObservation carries a live read for this action into its write
@@ -179,6 +197,13 @@ const reviewVerificationRef = "review_verification_v1"
 type ReviewVerification struct {
 	ReviewBinding
 	Requirements []review.RequirementStatus `json:"requirements"`
+}
+
+// ReviewerVerification records the Issue's evaluated requirements for an
+// ordinary Reviewer verdict and the digest of the frozen PR title and body.
+type ReviewerVerification struct {
+	ReviewVerification
+	PRDigest string `json:"pr_digest"`
 }
 
 func (a Attention) ReviewVerification() *ReviewVerification {

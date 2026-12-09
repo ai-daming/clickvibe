@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -87,6 +88,66 @@ func TestPiTurnsAcrossDetachedWorkerControllers(t *testing.T) {
 	if err != nil || len(messages) != 1 || !strings.Contains(string(messages[0].Payload), "handoff assignment") {
 		t.Fatalf("queued assignment after quiesce = %+v, err = %v", messages, err)
 	}
+}
+
+func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
+	turns := NewPiTurns(1)
+	resume := turns.PauseAdmission()
+	t.Cleanup(resume)
+	c, db, task := startPiWorkerController(t, mockPiWorkerSessions(t, turns))
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	w := spawnPiWorker(t, c, "slot wait")
+	waitPiWorkerAction(t, c, w.WorkerID, errPiAdmission.Error())
+	if err := dialogueReply(ctx, db, task.ID, "Stop before the Pi slot opens"); err != nil {
+		t.Fatal(err)
+	}
+	h := &controllerHarness{ctx: ctx, db: db, task: task, c: c}
+	h.awaitLeadMailboxEmpty(t)
+	leadTurn := h.lastTurn(t, store.LeadActorID(task.ID))
+	resume()
+	h.awaitActor(t, w.WorkerID, store.ActorIdle)
+	waitPiWorkerAction(t, c, w.WorkerID, "worker_dispatch_deferred")
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		rows, err := db.PendingActorMessages(ctx, task.ID, w.WorkerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		nextValue(t, ctx, ticker.C)
+	}
+	if wire := piWireCount(w.WorktreePath, "prompt"); wire != 0 {
+		t.Fatalf("stale Pi prompts=%d", wire)
+	}
+	rows, err := db.ListActorMessages(ctx, task.ID, 20)
+	if err != nil || len(rows) != 2 || rows[0].ToActorID != w.WorkerID || rows[0].Status != "dropped" || rows[1].Status != "delivered" {
+		t.Fatalf("Pi assignment and receipt: %+v (%v)", rows, err)
+	}
+	if got := h.lastTurn(t, w.WorkerID); got.Status != store.TurnAborted {
+		t.Fatalf("unissued Pi turn: %+v", got)
+	}
+	if _, err := c.Send(ctx, w.WorkerID, "fresh after slot admission", false); err != nil {
+		t.Fatal(err)
+	}
+	waitPiWireCount(t, w.WorktreePath, "prompt", 1)
+	if _, err := c.Abort(ctx, w.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	var assignment struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(rows[0].Payload, &assignment); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkerMailboxOrder(t, h, w.WorkerID, leadTurn.ID, assignment.Message, "fresh after slot admission")
+	if rows, err := db.ActorTurns(ctx, task.ID, w.WorkerID); err != nil || len(rows) != 2 || piWireCount(w.WorktreePath, "prompt") != 1 {
+		t.Fatalf("Worker turns=%d prompts=%d err=%v", len(rows), piWireCount(w.WorktreePath, "prompt"), err)
+	}
+	t.Log("Pi slot reopened after Lead receipt: stale wire prompts=0, fresh wire prompts=1, aborted pre-issue turns=1, total turns=2")
 }
 
 func startPiWorkerController(t *testing.T, ds *DetachedSessions) (*TaskController, *store.Store, store.Task) {

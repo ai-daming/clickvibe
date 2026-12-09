@@ -21,6 +21,7 @@ tags:
   - name: repos
   - name: discovery
   - name: maintenance
+  - name: intake
   - name: tasks
   - name: events
   - name: stats
@@ -528,6 +529,147 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /api/v1/intakes:
+    get:
+      tags: [intake]
+      operationId: listIntakes
+      summary: 列出当前账户或渠道的需求会话
+      description: Web Cookie 只读所属会话。可信渠道使用 Bearer 并提供 connector。
+      parameters:
+        - { name: connector, in: query, schema: { type: string } }
+        - { name: conversation, in: query, schema: { type: string } }
+        - name: active
+          in: query
+          description: 渠道轮询时只读未结会话和待绑定的成功会话。指定 conversation 时允许读取终态。
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: 需求会话快照
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [intakes]
+                properties:
+                  intakes: { type: array, items: { $ref: '#/components/schemas/IntakeSession' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [intake]
+      operationId: createIntake
+      summary: 创建需求会话
+      description: Web 必须携带幂等键，身份从 Cookie 取得。可信渠道必须提供 origin，重复渠道会话和输入返回已有会话。
+      parameters:
+        - { name: Idempotency-Key, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [repo, input]
+              properties:
+                repo: { type: string }
+                origin: { $ref: '#/components/schemas/IntakeOrigin' }
+                input: { $ref: '#/components/schemas/IntakeInput' }
+      responses:
+        '200': { $ref: '#/components/responses/IntakeSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/intakes/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [intake]
+      operationId: getIntake
+      summary: 读回需求会话的最新状态
+      responses:
+        '200': { $ref: '#/components/responses/IntakeSnapshot' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/intakes/{id}/inputs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [intake]
+      operationId: addIntakeInput
+      summary: 提交会话消息、动作或渠道回执
+      description: 消息 ID 唯一，同一 ID 的相同内容可重放。网页动作须针对当前 revision。实际送达和话题绑定回执只接受可信渠道 Bearer。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IntakeInput' }
+      responses:
+        '200': { $ref: '#/components/responses/IntakeSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/intakes/{id}/reconcile:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [intake]
+      operationId: reconcileIntakeWrite
+      summary: 记录管理员对未知 GitHub 写入结果的核对
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision]
+              properties:
+                revision: { type: integer, format: int64 }
+                issue_number: { type: integer, minimum: 1, description: 核对出的本仓库 Issue 编号，仅适用于建单阶段 }
+                reopen: { const: true, description: 已核对无需关联 Issue，重新收集需求并取得确认 }
+              oneOf:
+                - required: [issue_number]
+                - required: [reopen]
+      responses:
+        '200': { $ref: '#/components/responses/IntakeSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 仅接受 Daemon Bearer 凭据
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502':
+          description: GitHub Issue 读取失败
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/v1/intakes/pending:
+    get:
+      tags: [intake]
+      operationId: getIntakePendingBinding
+      summary: 查询飞书新话题是否要等待原 Intake 绑定
+      security:
+        - bearerAuth: []
+      parameters:
+        - { name: repo, in: query, required: true, schema: { type: string } }
+        - { name: issue_key, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 当前仓库的待绑定状态
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending]
+                properties:
+                  pending: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /api/v1/tasks:
     get:
       tags: [tasks]
@@ -571,7 +713,7 @@ paths:
         - $ref: '#/components/parameters/TaskId'
       responses:
         '200':
-          description: Task 字段直接内嵌，附带 runs、run_tree 与 attention
+          description: Task 字段直接内嵌，附带 runs、run_tree、attention 以及已有的公开 Lead 答复
           content:
             application/json:
               schema:
@@ -813,6 +955,7 @@ paths:
         Last-Event-ID 头优先于 after 查询参数；两者均为非负 int64 十进制字符串。
         事件 ID 单调持久化。先读取 GET /tasks，使用快照的 stream_cursor 订阅其后的事件。游标超出窗口时发送 resync 控制帧（reason:cursor_outside_window，
         无 id，附 stream_cursor），随后连接关闭，客户端应重新拉取 GET /tasks。
+        客户端可通过 GET /api/v1/tasks/{id} 的 lead_replies 读回公开答复。SSE 的 task.lead_reply 不含 accepted_at。
       operationId: streamEvents
       parameters:
         - name: Last-Event-ID
@@ -833,6 +976,10 @@ paths:
               x-event-data-schemas:
                 task.updated:
                   $ref: '#/components/schemas/TaskUpdatedEvent'
+                task.lead_reply:
+                  $ref: '#/components/schemas/LeadReplyEvent'
+                task.lead_action:
+                  $ref: '#/components/schemas/LeadActionEvent'
                 attention.changed:
                   $ref: '#/components/schemas/Attention'
                 run.started:
@@ -976,6 +1123,13 @@ components:
       schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
 
   responses:
+    IntakeSnapshot:
+      description: 需求会话及允许的下一步动作
+      headers:
+        Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/IntakeSession' }
     MaintenanceBodyTooLarge:
       description: JSON 请求体超过 1048576 字节
       content:
@@ -1055,6 +1209,70 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
 
   schemas:
+    IntakeOrigin:
+      type: object
+      additionalProperties: false
+      required: [connector, conversation, requester]
+      properties:
+        connector: { type: string, minLength: 1 }
+        conversation: { type: string, minLength: 1 }
+        requester: { type: string, minLength: 1 }
+    IntakeAttachment:
+      type: object
+      additionalProperties: false
+      required: [name, content_type]
+      properties:
+        name: { type: string }
+        content_type: { type: string }
+        data_base64:
+          type: string
+          contentEncoding: base64
+          writeOnly: true
+    IntakeInput:
+      type: object
+      additionalProperties: false
+      required: [id, kind]
+      description: JSON 请求体上限 30 MiB。附件按单次输入合计最多 20 MiB 解码后的内容。
+      properties:
+        id: { type: string, minLength: 1 }
+        kind: { type: string, enum: [message, confirm, pause, cancel, resume, reuse, new, delivered, bound, binding_conflict] }
+        actor: { type: string, description: 只允许可信渠道指定 }
+        text: { type: string }
+        revision: { type: integer, format: int64 }
+        delivery_id: { type: string }
+        sent_at: { type: integer, format: int64, description: 渠道证明的 Unix 毫秒时间 }
+        attachments: { type: array, items: { $ref: '#/components/schemas/IntakeAttachment' } }
+    IntakeSession:
+      type: object
+      required: [id, repo, status, revision, messages]
+      properties:
+        id: { type: string }
+        repo: { type: string }
+        revision: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [collecting, processing, awaiting_confirmation, awaiting_preflight, awaiting_duplicate, retrying, paused, write_unknown, completed, cancelled]
+        origin: { $ref: '#/components/schemas/IntakeOrigin' }
+        messages:
+          type: array
+          items:
+            type: object
+            required: [id, role, text]
+            properties:
+              id: { type: string }
+              role: { type: string, enum: [user, assistant] }
+              text: { type: string }
+              actor: { type: string }
+              sent_at: { type: integer, format: int64 }
+              attachments:
+                type: [array, 'null']
+                items: { $ref: '#/components/schemas/IntakeAttachment' }
+        actions: { type: [array, 'null'], items: { type: string } }
+        delivery_id: { type: string }
+        issue_key: { type: string }
+        issue_url: { type: string }
+        issue_reused: { type: boolean }
+        error: { type: string }
     MaintenanceOptions:
       type: array
       maxItems: 10
@@ -1294,6 +1512,47 @@ components:
                 - type: 'null'
               description: 无未决 Attention 时为 null
 
+            lead_replies:
+              type: array
+              maxItems: 250
+              description: 最近接受的公开 Lead 答复，按接受时间升序排列。终态任务也可读回。无答复时省略。
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/LeadReplyEvent'
+                  - type: object
+                    required: [accepted_at]
+                    properties:
+                      accepted_at: { type: string, format: date-time }
+            lead_conversation:
+              type: boolean
+              description: 当前排队任务仍可对原有效 Attention 继续对话时为 true，其余情况省略。
+
+    LeadReplyEvent:
+      type: object
+      required: [task_id, turn_id, decision_id, status, text]
+      properties:
+        task_id: { type: string }
+        turn_id: { type: integer, format: int64 }
+        decision_id: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [answer, needs_input, done, review, no_changes]
+        text:
+          type: string
+          description: 限长、脱敏的单行公开答复。
+
+    LeadActionEvent:
+      type: object
+      required: [task_id, turn_id, decision_id, status]
+      properties:
+        task_id: { type: string }
+        turn_id: { type: integer, format: int64 }
+        decision_id: { type: integer, format: int64 }
+        status:
+          type: string
+          enum: [started, completed, superseded, uncertain]
+        outcome: { type: string }
+
     TaskActors:
       type: object
       additionalProperties: false
@@ -1329,7 +1588,7 @@ components:
         last_summary: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-        closed_at: { type: string, format: date-time, description: 未关闭时为 Go 零值时间 `0001-01-01T00:00:00Z`。 }
+        closed_at: { type: string, format: date-time, description: '未关闭时为 Go 零值时间 `0001-01-01T00:00:00Z`。' }
 
     ActorMailboxMessage:
       type: object
@@ -1345,7 +1604,7 @@ components:
         interrupt: { type: boolean }
         status: { type: string, enum: [pending, delivered, dropped] }
         created_at: { type: string, format: date-time }
-        delivered_at: { type: string, format: date-time, description: 未投递时为 Go 零值时间 `0001-01-01T00:00:00Z`。 }
+        delivered_at: { type: string, format: date-time, description: '未投递时为 Go 零值时间 `0001-01-01T00:00:00Z`。' }
 
     Run:
       type: object

@@ -210,6 +210,22 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 );
 ` + dashboardSchema
 
+// These indexes are compatible with older v2 binaries. Writable Open installs
+// them even when no versioned migration is needed.
+const intakeOutboxIndexes = `
+CREATE INDEX IF NOT EXISTS outbox_intake_card_anchor
+	ON outbox (` + intakeCardAnchorExpr + `, bot, chat_id, ` + intakeReplyToExpr + `)
+	WHERE ` + intakeCardAnchorExpr + ` IS NOT NULL;
+CREATE INDEX IF NOT EXISTS outbox_intake_final_anchor
+	ON outbox (` + intakeFinalAnchorExpr + `, bot, chat_id, ` + intakeReplyToExpr + `)
+	WHERE ` + intakeFinalAnchorExpr + ` IS NOT NULL;
+`
+
+func installIntakeOutboxIndexes(tx *Tx) error {
+	_, err := tx.Exec(intakeOutboxIndexes)
+	return err
+}
+
 // migrate applies the schema transactionally; existing data is untouched.
 // Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
 // retried until the duplicate-column error clears, and the duplicated
@@ -299,6 +315,9 @@ func (s *Store) migrate() error {
 		// same prior issue, so the historical unique partial index is dropped.
 		if _, err := tx.Exec("DROP INDEX IF EXISTS intake_dup_issue"); err != nil {
 			return err
+		}
+		if err := installIntakeOutboxIndexes(tx); err != nil {
+			return fmt.Errorf("install Intake outbox indexes: %s", RootReactionPersistenceCause(err))
 		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 			return err

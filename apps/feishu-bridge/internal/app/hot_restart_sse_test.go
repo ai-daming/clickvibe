@@ -58,6 +58,15 @@ func newHotDaemonFake(t *testing.T) *hotDaemonFake {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"tasks":[],"stream_cursor":"0"}`)
 	})
+	mux.HandleFunc("/api/v1/intakes/pending", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("repo") != "octo/demo" ||
+			r.URL.Query().Get("issue_key") != "octo/demo#7" {
+			http.Error(w, "unexpected Intake binding lookup", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"pending":false}`)
+	})
 	mux.HandleFunc("/api/v1/events/stream", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		d.lastResume = r.Header.Get("Last-Event-ID")

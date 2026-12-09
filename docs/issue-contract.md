@@ -1,14 +1,14 @@
 # ClickVibe Issue Contract
 
-本文是 ClickVibe 产品级 GitHub Issue 数据契约，供飞书建单、Daemon Lead 和独立 Reviewer 共同使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
+本文是 ClickVibe 产品级 GitHub Issue 数据契约，供 Daemon Intake、Lead 和独立 Reviewer 共同使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
 
 Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产品入口创建 Issue 或执行 `contractAffecting` 更新时适用本契约。
 
-### 飞书 Intake 的使用阶段
+### Intake 的使用阶段
 
 - 阶段 1 由内置的 `clickvibe-grill` 协助轻量澄清业务目标、范围和关键歧义。范围清楚时，以自然语言复述并请原提出人明确授权建单。这一阶段无需生成结构化草稿或完整 Issue 契约。
-- 获得有效授权后，阶段 2 以只读方式整理对话、附件及可核实的事实，生成符合第 1 节的最小业务 Issue 草稿。仅当缺失的业务信息妨碍形成可验证的 Issue 时才追问。Bridge 校验草稿，按现有查重与建单流程写入 GitHub。详见 [飞书 Intake 详细规格](./design/feishu-bridge.md#6-飞书多轮需求收集与建单intake-详细规格)。
-- 飞书草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。技术方案、模块锚点和适用的技术约束交由 Lead 按第 2 节补齐，供独立 Reviewer 核对。飞书 Intake 没有单独的 Spec 阶段。
+- 获得有效授权后，阶段 2 以只读方式整理对话、附件及可核实的事实，生成符合第 1 节的最小业务 Issue 草稿。仅当缺失的业务信息妨碍形成可验证的 Issue 时才追问。Daemon 校验草稿并执行查重、建单。飞书和 Web Console 共用 [Intake](./design/intake.md)。
+- Intake 草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。技术方案、模块锚点和适用的技术约束交由 Lead 按第 2 节补齐，供独立 Reviewer 核对。Intake 没有单独的 Spec 阶段。
 
 ---
 
@@ -67,6 +67,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 自由文本仍可写在 `## Verification` 中，也可与显式声明混用。其余验证说明合为一项手工要求，名称默认为 `free-text-verification`（重名时追加数字后缀）。提交者填写在冻结候选上实际执行的命令，并提交一项覆盖这些说明的通过记录和 HTTPS 报告链接。Daemon 不从说明猜测命令或 CI 作业，叙述性结论也不能替代记录。审查接手时在 Web Console 提交结构化记录，自动 Reviewer 则通过判定中的 `manual_evidence` 提交。
 
 所有要求随 Issue 审查摘要和候选 HEAD 冻结。Daemon 在独立审查判定和实际合入前检查证据。
+
+涉及 Lead 对话和通知的 Issue 应定义公开答复的持久化、客户端重连读回、原任务与话题绑定以及投递去重。验收需覆盖事件淘汰、任务进入终态、投递回执丢失及重启，并分别记录实际发送、已接受答复和 Attention 数量。升级证据需注明版本、排空和单所有者交接，回滚证据需涵盖快照之后的远端效果与游标核对。
 
 ## 3. Daemon 调度与准入约定
 

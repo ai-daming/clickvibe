@@ -53,7 +53,7 @@ func TestControlProxyLogin(t *testing.T) {
 			cfg := config.Config{Listen: "127.0.0.1:0", ControlToken: "fixture-token",
 				LoginProxy: &config.LoginProxy{Socket: socket, Provider: test.provider}}
 			repos := service.Repos{Config: cfg, Store: db}
-			server, done, err := controlServer(t.Context(), cfg, repos, service.NewRuntime(repos), func() {})
+			server, done, err := controlServer(t.Context(), cfg, repos, service.NewRuntime(repos), nil, func() {})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -178,7 +178,7 @@ func TestControlProxyStartupFailureClosesTCP(t *testing.T) {
 	t.Cleanup(func() { _ = active.Close() })
 	cfg := config.Config{Listen: addr, LoginProxy: &config.LoginProxy{Socket: socket, Provider: config.LoginProxyCaddy}}
 
-	server, done, err := controlServer(t.Context(), cfg, service.Repos{}, nil, nil)
+	server, done, err := controlServer(t.Context(), cfg, service.Repos{}, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), sysproc.ErrSocketActive.Error()) || server != nil || done != nil {
 		t.Fatalf("expected startup failure preserving active socket cause, got %v", err)
 	}
