@@ -408,7 +408,12 @@ func (e *Engine) readRecordedPR(ctx context.Context, task *store.Task, repo conf
 	}
 	pr, err := e.GitHub.GetPRLifecycle(ctx, repo, task.PRNumber)
 	if err != nil {
-		return merge.PullRequest{}, boundedPhaseCause(fmt.Errorf("recheck recorded PR #%d: %w", task.PRNumber, err))
+		cause := fmt.Errorf("recheck recorded PR #%d: %w", task.PRNumber, err)
+		// The execution summary also removes password and cookie assignments.
+		return merge.PullRequest{}, boundedPhaseError{
+			detail: summarizeExecutionError(github.RedactDiagnostic(cause.Error())),
+			cause:  cause,
+		}
 	}
 	if err := verifyPRIdentity(task, repo, pr); err != nil {
 		return merge.PullRequest{}, err

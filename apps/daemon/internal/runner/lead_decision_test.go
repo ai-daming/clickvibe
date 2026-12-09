@@ -506,3 +506,39 @@ func TestRunnerReturnsBodyReadbackStopToLead(t *testing.T) {
 		})
 	}
 }
+
+type recordedPRFailureHost struct {
+	fakePRHost
+	lifecycleErr error
+}
+
+func (h *recordedPRFailureHost) GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	return merge.PullRequest{}, h.lifecycleErr
+}
+
+func TestReadRecordedPRFailureRedactsDiagnostic(t *testing.T) {
+	cause := errors.New("HTTP 503\npassword=fixture-password-secret\ntoken fixture-bearer-secret\n" + strings.Repeat("x", 500))
+	engine := &Engine{GitHub: &recordedPRFailureHost{lifecycleErr: cause}}
+	task := &store.Task{Repo: "octo/demo", Branch: "clickvibe/issue-375", PRNumber: 375}
+	_, err := engine.readRecordedPR(t.Context(), task, config.Repo{Repo: "octo/demo", BaseBranch: "main"})
+	if err == nil {
+		t.Fatal("failed recorded-PR recheck returned no error")
+	}
+	detail := err.Error()
+	for _, leaked := range []string{"fixture-password-secret", "fixture-bearer-secret", "\n"} {
+		if strings.Contains(detail, leaked) {
+			t.Fatalf("recorded-PR failure leaked synthetic multiline credential material %q: %s", leaked, detail)
+		}
+	}
+	if len([]rune(detail)) > 361 {
+		t.Fatalf("recorded-PR failure exceeded the execution diagnostic bound: %d runes", len([]rune(detail)))
+	}
+	for _, want := range []string{"recheck recorded PR #375", "HTTP 503"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("recorded-PR failure misses %q: %s", want, detail)
+		}
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("recorded-PR failure lost the original cause identity: %v", err)
+	}
+}
