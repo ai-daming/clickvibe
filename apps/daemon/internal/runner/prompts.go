@@ -50,8 +50,13 @@ If optional log details are unavailable, use the check summary and delegate loca
 Delegate the code, test, type, lint, or build fixes and their local checks to a worker,
 and check the reported evidence before reporting done. For a confirmed external service,
 billing, permission, missing secret, or infrastructure blocker, immediately return
-{"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
-Name the check and the human action needed. Omit credential values and private log content.
+{"status":"needs_input","question":"<concise plain-Chinese question>","options":[]}
+without inventing options. Name the CI repair phase, and write the question in concise
+plain Chinese as three short parts: the progress so far, the concrete blocked check, and
+the human recovery action plus why only a person can perform it. Avoid low-level jargon;
+name the failed check and the actionable recovery step in the question, and briefly
+explain a technical identifier only when it changes the decision. Give one bounded
+single-line redacted cause, and omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
@@ -144,10 +149,16 @@ summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
-Steer or redispatch recoverable work. Use the same needs_input shape when a cherry-pick
-or baseline merge conflict or a failed worker reaches a human-owned blocker. Name the
-phase, give a specific single-line redacted cause and an actionable human request,
-and offer only options valid for the current state.
+Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
+Use the same needs_input shape when a cherry-pick or baseline merge conflict or a failed
+worker reaches a human-owned blocker. Write the question and every option in concise plain
+Chinese for the decision-maker: start with the progress, the concrete blocker, and why you
+cannot decide or fix it alone. Avoid low-level jargon; briefly explain a technical identifier
+only when it changes the decision. When several valid options exist, state each option's
+outcome and concrete trade-off and recommend one with a one-sentence reason so the human can
+confirm by reply. Name the phase, give a bounded specific single-line redacted cause and
+an actionable human request, omit credentials and private log content, and offer only
+options valid for the current state and pending effect.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
