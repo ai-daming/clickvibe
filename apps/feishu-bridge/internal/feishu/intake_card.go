@@ -20,6 +20,7 @@ var ErrIntakeCardRejected = errors.New("Feishu rejected the intake card")
 type IntakeCardContent struct {
 	Summary, Timeline         []string
 	Result, IssueURL          string
+	LogsURL                   string
 	Finished, WaitingForInput bool
 	// Phase picks the header in intakeCardHeader's closed set; empty or
 	// unknown values keep the legacy defaults. "merged" additionally
@@ -229,6 +230,14 @@ func renderIntakeCard(card IntakeCardContent) string {
 		elements = mergedCardElements(card)
 	} else {
 		elements = legacyCardElements(card)
+	}
+	if link := safeMergedLink(card.LogsURL); link != "" {
+		elements = append(elements, map[string]any{
+			"tag":       "interactive_container",
+			"padding":   "0px",
+			"elements":  []any{map[string]any{"tag": "div", "text": cardPlainText("查看实时日志")}},
+			"behaviors": []any{map[string]string{"type": "open_url", "default_url": link}},
+		})
 	}
 	data, _ := json.Marshal(map[string]any{
 		"schema": "2.0", "config": map[string]bool{"update_multi": true},

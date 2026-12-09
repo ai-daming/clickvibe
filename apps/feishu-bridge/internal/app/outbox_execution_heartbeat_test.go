@@ -1,0 +1,196 @@
+package app
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+func TestExecutionHeartbeatPatchFailuresStillDeliverTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, cause, status string
+		httpStatus          int
+		timeout             bool
+	}{
+		{"confirmed refusal", "status=403", store.OutboxSent, http.StatusForbidden, false},
+		{"rate limit", "status=429", store.OutboxParked, http.StatusTooManyRequests, false},
+		{"server failure", "status=503", store.OutboxParked, http.StatusServiceUnavailable, false},
+		{"timeout", "timeout", store.OutboxParked, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{firstPatchStatus: tc.httpStatus, firstPatchTimeout: tc.timeout, allowTerminal: true}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			heartbeat := execCardAnchor + "/update/20"
+			queueExecCardRow(t, ctx, h, heartbeat, "", true, true)
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+			status, receipt, marker := execCardRowState(t, ctx, h, heartbeat)
+			if status != tc.status || receipt != "" || marker != execCardMessage || fx.patches.Load() != 1 {
+				t.Fatalf("heartbeat state %q/%q/%q, PATCHes %d", status, receipt, marker, fx.patches.Load())
+			}
+			log := strings.TrimSpace(fx.logs.String())
+			if len(log) > 640 || strings.ContainsAny(log, "\r\n") || strings.Contains(log, "secret-fixture") ||
+				strings.Contains(log, "private-body") || !strings.Contains(log, "phase=reviewing") ||
+				!strings.Contains(log, tc.cause) {
+				t.Fatalf("unsafe or incomplete diagnostic %q", log)
+			}
+
+			current := execCardAnchor + "/update/21"
+			queueExecCardRow(t, ctx, h, current, "", true, true)
+			h.pollOutbox(t, ctx)
+			status, receipt, marker = execCardRowState(t, ctx, h, current)
+			if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage || fx.patches.Load() != 2 {
+				t.Fatalf("current heartbeat state %q/%q/%q, PATCHes %d", status, receipt, marker, fx.patches.Load())
+			}
+			terminal := execCardAnchor + "/update/state/cancelled/3"
+			queueHeartbeatTerminal(t, h, terminal)
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx)
+			status, receipt, marker = execCardRowState(t, ctx, h, terminal)
+			if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage ||
+				fx.patches.Load() != 3 || fx.cardReplies.Load() != 0 || fx.textReplies.Load() != 0 || fx.reads.Load() != 0 ||
+				!strings.Contains(fx.lastPatchContent(), "本轮处理结束") {
+				t.Fatalf("terminal state %q/%q/%q, PATCHes %d, card replies %d, text replies %d, GETs %d",
+					status, receipt, marker, fx.patches.Load(), fx.cardReplies.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+		})
+	}
+}
+
+func TestExecutionHeartbeatQueuedBeforeTerminalPatchesOnlyTerminal(t *testing.T) {
+	fx := &execCardFixture{allowTerminal: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	heartbeat := execCardAnchor + "/update/20"
+	queueExecCardRow(t, ctx, h, heartbeat, "", true, true)
+	terminal := execCardAnchor + "/update/state/cancelled/3"
+	queueHeartbeatTerminal(t, h, terminal)
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	status, receipt, marker := execCardRowState(t, ctx, h, heartbeat)
+	if status != store.OutboxSent || receipt != "" || marker != "" ||
+		fx.patches.Load() != 1 || fx.textReplies.Load() != 0 || fx.cardReplies.Load() != 0 ||
+		!strings.Contains(fx.lastPatchContent(), "本轮处理结束") {
+		t.Fatalf("obsolete heartbeat %q/%q/%q, PATCHes %d, content %q",
+			status, receipt, marker, fx.patches.Load(), fx.lastPatchContent())
+	}
+}
+
+func queueHeartbeatTerminal(t *testing.T, h *harness, key string) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(t.Context(), store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExecutionCardLogsLinkUsesConfiguredTaskTarget(t *testing.T) {
+	for _, tc := range []struct{ name, base, task, want string }{
+		{"absent base", "", "t1", ""},
+		{"configured", "https://console.example.test/ui/", "t1", "https://console.example.test/ui/tasks/t1?tab=logs"},
+		{"legacy snapshot", "https://console.example.test", "", ""},
+		{"invalid task", "https://console.example.test", "../private", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{}
+			h := newExecCardHarness(t, fx)
+			h.app.Config.WebConsoleBaseURL = tc.base
+			ctx := t.Context()
+			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+			payload, err := json.Marshal(struct {
+				store.OutboundPayload
+				TaskID string `json:"execution_task_id,omitempty"`
+			}{
+				OutboundPayload: store.OutboundPayload{ReplyTo: "om_root1",
+					IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "reviewing"}},
+				TaskID: tc.task,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: execCardAnchor + "/update/25",
+				Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+			card := fx.lastPatchContent()
+			if fx.patches.Load() != 1 || strings.Contains(card, "查看实时日志") != (tc.want != "") ||
+				(tc.want != "" && !strings.Contains(card, `"default_url":"`+tc.want+`"`)) {
+				t.Fatalf("unexpected card %s, PATCHes %d", card, fx.patches.Load())
+			}
+		})
+	}
+}
+
+func TestExecutionRunSummaryRendersAllActiveRoles(t *testing.T) {
+	started := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
+	observed := time.Date(2025, 6, 1, 10, 2, 30, 0, time.UTC)
+	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running", ActiveRuns: []store.ExecutionRun{
+		{Role: "lead", Title: "Lead run /home/agent/dir", Activity: "planning steps", ElapsedMS: 150000, StartedAt: started, LastObservedAt: observed},
+		{Role: "worker", Title: "Worker #3 build", Activity: "bash -c 'echo private-body'", ElapsedMS: 0, StartedAt: started, LastObservedAt: observed},
+		{Role: "reviewer", Title: "Review pass", Activity: "reading diff", ElapsedMS: 45000, LastObservedAt: observed},
+		{Role: "worker", Title: "Worker #1 done", Activity: "finished", Finished: true},
+	}}
+	lines := executionRunSummary(card)
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 active run lines, got %d: %q", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "🧑‍✈️") || strings.Contains(lines[0], "/home/agent/dir") {
+		t.Fatalf("lead line not icon-prefixed or leaks path: %q", lines[0])
+	}
+	if strings.Contains(lines[1], "private-body") || !strings.Contains(lines[1], "已运行 <1s") {
+		t.Fatalf("worker line leaks secret or drops zero elapsed: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "🔍") || !strings.Contains(lines[2], "已运行 45s") || !strings.Contains(lines[2], "18:02:30") {
+		t.Fatalf("review line missing icon, elapsed or Beijing time: %q", lines[2])
+	}
+	joined := strings.Join(lines, "\n")
+	if strings.ContainsAny(joined, "\r") || len([]rune(joined)) > 2000 {
+		t.Fatalf("summary exceeds wire budget or contains CR: %q", joined)
+	}
+}
+
+func TestExecutionRunSummaryGuardsLegacyAndOversizedMetadata(t *testing.T) {
+	oversized := "api_key=hidden-fixture token=private-token /private/file C:\\private\\file \n" + strings.Repeat("content ", 400) + "\nsecond line"
+	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "reviewing", ActiveRuns: []store.ExecutionRun{
+		{Role: "worker", Title: oversized, Activity: oversized, ElapsedMS: 90000},
+	}}
+	lines := executionRunSummary(card)
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 run line, got %d: %q", len(lines), lines)
+	}
+	if strings.ContainsAny(lines[0], "\r\n") || strings.Contains(lines[0], "hidden-fixture") || strings.Contains(lines[0], "private-token") || strings.Contains(lines[0], "/private/file") || strings.Contains(lines[0], `C:\private\file`) || len([]rune(lines[0])) > 260 {
+		t.Fatalf("oversized multiline metadata not bounded/sanitized: %q", lines[1])
+	}
+	// Legacy layout: no runs on final cards, or on non-active phases.
+	for _, phase := range []struct {
+		finished bool
+		phase    string
+	}{
+		{true, "running"}, {false, "merged"}, {false, ""},
+	} {
+		got := executionRunSummary(&store.IntakeCard{
+			Anchor: execCardAnchor, Finished: phase.finished, Phase: phase.phase,
+			ActiveRuns: card.ActiveRuns,
+		})
+		if got != nil {
+			t.Fatalf("phase %q finished=%v should render nothing, got %q", phase.phase, phase.finished, got)
+		}
+	}
+	if legacy := executionRunSummary(&store.IntakeCard{Anchor: execCardAnchor, Phase: "running"}); legacy != nil {
+		t.Fatalf("empty ledger should render nothing, got %q", legacy)
+	}
+	if summary := cardSummaryLines(card); len(summary) != 1 {
+		t.Fatalf("cardSummaryLines should keep run lines ahead of empty worker summary, got %q", summary)
+	}
+}

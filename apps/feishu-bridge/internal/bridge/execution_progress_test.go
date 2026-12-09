@@ -540,7 +540,7 @@ func TestExecutionActorTurnsCollapseRowsAndRejectStaleFrames(t *testing.T) {
 	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Status != "completed" ||
 		len(card.IntakeCard.ExecutionSteps) != 0 ||
 		!slices.Equal(groupTexts(*findExecutionGroup(card.IntakeCard, "worker", "w-1", 9)),
-			[]string{"未完成 · exit 1: token [REDACTED] rejected", "已派发", "已完成 · 交付完成"}) || countKeys(t, st, anchor+"/update/") != 4 {
+			[]string{"未完成 · exit 1: token [REDACTED] rejected", "已派发", "已完成 · 交付完成"}) || countKeys(t, st, anchor+"/update/") != 3 {
 		t.Fatalf("post-terminal frames mutated the card: key=%s card=%+v keys=%v",
 			item.Key, card.IntakeCard, pendingKeys(t, st))
 	}
@@ -560,7 +560,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -572,6 +572,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	// misleading global run id is dropped, and no actor turn is claimed.
 	sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, Attempt: 3, Type: "bash", Action: "bash npm run build"})
+	flushDueExecutionProgress(t, svc, node)
 	_, card := latestExecutionCard(t, st, anchor)
 	workers := card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].RunID != 8 || workers[0].Activity != "运行构建 · npm run build" ||
@@ -584,6 +585,7 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	// duplicating it, and the identity persists in the stored JSON.
 	sendRunFrame(t, svc, node, "102", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Type: "thinking"})
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	workers = card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].ActorID != "w-1" || workers[0].Turn != 1 ||
@@ -653,6 +655,7 @@ func TestExecutionTerminalLegacyRunEnrichesWithoutRestarting(t *testing.T) {
 				sendRunFrame(t, svc, node, "13", tc.event, daemonclient.Progress{
 					TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2,
 					Type: "thinking", TS: finishedAt.Add(time.Minute)})
+				flushDueExecutionProgress(t, svc, node)
 			}
 
 			item, after := latestExecutionCard(t, st, anchor)
@@ -821,7 +824,7 @@ func TestExecutionActorIdentityEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -878,6 +881,7 @@ func TestExecutionActorIdentityEdges(t *testing.T) {
 	// the activity.
 	sendRunFrame(t, svc, node, "105", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 13, Attempt: 5, Type: "bash", Action: "bash go test ./..."})
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	workers = card.IntakeCard.Workers
 	if len(workers) != 1 || workers[0].RunID != 13 || workers[0].ActorID != "w-1" ||
@@ -1165,8 +1169,9 @@ func TestExecutionGroupRollingInterleaved(t *testing.T) {
 	// notice reset it, so a fresh marker event lands despite the untouched
 	// worker row activity.
 	frame("17", "w-1", 8, 1, "thinking", "", base.Add(6*time.Second))
+	flushDueExecutionProgress(t, svc, node)
 	item, card := latestExecutionCard(t, st, anchor)
-	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Activity != "正在思考" {
+	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Activity != "运行测试 · go test ./internal/runner" {
 		t.Fatalf("notice must reset the per-group marker dedup: %s %+v", item.Key, card.IntakeCard.Workers)
 	}
 	w1 = findExecutionGroup(card.IntakeCard, "worker", "w-1", 8)
@@ -1176,6 +1181,7 @@ func TestExecutionGroupRollingInterleaved(t *testing.T) {
 
 	// The other actor's window stays independent across the interleaving.
 	frame("18", "w-2", 9, 1, "thinking", "", base.Add(7*time.Second))
+	flushDueExecutionProgress(t, svc, node)
 	_, card = latestExecutionCard(t, st, anchor)
 	if !slices.Equal(groupTexts(*findExecutionGroup(card.IntakeCard, "worker", "w-1", 8)),
 		[]string{"运行测试 · go test ./internal/runner", "连接重试中（2/5）", "正在思考"}) ||
@@ -1232,7 +1238,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor + "/update/100", Payload: payload}); err != nil {
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, IssueKey: testIssue, Payload: payload}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1248,6 +1254,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		node, _ := newNode()
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 1, Type: "thinking", TS: at.Add(2 * time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		bound := findExecutionGroup(card.IntakeCard, "worker", "w-1", 12)
 		if len(card.IntakeCard.Groups) != 1 || bound == nil || bound.ActorID != "w-1" ||
@@ -1272,6 +1279,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2,
 			Label: "组件接入", Type: "bash", Action: "bash go test ./...", TS: at.Add(time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		actor := findExecutionGroup(card.IntakeCard, "worker", "w-1", 9)
 		legacy := findExecutionGroup(card.IntakeCard, "worker", "", 9)
@@ -1290,6 +1298,7 @@ func TestExecutionGroupIdentityReconciliation(t *testing.T) {
 		node, _ := newNode()
 		sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
 			TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 1, Type: "thinking", TS: at.Add(time.Second)})
+		flushDueExecutionProgress(t, svc, node)
 		_, card := latestExecutionCard(t, st, anchor)
 		if got := timelineTexts(card.IntakeCard); len(got) != 1 || got[0] != "Worker #12（组件接入） · 正在分析" {
 			t.Fatalf("legacy steps lost: %q", got)

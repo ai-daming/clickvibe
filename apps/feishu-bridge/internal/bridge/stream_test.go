@@ -777,7 +777,7 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -789,12 +789,13 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 	}
 	sendRunFrame(t, svc, node, "101", "run.progress", heartbeat)
 	sendRunFrame(t, svc, node, "102", "run.progress", heartbeat)
+	flushDueExecutionProgress(t, svc, node)
 	item, payload := latestExecutionCard(t, st, anchor)
 	want := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1,
 		Label: "组件接入", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
 	if item.Key != anchor+"/update/101" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) ||
 		!slices.Equal(payload.IntakeCard.ExecutionSteps, []store.ExecutionStep{legacyStep}) {
-		t.Fatalf("heartbeat must persist actor metadata only: %s %+v", item.Key, payload.IntakeCard)
+		t.Fatalf("heartbeat must preserve legacy history and reconcile actor metadata: %s %+v", item.Key, payload.IntakeCard)
 	}
 
 	round2 := daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2}
@@ -824,7 +825,12 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 }
 
 func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
+	origFlush := defaultProgressFlushEvery
+	defaultProgressFlushEvery = 5 * time.Millisecond
+	t.Cleanup(func() { defaultProgressFlushEvery = origFlush })
 	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
 	daemon := newMockDaemon()
 	ctx := context.Background()
 	seedBinding(t, st, testIssue, testRequester, "running")
@@ -872,6 +878,8 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移",
 		Type: "bash", Action: `bash cd web && rg -l 'Dialog|Drawer' src/ | head -30`})
 	waitForCursor("18")
+	clock.Advance(executionHeartbeatInterval)
+	waitFor(t, st, func() bool { return latest().IntakeCard.LastExecutionEvent == 18 }, "coalesced worker activity")
 	open := latest()
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
 		t.Fatalf("open card = %+v", open)
@@ -1855,7 +1863,7 @@ func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
 	}
 
 	anchor := executionCardKey(testIssue)
-	send("11", "thinking", "")
+	send("11", "bash", "bash go test ./...")
 	_, before := latestExecutionCard(t, st, anchor)
 	send("12", "transport_notice", "reconnect 2/5")
 	send("13", "transport_notice", "reconnect 3/5")
@@ -1929,7 +1937,7 @@ func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
 	}
 	if err := daemon.sendEvent("11", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
-		Type: "thinking", TS: t0,
+		Type: "thinking", AnalysisSummary: "正在核对执行结果", TS: t0,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1953,7 +1961,7 @@ func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
 	// Issue #288: notice counts and time ranges survive inside the actor's
 	// grouped window; the same-label distinct actor keeps its own window.
 	group, other := card.IntakeCard.Groups[0], card.IntakeCard.Groups[1]
-	if !slices.Equal(groupTexts(group), []string{"正在思考", "连接重试中（2/5）"}) ||
+	if !slices.Equal(groupTexts(group), []string{"正在思考 · 正在核对执行结果", "连接重试中（2/5）"}) ||
 		len(group.Events) != 2 || group.Events[1].Count != 2 ||
 		!group.Events[1].Since.Equal(t0) || !group.Events[1].At.Equal(t0.Add(5*time.Second)) {
 		t.Fatalf("consecutive group lost its time range and count: %+v", group.Events)

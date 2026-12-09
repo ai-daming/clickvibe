@@ -20,8 +20,9 @@ import (
 type nodeState struct {
 	client    *daemonclient.Client
 	resynced  bool
-	taskIndex map[string]taskRef         // daemon task id -> bound task reference
-	progress  map[string]*progressWindow // issue key -> aggregation window
+	taskIndex map[string]taskRef          // daemon task id -> bound task reference
+	progress  map[string]*progressWindow  // issue key -> aggregation window
+	execution map[string]*executionWindow // daemon task id -> current card projection
 	// Keep the burst window bounded even during a long-running task.
 	transport     [128]recentTransportNotice
 	transportNext int
@@ -186,6 +187,13 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 		streamErr := st.client.Stream(ctx, cursor, func(ev daemonclient.Event) error {
 			if ev.Type == "resync" {
 				st.resynced = true
+				if err := s.submit(ctx, work, func(context.Context) error {
+					st.execution = nil
+					st.progress = make(map[string]*progressWindow)
+					return nil
+				}); err != nil {
+					return err
+				}
 				// Resync reception wakes the dashboard too: the following
 				// snapshot may change what the card should show.
 				s.NotifyDashboardRefresh()
@@ -198,7 +206,8 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 			return ctx.Err()
 		}
 		if streamErr != nil {
-			s.logger().Warn("event stream interrupted; reconnecting", "node", st.client.ID(), "err", streamErr)
+			s.logger().Warn("event stream interrupted; reconnecting", "node", st.client.ID(),
+				"phase", "SSE", "cause", st.client.ErrorSummary(streamErr))
 			s.sleep(ctx, defaultReconnectBackoff)
 		}
 		// Clean EOF or handled resync: loop immediately (resync triggers a
@@ -273,6 +282,7 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 	return s.submit(ctx, work, func(ctx context.Context) error {
 		st.taskIndex = make(map[string]taskRef)
 		st.progress = make(map[string]*progressWindow)
+		st.execution = nil
 		st.revs = make(map[string]int64)
 		for i := range snap.Tasks {
 			if err := s.recoverLeadReplies(ctx, st, &snap.Tasks[i]); err != nil {
@@ -342,7 +352,7 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 	case "run.progress":
 		var progress daemonclient.Progress
 		if err := decodeEventPayload(ev.Data, &progress); err != nil {
-			s.logger().Warn("malformed run.progress payload dropped", "err", err)
+			s.logger().Warn("progress payload dropped", "phase", "run.progress", "cause", "invalid progress JSON or fields")
 			return nil
 		}
 		kind, activity := transportUnknown, ""
@@ -359,10 +369,15 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return err
 			}
 		}
+		ref := st.taskIndex[progress.TaskID]
 		if kind == transportUnknown {
-			s.recordProgress(st, ev.ID, &progress)
 			activity = executionActivity(progress)
-			if activity == "" {
+			if executionActive(ref.state) && ref.mode != config.NotifyQuiet {
+				return s.recordExecutionProgress(ctx, st, ref, ev.ID, progress, activity)
+			}
+			// An actionable background Worker update stays visible on the
+			// waiting card. It never starts or schedules an active heartbeat.
+			if ref.state != stateNeedsInput || activity == "" || executionEmptyThinking(activity) {
 				return nil
 			}
 		}
@@ -395,7 +410,13 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			run.Summary = s.recoveryRunSummary(run.Summary)
 		}
 		line, at, worker, detail := executionRunUpdate(ev.Type, run)
-		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker, detail)
+		ref := st.taskIndex[run.TaskID]
+		if ref.taskID == "" {
+			ref.taskID = run.TaskID
+		}
+		update := executionRunObservation(run, ev.Type)
+		_, err := s.recordExecutionCheckpoint(ctx, st, ref, ev.ID, line, at, worker, detail, store.ExecutionNotice{}, update)
+		return err
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}
@@ -744,6 +765,10 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 
 // indexTask records the bound task reference and prunes terminal state.
 func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Binding, task *daemonclient.Task) {
+	prior := st.taskIndex[task.ID]
+	if prior.state != task.State || prior.rootMessage != binding.RootMessageID || prior.mode != route.NotifyMode {
+		delete(st.execution, task.ID)
+	}
 	if task.State == stateMerged || task.State == stateCancelled {
 		delete(st.taskIndex, task.ID)
 		delete(st.progress, task.IssueKey)
@@ -829,6 +854,9 @@ func (s *Service) retryDeferredTasks(ctx context.Context, st *nodeState) error {
 // hydrateProgressTask lazily indexes a task that progress frames reference
 // before any task.updated event arrived (resumed stream without snapshot).
 func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id string) error {
+	if st.client == nil || id == "" {
+		return nil
+	}
 	detail, err := st.client.Task(ctx, id)
 	if err != nil {
 		if isMissingTask(err) {
@@ -873,7 +901,11 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 	// Issue #288: the notice text is the actor's next rolling detail; the
 	// throttle and terminal gates above are untouched. No merged statistics
 	// source: transport notices never trigger a lookup.
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice, nil, nil)
+	ref := st.taskIndex[progress.TaskID]
+	if ref.taskID == "" {
+		ref.taskID = progress.TaskID
+	}
+	stored, err := s.recordExecutionCheckpoint(ctx, st, ref, eventID, line, progress.TS, worker, detail, notice, nil)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

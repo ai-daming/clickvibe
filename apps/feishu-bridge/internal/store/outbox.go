@@ -41,6 +41,7 @@ type OutboundPayload struct {
 	Reaction          string            `json:"reaction,omitempty"`
 	ReplyTo           string            `json:"reply_to,omitempty"`
 	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
+	ExecutionTaskID   string            `json:"execution_task_id,omitempty"`
 	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
 	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
 	// IntakeCreateSkipped records local suppression before any card POST attempt.
@@ -164,6 +165,7 @@ type IntakeCard struct {
 	WaitingForInput    bool              `json:"waiting_for_input,omitempty"`
 	Finished           bool              `json:"finished,omitempty"`
 	CardOnly           bool              `json:"card_only,omitempty"`
+	Heartbeat          bool              `json:"execution_heartbeat,omitempty"`
 	// Merged compact-summary inputs (issue #240). Both stay optional so
 	// legacy persisted payloads decode unchanged. PRURL is the delivered
 	// PR's web URL, empty when the merge landed without one; MergedTitle is
@@ -181,6 +183,33 @@ type IntakeCard struct {
 	// Optional with omitempty so legacy persisted payloads (only Workers /
 	// ExecutionSteps) decode unchanged and keep rendering their history.
 	Groups []ExecutionGroup `json:"activity_groups,omitempty"`
+	// ActiveRuns is the bounded per-run observation ledger of issue #397:
+	// one ExecutionRun per lead, worker and reviewer run observed through
+	// lifecycle and progress frames. A liveness-only refresh advances its
+	// timing without rewriting the last action. Legacy snapshots omit it.
+	ActiveRuns []ExecutionRun `json:"active_runs,omitempty"`
+}
+
+// ExecutionRunLimit bounds the active projection and its rendered summary.
+const ExecutionRunLimit = 32
+
+// ExecutionRun is one entry of an execution card's active-run ledger
+// (issue #397): the latest observation of one lead, worker or reviewer
+// run. StartedAt/LastObservedAt carry only real frame timestamps — never
+// fabricated receipt times — and ElapsedMS prefers the runtime computed
+// from that pair, falling back to the frame's own elapsed budget. Every
+// field is optional so legacy persisted payloads decode unchanged.
+type ExecutionRun struct {
+	Role           string    `json:"role,omitempty"` // lead | worker | reviewer
+	ActorID        string    `json:"actor_id,omitempty"`
+	Title          string    `json:"title,omitempty"`
+	Activity       string    `json:"activity,omitempty"`
+	RunID          int64     `json:"run_id,omitempty"`
+	Turn           int       `json:"turn,omitempty"`
+	StartedAt      time.Time `json:"started_at,omitzero"`
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	ElapsedMS      int64     `json:"elapsed_ms,omitempty"`
+	Finished       bool      `json:"finished,omitempty"`
 }
 
 type ExecutionStep struct {
@@ -318,9 +347,77 @@ func (s *Store) LatestIntakeCardProgress(ctx context.Context, anchor string, bef
 // LatestExecutionCardProgress finds the current snapshot across the first
 // card and any cards opened when the task resumed.
 func (s *Store) LatestExecutionCardProgress(ctx context.Context, firstAnchor string) (Outbox, error) {
-	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
-		"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
+	return scanOutbox(s.db.QueryRowContext(ctx, latestExecutionCardQuery,
 		firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+}
+
+const latestExecutionCardQuery = "SELECT " + outboxColumns + " FROM outbox " +
+	"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1"
+
+// EnqueueExecutionHeartbeat only appends to the card projection used by the
+// coordinator. A concurrently queued lifecycle snapshot invalidates it.
+func (s *Store) EnqueueExecutionHeartbeat(ctx context.Context, firstAnchor string, baseID int, item Outbox) (int, error) {
+	var nextID int
+	err := s.Change(ctx, func(tx *Tx) error {
+		nextID = 0
+		latest, err := scanOutbox(tx.QueryRow(latestExecutionCardQuery, firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+		if errors.Is(err, ErrNotFound) || (err == nil && latest.ID != baseID) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var previous OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return err
+		}
+		next, err := decodeCardPatchUpdate(item, item.Key)
+		if err != nil {
+			return err
+		}
+		old, card := previous.IntakeCard, next.IntakeCard
+		if old == nil || old.Finished || old.WaitingForInput || card.Anchor != old.Anchor ||
+			(old.Phase != "" && old.Phase != card.Phase) || card.LastExecutionEvent <= old.LastExecutionEvent ||
+			card.Finished || card.WaitingForInput || !card.CardOnly || !card.Heartbeat || next.Text != "" ||
+			next.ExecutionTaskID == "" || previous.ExecutionTaskID != "" && previous.ExecutionTaskID != next.ExecutionTaskID {
+			return nil
+		}
+		switch card.Phase {
+		case "running", "reviewing", "merging":
+		default:
+			return nil
+		}
+		anchor, err := readOutboxTx(tx, card.Anchor)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !CardPatchRootEligible(anchor, EffectiveCardPatchRoot(next, item.RootMessageID, ""), true, item.IssueKey) {
+			return nil
+		}
+		current, err := executionTaskStillBound(tx, item, next.ExecutionTaskID)
+		if err != nil || !current {
+			return err
+		}
+		added, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil || !added {
+			return err
+		}
+		row, err := readOutboxTx(tx, item.Key)
+		nextID = row.ID
+		return err
+	})
+	return nextID, err
+}
+
+func executionTaskStillBound(tx *Tx, item Outbox, taskID string) (bool, error) {
+	binding, err := readBindingTx(tx, item.IssueKey)
+	if errors.Is(err, ErrNotFound) {
+		return true, nil // legacy anchors can predate the task link
+	}
+	return err == nil && (binding.TaskID == "" || binding.TaskID == taskID), err
 }
 
 // effectiveOutboxScopeTx resolves a row's effective recipient and binding
@@ -360,7 +457,13 @@ const pendingOutboxSelectable = "(o.root = 1 OR o.issue_key = ''" +
 // while pending, and satisfy the anchor row's root eligibility and the
 // current row's effective topic root.
 func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, anchor Outbox, currentRoot string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT o.key, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
+	return hasNewerExecutionCardUpdate(func(query string, args ...any) (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, query, args...)
+	}, item, anchor, currentRoot)
+}
+
+func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), item Outbox, anchor Outbox, currentRoot string) (bool, error) {
+	rows, err := query("SELECT o.key, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
 		" AND o.key >= ? AND o.key < ?"+
 		" AND (o.status != ? OR "+pendingOutboxSelectable+")",
 		item.ID, item.Bot, item.ChatID, anchor.Key+executionCardUpdateInfix, anchor.Key+"/update0", OutboxPending)
@@ -1046,6 +1149,29 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 				return err
 			}
 			card := p.IntakeCard
+			if !hit && card.Heartbeat {
+				current, err := executionTaskStillBound(tx, item, p.ExecutionTaskID)
+				if err != nil {
+					return err
+				}
+				hit, evidence = !current, "execution task binding changed"
+			}
+			if !hit && card.Heartbeat {
+				anchor, err := readOutboxTx(tx, card.Anchor)
+				if err != nil {
+					return err
+				}
+				bot, chat, root, err := effectiveOutboxScopeTx(tx, item)
+				if err != nil {
+					return err
+				}
+				item.Bot, item.ChatID = bot, chat
+				hit, err = hasNewerExecutionCardUpdate(tx.Query, item, anchor, EffectiveCardPatchRoot(p, item.RootMessageID, root))
+				if err != nil {
+					return err
+				}
+				evidence = "newer queued execution snapshot"
+			}
 			if !hit {
 				evidence, hit, err = intakePatchSuperseded(tx, item, p)
 				if err != nil {
