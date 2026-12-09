@@ -1440,7 +1440,14 @@ func testAdoptedDeliveryTimeoutReleasesSlot(t *testing.T, tc adoptedDeliveryTime
 		opened.Prompt != paused.ReconcileReason {
 		t.Fatal("push intent and replacement reconcile Attention did not settle together")
 	}
-	if !strings.Contains(opened.Prompt, "running stage: "+tc.operation+": context deadline exceeded") ||
+	// The scheduler names the running phase, then the diagnostic operation
+	// chain: each delivery case may add its own wrapper operation (push,
+	// branch read, create, body update) before the case-specific operation,
+	// so require the phase prefix and bind the exact operation to the
+	// timeout cause instead of assuming phase adjacency.
+	phasePrefix := fmt.Sprintf("Execution paused during the %s stage: ", store.Running)
+	if !strings.HasPrefix(opened.Prompt, phasePrefix) ||
+		!strings.Contains(opened.Prompt, ": "+tc.operation+": context deadline exceeded") ||
 		strings.Contains(opened.Prompt, "fixturePushSecret") || strings.ContainsAny(opened.Prompt, "\r\n") ||
 		len([]rune(opened.Prompt)) > 300 {
 		t.Fatalf("invalid reconcile diagnostic: %q", opened.Prompt)

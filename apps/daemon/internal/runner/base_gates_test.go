@@ -288,6 +288,11 @@ type strictFixture struct {
 	// queuedParks counts dispatch() iterations parked back to queued, so
 	// tests can pin whether a gate transition re-queued the task.
 	queuedParks int
+	// onLeadEntry, when set, observes the persisted task at the start of the
+	// Lead's nth call, before the fake Lead syncs or reports done. Tests pin
+	// the strict-gate counters (e.g. the drift budget) exactly when the Lead
+	// turn begins, without intercepting the engine.
+	onLeadEntry func(call int, task store.Task)
 
 	// driftOnLead returns true when the Lead's nth call should advance
 	// origin/<base> before reporting done.
@@ -516,6 +521,13 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				// original behavior (sync is skipped anyway).
 				if f.driftOnLead != nil && f.driftOnLead(f.leadCalls) {
 					f.advanceOrigin(fmt.Sprintf("drift-lead-%d", f.leadCalls))
+				}
+				if f.onLeadEntry != nil {
+					entry, err := f.db.Task(f.ctx, f.taskID)
+					if err != nil {
+						return Result{}, err
+					}
+					f.onLeadEntry(f.leadCalls, entry)
 				}
 				return Result{Text: string(data)}, os.WriteFile(path, []byte(patch), 0600)
 			case "claude":
@@ -889,6 +901,73 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	}
 }
 
+// TestStrictBaseGateReplyDriftRestartsBudget pins the Done-gate decision
+// admission ordering after an accepted human recovery: the cap pause (three
+// consecutive Done drifts) is answered by a human reply, and a further
+// external base advance lands after the post-reply Done — before the
+// candidate is delivered. The admitted decision's human reset must land
+// strictly before the drift transition accounts that advance, so the new
+// budget starts at 1 (never 4), the Lead gets exactly one synchronization
+// for it, and no extra pause, review round or premature push happens before
+// the final synced delivery reviews and merges as the fixture permits.
+func TestStrictBaseGateReplyDriftRestartsBudget(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	f.driftOnLead = func(call int) bool { return call <= 4 }
+	type entry struct {
+		drift    int
+		pushed   int
+		reviewed int
+	}
+	var entries []entry
+	f.onLeadEntry = func(call int, task store.Task) {
+		entries = append(entries, entry{drift: task.BaseDriftRounds,
+			pushed: f.host.published, reviewed: f.reviews})
+	}
+	paused := f.dispatch()
+	if paused.State != store.NeedsInput || paused.BaseDriftRounds != 3 || f.leadCalls != 3 {
+		t.Fatalf("three consecutive drifts must pause at the cap with the budget intact: state=%s drift=%d lead=%d",
+			paused.State, paused.BaseDriftRounds, f.leadCalls)
+	}
+	requireNoPRYet(f.t, f, paused, "drift cap pause")
+	if f.reviews != 0 || len(f.obs) != 0 || f.queuedParks != 0 {
+		t.Fatalf("the cap pause must not review or park: reviews=%d obs=%d parks=%d",
+			f.reviews, len(f.obs), f.queuedParks)
+	}
+	replied := f.hitl("reply", "please sync the newest base and finish")
+	if replied.BaseDriftRounds != 3 {
+		t.Fatalf("the reply itself must not change the drift budget: drift=%d", replied.BaseDriftRounds)
+	}
+	result := f.dispatch()
+	if result.State != store.Merged || result.BaseDriftRounds != 0 || result.ReviewRounds != 1 ||
+		f.leadCalls != 5 || f.reviews != 1 || f.host.published != 1 || f.host.merged != 1 || f.host.mergeCalls != 1 {
+		t.Fatalf("one further target advance after the reply must leave one sync turn and a delivered merge: "+
+			"state=%s drift=%d rounds=%d lead=%d reviews=%d published=%d merged=%d mergeCalls=%d",
+			result.State, result.BaseDriftRounds, result.ReviewRounds, f.leadCalls, f.reviews,
+			f.host.published, f.host.merged, f.host.mergeCalls)
+	}
+	// Lead call 4 acted on the human reply and drifted again; its budget was
+	// still the paused one at entry. Call 5 is the single synchronization for
+	// that post-reply drift: the admitted human reset landed first, so the
+	// budget restarts at exactly 1, with no premature push, review or merge.
+	if len(entries) != 5 || entries[3].drift != 3 || entries[4].drift != 1 ||
+		entries[4].pushed != 0 || entries[4].reviewed != 0 || entries[4].drift != f.obs[0].baseDriftRounds {
+		t.Fatalf("drift budget did not restart at 1 for exactly one sync turn: entries=%+v obs=%+v",
+			entries, f.obs)
+	}
+	if len(f.obs) != 1 || f.obs[0].leadCalls != 5 || f.obs[0].published != 1 || !f.obs[0].candidateContainsBase {
+		t.Fatalf("the only review must observe the synced candidate after the restart: obs=%+v", f.obs)
+	}
+	if !strings.Contains(f.prompts[3], "please sync the newest base and finish") {
+		t.Fatalf("the human reply did not reach the resumed Lead: %.400q", f.prompts[3])
+	}
+	if !strings.Contains(f.prompts[4], "base_branch_stale") || !strings.Contains(f.prompts[4], "please sync the newest base and finish") {
+		t.Fatalf("the post-reply drift must reach the Lead as a base_branch_stale synchronization coalesced with the reply: %.400q", f.prompts[4])
+	}
+	if f.queuedParks != 0 {
+		t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Slot-free merging failure path: strictFixture helpers that seed the durable
 // approve_merge result (queued + resume_state=merging) over a real candidate,
@@ -1106,7 +1185,7 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 				f.git(f.editor, "push", "origin", "main:refs/heads/release")
 				f.host.onMerge = func() { f.host.pr.BaseBranch = "release" }
 			},
-			wantIn: []string{"readback observed base", `"release"`},
+			wantIn: []string{"readback observed a different base branch"},
 		},
 		{
 			name: "readback-evidence-unavailable",
@@ -1168,5 +1247,579 @@ func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
 				t.Fatalf("an agent ran on the unproven merge path: %d", f.agentRuns)
 			}
 		})
+	}
+}
+
+type completionBaseWorktrees struct {
+	WorktreeManager
+	base     string
+	fetchErr error
+	fetches  int
+}
+
+func (w *completionBaseWorktrees) FetchBase(context.Context, config.Repo, Workspace) (string, error) {
+	w.fetches++
+	return w.base, w.fetchErr
+}
+
+func TestCompleteReviewPRBaseMismatchRerunsFrozenGate(t *testing.T) {
+	cause := errors.New("connection reset during Git fetch")
+	const secret = "ghp_fetchFixtureSecret"
+	fetchErr := fmt.Errorf("%w\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+	verdict := approvingVerdict(t)
+
+	for _, tc := range []struct {
+		name                               string
+		prBase, gitBase                    string
+		draft, poll, changesRequired       bool
+		fetchErr, wantErr                  error
+		fetches, driftRounds, reviewRounds int
+		state                              string
+	}{
+		{name: "Git moves during PR read", prBase: reviewMovedBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "Git still matches frozen base", prBase: reviewMovedBase, gitBase: reviewFrozenBase,
+			wantErr: merge.ErrStaleReview, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git refresh fails", prBase: reviewMovedBase, fetchErr: fetchErr,
+			wantErr: merge.ErrFetchBase, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "matching PR refetches frozen base before approval", prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
+			fetches: 2, reviewRounds: 3, state: store.ReadyToMerge},
+		{name: "Draft mismatch takes no extra fetch", prBase: reviewMovedBase, gitBase: reviewMovedBase, draft: true,
+			wantErr: merge.ErrStaleReview, fetches: 1, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git advances during a matching green PR read", prBase: reviewFrozenBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "green PR approval fetch fails", prBase: reviewFrozenBase, fetchErr: fetchErr,
+			wantErr: merge.ErrFetchBase, fetches: 2, reviewRounds: 2, state: store.Reviewing},
+		{name: "Git advances during the CI poll", poll: true, prBase: reviewFrozenBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+		{name: "matching green CI poll shares the approval fetch", poll: true, prBase: reviewFrozenBase, gitBase: reviewFrozenBase,
+			fetches: 2, reviewRounds: 3, state: store.ReadyToMerge},
+		{name: "Git advances before changes-required verdict commits", changesRequired: true, prBase: reviewFrozenBase, gitBase: reviewMovedBase,
+			fetches: 2, driftRounds: 1, reviewRounds: 2, state: store.Running},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, task, repo, worktrees, dir := newReviewerFixture(t)
+			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.ReviewedBaseSHA, current.ReviewRounds = reviewFrozenBase, 2
+				current.CIRepairRounds = 1
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision := task.Revision
+			git := &completionBaseWorktrees{WorktreeManager: worktrees, base: reviewFrozenBase}
+			pr := engine.GitHub.(*fakeReviewGitHub).pr
+			pr.BaseSHA, pr.IsDraft = tc.prBase, tc.draft
+			wantPRReads := 1
+			if tc.poll {
+				wantPRReads = 2
+				engine.CIPollInterval = time.Millisecond
+			}
+			prReads := 0
+			engine.Worktrees = git
+			engine.GitHub = snapshotTestHost{
+				review: func(_ context.Context, _ config.Repo, number int) (merge.PullRequest, error) {
+					prReads++
+					if number != task.PRNumber || git.fetches != 1 {
+						t.Fatalf("PR read #%d followed %d base fetches", number, git.fetches)
+					}
+					if tc.poll && prReads == 1 {
+						pending := pr
+						pending.ChecksGreen, pending.ChecksPending = false, true
+						return pending, nil
+					}
+					git.base, git.fetchErr = tc.gitBase, tc.fetchErr
+					return pr, nil
+				},
+			}
+
+			outcome := *verdict
+			if tc.changesRequired {
+				outcome.Decision = review.ChangesRequired
+			}
+			err = engine.completeReview(ctx, &task, repo, Workspace{Dir: dir},
+				reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, &outcome, "report")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("completion error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == merge.ErrStaleReview && !strings.Contains(err.Error(), snapshotSHA(reviewMovedBase)) {
+				t.Fatalf("missing observed PR base: %v", err)
+			}
+			if tc.fetchErr != nil && (!errors.Is(err, cause) || !strings.Contains(err.Error(), cause.Error()) ||
+				strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300) {
+				t.Fatalf("unexpected fetch diagnostic: %v", err)
+			}
+			if git.fetches != tc.fetches || prReads != wantPRReads {
+				t.Fatalf("base fetches=%d PR reads=%d, want %d and %d", git.fetches, prReads, tc.fetches, wantPRReads)
+			}
+
+			current, err := engine.Store.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.State != tc.state || current.BaseDriftRounds != tc.driftRounds || current.ReviewRounds != tc.reviewRounds {
+				t.Fatalf("state=%s drift rounds=%d review rounds=%d, want %s/%d/%d",
+					current.State, current.BaseDriftRounds, current.ReviewRounds, tc.state, tc.driftRounds, tc.reviewRounds)
+			}
+			if tc.fetchErr != nil && current.CIRepairRounds != 1 {
+				t.Fatalf("final fetch failure mutated CI repair rounds: %d, want 1", current.CIRepairRounds)
+			}
+			mail, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+			wantMail := tc.driftRounds
+			if tc.state == store.ReadyToMerge {
+				wantMail++
+			}
+			if err != nil || len(mail) != wantMail {
+				t.Fatalf("Lead mailbox = %+v (%v), want %d events", mail, err, wantMail)
+			}
+			if tc.state == store.ReadyToMerge && mail[0].Kind != store.MailboxReviewOutcome {
+				t.Fatalf("Lead mailbox = %+v, want review outcome", mail)
+			}
+			if tc.driftRounds == 1 {
+				var event baseDriftEvent
+				if err := json.Unmarshal(mail[0].Payload, &event); err != nil || mail[0].Kind != store.MailboxBaseBranchStale ||
+					event.FrozenSHA != reviewFrozenBase || event.LatestSHA != reviewMovedBase || current.ReviewedBaseSHA != "" ||
+					current.ResumeState != "" || current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.ReviewReport != "" {
+					t.Fatalf("invalid Lead handoff: event=%+v (%v), task=%+v", event, err, current)
+				}
+			}
+			if tc.wantErr != nil && (current.Revision != revision || current.ReviewedBaseSHA != reviewFrozenBase ||
+				current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.ReviewReport != "") {
+				t.Fatalf("failed completion wrote task state: %+v", current)
+			}
+			if tc.wantErr != nil || tc.driftRounds != 0 {
+				if _, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("unexpected attention after blocked approval: %v", err)
+				}
+			}
+		})
+	}
+}
+
+type boundaryReadHost struct {
+	*strictPRHost
+	afterPR, afterIssue, onConverge func()
+	staleLifecycleHead              string
+	lifecycleReads                  int
+}
+
+func (h *boundaryReadHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	pr, err := h.strictPRHost.GetPR(ctx, repo, number)
+	if h.afterPR != nil {
+		h.afterPR()
+		h.afterPR = nil
+	}
+	return pr, err
+}
+
+func (h *boundaryReadHost) GetIssue(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+	issue, err := h.strictPRHost.GetIssue(ctx, repo, key)
+	if h.afterIssue != nil {
+		h.afterIssue()
+		h.afterIssue = nil
+	}
+	return issue, err
+}
+
+func (h *boundaryReadHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	h.lifecycleReads++
+	pr, err := h.GetPR(ctx, repo, number)
+	if h.lifecycleReads == 1 && h.staleLifecycleHead != "" {
+		pr.HeadSHA = h.staleLifecycleHead
+	}
+	if h.lifecycleReads == 2 && h.onConverge != nil {
+		h.onConverge()
+	}
+	return pr, err
+}
+
+// requireBoundaryDrift checks the durable result without dispatching the
+// queued Lead message or allowing a new review to mask the original outcome.
+func (f *strictFixture) requireBoundaryDrift(before store.Task, frozen, state string) {
+	f.t.Helper()
+	current, err := f.db.Task(f.ctx, before.ID)
+	if err != nil || current.State != state || current.ReviewRounds != before.ReviewRounds ||
+		current.BaseDriftRounds != before.BaseDriftRounds+1 || current.ReviewedBaseSHA != "" ||
+		current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.PendingEffect != "" || f.reviews != 0 {
+		f.t.Fatalf("unexpected drift outcome: task=%+v reviewer calls=%d err=%v", current, f.reviews, err)
+	}
+	if state == store.Queued && current.ResumeState != store.Running {
+		f.t.Fatalf("queued drift resume state=%s", current.ResumeState)
+	}
+	mail, err := f.db.PendingActorMessages(f.ctx, before.ID, store.LeadActorID(before.ID))
+	if err != nil || len(mail) != 1 || mail[0].Kind != store.MailboxBaseBranchStale {
+		f.t.Fatalf("expected one durable Lead drift message, got %+v (%v)", mail, err)
+	}
+	var event baseDriftEvent
+	live := f.originBase()
+	if err := json.Unmarshal(mail[0].Payload, &event); err != nil || live == frozen ||
+		event.FrozenSHA != frozen || event.LatestSHA != live {
+		f.t.Fatalf("drift event=%+v (%v), want %s -> %s", event, err, frozen, live)
+	}
+}
+
+func TestIssue375ReviewEntryBoundary(t *testing.T) {
+	for _, phase := range []string{"PR read", "Issue read"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			f.commitCandidate("candidate")
+			f.seedPR17()
+			frozen := f.originBase()
+			f.host.frozenBase = frozen
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+			})
+			task := f.claimQueued()
+			before := task
+			host := &boundaryReadHost{strictPRHost: f.host}
+			advance := func() { f.advanceOrigin(phase) }
+			if phase == "PR read" {
+				host.afterPR = advance
+			} else {
+				host.afterIssue = advance
+			}
+			f.engine.GitHub = host
+			if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
+				t.Fatal(err)
+			}
+			f.requireBoundaryDrift(before, frozen, store.Running)
+		})
+	}
+}
+
+type finalFetchFailureWorktrees struct {
+	WorktreeManager
+	failure error
+	fetches int
+}
+
+func (w *finalFetchFailureWorktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	w.fetches++
+	if w.failure != nil {
+		return "", w.failure
+	}
+	return w.WorktreeManager.FetchBase(ctx, repo, ws)
+}
+
+type reviewEntrySnapshotHost struct {
+	*strictPRHost
+	read func(context.Context, config.Repo, int) (merge.PullRequest, error)
+}
+
+func (h reviewEntrySnapshotHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.read(ctx, repo, number)
+}
+
+func TestIssue375ReviewEntrySnapshotMismatch(t *testing.T) {
+	const secret = "ghp_issue375EntryFixtureSecret"
+	cause := errors.New("connection reset during review entry base fetch")
+	fetchErr := fmt.Errorf("%w\r\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+	for _, tc := range []struct {
+		name                     string
+		advance, draft, missing  bool
+		mismatch, conflict, fail bool
+		wantFetches              int
+	}{
+		{name: "fresh snapshot after target advances", advance: true, wantFetches: 2},
+		{name: "Git still matches frozen base", mismatch: true, wantFetches: 2},
+		{name: "Git refresh fails", mismatch: true, fail: true, wantFetches: 2},
+		{name: "Draft mismatch", advance: true, draft: true, wantFetches: 1},
+		{name: "missing base", advance: true, missing: true, wantFetches: 1},
+		{name: "real conflict on frozen base", conflict: true, wantFetches: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			frozen := f.originBase()
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+				task.CIRepairRounds = 1
+			})
+			task := f.claimQueued()
+			before := task
+			worktrees := &finalFetchFailureWorktrees{WorktreeManager: f.engine.Worktrees}
+			f.engine.Worktrees = worktrees
+			var observed merge.PullRequest
+			prReads := 0
+			f.engine.GitHub = reviewEntrySnapshotHost{strictPRHost: f.host,
+				read: func(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+					prReads++
+					if number != before.PRNumber || prReads != 1 || worktrees.fetches != 1 {
+						t.Fatalf("PR #%d read %d after %d base checks", number, prReads, worktrees.fetches)
+					}
+					if tc.advance {
+						f.host.advanceOriginDirect("entry-pr-read")
+					}
+					pr, err := f.host.GetPR(ctx, repo, number)
+					pr.IsDraft, pr.Conflicting = tc.draft, tc.conflict
+					if tc.mismatch {
+						pr.BaseSHA = head
+					}
+					if tc.missing {
+						pr.BaseSHA = ""
+					}
+					if tc.fail {
+						worktrees.failure = fetchErr
+					}
+					observed = pr
+					return pr, err
+				},
+			}
+
+			err := f.engine.review(f.ctx, &task, f.repo)
+			writes := f.host.published + f.host.bodyEdits + f.host.mergeCalls + f.host.issueCloseCalls + len(f.host.deletedBranches)
+			t.Logf("base checks=%d PR reads=%d Issue reads=%d branch reads=%d host writes=%d Reviewer calls=%d",
+				worktrees.fetches, prReads, f.host.issueReads, f.host.branchReads, writes, f.reviews)
+			if worktrees.fetches != tc.wantFetches || prReads != 1 || f.host.issueReads != 0 ||
+				f.host.branchReads != 0 || f.host.finds != 0 || f.host.commitReads != 0 || writes != 0 || f.reviews != 0 {
+				t.Fatalf("unexpected review-entry calls, want %d base checks, one PR read and zero other host calls or reviewers", tc.wantFetches)
+			}
+
+			switch {
+			case tc.advance && !tc.draft && !tc.missing:
+				if err != nil || observed.BaseSHA != f.originBase() || observed.BaseSHA == frozen {
+					t.Fatalf("review returned %v using PR base %s, frozen %s", err, observed.BaseSHA, frozen)
+				}
+				f.requireBoundaryDrift(before, frozen, store.Running)
+				t.Logf("Lead base_branch_stale=1 frozen=%s latest=%s review rounds=%d drift rounds=%d (+1)",
+					frozen, observed.BaseSHA, task.ReviewRounds, task.BaseDriftRounds)
+				return
+			case tc.fail:
+				if !errors.Is(err, cause) || !errors.Is(err, merge.ErrFetchBase) || !strings.Contains(err.Error(), cause.Error()) ||
+					strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300 {
+					t.Fatalf("recheck lost bounded and redacted cause: %v", err)
+				}
+				t.Logf("recheck diagnostic retained original cause, length=%d", len(err.Error()))
+			case tc.conflict:
+				if err == nil || err.Error() != "the PR is no longer eligible for review or merge" {
+					t.Fatalf("real conflict returned %v", err)
+				}
+			default:
+				want := reviewBaseMismatch(observed, frozen)
+				if !errors.Is(err, merge.ErrStaleReview) || err.Error() != want.Error() {
+					t.Fatalf("review returned %v, want %v", err, want)
+				}
+			}
+			current, readErr := f.db.Task(f.ctx, before.ID)
+			if readErr != nil || current.Revision != before.Revision || current.State != store.Reviewing ||
+				current.ReviewRounds != before.ReviewRounds || current.BaseDriftRounds != before.BaseDriftRounds ||
+				current.ReviewedBaseSHA != frozen || current.CIRepairRounds != before.CIRepairRounds || current.PendingEffect != "" {
+				t.Fatalf("rejected review changed task=%+v (%v)", current, readErr)
+			}
+			mail, readErr := f.db.PendingActorMessages(f.ctx, before.ID, store.LeadActorID(before.ID))
+			if readErr != nil || len(mail) != 0 {
+				t.Fatalf("rejected review enqueued Lead mail: %+v (%v)", mail, readErr)
+			}
+			t.Log("Lead messages=0 and task revision unchanged")
+		})
+	}
+}
+
+func TestIssue375ReviewEntryFinalFetchFailure(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.commitCandidate("candidate")
+	f.seedPR17()
+	frozen := f.originBase()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber = strictIssueBranch, 17
+		task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+		task.CIRepairRounds = 1
+	})
+	task := f.claimQueued()
+	before := task
+	cause := errors.New("connection reset on final Git fetch")
+	const secret = "ghp_issue375FixtureSecret"
+	worktrees := &finalFetchFailureWorktrees{WorktreeManager: f.engine.Worktrees}
+	f.engine.Worktrees = worktrees
+	f.engine.GitHub = &boundaryReadHost{strictPRHost: f.host, afterIssue: func() {
+		worktrees.failure = fmt.Errorf("%w\r\ntoken=%s %s", cause, secret, strings.Repeat("padding ", 400))
+	}}
+	err := f.engine.review(f.ctx, &task, f.repo)
+	if !errors.Is(err, cause) || !errors.Is(err, merge.ErrFetchBase) || !strings.Contains(err.Error(), cause.Error()) ||
+		strings.Contains(err.Error(), secret) || strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 300 {
+		t.Fatalf("final fetch lost bounded and redacted cause: %v", err)
+	}
+	current, err := f.db.Task(f.ctx, task.ID)
+	if err != nil || current.Revision != before.Revision || current.State != store.Reviewing ||
+		current.ReviewedBaseSHA != frozen || current.CIRepairRounds != 1 || current.PendingEffect != "" || f.reviews != 0 {
+		t.Fatalf("failed final fetch changed task=%+v or started %d reviewers (%v)", current, f.reviews, err)
+	}
+	mail, err := f.db.PendingActorMessages(f.ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(mail) != 0 {
+		t.Fatalf("failed fetch enqueued Lead mail: %+v (%v)", mail, err)
+	}
+}
+
+func TestIssue375ExplicitReviewConvergenceBoundary(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	staleHead := f.commitCandidate("previous")
+	head := f.commitCandidate("current")
+	f.seedPR17()
+	frozen := f.originBase()
+	f.host.frozenBase = frozen
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber = strictIssueBranch, 17
+		task.ResumeState, task.ReviewRounds = store.Running, 2
+	})
+	task := f.claimQueued()
+	before := task
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &boundaryReadHost{strictPRHost: f.host, staleLifecycleHead: staleHead,
+		onConverge: func() { f.advanceOrigin("convergence") }}
+	f.engine.GitHub = host
+	if err := f.engine.enterExplicitReview(f.ctx, &task, f.repo, ws, head, ""); err != nil {
+		t.Fatal(err)
+	}
+	if host.lifecycleReads != 2 || f.host.branchReads != 1 {
+		t.Fatalf("expected one convergent re-read and branch proof, got %d and %d", host.lifecycleReads, f.host.branchReads)
+	}
+	f.requireBoundaryDrift(before, frozen, store.Running)
+}
+
+func TestIssue375SavedReviewBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy string
+		resumeSaved  bool
+	}{
+		{name: "automatic continuation", policy: "auto-if-green", resumeSaved: true},
+		{name: "manual continuation", policy: "manual", resumeSaved: true},
+		{name: "manual detached finish", policy: "manual"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, tc.policy)
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			frozen := f.originBase()
+			f.host.frozenBase = frozen
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+				task.ReviewedSHA, task.ReviewReport = head, "saved verdict"
+				task.ReviewedIssueDigest = issueReviewDigest("")
+			})
+			task := f.claimQueued()
+			before := task
+			host := &boundaryReadHost{strictPRHost: f.host}
+			f.engine.GitHub = host
+			if tc.policy == "manual" {
+				host.afterIssue = func() { f.advanceOrigin("saved contract") }
+			} else {
+				// afterReview has already read the contract and passed its
+				// early Git gate before this second PR snapshot.
+				host.afterIssue = func() {
+					host.afterPR = func() { f.advanceOrigin("saved evidence") }
+				}
+			}
+			if tc.resumeSaved {
+				if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.engine.afterReview(f.ctx, &task, f.repo, ws); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.requireBoundaryDrift(before, frozen, store.Running)
+			if _, err := f.db.OpenAttention(f.ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("stale outcome opened an approval: %v", err)
+			}
+		})
+	}
+}
+
+func TestIssue375LockedMergeContractBoundary(t *testing.T) {
+	for _, name := range []string{"bound", "legacy unbound"} {
+		t.Run(name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			frozen := f.originBase()
+			f.host.frozenBase = frozen
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Merging, 2
+				task.ReviewedSHA, task.ReviewReport = head, "saved verdict"
+				if name == "bound" {
+					task.ReviewedIssueDigest = issueReviewDigest("")
+				}
+			})
+			task := f.claimMerging()
+			before := task
+			f.engine.GitHub = &boundaryReadHost{strictPRHost: f.host, afterIssue: func() {
+				f.advanceOrigin("locked contract")
+			}}
+			if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
+				t.Fatal(err)
+			}
+			f.requireBoundaryDrift(before, frozen, store.Queued)
+			runs, err := f.db.Runs(f.ctx, task.ID, false)
+			if err != nil || len(runs) != 0 || f.host.mergeCalls != 0 ||
+				f.host.issueCloseCalls != 0 || len(f.host.deletedBranches) != 0 {
+				t.Fatalf("stale merge opened runs=%+v or wrote remotely (merges=%d closes=%d deletes=%v): %v",
+					runs, f.host.mergeCalls, f.host.issueCloseCalls, f.host.deletedBranches, err)
+			}
+		})
+	}
+}
+
+func TestIssue375QueueKeepsPinnedReviewBoundary(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.repo.GitMergeQueue = &config.GitMergeQueue{}
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	f.host.pr.ChecksGreen, f.host.pr.ChecksPending = false, true
+	frozen := f.originBase()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber = strictIssueBranch, 17
+		task.ReviewedBaseSHA, task.ResumeState, task.ReviewRounds = frozen, store.Reviewing, 2
+	})
+	task := f.claimQueued()
+	f.engine.GitHub = &boundaryReadHost{strictPRHost: f.host, afterIssue: func() {
+		f.advanceOrigin("queue target moves")
+	}}
+	if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.db.Task(f.ctx, task.ID)
+	if err != nil || f.originBase() == frozen || current.State != store.ReadyToMerge ||
+		current.ReviewedBaseSHA != frozen || current.ReviewedSHA != head ||
+		current.BaseDriftRounds != 0 || current.ReviewRounds != 3 || f.reviews != 1 || f.host.mergeCalls != 0 {
+		t.Fatalf("queue review lost its pinned candidate: task=%+v reviewers=%d merge calls=%d err=%v",
+			current, f.reviews, f.host.mergeCalls, err)
+	}
+}
+
+// The base mismatch verdict keeps the ErrStaleReview classification but its
+// wording must name the base SHAs only, never the HEAD mismatch text the
+// sentinel carries.
+func TestReviewBaseMismatchNamesTheMovedBaseOnly(t *testing.T) {
+	pr := merge.PullRequest{Number: 17, BaseSHA: reviewMovedBase}
+	err := reviewBaseMismatch(pr, reviewFrozenBase)
+	if !errors.Is(err, merge.ErrStaleReview) {
+		t.Fatalf("base mismatch lost the stale review classification: %v", err)
+	}
+	want := fmt.Sprintf("review base moved: PR #%d base SHA expected %s, got %s",
+		17, snapshotSHA(reviewFrozenBase), snapshotSHA(reviewMovedBase))
+	if err.Error() != want {
+		t.Fatalf("base mismatch wording = %q, want %q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), "head") {
+		t.Fatalf("base mismatch wording still claims a HEAD difference: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), snapshotSHA(reviewFrozenBase)) ||
+		!strings.Contains(err.Error(), snapshotSHA(reviewMovedBase)) {
+		t.Fatalf("base mismatch lost the expected/actual base SHA summaries: %q", err.Error())
 	}
 }
