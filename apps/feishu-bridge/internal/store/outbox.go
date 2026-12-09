@@ -653,12 +653,15 @@ func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), 
 // anchored card no longer sits at the topic bottom. Ordinary Intake rows and
 // final/merged rows are out of scope: finals keep their visibility so a
 // raced closure still delivers its lifecycle status.
+// executionPatchCoveredTx reports whether an execution progress-card row's
+// anchored card no longer sits at the topic bottom: a newer visible
+// non-progress message was observed after the anchor's dispatch baseline.
+// It decides nothing else — the caller classifies the row (bottom
+// replacement for finals and accepted replies, wait for plain progress).
+// Ordinary Intake rows and already-claimed or parked rows are out of
+// scope.
 func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, error) {
 	card := p.IntakeCard
-	// Every execution progress-card row is subject to the check — final and
-	// accepted-reply rows included; only their disposition differs (bottom
-	// replacement vs wait). Ordinary Intake rows keep the established
-	// supersession rules.
 	if card == nil || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
 		return false, nil
 	}
@@ -675,6 +678,24 @@ func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, erro
 	}
 	root := EffectiveCardPatchRoot(p, item.RootMessageID, bindRoot)
 	return topicVisibleBelow(tx.ctx, tx, bot, chat, root, item.ThreadID, anchor.MessageID, anchor)
+}
+
+// latestExecutionRowIDTx returns the outbox id of the newest row in the
+// execution-card namespace of firstAnchor (the anchor itself, its resume
+// cards and their updates), or 0 when the namespace is empty. The range is
+// the same bounded key span LatestExecutionCardProgress uses.
+func latestExecutionRowIDTx(tx *Tx, firstAnchor string) (int, error) {
+	var id int
+	err := tx.QueryRow("SELECT id FROM outbox"+
+		" WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
+		firstAnchor, firstAnchor+"/", firstAnchor+"0").Scan(&id)
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // replaceCoveredCardPatchTx converts a covered final or accepted-reply
@@ -1493,25 +1514,40 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			// is resolved — a visible topic message admitted while the auth
 			// or gate work ran still stops the PATCH here, before any
 			// dispatch. Already-claimed or parked rows never reach this
-			// branch. A covered final or accepted-reply row is replaced
-			// atomically with an idempotent bottom-card create so the status
-			// and the reply stay visible below the newer conversation even
-			// when no later event arrives; a covered plain progress
-			// checkpoint waits for eligible progress, whose fresh card
-			// inherits the persisted snapshot.
+			// branch. Disposition by row class: only the newest execution
+			// projection is replaced, and only when it is a final or an
+			// accepted reply — its bottom-card create keeps the status and
+			// the reply visible below the newer conversation even when no
+			// later event arrives, and never regresses a newer queued phase
+			// (an older queued ReplyCard row with a running/reviewing/final
+			// successor waits; the successor's snapshot already carries the
+			// reply step). A covered plain progress or heartbeat checkpoint
+			// waits for eligible progress, whose fresh card inherits the
+			// persisted snapshot; a replacement key that already exists
+			// means an earlier delivery pass created the bottom card, which
+			// still carries the state.
 			if !hit {
 				covered, err := executionPatchCoveredTx(tx, item, p)
 				if err != nil {
 					return err
 				}
 				if covered {
-					replaced, err := replaceCoveredCardPatchTx(tx, item, p, s.now())
+					card := p.IntakeCard
+					replaceable := card.Finished || card.ReplyCard
+					firstAnchor, _, _ := strings.Cut(card.Anchor, "/resume/")
+					latestID, err := latestExecutionRowIDTx(tx, firstAnchor)
 					if err != nil {
 						return err
 					}
-					if replaced {
+					switch {
+					case replaceable && latestID == item.ID:
+						if _, err := replaceCoveredCardPatchTx(tx, item, p, s.now()); err != nil {
+							return err
+						}
 						evidence, hit = "newer visible topic message below the card; replaced with a bottom card create", true
-					} else {
+					case replaceable:
+						evidence, hit = "newer visible topic message below the card; a newer execution snapshot already carries the state", true
+					default:
 						evidence, hit = "newer visible topic message below the card; progress waits for eligible progress", true
 					}
 				}

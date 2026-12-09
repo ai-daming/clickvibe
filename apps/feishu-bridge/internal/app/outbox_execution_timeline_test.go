@@ -481,3 +481,150 @@ func TestStaleProgressRowYieldsToClosure(t *testing.T) {
 		t.Fatalf("bottom replacement lost the final status: %q", created)
 	}
 }
+
+// TestCoveredProgressWaitsWithoutNewCard: a covered plain progress row —
+// heartbeat or ordinary checkpoint — resolves without a PATCH and without
+// opening any new card; the persisted snapshot keeps the activity until
+// eligible progress opens the continuation card.
+func TestCoveredProgressWaitsWithoutNewCard(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		heartbeat bool
+	}{
+		{name: "ordinary checkpoint"},
+		{name: "heartbeat checkpoint", heartbeat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			queueTimelineAnchor(t, ctx, h)
+
+			progressKey := timelineCardAnchor + "/update/50"
+			progressPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+				IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "reviewing",
+					LastExecutionEvent: 50, Heartbeat: tc.heartbeat},
+				ExecutionTaskID: "t1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName,
+				ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: progressPayload}); err != nil {
+				t.Fatal(err)
+			}
+			timelineMessage(t, ctx, h, "om_user_reply")
+
+			cardsBefore := fx.cardReplies.Load()
+			h.pollOutbox(t, ctx)
+			if status, receipt, marker := execCardRowState(t, ctx, h, progressKey); status != store.OutboxSent || receipt != "" || marker != "" {
+				t.Fatalf("covered progress row = %s %q %q, want completed without a PATCH", status, receipt, marker)
+			}
+			if fx.patches.Load() != 0 || fx.cardReplies.Load() != cardsBefore {
+				t.Fatalf("covered progress created traffic: patches=%d cards=%d", fx.patches.Load(), fx.cardReplies.Load())
+			}
+			// No new card anywhere until the next eligible progress event.
+			items, err := h.db.PendingOutbox(ctx, 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range items {
+				if strings.Contains(item.Key, "/resume/") {
+					t.Fatalf("covered progress opened a new card: %s", item.Key)
+				}
+			}
+			// The persisted snapshot keeps the activity for continuation.
+			latest, err := h.db.LatestExecutionCardProgress(ctx, timelineCardAnchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snap store.OutboundPayload
+			if err := json.Unmarshal(latest.Payload, &snap); err != nil {
+				t.Fatal(err)
+			}
+			if snap.IntakeCard == nil || snap.IntakeCard.LastExecutionEvent != 50 {
+				t.Fatalf("checkpoint activity lost from the persisted snapshot: %+v", snap.IntakeCard)
+			}
+		})
+	}
+}
+
+// TestCoveredBacklogKeepsLatestStateAndReplyOnce is the deterministic
+// backlog race (issue #417 review): an old queued reply row followed by a
+// reviewing projection and a final, all pending when a visible topic
+// message lands below the card. The claim replaces only the newest
+// projection, so the final state and the accepted reply appear on exactly
+// one bottom card — no phase regression, no second resume card, no PATCH
+// to the covered card.
+func TestCoveredBacklogKeepsLatestStateAndReplyOnce(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	replyKey := timelineCardAnchor + "/update/11"
+	replyPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "queued",
+			ReplyCard: true, LastExecutionEvent: 11,
+			ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}},
+		ExecutionTaskID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: replyKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	reviewingKey := timelineCardAnchor + "/update/state/reviewing/12"
+	reviewPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "reviewing",
+			LastExecutionEvent: 12,
+			ExecutionSteps:     []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}},
+		ExecutionTaskID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: reviewingKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: reviewPayload}); err != nil {
+		t.Fatal(err)
+	}
+	cardsBefore := fx.cardReplies.Load() // the anchor create above
+	closureKey := timelineCardAnchor + "/update/state/needs_input/13"
+	closurePayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: "等待补充信息",
+		IntakeCard: &store.IntakeCard{Anchor: timelineCardAnchor, CardOnly: true, Phase: "needs_input",
+			Finished: true, WaitingForInput: true, LastExecutionEvent: 13,
+			ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}},
+		ExecutionTaskID: "t1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: closureKey, Bot: testBotName,
+		ChatID: testChatID, RootMessageID: "om_root1", ThreadID: "om_thread", Payload: closurePayload}); err != nil {
+		t.Fatal(err)
+	}
+	timelineMessage(t, ctx, h, "om_user_reply")
+
+	h.pollOutbox(t, ctx)
+	for _, key := range []string{replyKey, reviewingKey, closureKey} {
+		if status, receipt, marker := execCardRowState(t, ctx, h, key); status != store.OutboxSent || receipt != "" || marker != "" {
+			t.Fatalf("backlog row %s = %s %q %q, want completed without a PATCH", key, status, receipt, marker)
+		}
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("covered card was PATCHed: %d", fx.patches.Load())
+	}
+
+	// Exactly one bottom card, carrying the final state and the reply.
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() != cardsBefore+1 {
+		t.Fatalf("bottom cards posted = %d, want exactly one beyond the anchor", fx.cardReplies.Load())
+	}
+	created := fx.createdCard()
+	if !containsRunes(created, "等待补充信息") || !containsRunes(created, "收到回复（飞书）：用方案A") {
+		t.Fatalf("replacement card lost the final state or the reply: %q", created)
+	}
+	// Delivery retries converge: one card stays one card.
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() != cardsBefore+1 || fx.patches.Load() != 0 {
+		t.Fatalf("retry duplicated or patched: cards=%d patches=%d", fx.cardReplies.Load(), fx.patches.Load())
+	}
+}
