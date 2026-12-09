@@ -71,7 +71,19 @@ func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []str
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings by delegating fixes and verification to workers.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries."
+	scoping := `Before dispatching, identify what can make useful progress now and what
+requires a prerequisite. Run work in parallel when it helps delivery or
+verification and each Worker has a distinct write scope and a clear,
+verifiable deliverable. Work can proceed against an agreed interface
+before the other side is implemented.
+
+Give each Worker the relevant context, file ownership, and expected
+evidence. Keep changes that must evolve together with one Worker.
+Integrate prerequisite commits before dispatching work that needs them.
+
+Use cv-worker talk to coordinate during execution and cv-worker send
+for formal changes to assignments. The Lead coordinates, decides, and
+integrates. Workers implement and test the changes.`
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -98,7 +110,9 @@ change-appropriate verification using cv-worker spawn --label LABEL --task-file 
 --files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. You coordinate and
 decide: integrate verified Worker commits and check the integrated result. Delegate all
 code and test edits, including small interface fixes and baseline or cherry-pick conflict
-fixes, to Workers. %s
+fixes, to Workers.
+
+%s
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
