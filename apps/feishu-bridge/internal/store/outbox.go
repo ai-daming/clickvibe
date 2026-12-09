@@ -1961,26 +1961,35 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 	})
 }
 
+// ExecutionFallbackKeyPrefix namespaces the derived text rows of refused
+// execution-card creates OUTSIDE the execution-card projection namespace:
+// the key never enters the <firstAnchor>/ key span, so the fallback can
+// never become LatestExecutionCardProgress's newest projection or shift
+// latestExecutionRowIDTx's newest-row classification — a backlog of newer
+// running/reviewing/final rows keeps its lifecycle order at refusal time.
+const ExecutionFallbackKeyPrefix = "execution-fallback:"
+
 // PrepareExecutionCreateTextFallback converts one definitively-refused
 // execution-card anchor create into a durable, idempotent plain-text
 // fallback row (issue #417 review): Feishu processed and refused the card
 // create (a wrapped ErrIntakeCardRejected), so the carried status — an
 // accepted reply whose ordinary acknowledgement the Bridge suppressed
 // because this card owns it, or a lifecycle final — must survive as text.
-// In one transaction the refused row keeps its identity but completes
-// without a fabricated receipt (the create never landed and is never
-// re-attempted: the payload loses the card), and a derived text row
-// <key>/text — a distinct deterministic delivery identity, so the refused
-// create's Feishu UUID is never reused for the send — carries the
-// pre-rendered fallback (status line plus the card's sanitized sections,
-// archived under archived_execution_card for later inspection) on the
-// row's actual bound topic. Insert-or-hit keeps any replay from
-// duplicating the fallback; a persistence failure leaves the refused row
-// pending, so the next poll re-observes the deterministic refusal and
-// retries the conversion (the ordinary retry deadline parks it as the
-// local recovery record if the store keeps failing). Only reply-card and
-// finished anchor creates qualify: a refused plain progress create keeps
-// the established create-retry/park contract.
+// In one transaction the refused row completes without a fabricated
+// receipt — keeping its key, payload and archived snapshot untouched for
+// later inspection; the row can never be re-dispatched because its status
+// is sent — and a derived text row under executionFallbackKeyPrefix+key —
+// a distinct deterministic delivery identity, so the refused create's
+// Feishu UUID is never reused for the send — carries the pre-rendered
+// fallback (status line plus the card's sanitized sections, archived under
+// archived_execution_card) on the row's actual bound topic. Insert-or-hit
+// keeps any replay from duplicating the fallback; a persistence failure
+// leaves the refused row pending, so the next poll re-observes the
+// deterministic refusal and retries the conversion (the ordinary retry
+// deadline parks it as the local recovery record if the store keeps
+// failing). Only reply-card and finished anchor creates qualify: a refused
+// plain progress create keeps the established create-retry/park contract
+// (complete without a receipt on refusal, pending under uncertainty).
 func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return fmt.Errorf("%w: execution create text fallback %s refused: empty text", ErrConflict, key)
@@ -2027,7 +2036,7 @@ func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, tex
 			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
 		}
 		derived := Outbox{
-			Key: key + "/text", Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+			Key: ExecutionFallbackKeyPrefix + key, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
 			RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
 		}
 		// Insert-or-hit: a replayed conversion finds the earlier fallback row

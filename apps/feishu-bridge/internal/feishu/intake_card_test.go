@@ -1907,9 +1907,11 @@ func TestIntakeCardJSONWithoutGroupsKeepsLegacyLayout(t *testing.T) {
 // TestReplyIntakeCardCreateReceiptTimestamp pins the server creation fact
 // on the create boundary (issue #417 review): a well-formed create_time in
 // the response data becomes SentMessage.SentAtMS — the comparable
-// authoritative creation fact the topic timeline orders cards by — while a
-// missing, malformed or non-positive value keeps the receipt timestampless
-// (SentAtMS 0) so the store falls back to its conservative baseline.
+// authoritative creation fact the topic timeline orders cards by — while
+// any other JSON shape, missing value or malformed timestamp leaves the
+// receipt timestampless (SentAtMS 0) WITHOUT rejecting the otherwise
+// successful message id, so an unexpected type can never turn a confirmed
+// create into a pending row and a delivery replay.
 func TestReplyIntakeCardCreateReceiptTimestamp(t *testing.T) {
 	for _, tc := range []struct {
 		name, payload string
@@ -1917,9 +1919,15 @@ func TestReplyIntakeCardCreateReceiptTimestamp(t *testing.T) {
 	}{
 		{"string create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"1776000000123"}}`, 1776000000123},
 		{"padded create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":" 1776000000456 "}}`, 1776000000456},
+		{"numeric create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":1776000000789}}`, 1776000000789},
 		{"missing create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`, 0},
+		{"null create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":null}}`, 0},
+		{"object create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":{"ms":1}}}`, 0},
+		{"array create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":[1776000000123]}}`, 0},
+		{"bool create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":true}}`, 0},
 		{"malformed create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"later"}}`, 0},
 		{"negative create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"-5"}}`, 0},
+		{"fractional create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":1776000000123.5}}`, 0},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

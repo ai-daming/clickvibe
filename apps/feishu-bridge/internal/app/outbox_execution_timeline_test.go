@@ -687,7 +687,7 @@ func TestRefusedReplyCardCreateKeepsDurableTextFallback(t *testing.T) {
 		t.Fatalf("refusal resolved into writes: text=%d PATCH=%d cards=%d (want only the earlier anchor create)",
 			fx.textReplies.Load(), fx.patches.Load(), fx.cardReplies.Load())
 	}
-	if _, err := h.db.OutboxItem(ctx, key+"/text"); err != nil {
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key); err != nil {
 		t.Fatalf("derived text fallback row missing: %v", err)
 	}
 
@@ -701,7 +701,7 @@ func TestRefusedReplyCardCreateKeepsDurableTextFallback(t *testing.T) {
 		!containsRunes(texts[0], "收到回复（飞书）：用方案A") {
 		t.Fatalf("fallback text lost the accepted reply: %q", texts)
 	}
-	fallback, err := h.db.OutboxItem(ctx, key+"/text")
+	fallback, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key)
 	if err != nil || fallback.Status != store.OutboxSent || fallback.MessageID == "" {
 		t.Fatalf("delivered fallback row = %+v, %v", fallback, err)
 	}
@@ -748,7 +748,7 @@ func TestReplyCardCreateSuccessSendsNoText(t *testing.T) {
 		t.Fatalf("successful create path changed: text=%d cards=%d PATCH=%d, want 0/2/1",
 			fx.textReplies.Load(), fx.cardReplies.Load(), fx.patches.Load())
 	}
-	if _, err := h.db.OutboxItem(ctx, key+"/text"); !isNotFoundTest(err) {
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key); !isNotFoundTest(err) {
 		t.Fatalf("successful create staged a text fallback: %v", err)
 	}
 }
@@ -775,7 +775,7 @@ func TestUncertainReplyCardCreateKeepsRetryContract(t *testing.T) {
 	if fx.textReplies.Load() != 0 {
 		t.Fatalf("uncertain outcome produced a fallback text: %d", fx.textReplies.Load())
 	}
-	if _, err := h.db.OutboxItem(ctx, key+"/text"); err == nil {
+	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key); err == nil {
 		t.Fatal("uncertain outcome staged a text fallback row")
 	}
 
@@ -898,5 +898,164 @@ func TestUUIDRecoveredCreateKeepsLaterConversationBelow(t *testing.T) {
 	if !below || fx.patches.Load() != 0 {
 		t.Fatalf("conversation created between the uncertain attempts not accounted: covered=%t PATCH=%d",
 			below, fx.patches.Load())
+	}
+}
+
+// TestRefusedQueuedCreateKeepsBacklogLifecycleOrder pins the refusal
+// fallback against a full backlog (issue #417 review): a queued reply-card
+// create, a newer running projection and a newest final projection are all
+// queued when Feishu refuses the create. The fallback stays outside the
+// projection namespace, so the newest lifecycle projection keeps its order,
+// the backlog completes without writes against the frozen anchor, and the
+// fallback delivers exactly its refused phase's claim — one idempotent
+// visible message.
+func TestRefusedQueuedCreateKeepsBacklogLifecycleOrder(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	queueReplyCardRow(t, ctx, h, key+"/update/state/running/3", key, "running")
+	// A newest final projection queued before the refusal.
+	finalKey := key + "/update/state/needs_input/4"
+	finalPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+		Text: "等待补充信息",
+		IntakeCard: &store.IntakeCard{Anchor: key, CardOnly: true, Phase: "needs_input",
+			Finished: true, WaitingForInput: true,
+			ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: finalKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", ThreadID: "om_thread", Payload: finalPayload}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+	// The refusal resolved: create and backlog all completed without a write
+	// against the frozen anchor, and only the derived fallback is pending.
+	for _, k := range []string{key, key + "/update/state/running/3", finalKey} {
+		if status, receipt, _ := execCardRowState(t, ctx, h, k); status != store.OutboxSent || receipt != "" {
+			t.Fatalf("refused-create backlog row %s = %s %q, want sent without a receipt", k, status, receipt)
+		}
+	}
+	if fx.patches.Load() != 0 || fx.cardReplies.Load() != 1 {
+		t.Fatalf("backlog wrote beside the refusal: PATCH=%d cards=%d", fx.patches.Load(), fx.cardReplies.Load())
+	}
+
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") || containsRunes(texts[0], "等待补充信息") {
+		t.Fatalf("fallback claim does not match the refused queued phase: %q", texts)
+	}
+
+	// The newest card projection is still the newest lifecycle row — the
+	// fallback never overrides it by ID.
+	latest, err := h.db.LatestExecutionCardProgress(ctx, timelineCardAnchor)
+	if err != nil || latest.Key != finalKey {
+		t.Fatalf("latest execution projection = %s (%v), want the newest lifecycle row %s", latest.Key, err, finalKey)
+	}
+	// Replays stay one visible message and never re-POST the refused create.
+	attempts := fx.createAttempts.Load()
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 || fx.createAttempts.Load() != attempts || fx.patches.Load() != 0 {
+		t.Fatalf("replay duplicated the fallback (%d), retried the refusal (%d → %d) or patched (%d)",
+			fx.textReplies.Load(), attempts, fx.createAttempts.Load(), fx.patches.Load())
+	}
+}
+
+// TestDelayedCallbackWithServerFactKeepsCardPatchable pins the F2
+// delayed-callback closure: a user message whose authoritative Feishu
+// CreateTime proves it was created BEFORE the delivered card, but whose
+// inbound callback is admitted only after the card's completion (a higher
+// timeline id), no longer freezes the card — the comparable server facts
+// decide regardless of observation order and the next phase transition
+// PATCHes in place. The mirrored delayed case (created after the card,
+// callback admitted late) still counts as below, so a plain progress row
+// waits instead of patching above real conversation.
+func TestDelayedCallbackWithServerFactKeepsCardPatchable(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	key := timelineCardAnchor
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+
+	h.pollOutbox(t, ctx)
+	delivered, err := h.db.OutboxItem(ctx, key)
+	if err != nil || delivered.Status != store.OutboxSent || delivered.MessageID == "" {
+		t.Fatalf("reply card create did not deliver: %+v, %v", delivered, err)
+	}
+	// The card's authoritative server creation time from its receipt.
+	var cardServerAt int64
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT remote_created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, delivered.MessageID).Scan(&cardServerAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cardServerAt <= 0 {
+		t.Fatalf("delivered card carries no server creation fact: %d", cardServerAt)
+	}
+	// Deterministic delayed callback: admitted after the completion (later
+	// timeline id), yet the server created the message a second before the
+	// card. Above by comparable facts.
+	if err := h.db.RecordTopicMessage(ctx, store.TopicMessage{
+		Bot: testBotName, ChatID: testChatID, RootID: "om_root1", ThreadID: "om_thread", MessageID: "om_delayed_early",
+		Source: "inbound", CreatedAt: time.Now(),
+		RemoteCreatedAt: time.UnixMilli(cardServerAt).Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	below, err := h.db.TopicVisibleMessageBelowCard(ctx, testBotName, testChatID, "om_root1", "om_thread", delivered.MessageID, delivered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateKey := key + "/update/state/reviewing/4"
+	queueReplyCardRow(t, ctx, h, updateKey, key, "reviewing")
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, updateKey); status != store.OutboxSent || receipt != delivered.MessageID || marker != delivered.MessageID {
+		t.Fatalf("reviewing update on the delayed-early topic = %s %q %q, want an in-place PATCH of %s", status, receipt, marker, delivered.MessageID)
+	}
+	if below || fx.patches.Load() != 1 || fx.cardReplies.Load() != 1 {
+		t.Fatalf("delayed callback for a message the server created before the card still covered the card: covered=%t PATCH=%d cards=%d; want false/1/1",
+			below, fx.patches.Load(), fx.cardReplies.Load())
+	}
+
+	// The mirrored delayed case stays below: a message the server created
+	// AFTER the card whose callback lands late must not be patched over.
+	if err := h.db.RecordTopicMessage(ctx, store.TopicMessage{
+		Bot: testBotName, ChatID: testChatID, RootID: "om_root1", ThreadID: "om_thread", MessageID: "om_delayed_late",
+		Source: "inbound", CreatedAt: time.Now(),
+		RemoteCreatedAt: time.UnixMilli(cardServerAt).Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	below, err = h.db.TopicVisibleMessageBelowCard(ctx, testBotName, testChatID, "om_root1", "om_thread", delivered.MessageID, delivered)
+	if err != nil || !below {
+		t.Fatalf("delayed callback for a message created after the card lost the below evidence: %v %v", below, err)
+	}
+	plainKey := key + "/update/state/running/5"
+	plainPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+		IntakeCard: &store.IntakeCard{Anchor: key, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: plainKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", ThreadID: "om_thread", Payload: plainPayload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, plainKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered plain progress over real conversation = %s %q %q, want completed without a PATCH", status, receipt, marker)
+	}
+	if fx.patches.Load() != 1 {
+		t.Fatalf("covered progress patched the card: %d", fx.patches.Load())
 	}
 }

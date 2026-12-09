@@ -2030,7 +2030,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 	if err != nil || refused.Status != OutboxSent || refused.MessageID != "" {
 		t.Fatalf("refused create row = %+v, %v; want sent without a receipt", refused, err)
 	}
-	derived, err := db.OutboxItem(ctx, executionTestAnchor+"/text")
+	derived, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor)
 	if err != nil || derived.Status != OutboxPending {
 		t.Fatalf("derived text row = %+v, %v; want pending", derived, err)
 	}
@@ -2045,7 +2045,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, fallbackText); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second conversion = %v, want ErrConflict", err)
 	}
-	again, err := db.OutboxItem(ctx, executionTestAnchor+"/text")
+	again, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor)
 	if err != nil || again.Status != OutboxPending || again.ID != derived.ID {
 		t.Fatalf("replay changed the derived row: %+v %v", again, err)
 	}
@@ -2088,7 +2088,7 @@ func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
 	if err := db.PrepareExecutionCreateTextFallback(ctx, finished, "已合并交付"); err != nil {
 		t.Fatalf("finished create refused: %v", err)
 	}
-	finalRow, err := db.OutboxItem(ctx, finished+"/text")
+	finalRow, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+finished)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2117,7 +2117,7 @@ func TestExecutionCreateFallbackRowDeliversThroughCompletion(t *testing.T) {
 	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "已收到你的答复，任务已重新排队，继续处理。"); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CompleteOutbox(ctx, executionTestAnchor+"/text", "om_fallback_text", "ot_thread"); err != nil {
+	if err := db.CompleteOutbox(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor, "om_fallback_text", "ot_thread"); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.db.Query("SELECT message_id, card, source FROM topic_messages ORDER BY id") // golangci: db is *Store
@@ -2173,5 +2173,102 @@ func TestExecutionCardOutboxKeyPlans(t *testing.T) {
 			t.Fatalf("%s: %s", tc.name, details)
 		}
 		t.Logf("%s: %s", tc.name, details)
+	}
+}
+
+// TestExecutionFallbackStaysOutsideProjectionNamespace pins the namespace
+// boundary of the refusal fallback (issue #417 review): the derived
+// execution-fallback: row is idempotent, delivers its refused phase's
+// status, and never enters the execution-card key span — a queued backlog
+// with a later running/final projection keeps its lifecycle order, so
+// LatestExecutionCardProgress and latestExecutionRowIDTx keep returning the
+// newest card projection instead of the older archived snapshot.
+func TestExecutionFallbackStaysOutsideProjectionNamespace(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	firstAnchor := executionTestAnchor
+	// A queued reply-card anchor create, then a NEWER running projection and
+	// a newest final projection — the backlog at refusal time.
+	replyKey := firstAnchor + "/resume/2"
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningKey := replyKey + "/update/state/running/3"
+	runningPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalKey := replyKey + "/update/state/needs_input/4"
+	finalPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "等待补充信息",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []Outbox{
+		{Key: replyKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload},
+		{Key: runningKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: runningPayload},
+		{Key: finalKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: finalPayload},
+	} {
+		if _, err := db.EnqueueOutbox(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey,
+		"已收到你的答复，任务已重新排队，继续处理。\n收到回复（飞书）：用方案A"); err != nil {
+		t.Fatal(err)
+	}
+	fallbackKey := ExecutionFallbackKeyPrefix + replyKey
+	fallback, err := db.OutboxItem(ctx, fallbackKey)
+	if err != nil || fallback.Status != OutboxPending {
+		t.Fatalf("derived fallback row = %+v, %v", fallback, err)
+	}
+
+	// The fallback carries exactly the refused row's phase claim: the queued
+	// acknowledgement with the reply step, no newer lifecycle text.
+	var p OutboundPayload
+	if err := json.Unmarshal(fallback.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Text, "已收到你的答复") || !strings.Contains(p.Text, "收到回复（飞书）：用方案A") ||
+		strings.Contains(p.Text, "等待补充信息") {
+		t.Fatalf("fallback text does not reflect the refused queued phase: %q", p.Text)
+	}
+
+	// The newest card projection is still the final row, both for the
+	// coordinator's latest-progress read and the claim-time newest-row
+	// classification; the fallback never overrides it by ID.
+	latest, err := db.LatestExecutionCardProgress(ctx, firstAnchor)
+	if err != nil || latest.Key != finalKey {
+		t.Fatalf("latest execution projection = %s (%v), want the newest lifecycle row %s", latest.Key, err, finalKey)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		id, err := latestExecutionRowIDTx(tx, firstAnchor)
+		if err != nil {
+			return err
+		}
+		if id != latest.ID {
+			return fmt.Errorf("newest namespace row id = %d, want the projection %d", id, latest.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// And the delivered fallback is one idempotent visible message.
+	if err := db.CompleteOutbox(ctx, fallbackKey, "om_fallback_vis", "ot_thread"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, fallbackKey, "om_fallback_vis"); !errors.Is(err, nil) {
+		t.Fatalf("fallback replay completion refused: %v", err)
+	}
+	var one int
+	if err := db.db.QueryRow("SELECT count(*) FROM topic_messages WHERE message_id='om_fallback_vis'").Scan(&one); err != nil { // golangci: db is *Store
+		t.Fatal(err)
+	}
+	if one != 1 {
+		t.Fatalf("fallback delivery recorded %d timeline rows, want one visible message", one)
 	}
 }

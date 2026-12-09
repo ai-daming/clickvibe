@@ -122,14 +122,26 @@ func topicVisibleBelow(ctx context.Context, q rowQuerier, bot, chatID, rootID, t
 			return false, err
 		} else {
 			var one int
+			// Observation order (the timeline id) decides rows without a
+			// comparable server fact: outbox deliveries and admission-only
+			// inbound rows. When the card carries its server creation time,
+			// inbound rows with their own are excluded here — the server
+			// comparison below decides them in both directions regardless of
+			// observation order, so a callback that lands after the card's
+			// completion can no longer freeze the card for a message the
+			// server created before it.
+			observationQuery := topicBelowQuery
+			if cardRemoteAt > 0 {
+				observationQuery = topicBelowObservedQuery
+			}
 			if rootID != "" {
-				if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowQuery("root_id"),
+				if done, err := scanProbe(q.QueryRowContext(ctx, observationQuery("root_id"),
 					bot, chatID, rootID, bot, cardMessageID), &one); done || err != nil {
 					return done, err
 				}
 			}
 			if threadID != "" {
-				if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowQuery("thread_id"),
+				if done, err := scanProbe(q.QueryRowContext(ctx, observationQuery("thread_id"),
 					bot, chatID, threadID, bot, cardMessageID), &one); done || err != nil {
 					return done, err
 				}
@@ -142,9 +154,10 @@ func topicVisibleBelow(ctx context.Context, q rowQuerier, bot, chatID, rootID, t
 				// The card's create receipt carried the Feishu server creation
 				// time: inbound rows with their own server creation time at or
 				// after it are definitively below (same-millisecond ties count
-				// as below, the conservative direction), and earlier server
-				// times are definitively above — a retry's local attempt time
-				// never overrules the server facts.
+				// as below, the conservative direction) whatever their
+				// observation order, and earlier server times are definitively
+				// above — a retry's local attempt time never overrules the
+				// server facts, and a delayed callback cannot invent a below.
 				if rootID != "" {
 					if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowInboundServerQuery("root_id"),
 						bot, chatID, rootID, cardRemoteAt), &one); done || err != nil {
@@ -239,6 +252,20 @@ func topicBelowQuery(alias string) string {
 	return "SELECT 1 FROM topic_messages t" +
 		" WHERE t.bot=? AND t.chat_id=? AND t." + alias + "=? AND t.card=0" +
 		" AND t.id > (SELECT c.id FROM topic_messages c WHERE c.bot=? AND c.message_id=?) LIMIT 1"
+}
+
+// topicBelowObservedQuery is the observation-order probe beside an
+// authoritative card creation time: inbound rows carrying their own server
+// creation fact are excluded — the server comparison decides them in both
+// directions regardless of observation order — while outbox deliveries and
+// admission-only inbound rows keep the local observation order. The
+// exclusion is a residual row filter inside the same bounded alias-index
+// range; nothing scans or extracts per row.
+func topicBelowObservedQuery(alias string) string {
+	return "SELECT 1 FROM topic_messages t" +
+		" WHERE t.bot=? AND t.chat_id=? AND t." + alias + "=? AND t.card=0" +
+		" AND t.id > (SELECT c.id FROM topic_messages c WHERE c.bot=? AND c.message_id=?)" +
+		" AND NOT (t.source='inbound' AND t.remote_created_at > 0) LIMIT 1"
 }
 
 // topicBelowInboundQuery supplements a known position without a server

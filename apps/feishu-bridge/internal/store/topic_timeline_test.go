@@ -502,11 +502,13 @@ func createReceiptAnchor(t *testing.T, ctx context.Context, db *Store, key, mess
 
 // TestTopicBelowServerCreationFactsDecideOrdering pins the authoritative
 // ordering supplement: with the card's server creation time and the inbound
-// message's own, the comparison is definitive in both directions. A message
-// the server created between a failed attempt and the successful retry that
-// delivered the card stays ABOVE it (a lower timeline id no longer forces a
-// bottom card), while a message created after the card is below even when
-// its admission landed before the completion.
+// message's own, the comparison is definitive in both directions and in
+// both observation orders. A message the server created between a failed
+// attempt and the successful retry that delivered the card stays ABOVE it
+// (a lower timeline id no longer forces a bottom card), a message created
+// after the card is below even when its admission landed before the
+// completion, and a delayed callback that arrives after the completion can
+// no longer freeze the card for a message the server created before it.
 func TestTopicBelowServerCreationFactsDecideOrdering(t *testing.T) {
 	ctx := t.Context()
 	db := openTopicTimelineStore(t)
@@ -523,8 +525,32 @@ func TestTopicBelowServerCreationFactsDecideOrdering(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Authoritative row created after the card but admitted before its
-	// completion: below by server facts despite the lower id.
+	anchor := createReceiptAnchor(t, ctx, db, "execution-card:o/r#1", "om_server_card", beforeCard.Add(time.Minute).UnixMilli())
+
+	// Phase 1 — only above-card messages present: the authoritative early
+	// row (lower id) and a delayed callback recorded AFTER the card's
+	// completion (higher id) for a message the server also created BEFORE
+	// the card. Observation order alone would freeze the card for the
+	// delayed row; the server comparison keeps both above.
+	below, err := db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	if err != nil || below {
+		t.Fatalf("authoritative early message counted as below: %v %v", below, err)
+	}
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_delayed_early", Source: "inbound",
+		CreatedAt: time.Now(), RemoteCreatedAt: belowCutoff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	if err != nil || below {
+		t.Fatalf("delayed callback for a message the server created before the card still froze the card: %v %v", below, err)
+	}
+
+	// Phase 2 — genuinely-below messages in both observation orders: an
+	// early-admitted row (lower id) and a delayed callback (higher id), both
+	// created after the card by server facts. Both must count as below.
 	if err := db.RecordTopicMessage(ctx, TopicMessage{
 		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
 		MessageID: "om_after_card", Source: "inbound",
@@ -532,16 +558,26 @@ func TestTopicBelowServerCreationFactsDecideOrdering(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	anchor := createReceiptAnchor(t, ctx, db, "execution-card:o/r#1", "om_server_card", beforeCard.Add(time.Minute).UnixMilli())
-
-	below, err := db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
 	if err != nil || !below {
 		t.Fatalf("message created after the card not accounted below: %v %v", below, err)
 	}
-	// Removing the genuinely-below message clears the evidence: the earlier
-	// server creation keeps the other message above the card even though a
-	// failed attempt preceded its admission.
-	if _, err := db.db.Exec("DELETE FROM topic_messages WHERE message_id='om_after_card'"); err != nil { // golangci: db is *Store
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_delayed_late", Source: "inbound",
+		CreatedAt: time.Now(), RemoteCreatedAt: afterCard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	if err != nil || !below {
+		t.Fatalf("delayed callback for a message created after the card lost the below evidence: %v %v", below, err)
+	}
+
+	// Phase 3 — removing the genuinely-below messages clears the evidence:
+	// the earlier server creation keeps the remaining messages above the
+	// card even though a failed attempt preceded their admission.
+	if _, err := db.db.Exec("DELETE FROM topic_messages WHERE message_id IN ('om_after_card','om_delayed_late')"); err != nil { // golangci: db is *Store
 		t.Fatal(err)
 	}
 	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
@@ -608,13 +644,17 @@ func TestTopicBelowMissingServerFactsStayConservative(t *testing.T) {
 // the originals, with no table scan and no per-row extraction.
 func TestTopicBelowQueryPlansStayIndexBound(t *testing.T) {
 	db := openTopicTimelineStore(t)
-	for _, tc := range []struct{ name, query string }{
-		{"server-fact supplement", topicBelowInboundServerQuery("root_id")},
-		{"admission-only supplement", topicBelowInboundAdmissionQuery("thread_id")},
-		{"legacy all-inbound supplement", topicBelowInboundQuery("root_id")},
-		{"unknown-position fallback", topicBelowByTimeQuery("thread_id")},
+	for _, tc := range []struct {
+		name, query string
+		args        []any
+	}{
+		{"server-fact supplement", topicBelowInboundServerQuery("root_id"), []any{"bot", "oc_chat", "om_root", 0}},
+		{"admission-only supplement", topicBelowInboundAdmissionQuery("thread_id"), []any{"bot", "oc_chat", "om_root", 0}},
+		{"legacy all-inbound supplement", topicBelowInboundQuery("root_id"), []any{"bot", "oc_chat", "om_root", 0}},
+		{"unknown-position fallback", topicBelowByTimeQuery("thread_id"), []any{"bot", "oc_chat", "om_root", 0}},
+		{"observation order beside server facts", topicBelowObservedQuery("root_id"), []any{"bot", "oc_chat", "om_root", "bot", "om_card"}},
 	} {
-		plan, err := explain(t, db, tc.query, "bot", "oc_chat", "om_root", 0)
+		plan, err := explain(t, db, tc.query, tc.args...)
 		if err != nil {
 			t.Fatal(err)
 		}

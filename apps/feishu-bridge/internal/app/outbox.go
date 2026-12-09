@@ -350,14 +350,17 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			// reply-card create must not strand the accepted reply's status
 			// (the ordinary acknowledgement was suppressed because this card
 			// owns it), and a refused final create must not strand the
-			// lifecycle state: convert the row to the durable plain-text
-			// fallback BEFORE anything is sent. The derived text row delivers
-			// on a later pass under its own deterministic identity and the
-			// refused create is never re-attempted; until the conversion
-			// persists the row stays pending and the deterministic refusal
-			// simply repeats. Plain progress creates keep the established
-			// create-retry/park contract and ordinary Intake rows keep their
-			// completion behavior below.
+			// lifecycle state: stage the durable plain-text fallback BEFORE
+			// anything is sent. One transaction completes the refused row
+			// without a receipt (payload kept untouched for inspection; the
+			// sent status alone stops any re-dispatch) and stages the derived
+			// text row outside the projection namespace, so the fallback
+			// never overrides newer queued projections. It delivers on a
+			// later pass under its own deterministic identity; until the
+			// conversion persists the row stays pending and the deterministic
+			// refusal simply repeats. Plain progress creates keep the
+			// established create-retry/park contract and ordinary Intake rows
+			// keep their completion behavior below.
 			if execution && (card.ReplyCard || card.Finished) {
 				text := executionCreateFallbackText(card, p)
 				if ferr := a.Store.PrepareExecutionCreateTextFallback(ctx, item.Key, text); ferr != nil {
