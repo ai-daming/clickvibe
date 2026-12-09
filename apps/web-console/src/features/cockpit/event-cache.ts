@@ -5,10 +5,10 @@ import {
   type AttentionRecord,
   compareCursors,
   fetchTaskDetail,
-  isAttentionRecord,
   isAttentionState,
   isCursorString,
   maxCursor,
+  parseAttentionRecord,
   parseTaskRecord,
   TASKS_KEY,
   type TaskDetail,
@@ -483,11 +483,13 @@ export function ingestStreamEvent(message: SSEMessage): void {
     if (task === undefined || taskCoveredByList(message.id)) return
     payload = task
   } else {
-    if (!isAttentionRecord(payload)) return
+    const attention = parseAttentionRecord(payload)
+    if (attention === undefined) return
     // A historical open replay subsumed by an authoritative null verdict
     // (frame id ≤ the verdict's captured list cursor) can never recreate the
     // entry; genuinely newer stream events fold normally.
-    if (payload.status === 'open' && openAttentionSubsumed(payload.task_id, message.id)) return
+    if (attention.status === 'open' && openAttentionSubsumed(attention.task_id, message.id)) return
+    payload = attention
   }
   const event: BufferedEvent = { id: message.id, kind, payload: payload as BufferedEvent['payload'] }
   rememberEvent(event)

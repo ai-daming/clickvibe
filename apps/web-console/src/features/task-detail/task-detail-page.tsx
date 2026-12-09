@@ -207,6 +207,25 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
 
   const snapshotFresh = detailQuery.isSuccess && detailQuery.fetchStatus === 'idle'
   const refreshFailed = detail !== null && detailQuery.isError
+  // Precedence mirrors the cockpit row: persisted bound target, valid
+  // explicit declaration, then the projected repository default. The badge
+  // and 'Explicit target' warning stay tied to a declaration; the default
+  // alone renders as plain text. Approval guards keep reading the
+  // authoritative effective_base_branch only (see toControlSnapshot).
+  const target = detail?.effective_base_branch || detail?.base_branch || detail?.default_base_branch
+  const approval = detail?.attention
+  // The attention can precede the task revision, but cannot belong to a
+  // future revision or a different task. This only gates branch display.
+  const freshApproval =
+    snapshotFresh &&
+    detail?.id === taskId &&
+    detail.state === 'ready_to_merge' &&
+    approval?.kind === 'ready_to_merge' &&
+    approval.status === 'open' &&
+    approval.task_id === taskId &&
+    Number.isSafeInteger(approval.revision) &&
+    approval.revision > 0 &&
+    approval.revision <= detail.revision
   // Held ambiguous-attempt resolution per action, mirroring the submit policy
   // exactly (plan enabled-ness, guarded revision/attention/effect, byte-exact
   // body). Only computed on a FRESH snapshot: while the refresh is pending or
@@ -531,6 +550,8 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
             ) : (
               <TaskOverview
                 detail={detail}
+                target={target}
+                freshApproval={freshApproval}
                 protectedPaths={
                   detail.id === taskId && <ProtectedPathsEvidence detail={detail} snapshotFresh={snapshotFresh} />
                 }
@@ -548,6 +569,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                       failure={failureView}
                       heldResolutions={heldResolutions}
                       snapshotFresh={snapshotFresh}
+                      approvalTarget={freshApproval ? target : undefined}
                       drafts={actionDrafts}
                       reviewTakeover={takeover}
                       onDraftChange={(actionId, value) => {
@@ -599,6 +621,8 @@ function TaskReadError({ failure, onRetry }: { failure: ApiFailure; onRetry: () 
 
 function TaskOverview({
   detail,
+  target,
+  freshApproval,
   protectedPaths,
   runs,
   selected,
@@ -607,6 +631,8 @@ function TaskOverview({
   controls,
 }: {
   detail: TaskDetailData
+  target: string | undefined
+  freshApproval: boolean
   protectedPaths: ReactNode
   runs: TaskRun[]
   selected: TaskRun | null
@@ -627,9 +653,17 @@ function TaskOverview({
           <span className="font-medium text-foreground" data-testid="task-issue-key">
             {detail.repo}#{detail.issue_number}
           </span>
-          {detail.branch !== undefined && detail.branch !== '' && (
-            <span className="truncate font-mono" title={detail.branch}>
+          {(detail.branch || target) && (
+            <span className="min-w-0 wrap-anywhere font-mono">
               {detail.branch}
+              {detail.branch && target && ' → '}
+              {target && detail.base_branch ? (
+                <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
+                  {target}
+                </span>
+              ) : (
+                target
+              )}
             </span>
           )}
           {prLink !== undefined && (
@@ -680,6 +714,16 @@ function TaskOverview({
                 ? stripLegacyDiagnostic(detail.attention.prompt_text)
                 : detail.attention.prompt_text}
             </p>
+            {freshApproval && detail.attention.external_refs?.protected_branch && (
+              <p className="mt-1 wrap-anywhere text-xs font-medium text-amber-900 dark:text-amber-200">
+                Protected branch approval required for {target || detail.attention.external_refs.protected_branch}
+              </p>
+            )}
+            {freshApproval && detail.base_branch && (
+              <p className="mt-1 wrap-anywhere text-xs font-medium text-amber-900 dark:text-amber-200">
+                Explicit target {target}
+              </p>
+            )}
             {protectedPaths}
           </div>
         )}

@@ -23,6 +23,7 @@ import {
   parseDaemonError,
 } from '@/lib/api-error'
 import { createRequestDeadline, getJson, NODE_INFO_TIMEOUT_MS, raceWithDeadline } from '@/lib/http'
+import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
 import { useSessionStore } from '@/session/store'
 import type {
   ApprovalPaths,
@@ -68,7 +69,16 @@ export async function fetchTaskDetail(
       message: 'The task snapshot was missing required fields.',
     } satisfies ApiFailure
   }
-  return data
+  const { attention } = data
+  return {
+    ...data,
+    ...readTaskBranches(data),
+    attention: attention && {
+      ...attention,
+      prompt_text: typeof attention.prompt_text === 'string' ? attention.prompt_text : '',
+      external_refs: readAttentionRefs(attention.external_refs),
+    },
+  }
 }
 
 function isTaskDetail(value: unknown): value is TaskDetailData {
