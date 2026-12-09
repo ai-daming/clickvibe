@@ -623,6 +623,10 @@ func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
 		const diagnostic = "curl: (28) Connection timed out after 500 milliseconds"
 		testQueueCheckProxyPauseAndResume(t, diagnostic, diagnostic, "28")
 	})
+	t.Run("curl via connection refused", func(t *testing.T) {
+		const cause = "Failed to connect to dependency.invalid port 443 via 127.0.0.1 after 0 ms: Could not connect to server"
+		testQueueCheckProxyPauseAndResume(t, "curl: (7) "+cause, cause, "7")
+	})
 }
 
 func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status string) {
@@ -667,6 +671,7 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 	attention, err := f.db.OpenAttention(f.ctx, admitted.ID)
 	if err != nil || attention.Kind != hitl.KindReconcileRequired ||
 		attention.Prompt != paused.ReconcileReason || !strings.Contains(attention.Prompt, "合并交付") ||
+		!strings.Contains(attention.Prompt, "check blocked by network failure") ||
 		!strings.Contains(attention.Prompt, cause) || !strings.Contains(attention.Prompt, "exit status "+status) ||
 		strings.Contains(attention.Prompt, "queue-fixture-") || strings.ContainsAny(attention.Prompt, "\r\n") {
 		t.Fatalf("unexpected reconcile attention: %+v (%v)", attention, err)
@@ -684,7 +689,8 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 		t.Fatal(err)
 	}
 	resumed := resumeProofTask(t, f)
-	if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.CIRepairRounds != admitted.CIRepairRounds {
+	if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.ReviewedBaseSHA != base ||
+		resumed.CIRepairRounds != admitted.CIRepairRounds || resumed.PendingEffect != "" {
 		t.Fatalf("resume re-admitted a different delivery: %+v", resumed)
 	}
 	if err := f.engine.Run(f.ctx, resumed); err != nil {

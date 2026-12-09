@@ -729,12 +729,29 @@ func TestMergeQueueProxyConnectTimeoutRecoversOriginalDelivery(t *testing.T) {
 	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl})
 }
 
+func TestMergeQueueProxyConnectionRefusedRecoversOriginalDelivery(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy refusal fixture requires curl: %v", err)
+	}
+	version, err := exec.CommandContext(t.Context(), curl, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{
+		scheme: "http", curl: curl, refuseConnection: true,
+		requireViaRefusal: bytes.HasPrefix(version, []byte("curl 8.18.")),
+	})
+}
+
 type proxyRecoveryOptions struct {
-	scheme       string
-	buildOutput  string
-	cleanPrefix  bool
-	stripNewline bool
-	curl         string // When set, stall CONNECT until curl's connection timeout.
+	scheme            string
+	buildOutput       string
+	cleanPrefix       bool
+	stripNewline      bool
+	curl              string
+	refuseConnection  bool
+	requireViaRefusal bool
 }
 
 func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
@@ -752,7 +769,8 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 
 	var ready atomic.Bool
 	var requests atomic.Int32
-	var proxyURL string
+	var proxyURL, proxyAddr string
+	var refusedProxy *httptest.Server
 	expectedCause := "CONNECT tunnel failed, response 407"
 	expectedExit := "exit status 128"
 	credentials := proxyFixtureUser + ":" + proxyFixturePassword + "@"
@@ -762,7 +780,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 			startSOCKS5AuthFixture(t, &ready, &requests, dependency.Listener.Addr().String())
 	} else {
 		release := make(chan struct{})
-		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect || r.Host != proxyFixtureHost+":443" {
 				http.Error(w, "unexpected proxy request", http.StatusBadRequest)
 				return
@@ -803,7 +821,16 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		}))
 		t.Cleanup(proxy.Close)
 		t.Cleanup(func() { close(release) })
-		proxyURL = strings.Replace(proxy.URL, "http://", "http://"+credentials, 1)
+		proxyAddr = proxy.Listener.Addr().String()
+		proxyURL = "http://" + credentials + proxyAddr
+		if opts.refuseConnection {
+			refusedProxy = proxy
+			if err := proxy.Listener.Close(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			proxy.Start()
+		}
 	}
 	git.Proxy = config.Proxy{URL: proxyURL}
 	q.git = *git
@@ -825,10 +852,23 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	reviewed.Remote, reviewed.Branch = remote, "dev"
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
 	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
+	var legacyCause string
 	if opts.curl != "" {
 		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
 		expectedCause = "curl: (28) Connection timed out after "
 		expectedExit = "exit status 28"
+	}
+	if opts.refuseConnection {
+		host, port, err := net.SplitHostPort(proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedCause = "Failed to connect to " + proxyFixtureHost + " port 443 via " + host + " after "
+		if !opts.requireViaRefusal {
+			// Older curl releases report the proxy endpoint directly.
+			legacyCause = "Failed to connect to " + host + " port " + port + " "
+		}
+		expectedExit = "exit status 7"
 	}
 	if opts.stripNewline {
 		dependencyCheck = `output=$(` + dependencyCheck + ` 2>&1)
@@ -843,13 +883,31 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	fi`
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
-	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) || requests.Load() == 0 ||
-		!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
+	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
+		strings.Contains(err.Error(), "exit status 7 curl: (7) "+legacyCause) &&
+		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
+		t.Skip("curl uses the older direct-endpoint refusal spelling outside this classifier")
+	}
+	if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
+		!(strings.Contains(err.Error(), expectedCause) || legacyCause != "" && strings.Contains(err.Error(), legacyCause)) ||
+		!strings.Contains(err.Error(), expectedExit) ||
 		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
 		t.Fatalf("expected %s proxy failure with a redacted cause, got %v (%d requests)", opts.scheme, err, requests.Load())
 	}
-	if opts.curl != "" && requests.Load() != 1 {
-		t.Fatalf("timed-out check sent %d CONNECTs, want one", requests.Load())
+	switch {
+	case opts.refuseConnection:
+		if requests.Load() != 0 {
+			t.Fatalf("closed loopback proxy received %d CONNECTs", requests.Load())
+		}
+		t.Logf("proxy=%s reviewed=%s target=%s paused cause=%v", proxyAddr, reviewed.Head, initialTip, err)
+	case opts.curl != "":
+		if requests.Load() != 1 {
+			t.Fatalf("timed-out check sent %d CONNECTs, want one", requests.Load())
+		}
+	default:
+		if requests.Load() == 0 {
+			t.Fatal("check did not reach the proxy")
+		}
 	}
 	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\n" {
 		t.Fatalf("proxy failure reran the logical check: %q, %v", checks, err)
@@ -873,6 +931,17 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	// original request: the preserved head must land as an ancestor of
 	// the target through the working tunnel.
 	ready.Store(true)
+	if refusedProxy != nil {
+		listener, err := net.Listen("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("reopen proxy on %s: %v", proxyAddr, err)
+		}
+		refusedProxy.Listener = listener
+		refusedProxy.Start()
+		if tip := sh(t, remote, "rev-parse", "refs/heads/dev"); tip != initialTip {
+			t.Fatalf("target changed before resubmit: %s to %s", initialTip, tip)
+		}
+	}
 	failedRequests := requests.Load()
 	result, err := q.Submit(t.Context(), reviewed)
 	if err != nil || requests.Load() <= failedRequests || result.Candidate != sh(t, remote, "rev-parse", "refs/heads/dev") {
@@ -882,6 +951,9 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		t.Fatalf("recovered curl check sent %d CONNECTs, want one", requests.Load()-failedRequests)
 	}
 	sh(t, remote, "merge-base", "--is-ancestor", reviewed.Head, result.Candidate)
+	if opts.refuseConnection {
+		t.Logf("proxy=%s reviewed=%s landed target=%s", proxyAddr, reviewed.Head, result.Candidate)
+	}
 	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\ncheck\n" {
 		t.Fatalf("expected one check per explicit submission: %q, %v", checks, err)
 	}

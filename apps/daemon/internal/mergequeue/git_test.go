@@ -664,6 +664,7 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	const tunnel = "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 407"
 	const curlConnectTimeout = "curl: (28) Connection timed out after 500 milliseconds"
+	const curlViaRefusal = "curl: (7) Failed to connect to dependency.invalid port 443 via PROXY.INVALID after 0 ms: Could not connect to server"
 	const progress = "ordinary check progress\n"
 	noisy := strings.Repeat(progress, checkOutputLimit/len(progress)+1)
 	httpProxy := config.Proxy{URL: "http://fixture-user:fixture-password@proxy.invalid:3128"}
@@ -672,6 +673,7 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		output       string
+		proxyURL     string
 		socks        bool
 		disabled     bool
 		unterminated bool
@@ -688,6 +690,10 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "Could not resolve proxy: proxy.invalid"},
 		{name: "proxy connection refused", output: "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", want: errCheckProxy,
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server"},
+		{name: "curl via proxy host with a different origin port", output: curlViaRefusal, want: errCheckProxy,
+			wantDetail: "dependency.invalid port 443 via PROXY.INVALID"},
+		{name: "curl via IPv6 proxy host", output: strings.Replace(curlViaRefusal, "PROXY.INVALID", "[::1]", 1),
+			proxyURL: "http://[::1]:3128", want: errCheckProxy, wantDetail: "via [::1]"},
 		{name: "proxy connection timeout", output: "fatal: unable to access 'https://dependency.invalid/': Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached", want: errCheckProxy,
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached"},
 		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy,
@@ -715,6 +721,15 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		{name: "connection timeout with a prefix", output: "test log: " + curlConnectTimeout, want: ErrCheckFailed},
 		{name: "connection timeout with a suffix", output: curlConnectTimeout + " during transfer", want: ErrCheckFailed},
 		{name: "curl connection timeout without configured proxy", output: curlConnectTimeout, disabled: true, want: ErrCheckFailed},
+		{name: "curl direct origin refusal", output: strings.Replace(curlViaRefusal, " via PROXY.INVALID", "", 1), want: ErrCheckFailed},
+		{name: "curl nonmatching via host with origin at proxy endpoint",
+			output: "curl: (7) Failed to connect to proxy.invalid port 3128 via other.invalid after 0 ms: Could not connect to server", want: ErrCheckFailed},
+		{name: "curl via hostname suffix", output: strings.Replace(curlViaRefusal, "PROXY.INVALID", "proxy.invalid.example", 1), want: ErrCheckFailed},
+		{name: "curl via hostname with unexpected brackets", output: strings.Replace(curlViaRefusal, "PROXY.INVALID", "[proxy.invalid]", 1), want: ErrCheckFailed},
+		{name: "curl via route without configured proxy", output: curlViaRefusal, disabled: true, want: ErrCheckFailed},
+		{name: "curl via refusal with unrelated code", output: strings.Replace(curlViaRefusal, "(7)", "(56)", 1), want: ErrCheckFailed},
+		{name: "embedded curl via refusal", output: "check output: " + curlViaRefusal, want: ErrCheckFailed},
+		{name: "curl via refusal with suffix", output: curlViaRefusal + " during a test", want: ErrCheckFailed},
 		{name: "different host", output: "curl: (7) Failed to connect to dependency.invalid port 3128 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "different port", output: "curl: (7) Failed to connect to proxy.invalid port 8080 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "TLS reset naming the proxy", output: "curl: (35) OpenSSL SSL_connect: Connection reset in connection to proxy.invalid port 3128", want: ErrCheckFailed},
@@ -740,6 +755,9 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			g := Git{Proxy: httpProxy}
 			if tc.socks {
 				g.Proxy = socksProxy
+			}
+			if tc.proxyURL != "" {
+				g.Proxy = config.Proxy{URL: tc.proxyURL}
 			}
 			if tc.disabled {
 				g.Proxy = config.Proxy{}
