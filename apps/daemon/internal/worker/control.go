@@ -12,7 +12,15 @@ import (
 const (
 	replyRecapOp = "reply-recap"
 	recordOp     = "record"
+	talkOp       = "talk"
+	teamOp       = "team"
 )
+
+// workerBoundOp reports the commands a Worker may authenticate with its
+// HMAC-bound identity. Every other command accepts only the Lead token.
+func workerBoundOp(op string) bool {
+	return op == recordOp || op == talkOp || op == teamOp
+}
 
 type Request struct {
 	TurnID     int64    `json:"turn_id,omitempty"`
@@ -68,6 +76,32 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 		}
 		return nil
 	}
+	if r.Op == talkOp {
+		var talk struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			WorkerID  string `json:"worker_id"`
+			Prompt    string `json:"prompt"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&talk); err != nil {
+			return errors.New("invalid talk request")
+		}
+		return nil
+	}
+	if r.Op == teamOp {
+		var team struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&team); err != nil {
+			return errors.New("invalid team request")
+		}
+		return nil
+	}
 	if r.Op != ciDiagnoseOp {
 		return nil
 	}
@@ -85,6 +119,8 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 type Response struct {
 	CIDiagnostics  string                `json:"ci_diagnostics,omitempty"`
 	VerificationID int64                 `json:"verification_id,omitempty"`
+	Talk           *runner.TalkReceipt   `json:"talk,omitempty"`
+	Team           *runner.TeamSnapshot  `json:"team,omitempty"`
 	Error          string                `json:"error,omitempty"`
 	Retryable      bool                  `json:"retryable,omitempty"`
 	Results        []runner.WorkerStatus `json:"results,omitempty"`

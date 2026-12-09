@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -13,17 +15,35 @@ type workerIssueKey struct{}
 type workerTurnDispatch struct {
 	taskID, actorID string
 	ids             []int64
-	spawnAfter      int64
-	handoff         <-chan struct{}
-	issued          bool
+	commandIDs      []int64
+	// firstCommandID is the earliest formal MailboxWorkerCommand id in the
+	// batch, or zero when the batch only carries talk.
+	firstCommandID int64
+	spawnAfter     int64
+	handoff        <-chan struct{}
+	issued         bool
+	piTurnID       int64
+	piBudget       time.Duration
+}
+
+// firstWorkerCommandID returns the earliest formal worker command id in the
+// batch, or zero when the batch has none.
+func firstWorkerCommandID(messages []store.ActorMessage) int64 {
+	for _, message := range messages {
+		if message.Kind == store.MailboxWorkerCommand {
+			return message.ID
+		}
+	}
+	return 0
 }
 
 var errWorkerDispatchHandoff = errors.New("Worker dispatch paused for daemon handoff")
 var errWorkerDispatchSuperseded = errors.New("newer human input superseded queued Worker work. Reassess it and use a fresh cv-worker send or spawn if needed")
 var errLegacyWorkerDispatch = errors.New("prior Worker delivery could not be verified. Inspect the Worker and use a fresh cv-worker send or spawn if needed")
 
-// firstID is the first mailbox row in the batch, or the first possible row
-// after a spawn's preflight. Zero checks receipt without testing an order.
+// firstID is the first formal worker command in the batch, or the first
+// possible row after a spawn's preflight. Zero skips the ordering test but
+// still checks receipt and pending human input.
 func checkWorkerDispatch(tx *store.Tx, taskID string, firstID int64) (int64, error) {
 	latest, pending, err := tx.WorkerInputBoundary(taskID)
 	switch {
@@ -45,15 +65,22 @@ func (c *TaskController) prepareWorkerDispatch(rt *controllerActor, messages []s
 	var eligible []store.ActorMessage
 	var gate error
 	var summary string
+	firstID := firstWorkerCommandID(messages)
 	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 		var latest int64
-		latest, gate = checkWorkerDispatch(tx, c.task.ID, messages[0].ID)
+		// Read the boundary once to filter obsolete formal commands.
+		// The mailbox can deliver talk even when formal work is gated.
+		latest, gate = checkWorkerDispatch(tx, c.task.ID, firstID)
 		if gate != nil && !errors.Is(gate, errUndeliveredLeadInput) && !errors.Is(gate, errWorkerDispatchSuperseded) {
 			return gate
 		}
 		var stale []int64
 		var legacy bool
 		for _, message := range messages {
+			if message.Kind == store.MailboxTalk {
+				eligible = append(eligible, message)
+				continue
+			}
 			if message.ID < latest {
 				stale = append(stale, message.ID)
 			} else if message.Kind != store.MailboxWorkerCommand {
@@ -88,7 +115,7 @@ func (c *TaskController) prepareWorkerDispatch(rt *controllerActor, messages []s
 	if summary != "" {
 		rt.actor.LastSummary = summary
 	}
-	if len(eligible) > 0 && errors.Is(gate, errWorkerDispatchSuperseded) {
+	if firstWorkerCommandID(eligible) > 0 && errors.Is(gate, errWorkerDispatchSuperseded) {
 		// A new explicit command can be in the same scan as the stale rows.
 		gate = nil
 	}
@@ -115,7 +142,22 @@ func (c *TaskController) sendActorPrompt(ctx context.Context, driver SessionDriv
 	if worker == nil {
 		return send(ctx)
 	}
-	issue := func(ctx context.Context) error { return c.issueWorkerPrompt(ctx, worker) }
+	issue := func(ctx context.Context) error { return c.issueWorkerPrompt(ctx, driver, worker) }
+	if worker.piTurnID != 0 {
+		onQueued := func(ctx context.Context, queuedAt time.Time) error {
+			err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+				return tx.RecordActorTurnQueueStart(worker.taskID, worker.actorID, worker.piTurnID, queuedAt)
+			})
+			if err != nil {
+				return workerDispatchError{phase: "Worker Pi slot wait", cause: err}
+			}
+			c.deliverUpdate(ctx, actorUpdate{
+				id: worker.actorID, driver: driver, piTurnID: worker.piTurnID, queueStartedAt: queuedAt,
+			})
+			return nil
+		}
+		ctx = context.WithValue(ctx, piQueuedKey{}, onQueued)
+	}
 	switch driver.(type) {
 	case *stdioDriver, *retryDriver:
 		// The protocol driver checks after its handshake and any Pi slot
@@ -140,8 +182,21 @@ func issueWorkerPrompt(ctx context.Context) error {
 	return issue(ctx)
 }
 
-func (c *TaskController) issueWorkerPrompt(ctx context.Context, worker *workerTurnDispatch) error {
+func (c *TaskController) issueWorkerPrompt(ctx context.Context, driver SessionDriver, worker *workerTurnDispatch) error {
+	var startedAt, deadline time.Time
+	if worker.piTurnID != 0 {
+		startedAt, _ = ctx.Value(piAdmittedAtKey{}).(time.Time)
+		deadline = startedAt.Add(worker.piBudget)
+	}
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		if !startedAt.IsZero() {
+			// The driver's merged context is cancellable by both the controller
+			// and Abort. Check the controller signal directly too, as its merge
+			// callback may not have run yet.
+			if admission, _ := ctx.Value(piAdmissionKey{}).(context.Context); admission != nil && admission.Err() != nil {
+				return fmt.Errorf("%w: %w", errPiAdmission, admission.Err())
+			}
+		}
 		select {
 		case <-worker.handoff:
 			return errWorkerDispatchHandoff
@@ -161,17 +216,31 @@ func (c *TaskController) issueWorkerPrompt(ctx context.Context, worker *workerTu
 		if node.Draining && node.DrainMode == store.DrainStage {
 			return errStageDrain
 		}
-		if _, err := checkWorkerDispatch(tx, worker.taskID, worker.ids[0]); err != nil {
-			return err
+		if worker.firstCommandID > 0 {
+			if _, err := checkWorkerDispatch(tx, worker.taskID, worker.firstCommandID); err != nil {
+				return err
+			}
 		}
-		// This commit linearizes issue with human input and consumes the
+		// This commit linearizes formal commands with human input and consumes the
 		// mailbox batch before crossing into the driver. Recovery cannot
 		// repeat a send whose acknowledgement may have been lost.
-		return tx.DropWorkerMessages(worker.taskID, worker.actorID, worker.ids)
+		if err := tx.DropWorkerMessages(worker.taskID, worker.actorID, worker.ids); err != nil {
+			return err
+		}
+		if !startedAt.IsZero() {
+			return tx.RecordActorTurnExecution(worker.taskID, worker.actorID, worker.piTurnID, startedAt, deadline)
+		}
+		return nil
 	})
 	if err != nil {
 		return workerDispatchError{phase: "Worker prompt issue", cause: err}
 	}
 	worker.issued = true
+	if !startedAt.IsZero() {
+		c.deliverUpdate(ctx, actorUpdate{
+			id: worker.actorID, driver: driver, piTurnID: worker.piTurnID,
+			executionStartedAt: startedAt, executionDeadline: deadline,
+		})
+	}
 	return nil
 }

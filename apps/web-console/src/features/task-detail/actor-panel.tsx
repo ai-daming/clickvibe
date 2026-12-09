@@ -42,6 +42,8 @@ export interface ActorPanelProps {
   selectedRunId?: number | null | undefined
   /** The Lead → Worker/Reviewer actor forest (flat parent_run_id evidence). */
   forest?: readonly ActorForestNode[] | undefined
+  /** When present, the panel header offers the task's talk-log audit download. */
+  taskId?: string | undefined
 }
 
 const ACTOR_STATES = new Set(['running', 'idle', 'failed', 'closed'])
@@ -78,7 +80,8 @@ function mailboxStatusTone(status: string): string {
  * Actors and recent mailbox messages. Stable testids: `panel-actors`,
  * `actor-list`, `actor-item`, `actor-children`, `actor-delegated`,
  * `actor-latest`, `actor-turn`, `actor-turns`, `actor-totals`,
- * `mailbox-list`, `mailbox-item`, `actors-error`, `actors-retry`.
+ * `mailbox-list`, `mailbox-item`, `actors-error`, `actors-retry`,
+ * `talk-log-download`.
  *
  * When selection handlers are provided each actor li carries one button per
  * association over the shared task.runs ID namespace: the latest-actor
@@ -100,6 +103,7 @@ export function ActorPanel({
   onSelectActorRun,
   selectedRunId,
   forest,
+  taskId,
 }: ActorPanelProps) {
   const selectable = typeof onSelectActor === 'function'
   // Without a forest the panel renders plain, flat actor cards.
@@ -298,10 +302,20 @@ export function ActorPanel({
     <section aria-label="Actors and mailbox" data-testid="panel-actors" className="flex min-h-0 min-w-0 flex-col gap-3">
       <header className="flex shrink-0 items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">Actors</h2>
-        <span className="text-xs text-muted-foreground" data-testid="actors-count">
+        <span className="ml-auto text-xs text-muted-foreground" data-testid="actors-count">
           {actors.length} actor{actors.length === 1 ? '' : 's'} · {mailbox.length} message
           {mailbox.length === 1 ? '' : 's'}
         </span>
+        {taskId !== undefined && taskId !== '' && (
+          <a
+            href={`/api/v1/tasks/${encodeURIComponent(taskId)}/talk-log`}
+            download=""
+            data-testid="talk-log-download"
+            className="min-h-8 shrink-0 rounded-md border border-border bg-background px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+          >
+            Download talk log
+          </a>
+        )}
       </header>
 
       {error !== null && (

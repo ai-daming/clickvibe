@@ -27,17 +27,24 @@ type ActorTurn struct {
 	ResumedFrom *int64
 	StartedAt   time.Time
 	FinishedAt  time.Time
+	// QueueStartedAt marks when the turn entered the executor queue. It is
+	// best-effort and survives a late queue event that lands after execution.
+	QueueStartedAt     time.Time
+	ExecutionStartedAt time.Time
+	ExecutionDeadline  time.Time
 }
 
 const turnFields = `id,task_id,actor_id,turn_index,trigger_kind,status,session_id,tokens_in,tokens_out,duration_ms,summary,
-	last_action,log_path,prompt_path,parent_run_id,resumed_from,started_at,finished_at`
+	last_action,log_path,prompt_path,parent_run_id,resumed_from,started_at,finished_at,queue_started_at,execution_started_at,
+	execution_deadline`
 
 func readActorTurn(row rowScanner) (ActorTurn, error) {
 	var t ActorTurn
 	var parent, resumed sql.NullInt64
-	var startedAt, finishedAt int64
+	var startedAt, finishedAt, queueStartedAt, executionStartedAt, executionDeadline int64
 	err := row.Scan(&t.ID, &t.TaskID, &t.ActorID, &t.TurnIndex, &t.TriggerKind, &t.Status, &t.SessionID, &t.TokensIn, &t.TokensOut,
-		&t.DurationMS, &t.Summary, &t.LastAction, &t.LogPath, &t.PromptPath, &parent, &resumed, &startedAt, &finishedAt)
+		&t.DurationMS, &t.Summary, &t.LastAction, &t.LogPath, &t.PromptPath, &parent, &resumed, &startedAt, &finishedAt,
+		&queueStartedAt, &executionStartedAt, &executionDeadline)
 	if err != nil {
 		return ActorTurn{}, ifMissing(err)
 	}
@@ -48,6 +55,8 @@ func readActorTurn(row rowScanner) (ActorTurn, error) {
 		t.ResumedFrom = &resumed.Int64
 	}
 	t.StartedAt, t.FinishedAt = fromNS(startedAt), fromNS(finishedAt)
+	t.QueueStartedAt, t.ExecutionStartedAt, t.ExecutionDeadline =
+		fromNS(queueStartedAt), fromNS(executionStartedAt), fromNS(executionDeadline)
 	return t, nil
 }
 
@@ -193,10 +202,13 @@ func (tx *Tx) FinishActorTurn(turn *ActorTurn, actor Actor) error {
 	turn.FinishedAt = time.Now().UTC()
 	now := ns(turn.FinishedAt)
 	result, err := tx.Exec(`UPDATE actor_turns SET status=?,session_id=COALESCE(NULLIF(?,''),session_id),
-		tokens_in=MAX(tokens_in,?),tokens_out=MAX(tokens_out,?),duration_ms=MAX(0,(?-started_at)/1000000),
+		tokens_in=MAX(tokens_in,?),tokens_out=MAX(tokens_out,?),duration_ms=CASE
+			WHEN execution_started_at>0 THEN MAX(0,(?-execution_started_at)/1000000)
+			WHEN queue_started_at>0 THEN 0
+			ELSE MAX(0,(?-started_at)/1000000) END,
 		summary=?,finished_at=?,changed_files_json=?,last_action=COALESCE(NULLIF(?,''),last_action)
 		WHERE task_id=? AND actor_id=? AND id=? AND status='running'`,
-		turn.Status, actor.SessionID, turn.TokensIn, turn.TokensOut, now,
+		turn.Status, actor.SessionID, turn.TokensIn, turn.TokensOut, now, now,
 		turn.Summary, now, changed, turn.LastAction, turn.TaskID, turn.ActorID, turn.ID)
 	if err != nil {
 		return err
@@ -222,6 +234,32 @@ func (tx *Tx) FinishActorTurn(turn *ActorTurn, actor Actor) error {
 		return err
 	}
 	return tx.emitRun("run.finished", run)
+}
+
+// RecordActorTurnExecution stamps the first execution start and its deadline
+// on the exact running turn. A turn that already started keeps its original
+// clock and deadline.
+func (tx *Tx) RecordActorTurnExecution(taskID, actorID string, turnID int64, startedAt, deadline time.Time) error {
+	result, err := tx.Exec(`UPDATE actor_turns SET execution_started_at=?,execution_deadline=?
+		WHERE task_id=? AND actor_id=? AND id=? AND status='running' AND execution_started_at=0`,
+		ns(startedAt), ns(deadline), taskID, actorID, turnID)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
+// RecordActorTurnQueueStart stamps the first queue admission on the exact
+// running turn. The queue event can arrive after execution started, so this
+// only touches queue_started_at and never the execution clocks.
+func (tx *Tx) RecordActorTurnQueueStart(taskID, actorID string, turnID int64, queuedAt time.Time) error {
+	result, err := tx.Exec(`UPDATE actor_turns SET queue_started_at=CASE WHEN queue_started_at=0 THEN ? ELSE queue_started_at END
+		WHERE task_id=? AND actor_id=? AND id=? AND status='running'`,
+		ns(queuedAt), taskID, actorID, turnID)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
 }
 
 func (tx *Tx) UpdateActorTurnFiles(taskID string, id int64, files []string) error {

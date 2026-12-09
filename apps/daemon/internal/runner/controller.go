@@ -438,7 +438,9 @@ func (c *TaskController) initialize() error {
 					}
 					uncertain := 0
 					for _, msg := range messages {
-						if actor.Role != "worker" || msg.Kind != store.MailboxWorkerCommand {
+						// Durable pending talk is queued, never pre-sent, so it is
+						// safe to leave for the next turn.
+						if actor.Role != "worker" || (msg.Kind != store.MailboxWorkerCommand && msg.Kind != store.MailboxTalk) {
 							uncertain++
 						}
 					}
@@ -646,7 +648,9 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		if worker != nil {
 			firstID := worker.spawnAfter + 1
 			if !create {
-				firstID = worker.ids[0]
+				// Admission orders against the first formal command, not a
+				// leading talk row that carries no issue step.
+				firstID = worker.firstCommandID
 			}
 			if _, err := checkWorkerDispatch(tx, task.ID, firstID); err != nil {
 				return workerDispatchError{phase: "Worker turn admission", cause: err}
@@ -670,6 +674,8 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 				return err
 			}
 			worker.ids = []int64{msg.ID}
+			worker.firstCommandID = msg.ID
+			worker.commandIDs = worker.ids
 		}
 		if resetSession {
 			// Fresh Lead control round: drop the previous backend session
@@ -724,9 +730,10 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 }
 
 type mailboxInput struct {
-	ID      int64           `json:"id"`
-	Kind    string          `json:"kind"`
-	Payload json.RawMessage `json:"payload"`
+	ID          int64           `json:"id"`
+	Kind        string          `json:"kind"`
+	FromActorID string          `json:"from_actor_id,omitempty"`
+	Payload     json.RawMessage `json:"payload"`
 }
 
 func mailboxPrompt(messages []store.ActorMessage, initial string) (string, string, []int64, bool) {
@@ -738,7 +745,11 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 		if msg.Kind == store.MailboxWorkerCommand {
 			msg.Kind = store.MailboxSteer
 		}
-		inputs = append(inputs, mailboxInput{ID: msg.ID, Kind: msg.Kind, Payload: msg.Payload})
+		input := mailboxInput{ID: msg.ID, Kind: msg.Kind, Payload: msg.Payload}
+		if msg.Kind == store.MailboxTalk {
+			input.FromActorID = msg.FromActorID
+		}
+		inputs = append(inputs, input)
 		ids = append(ids, msg.ID)
 		interrupt = interrupt || msg.Interrupt
 		switch msg.Kind {
@@ -793,7 +804,8 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
 		if queueWake {
 			prompt += "\n\nFetch the target branch named in the Git queue event, merge it into the task branch if needed, " +
-				"then reproduce and fix the reported integration failure. Preserve existing commits and verify the affected behavior before reporting done."
+				"then delegate the reproduction and fix to a cv-worker dispatch, and integrate the verified change " +
+				"before reporting done. Preserve existing commits and verify the affected behavior."
 		} else if ciWake && initial == "" {
 			prompt += "\n\n" + ciRepairBrief
 		}
