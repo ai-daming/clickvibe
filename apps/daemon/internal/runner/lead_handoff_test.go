@@ -1532,3 +1532,346 @@ func testAdoptedDeliveryTimeoutReleasesSlot(t *testing.T, tc adoptedDeliveryTime
 			readBacks, worktrees.pushes, recovered.State, err)
 	}
 }
+
+func TestAdoptedLeadWorkerReplyFinalization(t *testing.T) {
+	t.Run("retained timeout", func(t *testing.T) { testAdoptedLeadWorkerReply(t, false, false) })
+	t.Run("parked reclaim timeout", func(t *testing.T) { testAdoptedLeadWorkerReply(t, true, false) })
+	t.Run("retained delivery", func(t *testing.T) { testAdoptedLeadWorkerReply(t, false, true) })
+}
+
+func testAdoptedLeadWorkerReply(t *testing.T, parked, deliver bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	repo.Roles.Lead.Backend = config.BackendCodex
+	origin := newOriginRepo(t)
+	worktrees := newWorktrees(t, origin)
+	ws := mustPrepare(t, worktrees, 63)
+	task := newResumeTask(t, db, repo.Repo, ws.Branch, 63)
+	now := time.Now()
+	if err := db.CommitDiscovery(ctx, task.Repo, now, []store.Task{
+		{Repo: task.Repo, IssueKey: task.Repo + "#64", IssueNumber: 64, State: store.Queued, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, true); err != nil {
+		t.Fatal(err)
+	}
+
+	lead, worker := newMockDetached(), newMockDetached()
+	lead.running, worker.running = true, true
+	leadActor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	const workerID = "w-fixture"
+	workerWS, err := worktrees.CreateSubtask(ctx, ws, workerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerActor := store.Actor{
+		ID: workerID, TaskID: task.ID, Role: "worker",
+		Backend: config.BackendCodex, WorktreePath: workerWS.Dir,
+		SessionDir: filepath.Join(root, "worker-sessions"), BaseSHA: workerWS.BaseSHA,
+	}
+	var metas []shim.Meta
+	for _, actor := range []*store.Actor{&leadActor, &workerActor} {
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			if err := tx.CreateActor(actor); err != nil {
+				return err
+			}
+			return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+				log, err := runlog.PrepareActorLog(logs, task, *actor, active, "already sent")
+				if err != nil {
+					return err
+				}
+				return log.Close()
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		metas = append(metas, shim.Meta{TaskID: task.ID, ActorID: actor.ID, Role: actor.Role, ShimPID: 4242})
+	}
+
+	engine := &Engine{
+		Store: db, LogRoot: logs, GitHub: &reconHost{t: t}, Worktrees: worktrees,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{Attach: func(_ context.Context, _ SessionConfig, meta shim.Meta, _ string) (DetachableSession, error) {
+			switch meta.ActorID {
+			case leadActor.ID:
+				return lead, nil
+			case workerActor.ID:
+				return worker, nil
+			default:
+				return nil, errors.New("unexpected adoption")
+			}
+		}},
+	}
+	host := &fakePRHost{branchHead: func(branch string) string {
+		cmd := exec.CommandContext(ctx, "git", "-C", origin, "rev-parse", "--verify", "refs/heads/"+branch)
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}}
+	if deliver {
+		engine.GitHub = host
+		engine.DrainMode = func(context.Context) (string, error) {
+			if host.published != 0 {
+				return "stage", nil
+			}
+			return "", nil
+		}
+	}
+	ready, result, adoptedDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	resumeDone := make(chan struct{})
+	go func() {
+		defer close(resumeDone)
+		err := engine.ResumeActors(ctx, task, metas, func(err error) { ready <- err })
+		result <- err
+		adoptedDone <- err
+	}()
+	defer func() { cancel(); <-resumeDone }()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	next := make(chan store.Task, 1)
+	dispatched := make(chan struct{})
+	admit := make(chan struct{})
+	reclaim := make(chan struct{})
+	reclaimed := make(chan store.Task, 1)
+	wake := make(chan struct{}, 1)
+	go func() {
+		defer close(dispatched)
+		var reclaimedOnce bool
+		scheduler.DispatchOwnedWithClaim(ctx, ctx, db, func(ctx context.Context, exclude store.ClaimExclusion) (store.Task, bool, error) {
+			select {
+			case <-admit:
+			default:
+				select {
+				case <-reclaim:
+					if reclaimedOnce {
+						return store.Task{}, false, nil
+					}
+				default:
+					return store.Task{}, false, nil
+				}
+			}
+			current, ok, err := db.ClaimExcluding(ctx, 1, []string{repo.Repo}, exclude)
+			if ok && current.ID == task.ID {
+				reclaimedOnce = true
+				reclaimed <- current
+			}
+			return current, ok, err
+		}, func(ctx context.Context, current store.Task) error {
+			next <- current
+			<-ctx.Done()
+			return ctx.Err()
+		}, wake, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+	}()
+	defer func() { cancel(); <-dispatched }()
+	changed, unwatch := db.WatchTask(task.ID)
+	defer unwatch()
+	lead.finish(t, `{"status":"needs_input","question":"Which option?"}`)
+	for {
+		current, err := db.Task(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.State == store.NeedsInput {
+			break
+		}
+		select {
+		case <-changed:
+		case err := <-result:
+			t.Fatalf("adopted controller ended before asking: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	old, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slots, err := db.ActiveCount(ctx); err != nil || slots != 1 {
+		t.Fatalf("waiting with a live Worker uses %d slots (%v)", slots, err)
+	}
+	if parked {
+		worker.finish(t, "The Worker finished before the reply")
+		for {
+			slots, err := db.ActiveCount(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slots == 0 {
+				break
+			}
+			nextValue(t, ctx, changed)
+		}
+	}
+	apply := func(action, text string, attention store.Attention) error {
+		raw := fmt.Appendf(nil, `{"text":%q,"attention_id":%d,"revision":%d}`, text, attention.ID, attention.Revision)
+		return db.Change(ctx, func(tx *store.Tx) error {
+			_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, raw)
+			return err
+		})
+	}
+	if err := apply("reply", "Use option one", old); err != nil {
+		t.Fatal(err)
+	}
+	awakened, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked {
+		if awakened.State != store.Queued || awakened.ExecutionGeneration <= task.ExecutionGeneration {
+			t.Fatalf("parked reply did not request a new claim: %+v", awakened)
+		}
+		close(reclaim)
+		wake <- struct{}{}
+		claim := nextValue(t, ctx, reclaimed)
+		if claim.State != store.Running || claim.ExecutionGeneration <= awakened.ExecutionGeneration {
+			t.Fatalf("parked controller did not get a new claim: %+v", claim)
+		}
+	} else if awakened.State != store.Running {
+		t.Fatalf("reply did not resume in place: %+v", awakened)
+	}
+	if prompt := nextValue(t, ctx, lead.initial); !strings.Contains(prompt, "Use option one") {
+		t.Fatalf("reply not delivered to the same Lead: %s", prompt)
+	}
+	_, cursor, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deliver {
+		if err := os.WriteFile(filepath.Join(ws.Dir, "delivery.txt"), []byte("option one\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		worker.finish(t, "The Worker finished after the reply")
+		if prompt := nextValue(t, ctx, lead.steers); !strings.Contains(prompt, "The Worker finished after the reply") {
+			t.Fatalf("Worker result did not reach the resumed Lead: %s", prompt)
+		}
+		lead.finish(t, doneVerdict())
+		if err := nextValue(t, ctx, result); err != nil {
+			t.Fatalf("resumed Lead could not deliver: %v", err)
+		}
+	} else {
+		timeout := fmt.Errorf("Lead execution: %w\nBearer fixtureSecret %s", context.DeadlineExceeded, strings.Repeat("x", 500))
+		lead.fail(t, "", timeout)
+		if err := nextValue(t, ctx, result); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, store.ErrConflict) {
+			t.Fatalf("wrong adopted Lead exit: %v", err)
+		}
+	}
+	var delivered store.LeadReply
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		delivered, err = tx.LastDeliveredLeadReply(task.ID)
+		return err
+	}); err != nil || delivered.Message != "Use option one" || delivered.Phase != store.NeedsInput ||
+		delivered.ResumePhase != store.Running || delivered.AttentionID == nil ||
+		*delivered.AttentionID != old.ID || delivered.Channel != hitl.ChannelControlAPI {
+		t.Fatalf("delivered reply lost its routing evidence: %+v (%v)", delivered, err)
+	}
+	if deliver {
+		current, err := db.Task(ctx, task.ID)
+		head, headErr := worktrees.Head(ctx, ws)
+		if err != nil || current.State != store.Queued || current.ResumeState != store.Reviewing ||
+			current.PRNumber != 17 || current.PendingEffect != "" || host.published != 1 ||
+			headErr != nil || head == ws.BaseSHA || head != host.branchHead(ws.Branch) {
+			t.Fatalf("ordinary delivery did not settle before stage drain: %+v (%v, %v)", current, err, headErr)
+		}
+		if open, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("completed delivery left an open blocker: %+v (%v)", open, err)
+		}
+		return
+	}
+
+	var current store.Task
+	var open, retired store.Attention
+	for {
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			current, err = tx.Task(task.ID)
+			if err != nil || current.State != store.Reconcile {
+				return err
+			}
+			open, err = tx.OpenAttention(task.ID)
+			if err != nil {
+				return err
+			}
+			retired, err = tx.Attention(task.ID, old.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if current.State == store.Reconcile {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatalf("Lead timeout left task in %s: %v", current.State, ctx.Err())
+		}
+	}
+	if current.ResumeState != store.Running || current.PendingEffect != "" || open.Kind != store.AttentionReconcile ||
+		open.ID == old.ID || open.Revision != current.Revision || open.Prompt != current.ReconcileReason ||
+		retired.Status != "resolved" || retired.ResolvedAt == nil || retired.Revision != old.Revision ||
+		retired.ResolvedByChannel != "" || retired.Response != "" {
+		t.Fatalf("timeout did not atomically supersede the blocker: task=%+v open=%+v retired=%+v", current, open, retired)
+	}
+	if !strings.Contains(open.Prompt, "running stage: Lead execution: context deadline exceeded") ||
+		strings.Contains(open.Prompt, "fixtureSecret") || strings.ContainsAny(open.Prompt, "\r\n") ||
+		len([]rune(open.Prompt)) > 300 {
+		t.Fatalf("unsafe or unbounded reconcile diagnostic: %q", open.Prompt)
+	}
+	phase, cause, bound := audit.PauseEvidence(open)
+	if !bound || phase != store.Running || !strings.Contains(cause.String(), "deadline exceeded") ||
+		strings.Contains(cause.String(), "fixtureSecret") || strings.ContainsAny(cause.String(), "\r\n") {
+		t.Fatalf("wrong persisted recovery evidence: %s %q", phase, cause.String())
+	}
+	events, _, resync, err := db.Events(ctx, cursor)
+	if err != nil || resync {
+		t.Fatalf("could not replay finalization events: resync=%t (%v)", resync, err)
+	}
+	var attentionEvents []store.Attention
+	for _, event := range events {
+		if event.TaskID == task.ID && event.Type == "attention.changed" {
+			var attention store.Attention
+			if err := json.Unmarshal(event.Payload, &attention); err != nil {
+				t.Fatal(err)
+			}
+			attentionEvents = append(attentionEvents, attention)
+		}
+	}
+	if len(attentionEvents) != 2 || attentionEvents[0].ID != old.ID || attentionEvents[0].Status != "resolved" ||
+		attentionEvents[1].ID != open.ID || attentionEvents[1].Status != "open" ||
+		attentionEvents[1].Kind != store.AttentionReconcile || attentionEvents[1].Revision != open.Revision {
+		t.Fatalf("unexpected finalization attention events: %+v", attentionEvents)
+	}
+	if slots, err := db.ActiveCount(ctx); err != nil || slots != 0 {
+		t.Fatalf("reconciled task retained capacity: slots=%d (%v)", slots, err)
+	}
+	close(admit)
+	wake <- struct{}{}
+	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 64 {
+		t.Fatalf("wrong task acquired the freed slot: issue=%d", claimed.IssueNumber)
+	}
+	if err := apply("resolve_unmerged", "/resolve-unmerged", open); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge recovery was accepted in the running stage: %v", err)
+	}
+	if err := apply("resume", "/resume --confirm", open); !errors.Is(err, hitl.ErrInvalid) {
+		t.Fatalf("explicit replay was accepted without a journal: %v", err)
+	}
+	if err := apply("resume", "/resume", old); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("superseded blocker authorized a recovery: %v", err)
+	}
+	if err := apply("resume", "/resume", open); err != nil {
+		t.Fatalf("the live reconcile Attention could not authorize resume: %v", err)
+	}
+}

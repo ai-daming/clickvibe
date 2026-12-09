@@ -61,7 +61,7 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		if task.State == store.NeedsInput && task.ResumeState == "" {
 			task.ResumeState = store.Running
 		}
-		if err := tx.SaveTask(&task); err != nil {
+		if err := tx.SaveLeadWait(&task); err != nil {
 			return err
 		}
 		if attention.Kind == store.AttentionReviewTakeover {

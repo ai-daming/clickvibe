@@ -46,7 +46,7 @@ func steerFinalizationFixture(ctx context.Context, db *store.Store, id string) e
 }
 
 func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
-	for _, name := range []string{"park", "successor", "phase", "pending effect", "operation", "phase round trip", "effect round trip", "operation round trip", "conflict", "failed pause for prior claim"} {
+	for _, name := range []string{"park", "successor", "phase", "pending effect", "operation", "phase round trip", "generic wait round trip", "effect round trip", "operation round trip", "conflict", "failed pause for prior claim"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			db, adopted := claimFinalizationFixture(t)
@@ -88,6 +88,14 @@ func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
 				update(func(task *store.Task) { task.State = store.Reviewing })
 				if _, err := db.UpdateTask(ctx, adopted.ID, store.Reviewing, func(task *store.Task) error {
 					task.State = store.Running
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "generic wait round trip":
+				update(func(task *store.Task) { task.State, task.ResumeState = store.NeedsInput, store.Running })
+				if _, err := db.UpdateTask(ctx, adopted.ID, store.NeedsInput, func(task *store.Task) error {
+					task.State, task.ResumeState = store.Running, ""
 					return nil
 				}); err != nil {
 					t.Fatal(err)
@@ -186,6 +194,58 @@ func TestAdoptedEffectExitProtectsSuccessor(t *testing.T) {
 	current, err := db.Task(ctx, successor.ID)
 	if err != nil || current.State != store.Reconcile || current.PendingEffect != newJournal.PendingEffect {
 		t.Fatalf("registered reclaim did not pause its own journal: %v", err)
+	}
+}
+
+func TestAdoptedExitWhileWaitingLeavesReplyForNewClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exit error
+	}{
+		{"normal park", nil},
+		{"failure before reply", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, adopted := claimFinalizationFixture(t)
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				waiting := adopted
+				waiting.State, waiting.ResumeState = store.NeedsInput, store.Running
+				if err := tx.SaveLeadWait(&waiting); err != nil {
+					return err
+				}
+				return tx.NewAttention(waiting, store.NeedsInput, "Which option?")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			blocker, err := db.OpenAttention(ctx, adopted.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finishTask(ctx, db, adopted, tc.exit, false)
+			var queued store.Task
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				var err error
+				queued, err = hitl.Apply(ctx, tx, adopted.ID, "reply", hitl.ChannelControlAPI, []byte(`{"text":"Continue"}`))
+				return err
+			}); err != nil || queued.State != store.Queued {
+				t.Fatalf("exit did not leave a replyable wait: state=%s (%v)", queued.State, err)
+			}
+			successor, ok, err := db.Claim(ctx, 1, []string{adopted.Repo})
+			if err != nil || !ok || successor.ID != adopted.ID || successor.ExecutionGeneration <= queued.ExecutionGeneration {
+				t.Fatalf("parked reply did not get a fresh claim: %+v, %t (%v)", successor, ok, err)
+			}
+			// A stale completion racing the new dispatch cannot change its row or blocker.
+			finishTask(ctx, db, adopted, tc.exit, false)
+			current, err := db.Task(ctx, adopted.ID)
+			if err != nil || !reflect.DeepEqual(current, successor) {
+				t.Fatalf("old exit changed the successor: %+v (%v)", current, err)
+			}
+			open, err := db.OpenAttention(ctx, adopted.ID)
+			if err != nil || !reflect.DeepEqual(open, blocker) {
+				t.Fatalf("old exit changed the original blocker: %+v (%v)", open, err)
+			}
+		})
 	}
 }
 

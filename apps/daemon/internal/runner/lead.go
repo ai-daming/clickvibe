@@ -738,7 +738,7 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 		question += "\n- " + github.RedactDiagnostic(option)
 	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
-	if err := tx.SaveTask(&task); err != nil {
+	if err := tx.SaveLeadWait(&task); err != nil {
 		return err
 	}
 	return tx.NewAttention(task, "needs_input", safeAttentionReport(question))

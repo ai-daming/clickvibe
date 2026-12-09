@@ -43,6 +43,56 @@ func seedClaimTask(t *testing.T, db *Store, repo string, number int, position ti
 	return Task{}
 }
 
+func TestLeadWaitSavesInvalidateChangedOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Task)
+	}{
+		{"pending effect", func(task *Task) { task.PendingEffect = "push:fixture" }},
+		{"recovery action", func(task *Task) { task.ReconcileAction = "resume" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openSchedulerFixture(t)
+			task := seedClaimTask(t, db, "org/wait", 1, time.Now())
+			claim, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+			if err != nil || !ok {
+				t.Fatalf("claim: %t (%v)", ok, err)
+			}
+			if err := db.Change(ctx, func(tx *Tx) error {
+				waiting := claim
+				waiting.State, waiting.ResumeState = NeedsInput, Running
+				tc.change(&waiting)
+				if err := tx.SaveLeadWait(&waiting); err != nil {
+					return err
+				}
+				if waiting.ExecutionGeneration != claim.ExecutionGeneration+1 {
+					t.Fatalf("operation change during wait reused generation %d", waiting.ExecutionGeneration)
+				}
+				worker := Actor{ID: task.ID + ":worker:fixture", TaskID: task.ID, Role: "worker"}
+				if err := tx.CreateActor(&worker); err != nil {
+					return err
+				}
+				if err := tx.StartActorTurn(&ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}, nil); err != nil {
+					return err
+				}
+				resumed := waiting
+				resumed.State, resumed.ResumeState = Running, ""
+				resumed.PendingEffect, resumed.ReconcileAction = "", ""
+				if err := tx.SaveRetainedWorkerReply(&resumed, HumanReply{}); err != nil {
+					return err
+				}
+				if resumed.ExecutionGeneration != waiting.ExecutionGeneration+1 {
+					t.Fatalf("operation change during reply reused generation %d", resumed.ExecutionGeneration)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // queueCorrelatedReply replays the committed needs_input Reviewer CI handoff
 // state on a queued task: a revision bump, the correlated attention, its
 // resolution and the queued reply successor with resume_state running.

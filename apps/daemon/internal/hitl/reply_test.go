@@ -17,6 +17,64 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+func TestRetainedWorkerReplyRollsBackOnSQLite1811(t *testing.T) {
+	ctx, db, task := fixture(t, store.Running)
+	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, KindNeedsInput, "Continue?"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		worker := store.Actor{ID: task.ID + ":worker:fixture", TaskID: task.ID, Role: "worker"}
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		if err := tx.StartActorTurn(&store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}, nil); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`CREATE TRIGGER reject_retained_reply BEFORE UPDATE ON tasks
+			WHEN OLD.state='needs_input' AND NEW.state='running'
+			BEGIN SELECT RAISE(ABORT, 'fixture reply rejected'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, cursor, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Change(ctx, func(tx *store.Tx) error {
+		_, err := Apply(ctx, tx, task.ID, "reply", ChannelControlAPI, []byte(`{"text":"Continue"}`))
+		return err
+	})
+	if diagnostic, ok := store.StorageDiagnostic(err); !ok || diagnostic != "SQLite error (code 1811)" {
+		t.Fatalf("expected SQLite trigger failure, got %v", err)
+	}
+	after, err := db.Task(ctx, task.ID)
+	if err != nil || after.State != before.State || after.Revision != before.Revision ||
+		after.ExecutionGeneration != before.ExecutionGeneration || after.ReplyText != before.ReplyText {
+		t.Fatalf("failed reply changed task: %+v (%v)", after, err)
+	}
+	open, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || open.ID != old.ID || open.Revision != old.Revision {
+		t.Fatalf("failed reply changed blocker: %+v (%v)", open, err)
+	}
+	mail, err := db.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(mail) != 0 {
+		t.Fatalf("failed reply published mailbox input: %+v (%v)", mail, err)
+	}
+	events, afterCursor, _, err := db.Events(ctx, cursor)
+	if err != nil || len(events) != 0 || afterCursor != cursor {
+		t.Fatalf("failed reply published events: %+v (%v)", events, err)
+	}
+}
+
 func TestControlAPIReplacesBlockerAndRendersReconcileNotice(t *testing.T) {
 	ctx, db, task := fixture(t, store.Running)
 	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, KindNeedsInput, "Which option?"); err != nil {

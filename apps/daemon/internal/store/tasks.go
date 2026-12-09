@@ -235,20 +235,42 @@ type HumanReply struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+type saveTransition int
+
+const (
+	genericSave saveTransition = iota
+	leadWaitSave
+	retainedReplySave
+)
+
 type taskUpdatedEvent struct {
 	*Task
 	HumanReply *HumanReply `json:"human_reply,omitempty"`
 }
 
 func (tx *Tx) SaveTask(task *Task) error {
-	return tx.saveTask(task, nil)
+	return tx.saveTask(task, nil, genericSave)
 }
 
 func (tx *Tx) SaveTaskWithHumanReply(task *Task, reply HumanReply) error {
-	return tx.saveTask(task, &reply)
+	return tx.saveTask(task, &reply, genericSave)
 }
 
-func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
+// SaveLeadWait preserves ownership when a Lead verdict waits for input
+// within the running stage. Other phase and operation changes use the
+// normal generation rules.
+func (tx *Tx) SaveLeadWait(task *Task) error {
+	return tx.saveTask(task, nil, leadWaitSave)
+}
+
+// SaveRetainedWorkerReply saves a reply whose caller verified a running
+// Worker in this transaction. Resuming the running stage uses the existing
+// slot and execution generation. A legacy wait can have an empty resume state.
+func (tx *Tx) SaveRetainedWorkerReply(task *Task, reply HumanReply) error {
+	return tx.saveTask(task, &reply, retainedReplySave)
+}
+
+func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition) error {
 	// Reload branch fields for the task and its event. Only discovery and the
 	// guarded correction write the declaration, and BindBaseBranch pins it.
 	steering, err := encode(task.Steering)
@@ -273,16 +295,23 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 	}
 	// A claim, phase transition, or pending operation change invalidates
 	// earlier execution snapshots, including round trips to the same values.
-	// In-place updates such as mailbox input and session metadata still use
-	// revision CAS without changing execution ownership.
+	// The Lead wait and retained reply also keep ownership when they only
+	// change the wait status within the running stage. Both endpoints are
+	// checked as part of this revision-CAS save.
+	leadWait := transition == leadWaitSave && task.State == NeedsInput && task.ResumeState == Running
+	retainedReply := transition == retainedReplySave && task.State == Running && task.ResumeState == ""
 	err = tx.QueryRow(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
-		execution_generation=execution_generation+CASE WHEN state<>? OR resume_state<>?
-			OR pending_effect<>? OR reconcile_action<>? THEN 1 ELSE 0 END
+		execution_generation=execution_generation+CASE
+			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
+			WHEN ? AND state=? AND resume_state='' THEN 0
+			WHEN ? AND state=? AND resume_state IN (?, '') THEN 0
+			WHEN state<>? OR resume_state<>? THEN 1
+			ELSE 0 END
 		WHERE id=? AND revision=?
 		RETURNING base_branch, base_branch_error, effective_base_branch, execution_generation`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
@@ -290,7 +319,9 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
-		task.State, task.ResumeState, task.PendingEffect, task.ReconcileAction, task.ID, task.Revision).
+		task.PendingEffect, task.ReconcileAction,
+		leadWait, Running, retainedReply, NeedsInput, Running,
+		task.State, task.ResumeState, task.ID, task.Revision).
 		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch, &task.ExecutionGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
