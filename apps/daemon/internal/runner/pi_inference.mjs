@@ -208,7 +208,6 @@ function inferenceFetch(fetch, turnSignal) {
 // Worker backup route
 // ---------------------------------------------------------------------------
 
-const cooldownTtlMs = 10 * 60 * 1000;
 const cooldownCeilingMs = 24 * 60 * 60 * 1000;
 const cooldownMaxEntries = 32;
 const cooldownMaxScanEntries = 256;
@@ -226,6 +225,12 @@ const cvOption = (name) => {
 };
 const fallbackRef = boundedCause(cvOption('--cv-fallback'));
 const cooldownPath = cvOption('--cv-cooldown');
+// The daemon passes its own cooldown TTL; a bounded positive override keeps
+// the shim's in-process entries consistent with the daemon-owned file.
+const requestedTtlMs = Number(cvOption('--cv-cooldown-ttl'));
+const cooldownTtlMs = Number.isFinite(requestedTtlMs) && requestedTtlMs > 0
+    ? Math.min(Math.floor(requestedTtlMs), cooldownCeilingMs)
+    : 10 * 60 * 1000;
 
 function splitModelRef(ref) {
     const cut = ref.indexOf('/');
@@ -251,9 +256,8 @@ const cv = fallbackModel && primaryModel && fallbackModel.ref !== primaryModel.r
     turn: undefined,
     armed: false,
     notes: new Set(),
-    // Per failed inference: the failed message identity, the bounded causes
-    // each physical model produced, bounded by the two actual routes.
-    failedKey: null,
+    // Rate-limit evidence accumulated across one retry chain, bounded by the
+    // two actual routes; reset at each new non-retry inference.
     attempts: null,
 } : undefined;
 
@@ -277,17 +281,17 @@ function cvNote(message) {
     process.stderr.write(`clickvibe-pi-fallback: ${line}\n`);
 }
 
-// Arm the route only when the backup is a shipped physical model with
-// configured credentials; otherwise every request resolves to the primary
-// and the legacy single-model behavior is retained.
+// Register the session route even when the backup is unusable: the launcher
+// already rewrote --model to the virtual reference, so a registered
+// primary-only route keeps the configured physical primary serving with the
+// legacy single-model behavior (no marker, no switch) instead of failing
+// every request on an unregistered selection. Arming only decides whether
+// the backup may serve a failed inference.
 function cvRegister(runtime) {
     if (!runtime.getPhysicalModel(cv.fallback.provider, cv.fallback.id)) {
         cvNote(`backup ${cv.fallback.ref} is not a physical Pi catalog model; single-model behavior retained`);
-        return;
-    }
-    if (!runtime.hasConfiguredAuth(cv.fallback.provider)) {
+    } else if (!runtime.hasConfiguredAuth(cv.fallback.provider)) {
         cvNote(`backup ${cv.fallback.ref} has no configured credentials; single-model behavior retained`);
-        return;
     }
     try {
         runtime.registerVirtualModel({
@@ -296,8 +300,9 @@ function cvRegister(runtime) {
             name: `ClickVibe ${cv.primary.id}`,
             route: (request) => cvRoute(runtime, request),
         });
-        cv.armed = true;
-        cvNote(`backup route ${cv.fallback.ref} armed for ${cv.primary.ref}`);
+        cv.armed = runtime.getPhysicalModel(cv.fallback.provider, cv.fallback.id) !== undefined
+            && runtime.hasConfiguredAuth(cv.fallback.provider);
+        if (cv.armed) cvNote(`backup route ${cv.fallback.ref} armed for ${cv.primary.ref}`);
     } catch {
         cvNote('backup route registration rejected');
     }
@@ -395,17 +400,15 @@ function cvRoute(runtime, request) {
     // model can still run.
     if (reason === 'user') {
         cv.turn = undefined;
-        cv.failedKey = null;
         cv.attempts = null;
     }
+    // Attempts accumulate across consecutive retry routes: every failed
+    // response is a fresh object, so the chain is bounded by resetting at
+    // each new non-retry inference, never by failed-message identity.
     let attempts = cv.attempts;
     if (reason === 'retry' && request.failed) {
-        if (cv.failedKey !== request.failed.message) {
-            cv.failedKey = request.failed.message;
-            attempts = cv.attempts = new Map();
-        }
+        if (!attempts) attempts = cv.attempts = new Map();
     } else {
-        cv.failedKey = null;
         cv.attempts = null;
         attempts = null;
     }
@@ -424,9 +427,11 @@ function cvRoute(runtime, request) {
         }
         throw new Error(coolingDiag(current, currentCooled, other, otherCooled, otherTried, otherTried ? attempts?.get(other.ref) : undefined));
     }
-    // The failed inference carries a classifier-confirmed strict rate limit.
-    const current = modelOf(cv.turn === 'fallback' ? 'fallback' : 'primary');
-    const other = cv.turn === 'fallback' ? cv.primary : cv.fallback;
+    // The failed inference carries a classifier-confirmed strict rate limit
+    // on the physical model Pi reports for it.
+    const failed = request.failed.model;
+    const current = splitModelRef(`${failed.provider}/${failed.id}`);
+    const other = current.ref === cv.fallback.ref ? cv.primary : cv.fallback;
     const cause = rateLimitCauseOf(request.failed.message?.errorMessage);
     attempts.set(current.ref, cause);
     // The shared cooldown is marked immediately on the confirmed verdict.

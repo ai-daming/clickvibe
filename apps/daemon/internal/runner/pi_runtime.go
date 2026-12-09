@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"time"
 )
 
 //go:embed pi_inference.mjs
@@ -20,6 +22,7 @@ type piFallbackPlan struct {
 	primary  string
 	fallback string
 	cooldown string
+	ttl      time.Duration
 }
 
 // The bundled CLI and unbundled CLI share the same implementation, but only
@@ -58,7 +61,7 @@ func piRuntime(path string, args []string, fallback piFallbackPlan) (string, []s
 		} else {
 			args = append(args, "--cv-fallback="+fallback.fallback)
 			if fallback.cooldown != "" {
-				args = append(args, "--cv-cooldown="+fallback.cooldown)
+				args = append(args, "--cv-cooldown="+fallback.cooldown, "--cv-cooldown-ttl="+strconv.FormatInt(fallback.ttl.Milliseconds(), 10))
 			}
 		}
 	}

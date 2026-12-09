@@ -240,6 +240,7 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 					primary:  sessionModel(cfg),
 					fallback: ref,
 					cooldown: d.cli.PiTurns.piCooldown(d.cli.StateDir).path(),
+					ttl:      piCooldownTTL,
 				}
 			}
 		}

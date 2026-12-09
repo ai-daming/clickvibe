@@ -867,3 +867,186 @@ func TestPiCooldownBoundsStorageAndFiltersExpired(t *testing.T) {
 		t.Fatal("expired entry was adopted from the file")
 	}
 }
+
+// TestPiFallbackChainBoundedToTwoAttempts verifies that one retry chain
+// keeps its attempt evidence across consecutive failed models even when the
+// first model's cooldown expires during the second request: the route
+// declines after exactly two attempts, naming each model's own rate-limit
+// evidence rather than a cooling or unavailable placeholder. The launcher
+// cooldown TTL is shortened through the daemon's own knob so the first
+// model's evidence genuinely expires before the second verdict arrives.
+func TestPiFallbackChainBoundedToTwoAttempts(t *testing.T) {
+	originalTTL := piCooldownTTL
+	piCooldownTTL = 400 * time.Millisecond
+	t.Cleanup(func() { piCooldownTTL = originalTTL })
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiJSONError(w, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy"}}`)
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		// Hold the backup verdict until the primary's short cooldown expires.
+		time.Sleep(900 * time.Millisecond)
+		writePiStatus(w, http.StatusTooManyRequests, "text/plain; charset=utf-8", "Too many requests")
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err == nil {
+		t.Fatalf("turn = %+v", ev)
+	}
+	cause := ev.Err.Error()
+	for _, want := range []string{"zai-coding-cn/glm-5.3-flash", "deepseek/deepseek-flash"} {
+		if !strings.Contains(cause, want) {
+			t.Fatalf("failure cause missing %s: %q", want, cause)
+		}
+	}
+	if got := strings.Count(cause, "provider rate limit"); got != 2 {
+		t.Fatalf("failure cause must carry both attempts' rate-limit evidence, got %d: %q", got, cause)
+	}
+	if strings.Contains(cause, "cooling") || strings.Contains(cause, "unavailable") {
+		t.Fatalf("both attempts have evidence; cause must not use placeholders: %q", cause)
+	}
+	if zaiCapture.count() != 1 || deepseekCapture.count() != 1 {
+		t.Fatalf("retry chain must be bounded to two attempts: zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+	data, err := os.ReadFile(shared)
+	if err != nil || !strings.Contains(string(data), "deepseek/deepseek-flash") {
+		t.Fatalf("cooldown file = %s, %v", data, err)
+	}
+}
+
+// runDegradedBackupTurn drives one degraded backup configuration (catalog or
+// credentials missing) and asserts the configured physical primary keeps
+// serving with legacy single-model behavior across a fresh turn and a
+// resumed session, while the backup is never contacted.
+func runDegradedBackupTurn(t *testing.T, cfg SessionConfig, cli CLI, zaiCapture *piProviderCapture, deepseekCapture *piProviderCapture, shared string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	d := NewSessionDriverWithCLI(cli)
+	defer d.Close()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
+	if ev.Err != nil || ev.Text != "fixture success" || ev.PiModelRef != "zai-coding-cn/glm-5.3-flash" {
+		t.Fatalf("degraded turn = %+v", ev)
+	}
+	if zaiCapture.count() != 1 || deepseekCapture.count() != 0 {
+		t.Fatalf("degraded requests zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+	if _, err := os.Stat(shared); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("degraded setup recorded cooldown: %v", err)
+	}
+	// A resumed session keeps the physical primary on the same degraded setup.
+	resumed := NewSessionDriverWithCLI(cli)
+	defer resumed.Close()
+	resumedCfg := cfg
+	resumedCfg.SessionID = ev.SessionID
+	if err := resumed.Start(ctx, resumedCfg); err != nil {
+		t.Fatal(err)
+	}
+	ev = runFallbackTurn(t, resumed, ctx, "Follow up on the model fixture.")
+	if ev.Err != nil || ev.Text != "fixture success" || ev.PiModelRef != "zai-coding-cn/glm-5.3-flash" {
+		t.Fatalf("resumed degraded turn = %+v", ev)
+	}
+	if zaiCapture.count() != 2 || deepseekCapture.count() != 0 {
+		t.Fatalf("resumed degraded requests zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
+	}
+}
+
+// TestPiFallbackDegradedWithoutBackupCredentials verifies that a configured
+// backup without credentials degrades to the correct physical primary with
+// legacy behavior, including across resume.
+func TestPiFallbackDegradedWithoutBackupCredentials(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		t.Error("degraded backup without credentials must not be contacted")
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	// Same loopback providers as the armed fixture, but without any
+	// DeepSeek credential so the shipped provider stays unconfigured.
+	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
+		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
+	}
+	if _, err := exec.LookPath("pi"); err != nil {
+		t.Skip("no pi executable on PATH")
+	}
+	t.Setenv("PI_OFFLINE", "1")
+	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
+	previousKey, hadKey := os.LookupEnv("DEEPSEEK_API_KEY")
+	if err := os.Unsetenv("DEEPSEEK_API_KEY"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if hadKey {
+			_ = os.Setenv("DEEPSEEK_API_KEY", previousKey)
+		}
+	})
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("Pi attempted a non-loopback request")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(proxy.Close)
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(name, proxy.URL)
+	}
+	zaiServer := httptest.NewServer(zai)
+	t.Cleanup(zaiServer.Close)
+	deepseekServer := httptest.NewServer(deepseek)
+	t.Cleanup(deepseekServer.Close)
+	agentDir := t.TempDir()
+	models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"},"deepseek":{"baseUrl":%q}}}`,
+		zaiServer.URL+"/v1", deepseekServer.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	runDegradedBackupTurn(t, cfg, cli, zaiCapture, deepseekCapture, shared)
+}
+
+// TestPiFallbackDegradedWithUnknownBackupModel verifies that a configured
+// backup missing from the Pi catalog degrades to the correct physical
+// primary with legacy behavior, including across resume.
+func TestPiFallbackDegradedWithUnknownBackupModel(t *testing.T) {
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		t.Error("degraded backup not in the catalog must not be contacted")
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	})
+	newPiFallbackFixture(t, zai, deepseek)
+
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	cfg := fallbackSessionConfig()
+	cfg.WorkDir, cfg.SessionDir = t.TempDir(), t.TempDir()
+	cfg.Role.FallbackModel = "deepseek/no-such-model"
+	runDegradedBackupTurn(t, cfg, cli, zaiCapture, deepseekCapture, shared)
+}

@@ -14,8 +14,10 @@ import (
 
 // piCooldownTTL bounds how long one confirmed rate limit cools a physical
 // model for every opted-in Pi Worker of this daemon. Later new turns prefer
-// the recovered primary once the expiry passes.
-const piCooldownTTL = 10 * time.Minute
+// the recovered primary once the expiry passes. Tests shorten it to exercise
+// expiry; the same value is handed to the managed launcher so shim-side
+// entries stay consistent with the daemon-owned file.
+var piCooldownTTL = 10 * time.Minute
 
 // piCooldownMaxEntries and piCooldownCeiling bound the persisted state so a
 // damaged or hostile file can neither grow unbounded nor extend a cooldown
