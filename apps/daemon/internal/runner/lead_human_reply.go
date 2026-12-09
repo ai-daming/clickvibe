@@ -34,6 +34,19 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 			return err
 		}
 		if attention.ID != *reply.AttentionID || attention.LeadReplyPhase() != reply.Phase {
+			// A reply can cross an explicit recovery boundary in the mailbox.
+			// Keep its provenance, but only restore a blocker still owned by
+			// the dialogue. A later open blocker is a competing transition.
+			if attention.Status == "resolved" {
+				origin, err := tx.Attention(task.ID, *reply.AttentionID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				if origin.LeadReplyPhase() == reply.Phase && origin.Status == "resolved" &&
+					origin.ResolvedByChannel == "" && origin.Response == "" {
+					return nil
+				}
+			}
 			return store.ErrConflict
 		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {

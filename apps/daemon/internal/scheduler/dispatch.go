@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -97,7 +98,7 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	defer running.Wait()
 	finished := make(chan struct{}, 1)
 	var sessionsMu sync.Mutex
-	sessions := make(map[string]bool)
+	sessions := make(map[string]store.Task)
 	// tracked maps every task with a live execution to the task revision
 	// observed when the dispatch began tracking it. It is only touched under
 	// sessionsMu, which the finalization shares with the claim loop so no
@@ -116,7 +117,8 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 			// Finalization must share the Claim lock, and the hold recorded
 			// on the Store during finalization is observed by every later
 			// admission pass, so a durable successor never strands a slot.
-			finishTask(admissionCtx, db, task, err, sessions[task.ID])
+			latestClaim := sessions[task.ID]
+			finishTask(admissionCtx, db, latestClaim, err, latestClaim.Revision != task.Revision)
 			delete(sessions, task.ID)
 			delete(tracked, task.ID)
 			sessionsMu.Unlock()
@@ -128,7 +130,7 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	}
 	for _, execution := range adopted {
 		sessionsMu.Lock()
-		sessions[execution.Task.ID] = false
+		sessions[execution.Task.ID] = execution.Task
 		tracked[execution.Task.ID] = execution.Task.Revision
 		sessionsMu.Unlock()
 		track(execution.Task, func() error { return <-execution.Done })
@@ -144,11 +146,11 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 			})
 			if claimed {
 				if _, live := sessions[task.ID]; live {
-					sessions[task.ID] = true
+					sessions[task.ID] = task
 					sessionsMu.Unlock()
 					continue
 				}
-				sessions[task.ID] = false
+				sessions[task.ID] = task
 				tracked[task.ID] = task.Revision
 				sessionsMu.Unlock()
 				track(task, func() error { return execute(runCtx, task) })
@@ -183,44 +185,69 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 			task.ID, cause)
 		return
 	}
+	if errors.Is(err, store.ErrConflict) {
+		return
+	}
+	var persistence store.PausePersistenceError
+	if errors.As(err, &persistence) {
+		db.HoldFailedFinalization(task.ID, persistence.Revision)
+		log.Printf("task %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.", task.ID, persistence.Diagnostic)
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
+	diagnosticText := func() string {
+		if err == nil {
+			return "execution returned before completing its active stage"
+		}
+		if label, ok := store.StorageDiagnostic(err); ok {
+			return label
+		}
+		return github.SummarizeDiagnostic(err.Error())
+	}
+	persistenceFailed := func(operation string, cause error) {
+		if errors.Is(cause, store.ErrConflict) || errors.Is(cause, store.ErrNotFound) || ctx.Err() != nil {
+			return
+		}
+		db.HoldFailedFinalization(task.ID, task.Revision)
+		log.Printf("task %s %s stage: %s. %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.",
+			task.ID, task.State, diagnosticText(), operation, store.FinalizationDiagnostic(cause))
+	}
 	current, readErr := db.Task(ctx, task.ID)
 	if readErr != nil {
-		log.Printf("task %s status: %v", task.ID, readErr)
+		persistenceFailed("read task for finalization", readErr)
+		return
+	}
+	if current.Revision != task.Revision {
 		return
 	}
 	switch current.State {
 	case store.Running, store.Reviewing, store.Merging:
-		if reclaimed && err == nil {
+		if reclaimed && err == nil && current.PendingEffect == "" {
 			_, queueErr := db.UpdateTask(ctx, task.ID, current.State, func(t *store.Task) error {
+				if t.Revision != current.Revision {
+					return store.ErrConflict
+				}
 				t.State, t.ResumeState = store.Queued, current.State
 				return nil
 			})
-			if queueErr != nil && !errors.Is(queueErr, store.ErrConflict) {
-				log.Printf("task %s re-queue after claim: %v", task.ID, queueErr)
+			if queueErr != nil {
+				persistenceFailed("persist re-queue after claim", queueErr)
 			}
 			return
 		}
-		if err == nil {
-			err = errors.New("execution returned before completing its active stage")
-		}
 		channel := hitl.ControlAPI{Store: db}
-		// Only a fresh typed CLI diagnostic binds its sanitized evidence to
-		// the reconcile pause through the shared producer seam. Untyped or
-		// legacy error strings keep the metadata-only fallback: sharing the
-		// producer never widens what is trusted.
+		// Only typed CLI and context diagnostics have fresh outbound evidence.
 		var diagnostic github.Diagnostic
-		if errors.As(err, &diagnostic) {
+		if errors.As(err, &diagnostic) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			channel.ProduceReconcileEvidence = hitl.ReconcileCauseEvidence(err)
 		}
-		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: err.Error()}
+		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: fmt.Sprintf("Execution paused during the %s stage: %s", current.State, diagnosticText())}
 		if noteErr := channel.Notify(ctx, attention, current); noteErr != nil {
-			log.Printf("task %s reconcile: %v", task.ID, noteErr)
+			persistenceFailed("persist reconcile pause", noteErr)
+			return
 		}
-	}
-	if err != nil {
-		log.Printf("task %s: %v", task.ID, err)
+		log.Printf("task %s: %s", task.ID, attention.Prompt)
 	}
 }

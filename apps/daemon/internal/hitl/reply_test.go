@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +16,74 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+func TestControlAPIReplacesBlockerAndRendersReconcileNotice(t *testing.T) {
+	ctx, db, task := fixture(t, store.Running)
+	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, KindNeedsInput, "Which option?"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := Apply(ctx, tx, task.ID, "reply", ChannelControlAPI, []byte(`{"text":"Please continue"}`))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %t (%v)", ok, err)
+	}
+	retained, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || retained.ID != old.ID || retained.Revision != old.Revision {
+		t.Fatalf("plain reply changed blocker: %+v (%v)", retained, err)
+	}
+	channel := ControlAPI{Store: db, ProduceReconcileEvidence: ReconcileCauseEvidence(context.DeadlineExceeded)}
+	note := store.Attention{Kind: KindReconcileRequired, Prompt: "base fetch: context deadline exceeded"}
+	stale := task
+	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
+		current.Steering = append(current.Steering, "keep current revision")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := channel.Notify(ctx, note, stale); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale same-state pause was accepted: %v", err)
+	}
+	if err := channel.Notify(ctx, note, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if _, err := poller.PollResponses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := poller.PollResponses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fake.posts != 1 || len(fake.comments) != 1 {
+		t.Fatalf("expected one notification, got %d", fake.posts)
+	}
+	body := fake.comments[0].Body
+	if !strings.Contains(body, "Development") || !strings.Contains(body, "deadline exceeded") ||
+		!strings.Contains(body, "/resume") || strings.Contains(body, "/retry-merge") {
+		t.Fatalf("wrong development pause notice: %s", body)
+	}
+	active, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || active.ID == old.ID || active.Kind != KindReconcileRequired {
+		t.Fatalf("wrong active blocker: %+v (%v)", active, err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		body := fmt.Sprintf(`{"text":"/resume","attention_id":%d,"revision":%d}`, active.ID, active.Revision)
+		_, err := Apply(ctx, tx, task.ID, "resume", ChannelControlAPI, []byte(body))
+		return err
+	}); err != nil {
+		t.Fatalf("advertised resume was rejected: %v", err)
+	}
+}
 
 func TestControlAPIReplySourceIsEventOnly(t *testing.T) {
 	ctx, db, task := fixture(t, store.NeedsInput)
@@ -291,5 +360,53 @@ func TestActiveReviewRepliesReachStableLeadInOrder(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProtectedApprovalReplacesRetainedQuestion(t *testing.T) {
+	ctx, db, task := fixture(t, store.Running)
+	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, KindNeedsInput, "Old question"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := Apply(ctx, tx, task.ID, "reply", ChannelControlAPI, []byte(`{"text":"Proceed"}`))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %t (%v)", ok, err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		task.State, task.ReviewedSHA = store.ReadyToMerge, "reviewed-head"
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		return tx.NewProtectedPathsAttention(task, "Approve the protected path", []string{"AGENTS.md"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	approval, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || approval.ID == old.ID || approval.Revision != task.Revision ||
+		approval.Kind != KindReadyToMerge || !slices.Equal(approval.ProtectedPaths(), []string{"AGENTS.md"}) {
+		t.Fatalf("wrong approval blocker: %+v (%v)", approval, err)
+	}
+	approve := func(att store.Attention) error {
+		return db.Change(ctx, func(tx *store.Tx) error {
+			body := fmt.Sprintf(`{"attention_id":%d,"revision":%d}`, att.ID, att.Revision)
+			_, err := Apply(ctx, tx, task.ID, "approve_merge", ChannelControlAPI, []byte(body))
+			return err
+		})
+	}
+	if err := approve(old); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("old question authorized merge: %v", err)
+	}
+	if err := approve(approval); err != nil {
+		t.Fatalf("live approval failed: %v", err)
 	}
 }

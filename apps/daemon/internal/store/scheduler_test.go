@@ -492,3 +492,53 @@ func TestGitMergeQueueWaitingDoesNotConsumeDevelopmentSlot(t *testing.T) {
 		t.Fatalf("native merge queue still blocks development: task=%+v ok=%t err=%v", claimed, ok, err)
 	}
 }
+
+func TestFailedFinalizationHoldRequiresExactRevisionAndNoLiveRun(t *testing.T) {
+	ctx := t.Context()
+	db := openSchedulerFixture(t)
+	const repo = "org/hold"
+	now := time.Now()
+	first := seedClaimTask(t, db, repo, 1, now)
+	second := seedClaimTask(t, db, repo, 2, now.Add(time.Second))
+	claimed, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok || claimed.ID != first.ID {
+		t.Fatalf("first claim: %+v, %t (%v)", claimed, ok, err)
+	}
+	run, err := db.StartRun(ctx, Run{TaskID: first.ID, Role: "reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.HoldFailedFinalization(claimed.ID, claimed.Revision)
+	assertSlotHeld := func() {
+		t.Helper()
+		if count, err := db.ActiveCount(ctx); err != nil || count != 1 {
+			t.Fatalf("expected active slot, got %d (%v)", count, err)
+		}
+		if _, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || ok {
+			t.Fatalf("second claim while first holds its slot: %t (%v)", ok, err)
+		}
+	}
+	assertSlotHeld()
+	run.Status = "interrupted"
+	if err := db.FinishRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+
+	// A competing state update in the same phase restores ordinary accounting
+	// even if the old finalizer races and records its hold afterward.
+	current, err := db.UpdateTask(ctx, first.ID, Running, func(task *Task) error {
+		task.Steering = append(task.Steering, "new revision")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSlotHeld()
+	db.HoldFailedFinalization(current.ID, current.Revision)
+	if count, err := db.ActiveCount(ctx); err != nil || count != 0 {
+		t.Fatalf("expected dead execution to release slot, got %d (%v)", count, err)
+	}
+	if next, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok || next.ID != second.ID {
+		t.Fatalf("second claim: %+v, %t (%v)", next, ok, err)
+	}
+}

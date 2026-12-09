@@ -741,9 +741,6 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	for _, option := range verdict.Options {
 		question += "\n- " + github.RedactDiagnostic(option)
 	}
-	if err := tx.RetireLeadBlocker(task.ID); err != nil {
-		return err
-	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
 	if err := tx.SaveTask(&task); err != nil {
 		return err

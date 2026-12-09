@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // ErrDeferredReviewerCleanup marks a committed Reviewer CI handoff whose
@@ -21,16 +25,30 @@ var ErrDeferredReviewerCleanup = errors.New("committed detached Reviewer CI hand
 // attention was created after that revision is still owned by the live
 // settle path and must stay out of admission until it returns.
 type ClaimExclusion struct {
-	Deferred map[string]bool
-	Tracked  map[string]int64
+	Deferred            map[string]bool
+	Tracked             map[string]int64
+	failedFinalizations map[string]int64
 }
 
 func (x ClaimExclusion) deferredPredicate() (string, []any) {
+	condition, args := failedFinalizationPredicate(x.failedFinalizations)
 	if len(x.Deferred) == 0 {
-		return "", nil
+		return condition, args
 	}
 	encoded, _ := json.Marshal(x.Deferred)
-	return " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value)", []any{string(encoded)}
+	return condition + " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value)", append(args, string(encoded))
+}
+
+func failedFinalizationPredicate(revisions map[string]int64) (string, []any) {
+	if len(revisions) == 0 {
+		return "", nil
+	}
+	encoded, _ := json.Marshal(revisions)
+	// A competing revision and any potentially live runner retain their slots.
+	return ` AND NOT (EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value=tasks.revision)
+		AND NOT ` + taskRunningWorkers + `
+		AND NOT EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running')))`,
+		[]any{string(encoded)}
 }
 
 // trackedReplyPredicate filters the exact queued correlated Reviewer CI
@@ -95,10 +113,64 @@ func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 // ActiveCountAndUnattachedRunners returns slot usage and the runner count
 // using the same snapshot of runners pending handoff.
 func (s *Store) ActiveCountAndUnattachedRunners(ctx context.Context) (int, int, error) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	condition, args := failedFinalizationPredicate(s.failedFinalizations)
 	var count int
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive).Scan(&count)
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive+condition, args...).Scan(&count)
 	unattached := s.loadUnattachedRunnerCounts()
 	return count + unattached.tasks, unattached.runners, err
+}
+
+// HoldFailedFinalization releases capacity for an execution that has returned
+// but whose final pause could not be persisted. Only this revision can be held.
+// The durable recovery records are left for the normal startup settle path.
+func (s *Store) HoldFailedFinalization(id string, revision int64) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	if s.failedFinalizations == nil {
+		s.failedFinalizations = make(map[string]int64)
+	}
+	s.failedFinalizations[id] = revision
+}
+
+// PausePersistenceError carries the revision for which the engine could not
+// finalize, and diagnostics already made safe for logs.
+type PausePersistenceError struct {
+	Revision   int64
+	Diagnostic string
+}
+
+func (e PausePersistenceError) Error() string { return e.Diagnostic }
+
+// StorageDiagnostic reports only driver metadata. SQLite error messages can
+// include stored values or the text supplied by a database trigger.
+func StorageDiagnostic(err error) (string, bool) {
+	var sqliteErr *sqlite.Error
+	switch {
+	case errors.As(err, &sqliteErr):
+		return fmt.Sprintf("SQLite error (code %d)", sqliteErr.Code()), true
+	case errors.Is(err, sql.ErrConnDone), errors.Is(err, sql.ErrTxDone):
+		return "database connection or transaction ended", true
+	default:
+		return "", false
+	}
+}
+
+func FinalizationDiagnostic(err error) string {
+	if label, ok := StorageDiagnostic(err); ok {
+		return label
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "database operation deadline exceeded"
+	case errors.Is(err, context.Canceled):
+		return "database operation canceled"
+	case errors.Is(err, ErrNotFound):
+		return "task record missing"
+	default:
+		return "local persistence failed"
+	}
 }
 
 type unattachedRunnerCounts struct {
@@ -218,6 +290,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 	// verbatim — including explicit false values, which stay admittable.
 	s.holdsMu.Lock()
 	defer s.holdsMu.Unlock()
+	exclude.failedFinalizations = s.failedFinalizations
 	if len(s.holds) != 0 {
 		merged := make(map[string]bool, len(exclude.Deferred)+len(s.holds))
 		for id, excluded := range exclude.Deferred {

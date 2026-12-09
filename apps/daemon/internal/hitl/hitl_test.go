@@ -892,13 +892,14 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 	for _, action := range []string{"resume", "resolve_unmerged"} {
 		ctx, db, task = fixture(t, store.Reconcile)
 		task = bumpDrift(t, db, ctx, task, 4)
-		if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		updated, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
 			task.PendingEffect = "merge:abc123"
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result."}, task); err != nil {
+		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result."}, updated); err != nil {
 			t.Fatal(err)
 		}
 		got = apply(t, db, ctx, task.ID, action, "")

@@ -68,6 +68,10 @@ func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
 		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
 }
 
+func (tx *Tx) Attention(taskID string, id int64) (Attention, error) {
+	return readAttention(tx.QueryRow("SELECT "+attentionFields+" FROM attentions WHERE task_id=? AND id=?", taskID, id))
+}
+
 // LatestLeadGitHubAttention returns the newest attention relevant to Lead
 // metadata authorization. Newer open attentions and structured takeover
 // verdicts supersede earlier replies. Recovery bookkeeping is skipped so
@@ -258,6 +262,20 @@ func (tx *Tx) NewReviewerCIAttention(task Task, prompt, handoff string) error {
 }
 
 func (tx *Tx) newAttention(task Task, kind, prompt string, refs map[string]string) error {
+	// A substantive transition replaces only an older blocker. Retiring it
+	// with an empty channel and reply preserves history without human consent.
+	open, err := tx.OpenAttention(task.ID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err == nil {
+		if open.Revision >= task.Revision {
+			return ErrConflict
+		}
+		if err := tx.ResolveAttention(open, "", ""); err != nil {
+			return err
+		}
+	}
 	attention := Attention{
 		TaskID: task.ID, Kind: kind, Prompt: prompt, Status: "open", Revision: task.Revision,
 		CreatedAt: time.Now().UTC(), ExternalRefs: refs,
@@ -436,12 +454,24 @@ func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, k
 // envelope fails closed instead).
 func (s *Store) SetAttentionEvidence(ctx context.Context, id, expectedState, newState, kind, prompt string,
 	produce func(tx *Tx, task Task) (string, error)) error {
+	return s.setAttention(ctx, id, expectedState, newState, kind, prompt, nil, produce)
+}
+
+// SetAttentionFrom requires the exact task snapshot observed by a producer.
+func (s *Store) SetAttentionFrom(ctx context.Context, expected Task, newState, kind, prompt string,
+	produce func(tx *Tx, task Task) (string, error)) error {
+	return s.setAttention(ctx, expected.ID, expected.State, newState, kind, prompt, &expected, produce)
+}
+
+func (s *Store) setAttention(ctx context.Context, id, expectedState, newState, kind, prompt string,
+	expected *Task, produce func(tx *Tx, task Task) (string, error)) error {
 	return s.Change(ctx, func(tx *Tx) error {
 		task, err := tx.Task(id)
 		if err != nil {
 			return err
 		}
-		if task.State != expectedState {
+		if task.State != expectedState || expected != nil && (task.Revision != expected.Revision ||
+			task.PendingEffect != expected.PendingEffect || task.ReconcileAction != expected.ReconcileAction) {
 			return ErrConflict
 		}
 		if newState == Reconcile {
