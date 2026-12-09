@@ -776,6 +776,42 @@ func TestRedactExecutionPathsKeepsColonsReadableAndURLsIntact(t *testing.T) {
 	}
 }
 
+func TestRedactExecutionPathsShellEscapes(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"escaped spaces before a real parenthesis",
+			`读取：(/srv/private\ dir/file\ name.pem) 完成`, `读取：([REDACTED]) 完成`},
+		{"escaped tab before a real tab",
+			"open /srv/private\\\tfile.pem\tthen", "open [REDACTED]\tthen"},
+		{"paired backslashes before a real space",
+			`open /srv/private\\ then`, `open [REDACTED] then`},
+		{"odd backslash run escapes space",
+			`open /srv/private\\\ file.pem then`, `open [REDACTED] then`},
+		{"escaped brackets and quote before a real bracket",
+			`open [/srv/private\[dir\]\"file.pem] then`, `open [[REDACTED]] then`},
+		{"escaped punctuation before a prose comma",
+			`open /srv/private\!, then`, `open [REDACTED], then`},
+		{"paired backslashes before a prose comma",
+			`open /srv/private\\, then`, `open [REDACTED], then`},
+		{"Windows separators and real whitespace",
+			`open C:\private\ then \\server\share\ then`, `open [REDACTED] then [REDACTED] then`},
+		{"file URI before real whitespace",
+			`open file:///srv/private%20directory then`, `open [REDACTED] then`},
+		{"relative path and web URL",
+			`open ./docs/work\ notes.md then http://example.test/guide%20notes`,
+			`open ./docs/work\ notes.md then http://example.test/guide%20notes`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactExecutionPaths(tc.in)
+			if got != tc.want {
+				t.Fatalf("RedactExecutionPaths(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if twice := RedactExecutionPaths(got); twice != got {
+				t.Errorf("redacting %q again = %q", got, twice)
+			}
+		})
+	}
+}
+
 func TestExecutionPathBoundariesInSSEProjection(t *testing.T) {
 	const marker = "private-canary"
 	const publicURL = "https://example.test:8443/docs/label:/public"

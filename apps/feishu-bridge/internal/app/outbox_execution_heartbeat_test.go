@@ -1,13 +1,16 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -102,6 +105,10 @@ func TestExecutionHeartbeatPatchRedactsPathQuoteAndSchemeVariants(t *testing.T) 
 		{"path in legacy credential assignment",
 			"检查 token: “/var/private dir/canary-key.txt” 完成",
 			"检查 token: [REDACTED] 完成", []string{"private dir", "canary-key.txt"}},
+		{"shell escaped POSIX path",
+			"open /srv/private-legacy\\ legacy-file.pem " + publicURL,
+			"open [REDACTED] " + publicURL,
+			[]string{"private-legacy", "legacy-file.pem"}},
 		{"already projected activity",
 			"参见“" + publicURL + "”读取配置：[REDACTED] 完成",
 			"参见“" + publicURL + "”读取配置：[REDACTED] 完成", nil},
@@ -160,6 +167,96 @@ func TestExecutionHeartbeatPatchRedactsPathQuoteAndSchemeVariants(t *testing.T) 
 				t.Errorf("PATCH exceeds wire budget: %d bytes", size)
 			}
 		})
+	}
+}
+
+func TestExecutionHeartbeatPatchRedactsShellEscapedPathFromSSE(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "正在思考"}
+	h := newExecCardHarness(t, fx)
+	start := time.Now()
+	var advance atomic.Int64
+	h.app.Bridge.Now = func() time.Time { return start.Add(time.Duration(advance.Load())) }
+	ctx := t.Context()
+	running := daemonclient.Task{
+		ID: testTaskID, Repo: testRepo, IssueKey: testRepo + "#17", IssueNumber: 17,
+		State: "running", Revision: 1, Title: "交付验证", UpdatedAt: start,
+	}
+	const rootKey = "fixture-shell-escaped-execution-topic"
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: running.IssueKey, TaskID: running.ID, DaemonNodeID: testNodeID,
+		Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1",
+	}, store.Outbox{Key: rootKey, Bot: testBotName, ChatID: testChatID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- h.app.Bridge.RunNode(runCtx, h.app.Nodes[testNodeID]) }()
+	defer func() { cancel(); <-done }()
+	send := func(id, event string, frame any) {
+		t.Helper()
+		body, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.daemon.sse <- "id: " + id + "\nevent: " + event + "\ndata: " + string(body) + "\n\n"
+		waitFor(t, "execution SSE "+id, func() bool {
+			cursor, err := h.db.Cursor(ctx, testNodeID)
+			return err == nil && cursor == id
+		})
+	}
+	h.daemon.sendTaskUpdated(t, "1", running)
+	send("2", "run.started", daemonclient.RunLifecycle{
+		TaskID: running.ID, RunID: 8, ActorID: "worker-a", Role: "worker", Attempt: 1, StartedAt: start,
+	})
+	h.pollOutbox(t, ctx)
+	if fx.cardReplies.Load() != 1 || fx.patches.Load() != 0 {
+		t.Fatal("expected one initial card reply")
+	}
+	initialTextReplies := fx.textReplies.Load()
+
+	const pathPrefix = "/srv/private-sse/"
+	const privateFile = "private-escaped-sse.pem"
+	const publicURL = "https://example.test:8443/docs/label:/public"
+	const tail = "尾部截断哨兵"
+	const summaryLimit = 160
+	const readable = "读取配置：([REDACTED]) 完成 " + publicURL + " "
+	rawPath := pathPrefix + strings.Repeat("隐", 180) + `\ ` + privateFile
+	send("3", "run.progress", daemonclient.Progress{
+		TaskID: running.ID, RunID: 8, ActorID: "worker-a", Role: "worker", Attempt: 1,
+		Type: "thinking", Action: "thinking", TS: start.Add(time.Second), ElapsedMS: 1000,
+		AnalysisSummary: "读取配置：(" + rawPath + ")\n完成 " + publicURL + " " + strings.Repeat("续", 200) + tail,
+	})
+	advance.Store(int64(store.ExecutionHeartbeatInterval))
+	heartbeat := execCardAnchor + "/update/3"
+	waitFor(t, "coalesced execution heartbeat", func() bool {
+		_, err := h.db.OutboxItem(ctx, heartbeat)
+		return err == nil
+	})
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	status, receipt, marker := execCardRowState(t, ctx, h, heartbeat)
+	if status != store.OutboxSent || receipt != execCardMessage || marker != execCardMessage ||
+		fx.patches.Load() != 1 || fx.cardReplies.Load() != 1 || fx.textReplies.Load() != initialTextReplies || fx.reads.Load() != 0 {
+		t.Fatalf("heartbeat %q/%q/%q with PATCHes=%d card replies=%d text replies=%d GETs=%d",
+			status, receipt, marker, fx.patches.Load(), fx.cardReplies.Load(), fx.textReplies.Load(), fx.reads.Load())
+	}
+	card := fx.lastPatchContent()
+	for _, hidden := range []string{pathPrefix, "private-escaped-sse", ".pem", tail} {
+		if strings.Contains(card, hidden) {
+			t.Errorf("PATCH exposed fixture value %q", hidden)
+		}
+	}
+	want := "正在思考 · " + readable + strings.Repeat("续", summaryLimit-len([]rune(readable))) + "…"
+	if !strings.Contains(card, want) {
+		t.Errorf("PATCH missing bounded one-line activity %q: %s", want, card)
+	}
+	if size := feishu.CardWireBytes(card); size > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+		t.Errorf("PATCH exceeds wire budget: %d bytes", size)
 	}
 }
 

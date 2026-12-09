@@ -46,9 +46,11 @@ func RedactExecutionPaths(text string) string {
 			at += width
 			continue
 		}
+		// A backslash can escape a delimiter in an unquoted POSIX path.
+		shellPath := quote == 0 && path && text[start] == '/'
 		end := start
 		if uri {
-			end += executionTokenEnd(text[start:])
+			end += executionTokenEnd(text[start:], false)
 			if validExecutionWebURL(text[start:end]) {
 				if quote != 0 {
 					enclosingQuote = quote
@@ -70,10 +72,17 @@ func RedactExecutionPaths(text string) string {
 				end += closeAt
 			}
 		} else if !uri {
-			end += executionTokenEnd(text[start:])
+			end += executionTokenEnd(text[start:], shellPath)
 		}
 		if quote == 0 {
-			end = start + len(strings.TrimRight(text[start:end], ".,;!?"))
+			token := text[start:end]
+			trimmed := strings.TrimRight(token, ".,;!?")
+			end = start + len(trimmed)
+			if shellPath && len(trimmed) < len(token) {
+				// Keep the first trimmed character in the mask if escaped.
+				backslashes := len(trimmed) - len(strings.TrimRight(trimmed, `\`))
+				end += backslashes % 2
+			}
 		}
 		result.WriteString(text[written:start])
 		result.WriteString(executionPathMask)
@@ -174,9 +183,19 @@ func executionASCIILetter(c byte) bool {
 
 // Track matched ASCII brackets in a token so Markdown-style closers end a
 // link while IPv6 authorities and parenthesized URL segments stay intact.
-func executionTokenEnd(text string) int {
+// Shell paths also consume an escaped rune before checking delimiters.
+func executionTokenEnd(text string, shellPath bool) int {
 	var parens, brackets, braces int
+	escaped := false
 	for i, r := range text {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if shellPath && r == '\\' {
+			escaped = true
+			continue
+		}
 		if unicode.IsSpace(r) || executionClosingQuote(r) != 0 ||
 			strings.ContainsRune(executionSpanPunctuation, r) {
 			return i
