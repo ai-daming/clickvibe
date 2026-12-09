@@ -34,22 +34,26 @@ type LeadGitHubEdit struct {
 // the exact candidate commit and the remote identity, so execution can never
 // apply an edit outside its exact authorization.
 type LeadGitHubPlan struct {
-	TaskID      string
-	AttentionID int64
-	Candidate   string
-	PRNumber    int
-	IssueNumber int
-	Edits       []LeadGitHubEdit
+	TaskID              string
+	AttentionID         int64
+	AuthorizationTurnID int64
+	Repo                string
+	Candidate           string
+	PRNumber            int
+	IssueNumber         int
+	Edits               []LeadGitHubEdit
 }
 
 // LeadGitHubEditRow is one journaled edit with its durable completion state.
 type LeadGitHubEditRow struct {
 	LeadGitHubEdit
-	AttentionID int64
-	Candidate   string
-	PRNumber    int
-	IssueNumber int
-	State       string // "pending", "done" or "superseded"
+	AttentionID         int64
+	AuthorizationTurnID int64
+	Repo                string
+	Candidate           string
+	PRNumber            int
+	IssueNumber         int
+	State               string // "pending", "done" or "superseded"
 }
 
 // PutLeadGitHubEdits journals the accepted plan inside the caller's
@@ -60,8 +64,8 @@ type LeadGitHubEditRow struct {
 // authorization, candidate or remote identity for a journaled field — fails
 // with ErrLeadEditConflict and writes nothing for that field.
 func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
-	if plan.TaskID == "" || plan.AttentionID <= 0 {
-		return fmt.Errorf("%w: plan requires a task identity and an authorizing attention", ErrLeadEditConflict)
+	if plan.TaskID == "" || (plan.AttentionID <= 0 && plan.AuthorizationTurnID <= 0) {
+		return fmt.Errorf("%w: plan requires a task identity and an authorization source", ErrLeadEditConflict)
 	}
 	now := ns(time.Now().UTC())
 	for _, edit := range plan.Edits {
@@ -71,21 +75,22 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 			return fmt.Errorf("%w: unknown edit field %q", ErrLeadEditConflict, edit.Field)
 		}
 		var (
-			attentionID           int64
-			candidate             string
-			prNumber, issueNumber int
-			expected, desired     string
-			state                 string
+			attentionID, authorizationTurnID int64
+			repo                             string
+			candidate                        string
+			prNumber, issueNumber            int
+			expected, desired                string
+			state                            string
 		)
-		err := tx.QueryRow(`SELECT attention_id,candidate,pr_number,issue_number,expected,desired,state
+		err := tx.QueryRow(`SELECT attention_id,candidate,pr_number,issue_number,expected,desired,state,authorization_turn_id,repo
 			FROM lead_github_edits WHERE task_id=? AND field=?`, plan.TaskID, edit.Field).
-			Scan(&attentionID, &candidate, &prNumber, &issueNumber, &expected, &desired, &state)
+			Scan(&attentionID, &candidate, &prNumber, &issueNumber, &expected, &desired, &state, &authorizationTurnID, &repo)
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := tx.Exec(`INSERT INTO lead_github_edits
-				(task_id,attention_id,field,expected,desired,candidate,pr_number,issue_number,state,created_at,updated_at)
-				VALUES (?,?,?,?,?,?,?,?,'pending',?,?)`,
+				(task_id,attention_id,field,expected,desired,candidate,pr_number,issue_number,state,created_at,updated_at,authorization_turn_id,repo)
+				VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?)`,
 				plan.TaskID, plan.AttentionID, edit.Field, edit.Expected, edit.Desired,
-				plan.Candidate, plan.PRNumber, plan.IssueNumber, now, now); err != nil {
+				plan.Candidate, plan.PRNumber, plan.IssueNumber, now, now, plan.AuthorizationTurnID, plan.Repo); err != nil {
 				return err
 			}
 			continue
@@ -96,20 +101,23 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 		// The stored candidate is bound separately at execution time, so it
 		// never participates in the acceptance idempotency comparison.
 		same := attentionID == plan.AttentionID && prNumber == plan.PRNumber &&
-			issueNumber == plan.IssueNumber && expected == edit.Expected && desired == edit.Desired
+			issueNumber == plan.IssueNumber && expected == edit.Expected && desired == edit.Desired &&
+			authorizationTurnID == plan.AuthorizationTurnID && (repo == "" || repo == plan.Repo)
+		newer := plan.AttentionID > attentionID || plan.AuthorizationTurnID > authorizationTurnID
+		sameAuthority := plan.AttentionID == attentionID && plan.AuthorizationTurnID == authorizationTurnID
 		switch {
 		case state == "done" && same:
 			// The same accepted plan re-accepted after the field already
 			// completed: idempotent, and the completion marker stays.
-		case state == "done" && plan.AttentionID > attentionID,
-			state == "superseded" && plan.AttentionID >= attentionID:
+		case state == "done" && newer,
+			state == "superseded" && (newer || sameAuthority):
 			// Lead may revise an unsent plan against the live remote text
 			// within the same authorization. A delivered edit needs a
 			// newer authorization before the field can be edited again.
 			if _, err := tx.Exec(`UPDATE lead_github_edits SET attention_id=?,expected=?,desired=?,candidate='',
-				pr_number=?,issue_number=?,state='pending',updated_at=? WHERE task_id=? AND field=?`,
+				pr_number=?,issue_number=?,authorization_turn_id=?,repo=?,state='pending',updated_at=? WHERE task_id=? AND field=?`,
 				plan.AttentionID, edit.Expected, edit.Desired,
-				plan.PRNumber, plan.IssueNumber, now, plan.TaskID, edit.Field); err != nil {
+				plan.PRNumber, plan.IssueNumber, plan.AuthorizationTurnID, plan.Repo, now, plan.TaskID, edit.Field); err != nil {
 				return err
 			}
 		case state == "pending" && same:
@@ -131,7 +139,7 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 // LeadGitHubEdits returns the task's journaled metadata edits, oldest id
 // first. A task without a journal returns an empty slice, not an error.
 func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
-	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state
+	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state,authorization_turn_id,repo
 		FROM lead_github_edits WHERE task_id=? ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
@@ -141,7 +149,7 @@ func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
 	for rows.Next() {
 		var row LeadGitHubEditRow
 		if err := rows.Scan(&row.Field, &row.Expected, &row.Desired, &row.AttentionID,
-			&row.Candidate, &row.PRNumber, &row.IssueNumber, &row.State); err != nil {
+			&row.Candidate, &row.PRNumber, &row.IssueNumber, &row.State, &row.AuthorizationTurnID, &row.Repo); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -211,4 +219,14 @@ func (tx *Tx) RetireUnsentLeadGitHubEdits(taskID string) (bool, error) {
 	}
 	affected, err := result.RowsAffected()
 	return affected > 0, err
+}
+
+func (tx *Tx) RetireReadBackLeadGitHubEdit(taskID, field, candidate string) error {
+	result, err := tx.Exec(`UPDATE lead_github_edits SET state='superseded', updated_at=?
+		WHERE task_id=? AND field=? AND state='pending' AND candidate=? AND candidate<>''`,
+		ns(time.Now().UTC()), taskID, field, candidate)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
 }

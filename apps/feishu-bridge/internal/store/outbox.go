@@ -35,6 +35,7 @@ type Outbox struct {
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
 type OutboundPayload struct {
+	LeadReply         *LeadReplyTarget  `json:"lead_reply,omitempty"`
 	Text              string            `json:"text,omitempty"`
 	MentionOpenIDs    []string          `json:"mention_open_ids,omitempty"`
 	Reaction          string            `json:"reaction,omitempty"`
@@ -55,6 +56,13 @@ type OutboundPayload struct {
 	// the same method. The JSON key stays fixed for journaled rows and
 	// archived repros.
 	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
+}
+
+// LeadReplyTarget pins the original task binding for send-time validation.
+type LeadReplyTarget struct {
+	IssueKey string `json:"issue_key"`
+	NodeID   string `json:"node_id"`
+	TaskID   string `json:"task_id"`
 }
 
 // ErrOutboxSuperseded reports that a newer snapshot of the same anchored

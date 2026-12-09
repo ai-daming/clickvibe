@@ -20,6 +20,7 @@ import { createServer } from 'node:http'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAuthFixture } from './auth-fixture.mjs'
+import { EXTERNAL_MERGE_TASK_ID, externalMergeTaskDetail } from './external-merge-fixture.mjs'
 import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
   createMaintenanceFixture,
@@ -355,6 +356,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     }
     if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
     else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
+    else if (taskId === EXTERNAL_MERGE_TASK_ID) sendJSON(res, 200, externalMergeTaskDetail())
     else if (taskId === PROTECTED_TASK_ID) {
       const paths = protectedPathsByRevision[protectedRevision]
       const previewSize = protectedRevision === PROTECTED_FIRST_REVISION ? 0 : 1
@@ -373,7 +375,8 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskActors())
-    else if (taskId === PROTECTED_TASK_ID) sendJSON(res, 200, { ...mergeTaskActors(), task_id: taskId })
+    else if (taskId === PROTECTED_TASK_ID || taskId === EXTERNAL_MERGE_TASK_ID)
+      sendJSON(res, 200, { ...mergeTaskActors(), task_id: taskId })
     else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskActors())
     return

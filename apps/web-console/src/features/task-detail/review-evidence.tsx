@@ -32,7 +32,7 @@ function FrozenReview({ binding, prUrl }: { binding: ReviewBinding; prUrl: strin
   )
 }
 
-function Requirements({ items }: { items: ReviewRequirement[] | null }) {
+export function Requirements({ items }: { items: ReviewRequirement[] | null }) {
   return items?.length ? (
     <ul className="space-y-1 text-xs">
       {items.map(({ kind, name, command, description, complete, deficit }) => (
@@ -90,7 +90,9 @@ export function ReviewEvidence({ detail, onSelectRun }: { detail: TaskDetailData
           <Requirements items={verification.requirements} />
         </section>
       )}
-      {detail.review_verification_pending && <p className={panel}>既有审批缺少 Issue 版本绑定，等待重新验证。</p>}
+      {detail.review_verification_pending && !(detail.state === 'merged' && detail.external_merge) && (
+        <p className={panel}>既有审批缺少 Issue 版本绑定，等待重新验证。</p>
+      )}
       {audit && (
         <section className={panel} aria-label="人工独立审查记录" data-testid="human-review-evidence">
           <h3 className="font-semibold">人工独立审查记录</h3>

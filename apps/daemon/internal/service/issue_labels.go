@@ -32,7 +32,7 @@ type labelDef struct {
 	description string
 }
 
-// managedLabels is the machine-managed vocabulary: five mutually exclusive
+// managedLabels is the machine-managed vocabulary: six mutually exclusive
 // lifecycle labels. Only these are ever added to or removed from an issue.
 var managedLabels = []labelDef{
 	{"clickvibe:queued", "BFD4F2", "ClickVibe 任务等待依赖满足或排队领取"},
@@ -40,7 +40,12 @@ var managedLabels = []labelDef{
 	{"clickvibe:ready-to-merge", "D93F0B", "ClickVibe 任务已通过评审，等待合并"},
 	{"clickvibe:blocked", "E99695", "ClickVibe 任务阻塞：等待人工输入或恢复核对"},
 	{"clickvibe:merged", "5319E7", "ClickVibe 任务已合并交付"},
+	externalMergedLabel,
 }
+
+// externalMergedLabel marks Merged tasks whose pull request was merged
+// outside the daemon delivery flow.
+var externalMergedLabel = labelDef{"clickvibe:externally-merged", "006B75", "关联 PR 已在 ClickVibe 交付流程之外合并"}
 
 // ignoreLabel is the canonical discovery opt-out, seeded alongside the
 // lifecycle definitions for operator convenience. The clickvibe:ignored
@@ -71,6 +76,13 @@ func lifecycleTarget(state string) (target string, known bool) {
 	default:
 		return "", false
 	}
+}
+
+func taskLifecycleTarget(task store.Task) (string, bool) {
+	if task.State == store.Merged && task.ExternalMerge != nil && task.ExternalMerge.Source == store.ExternalMergeSource {
+		return externalMergedLabel.name, true
+	}
+	return lifecycleTarget(task.State)
 }
 
 func isManagedLabel(name string) bool {
@@ -392,7 +404,7 @@ func (p *LabelProjector) projectTask(ctx context.Context, task store.Task) {
 	if !ok {
 		return
 	}
-	target, known := lifecycleTarget(task.State)
+	target, known := taskLifecycleTarget(task)
 	if !known {
 		return
 	}
@@ -500,7 +512,7 @@ func (p *LabelProjector) writeAllowed(ctx context.Context, taskID string, repo c
 		p.deferIssueRetry(taskID, target)
 		return false
 	}
-	current, known := lifecycleTarget(task.State)
+	current, known := taskLifecycleTarget(task)
 	if !known || current != target {
 		delete(p.attempts, taskID)
 		return false

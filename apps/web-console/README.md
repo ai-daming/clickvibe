@@ -29,7 +29,7 @@ independently of browser state.
 
 ## Development
 
-Use Node.js 22.13 or newer and pnpm 11.21.0. From the repository root:
+Use Node.js 22.13 or newer and pnpm 12.4.1. From the repository root:
 
 ```sh
 pnpm --dir apps/web-console install --frozen-lockfile

@@ -39,6 +39,7 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { ExternalMergeEvidence } from './external-merge-evidence'
 import { ProtectedPathsEvidence } from './protected-paths'
 import { ReviewEvidence } from './review-evidence'
 import { parseReviewReport } from './review-report'
@@ -58,6 +59,7 @@ import {
   matchTaskEvent,
   planTaskActions,
   resolveAttempt,
+  reviewReportBaseline,
   runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
@@ -65,6 +67,7 @@ import {
   type TaskDetailData,
   type TaskRun,
   type TaskState,
+  taskLeadReplies,
   taskStateTone,
   toControlSnapshot,
   validateActionText,
@@ -549,7 +552,15 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                         if (actionId === 'review_takeover') setReviewDraft({ scope: reviewScope, value })
                         else setDrafts((previous) => updateDraft(previous, actionId, value))
                       }}
-                      onSubmit={(action, text) => void submit(action, text, detail)}
+                      onSubmit={(action, text) => {
+                        void submit(action, text, detail).then((accepted) => {
+                          if (accepted && action.requiresText && action.id !== 'review_takeover') {
+                            setDrafts((previous) =>
+                              previous[action.id] === text ? updateDraft(previous, action.id, '') : previous,
+                            )
+                          }
+                        })
+                      }}
                       onDismissFailure={dismissFailure}
                     />
                   )
@@ -601,7 +612,12 @@ function TaskOverview({
   Markdown: ComponentType<{ children: string }>
   controls: ReactNode | null
 }) {
+  const replies = taskLeadReplies(detail.lead_replies, detail.id)
   const prLink = httpsReviewLink(detail.pr_url)
+  const externalMerge =
+    detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
+  const report = detail.review_report
+  const reportCandidate = externalMerge && report ? reviewReportBaseline(report) : null
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2" aria-label="Task summary" data-testid="task-summary">
@@ -643,6 +659,7 @@ function TaskOverview({
             {stripLegacyDiagnostic(detail.reconcile_reason)}
           </p>
         )}
+        {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
@@ -665,14 +682,23 @@ function TaskOverview({
           </div>
         )}
         <ReviewEvidence detail={detail} onSelectRun={onSelectRun} />
-        {detail.review_report !== undefined && detail.review_report !== '' && (
+        {report && (
           <section
             aria-label="Review report"
             data-testid="review-report"
             className="rounded-lg border bg-background p-3"
           >
             <h3 className="mb-2 text-sm font-semibold">Review report</h3>
-            <ReviewReportMarkdown report={detail.review_report} Markdown={Markdown} />
+            {externalMerge && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                Report candidate ·{' '}
+                {reportCandidate ? <code className="wrap-anywhere">{reportCandidate}</code> : 'Unknown'}
+                {reportCandidate &&
+                  reportCandidate !== externalMerge.candidate_sha &&
+                  ' · differs from the merged candidate'}
+              </p>
+            )}
+            <ReviewReportMarkdown report={report} Markdown={Markdown} />
           </section>
         )}
       </section>
@@ -680,6 +706,20 @@ function TaskOverview({
       {/* Controls sit above the (unbounded) run history so actions stay
           reachable without scrolling past every run. */}
       {controls}
+      {replies.length > 0 && (
+        <section aria-label="Lead replies" aria-live="polite" className="flex min-w-0 flex-col gap-2">
+          <h2 className="text-sm font-semibold">Lead replies</h2>
+          {replies.map((reply) => (
+            <p
+              key={reply.decision_id}
+              className="wrap-anywhere rounded-lg border bg-background p-2 text-sm"
+              data-testid="lead-reply"
+            >
+              {reply.text}
+            </p>
+          ))}
+        </section>
+      )}
 
       <section className="flex min-w-0 flex-col gap-1.5" aria-label="Runs" data-testid="runs-section">
         <h2 className="text-sm font-semibold">

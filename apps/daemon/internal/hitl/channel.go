@@ -15,6 +15,7 @@ type HumanResponse struct {
 	Revision    int64
 	Action      string
 	Text        string
+	commentID   int64
 }
 
 type FeedbackChannel interface {
@@ -86,12 +87,43 @@ func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChann
 	responses, pollErr := channel.PollResponses(ctx)
 	errs := []error{pollErr}
 	for _, response := range responses {
-		raw, err := json.Marshal(payload{Text: response.Text, AttentionID: &response.AttentionID, Revision: &response.Revision})
+		input := payload{Text: response.Text}
+		if response.AttentionID != 0 {
+			input.AttentionID, input.Revision = &response.AttentionID, &response.Revision
+		}
+		raw, err := json.Marshal(input)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		err = db.Change(ctx, func(tx *store.Tx) error {
+			if channel.Name() == ChannelGitHubComment && response.commentID > 0 {
+				if response.AttentionID == 0 {
+					current, err := tx.Task(response.TaskID)
+					if err != nil {
+						return err
+					}
+					if current.State != store.Running && current.State != store.Reviewing {
+						return store.ErrConflict
+					}
+					if _, err := tx.OpenAttention(response.TaskID); !errors.Is(err, store.ErrNotFound) {
+						if err != nil {
+							return err
+						}
+						return store.ErrConflict
+					}
+				}
+				fresh, err := tx.RecordGitHubTaskComment(response.TaskID, response.commentID)
+				if err != nil || !fresh {
+					return err
+				}
+				if response.AttentionID != 0 {
+					fresh, err = tx.RecordAttentionComment(response.AttentionID, response.commentID)
+					if err != nil || !fresh {
+						return err
+					}
+				}
+			}
 			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged" || response.Action == "cancel" && attentionRequiresReconcile(tx, response.TaskID)) {
 				if err := beforeResolve(ctx, tx, response.TaskID); err != nil {
 					return err

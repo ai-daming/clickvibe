@@ -75,6 +75,44 @@ func TestReviewTakeoverStaleInbound(t *testing.T) {
 	}
 }
 
+func TestReviewTakeoverQueuedDiscussion(t *testing.T) {
+	for _, continuing := range []bool{false, true} {
+		name := "no active conversation"
+		if continuing {
+			name = "retained conversation"
+		}
+		t.Run(name, func(t *testing.T) {
+			svc, st, daemon := boundRoutingHarness(t, stateQueued, testAttention(kindReviewTakeover, 7, 3))
+			daemon.leadConversation = continuing
+			if continuing {
+				onlyScopedTaskReads(t, svc, daemon)
+			}
+			deliver(t, svc, testOther, "Which evidence is missing?")
+			calls := daemon.recorded()
+			if !continuing {
+				if len(calls) != 0 {
+					t.Fatalf("inactive conversation produced writes: %+v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 || calls[0].Path != "/api/v1/tasks/t1/reply" {
+				t.Fatalf("expected one bound reply: %+v", calls)
+			}
+			raw, err := st.LoadAction(t.Context(), calls[0].Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan actionPlan
+			if err := json.Unmarshal(raw, &plan); err != nil {
+				t.Fatal(err)
+			}
+			if plan.AttentionKind != kindReviewTakeover || plan.ReplyKind != replyDiscussion {
+				t.Fatalf("queued reply plan lost the takeover phase: %+v", plan)
+			}
+		})
+	}
+}
+
 func TestReviewTakeoverNotifications(t *testing.T) {
 	const secret = "synthetic-secret-for-review-takeover"
 	attention := testAttention(kindReviewTakeover, 20, 4)

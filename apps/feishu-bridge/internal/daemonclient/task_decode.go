@@ -60,17 +60,22 @@ func (update *TaskUpdated) UnmarshalJSON(data []byte) error {
 func (detail *TaskDetail) UnmarshalJSON(data []byte) error {
 	wire := struct {
 		taskFields
-		Attention *Attention `json:"attention"`
-		Runs      []TaskRun  `json:"runs"`
+		Attention        *Attention  `json:"attention"`
+		LeadReplies      []LeadReply `json:"lead_replies"`
+		LeadConversation bool        `json:"lead_conversation"`
+		Runs             []TaskRun   `json:"runs"`
 	}{
-		taskFields: taskFields{taskJSON: (*taskJSON)(&detail.Task)},
-		Attention:  detail.Attention,
-		Runs:       detail.Runs,
+		taskFields:       taskFields{taskJSON: (*taskJSON)(&detail.Task)},
+		Attention:        detail.Attention,
+		LeadReplies:      detail.LeadReplies,
+		LeadConversation: detail.LeadConversation,
+		Runs:             detail.Runs,
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	wire.decodeEffective()
 	detail.Attention, detail.Runs = wire.Attention, wire.Runs
+	detail.LeadReplies, detail.LeadConversation = wire.LeadReplies, wire.LeadConversation
 	return nil
 }
