@@ -20,6 +20,7 @@ var ErrIntakeCardRejected = errors.New("Feishu rejected the intake card")
 type IntakeCardContent struct {
 	Summary, Timeline         []string
 	Result, IssueURL          string
+	LogsURL                   string
 	Finished, WaitingForInput bool
 	// Phase picks the header in intakeCardHeader's closed set; empty or
 	// unknown values keep the legacy defaults. "merged" additionally
@@ -31,6 +32,7 @@ type IntakeCardContent struct {
 	// renderer still caps the whole card by exact twice-encoded JSON size.
 	Groups    []IntakeCardGroup
 	Execution bool // Apply the execution-card wire budget to legacy history as well.
+	Heartbeat bool // Use the heartbeat-specific rate-limit acknowledgement rule.
 	// Merged compact-summary inputs (issue #240), all optional: the
 	// "#<number>" issue label, the literal single-line issue title
 	// (defensively rune-capped), and the clickable PR destination (Issue
@@ -229,6 +231,14 @@ func renderIntakeCard(card IntakeCardContent) string {
 		elements = mergedCardElements(card)
 	} else {
 		elements = legacyCardElements(card)
+	}
+	if link := safeMergedLink(card.LogsURL); link != "" {
+		elements = append(elements, map[string]any{
+			"tag":       "interactive_container",
+			"padding":   "0px",
+			"elements":  []any{map[string]any{"tag": "div", "text": cardPlainText("查看实时日志")}},
+			"behaviors": []any{map[string]string{"type": "open_url", "default_url": link}},
+		})
 	}
 	data, _ := json.Marshal(map[string]any{
 		"schema": "2.0", "config": map[string]bool{"update_multi": true},
@@ -575,11 +585,11 @@ func (c *Client) intakeCardCreateAck(op string, res exchangeResult) (SentMessage
 // executionCardPatchCheck classifies one execution-progress PATCH response
 // from a single probeSemanticCode pass. Success is exactly HTTP 200 with an
 // explicitly parsed code=0; known 200 semantic refusals wrap
-// ErrIntakeCardRejected, as do definite 400/403/404 refusals. 5xx (and any
-// other) statuses stay ambiguous regardless of the body code — the card
-// state is unknown and never reported as a rejection. Raw bytes are never
-// echoed.
-func executionCardPatchCheck(op string, res exchangeResult) error {
+// ErrIntakeCardRejected, as do definite 400/403/404 refusals. For heartbeat
+// PATCHes, the explicit Feishu throttle signature (HTTP 429 and code
+// 99991400) is also a definite refusal. Other 429 responses and all 5xx
+// remain ambiguous. Diagnostics exclude the response body.
+func executionCardPatchCheck(op string, res exchangeResult, heartbeat bool) error {
 	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
 	code := "unknown"
 	if probeOK && probeCode != nil {
@@ -594,9 +604,13 @@ func executionCardPatchCheck(op string, res exchangeResult) error {
 	if intakeCardRejectedStatus(res.status) {
 		return rejected(res.status)
 	}
+	if heartbeat && res.status == http.StatusTooManyRequests && probeOK && probeCode != nil && *probeCode == 99991400 {
+		return rejected(res.status)
+	}
 	if res.status != http.StatusOK || !probeOK || probeCode == nil {
-		// 5xx and unknown-code responses stay ambiguous whatever the body
-		// contained; only an explicit code can speak at HTTP 200.
+		// 5xx, bare/malformed/unknown-code 429 and unknown-code responses
+		// stay ambiguous whatever the body contained; only an explicit code
+		// can speak at HTTP 200.
 		return notConfirmed(res.status)
 	}
 	if *probeCode == 0 {
@@ -653,7 +667,7 @@ func (c *Client) patchCard(ctx context.Context, op, messageID string, card Intak
 			c.tokens.invalidateIf(res.usedToken)
 		}
 	}
-	return executionCardPatchCheck(op, res)
+	return executionCardPatchCheck(op, res, card.Heartbeat)
 }
 
 // ReplyIntakeCard creates one shared card inside the original topic with

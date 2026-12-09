@@ -286,12 +286,19 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 				"phase", phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
+	if card.Heartbeat && (!execution || item.Key == card.Anchor || card.Finished || !card.CardOnly || p.Text != "") {
+		complete("")
+		return true
+	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	content := feishu.IntakeCardContent{
-		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
+		Summary: cardSummaryLines(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
-		Groups: cardGroups(card), Execution: hasExecutionCardContent(card),
+		Groups: cardGroups(card), Execution: hasExecutionCardContent(card), Heartbeat: card.Heartbeat,
+	}
+	if execution && a.Config != nil {
+		content.LogsURL = a.Config.TaskLogsURL(p.ExecutionTaskID)
 	}
 	if content.Execution {
 		content.Result = safeExecutionCardText(content.Result)
@@ -389,7 +396,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 					bridge.FillExecutionUsage(card, history)
 				}
 				content.Timeline = cardTimeline(card)
-				content.Summary = cardWorkerSummary(card)
+				content.Summary = cardSummaryLines(card)
 				content.Groups = cardGroups(card)
 				content.Execution = hasExecutionCardContent(card)
 				if content.Execution {
@@ -534,7 +541,8 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
 		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, supersededFallback)
 		if err != nil {
-			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) {
+			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) ||
+				errors.Is(err, store.ErrExecutionHeartbeatDeferred) {
 				return err
 			}
 			// The raw store error can embed driver SQL, trigger messages,
@@ -553,6 +561,8 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	switch {
 	case err == nil:
 		complete(messageID)
+	case errors.Is(err, store.ErrExecutionHeartbeatDeferred):
+		return true
 	case errors.Is(err, feishu.ErrIntakeCardRejected):
 		// Feishu definitively processed and refused the write. Eligible
 		// merged CardOnly rows carry pre-rendered text for this branch.
@@ -701,7 +711,7 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		var status string
 		switch worker.Status {
 		case "running":
-			status = safeExecutionCardText(worker.Activity)
+			status = bridge.SanitizeSummary(safeExecutionCardText(worker.Activity), 180)
 			if status == "" {
 				status = "已派发"
 			}
@@ -718,7 +728,7 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
 		}
-		title := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap)
+		title := bridge.SanitizeSummary(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap)
 		title += bridge.ExecutionUsageSuffix(card, "worker", worker.ActorID, worker.RunID)
 		prefix := title + " · "
 		if !worker.UpdatedAt.IsZero() {
@@ -727,6 +737,79 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		lines = append(lines, prefix+status)
 	}
 	return lines
+}
+
+// executionRunSummary uses only the recorded observation and elapsed time.
+func executionRunSummary(card *store.IntakeCard) []string {
+	if card.Finished || card.WaitingForInput {
+		return nil
+	}
+	switch card.Phase {
+	case "running", "reviewing", "merging":
+	default:
+		return nil
+	}
+	var lines []string
+	for _, run := range card.ActiveRuns {
+		if run.Finished {
+			continue
+		}
+		var fallback string
+		switch run.Role {
+		case "lead":
+			fallback = "Lead"
+		case "worker":
+			fallback = "Worker"
+		case "reviewer":
+			fallback = "Review"
+		default:
+			continue
+		}
+		title := bridge.SanitizeSummary(safeExecutionCardText(run.Title), cardGroupTitleCap)
+		if title == "" {
+			title = fallback
+		}
+		parts := []string{withExecutionRoleIcon(title)}
+		if elapsed := formatExecutionRunElapsed(run.ElapsedMS, run.StartedAt); elapsed != "" {
+			parts = append(parts, elapsed)
+		}
+		if !run.LastObservedAt.IsZero() {
+			parts = append(parts, "最近活跃 "+executionTime(run.LastObservedAt))
+		}
+		if action := bridge.SanitizeSummary(safeExecutionCardText(run.Activity), 120); action != "" {
+			parts = append(parts, action)
+		}
+		lines = append(lines, strings.Join(parts, " · "))
+		if len(lines) == store.ExecutionRunLimit {
+			break
+		}
+	}
+	return lines
+}
+
+// formatExecutionRunElapsed renders the run elapsed budget; zero is a valid
+// value when the run has a real StartedAt but has not accumulated time yet.
+func formatExecutionRunElapsed(ms int64, startedAt time.Time) string {
+	if ms < 0 || ms == 0 && startedAt.IsZero() {
+		return ""
+	}
+	const second, minute, hour = int64(1000), int64(60 * 1000), int64(60 * 60 * 1000)
+	switch {
+	case ms < second:
+		return "已运行 <1s"
+	case ms < minute:
+		return fmt.Sprintf("已运行 %ds", ms/second)
+	case ms < hour:
+		return fmt.Sprintf("已运行 %dm%02ds", ms/minute, ms%minute/second)
+	default:
+		return fmt.Sprintf("已运行 %dh%02dm", ms/hour, ms%hour/minute)
+	}
+}
+
+// cardSummaryLines joins the active-run ledger lines with the legacy Worker
+// summary so the existing Worker counts stay unchanged below the runs.
+func cardSummaryLines(card *store.IntakeCard) []string {
+	return append(executionRunSummary(card), cardWorkerSummary(card)...)
 }
 
 var executionCardZone = time.FixedZone("Asia/Shanghai", 8*60*60)
@@ -764,9 +847,24 @@ func hasExecutionCardContent(card *store.IntakeCard) bool {
 
 var privateExecutionPayload = regexp.MustCompile(`(?is)(^|[·：]\s*|\n)(?:bash\s+|运行命令\s*·\s*|(?:\S*/)?cv-worker\s+send\s+|向 Worker 发送指令\s*·\s*).+`)
 
+// The generated usage separator is a standalone slash between two counters.
+var executionUsageSeparator = regexp.MustCompile(`(入 [0-9.]+[KMB]?) / (出 [0-9.]+[KMB]?)`)
+var protectedExecutionUsageSeparator = regexp.MustCompile(`(入 [0-9.]+[KMB]?) ／ (出 [0-9.]+[KMB]?)`)
+
 // Legacy snapshots can contain raw command bodies, including multiline instructions.
 func safeExecutionCardText(text string) string {
-	return privateExecutionPayload.ReplaceAllString(bridge.RedactCredentials(text), "${1}[REDACTED]")
+	const hiddenPayload = "${1}[REDACTED]"
+	// Match command prefixes before a path can hide the executable name.
+	text = privateExecutionPayload.ReplaceAllString(text, hiddenPayload)
+	// Mask complete paths while their quotes are still intact. A credential
+	// rule can consume the opening quote of a path in a legacy key value.
+	text = executionUsageSeparator.ReplaceAllString(text, "$1 ／ $2")
+	text = bridge.RedactExecutionPaths(text)
+	safe := bridge.RedactCredentials(text)
+	if safe != text {
+		safe = bridge.RedactExecutionPaths(privateExecutionPayload.ReplaceAllString(safe, hiddenPayload))
+	}
+	return protectedExecutionUsageSeparator.ReplaceAllString(safe, "$1 / $2")
 }
 
 func formatExecutionCardStep(step store.ExecutionStep, text string) string {

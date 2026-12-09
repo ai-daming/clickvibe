@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -108,7 +109,7 @@ var secretFragments = regexp.MustCompile(
 // cv-worker send: everything after the fixed verb stays hidden.
 var workerSendPayload = regexp.MustCompile(`(?is)(\bcv-worker\s+send\s+).*$`)
 
-const executionKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key|` + privateKeyName
+const executionKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key|(?:[a-z0-9_-]*[_-])?(?:token|secret|password)|` + privateKeyName
 
 var (
 	executionKeyAssignment = regexp.MustCompile(`(?i)\b(?:` + executionKeyName + `)` + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
@@ -242,7 +243,7 @@ func SanitizeSummary(line string, max int) string {
 // executionSummary folds a run result summary into one bounded redacted
 // line for both the worker row activity and the timeline.
 func executionSummary(summary string) string {
-	return SanitizeSummary(summary, 120)
+	return SanitizeSummary(RedactExecutionPaths(summary), 120)
 }
 
 func executionRunLine(event string, run daemonclient.RunLifecycle) string {
@@ -520,7 +521,7 @@ func executionActivity(progress daemonclient.Progress) string {
 	case "thinking":
 		// Only the explicitly public commentary / provider reasoning summary
 		// flows here; it is redacted and bounded before clipping.
-		if summary := SanitizeSummary(progress.AnalysisSummary, 160); summary != "" {
+		if summary := SanitizeSummary(RedactExecutionPaths(progress.AnalysisSummary), 160); summary != "" {
 			return executionThinkingPending + " · " + summary
 		}
 		return executionThinkingPending
@@ -530,7 +531,7 @@ func executionActivity(progress daemonclient.Progress) string {
 			verb = "修改"
 		}
 		path, ok := strings.CutPrefix(progress.Action, progress.Type+" ")
-		if ok && filepath.IsLocal(path) && !strings.ContainsAny(path, "\r\n\t") {
+		if ok && filepath.IsLocal(path) && regexpTargetlike.MatchString(path) {
 			return verb + " " + oneLine(RedactCredentials(path), 100)
 		}
 	case "bash":
@@ -628,7 +629,7 @@ func executionActivity(progress daemonclient.Progress) string {
 	case "error", "tool_error", "stderr":
 		// Brief tool and transport diagnostics may surface, redacted and
 		// bounded like every public summary.
-		return SanitizeSummary(progress.Action, 160)
+		return SanitizeSummary(RedactExecutionPaths(progress.Action), 160)
 	}
 	return ""
 }
@@ -1293,11 +1294,25 @@ func (s *Service) resolveMergedStats(ctx context.Context, source mergedStats, ca
 // and worker activities keep filling it while the Lead awaits an answer. A
 // non-nil detail feeds the actor's grouped rolling window (issue #288).
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail) error {
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil, nil, executionUsageDelta{})
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil)
 	return err
 }
 
 var errNoBoundExecutionCard = errors.New("no local execution card for progress")
+
+func executionUsageMatchesRun(card *store.IntakeCard, usage executionUsageDelta) bool {
+	for _, run := range card.ActiveRuns {
+		if run.RunID == usage.runID && conflictingRunIdentity(store.RunUsage{Role: run.Role, ActorID: run.ActorID}, usage.RunUsage) {
+			return false
+		}
+	}
+	for _, worker := range card.Workers {
+		if worker.RunID == usage.runID && conflictingRunIdentity(store.RunUsage{Role: "worker", ActorID: worker.ActorID}, usage.RunUsage) {
+			return false
+		}
+	}
+	return true
+}
 
 func boundExecutionCardScope(ref taskRef, row store.Outbox, snapshot executionSnapshot) bool {
 	card := snapshot.IntakeCard
@@ -1374,7 +1389,7 @@ func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, late
 // identity marks a transport notice, so consecutive identical notices share
 // one durable timeline group. Ordinary detail events flow into their
 // actor's grouped rolling window instead of the shared timeline.
-func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats, reply *executionReply, usage executionUsageDelta) (bool, error) {
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats, reply *executionReply, usage executionUsageDelta, run *store.ExecutionRun, pending *executionWindow) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return false, nil
 	}
@@ -1398,7 +1413,15 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			return false, err
 		}
 	}
-	if ref.localProgress != nil {
+	if pending != nil && pending.dirty && pending.baseID == latest.ID &&
+		pending.ref.taskID == ref.taskID && pending.ref.issueKey == ref.issueKey &&
+		pending.ref.bot == ref.bot && pending.ref.chatID == ref.chatID &&
+		pending.ref.threadID == ref.threadID && pending.ref.rootMessage == ref.rootMessage {
+		previous = pending.snapshot
+		cloned := cloneExecutionCard(previous.IntakeCard)
+		previous.IntakeCard = &cloned
+	}
+	if ref.localProgress {
 		// A missing card still needs live discovery. With an existing card,
 		// an unproven scope can only checkpoint the counters.
 		if first {
@@ -1467,7 +1490,8 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		card.LastExecutionEvent = old.LastExecutionEvent
 	}
 	if old != nil && sameTask {
-		card.RunUsage = old.RunUsage
+		card.RunUsage = maps.Clone(old.RunUsage)
+		card.LastUsageEvent = old.LastUsageEvent
 	}
 
 	checkpointKey := executionUsageKey(ref)
@@ -1478,18 +1502,18 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if err := s.restoreExecutionUsage(ctx, checkpointKey, ref.taskID, usageSnapshotID, &card); err != nil {
 		return false, err
 	}
-	if id, err := strconv.ParseInt(eventID, 10, 64); err == nil {
-		if id <= card.LastExecutionEvent {
-			return false, nil
-		}
-		card.LastExecutionEvent = id
-	}
-
-	if ref.localProgress != nil {
-		*ref.localProgress = ref.state
+	eventNumber, _ := strconv.ParseInt(eventID, 10, 64)
+	if eventNumber > 0 && eventNumber <= card.LastExecutionEvent {
+		return false, nil
 	}
 
 	knownRun := card.RunUsage[usage.runID]
+	identityMatches := !conflictingRunIdentity(knownRun, usage.RunUsage) &&
+		(old == nil || otherTask || executionUsageMatchesRun(old, usage))
+	// Bare transport notices use their own scoped grouping identity. They
+	// carry no usage evidence and cannot establish a run in the ledger.
+	bareNotice := transport && !hasUsageEvidence(usage.RunUsage)
+	visual = visual && (identityMatches || bareNotice)
 	var priorWorkers []store.ExecutionWorker
 	if old != nil && !otherTask {
 		priorWorkers = old.Workers
@@ -1507,48 +1531,62 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			}
 		}
 		match := matchExecutionWorker(priorWorkers, *worker)
-		actorConflict := knownRun.Role == "worker" && conflictingRunIdentity(knownRun, usage.RunUsage)
 		staleActivity := !transport && match.index != -1 && match.sameRun.RunID == worker.RunID &&
 			!worker.UpdatedAt.IsZero() && worker.UpdatedAt.Before(match.sameRun.UpdatedAt) &&
 			(!usage.Finished || workerTurnTerminal(match.sameRun.Status))
-		visual = !actorConflict && !staleActivity && !match.superseded &&
-			!(transport && match.hasTerminalOutcome(worker.RunID))
+		enrichesTerminal := match.index != -1 && (match.duplicate != -1 ||
+			(worker.ActorID != "" && priorWorkers[match.index].ActorID == ""))
+		visual = !staleActivity && !match.superseded &&
+			!(match.hasTerminalOutcome(worker.RunID) && (transport || (!usage.Finished && !enrichesTerminal)))
 		if visual && match.index == -1 {
 			visual = !(knownRun.Role == "worker" && knownRun.Finished) && !hasNewerExecutionWorkerRun(card, *worker)
 		}
 	}
-	usageChanged := upsertExecutionUsage(&card, usage)
-	canPatchUsage := old != nil && !otherTask &&
-		((active && !old.Finished && old.Phase != stateQueued) ||
-			(waiting && old.WaitingForInput && usage.Role == "worker"))
+	usageChanged := false
+	if identityMatches && !bareNotice && (eventNumber == 0 || eventNumber > card.LastUsageEvent) {
+		usageChanged = upsertExecutionUsage(&card, usage)
+		usageChanged = usageChanged || knownRun.Finished != card.RunUsage[usage.runID].Finished
+		if usageChanged {
+			card.LastUsageEvent = max(card.LastUsageEvent, eventNumber)
+		}
+	}
 	saveUsageOnly := func() (bool, error) {
 		if !usageChanged {
 			return false, nil
 		}
 		return false, s.checkpointExecutionUsage(ctx, checkpointKey, ref, eventID, card)
 	}
-	if reply == nil && final == "" && !resumeCheck && !visual {
-		if usageChanged && ref.localProgress == nil {
+	refreshUsageOnly := func() (bool, error) {
+		if !usageChanged {
+			return false, nil
+		}
+		if usage.Finished && !hasUsageEvidence(card.RunUsage[usage.runID]) {
+			return saveUsageOnly()
+		}
+		canPatch := previous.IntakeCard != nil && !otherTask &&
+			((active && !old.Finished && old.Phase != stateQueued && (old.Phase == ref.state || old.Phase == "")) ||
+				(waiting && old.WaitingForInput && usage.Role == "worker"))
+		if !canPatch && !ref.localProgress {
 			proven, err := s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
 			if err != nil {
 				return false, err
 			}
-			if proven {
-				previous.IntakeCard.RunUsage = card.RunUsage
-				previous.IntakeCard.LastExecutionEvent = card.LastExecutionEvent
-				previous.ExecutionCardPatchMessageID = ""
-				_, err := s.enqueueExecutionSnapshot(ctx, ref, previous.IntakeCard.Anchor+"/update/"+eventID, previous)
-				return false, err
-			}
+			canPatch = proven
 		}
-		if !canPatchUsage {
+		if !canPatch {
 			return saveUsageOnly()
 		}
-		if !usageChanged {
-			return false, nil
-		}
-		line, worker, detail = "", nil, nil
-		transport = false
+		old.RunUsage, old.LastUsageEvent = card.RunUsage, card.LastUsageEvent
+		old.Heartbeat = !old.Finished && (active || executionActive(old.Phase))
+		previous.ExecutionTaskID, previous.ExecutionCardPatchMessageID = ref.taskID, ""
+		_, err := s.enqueueExecutionSnapshot(ctx, ref, old.Anchor+"/update/"+eventID, previous)
+		return false, err
+	}
+	if reply == nil && final == "" && !resumeCheck && !visual {
+		return refreshUsageOnly()
+	}
+	if visual {
+		card.LastExecutionEvent = max(card.LastExecutionEvent, eventNumber)
 	}
 
 	key := firstAnchor
@@ -1562,6 +1600,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			}
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
+			if !otherTask {
+				card.RetiredRunID = old.RetiredRunID
+			}
 			if !otherTask && final != "" && old.Finished && final == previous.Text && previous.BranchHighlight == ref.branchHighlight {
 				return false, nil
 			}
@@ -1581,6 +1622,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 					}
 				}
 				card.Groups = runningExecutionGroups(old.Groups, card.Workers)
+				if !otherTask {
+					card.ActiveRuns = old.ActiveRuns
+				}
 				if reply == nil && old.Phase == stateQueued && sameTask && snapshot.ReplyRevision > 0 && len(old.ExecutionSteps) > 0 {
 					// A queued card has no worker updates, so its last step
 					// is the accepted reply. Keep its original timestamp.
@@ -1597,6 +1641,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			case reply != nil || final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps, card.Groups = old.Workers, old.OmittedSteps, old.Groups
 				card.Timeline, card.ExecutionSteps = old.Timeline, old.ExecutionSteps
+				if previous.ExecutionTaskID == "" || previous.ExecutionTaskID == ref.taskID {
+					card.ActiveRuns = old.ActiveRuns
+				}
 			}
 		}
 	}
@@ -1609,24 +1656,61 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: text, At: at})
 		trimExecutionHistory(&card)
 	}
+	if visual && run != nil && !foldExecutionRun(&card, *run, false) {
+		if worker == nil {
+			return refreshUsageOnly()
+		}
+		match := matchExecutionWorker(card.Workers, *worker)
+		if match.index == -1 || match.superseded || (match.duplicate == -1 &&
+			(worker.ActorID == "" || card.Workers[match.index].ActorID != "")) {
+			return refreshUsageOnly()
+		}
+	}
+	if !applyExecutionLine(&card, line, at, worker, detail, notice) && (run == nil || worker != nil) {
+		return refreshUsageOnly()
+	}
+	if worker != nil && !transport {
+		syncExecutionWorkerRun(&card, worker.RunID)
+	}
+	if waiting && final == "" {
+		final = executionWaitingText
+	}
+	if stats != nil {
+		if _, err := s.Store.OutboxItem(ctx, key); err == nil {
+			return false, nil
+		} else if !isNotFound(err) {
+			return false, err
+		}
+		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats, &card)
+	}
+	if snapshot.BranchHighlight != "" {
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: snapshot.BranchHighlight})
+	}
+	card.Heartbeat = visual && active && ref.localProgress && !transport
+	snapshot.Text, snapshot.ReplyTo, snapshot.IntakeCard = final, ref.rootMessage, &card
+	enqueued, err := s.enqueueExecutionSnapshot(ctx, ref, key, snapshot)
+	if enqueued && fallbackReason != "" {
+		s.logger().Warn("execution reply summary unavailable; using fallback",
+			"issue_key", ref.issueKey, "reason", fallbackReason)
+	}
+	return enqueued && (visual || reply != nil || resumeCheck || final != ""), err
+}
+
+func applyExecutionLine(card *store.IntakeCard, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice) bool {
+	transport := notice != (store.ExecutionNotice{})
 	var resolvedTitle string
 	if worker != nil && !transport {
-		resolved, ok := updateExecutionWorker(&card, *worker)
+		resolved, ok := updateExecutionWorker(card, *worker)
 		if !ok {
-			if !canPatchUsage {
-				return saveUsageOnly()
-			}
-			if !usageChanged {
-				return false, nil
-			}
-			line = ""
-		} else if resolved == "" {
+			return false
+		}
+		if resolved == "" {
 			line = ""
 			if detail != nil {
 				if index := matchExecutionWorker(card.Workers, *worker).index; index != -1 {
 					identity := *detail
 					identity.text = ""
-					appendExecutionDetail(&card, identity, at, card.Workers[index].Title)
+					appendExecutionDetail(card, identity, at, card.Workers[index].Title)
 				}
 			}
 		} else {
@@ -1649,9 +1733,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			if resolvedTitle != "" {
 				title = resolvedTitle
 			}
-			appendExecutionDetail(&card, *detail, at, title)
+			appendExecutionDetail(card, *detail, at, title)
 		} else {
-			appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at, Notice: notice})
+			appendExecutionStep(card, store.ExecutionStep{Text: line, At: at, Notice: notice})
 		}
 	} else if line != "" && detail != nil {
 		// Issue #288: ordinary detail events roll into their actor's own
@@ -1663,34 +1747,13 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		if resolvedTitle != "" {
 			title = resolvedTitle
 		}
-		if !appendExecutionDetail(&card, *detail, at, title) && worker == nil && !usageChanged {
-			return false, nil
+		if !appendExecutionDetail(card, *detail, at, title) && worker == nil {
+			return false
 		}
 	} else if line != "" {
-		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at})
+		appendExecutionStep(card, store.ExecutionStep{Text: line, At: at})
 	}
-	if waiting && final == "" {
-		final = executionWaitingText
-	}
-	if stats != nil {
-		// A merged update can already exist behind a newer snapshot.
-		if _, err := s.Store.OutboxItem(ctx, key); err == nil {
-			return false, nil
-		} else if !isNotFound(err) {
-			return false, err
-		}
-		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats, &card)
-	}
-	if snapshot.BranchHighlight != "" {
-		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: snapshot.BranchHighlight})
-	}
-	snapshot.Text, snapshot.ReplyTo, snapshot.IntakeCard = final, ref.rootMessage, &card
-	enqueued, err := s.enqueueExecutionSnapshot(ctx, ref, key, snapshot)
-	if enqueued && fallbackReason != "" {
-		s.logger().Warn("execution reply summary unavailable; using fallback",
-			"issue_key", ref.issueKey, "reason", fallbackReason)
-	}
-	return enqueued && visual, err
+	return true
 }
 
 func (s *Service) enqueueExecutionSnapshot(ctx context.Context, ref taskRef, key string, snapshot executionSnapshot) (bool, error) {
@@ -1706,6 +1769,7 @@ func (s *Service) enqueueExecutionSnapshot(ctx context.Context, ref taskRef, key
 
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task, reply *executionReply) error {
 	var final string
+	prior := st.taskIndex[task.ID]
 	switch task.State {
 	case stateNeedsInput:
 		final = executionWaitingText
@@ -1717,9 +1781,13 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 		final = "已合并交付"
 	case stateCancelled:
 		final = "任务已取消"
+	case stateQueued, stateWaitingDeps:
+		if executionActive(prior.state) || executionActive(binding.LastNotifiedState) {
+			final = "等待调度"
+		}
 	}
 	ref := s.executionTaskRef(route, binding, &task)
-	targetChanged := ref.branchHighlight != st.taskIndex[task.ID].branchHighlight
+	targetChanged := ref.branchHighlight != prior.branchHighlight
 	// Refresh on phase or target changes. The persisted snapshot suppresses
 	// a same-phase replay after a cold start.
 	if reply != nil || final != "" || (executionActive(task.State) && (task.State != binding.LastNotifiedState || targetChanged)) {
@@ -1731,12 +1799,179 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 		if task.State == stateMerged && st.client != nil {
 			stats = &mergedStats{task: task, client: st.client}
 		}
-		if _, err := s.enqueueExecutionLine(ctx, ref, eventID, "", final, task.UpdatedAt, nil, nil, store.ExecutionNotice{}, stats, reply, executionUsageDelta{}); errors.Is(err, errStaleExecutionReply) {
+		enqueued, err := s.enqueueExecutionLine(ctx, ref, eventID, "", final, task.UpdatedAt, nil, nil,
+			store.ExecutionNotice{}, stats, reply, executionUsageDelta{}, nil, st.execution[task.ID])
+		if errors.Is(err, errStaleExecutionReply) {
 			return nil
 		} else if err != nil {
 			return err
 		}
+		if enqueued {
+			delete(st.execution, task.ID)
+			delete(st.progress, ref.issueKey)
+		}
 	}
 	s.indexTask(st, route, binding, &task)
 	return s.notifyTaskEvent(ctx, route, binding, task, st.client)
+}
+
+// foldExecutionRun uses event time for liveness and the actor's run/turn
+// as the boundary for carrying start, action and outcome forward.
+func foldExecutionRun(card *store.IntakeCard, update store.ExecutionRun, progress bool) bool {
+	index := slices.IndexFunc(card.ActiveRuns, func(run store.ExecutionRun) bool {
+		return run.Role == update.Role && update.ActorID != "" && run.ActorID == update.ActorID
+	})
+	if index == -1 {
+		index = slices.IndexFunc(card.ActiveRuns, func(run store.ExecutionRun) bool {
+			return run.Role == update.Role && run.RunID == update.RunID
+		})
+	}
+	if index == -1 {
+		update.ElapsedMS = observedRuntime(update)
+		card.ActiveRuns = append(card.ActiveRuns, update)
+		trimExecutionRuns(card)
+		return true
+	}
+
+	previous := card.ActiveRuns[index]
+	if update.RunID < previous.RunID || previous.Turn > 0 && update.Turn > 0 && update.Turn < previous.Turn ||
+		previous.ActorID != "" && update.ActorID != "" && previous.ActorID != update.ActorID {
+		return false
+	}
+	if update.RunID > previous.RunID {
+		if progress {
+			return false // a new run needs a lifecycle start or explicit recovery
+		}
+		card.RetiredRunID = max(card.RetiredRunID, previous.RunID)
+		update.ElapsedMS = observedRuntime(update)
+		card.ActiveRuns[index] = update
+		return true
+	}
+	if progress && (previous.Finished || previous.Turn > 0 && update.Turn > previous.Turn || !update.LastObservedAt.IsZero() &&
+		(!update.LastObservedAt.After(previous.LastObservedAt) || update.LastObservedAt.Before(previous.StartedAt))) {
+		return false
+	}
+	if !progress && previous.Finished {
+		return false
+	}
+	applied := previous
+	if applied.ActorID == "" {
+		applied.ActorID = update.ActorID
+	}
+	applied.Turn = max(applied.Turn, update.Turn)
+	if applied.StartedAt.IsZero() {
+		applied.StartedAt = update.StartedAt
+	}
+	if update.LastObservedAt.After(applied.LastObservedAt) {
+		applied.LastObservedAt = update.LastObservedAt
+	}
+	if update.Title != "" {
+		applied.Title = update.Title
+	}
+	if update.Activity != "" {
+		applied.Activity = update.Activity
+	}
+	applied.ElapsedMS = max(applied.ElapsedMS, update.ElapsedMS)
+	if !update.LastObservedAt.IsZero() {
+		applied.ElapsedMS = observedRuntime(applied)
+	}
+	applied.Finished = update.Finished
+	if applied == previous {
+		return false
+	}
+	card.ActiveRuns[index] = applied
+	return true
+}
+
+func observedRuntime(run store.ExecutionRun) int64 {
+	if !run.StartedAt.IsZero() && !run.LastObservedAt.Before(run.StartedAt) {
+		return run.LastObservedAt.Sub(run.StartedAt).Milliseconds()
+	}
+	return max(0, run.ElapsedMS)
+}
+
+// The legacy row reconciles an actor with its run-only duplicate, including
+// a terminal outcome that arrived without actor identity.
+func syncExecutionWorkerRun(card *store.IntakeCard, runID int64) {
+	index := slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool { return worker.RunID == runID })
+	if index == -1 {
+		return
+	}
+	worker := card.Workers[index]
+	latest := -1
+	for i, run := range card.ActiveRuns {
+		if run.Role == "worker" && run.RunID == runID && (latest == -1 || run.Finished) {
+			latest = i
+		}
+	}
+	if latest == -1 {
+		return
+	}
+	run := card.ActiveRuns[latest]
+	run.ActorID, run.Turn, run.Title = worker.ActorID, worker.Turn, worker.Title
+	run.Finished = workerTurnTerminal(worker.Status)
+	if run.Finished {
+		run.LastObservedAt = worker.UpdatedAt
+	}
+	card.ActiveRuns = slices.DeleteFunc(card.ActiveRuns, func(old store.ExecutionRun) bool {
+		sameActor := old.Role == "worker" && worker.ActorID != "" && old.ActorID == worker.ActorID
+		if sameActor && old.RunID != runID {
+			card.RetiredRunID = max(card.RetiredRunID, old.RunID)
+		}
+		return old.Role == "worker" && old.RunID == runID || sameActor
+	})
+	card.ActiveRuns = append(card.ActiveRuns, run)
+}
+
+// trimExecutionRuns caps the active-run ledger at store.ExecutionRunLimit,
+// evicting finished runs first — the oldest stored observation first — and
+// otherwise the oldest entry, so still-running work always survives.
+func trimExecutionRuns(card *store.IntakeCard) {
+	for len(card.ActiveRuns) > store.ExecutionRunLimit {
+		oldest := -1
+		for i := range card.ActiveRuns {
+			if oldest == -1 {
+				oldest = i
+				continue
+			}
+			if card.ActiveRuns[i].Finished != card.ActiveRuns[oldest].Finished {
+				if card.ActiveRuns[i].Finished {
+					oldest = i // finished entries roll off before running ones
+				}
+				continue
+			}
+			if card.ActiveRuns[i].LastObservedAt.Before(card.ActiveRuns[oldest].LastObservedAt) {
+				oldest = i
+			}
+		}
+		card.RetiredRunID = max(card.RetiredRunID, card.ActiveRuns[oldest].RunID)
+		card.ActiveRuns = slices.Delete(card.ActiveRuns, oldest, oldest+1)
+	}
+}
+
+// cloneExecutionCard deep-copies a persisted card projection so a pending
+// burst update can fold into an isolated copy: slice fields must never
+// alias the stored snapshot while the copy is mutated before commit.
+func cloneExecutionCard(card *store.IntakeCard) store.IntakeCard {
+	cloned := *card
+	cloned.RunUsage = maps.Clone(card.RunUsage)
+	if card.Timeline != nil {
+		cloned.Timeline = slices.Clone(card.Timeline)
+	}
+	if card.Workers != nil {
+		cloned.Workers = slices.Clone(card.Workers)
+	}
+	if card.ExecutionSteps != nil {
+		cloned.ExecutionSteps = slices.Clone(card.ExecutionSteps)
+	}
+	if card.ActiveRuns != nil {
+		cloned.ActiveRuns = slices.Clone(card.ActiveRuns)
+	}
+	if card.Groups != nil {
+		cloned.Groups = slices.Clone(card.Groups)
+		for i := range cloned.Groups {
+			cloned.Groups[i].Events = slices.Clone(cloned.Groups[i].Events)
+		}
+	}
+	return cloned
 }
