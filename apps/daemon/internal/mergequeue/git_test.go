@@ -665,6 +665,8 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	const tunnel = "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 407"
 	const curlConnectTimeout = "curl: (28) Connection timed out after 500 milliseconds"
 	const curlViaRefusal = "curl: (7) Failed to connect to dependency.invalid port 443 via PROXY.INVALID after 0 ms: Could not connect to server"
+	const gitViaRefusal = "fatal: unable to access 'https://dependency.invalid/': " +
+		"Failed to connect to dependency.invalid port 443 via PROXY.INVALID after 0 ms: Could not connect to server"
 	const progress = "ordinary check progress\n"
 	noisy := strings.Repeat(progress, checkOutputLimit/len(progress)+1)
 	httpProxy := config.Proxy{URL: "http://fixture-user:fixture-password@proxy.invalid:3128"}
@@ -694,6 +696,12 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "dependency.invalid port 443 via PROXY.INVALID"},
 		{name: "curl via IPv6 proxy host", output: strings.Replace(curlViaRefusal, "PROXY.INVALID", "[::1]", 1),
 			proxyURL: "http://[::1]:3128", want: errCheckProxy, wantDetail: "via [::1]"},
+		{name: "Git via refusal wraps the same curl detail", output: gitViaRefusal, want: errCheckProxy,
+			wantDetail: "dependency.invalid port 443 via PROXY.INVALID"},
+		{name: "Git via IPv6 proxy host", output: strings.Replace(gitViaRefusal, "PROXY.INVALID", "[::1]", 1),
+			proxyURL: "http://[::1]:3128", want: errCheckProxy, wantDetail: "via [::1]"},
+		{name: "Git via refusal at EOF", output: gitViaRefusal, unterminated: true, want: errCheckProxy,
+			wantDetail: "dependency.invalid port 443 via PROXY.INVALID"},
 		{name: "proxy connection timeout", output: "fatal: unable to access 'https://dependency.invalid/': Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached", want: errCheckProxy,
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 100 ms: Timeout was reached"},
 		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy,
@@ -730,6 +738,17 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		{name: "curl via refusal with unrelated code", output: strings.Replace(curlViaRefusal, "(7)", "(56)", 1), want: ErrCheckFailed},
 		{name: "embedded curl via refusal", output: "check output: " + curlViaRefusal, want: ErrCheckFailed},
 		{name: "curl via refusal with suffix", output: curlViaRefusal + " during a test", want: ErrCheckFailed},
+		{name: "Git nonmatching via host with origin at proxy endpoint",
+			output: "fatal: unable to access 'https://dependency.invalid/': Failed to connect to proxy.invalid port 3128 via other.invalid after 0 ms: Could not connect to server", want: ErrCheckFailed},
+		{name: "Git direct origin refusal", output: strings.Replace(gitViaRefusal, " via PROXY.INVALID", "", 1), want: ErrCheckFailed},
+		{name: "Git via hostname suffix", output: strings.Replace(gitViaRefusal, "PROXY.INVALID", "proxy.invalid.example", 1), want: ErrCheckFailed},
+		{name: "Git via hostname with unexpected brackets", output: strings.Replace(gitViaRefusal, "PROXY.INVALID", "[proxy.invalid]", 1), want: ErrCheckFailed},
+		{name: "Git via route without configured proxy", output: gitViaRefusal, disabled: true, want: ErrCheckFailed},
+		{name: "Git via refusal with suffix", output: gitViaRefusal + " during a test", want: ErrCheckFailed},
+		{name: "embedded Git via refusal", output: "check output: " + gitViaRefusal, want: ErrCheckFailed},
+		{name: "Git via refusal without the quoted fatal framing",
+			output: "fatal: unable to access https://dependency.invalid/: Failed to connect to dependency.invalid port 443 via PROXY.INVALID after 0 ms: Could not connect to server", want: ErrCheckFailed},
+		{name: "Git via refusal fragments across records", output: "fatal: unable to access 'https://dependency.invalid/': Failed to connect\nto dependency.invalid port 443 via PROXY.INVALID after 0 ms: Could not connect to server\n", want: ErrCheckFailed},
 		{name: "different host", output: "curl: (7) Failed to connect to dependency.invalid port 3128 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "different port", output: "curl: (7) Failed to connect to proxy.invalid port 8080 after 0 ms: Could not connect to server", want: ErrCheckFailed},
 		{name: "TLS reset naming the proxy", output: "curl: (35) OpenSSL SSL_connect: Connection reset in connection to proxy.invalid port 3128", want: ErrCheckFailed},

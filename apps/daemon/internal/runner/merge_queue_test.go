@@ -627,6 +627,11 @@ func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
 		const cause = "Failed to connect to dependency.invalid port 443 via 127.0.0.1 after 0 ms: Could not connect to server"
 		testQueueCheckProxyPauseAndResume(t, "curl: (7) "+cause, cause, "7")
 	})
+	t.Run("git via connection refused", func(t *testing.T) {
+		const cause = "Failed to connect to dependency.invalid port 443 via 127.0.0.1 after 0 ms: Could not connect to server"
+		testQueueCheckProxyPauseAndResume(t,
+			"fatal: unable to access 'https://dependency.invalid/repo.git/': "+cause, cause, "128")
+	})
 }
 
 func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status string) {

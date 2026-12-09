@@ -161,8 +161,12 @@ var (
 	checkCurlError          = regexp.MustCompile(`^curl: \([0-9]+\) `)
 	checkCurlConnectTimeout = regexp.MustCompile(`^Connection timed out after [0-9]+ milliseconds$`)
 	checkConnectError       = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
-	checkCurlViaRefusal     = regexp.MustCompile(`^curl: \(7\) Failed to connect to \S+ port [0-9]+ via (\S+) after [0-9]+ ms: Could not connect to server$`)
-	checkSOCKSReject        = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
+	// The via route identifies the proxy host. checkCurlViaRefusal is the
+	// same refusal with the curl tool prefix; the prefix pins curl exit 7
+	// (CURLE_COULDNT_CONNECT) so no other curl code can impersonate it.
+	checkViaRefusal     = regexp.MustCompile(`^Failed to connect to \S+ port [0-9]+ via (\S+) after [0-9]+ ms: Could not connect to server$`)
+	checkCurlViaRefusal = regexp.MustCompile(`^curl: \(7\) ` + strings.TrimPrefix(checkViaRefusal.String(), "^"))
+	checkSOCKSReject    = regexp.MustCompile(`^User was rejected by the SOCKS5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`)
 )
 
 func (g Git) validateChange(ctx context.Context, change GitChange, index int) error {
@@ -641,8 +645,10 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 	socks := proxy.Scheme == "socks5" || proxy.Scheme == "socks5h"
 	return func(line string) string {
 		var detail string
+		gitFramed := false
 		if rest, ok := strings.CutPrefix(line, "fatal: unable to access '"); ok {
 			_, detail, _ = strings.Cut(rest, "': ")
+			gitFramed = true
 		} else if prefix := checkCurlError.FindString(line); prefix != "" {
 			detail = strings.TrimPrefix(line, prefix)
 			// Curl's bare connection timeout can also come from a direct
@@ -664,12 +670,22 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 			strings.EqualFold(strings.Trim(match[1], "[]"), host) && match[2] == port {
 			return detail
 		}
-		// Curl's via route identifies the proxy host. The printed port belongs
+		// The via route identifies the proxy host. The printed port belongs
 		// to the destination, so this diagnostic cannot distinguish proxies
-		// that use different ports on the same host.
-		if route := checkCurlViaRefusal.FindStringSubmatch(line); route != nil &&
-			(strings.EqualFold(route[1], host) ||
-				strings.Contains(host, ":") && strings.EqualFold(route[1], "["+host+"]")) {
+		// that use different ports on the same host. Git 2.53 (libcurl 8.18)
+		// reports the identical refusal wrapped in a fatal diagnostic with
+		// exit 128 and no curl prefix, so the same detail matches there,
+		// while a curl-framed line still requires exit code 7.
+		via := ""
+		if route := checkCurlViaRefusal.FindStringSubmatch(line); route != nil {
+			via = route[1]
+		} else if gitFramed {
+			if route := checkViaRefusal.FindStringSubmatch(detail); route != nil {
+				via = route[1]
+			}
+		}
+		if via != "" && (strings.EqualFold(via, host) ||
+			strings.Contains(host, ":") && strings.EqualFold(via, "["+host+"]")) {
 			return detail
 		}
 		if socks && checkSOCKSReject.MatchString(detail) {
