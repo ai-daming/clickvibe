@@ -202,6 +202,8 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "review_stale", "Refresh task details and verify the live PR, target base and Issue before resubmitting.")
 	case errors.Is(err, store.ErrReviewPayload):
 		writeError(w, http.StatusBadRequest, "invalid_review", "Provide the current attention ID, revision, candidate binding and a supported verdict.")
+	case errors.Is(err, store.ErrReviewChecksNotGreen):
+		writeError(w, http.StatusConflict, "review_checks_not_green", "Wait for the required hosted CI checks on this candidate to pass before submitting approval. You can submit change requests while checks are still running.")
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):

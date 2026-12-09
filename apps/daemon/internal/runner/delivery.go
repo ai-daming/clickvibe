@@ -213,6 +213,7 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 }
 
 func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	started := time.Now()
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
@@ -224,7 +225,7 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
 	ctx = context.WithValue(ctx, settledPRDeliveryKey{}, true)
-	return e.updateDelivery(ctx, task, func(t *store.Task) {
+	err := e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
 		t.ApprovedSHA, t.ReconcileReason = "", ""
 		if t.ReviewedSHA != head || t.ReviewedIssueDigest == "" {
@@ -232,6 +233,13 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 		}
 		t.State = store.Reviewing
 	})
+	if err == nil && task.State == store.Reviewing {
+		// Successful candidate binding/freeze (#378): one bounded timing
+		// milestone at the exact head argument and frozen base.
+		logPhaseTiming(task, "candidate_frozen", started,
+			"candidate", head, "base", task.ReviewedBaseSHA)
+	}
+	return err
 }
 
 func matchesTaskPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) bool {
@@ -1011,6 +1019,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 // before any durable reviewed merge completion, and the terminal write itself
 // goes through the common commitMergedTask transaction.
 func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	started := time.Now()
 	if task.State != store.Merging {
 		return fmt.Errorf("%w: reviewed merge-delivery finalization requires the merging phase", store.ErrConflict)
 	}
@@ -1037,6 +1046,10 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 		// only resume the proof (or cancel): no re-merge, no Issue I/O.
 		return fmt.Errorf("merge proof: %w", err)
 	}
+	// Hosted merge commit proven (#378): one bounded timing milestone with
+	// the exact merge-commit identity the proof just validated.
+	logPhaseTiming(task, "hosted_merge_commit_proven", started,
+		"merge_commit", pr.MergeCommitOID)
 	// Staleness gate before the first Issue GET: the persisted row must still
 	// describe the exact operation this engine just proved, or another
 	// admission owns the task and this instance must not touch the issue.

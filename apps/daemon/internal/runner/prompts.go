@@ -217,7 +217,27 @@ const legacyReviewerChecks = `The daemon starts this review only after the requi
 this exact candidate passed, so treat the frozen base and head SHAs and the attached CI
 snapshot as the CI record.`
 
+// pendingReviewerChecks replaces the legacy green-CI premise only when the
+// required checks are genuinely pending at reviewer startup (#380). It keeps
+// the verdict unblocked and honest: hosted checks are neither duplicated nor
+// replaced, an APPROVE stays provisional until the daemon independently
+// observes the same candidate's required checks green, and every independent
+// verification the Issue mandates stays required exactly as written.
+const pendingReviewerChecks = `The required GitHub checks for this exact candidate are still pending:
+the daemon started this review while the hosted CI runs. Do not wait for, trigger,
+or rerun hosted checks. The daemon independently observes the same candidate's
+required checks green before it finalizes any approval, so an APPROVE code verdict
+stays provisional until then. This pending CI proves no coverage, local runs never
+satisfy required CI gates, and every independent verification the Issue mandates
+stays required exactly as written. Pending checks alone do not justify duplicating
+their hosted jobs locally.`
+
 func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+	if !pr.ChecksGreen && pr.ChecksPending {
+		// #380: only a genuinely pending hosted-CI snapshot replaces the
+		// legacy green premise; the queue premise stays queue-specific.
+		return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, pendingReviewerChecks)
+	}
 	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, legacyReviewerChecks)
 }
 
