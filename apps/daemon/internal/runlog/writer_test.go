@@ -731,3 +731,195 @@ func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexStreamDeltasWrittenPersistedAndReplayed(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "lead"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	run := w.Run
+	base := time.Now().UTC()
+	rawLines := func() int {
+		page, err := Read(root, run, 0, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(page.Entries)
+	}
+	published := func() int {
+		events, _, _, err := db.Events(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, event := range events {
+			if event.Type == "run.progress" && event.RunID != nil && *event.RunID == run.ID {
+				count++
+			}
+		}
+		return count
+	}
+
+	// Normal semantic activity right before the first delta must not
+	// suppress it: stream deltas carry their own cadence.
+	if err := w.Trace(ctx, Entry{TS: base, Type: "stdout"}); err != nil {
+		t.Fatalf("semantic trace: %v", err)
+	}
+	if err := w.Trace(ctx, Entry{TS: base.Add(10 * time.Millisecond), Type: "message", Action: "item/agentMessage/delta"}); err != nil {
+		t.Fatalf("first delta: %v", err)
+	}
+	if got := rawLines(); got != 2 {
+		t.Fatalf("raw lines = %d, want 2 (semantic + first delta)", got)
+	}
+	if got := published(); got != 2 {
+		t.Fatalf("published events = %d, want 2", got)
+	}
+
+	// Every Codex delta action is written raw and persisted exactly like
+	// the throttled legacy set. Frame sequences are monotonically increasing.
+	for i, action := range []string{
+		"item/agentMessage/delta",
+		"item/reasoning/summaryTextDelta",
+		"item/commandExecution/outputDelta",
+		"item/fileChange/outputDelta",
+	} {
+		entry := Entry{TS: base.Add(time.Duration(300*(i+1)) * time.Millisecond), Type: "message", Action: action, SourceSeq: uint64(i + 1)}
+		if err := w.Trace(ctx, entry); err != nil {
+			t.Fatalf("trace %s: %v", action, err)
+		}
+	}
+	if got := rawLines(); got != 6 {
+		t.Fatalf("raw lines = %d, want 6", got)
+	}
+	if got := published(); got != 6 {
+		t.Fatalf("published events = %d, want 6", got)
+	}
+
+	// Same-cadence repeats within 250ms of the last stream boundary (1200ms)
+	// are throttled for progress but the raw write always happens.
+	if err := w.Trace(ctx, Entry{TS: base.Add(1230 * time.Millisecond), Type: "message", Action: "item/agentMessage/delta"}); err != nil {
+		t.Fatalf("throttled delta: %v", err)
+	}
+	if got := rawLines(); got != 7 {
+		t.Fatalf("raw lines after throttled delta = %d, want 7", got)
+	}
+	if got := published(); got != 6 {
+		t.Fatalf("throttled delta must not publish, events = %d", got)
+	}
+
+	// Usage growth over the cached cumulative maxima lifts suppression.
+	if err := w.Trace(ctx, Entry{TS: base.Add(1300 * time.Millisecond), Type: "message", Action: "item/agentMessage/delta", TokensOut: 5}); err != nil {
+		t.Fatalf("usage delta: %v", err)
+	}
+	if got := published(); got != 7 {
+		t.Fatalf("usage-growing delta must publish, events = %d", got)
+	}
+
+	// Replay of an already recorded frame never rewrites the raw line; the
+	// store cursor is already past it, so no duplicate progress is published.
+	if err := w.Trace(ctx, Entry{TS: base.Add(1310 * time.Millisecond), Type: "message", Action: "item/agentMessage/delta", SourceSeq: 1}); err != nil {
+		t.Fatalf("replayed frame: %v", err)
+	}
+	if got := rawLines(); got != 8 {
+		t.Fatalf("replay must not append raw lines, got %d", got)
+	}
+	if got := published(); got != 7 {
+		t.Fatalf("replay must not republish a checkpoint the cursor already has, events = %d", got)
+	}
+
+	// Cancellation between the raw append and the SQLite write: the next new
+	// framed event lands in the raw log but the progress row stays unchanged.
+	const canceledSeq = 9
+	canceled := Entry{TS: base.Add(1320 * time.Millisecond), Type: "message", Action: "item/commandExecution/outputDelta", SourceSeq: canceledSeq}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := w.Trace(cctx, canceled); err != nil {
+		t.Fatalf("canceled trace must succeed after raw append: %v", err)
+	}
+	if got := rawLines(); got != 9 {
+		t.Fatalf("canceled frame must append raw line, got %d", got)
+	}
+	before := published()
+	if before != 7 {
+		t.Fatalf("canceled frame must not publish, events = %d", before)
+	}
+
+	// Replaying that exact frame with an active context publishes once; a
+	// second replay publishes again not (the store cursor is already past it)
+	// and the raw log stays untouched both times.
+	if err := w.Trace(ctx, canceled); err != nil {
+		t.Fatalf("first replay: %v", err)
+	}
+	if got := rawLines(); got != 9 {
+		t.Fatalf("first replay must not append raw lines, got %d", got)
+	}
+	if got := published(); got != before+1 {
+		t.Fatalf("first replay must publish once, events = %d", got)
+	}
+	if err := w.Trace(ctx, canceled); err != nil {
+		t.Fatalf("second replay: %v", err)
+	}
+	if got := rawLines(); got != 9 {
+		t.Fatalf("second replay must not append raw lines, got %d", got)
+	}
+	if got := published(); got != before+1 {
+		t.Fatalf("second replay must not publish again, events = %d", got)
+	}
+
+	fin := run
+	fin.Status = "done"
+	if err := w.Finish(ctx, fin); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+}
+
+func TestTraceObserverTimesRawAndProgressWrites(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "lead"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	baseCtx := ctx
+	var timings []TraceTiming
+	ctx = WithTraceObserver(ctx, func(timing TraceTiming) {
+		// The observer must run after the writer's lock is released.
+		if w.mu.TryLock() {
+			w.mu.Unlock()
+		} else {
+			t.Error("observer invoked while writer mutex is held")
+		}
+		timings = append(timings, timing)
+	})
+	base := time.Now().UTC()
+	if err := w.Trace(ctx, Entry{TS: base, Type: "stdout"}); err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	if len(timings) != 1 {
+		t.Fatalf("observer calls = %d, want 1", len(timings))
+	}
+	timing := timings[0]
+	if !timing.RawWriteAttempted || !timing.ProgressWriteAttempted {
+		t.Fatalf("attempted flags = %+v, want both true", timing)
+	}
+	if timing.RawWrite < 0 || timing.ProgressWrite < 0 {
+		t.Fatalf("negative durations: %+v", timing)
+	}
+	// Without an observer nothing is measured or emitted.
+	timings = nil
+	ctx = baseCtx
+	if err := w.Trace(ctx, Entry{TS: base.Add(time.Millisecond), Type: "stdout"}); err != nil {
+		t.Fatalf("second trace: %v", err)
+	}
+	if len(timings) != 0 {
+		t.Fatalf("observer must be absent without WithTraceObserver, got %d", len(timings))
+	}
+}

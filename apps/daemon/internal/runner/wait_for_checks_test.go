@@ -207,3 +207,65 @@ func TestWaitForChecksConvergesCandidateHead(t *testing.T) {
 		t.Fatalf("CI convergence: PR=%+v reads=%d proofs=%d base fetches=%d err=%v", checked, reads, proofs, base.fetches, err)
 	}
 }
+
+func TestWaitForChecksStopsWhenConvergenceSupersedesReview(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		green bool
+	}{
+		{name: "green", green: true},
+		{name: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, task, repo, _, wsDir := newReviewerFixture(t)
+			ctx := t.Context()
+			task, err := e.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.CIRepairRounds = 2
+				current.ReviewedBaseSHA = reviewFrozenBase
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr := e.GitHub.(*fakeReviewGitHub).pr
+			pr.SameRepositoryHead = true
+			pending := pr
+			pending.ChecksGreen, pending.ChecksPending = false, true
+			pr.ChecksGreen = tc.green
+			e.CIPollInterval = time.Millisecond
+			reads := 0
+			var cancelled store.Task
+			e.GitHub = snapshotTestHost{
+				branch: func(context.Context, config.Repo, string) (string, bool, error) {
+					return reviewCandidateHEAD, true, nil
+				},
+				review: func(ctx context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
+					reads++
+					if reads == 1 {
+						stale := pending
+						stale.HeadSHA = reviewMovedBase
+						return stale, nil
+					}
+					var err error
+					cancelled, err = e.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+						current.State = store.Cancelled
+						return nil
+					})
+					return pr, err
+				},
+			}
+
+			_, err = e.waitForChecks(ctx, &task, repo, Workspace{Dir: wsDir},
+				pending, reviewCandidateHEAD, reviewFrozenBase, false)
+			if !errors.Is(err, errReviewSuperseded) || reads != 2 || task.State != store.Cancelled {
+				t.Fatalf("CI wait = %v after %d reads, task state=%s, want superseded after two reads", err, reads, task.State)
+			}
+			current, err := e.Store.Task(ctx, task.ID)
+			if err != nil || current.State != store.Cancelled || current.Revision != cancelled.Revision ||
+				current.CIRepairRounds != cancelled.CIRepairRounds || current.ReviewRounds != 0 ||
+				current.ReviewedSHA != "" || current.ApprovedSHA != "" {
+				t.Fatalf("superseded wait changed task: %+v (%v)", current, err)
+			}
+		})
+	}
+}
