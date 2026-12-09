@@ -714,7 +714,11 @@ func TestTaskControllerReportsFailedReplacementOnly(t *testing.T) {
 }
 
 func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testing.T) {
-	h := newControllerHarness(t, 0)
+	h := newControllerHarness(t, 0, func(h *controllerHarness) {
+		h.c.config.Answer = func(tx *store.Tx, verdict leadResult) error {
+			return (&Engine{}).routeLeadAnswer(tx, h.task, verdict)
+		}
+	})
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "worker", "a")
@@ -726,6 +730,17 @@ func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testin
 	}
 	if slots, err := h.db.ActiveCount(h.ctx); err != nil || slots != 1 {
 		t.Fatalf("live Worker must hold the slot while Lead waits: %d (%v)", slots, err)
+	}
+	h.apply(t, "reply", "Explain the current result")
+	if prompt := nextValue(t, h.ctx, lead.initial); !strings.Contains(prompt, "Explain the current result") {
+		t.Fatalf("retained reply did not reach the Lead: %s", prompt)
+	}
+	h.awaitLeadMailboxEmpty(t)
+	lead.finish(t, `{"status":"answer","summary":"The result is ready for your decision"}`)
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	waiting, err := h.db.Task(h.ctx, h.task.ID)
+	if err != nil || waiting.State != store.NeedsInput || waiting.ExecutionGeneration != h.task.ExecutionGeneration {
+		t.Fatalf("answer did not restore the same execution's wait: %+v (%v)", waiting, err)
 	}
 	driver.finish(t, "completed while waiting")
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
@@ -743,14 +758,20 @@ func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	var queued store.Task
 	if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
-		_, err := hitl.Apply(h.ctx, tx, h.task.ID, "reply", "control_api", reply)
+		var err error
+		queued, err = hitl.Apply(h.ctx, tx, h.task.ID, "reply", "control_api", reply)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := h.db.Claim(h.ctx, 1, []string{h.task.Repo}); err != nil || !ok {
-		t.Fatalf("reply did not re-admit the parked task: %v, %v", ok, err)
+	if queued.State != store.Queued || queued.ResumeState != store.Running || queued.ExecutionGeneration <= h.task.ExecutionGeneration {
+		t.Fatalf("parked reply reused the original execution: %+v", queued)
+	}
+	if claim, ok, err := h.db.Claim(h.ctx, 1, []string{h.task.Repo}); err != nil || !ok ||
+		claim.ID != h.task.ID || claim.ExecutionGeneration <= queued.ExecutionGeneration {
+		t.Fatalf("reply did not get a new claim: %+v, %v (%v)", claim, ok, err)
 	}
 	prompt := nextValue(t, h.ctx, lead.initial)
 	if !strings.Contains(prompt, "Keep the current result") || !strings.Contains(prompt, "completed while waiting") {

@@ -26,6 +26,7 @@ type FeedbackChannel interface {
 
 // ControlAPI opens an attention and publishes it to SSE in the same
 // transaction as the task transition. Its ingress pushes responses to Apply.
+// A reconcile pause requires the caller's current task revision.
 //
 // ProduceReconcileEvidence, when set, binds fresh reconcile pause evidence
 // inside the transition transaction: it receives the in-transaction task
@@ -53,11 +54,14 @@ func (c ControlAPI) Notify(ctx context.Context, att store.Attention, task store.
 	default:
 		return ErrInvalid
 	}
-	if c.ProduceReconcileEvidence == nil || att.Kind != KindReconcileRequired {
+	if att.Kind != KindReconcileRequired {
 		return c.Store.SetAttention(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt)
 	}
+	if c.ProduceReconcileEvidence == nil {
+		return c.Store.SetAttentionFrom(ctx, task, waiting, att.Kind, att.Prompt, nil)
+	}
 	produce := c.ProduceReconcileEvidence
-	return c.Store.SetAttentionEvidence(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt,
+	return c.Store.SetAttentionFrom(ctx, task, waiting, att.Kind, att.Prompt,
 		func(tx *store.Tx, current store.Task) (string, error) {
 			return produce(ctx, tx, current, att)
 		})
