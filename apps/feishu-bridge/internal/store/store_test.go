@@ -311,6 +311,26 @@ trigger text'); END`)
 	if n := countEvidence("om_legacy"); n != 1 {
 		t.Fatalf("completed redelivery changed the evidence: %d rows", n)
 	}
+
+	// A canceled context keeps the state safe: whatever the admission had
+	// already written rolls back, leaving neither an inbox row nor evidence
+	// behind (issue #417 review — the failure class the callback reports as
+	// "cancelled" before any ack).
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceled := Inbound{Bot: bot, EventID: "e-cancel", MessageID: "om_cancel", Payload: []byte("{}")}
+	if ok, err := db.AdmitInboundObserved(cancelCtx, canceled,
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", ThreadID: "om_t", MessageID: "om_cancel", Source: "inbound"}); err == nil || ok {
+		t.Fatalf("canceled admission = %v, %v", ok, err)
+	} else if cause := RootReactionPersistenceCause(err); cause != "cancelled" {
+		t.Fatalf("canceled admission cause = %q, want cancelled", cause)
+	}
+	if n := countInbox("e-cancel"); n != 0 {
+		t.Fatalf("canceled admission left %d inbox rows", n)
+	}
+	if n := countEvidence("om_cancel"); n != 0 {
+		t.Fatalf("canceled admission left %d evidence rows", n)
+	}
 }
 
 func TestIntakeLifecycleAndTransitions(t *testing.T) {
