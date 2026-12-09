@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -572,14 +573,24 @@ func (c *Client) intakeCardCreateAck(op string, res exchangeResult) (SentMessage
 	}
 	var ack struct {
 		Data *struct {
-			MessageID *string `json:"message_id"`
+			MessageID  *string `json:"message_id"`
+			CreateTime *string `json:"create_time"`
 		} `json:"data"`
 	}
 	if res.truncated || json.Unmarshal(res.body, &ack) != nil || ack.Data == nil ||
 		ack.Data.MessageID == nil || !validMessageID(*ack.Data.MessageID) {
 		return SentMessage{}, fmt.Errorf("%s: missing card message id status=%d code=%s", op, res.status, code)
 	}
-	return SentMessage{MessageID: *ack.Data.MessageID}, nil
+	// The create/reply response carries the message's server creation
+	// timestamp when Feishu includes it; it is the comparable authoritative
+	// creation fact the topic timeline orders the card by (issue #417
+	// review). A missing or malformed value keeps the receipt timestampless
+	// — the probe falls back to its conservative dispatch baseline.
+	sent := SentMessage{MessageID: *ack.Data.MessageID}
+	if ms, parseErr := strconv.ParseInt(strings.TrimSpace(ptrStr(ack.Data.CreateTime)), 10, 64); parseErr == nil && ms > 0 {
+		sent.SentAtMS = ms
+	}
+	return sent, nil
 }
 
 // executionCardPatchCheck classifies one execution-progress PATCH response

@@ -6,14 +6,20 @@ package app
 // wait for eligible progress), while covered final and accepted-reply rows
 // are replaced atomically with idempotent bottom-card creates so the status
 // and the reply stay visible without depending on another event; closures
-// with the card still at bottom keep patching in place, and the failure
-// paths — a refused reply-card create and an uncertain PATCH on the new
-// anchor — keep the established pending/park contracts with no replay and
-// no PATCH of the frozen old anchor.
+// with the card still at bottom keep patching in place. The failure paths
+// keep their contracts: a definitively refused reply-card create resolves
+// durably into an idempotent plain-text fallback (distinct delivery
+// identity, replay-proof, no PATCH of the frozen old anchor), an uncertain
+// create stays pending under the stable-UUID retry, and an uncertain PATCH
+// parks without replay. Timeline ordering prefers comparable Feishu server
+// creation facts — the inbound's normalized CreateTime and the create
+// receipt's create_time — while rows without them keep the conservative
+// dispatch baseline.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -626,5 +632,271 @@ func TestCoveredBacklogKeepsLatestStateAndReplyOnce(t *testing.T) {
 	h.pollOutbox(t, ctx)
 	if fx.cardReplies.Load() != cardsBefore+1 || fx.patches.Load() != 0 {
 		t.Fatalf("retry duplicated or patched: cards=%d patches=%d", fx.cardReplies.Load(), fx.patches.Load())
+	}
+}
+
+// queueReplyCardRow enqueues one reply-card row of a resumed round: a
+// queued anchor create (key == anchor) or a later phase update of the new
+// card. The shape mirrors the bridge's accepted-reply snapshot.
+func queueReplyCardRow(t *testing.T, ctx context.Context, h *harness, key, anchor, phase string) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{
+		ReplyTo: "om_root1", ExecutionTaskID: "t1",
+		IntakeCard: &store.IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: phase,
+			ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", ThreadID: "om_thread", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRefusedReplyCardCreateKeepsDurableTextFallback pins the F1 closure of
+// the issue #417 review: Feishu definitively refuses the queued reply-card
+// create (HTTP 400), which would strand the accepted reply's status because
+// the ordinary acknowledgement was suppressed when the card owned it. The
+// refusal is resolved durably first — the refused create completes without
+// a fabricated receipt and is never re-attempted, and the stranded running
+// update never PATCHes the frozen old card — and the derived plain-text row
+// then delivers the accepted reply and the phase exactly once under its own
+// deterministic identity. Replays never duplicate the fallback.
+func TestRefusedReplyCardCreateKeepsDurableTextFallback(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	// Arms exactly one refused card create: the queued reply card's.
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	queueReplyCardRow(t, ctx, h, key+"/update/state/running/3", key, "running")
+
+	h.pollOutbox(t, ctx)
+	// The refusal is resolved durably before anything user-visible happens:
+	// no text yet, no PATCH of the frozen old card, no re-attempted create.
+	if status, receipt, _ := execCardRowState(t, ctx, h, key); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("refused create row = %s %q, want sent without a receipt", status, receipt)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, key+"/update/state/running/3"); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("stranded running row = %s %q, want completed without a write", status, receipt)
+	}
+	if fx.textReplies.Load() != 0 || fx.patches.Load() != 0 || fx.cardReplies.Load() != 1 {
+		t.Fatalf("refusal resolved into writes: text=%d PATCH=%d cards=%d (want only the earlier anchor create)",
+			fx.textReplies.Load(), fx.patches.Load(), fx.cardReplies.Load())
+	}
+	if _, err := h.db.OutboxItem(ctx, key+"/text"); err != nil {
+		t.Fatalf("derived text fallback row missing: %v", err)
+	}
+
+	h.pollOutbox(t, ctx)
+	// The derived row delivered the accepted reply's status exactly once.
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("text fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") {
+		t.Fatalf("fallback text lost the accepted reply: %q", texts)
+	}
+	fallback, err := h.db.OutboxItem(ctx, key+"/text")
+	if err != nil || fallback.Status != store.OutboxSent || fallback.MessageID == "" {
+		t.Fatalf("delivered fallback row = %+v, %v", fallback, err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(fallback.Payload, &payload); err != nil || payload.IntakeCard != nil ||
+		payload.ArchivedExecutionCard == nil || !payload.ArchivedExecutionCard.ReplyCard ||
+		payload.ReplyTo != "om_root1" {
+		t.Fatalf("fallback payload = %+v (%v), want the archived reply card on the bound topic", payload, err)
+	}
+
+	// Replays neither duplicate the fallback nor repeat the refused create.
+	attempts := fx.createAttempts.Load()
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 || fx.createAttempts.Load() != attempts {
+		t.Fatalf("replay duplicated the fallback (%d) or re-posted the refused create (%d → %d)",
+			fx.textReplies.Load(), attempts, fx.createAttempts.Load())
+	}
+	// The frozen old anchor kept its receipt untouched.
+	if item, err := h.db.OutboxItem(ctx, timelineCardAnchor); err != nil || item.MessageID != execCardMessage {
+		t.Fatalf("frozen anchor receipt changed: %q %v", item.MessageID, err)
+	}
+}
+
+// TestReplyCardCreateSuccessSendsNoText pins the ordinary path around the
+// F1 conversion: a successful create keeps the acknowledgement suppressed
+// (the card owns the status) and the running update PATCHes the new card —
+// no fallback text, no duplicate.
+func TestReplyCardCreateSuccessSendsNoText(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "点点正在开发中"}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	queueReplyCardRow(t, ctx, h, key+"/update/state/running/3", key, "running")
+
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, key); status != store.OutboxSent || receipt == "" {
+		t.Fatalf("reply card row = %s %q, want sent with a receipt", status, receipt)
+	}
+	if fx.textReplies.Load() != 0 || fx.cardReplies.Load() != 2 || fx.patches.Load() != 1 {
+		t.Fatalf("successful create path changed: text=%d cards=%d PATCH=%d, want 0/2/1",
+			fx.textReplies.Load(), fx.cardReplies.Load(), fx.patches.Load())
+	}
+	if _, err := h.db.OutboxItem(ctx, key+"/text"); !isNotFoundTest(err) {
+		t.Fatalf("successful create staged a text fallback: %v", err)
+	}
+}
+
+func isNotFoundTest(err error) bool { return errors.Is(err, store.ErrNotFound) }
+
+// TestUncertainReplyCardCreateKeepsRetryContract pins the F1 boundary: an
+// uncertain create outcome (HTTP 500) never converts into a write — the row
+// stays pending without a fallback until the stable-UUID retry confirms the
+// create, and only then completes with the card receipt and no text.
+func TestUncertainReplyCardCreateKeepsRetryContract(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+	fx.failNextCardReply.Store(true)
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, key); status != store.OutboxPending || receipt != "" {
+		t.Fatalf("uncertain create row = %s %q, want pending without a receipt", status, receipt)
+	}
+	if fx.textReplies.Load() != 0 {
+		t.Fatalf("uncertain outcome produced a fallback text: %d", fx.textReplies.Load())
+	}
+	if _, err := h.db.OutboxItem(ctx, key+"/text"); err == nil {
+		t.Fatal("uncertain outcome staged a text fallback row")
+	}
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, _ := execCardRowState(t, ctx, h, key); status != store.OutboxSent || receipt == "" {
+		t.Fatalf("recovered create row = %s %q", status, receipt)
+	}
+	if fx.textReplies.Load() != 0 || fx.patches.Load() != 0 {
+		t.Fatalf("recovered create wrote beside the card: text=%d PATCH=%d", fx.textReplies.Load(), fx.patches.Load())
+	}
+}
+
+// TestRetryAfterFailedCreateKeepsUserMessageAboveCard is the durable F2
+// reproduction from the issue #417 review: the first reply-card POST fails
+// with HTTP 500 before Feishu creates anything, the user message arrives
+// (its normalized Feishu CreateTime recorded), and only the second POST
+// succeeds. The card's create receipt carries the server creation time, so
+// the probe can prove the message was remotely created BEFORE the card: the
+// card sits below it and the next phase transition PATCHes in place — one
+// card POST, one PATCH, no duplicate card.
+func TestRetryAfterFailedCreateKeepsUserMessageAboveCard(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	key := timelineCardAnchor
+	fx.failNextCardReply.Store(true)
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+
+	h.pollOutbox(t, ctx)
+	failed, err := h.db.OutboxItem(ctx, key)
+	if err != nil || failed.Status != store.OutboxPending || failed.FirstAttemptAt.IsZero() {
+		t.Fatalf("failed attempt did not stay pending: %+v, %v", failed, err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	// The inbound is admitted with its authoritative Feishu CreateTime; the
+	// message was created on the server a moment before its admission, so
+	// the fact is strictly earlier than the retry's create_time even at
+	// millisecond resolution (ties count conservatively as below).
+	if err := h.db.RecordTopicMessage(ctx, store.TopicMessage{
+		Bot: testBotName, ChatID: testChatID, RootID: "om_root1", ThreadID: "om_thread", MessageID: "om_before_success",
+		Source: "inbound", CreatedAt: time.Now(), RemoteCreatedAt: time.Now().Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	delivered, err := h.db.OutboxItem(ctx, key)
+	if err != nil || delivered.Status != store.OutboxSent || delivered.MessageID == "" {
+		t.Fatalf("retry did not post: %+v, %v", delivered, err)
+	}
+	below, err := h.db.TopicVisibleMessageBelowCard(ctx, testBotName, testChatID, "om_root1", "om_thread", delivered.MessageID, delivered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueReplyCardRow(t, ctx, h, key+"/update/state/reviewing/4", key, "reviewing")
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if below || fx.cardReplies.Load() != 1 || fx.patches.Load() != 1 {
+		t.Fatalf("message arrived before successful card POST, yet covered=%t, successful card POSTs=%d, PATCHs=%d; want false, 1, 1",
+			below, fx.cardReplies.Load(), fx.patches.Load())
+	}
+}
+
+// TestUUIDRecoveredCreateKeepsLaterConversationBelow pins the F2 ambiguous
+// branch: the first create lands remotely but its response is lost (HTTP
+// 500 after the create), so the card's server creation time precedes the
+// retry. The stable UUID recovers the same message with the ORIGINAL
+// create_time, which keeps a message created between the attempts genuinely
+// below the card — the local attempt clock never overrules the server
+// facts, and the covered card is not PATCHed.
+func TestUUIDRecoveredCreateKeepsLaterConversationBelow(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	key := timelineCardAnchor + "/resume/2"
+	queueTimelineAnchor(t, ctx, h)
+	// The first reply-card create lands remotely but its response is lost.
+	fx.failAfterCreate.Store(true)
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+
+	h.pollOutbox(t, ctx)
+	if status, _, _ := execCardRowState(t, ctx, h, key); status != store.OutboxPending {
+		t.Fatalf("uncertain create row = %s, want pending", status)
+	}
+	acknowledged := fx.cardReplies.Load()
+	time.Sleep(2 * time.Millisecond)
+	if err := h.db.RecordTopicMessage(ctx, store.TopicMessage{
+		Bot: testBotName, ChatID: testChatID, RootID: "om_root1", ThreadID: "om_thread", MessageID: "om_between_attempts",
+		Source: "inbound", CreatedAt: time.Now(), RemoteCreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	delivered, err := h.db.OutboxItem(ctx, key)
+	if err != nil || delivered.Status != store.OutboxSent || delivered.MessageID == "" {
+		t.Fatalf("UUID retry did not recover the card: %+v, %v", delivered, err)
+	}
+	if fx.cardReplies.Load() != acknowledged {
+		t.Fatalf("UUID retry acknowledged a fresh create: %d → %d", acknowledged, fx.cardReplies.Load())
+	}
+	below, err := h.db.TopicVisibleMessageBelowCard(ctx, testBotName, testChatID, "om_root1", "om_thread", delivered.MessageID, delivered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A plain running progress row on the recovered card waits out of the
+	// conversation's way instead of patching above the message.
+	updateKey := key + "/update/state/running/5"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+		IntakeCard: &store.IntakeCard{Anchor: key, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: updateKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", ThreadID: "om_thread", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, updateKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered progress row on the recovered card = %s %q %q", status, receipt, marker)
+	}
+	if !below || fx.patches.Load() != 0 {
+		t.Fatalf("conversation created between the uncertain attempts not accounted: covered=%t PATCH=%d",
+			below, fx.patches.Load())
 	}
 }

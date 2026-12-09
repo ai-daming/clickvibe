@@ -1903,3 +1903,36 @@ func TestIntakeCardJSONWithoutGroupsKeepsLegacyLayout(t *testing.T) {
 		t.Fatalf("legacy timeline div = %q", lines)
 	}
 }
+
+// TestReplyIntakeCardCreateReceiptTimestamp pins the server creation fact
+// on the create boundary (issue #417 review): a well-formed create_time in
+// the response data becomes SentMessage.SentAtMS — the comparable
+// authoritative creation fact the topic timeline orders cards by — while a
+// missing, malformed or non-positive value keeps the receipt timestampless
+// (SentAtMS 0) so the store falls back to its conservative baseline.
+func TestReplyIntakeCardCreateReceiptTimestamp(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		wantMS        int64
+	}{
+		{"string create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"1776000000123"}}`, 1776000000123},
+		{"padded create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":" 1776000000456 "}}`, 1776000000456},
+		{"missing create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`, 0},
+		{"malformed create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"later"}}`, 0},
+		{"negative create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"-5"}}`, 0},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newCreateRoutes(t, func(w http.ResponseWriter, r *http.Request) {
+				respondJSON(w, http.StatusOK, tc.payload)
+			})
+			sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:stamp", executionSampleCard())
+			if err != nil {
+				t.Fatalf("create ack failed: %v", err)
+			}
+			if sent.MessageID != "om_card_receipt" || sent.SentAtMS != tc.wantMS {
+				t.Fatalf("create receipt = %+v, want message_id om_card_receipt SentAtMS %d", sent, tc.wantMS)
+			}
+		})
+	}
+}

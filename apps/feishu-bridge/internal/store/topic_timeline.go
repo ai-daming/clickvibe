@@ -29,6 +29,13 @@ type TopicMessage struct {
 	// anchor's dispatch attempt when the position is known.
 	Source    string
 	CreatedAt time.Time
+	// RemoteCreatedAt is the Feishu server creation time of the message —
+	// the normalized CreateTime of an inbound event or the create receipt's
+	// create_time — when authoritatively known; zero keeps the row on its
+	// local observation instant alone. Only server facts are ever compared
+	// against other server facts (issue #417 review): local clocks never
+	// order a card against a user message.
+	RemoteCreatedAt time.Time
 }
 
 // RecordTopicMessage durably inserts one observed topic message. Recording
@@ -43,16 +50,20 @@ func (s *Store) RecordTopicMessage(ctx context.Context, m TopicMessage) error {
 	if m.Card {
 		card = 1
 	}
+	remote := int64(0)
+	if !m.RemoteCreatedAt.IsZero() {
+		remote = ms(m.RemoteCreatedAt)
+	}
 	return s.Change(ctx, func(tx *Tx) error {
-		return insertTopicMessageTx(tx, m.Bot, m.ChatID, m.RootID, m.ThreadID, m.MessageID, card, m.Source, ms(m.CreatedAt))
+		return insertTopicMessageTx(tx, m.Bot, m.ChatID, m.RootID, m.ThreadID, m.MessageID, card, m.Source, ms(m.CreatedAt), remote)
 	})
 }
 
-func insertTopicMessageTx(tx *Tx, bot, chatID, rootID, threadID, messageID string, card int, source string, createdAt int64) error {
+func insertTopicMessageTx(tx *Tx, bot, chatID, rootID, threadID, messageID string, card int, source string, createdAt, remoteCreatedAt int64) error {
 	_, err := tx.Exec(
-		"INSERT INTO topic_messages (bot,chat_id,root_id,thread_id,message_id,card,source,created_at)"+
-			" VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(bot, message_id) DO NOTHING",
-		bot, chatID, rootID, threadID, messageID, card, source, createdAt)
+		"INSERT INTO topic_messages (bot,chat_id,root_id,thread_id,message_id,card,source,created_at,remote_created_at)"+
+			" VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(bot, message_id) DO NOTHING",
+		bot, chatID, rootID, threadID, messageID, card, source, createdAt, remoteCreatedAt)
 	return err
 }
 
@@ -69,6 +80,17 @@ func insertTopicMessageTx(tx *Tx, bot, chatID, rootID, threadID, messageID strin
 // row and keep in-place patching allowed. Both topic aliases are probed
 // through dedicated covering indexes; lookups are exact index hits — no
 // per-row JSON inspection and no unbounded scan.
+//
+// Ordering evidence prefers comparable authoritative creation facts (issue
+// #417 review): when the card's create receipt carried the Feishu server
+// creation time and an inbound row carries its own, the comparison is
+// definitive in both directions — a message the server created before the
+// card is above it even when its admission landed between a failed first
+// attempt and the successful retry that recovered the card through the
+// stable UUID. Without a server fact on either side, the probe keeps the
+// conservative dispatch baseline (admissions at or after the first attempt
+// count as below); genuinely unprovable orderings therefore never patch in
+// place, at the cost of an occasional bottom card instead of a PATCH.
 func (s *Store) TopicVisibleMessageBelowCard(ctx context.Context, bot, chatID, rootID, threadID, cardMessageID string, anchor Outbox) (bool, error) {
 	if anchor.MessageID == "" {
 		// Never posted: the card has no timeline position at all.
@@ -91,9 +113,9 @@ func topicVisibleBelow(ctx context.Context, q rowQuerier, bot, chatID, rootID, t
 	// the created-at fallback never runs (a known position with no rows
 	// above it is a definitive "nothing below").
 	if cardMessageID != "" {
-		var position int64
+		var position, cardRemoteAt int64
 		err := q.QueryRowContext(ctx,
-			"SELECT id FROM topic_messages WHERE bot=? AND message_id=?", bot, cardMessageID).Scan(&position)
+			"SELECT id, remote_created_at FROM topic_messages WHERE bot=? AND message_id=?", bot, cardMessageID).Scan(&position, &cardRemoteAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			// fall through to the baseline probe below
 		} else if err != nil {
@@ -112,12 +134,52 @@ func topicVisibleBelow(ctx context.Context, q rowQuerier, bot, chatID, rootID, t
 					return done, err
 				}
 			}
-			// Inbound admissions recorded between the card's dispatch
-			// attempt and its local completion sit at a lower id while being
-			// below the card remotely: their receipt instant outranks the
-			// position. Bot-delivered rows keep the completion stream's
-			// delivery order, so their recorded created_at is never compared
-			// here.
+			// The acceptance race and the retry recovery: an inbound admitted
+			// while the create was in flight — or between a failed attempt and
+			// the successful retry that recovered the card through the stable
+			// UUID — carries a lower id while possibly sitting below the card.
+			if cardRemoteAt > 0 {
+				// The card's create receipt carried the Feishu server creation
+				// time: inbound rows with their own server creation time at or
+				// after it are definitively below (same-millisecond ties count
+				// as below, the conservative direction), and earlier server
+				// times are definitively above — a retry's local attempt time
+				// never overrules the server facts.
+				if rootID != "" {
+					if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowInboundServerQuery("root_id"),
+						bot, chatID, rootID, cardRemoteAt), &one); done || err != nil {
+						return done, err
+					}
+				}
+				if threadID != "" {
+					if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowInboundServerQuery("thread_id"),
+						bot, chatID, threadID, cardRemoteAt), &one); done || err != nil {
+						return done, err
+					}
+				}
+				// Admission-only rows (a legacy observation or a missing event
+				// CreateTime) have no comparable server fact: their local
+				// admission instant keeps the dispatch baseline below.
+				if !anchor.FirstAttemptAt.IsZero() {
+					cutoff := ms(anchor.FirstAttemptAt)
+					if rootID != "" {
+						if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowInboundAdmissionQuery("root_id"),
+							bot, chatID, rootID, cutoff), &one); done || err != nil {
+							return done, err
+						}
+					}
+					if threadID != "" {
+						if done, err := scanProbe(q.QueryRowContext(ctx, topicBelowInboundAdmissionQuery("thread_id"),
+							bot, chatID, threadID, cutoff), &one); done || err != nil {
+							return done, err
+						}
+					}
+				}
+				return false, nil
+			}
+			// The create receipt carried no usable server timestamp: the
+			// dispatch attempt stays the only baseline and every inbound
+			// admission at or after it is conservatively below.
 			if !anchor.FirstAttemptAt.IsZero() {
 				cutoff := ms(anchor.FirstAttemptAt)
 				if rootID != "" {
@@ -179,15 +241,37 @@ func topicBelowQuery(alias string) string {
 		" AND t.id > (SELECT c.id FROM topic_messages c WHERE c.bot=? AND c.message_id=?) LIMIT 1"
 }
 
-// topicBelowInboundQuery supplements a known position with the acceptance
-// race: an inbound admission observed at or after the card's dispatch
-// attempt (same-millisecond ties count as below, the conservative
+// topicBelowInboundQuery supplements a known position without a server
+// card creation time: an inbound admission observed at or after the card's
+// dispatch attempt (same-millisecond ties count as below, the conservative
 // direction) is below the delivered card even when its recorded id landed
 // before the card's completion.
 func topicBelowInboundQuery(alias string) string {
 	return "SELECT 1 FROM topic_messages t" +
 		" WHERE t.bot=? AND t.chat_id=? AND t." + alias + "=? AND t.card=0" +
 		" AND t.source='inbound' AND t.created_at >= ? LIMIT 1"
+}
+
+// topicBelowInboundServerQuery is the authoritative supplement for a card
+// whose create receipt carried the Feishu server creation time: inbound
+// rows with their own server creation time at or after the card's are
+// below it; earlier server times are definitively above, so a message
+// admitted between a failed create and the successful retry that recovered
+// the card through the stable UUID no longer forces a bottom card.
+func topicBelowInboundServerQuery(alias string) string {
+	return "SELECT 1 FROM topic_messages t" +
+		" WHERE t.bot=? AND t.chat_id=? AND t." + alias + "=? AND t.card=0" +
+		" AND t.source='inbound' AND t.remote_created_at > 0 AND t.remote_created_at >= ? LIMIT 1"
+}
+
+// topicBelowInboundAdmissionQuery keeps the dispatch baseline for
+// admission-only rows beside an authoritative card creation time: without
+// their own server fact their local admission instant is incomparable to
+// the server clock, so the conservative direction applies unchanged.
+func topicBelowInboundAdmissionQuery(alias string) string {
+	return "SELECT 1 FROM topic_messages t" +
+		" WHERE t.bot=? AND t.chat_id=? AND t." + alias + "=? AND t.card=0" +
+		" AND t.source='inbound' AND t.remote_created_at = 0 AND t.created_at >= ? LIMIT 1"
 }
 
 // topicBelowByTimeQuery renders the fallback probe for anchors whose

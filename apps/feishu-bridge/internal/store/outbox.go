@@ -649,10 +649,6 @@ func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), 
 	return false, rows.Err()
 }
 
-// executionPatchCoveredTx reports whether an execution progress row's
-// anchored card no longer sits at the topic bottom. Ordinary Intake rows and
-// final/merged rows are out of scope: finals keep their visibility so a
-// raced closure still delivers its lifecycle status.
 // executionPatchCoveredTx reports whether an execution progress-card row's
 // anchored card no longer sits at the topic bottom: a newer visible
 // non-progress message was observed after the anchor's dispatch baseline.
@@ -1965,6 +1961,94 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 	})
 }
 
+// PrepareExecutionCreateTextFallback converts one definitively-refused
+// execution-card anchor create into a durable, idempotent plain-text
+// fallback row (issue #417 review): Feishu processed and refused the card
+// create (a wrapped ErrIntakeCardRejected), so the carried status — an
+// accepted reply whose ordinary acknowledgement the Bridge suppressed
+// because this card owns it, or a lifecycle final — must survive as text.
+// In one transaction the refused row keeps its identity but completes
+// without a fabricated receipt (the create never landed and is never
+// re-attempted: the payload loses the card), and a derived text row
+// <key>/text — a distinct deterministic delivery identity, so the refused
+// create's Feishu UUID is never reused for the send — carries the
+// pre-rendered fallback (status line plus the card's sanitized sections,
+// archived under archived_execution_card for later inspection) on the
+// row's actual bound topic. Insert-or-hit keeps any replay from
+// duplicating the fallback; a persistence failure leaves the refused row
+// pending, so the next poll re-observes the deterministic refusal and
+// retries the conversion (the ordinary retry deadline parks it as the
+// local recovery record if the store keeps failing). Only reply-card and
+// finished anchor creates qualify: a refused plain progress create keeps
+// the established create-retry/park contract.
+func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution create text fallback %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution create text fallback %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		var p OutboundPayload
+		if len(item.Payload) > 0 {
+			if err := json.Unmarshal(item.Payload, &p); err != nil {
+				return fmt.Errorf("%w: execution create text fallback %s refused: undecodable payload", ErrConflict, key)
+			}
+		}
+		if p.IntakeCard == nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: not a card create row", ErrConflict, key)
+		}
+		card := p.IntakeCard
+		if item.Key != card.Anchor || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
+			return fmt.Errorf("%w: execution create text fallback %s refused: not an execution anchor create", ErrConflict, key)
+		}
+		if !card.ReplyCard && !card.Finished {
+			return fmt.Errorf("%w: execution create text fallback %s refused: plain progress create keeps the create-retry contract", ErrConflict, key)
+		}
+		replyTo := p.ReplyTo
+		if replyTo == "" {
+			replyTo = item.RootMessageID
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, "reply_to", replyTo); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, archivedExecutionCardMarker, card); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = removePayloadKeys(encoded, intakeCardMarker); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		derived := Outbox{
+			Key: key + "/text", Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+			RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+		}
+		// Insert-or-hit: a replayed conversion finds the earlier fallback row
+		// and can never create a second send identity.
+		if _, err := enqueueOutboxTx(tx, derived, s.now()); err != nil {
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution create text fallback %s changed concurrently", ErrConflict, key)
+		}
+		return nil
+	})
+}
+
 // ListParkedOutbox returns items parked past the retry deadline, for status
 // display and manual inspection.
 func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
@@ -2007,7 +2091,18 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // refused without ever being marked sent, and a sent-empty recovery state
 // can never exist or be upgraded.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
-	return s.completeOutbox(ctx, key, messageID, false, 0, threadID...)
+	return s.completeOutbox(ctx, key, messageID, false, 0, 0, threadID...)
+}
+
+// CompleteOutboxCreate records one confirmed message creation together with
+// the response's server creation timestamp, so the topic timeline row for
+// a delivered card carries the comparable authoritative creation fact
+// (issue #417 review) instead of the local completion instant. The row's
+// created_at keeps its local observation semantics; only the
+// remote_created_at column receives the server fact, and only when the
+// receipt carried a usable timestamp.
+func (s *Store) CompleteOutboxCreate(ctx context.Context, key, messageID, threadID string, sentAtMS int64) error {
+	return s.completeOutbox(ctx, key, messageID, false, 0, sentAtMS, threadID)
 }
 
 // CompleteRemoteIntakeReply durably records a Feishu acknowledgement and
@@ -2016,10 +2111,10 @@ func (s *Store) CompleteRemoteIntakeReply(ctx context.Context, key, messageID, t
 	if !strings.HasPrefix(key, RemoteIntakeReplyPrefix) || strings.TrimSpace(messageID) == "" {
 		return ErrConflict
 	}
-	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, threadID)
+	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, 0, threadID)
 }
 
-func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS int64, threadID ...string) error {
+func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS, createdSentAtMS int64, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
@@ -2154,12 +2249,12 @@ func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remot
 				if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
 					return err
 				}
-				return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now())
+				return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now(), createdSentAtMS)
 			}
 			if err := recordIntakeScopeDelivery(tx, item, s.now()); err != nil {
 				return err
 			}
-			return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now())
+			return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now(), createdSentAtMS)
 		}
 		return nil
 	})
@@ -2174,7 +2269,7 @@ func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remot
 // the row's issue wins over blank legacy columns, so evidence stays scoped
 // to the actual bot/chat. Undecodable payloads record nothing and never
 // fail the completion.
-func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string, now time.Time) error {
+func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string, now time.Time, createdSentAtMS int64) error {
 	var p OutboundPayload
 	if len(item.Payload) > 0 && json.Unmarshal(item.Payload, &p) != nil {
 		return nil
@@ -2209,7 +2304,11 @@ func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string
 	} else if p.Text == "" {
 		return nil // reactions, scans and other non-post completions
 	}
-	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, "outbox", ms(now))
+	remoteAt := int64(0)
+	if createdSentAtMS > 0 {
+		remoteAt = createdSentAtMS
+	}
+	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, "outbox", ms(now), remoteAt)
 }
 
 // recordIntakeScopeDelivery scopes a confirmed plain-text reply to its

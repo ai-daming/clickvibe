@@ -236,7 +236,8 @@ CREATE TABLE IF NOT EXISTS topic_messages (
 	message_id TEXT NOT NULL,
 	card INTEGER NOT NULL DEFAULT 0,
 	source TEXT NOT NULL DEFAULT '',
-	created_at INTEGER NOT NULL
+	created_at INTEGER NOT NULL,
+	remote_created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS topic_message_id
 	ON topic_messages (bot, message_id);
@@ -248,9 +249,17 @@ CREATE INDEX IF NOT EXISTS topic_message_thread
 
 // ensureTopicTimelineSchema re-applies the topic_messages DDL inside an
 // existing writable open so pre-#417 databases gain the table without a
-// snapshot-bearing version bump. Every statement is idempotent.
+// snapshot-bearing version bump, and already-created tables gain the
+// remote_created_at column additively (duplicate-column errors are the
+// already-migrated case). Every statement is idempotent.
 func ensureTopicTimelineSchema(tx *Tx) error {
-	_, err := tx.Exec(topicMessagesSchema)
+	if _, err := tx.Exec(topicMessagesSchema); err != nil {
+		return err
+	}
+	_, err := tx.Exec("ALTER TABLE topic_messages ADD COLUMN remote_created_at INTEGER NOT NULL DEFAULT 0")
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		err = nil
+	}
 	return err
 }
 
@@ -314,7 +323,10 @@ func installIntakeOutboxIndexes(tx *Tx) error {
 // The topic_messages table (issue #417) rides on baseSchema and is
 // re-applied idempotently by ensureTopicTimelineSchema on writable opens of
 // databases already stamped at the current version by an earlier binary
-// (see topicMessagesSchema).
+// (see topicMessagesSchema). Its remote_created_at column rides additively
+// the same way (issue #417 review): pre-existing rows keep the default 0,
+// which marks created_at as a local observation instant, so no evidence is
+// backfilled or repainted.
 // On success the authoritative schemaVersion is stamped; the surrounding
 // transaction rolls both the DDL and the stamp back on any failure, so a
 // failed migration never advances the version.

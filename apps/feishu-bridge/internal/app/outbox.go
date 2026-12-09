@@ -286,14 +286,24 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// execution row falls back to its effective root (PendingOutbox filled a
 	// blank raw root from the binding).
 	root := store.EffectiveCardPatchRoot(*p, item.RootMessageID, "")
-	complete := func(messageID string) {
-		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
+	// Complete carries the create receipt's server timestamp (and thread)
+	// into the topic timeline when the response included them (issue #417
+	// review): the card row's comparable authoritative creation fact.
+	complete := func(messageID, threadID string, sentAtMS int64) {
+		var err error
+		if messageID != "" && sentAtMS > 0 {
+			err = a.Store.CompleteOutboxCreate(ctx, item.Key, messageID, threadID, sentAtMS)
+		} else {
+			err = a.Store.CompleteOutbox(ctx, item.Key, messageID)
+		}
+		if err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key,
 				"phase", phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
+	completeEmpty := func() { complete("", "", 0) }
 	if card.Heartbeat && (!execution || item.Key == card.Anchor || card.Finished || !card.CardOnly || p.Text != "") {
-		complete("")
+		completeEmpty()
 		return true
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -334,11 +344,39 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
 		switch {
 		case err == nil:
-			complete(sent.MessageID)
+			complete(sent.MessageID, sent.ThreadID, sent.SentAtMS)
 		case errors.Is(err, feishu.ErrIntakeCardRejected):
+			// Feishu definitively processed and refused the create. A refused
+			// reply-card create must not strand the accepted reply's status
+			// (the ordinary acknowledgement was suppressed because this card
+			// owns it), and a refused final create must not strand the
+			// lifecycle state: convert the row to the durable plain-text
+			// fallback BEFORE anything is sent. The derived text row delivers
+			// on a later pass under its own deterministic identity and the
+			// refused create is never re-attempted; until the conversion
+			// persists the row stays pending and the deterministic refusal
+			// simply repeats. Plain progress creates keep the established
+			// create-retry/park contract and ordinary Intake rows keep their
+			// completion behavior below.
+			if execution && (card.ReplyCard || card.Finished) {
+				text := executionCreateFallbackText(card, p)
+				if ferr := a.Store.PrepareExecutionCreateTextFallback(ctx, item.Key, text); ferr != nil {
+					if ctx.Err() == nil {
+						a.logger().Warn("execution create text fallback not prepared; row stays pending",
+							"key", item.Key, "phase", phase, "error", err,
+							"persist_cause", store.RootReactionPersistenceCause(ferr))
+					}
+					return true
+				}
+				if ctx.Err() == nil {
+					a.logger().Warn("execution card create refused; durable text fallback staged",
+						"key", item.Key, "phase", phase, "error", err)
+				}
+				return true
+			}
 			a.logger().Warn("intake card unavailable",
 				"key", item.Key, "phase", card.Phase, "error", err)
-			complete("")
+			completeEmpty()
 		default:
 			// Every other safe failure — a pre-dispatch token error with its
 			// HTTP status (e.g. an auth endpoint 503), a typed transport
@@ -435,7 +473,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 					"key", item.Key, "phase", card.Phase, "cause", "no eligible anchor delivery receipt")
 			}
 		}
-		complete("")
+		completeEmpty()
 		return true
 	}
 	if execution {
@@ -446,7 +484,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			return true
 		}
 		if newer {
-			complete("")
+			completeEmpty()
 			return true
 		}
 		// Issue #417: the below-card race (a visible message arriving after
@@ -459,7 +497,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// Intake rows alike — goes through the one strict gated PATCH path: the
 	// durable claim runs inside the client's beforeDispatch gate and every
 	// uncertain outcome parks the row instead of ever replaying a write.
-	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases, fallback)
+	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID,
+		func(messageID string) { complete(messageID, "", 0) }, phrases, fallback)
 }
 
 // cardPatchTextBearing reports whether an ordinary final snapshot must keep
@@ -541,6 +580,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		durableFallback.History = card
 	}
 	textBearing := cardPatchTextBearing(card, p)
+	completeEmpty := func() { complete("") }
 	var supersededFallback store.CardPatchFallback
 	if textBearing {
 		supersededFallback = durableFallback
@@ -604,7 +644,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			p.ArchivedExecutionCard = durableFallback.History
 			return false
 		}
-		complete("")
+		completeEmpty()
 	case errors.Is(err, store.ErrIntakeClosureDeferred):
 		// The other final gets its first attempt before this recovery row.
 		// Keep the recovery available if that attempt definitively fails.
@@ -695,6 +735,25 @@ func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phra
 	}
 	log.Warn(phrases.parked(),
 		"key", item.Key, "phase", phase, "message", target, "cause", cause)
+}
+
+// executionCreateFallbackText renders the durable plain-text status a
+// refused execution-card create must keep visible: the accepted reply's
+// acknowledgement (the ordinary success text this card owns was
+// suppressed at inbound time), the lifecycle final, or a plain progress
+// note, each followed by the card's sanitized sections through the same
+// renderer the covered-card fallbacks use. The text stays inside the
+// ordinary outgoing budget so the derived send never clips.
+func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayload) string {
+	final := p.Text
+	if final == "" {
+		if card.ReplyCard {
+			final = "已收到你的答复，任务已重新排队，继续处理。"
+		} else {
+			final = "以下为当前任务进展。"
+		}
+	}
+	return cardFallbackText(card, final, len(p.MentionOpenIDs))
 }
 
 func cardWorkerSummary(card *store.IntakeCard) []string {

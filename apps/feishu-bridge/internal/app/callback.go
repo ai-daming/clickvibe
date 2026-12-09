@@ -75,14 +75,18 @@ func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feish
 		}
 		// Issue #417: durable topic-timeline evidence for the incoming
 		// message. It lives outside inbound_events (whose payload is erased
-		// at completion) so it survives inbox completion and retries. A
-		// recording failure never fails admission — the message still
-		// processes; the timeline just misses this one observation.
+		// at completion) so it survives inbox completion and retries. The
+		// normalized Feishu CreateTime rides along as the comparable
+		// authoritative creation fact (issue #417 review); a row without
+		// it keeps the local admission instant only. A recording failure
+		// never fails admission — the message still processes; the
+		// timeline just misses this one observation.
 		if msg.RootID != "" || msg.ThreadID != "" {
 			if err := a.Store.RecordTopicMessage(ctx, store.TopicMessage{
 				Bot: name, ChatID: msg.ChatID,
 				RootID: msg.RootID, ThreadID: msg.ThreadID,
 				MessageID: msg.MessageID, Source: "inbound", CreatedAt: time.Now(),
+				RemoteCreatedAt: msg.CreatedAt,
 			}); err != nil && ctx.Err() == nil {
 				a.logger().Warn("topic timeline admission failed", "bot", name,
 					"cause", store.RootReactionPersistenceCause(err))

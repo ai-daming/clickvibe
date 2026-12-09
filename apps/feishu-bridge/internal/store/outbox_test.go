@@ -1994,3 +1994,184 @@ func TestExecutionUsageCheckpointStaysLocalAndDeduplicated(t *testing.T) {
 		t.Fatalf("checkpoint entered outbound delivery: %+v %v", items, err)
 	}
 }
+
+// TestPrepareExecutionCreateTextFallbackConversion covers the F1 store
+// contract (issue #417 review): one transaction completes the refused
+// execution anchor create without a receipt and stages the derived
+// <key>/text row with the exact fallback text, the archived card snapshot
+// and the row's recipient scope; replays and non-qualifying rows are
+// refused without any state change.
+func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	fallbackText := "已收到你的答复，任务已重新排队，继续处理。\n收到回复（飞书）：用方案A"
+	newReplyCreate := func() {
+		t.Helper()
+		payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root", ExecutionTaskID: "t1",
+			IntakeCard: &IntakeCard{Anchor: executionTestAnchor, CardOnly: true, ReplyCard: true, Phase: "queued",
+				ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor, Bot: "bot", ChatID: "oc_chat",
+			RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newReplyCreate()
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, ""); err == nil {
+		t.Fatal("empty fallback text accepted")
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, fallbackText); err != nil {
+		t.Fatalf("qualifying reply-card create refused: %v", err)
+	}
+	refused, err := db.OutboxItem(ctx, executionTestAnchor)
+	if err != nil || refused.Status != OutboxSent || refused.MessageID != "" {
+		t.Fatalf("refused create row = %+v, %v; want sent without a receipt", refused, err)
+	}
+	derived, err := db.OutboxItem(ctx, executionTestAnchor+"/text")
+	if err != nil || derived.Status != OutboxPending {
+		t.Fatalf("derived text row = %+v, %v; want pending", derived, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(derived.Payload, &p); err != nil || p.Text != fallbackText ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.ReplyCard ||
+		p.ReplyTo != "om_root" || p.ExecutionTaskID != "t1" {
+		t.Fatalf("derived payload = %+v (%v)", p, err)
+	}
+	// The refused row can never be converted twice, and a replayed refusal
+	// on the completed row is refused without touching the derived row.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second conversion = %v, want ErrConflict", err)
+	}
+	again, err := db.OutboxItem(ctx, executionTestAnchor+"/text")
+	if err != nil || again.Status != OutboxPending || again.ID != derived.ID {
+		t.Fatalf("replay changed the derived row: %+v %v", again, err)
+	}
+
+	// Plain progress creates and non-anchor card rows keep the create-retry
+	// contract and are refused.
+	progress := executionTestAnchor + "/resume/3"
+	progressPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root",
+		IntakeCard: &IntakeCard{Anchor: progress, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: progress, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, progress, fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain progress create converted: %v", err)
+	}
+	update := executionTestAnchor + "/update/9"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: update, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, update, fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update row converted: %v", err)
+	}
+
+	// A qualifying finished create converts with its carried final text.
+	finished := executionTestAnchor + "/resume/4"
+	finishedPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root", Text: "已合并交付",
+		IntakeCard: &IntakeCard{Anchor: finished, CardOnly: true, Phase: "merged", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: finished, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", IssueKey: "o/r#1", Payload: finishedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, finished, "已合并交付"); err != nil {
+		t.Fatalf("finished create refused: %v", err)
+	}
+	finalRow, err := db.OutboxItem(ctx, finished+"/text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(finalRow.Payload, &p); err != nil || p.Text != "已合并交付" ||
+		p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.Finished {
+		t.Fatalf("finished fallback payload = %+v", p)
+	}
+}
+
+// TestExecutionCreateFallbackRowDeliversThroughCompletion proves the
+// derived text row is an ordinary posted message: its completion records a
+// visible timeline row (card=0) scoped to the bound topic, and the refused
+// anchor row itself never records one.
+func TestExecutionCreateFallbackRowDeliversThroughCompletion(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root",
+		IntakeCard: &IntakeCard{Anchor: executionTestAnchor, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "已收到你的答复，任务已重新排队，继续处理。"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, executionTestAnchor+"/text", "om_fallback_text", "ot_thread"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.db.Query("SELECT message_id, card, source FROM topic_messages ORDER BY id") // golangci: db is *Store
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []struct {
+		messageID string
+		card      int
+		source    string
+	}
+	for rows.Next() {
+		var row struct {
+			messageID string
+			card      int
+			source    string
+		}
+		if err := rows.Scan(&row.messageID, &row.card, &row.source); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].messageID != "om_fallback_text" || got[0].card != 0 || got[0].source != "outbox" {
+		t.Fatalf("timeline rows after the fallback delivery = %+v, want one visible text row", got)
+	}
+}
+
+// TestExecutionCardOutboxKeyPlans pins the outbox key probes the
+// execution-card create/receipt path relies on (the issue #417 review
+// plan checks): every lookup stays an index point lookup or a bounded
+// key-span range — no table scan, no per-row extraction.
+func TestExecutionCardOutboxKeyPlans(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1"
+	for _, tc := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"latest progress / resume CAS", latestExecutionCardQuery, []any{anchor, anchor + "/", anchor + "0"}},
+		{"latest ID in claim", "SELECT id FROM outbox WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1", []any{anchor, anchor + "/", anchor + "0"}},
+		{"anchor point lookup", "SELECT " + outboxColumns + " FROM outbox WHERE key=?", []any{anchor}},
+	} {
+		plan, err := explain(t, db, tc.sql, tc.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		details := strings.Join(plan, " | ")
+		if strings.Contains(details, "SCAN") || !strings.Contains(details, "SEARCH outbox USING") {
+			t.Fatalf("%s: %s", tc.name, details)
+		}
+		t.Logf("%s: %s", tc.name, details)
+	}
+}

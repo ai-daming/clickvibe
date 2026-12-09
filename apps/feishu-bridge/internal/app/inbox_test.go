@@ -633,6 +633,21 @@ func TestInboxAdmissionRecordsDurableTimelineEvidence(t *testing.T) {
 	if rootID != "om_card_topic" || threadID != "om_card_thread" {
 		t.Fatalf("aliases lost: %q %q", rootID, threadID)
 	}
+	// The normalized Feishu CreateTime rides along as the comparable server
+	// creation fact (issue #417 review), beside the local admission instant.
+	var localAt, remoteAt int64
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT created_at, remote_created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, msg.MessageID).Scan(&localAt, &remoteAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if remoteAt != msg.CreatedAt.UnixMilli() {
+		t.Fatalf("inbound server creation fact = %d, want the normalized CreateTime %d", remoteAt, msg.CreatedAt.UnixMilli())
+	}
+	if remoteAt == 0 || localAt == 0 {
+		t.Fatalf("timeline timestamps missing: local=%d remote=%d", localAt, remoteAt)
+	}
 
 	// The evidence outlives inbox completion, which erases inbound payloads.
 	h.pollInbound(t, ctx)

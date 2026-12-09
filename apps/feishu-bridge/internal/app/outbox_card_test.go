@@ -40,7 +40,6 @@ const (
 	execCardUpdateKey = execCardAnchor + "/update/state/reviewing/2"
 	reviewingHeader   = "点点正在审查代码"
 	execCardToken     = "local-test-token"
-	execCardPatchPath = "/open-apis/im/v1/messages/" + execCardMessage
 )
 
 // execCardFixture models the one Feishu card message an execution-card
@@ -56,6 +55,7 @@ type execCardFixture struct {
 	patches           atomic.Int32
 	reads             atomic.Int32
 	textReplies       atomic.Int32 // ordinary text sends on the topic root
+	createAttempts    atomic.Int32 // every interactive card create POST, refused or not
 	dropFirst         bool         // apply the card, then tear the connection
 	failFirstAuth     bool         // first tenant-token request answers 503
 	patchStatus       int          // nonzero: respond with this refusal/5xx status
@@ -69,6 +69,21 @@ type execCardFixture struct {
 	// without recording content: a post-dispatch create failure whose
 	// Feishu UUID dedupe keeps the retry idempotent.
 	failNextCardReply atomic.Bool
+	// rejectNextReviewCreate makes exactly one interactive reply POST answer
+	// 400 — Feishu definitively processed and refused the card render —
+	// without recording content, so the refused create is deterministic on
+	// any re-observation.
+	rejectNextReviewCreate bool
+	// failAfterCreate records the interactive create in the UUID dedupe
+	// registry and only then answers 500: an uncertain outcome whose card
+	// may exist remotely. The retry's stable UUID must recover the same
+	// message id with the ORIGINAL server create_time, never a fresh one.
+	failAfterCreate atomic.Bool
+	// createsByUUID reproduces Feishu's create-message dedupe semantics:
+	// the client UUID of every recorded interactive create maps to the
+	// message id and the server create_time (milliseconds) Feishu assigned.
+	createsByUUID map[string]createdCardReceipt
+	createCounter int
 	// patchAccept is the card header the PATCH handler requires inside the
 	// content (default: the reviewing header); merged compact rows set the
 	// merged header instead. lastPatch captures the last applied content
@@ -117,9 +132,105 @@ func (fx *execCardFixture) createdCard() string {
 	return fx.createCard
 }
 
+// createdCardReceipt is one recorded interactive create: the message id
+// Feishu assigned and the server creation timestamp the response carried.
+type createdCardReceipt struct {
+	messageID    string
+	createTimeMS int64
+}
+
+// replyReply models the Feishu reply endpoint: ordinary text replies are
+// recorded and acknowledged with the fixed new-message receipt; interactive
+// card creates carry Feishu's UUID dedupe semantics — a recorded UUID
+// returns the original message id and its original server create_time (a
+// retried create can never fork a second card), a definitively refused
+// create answers 400 without registering, and both failure shapes answer
+// 500 (failNextCardReply before any record, failAfterCreate after
+// registering, so the retry recovers the same card through the stable
+// UUID). Every successful create response carries the create_time the real
+// API returns, and each create gets its own message id.
+func (fx *execCardFixture) replyReply(t *testing.T, w http.ResponseWriter, r *http.Request, h *harness) {
+	t.Helper()
+	var body struct {
+		MsgType string `json:"msg_type"`
+		UUID    string `json:"uuid"`
+		Content string `json:"content"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.MsgType != "interactive" {
+		// Ordinary text sends (the finished rejection fallback path replies
+		// on the topic root through the SDK Reply endpoint).
+		var content struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(body.Content), &content)
+		fx.textReplies.Add(1)
+		fx.replyMu.Lock()
+		fx.replyTexts = append(fx.replyTexts, content.Text)
+		fx.replyMu.Unlock()
+		if fx.onTextReply != nil {
+			fx.onTextReply(r.Context(), h.db, body.UUID, content.Text)
+		}
+		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
+		return
+	}
+	fx.createAttempts.Add(1)
+	fx.replyMu.Lock()
+	defer fx.replyMu.Unlock()
+	if receipt, seen := fx.createsByUUID[body.UUID]; seen {
+		// Feishu UUID dedupe: the first recorded create for this client UUID
+		// is returned unchanged, including its original create_time.
+		fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"message_id":%q,"root_id":"om_root1","create_time":"%d"}}`,
+			receipt.messageID, receipt.createTimeMS)
+		return
+	}
+	// The outage flag arms exactly one failing create POST; the refusal
+	// variant turns that one failure into a definite 400 instead.
+	if fx.failNextCardReply.CompareAndSwap(true, false) {
+		if fx.rejectNextReviewCreate {
+			fx.rejectNextReviewCreate = false
+			http.Error(w, "card create refused", http.StatusBadRequest)
+			return
+		}
+		http.Error(w, "card create outage", http.StatusInternalServerError)
+		return
+	}
+	// The create lands (registered for UUID dedupe) from here on.
+	receipt := fx.recordCreateLocked(body.UUID)
+	if fx.failAfterCreate.CompareAndSwap(true, false) {
+		http.Error(w, "card create response lost", http.StatusInternalServerError)
+		return
+	}
+	fx.cardReplies.Add(1)
+	fx.createCard = body.Content
+	fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"message_id":%q,"root_id":"om_root1","create_time":"%d"}}`,
+		receipt.messageID, receipt.createTimeMS)
+}
+
+// recordCreateLocked assigns the next message id and server create_time
+// under the request's client UUID. The first create keeps the historical
+// transport id the older assertions pin; every later create gets a
+// distinct id.
+func (fx *execCardFixture) recordCreateLocked(uuid string) createdCardReceipt {
+	fx.createCounter++
+	id := fmt.Sprintf("om_card_%d", fx.createCounter)
+	if fx.createCounter == 1 {
+		id = execCardMessage
+	}
+	receipt := createdCardReceipt{messageID: id, createTimeMS: time.Now().UnixMilli()}
+	if fx.createsByUUID == nil {
+		fx.createsByUUID = map[string]createdCardReceipt{}
+	}
+	fx.createsByUUID[uuid] = receipt
+	return receipt
+}
+
 func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 	t.Helper()
 	h := newHarness(t)
+	if fx.createsByUUID == nil {
+		fx.createsByUUID = map[string]createdCardReceipt{}
+	}
 	h.app.Logger = slog.New(slog.NewTextHandler(&fx.logs, nil))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/open-apis/auth/", func(w http.ResponseWriter, r *http.Request) {
@@ -130,8 +241,16 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		}
 		fmt.Fprint(w, `{"code":0,"tenant_access_token":"`+execCardToken+`","expire":7200}`)
 	})
-	mux.HandleFunc(execCardPatchPath, func(w http.ResponseWriter, r *http.Request) {
+	// One catch-all models the Feishu message endpoints for every delivered
+	// message id: interactive creates and text sends via <id>/reply, card
+	// PATCHes via <id>, and the readback probe (which must stay at zero).
+	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		rest := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+		if strings.HasSuffix(rest, "/reply") {
+			fx.replyReply(t, w, r, h)
+			return
+		}
 		switch r.Method {
 		case http.MethodPatch:
 			attempt := fx.patches.Add(1)
@@ -183,44 +302,6 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		default:
 			http.NotFound(w, r)
 		}
-	})
-	mux.HandleFunc("/open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
-		// Ordinary text sends (the finished rejection fallback path replies
-		// on the topic root through the SDK Reply endpoint).
-		w.Header().Set("Content-Type", "application/json")
-		var body struct {
-			MsgType string `json:"msg_type"`
-			UUID    string `json:"uuid"`
-			Content string `json:"content"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		var text string
-		if body.MsgType != "interactive" {
-			var content struct {
-				Text string `json:"text"`
-			}
-			_ = json.Unmarshal([]byte(body.Content), &content)
-			text = content.Text
-			fx.textReplies.Add(1)
-			fx.replyMu.Lock()
-			fx.replyTexts = append(fx.replyTexts, text)
-			fx.replyMu.Unlock()
-			if fx.onTextReply != nil {
-				fx.onTextReply(r.Context(), h.db, body.UUID, text)
-			}
-		} else {
-			if fx.failNextCardReply.CompareAndSwap(true, false) {
-				http.Error(w, "card create outage", http.StatusInternalServerError)
-				return
-			}
-			fx.cardReplies.Add(1)
-			fx.replyMu.Lock()
-			fx.createCard = body.Content
-			fx.replyMu.Unlock()
-			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"`+execCardMessage+`","root_id":"om_root1"}}`)
-			return
-		}
-		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

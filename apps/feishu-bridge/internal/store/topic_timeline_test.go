@@ -475,3 +475,226 @@ func TestTopicTimelineClassifiesIntakeCardCreatesAsVisible(t *testing.T) {
 		t.Fatalf("intake create / patch receipt / reaction classification = %+v, want one visible intake create", got)
 	}
 }
+
+// createReceiptAnchor is the F2 ordering fixture (issue #417 review): an
+// anchor whose create completes through CompleteOutboxCreate so its
+// timeline row carries the Feishu server creation timestamp the response
+// provided.
+func createReceiptAnchor(t *testing.T, ctx context.Context, db *Store, key, messageID string, sentAtMS int64) Outbox {
+	t.Helper()
+	payload := []byte(`{"reply_to":"om_root","intake_card":{"anchor":"` + key + `","phase":"running","finished":false,"card_only":true}}`)
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := db.BeginOutbox(ctx, key); err != nil || !eligible {
+		t.Fatalf("begin anchor: %v %v", eligible, err)
+	}
+	if err := db.CompleteOutboxCreate(ctx, key, messageID, "ot_thread", sentAtMS); err != nil {
+		t.Fatal(err)
+	}
+	anchor, err := db.OutboxItem(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return anchor
+}
+
+// TestTopicBelowServerCreationFactsDecideOrdering pins the authoritative
+// ordering supplement: with the card's server creation time and the inbound
+// message's own, the comparison is definitive in both directions. A message
+// the server created between a failed attempt and the successful retry that
+// delivered the card stays ABOVE it (a lower timeline id no longer forces a
+// bottom card), while a message created after the card is below even when
+// its admission landed before the completion.
+func TestTopicBelowServerCreationFactsDecideOrdering(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	base := time.Now().Add(-time.Hour)
+	belowCutoff := base.Add(time.Minute)
+	beforeCard := base.Add(2 * time.Minute)
+	afterCard := base.Add(4 * time.Minute)
+	// Admission-only legacy row, recorded before the card row (a lower id),
+	// created before the card: above by server facts.
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_before_card", Source: "inbound",
+		CreatedAt: beforeCard, RemoteCreatedAt: beforeCard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Authoritative row created after the card but admitted before its
+	// completion: below by server facts despite the lower id.
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_after_card", Source: "inbound",
+		CreatedAt: belowCutoff, RemoteCreatedAt: afterCard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := createReceiptAnchor(t, ctx, db, "execution-card:o/r#1", "om_server_card", beforeCard.Add(time.Minute).UnixMilli())
+
+	below, err := db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	if err != nil || !below {
+		t.Fatalf("message created after the card not accounted below: %v %v", below, err)
+	}
+	// Removing the genuinely-below message clears the evidence: the earlier
+	// server creation keeps the other message above the card even though a
+	// failed attempt preceded its admission.
+	if _, err := db.db.Exec("DELETE FROM topic_messages WHERE message_id='om_after_card'"); err != nil { // golangci: db is *Store
+		t.Fatal(err)
+	}
+	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_server_card", anchor)
+	if err != nil || below {
+		t.Fatalf("message created before the retry's card counted as below: %v %v", below, err)
+	}
+}
+
+// TestTopicBelowMissingServerFactsStayConservative pins the compatibility
+// boundary: rows without their own server fact and receipts without a
+// create_time keep the conservative dispatch baseline — an admission at or
+// after the first attempt counts as below even though the ordering is
+// genuinely unprovable. The topic_messages.created_at column keeps its
+// local observation semantics; remote_created_at stays 0 for both sides.
+func TestTopicBelowMissingServerFactsStayConservative(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	legacy := Outbox{Key: "execution-card:o/r#1", Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1",
+		Payload: []byte(`{"reply_to":"om_root","intake_card":{"anchor":"execution-card:o/r#1","phase":"running","finished":false,"card_only":true}}`)}
+	if _, err := db.EnqueueOutbox(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := db.BeginOutbox(ctx, legacy.Key); err != nil || !eligible {
+		t.Fatalf("begin: %v %v", eligible, err)
+	}
+	// Admitted while the failed first POST was in flight, with no usable
+	// CreateTime on either side.
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_no_fact", Source: "inbound", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, legacy.Key, "om_plain_card"); err != nil {
+		t.Fatal(err)
+	}
+	anchor, err := db.OutboxItem(ctx, legacy.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	below, err := db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_plain_card", anchor)
+	if err != nil || !below {
+		t.Fatalf("conservative baseline changed for factless rows: %v %v", below, err)
+	}
+	// A message with a server fact above a factless card keeps the same
+	// conservative direction: the server time is comparable to nothing, so
+	// the dispatch baseline decides.
+	if err := db.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_fact_no_card_fact", Source: "inbound",
+		CreatedAt: time.Now().Add(-time.Hour), RemoteCreatedAt: time.Now().Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	below, err = db.TopicVisibleMessageBelowCard(ctx, "bot", "oc_chat", "om_root", "ot_thread", "om_plain_card", anchor)
+	if err != nil || !below {
+		t.Fatalf("server fact without a card fact must keep the baseline: %v %v", below, err)
+	}
+}
+
+// TestTopicBelowQueryPlansStayIndexBound pins the probe plans of the
+// authoritative supplements: both walk the same covering alias indexes as
+// the originals, with no table scan and no per-row extraction.
+func TestTopicBelowQueryPlansStayIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	for _, tc := range []struct{ name, query string }{
+		{"server-fact supplement", topicBelowInboundServerQuery("root_id")},
+		{"admission-only supplement", topicBelowInboundAdmissionQuery("thread_id")},
+		{"legacy all-inbound supplement", topicBelowInboundQuery("root_id")},
+		{"unknown-position fallback", topicBelowByTimeQuery("thread_id")},
+	} {
+		plan, err := explain(t, db, tc.query, "bot", "oc_chat", "om_root", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(plan, "\n")
+		if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "topic_message_") {
+			t.Fatalf("%s plan is not index-bound:\n%s", tc.name, joined)
+		}
+		t.Logf("%s plan:\n  %s", tc.name, strings.Join(plan, "\n  "))
+	}
+	// The position lookup now also reads the server creation fact and stays
+	// an exact unique-index hit.
+	plan, err := explain(t, db, "SELECT id, remote_created_at FROM topic_messages WHERE bot=? AND message_id=?", "bot", "om_card")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(plan, "\n"); strings.Contains(joined, "SCAN") || !strings.Contains(joined, "topic_message_id") {
+		t.Fatalf("position lookup plan misses the unique index:\n%s", joined)
+	}
+}
+
+// TestTopicTimelineColumnMigrationIsAdditive pins the upgrade path of the
+// remote_created_at column (issue #417 review): a database written by a
+// binary before the column existed reopens with the column present, legacy
+// rows keep 0 (local observation semantics, no backfill), and new rows can
+// carry the server fact beside untouched rows.
+func TestTopicTimelineColumnMigrationIsAdditive(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/legacy.sqlite"
+	{
+		db, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reproduce a pre-column database: recreate the table with the old
+		// shape and one legacy row, stamped at the current version.
+		if _, err := db.db.Exec("DROP TABLE topic_messages"); err != nil { // golangci: db is *Store
+			t.Fatal(err)
+		}
+		if _, err := db.db.Exec(`CREATE TABLE topic_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	root_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	message_id TEXT NOT NULL,
+	card INTEGER NOT NULL DEFAULT 0,
+	source TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.db.Exec("INSERT INTO topic_messages (bot,chat_id,root_id,thread_id,message_id,card,source,created_at)" +
+			" VALUES ('bot','oc_chat','om_root','ot_thread','om_legacy_row',0,'inbound',12345)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen with the additive column: %v", err)
+	}
+	defer reopened.Close()
+	var remote int64
+	if err := reopened.db.QueryRow("SELECT remote_created_at FROM topic_messages WHERE message_id='om_legacy_row'").Scan(&remote); err != nil || remote != 0 {
+		t.Fatalf("legacy row remote_created_at = %d (%v), want the untouched default 0", remote, err)
+	}
+	if err := reopened.RecordTopicMessage(ctx, TopicMessage{
+		Bot: "bot", ChatID: "oc_chat", RootID: "om_root", ThreadID: "ot_thread",
+		MessageID: "om_new_row", Source: "inbound",
+		CreatedAt: time.UnixMilli(6789), RemoteCreatedAt: time.UnixMilli(4321),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var localAt, remoteAt int64
+	if err := reopened.db.QueryRow("SELECT created_at, remote_created_at FROM topic_messages WHERE message_id='om_new_row'").Scan(&localAt, &remoteAt); err != nil {
+		t.Fatal(err)
+	}
+	if localAt != 6789 || remoteAt != 4321 {
+		t.Fatalf("new row facts = (local %d, remote %d), want (6789, 4321)", localAt, remoteAt)
+	}
+}
