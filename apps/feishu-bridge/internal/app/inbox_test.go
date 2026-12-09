@@ -597,3 +597,83 @@ func TestInboxAliasBridgePreservesFailureAndAckOrder(t *testing.T) {
 		t.Fatalf("expected one recorded turn per routed message despite ack retry, got %d: %v", len(turns), err)
 	}
 }
+
+// TestInboxAdmissionRecordsDurableTimelineEvidence is the issue #417 inbox
+// contract: an admitted bound-topic reply records its topic-timeline row at
+// admission — outside inbound_events, so the evidence survives inbox
+// completion (which erases the payload) and retries — while duplicates,
+// other chats and alias-free messages never invent rows.
+func TestInboxAdmissionRecordsDurableTimelineEvidence(t *testing.T) {
+	ctx := t.Context()
+	h := newInboxHarness(t, inboxDaemonTransport(nil))
+
+	msg := baseMessage("reply-event", "om_reply", testRequester, time.Now())
+	msg.RootID, msg.ThreadID, msg.Text = "om_card_topic", "om_card_thread", "用方案A"
+	h.admit(t, ctx, msg)
+
+	rows := func() int {
+		var n int
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=? AND message_id=?", testBotName, msg.MessageID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := rows(); n != 1 {
+		t.Fatalf("admission recorded %d timeline rows", n)
+	}
+	var rootID, threadID string
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT root_id, thread_id FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, msg.MessageID).Scan(&rootID, &threadID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rootID != "om_card_topic" || threadID != "om_card_thread" {
+		t.Fatalf("aliases lost: %q %q", rootID, threadID)
+	}
+
+	// The evidence outlives inbox completion, which erases inbound payloads.
+	h.pollInbound(t, ctx)
+	var payload []byte
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT payload FROM inbound_events WHERE bot=? AND event_id=?",
+			testBotName, "reply-event").Scan(&payload)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("completed inbound payload not erased: %d bytes", len(payload))
+	}
+	if n := rows(); n != 1 {
+		t.Fatalf("completion lost the timeline row: %d", n)
+	}
+
+	// Redelivery and duplicates stay one row.
+	msg2 := msg
+	msg2.EventID = "reply-event-replay"
+	h.admit(t, ctx, msg2)
+	if n := rows(); n != 1 {
+		t.Fatalf("duplicate message invented evidence: %d", n)
+	}
+
+	// Alias-free and foreign-chat messages never match a topic.
+	plain := baseMessage("plain-event", "om_plain", testRequester, time.Now())
+	plain.Text = "闲聊"
+	h.admit(t, ctx, plain)
+	foreign := baseMessage("foreign-event", "om_foreign", testRequester, time.Now())
+	foreign.ChatID = "oc_other"
+	foreign.RootID = "om_card_topic"
+	foreign.Text = "别的群"
+	h.admit(t, ctx, foreign)
+	var total int
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=?", testBotName).Scan(&total)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("alias-free or foreign-chat evidence recorded: %d rows", total)
+	}
+}

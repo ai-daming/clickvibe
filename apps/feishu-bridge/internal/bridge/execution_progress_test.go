@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -1532,10 +1533,116 @@ func TestExecutionUsageReconnectDraftReceiptProof(t *testing.T) {
 			}
 			previous := snapshot(stateReviewing, tc.latest)
 			previous.ExecutionCardPatchMessageID = tc.patchTarget
-			proven, err := svc.proveBoundExecutionCard(ctx, ref, latest, previous, "worker")
+			proven, err := svc.proveBoundExecutionCard(ctx, ref, latest, previous)
 			if err != nil || proven != tc.want {
 				t.Fatalf("proven=%v, want %v, err=%v", proven, tc.want, err)
 			}
 		})
+	}
+}
+
+// TestQueuedReplyNeverReopensClosedCard is the issue #417 regression: an
+// accepted human reply that re-queues a needs_input task must open a NEW
+// card instead of patching the closed waiting card back open, running and
+// reviewing then update that new anchor in place, late usage evidence keeps
+// checkpointing without touching the frozen record, and a replayed accepted
+// revision stays deduplicated.
+func TestQueuedReplyNeverReopensClosedCard(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	ctx := t.Context()
+	seedBinding(t, st, testIssue, testRequester, stateNeedsInput)
+	anchor := executionCardKey(testIssue)
+	running := taskRef{taskID: "t1", issueKey: testIssue, state: stateRunning, rootMessage: "omroot_7",
+		mode: "compact", bot: testBot, chatID: testChat, threadID: "ot_thread_7", revision: 9}
+	if _, err := svc.enqueueExecutionLine(ctx, running, "8", "Lead 已开始", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waiting := running
+	waiting.state, waiting.revision, waiting.lastNotifiedState = stateNeedsInput, 10, stateNeedsInput
+	if _, err := svc.enqueueExecutionLine(ctx, waiting, "state/needs_input/10", "", executionWaitingText,
+		time.Now(), nil, nil, store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedCard := decodePayload(t, closed).IntakeCard
+	if !closedCard.Finished || !closedCard.WaitingForInput || closedCard.Phase != stateNeedsInput {
+		t.Fatalf("needs_input card = %+v", closedCard)
+	}
+
+	// The bug: task.updated queued with the accepted reply must not patch
+	// the closed card open — it opens the round's new card.
+	queued := waiting
+	queued.state, queued.revision, queued.lastNotifiedState = stateQueued, 11, stateNeedsInput
+	reply := &executionReply{eventID: "11", metadata: daemonclient.HumanReply{Source: "feishu", Summary: "用方案A"}}
+	enqueued, err := svc.enqueueExecutionLine(ctx, queued, "11", "", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, reply, executionUsageDelta{}, nil, nil)
+	if err != nil || !enqueued {
+		t.Fatalf("queued reply = %v, %v", enqueued, err)
+	}
+	replyItem, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replyCard := decodePayload(t, replyItem).IntakeCard
+	if replyItem.Key == closed.Key || replyCard.Anchor != replyItem.Key || replyCard.Finished ||
+		replyCard.Phase != stateQueued || !replyCard.ReplyCard ||
+		len(replyCard.ExecutionSteps) != 1 || replyCard.ExecutionSteps[0].Text != "收到回复（飞书）：用方案A" {
+		t.Fatalf("reply card = %s %+v", replyItem.Key, replyCard)
+	}
+	if still, err := st.OutboxItem(ctx, closed.Key); err != nil {
+		t.Fatal(err)
+	} else if payload := decodePayload(t, still); !payload.IntakeCard.Finished || !payload.IntakeCard.WaitingForInput {
+		t.Fatalf("closed card was patched open: %+v", payload.IntakeCard)
+	}
+
+	// Running and reviewing transitions update the reply card in place.
+	runningAgain := queued
+	runningAgain.state, runningAgain.revision, runningAgain.lastNotifiedState = stateRunning, 12, stateQueued
+	if _, err := svc.enqueueExecutionLine(ctx, runningAgain, "state/running/12", "", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil || item.Key != replyItem.Key+"/update/state/running/12" {
+		t.Fatalf("running transition = %s (%v)", item.Key, err)
+	}
+	card := decodePayload(t, item).IntakeCard
+	if card.Anchor != replyItem.Key || card.Phase != stateRunning || card.Finished || !card.ReplyCard {
+		t.Fatalf("running reply card = %+v", card)
+	}
+
+	// Late usage evidence on the frozen waiting card checkpoints without a
+	// card write.
+	frozen := waiting
+	usage := executionUsageDelta{runID: 9, RunUsage: store.RunUsage{Role: "worker", ActorID: "w-9",
+		TokensIn: ptrInt64(900)}}
+	if _, err := svc.enqueueExecutionLine(ctx, frozen, "13", "", "", time.Time{}, nil, nil,
+		store.ExecutionNotice{}, nil, nil, usage, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countKeys(t, st, anchor+"/update/state/needs_input/"); n != 1 {
+		t.Fatalf("frozen card gained late updates: %d (%v)", n, pendingKeys(t, st))
+	}
+	checkpoint, err := st.LatestExecutionUsageCheckpoint(ctx, executionUsageKey(taskRef{issueKey: testIssue, taskID: "t1"}))
+	if err != nil || !containsJSON(checkpoint.Payload, `"tokens_in":900`) {
+		t.Fatalf("frozen usage checkpoint lost counters: %s %v", checkpoint.Payload, err)
+	}
+
+	// A replayed accepted revision stays deduplicated: no new snapshot.
+	before, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enqueued, err := svc.enqueueExecutionLine(ctx, queued, "99", "", "", time.Now(), nil, nil,
+		store.ExecutionNotice{}, nil, reply, executionUsageDelta{}, nil, nil); enqueued ||
+		err != nil && !errors.Is(err, errStaleExecutionReply) {
+		t.Fatalf("reply replay = %v, %v", enqueued, err)
+	}
+	if after, err := st.LatestExecutionCardProgress(ctx, anchor); err != nil || after.ID != before.ID {
+		t.Fatalf("reply replay created a snapshot: %s vs %s (%v)", after.Key, before.Key, err)
 	}
 }

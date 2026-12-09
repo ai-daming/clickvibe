@@ -78,16 +78,24 @@ func TestExecutionReplyQueuePersistsAcrossNodeRestart(t *testing.T) {
 	running := queued
 	running.State, running.Revision = stateRunning, 12
 	send("23", "task.updated", running)
-	send("24", "run.started", daemonclient.RunLifecycle{TaskID: running.ID, Role: "lead", RunID: 42})
 	resumed, resumedCard := latestCard()
-	if resumedCard.IntakeCard.Phase != stateRunning || resumedCard.IntakeCard.Anchor == anchor ||
+	// Issue #417: the queued reply card is the round's anchor — running
+	// updates it in place instead of opening yet another card that repeats
+	// the reply.
+	if resumed.Key != anchor+"/update/state/running/12" || resumedCard.IntakeCard.Anchor != anchor ||
+		resumedCard.IntakeCard.Phase != stateRunning || !resumedCard.IntakeCard.ReplyCard ||
 		!slices.Equal(resumedCard.IntakeCard.ExecutionSteps, want) {
-		t.Fatalf("resumed card = %+v", resumedCard.IntakeCard)
+		t.Fatalf("resumed card = %s %+v", resumed.Key, resumedCard.IntakeCard)
+	}
+	send("24", "run.started", daemonclient.RunLifecycle{TaskID: running.ID, Role: "lead", RunID: 42})
+	latest, _ := latestCard()
+	if latest.Key != anchor+"/update/24" {
+		t.Fatalf("run progress left the reply card: %s", latest.Key)
 	}
 
 	node = newNode()
 	send("25", "task.updated", echo) // stale accepted revision with a fresh SSE id
-	if latest, _ := latestCard(); latest.ID != resumed.ID {
+	if after, _ := latestCard(); after.ID != latest.ID {
 		t.Fatal("stale reply created a new card snapshot")
 	}
 	binding, err := st.BindingByIssue(t.Context(), testIssue)
@@ -940,6 +948,10 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	send("19", "task.updated", waiting)
 	waitForCursor("19")
 	closed := latest()
+	closedItem, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if closed.IntakeCard == nil || !closed.IntakeCard.Finished || closed.Text != "等待补充信息" ||
 		len(closed.IntakeCard.Workers) != 2 || !slices.Equal(closed.IntakeCard.ExecutionSteps, open.IntakeCard.ExecutionSteps) ||
 		!reflect.DeepEqual(closed.IntakeCard.Groups, open.IntakeCard.Groups) {
@@ -949,13 +961,13 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	send("20", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Type: "thinking", TS: at.Add(2 * time.Second),
 		AnalysisSummary: "先验证组件接口，再迁移页面。"})
 	waitForCursor("20")
-	background := latest()
-	if background.Text != "等待补充信息" || !background.IntakeCard.Finished ||
-		background.IntakeCard.Workers[1].Activity != "正在思考 · 先验证组件接口，再迁移页面。" ||
-		!slices.Equal(groupTexts(*findExecutionGroup(background.IntakeCard, "worker", "", 9)),
-			[]string{"读取 web/src/FlowBoardPage.tsx", "查找项目文件 · rg -l 'Dialog|Drawer' src/",
-				"正在思考 · 先验证组件接口，再迁移页面。"}) {
-		t.Fatalf("worker activity was lost while waiting for input: %+v", background.IntakeCard)
+	// Issue #417: the closed waiting card is frozen — background worker
+	// activity no longer repaints it, and its per-run counters checkpoint
+	// locally instead.
+	backgroundItem, background := latestExecutionCard(t, st, anchor)
+	if backgroundItem.ID != closedItem.ID || background.Text != "等待补充信息" || !background.IntakeCard.Finished ||
+		background.IntakeCard.Workers[1].Activity != search {
+		t.Fatalf("frozen waiting card changed: %+v vs %+v", background.IntakeCard, closed.IntakeCard)
 	}
 
 	running.Revision = waiting.Revision + 1
@@ -976,11 +988,12 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		!slices.Equal(resumed.IntakeCard.Workers, background.IntakeCard.Workers[1:]) ||
 		len(resumed.IntakeCard.ExecutionSteps) != 1 || resumed.IntakeCard.ExecutionSteps[0].Text != "已收到回复，继续执行" ||
 		// Issue #288: the resumed card keeps the rolling window of the one
-		// still-running worker and rebuilds role groups from the fresh round.
+		// still-running worker and rebuilds role groups from the fresh round;
+		// issue #417: the frozen waiting card's last thinking frame stayed
+		// checkpoint-only, so the window ends at the search command.
 		len(resumed.IntakeCard.Groups) != 1 || resumed.IntakeCard.Groups[0].RunID != 9 ||
 		!slices.Equal(groupTexts(resumed.IntakeCard.Groups[0]),
-			[]string{"读取 web/src/FlowBoardPage.tsx", "查找项目文件 · rg -l 'Dialog|Drawer' src/",
-				"正在思考 · 先验证组件接口，再迁移页面。"}) {
+			[]string{"已派发", "读取 web/src/FlowBoardPage.tsx", "查找项目文件 · rg -l 'Dialog|Drawer' src/"}) {
 		t.Fatalf("new card after reply = %+v", resumed.IntakeCard)
 	}
 	send("23", "task.updated", running) // replay before another run starts
@@ -1118,8 +1131,9 @@ func TestExecutionCardResumesAfterManualPause(t *testing.T) {
 // transitions (reached by SSE/resync via notifyIndexedTask) must refresh the
 // existing card phase promptly without any intermediate progress frames —
 // including entering merging with no reviewer activity — while active-to-
-// same-active replays stay suppressed; waiting and merged snapshots persist
-// their phases and merged stays idempotent.
+// same-active replays stay suppressed; the waiting snapshot persists its
+// phase and then freezes the anchor, so a later merged transition never
+// repaints the closed record (issue #417).
 func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
 	svc, st := newTestService(t, testRoute("compact"))
 	daemon := newMockDaemon()
@@ -1195,28 +1209,29 @@ func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
 			item.Key, card, pendingKeys(t, st))
 	}
 
-	// Waiting persists needs_input on the folded card.
+	// Waiting persists needs_input on the folded card and freezes the
+	// anchor (issue #417): a later merged transition is a lifecycle change
+	// on a closed card, so it never repaints the frozen record — the
+	// delivery confirmation still goes out as the ordinary merged text.
 	waiting := testTask("needs_input")
 	waiting.Revision = duplicate.Revision + 1
 	daemon.setTask(waiting, testAttention(kindNeedsInput, 22, waiting.Revision))
 	send("16", "task.updated", waiting)
-	if _, card := latestCard(); !card.Finished || !card.WaitingForInput || card.Phase != stateNeedsInput {
-		t.Fatalf("waiting card = %+v", card)
+	closedItem, closedCard := latestCard()
+	if !closedCard.Finished || !closedCard.WaitingForInput || closedCard.Phase != stateNeedsInput {
+		t.Fatalf("waiting card = %+v", closedCard)
 	}
-
-	// Merged persists its final phase and replays stay idempotent.
 	merged := testTask("merged")
 	merged.Revision = waiting.Revision + 1
 	daemon.setTask(merged, nil)
 	send("17", "task.updated", merged)
-	mergedItem, mergedCard := latestCard()
-	if !mergedCard.Finished || mergedCard.Phase != stateMerged || mergedItem.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) {
-		t.Fatalf("merged card = %+v, key = %s", mergedCard, mergedItem.Key)
+	if item, card := latestCard(); item.ID != closedItem.ID || card.Phase != stateNeedsInput || card.Finished != closedCard.Finished {
+		t.Fatalf("merged transition must not repaint the frozen waiting card: key = %s, card = %+v", item.Key, card)
 	}
 	send("18", "task.updated", merged) // same-state replay
-	if item, card := latestCard(); item.ID != mergedItem.ID || card.Phase != stateMerged ||
-		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
-		t.Fatalf("merged replay must stay idempotent: key = %s, keys = %v", item.Key, pendingKeys(t, st))
+	if item, card := latestCard(); item.ID != closedItem.ID || card.Phase != stateNeedsInput ||
+		countKeys(t, st, anchor+"/update/state/merged/") != 0 {
+		t.Fatalf("frozen anchor must ignore merged replays: key = %s, keys = %v", item.Key, pendingKeys(t, st))
 	}
 }
 
@@ -2757,7 +2772,9 @@ func testExecutionUsageReconnect(t *testing.T, counterOnly bool) {
 	}
 	scenarios := []scenario{
 		{"active", stateReviewing, stateReviewing, "t1", "worker", store.OutboxSent, false, true, false},
-		{"waiting Worker", stateNeedsInput, stateNeedsInput, "t1", "worker", "", false, true, false},
+		// Issue #417: a closed waiting card is frozen, so usage refreshes
+		// checkpoint locally instead of patching it.
+		{"waiting Worker", stateNeedsInput, stateNeedsInput, "t1", "worker", "", false, false, false},
 		{"waiting Lead", stateNeedsInput, stateNeedsInput, "t1", "lead", "", false, false, false},
 		{"phase has moved on", stateRunning, stateMerged, "t1", "worker", "", false, false, false},
 		{"topic changed", stateRunning, stateRunning, "t1", "worker", "", true, false, false},
@@ -3065,6 +3082,19 @@ func TestExecutionUsageReconnectActivity(t *testing.T) {
 			}
 
 			latest, payload := latestExecutionCard(t, db, anchor)
+			if tc.waiting {
+				// Issue #417: the closed waiting card is frozen — reconnect
+				// activity checkpoints its counters without repainting it.
+				if latest.Key != before.Key || !bytes.Equal(latest.Payload, before.Payload) {
+					t.Fatalf("frozen waiting card changed: %s", latest.Key)
+				}
+				checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, executionUsageKey(ref))
+				if err != nil || !strings.Contains(string(checkpoint.Payload), `"tokens_in":1200`) ||
+					!strings.Contains(string(checkpoint.Payload), `"tokens_out":20`) {
+					t.Fatalf("waiting checkpoint lost counters: %s %v", checkpoint.Payload, err)
+				}
+				return
+			}
 			if tc.attemptedCreate || tc.uncertainAnchor || tc.differentTopic || tc.claimedPatch {
 				if latest.Key != before.Key || !bytes.Equal(latest.Payload, before.Payload) {
 					t.Fatalf("unverified card changed: %s", latest.Key)

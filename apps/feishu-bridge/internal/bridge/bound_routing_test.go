@@ -498,3 +498,71 @@ func TestSteerAcknowledgementDoesNotReadQueue(t *testing.T) {
 		t.Fatalf("unexpected acknowledgement %q", got)
 	}
 }
+
+// TestAcceptedReplyAckSuppressedWhenCardOwnsStatus is the issue #417 ack
+// suppression: with an execution card present in a compact route, an
+// accepted needs_input answer that requeues the task records its durable
+// outcome WITHOUT the duplicate success text and without the scheduling-only
+// queue reads, while replaying the same message stays a no-op. A binding
+// without a card keeps the plain acknowledgement.
+func TestAcceptedReplyAckSuppressedWhenCardOwnsStatus(t *testing.T) {
+	t.Run("card owns the status", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		daemon.setMutationResult(map[string]any{
+			"id": "t1", "issue_key": testIssue, "repo": testRepo,
+			"issue_number": 7, "state": "queued", "revision": 4,
+		})
+		daemon.setNodeInfo(&daemonclient.NodeInfo{NodeID: testNode, Healthy: true}, 0)
+		anchor := executionCardKey(testIssue)
+		card := store.IntakeCard{Anchor: anchor, Phase: stateNeedsInput, Finished: true, WaitingForInput: true, CardOnly: true}
+		payload, err := json.Marshal(store.OutboundPayload{ExecutionTaskID: "t1", IntakeCard: &card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{
+			Key: anchor, IssueKey: testIssue, Bot: testBot, ChatID: testChat,
+			RootMessageID: "omroot_7", ThreadID: "ot_thread_7", Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteOutbox(t.Context(), anchor, "om_card"); err != nil {
+			t.Fatal(err)
+		}
+
+		deliver(t, svc, testOther, "蓝色")
+
+		if _, err := st.OutboxItem(t.Context(), testActKey); !isNotFound(err) {
+			t.Fatalf("duplicate success text must be suppressed when the card owns the ack: %v", err)
+		}
+		recorded, err := st.ActionOutcomeRecorded(t.Context(), store.ActionKey(testBot, testMsgID))
+		if err != nil || !recorded {
+			t.Fatalf("durable outcome missing: %v %v", recorded, err)
+		}
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/reply") {
+			t.Fatalf("queue reads or extra daemon writes on the suppressed path: %+v", calls)
+		}
+
+		// The redelivered message replays the recorded plan: no second write.
+		deliver(t, svc, testOther, "蓝色")
+		calls = daemon.recorded()
+		if len(calls) != 1 {
+			t.Fatalf("replay re-dispatched the accepted action: %+v", calls)
+		}
+	})
+
+	t.Run("cardless binding keeps the plain ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		daemon.setMutationResult(map[string]any{
+			"id": "t1", "issue_key": testIssue, "repo": testRepo,
+			"issue_number": 7, "state": "queued", "revision": 4,
+		})
+		// A failed snapshot probe degrades silently, exactly as the plain
+		// cardless acknowledgement path always has.
+		daemon.setSnapshotFailure(http.StatusServiceUnavailable)
+		deliver(t, svc, testOther, "蓝色")
+		if got := outboxText(t, st, testActKey); got != "已收到你的答复，任务已重新排队，继续处理。" {
+			t.Fatalf("cardless ack changed: %q", got)
+		}
+	})
+}

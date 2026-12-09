@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
@@ -70,6 +71,22 @@ func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feish
 		}
 		if !admitted {
 			a.logger().Debug("duplicate event ignored", "bot", name)
+			return nil
+		}
+		// Issue #417: durable topic-timeline evidence for the incoming
+		// message. It lives outside inbound_events (whose payload is erased
+		// at completion) so it survives inbox completion and retries. A
+		// recording failure never fails admission — the message still
+		// processes; the timeline just misses this one observation.
+		if msg.RootID != "" || msg.ThreadID != "" {
+			if err := a.Store.RecordTopicMessage(ctx, store.TopicMessage{
+				Bot: name, ChatID: msg.ChatID,
+				RootID: msg.RootID, ThreadID: msg.ThreadID,
+				MessageID: msg.MessageID, CreatedAt: time.Now(),
+			}); err != nil && ctx.Err() == nil {
+				a.logger().Warn("topic timeline admission failed", "bot", name,
+					"cause", store.RootReactionPersistenceCause(err))
+			}
 		}
 		return nil
 	}

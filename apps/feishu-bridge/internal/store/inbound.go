@@ -99,6 +99,20 @@ func (s *Store) RecordActionOutcome(ctx context.Context, key string, item Outbox
 	})
 }
 
+// RecordActionOutcomeQuiet commits the first outcome marker without an
+// outbox row (issue #417): the accepted action stays durably completed and
+// idempotent for replays, but no duplicate success text is scheduled when
+// the execution card already owns the status acknowledgement.
+func (s *Store) RecordActionOutcomeQuiet(ctx context.Context, key string) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		inserted, err := insertActionRecord(tx, key, actionOutcomeSuffix, ms(s.now()))
+		if err != nil || !inserted {
+			return err
+		}
+		return nil
+	})
+}
+
 func insertActionRecord(tx *Tx, key, suffix string, createdAt int64) (bool, error) {
 	result, err := tx.Exec(`
 		INSERT INTO actions (key,payload,created_at)

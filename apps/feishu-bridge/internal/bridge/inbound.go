@@ -653,6 +653,17 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		return nil
 	}
 	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
+		// Issue #417: an accepted inbound reply that sends the task back to
+		// the queue is acknowledged by the execution card itself — the reply
+		// opens (or updates) the card that shows the accepted answer and the
+		// queued phase. The duplicate success text is suppressed while the
+		// durable outcome stays recorded, and the scheduling-only queue
+		// snapshot reads are skipped with it. Quiet routes, discussion
+		// replies, refusals and uncertain outcomes keep their own texts, and
+		// a binding without any execution card still gets the plain ack.
+		if s.cardOwnsReplyAcknowledgement(ctx, binding) {
+			return s.Store.RecordActionOutcomeQuiet(ctx, plan.Key)
+		}
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue
@@ -662,6 +673,19 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		}
 	}
 	return s.recordActionOutcome(ctx, binding, msg, plan, text)
+}
+
+// cardOwnsReplyAcknowledgement reports whether an execution card will carry
+// the accepted reply's status for this binding: compact/verbose routes with
+// a card anchor in the local store. Quiet routes have no execution cards,
+// and cardless bindings fall back to the plain success text.
+func (s *Service) cardOwnsReplyAcknowledgement(ctx context.Context, binding *store.Binding) bool {
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok || route.NotifyMode == config.NotifyQuiet {
+		return false
+	}
+	_, err := s.Store.LatestExecutionCardProgress(ctx, executionCardKey(binding.IssueKey))
+	return !isNotFound(err) && err == nil
 }
 
 // uncertainActionHint renders the phase-specific uncertain-write notice:

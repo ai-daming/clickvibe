@@ -5,6 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,13 +23,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
 func testLogger() *slog.Logger {
@@ -240,30 +239,27 @@ func TestExecutionReplyCardsFromSSE(t *testing.T) {
 			send("11", event)
 			queuedReply := event.HumanReply != nil && !tc.direct
 			if queuedReply {
-				h.feishu.mu.Lock()
-				h.feishu.failNextPatch = tc.failPatch
-				h.feishu.mu.Unlock()
-				h.pollOutbox(t, ctx)
 				h.pollOutbox(t, ctx)
 				h.feishu.mu.Lock()
 				writes := slices.Clone(h.feishu.cards)
 				h.feishu.mu.Unlock()
-				if len(writes) != 2 || writes[1].method != http.MethodPatch {
-					t.Fatalf("queued card writes = %d, want the existing card and one PATCH", len(writes))
+				// Issue #417: the accepted reply opens a NEW card below the
+				// closed waiting card instead of patching that card back open.
+				if len(writes) != 2 || writes[1].method != http.MethodPost || writes[1].target != root {
+					t.Fatalf("queued reply card writes = %d (%+v), want the closed card POST plus one new card POST", len(writes), writes)
 				}
 				checkExecutionReplyCard(t, tc.name+"-queued", writes[1].content, "等待调度", tc.line, secret)
-				if tc.failPatch {
-					item, err := h.db.OutboxItem(ctx, anchor+"/update/11")
-					if err != nil || item.Status != store.OutboxParked {
-						t.Fatalf("ambiguous Feishu PATCH = %s, %v", item.Status, err)
-					}
-				}
 			}
 
 			if !tc.direct {
 				event.HumanReply = nil
 				event.State, event.Revision = "running", 13
 				send("12", event)
+			}
+			if queuedReply && tc.failPatch {
+				h.feishu.mu.Lock()
+				h.feishu.failNextPatch = true
+				h.feishu.mu.Unlock()
 			}
 			h.pollOutbox(t, ctx)
 			h.feishu.mu.Lock()
@@ -273,10 +269,49 @@ func TestExecutionReplyCardsFromSSE(t *testing.T) {
 			if queuedReply {
 				wantWrites++
 			}
-			if len(writes) != wantWrites || writes[wantWrites-1].method != http.MethodPost || writes[wantWrites-1].target != root {
-				t.Fatalf("resumed card writes = %d, want %d with a new card in the original thread", len(writes), wantWrites)
+			if len(writes) != wantWrites {
+				t.Fatalf("resumed card writes = %d, want %d", len(writes), wantWrites)
 			}
-			checkExecutionReplyCard(t, tc.name+"-running", writes[wantWrites-1].content, "点点正在开发中", tc.line, secret)
+			if !queuedReply {
+				if writes[1].method != http.MethodPost || writes[1].target != root {
+					t.Fatalf("resumed card write = %+v, want a new card POST in the original thread", writes[1])
+				}
+				checkExecutionReplyCard(t, tc.name+"-running", writes[1].content, "点点正在开发中", tc.line, secret)
+			} else {
+				// The reply card POST received its own distinct message id
+				// (om_sent_reply_2 vs the closed card om_sent_reply); the
+				// running transition PATCHes exactly that card and never the
+				// frozen waiting card.
+				resumedCard, err := h.db.LatestExecutionCardProgress(ctx, anchor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replyCard, _, _ := strings.Cut(resumedCard.Key, "/update/")
+				replyCardMessage := "om_sent_reply_2"
+				if writes[2].method != http.MethodPatch || writes[2].target != replyCardMessage {
+					t.Fatalf("running write = %+v, want a PATCH of the new reply card %s, never the closed card om_sent_reply", writes[2], replyCardMessage)
+				}
+				checkExecutionReplyCard(t, tc.name+"-running", writes[2].content, "点点正在开发中", tc.line, secret)
+				updateKey := replyCard + "/update/state/running/13"
+				if tc.failPatch {
+					// The uncertain PATCH stays parked against the new anchor's
+					// update row and no later poll retries or re-PATCHes it.
+					item, err := h.db.OutboxItem(ctx, updateKey)
+					if err != nil || item.Status != store.OutboxParked {
+						t.Fatalf("ambiguous Feishu PATCH on %s = %s, %v", updateKey, item.Status, err)
+					}
+					h.pollOutbox(t, ctx)
+					h.feishu.mu.Lock()
+					retried := slices.Clone(h.feishu.cards)
+					h.feishu.mu.Unlock()
+					if len(retried) != len(writes) {
+						t.Fatalf("parked patch retried: %d writes after re-poll", len(retried))
+					}
+					if item, err := h.db.OutboxItem(ctx, updateKey); err != nil || item.Status != store.OutboxParked {
+						t.Fatalf("parked patch left parking: %s, %v", item.Status, err)
+					}
+				}
+			}
 			h.daemon.mu.Lock()
 			defer h.daemon.mu.Unlock()
 			if len(h.daemon.actions) != 0 || len(h.daemon.scans) != 0 {

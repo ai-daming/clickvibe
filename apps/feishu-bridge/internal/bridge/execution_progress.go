@@ -1340,8 +1340,10 @@ func reusableExecutionCardRow(row store.Outbox, snapshot executionSnapshot) bool
 }
 
 // canRefreshBoundExecutionCard admits a refresh only in the binding's
-// existing scope and phase.
-func canRefreshBoundExecutionCard(ref taskRef, latest store.Outbox, previous executionSnapshot, role string) bool {
+// existing scope and phase. A closed card (finished or waiting) is a frozen
+// record (issue #417): background worker activity and usage refreshes never
+// patch it again — usage evidence checkpoints locally instead.
+func canRefreshBoundExecutionCard(ref taskRef, latest store.Outbox, previous executionSnapshot) bool {
 	card := previous.IntakeCard
 	if ref.state != "" || ref.rootMessage == "" || !boundExecutionCardScope(ref, latest, previous) ||
 		card.Phase != ref.lastNotifiedState || !reusableExecutionCardRow(latest, previous) {
@@ -1357,17 +1359,20 @@ func canRefreshBoundExecutionCard(ref taskRef, latest store.Outbox, previous exe
 	if latest.Key != card.Anchor && !strings.HasPrefix(latest.Key, card.Anchor+"/update/") {
 		return false
 	}
-	return (executionActive(card.Phase) && !card.Finished && !card.WaitingForInput) ||
-		(card.Phase == stateNeedsInput && card.Finished && card.WaitingForInput && role == "worker")
+	return executionActive(card.Phase) && !card.Finished && !card.WaitingForInput
 }
 
-func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, latest store.Outbox, previous executionSnapshot, role string) (bool, error) {
-	if !canRefreshBoundExecutionCard(ref, latest, previous, role) {
+func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, latest store.Outbox, previous executionSnapshot) (bool, error) {
+	if !canRefreshBoundExecutionCard(ref, latest, previous) {
 		return false, nil
 	}
 	anchorKey := previous.IntakeCard.Anchor
 	if latest.Key == anchorKey {
-		return true, nil
+		below, err := s.topicVisibleBelow(ctx, ref, latest.MessageID)
+		if err != nil {
+			return false, err
+		}
+		return !below, nil
 	}
 	anchor, err := s.Store.OutboxItem(ctx, anchorKey)
 	if isNotFound(err) {
@@ -1380,9 +1385,43 @@ func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, late
 	if err := json.Unmarshal(anchor.Payload, &original); err != nil {
 		return false, err
 	}
+	below, err := s.topicVisibleBelow(ctx, ref, anchor.MessageID)
+	if err != nil {
+		return false, err
+	}
+	if below {
+		return false, nil
+	}
 	return boundExecutionCardScope(ref, anchor, original) && reusableExecutionCardRow(anchor, original) &&
 		original.IntakeCard.Anchor == anchorKey &&
 		(latest.Status != store.OutboxSent || latest.MessageID == anchor.MessageID), nil
+}
+
+// topicVisibleBelow consults the durable topic timeline for visible
+// non-progress messages delivered below the card message (issue #417).
+// Messages the Bridge never observed — pre-feature anchors, missed events —
+// leave no evidence and keep in-place patching allowed.
+func (s *Service) topicVisibleBelow(ctx context.Context, ref taskRef, cardMessageID string) (bool, error) {
+	if cardMessageID == "" || ref.bot == "" || ref.chatID == "" || ref.rootMessage == "" {
+		return false, nil
+	}
+	return s.Store.TopicVisibleMessageBelowCard(ctx, ref.bot, ref.chatID, ref.rootMessage, ref.threadID, cardMessageID)
+}
+
+// executionCardBelowVisible resolves the anchor card's delivered message id
+// and checks the topic timeline for newer visible conversation below it.
+func (s *Service) executionCardBelowVisible(ctx context.Context, ref taskRef, anchorKey string) (bool, error) {
+	if anchorKey == "" {
+		return false, nil
+	}
+	anchor, err := s.Store.OutboxItem(ctx, anchorKey)
+	if isNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return s.topicVisibleBelow(ctx, ref, anchor.MessageID)
 }
 
 // enqueueExecutionLine persists one execution snapshot. A non-zero notice
@@ -1421,23 +1460,23 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		cloned := cloneExecutionCard(previous.IntakeCard)
 		previous.IntakeCard = &cloned
 	}
+	var cardProven bool
 	if ref.localProgress {
 		// A missing card still needs live discovery. With an existing card,
 		// an unproven scope can only checkpoint the counters.
 		if first {
 			return false, errNoBoundExecutionCard
 		}
-		var proven bool
 		var err error
 		if ref.rootMessage == "" {
-			proven, err = s.proveDraftExecutionCard(ctx, ref, latest, previous)
+			cardProven, err = s.proveDraftExecutionCard(ctx, ref, latest, previous)
 		} else {
-			proven, err = s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
+			cardProven, err = s.proveBoundExecutionCard(ctx, ref, latest, previous)
 		}
 		if err != nil {
 			return false, err
 		}
-		if proven {
+		if cardProven {
 			ref.state, ref.branchHighlight = previous.IntakeCard.Phase, previous.BranchHighlight
 			active, waiting = executionActive(ref.state), ref.state == stateNeedsInput
 			visual = line != "" && (active || (waiting && worker != nil))
@@ -1458,6 +1497,11 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
+	if reply != nil {
+		// Issue #417: a card opened by an accepted reply keeps being updated
+		// in place by the running/reviewing transitions that follow it.
+		card.ReplyCard = true
+	}
 	snapshot := executionSnapshot{TaskRevision: ref.revision, BranchHighlight: ref.branchHighlight}
 	snapshot.ExecutionTaskID = ref.taskID
 	if ref.state == stateMerged {
@@ -1564,10 +1608,9 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			return saveUsageOnly()
 		}
 		canPatch := previous.IntakeCard != nil && !otherTask &&
-			((active && !old.Finished && old.Phase != stateQueued && (old.Phase == ref.state || old.Phase == "")) ||
-				(waiting && old.WaitingForInput && usage.Role == "worker"))
+			(active && !old.Finished && old.Phase != stateQueued && (old.Phase == ref.state || old.Phase == ""))
 		if !canPatch && !ref.localProgress {
-			proven, err := s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
+			proven, err := s.proveBoundExecutionCard(ctx, ref, latest, previous)
 			if err != nil {
 				return false, err
 			}
@@ -1576,10 +1619,20 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		if !canPatch {
 			return saveUsageOnly()
 		}
+		// Issue #417: a newer visible topic message below the card keeps the
+		// usage refresh off the old message; counters checkpoint locally and
+		// the next eligible progress opens a new card.
+		below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor)
+		if err != nil {
+			return false, err
+		}
+		if below {
+			return saveUsageOnly()
+		}
 		old.RunUsage, old.LastUsageEvent = card.RunUsage, card.LastUsageEvent
 		old.Heartbeat = !old.Finished && (active || executionActive(old.Phase))
 		previous.ExecutionTaskID, previous.ExecutionCardPatchMessageID = ref.taskID, ""
-		_, err := s.enqueueExecutionSnapshot(ctx, ref, old.Anchor+"/update/"+eventID, previous)
+		_, err = s.enqueueExecutionSnapshot(ctx, ref, old.Anchor+"/update/"+eventID, previous)
 		return false, err
 	}
 	if reply == nil && final == "" && !resumeCheck && !visual {
@@ -1606,6 +1659,21 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			if !otherTask && final != "" && old.Finished && final == previous.Text && previous.BranchHighlight == ref.branchHighlight {
 				return false, nil
 			}
+			// Issue #417: a card closed in needs_input, ready_to_merge,
+			// reconcile, merged or cancelled is a frozen record. The update
+			// that first closes an open card still patches it (old.Finished
+			// is still false here); every later non-resume event — late
+			// worker/usage frames, lifecycle changes and replays — either
+			// opens a new card or leaves the record untouched. An attributed
+			// card is required so legacy snapshots without a task id stay
+			// resumable exactly as before.
+			closedAnchor := !otherTask && sameTask && previous.ExecutionTaskID != "" && old.Finished
+			// A queued resume carrying an accepted human reply always opens a
+			// new card instead of patching the closed one — attributed cards
+			// and legacy snapshots without a task id alike — and running and
+			// reviewing transitions then keep updating that card.
+			replyOpens := reply != nil && !otherTask && old.Finished &&
+				old.Phase != stateMerged && old.Phase != stateCancelled
 			switch {
 			case otherTask:
 				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
@@ -1613,7 +1681,18 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				if resumeCheck {
 					appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
 				}
-			case active && (old.Finished || old.Phase == stateQueued):
+			case replyOpens:
+				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+				key = card.Anchor
+				card.ReplyCard = true
+				for _, previousWorker := range old.Workers {
+					if previousWorker.Status == "running" {
+						card.Workers = append(card.Workers, previousWorker)
+					}
+				}
+				card.Groups = runningExecutionGroups(old.Groups, card.Workers)
+				card.ActiveRuns = old.ActiveRuns
+			case active && (old.Finished || (old.Phase == stateQueued && !old.ReplyCard)):
 				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
 				key = card.Anchor
 				for _, previousWorker := range old.Workers {
@@ -1635,6 +1714,10 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 						fallbackReason = "missing_metadata"
 					}
 				}
+			case closedAnchor:
+				// Frozen: per-run accounting still checkpoints without any
+				// card write, so nothing repaints the closed conversation.
+				return saveUsageOnly()
 			case resumeCheck && old.Phase == ref.state && previous.BranchHighlight == ref.branchHighlight:
 				// Same active phase already persisted: nothing to update.
 				return false, nil
@@ -1643,6 +1726,28 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				card.Timeline, card.ExecutionSteps = old.Timeline, old.ExecutionSteps
 				if previous.ExecutionTaskID == "" || previous.ExecutionTaskID == ref.taskID {
 					card.ActiveRuns = old.ActiveRuns
+				}
+				// The reply patch marks its card so running/reviewing keep
+				// updating it; a queued pause patch clears the marker again.
+				card.ReplyCard = reply != nil || old.ReplyCard && final == ""
+				// Issue #417: eligible progress on an open card with a newer
+				// visible topic message below it starts a new card — patching
+				// would jump the fresh activity above that conversation.
+				// Closure snapshots keep patching the card they close.
+				if !card.Finished || ref.state == stateQueued || ref.state == stateWaitingDeps {
+					below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor)
+					if err != nil {
+						return false, err
+					}
+					if below {
+						if ref.localProgress && !cardProven {
+							// An unproven reconnect scope only checkpoints.
+							return saveUsageOnly()
+						}
+						card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+						key = card.Anchor
+						card.ReplyCard = false
+					}
 				}
 			}
 		}

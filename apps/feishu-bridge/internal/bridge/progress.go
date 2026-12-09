@@ -497,6 +497,17 @@ func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now 
 		window.snapshot.OutboundPayload = store.OutboundPayload{
 			ReplyTo: ref.rootMessage, IntakeCard: card, ExecutionTaskID: ref.taskID,
 		}
+		// Issue #417: a newer visible topic message below the card makes the
+		// coalesced burst open a new card instead of patching the old message
+		// above that conversation. The 45s coalescing window and dispatch
+		// cadence are unchanged; the next flush patches the new anchor.
+		resumeBase := ""
+		below, err := s.executionCardBelowVisible(ctx, ref, card.Anchor)
+		if err == nil && below {
+			resumeBase = fmt.Sprintf("%s/resume/%d", executionCardKey(ref.issueKey), window.baseID)
+			card.Anchor, card.Heartbeat = resumeBase, false
+			window.snapshot.OutboundPayload.IntakeCard = card
+		}
 		encoded, err := json.Marshal(window.snapshot)
 		if err == nil {
 			item := store.Outbox{
@@ -504,7 +515,23 @@ func (s *Service) flushExecutionWindows(ctx context.Context, st *nodeState, now 
 				Bot: ref.bot, ChatID: ref.chatID, RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
 			}
 			var nextID int
-			nextID, err = s.Store.EnqueueExecutionHeartbeat(ctx, executionCardKey(ref.issueKey), window.baseID, item)
+			if resumeBase != "" {
+				item.Key = resumeBase
+				var queued bool
+				if queued, err = s.Store.EnqueueOutbox(ctx, item); err == nil {
+					if !queued {
+						delete(st.execution, taskID)
+						continue
+					}
+					var row store.Outbox
+					row, err = s.Store.OutboxItem(ctx, resumeBase)
+					if err == nil {
+						nextID = row.ID
+					}
+				}
+			} else {
+				nextID, err = s.Store.EnqueueExecutionHeartbeat(ctx, executionCardKey(ref.issueKey), window.baseID, item)
+			}
 			if err == nil && nextID == 0 {
 				delete(st.execution, taskID)
 			} else if err == nil {

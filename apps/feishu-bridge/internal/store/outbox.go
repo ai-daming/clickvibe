@@ -229,6 +229,12 @@ type IntakeCard struct {
 	// RunUsage carries the durable per-run token accounting of issue #395:
 	// one record per exact daemon run id, independent of the display windows.
 	RunUsage map[int64]RunUsage `json:"run_usage,omitempty"`
+	// ReplyCard marks a card opened by an accepted human reply (issue #417):
+	// running and reviewing transitions update that card in place instead of
+	// opening yet another card, until the card closes or a queued pause patch
+	// clears the marker. Optional with omitempty so legacy persisted payloads
+	// decode unchanged and never count as reply cards.
+	ReplyCard bool `json:"execution_reply_card,omitempty"`
 }
 
 // ExecutionRunLimit bounds the active projection and its rendered summary.
@@ -1945,16 +1951,64 @@ func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remot
 		// the eventual retry from double-sending.
 		if confirmedID != "" {
 			if isPreflightDeliveryKey(item.Key) {
-				return insertPreflightReceiptTx(tx, item.Key, s.now())
+				if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
+					return err
+				}
+				return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now())
 			}
-			return recordIntakeScopeDelivery(tx, item, s.now())
+			if err := recordIntakeScopeDelivery(tx, item, s.now()); err != nil {
+				return err
+			}
+			return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now())
 		}
 		return nil
 	})
 }
 
-// Scope confirmations use plain thread replies. Card checkpoints and locally
-// resolved rows cannot produce this receipt. Legacy sent rows stay unproven.
+// recordTopicTimelineDeliveryTx records one delivered message in the topic
+// timeline (issue #417) inside the completion transaction, so "sent" and
+// "observed" stay one durable fact. A patch of a card message never records
+// a row — patching does not move the message's timeline position — while
+// every posted message (a card-anchor creation or visible text) does. The
+// effective recipient scope follows the PendingOutbox rule: a binding for
+// the row's issue wins over blank legacy columns, so evidence stays scoped
+// to the actual bot/chat. Undecodable payloads record nothing and never
+// fail the completion.
+func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string, now time.Time) error {
+	var p OutboundPayload
+	if len(item.Payload) > 0 && json.Unmarshal(item.Payload, &p) != nil {
+		return nil
+	}
+	bot, chat, bindRoot, err := effectiveOutboxScopeTx(tx, item)
+	if err != nil {
+		return err
+	}
+	root := item.RootMessageID
+	if root == "" {
+		root = bindRoot
+	}
+	if item.Root {
+		root = messageID // the topic root message defines the root alias
+	}
+	topic := item.ThreadID
+	if topic == "" {
+		topic = thread
+	}
+	card := 0
+	if p.IntakeCard != nil {
+		if item.Key != p.IntakeCard.Anchor {
+			return nil // PATCH receipt: the anchor message keeps its position
+		}
+		card = 1
+	} else if p.Text == "" {
+		return nil // reactions, scans and other non-post completions
+	}
+	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, ms(now))
+}
+
+// recordIntakeScopeDelivery scopes a confirmed plain-text reply to its
+// Intake conversation. Card checkpoints and locally resolved rows cannot
+// produce this receipt. Legacy sent rows stay unproven.
 func recordIntakeScopeDelivery(tx *Tx, item Outbox, now time.Time) error {
 	intakeID, _, ok := prefixedIntakeKey(item.Key, "scope:")
 	if !ok || item.Root {

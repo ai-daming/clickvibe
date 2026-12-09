@@ -65,6 +65,10 @@ type execCardFixture struct {
 	firstPatchTimeout bool
 	allowTerminal     bool
 	cardReplies       atomic.Int32
+	// failNextCardReply makes exactly one interactive reply POST answer 500
+	// without recording content: a post-dispatch create failure whose
+	// Feishu UUID dedupe keeps the retry idempotent.
+	failNextCardReply atomic.Bool
 	// patchAccept is the card header the PATCH handler requires inside the
 	// content (default: the reviewing header); merged compact rows set the
 	// merged header instead. lastPatch captures the last applied content
@@ -205,6 +209,10 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 				fx.onTextReply(r.Context(), h.db, body.UUID, text)
 			}
 		} else {
+			if fx.failNextCardReply.CompareAndSwap(true, false) {
+				http.Error(w, "card create outage", http.StatusInternalServerError)
+				return
+			}
 			fx.cardReplies.Add(1)
 			fx.replyMu.Lock()
 			fx.createCard = body.Content
