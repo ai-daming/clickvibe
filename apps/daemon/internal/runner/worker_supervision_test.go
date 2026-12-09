@@ -35,7 +35,7 @@ func TestWorkerAssignmentPromptDelegatePi(t *testing.T) {
 		"Local Pi sub-execution protocol:",
 		"pi --provider zai-coding-cn --model glm-5.3-flash -p --",
 		"pi --continue --provider zai-coding-cn --model glm-5.3-flash -p --",
-		"Do NOT put full-suite regressions, long -race loops, or Browser QA / Playwright runs inside a Pi invocation",
+		"Run full-suite regressions and long -race loops yourself after Pi exits.",
 		"split the work into 2-3 short, scoped Pi calls",
 		"exit 130 or 124",
 		"no background Pi child process remains running",

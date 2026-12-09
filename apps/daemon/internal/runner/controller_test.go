@@ -143,10 +143,10 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...any) *con
 
 func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
 	t.Helper()
-	return newControllerHarnessTimeout(t, idle, reviewReport, maxWorkers, 8*time.Second, reclaim...)
+	return newControllerHarnessWithTimeout(t, 8*time.Second, idle, reviewReport, maxWorkers, reclaim...)
 }
 
-func newControllerHarnessTimeout(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, timeout time.Duration, reclaim ...any) *controllerHarness {
+func newControllerHarnessWithTimeout(t *testing.T, timeout, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	root := t.TempDir()
@@ -501,7 +501,7 @@ func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
 func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
 	// 64 sequential turns can exceed the default 8s fixture timeout
 	// under race builds and CPU contention, so give this test a 60s budget.
-	h := newControllerHarnessTimeout(t, 0, "", 0, 60*time.Second)
+	h := newControllerHarnessWithTimeout(t, 60*time.Second, 0, "", 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "repeated assignments", "a")
@@ -513,9 +513,19 @@ func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
 			}
 			nextValue(t, h.ctx, driver.initial)
 		}
-		driver.finish(t, "Assignment completed")
-		if message := nextValue(t, h.ctx, lead.steers); !strings.Contains(message, "Assignment completed") {
-			t.Fatalf("Lead did not receive assignment %d: %s", i+1, message)
+		result := fmt.Sprintf("Assignment %d completed", i+1)
+		driver.finish(t, result)
+		waitCtx, cancel := context.WithTimeout(h.ctx, 8*time.Second)
+		select {
+		case message := <-lead.steers:
+			cancel()
+			if !strings.Contains(message, result) {
+				t.Fatalf("Lead did not receive assignment %d: %s", i+1, message)
+			}
+		case <-waitCtx.Done():
+			err := waitCtx.Err()
+			cancel()
+			t.Fatalf("Lead did not receive assignment %d: %v", i+1, err)
 		}
 	}
 	h.awaitLeadMailboxEmpty(t)

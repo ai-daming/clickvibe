@@ -19,6 +19,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 	"github.com/ai-daming/clickvibe/apps/internal/reviewwait"
 )
 
@@ -177,6 +178,11 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		})
 	}
 	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, diff, frozen)
+	candidate := verification.Candidate{Commit: head}
+	if validateReviewIssue(liveIssue, task, repo) == nil {
+		candidate.IssueDigest = issueDigest
+	}
+	prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate, requirements, &pr).prompt()
 	hasManual := slices.ContainsFunc(requirements, func(r review.Requirement) bool { return r.Kind == review.Manual })
 	if hasManual {
 		prompt += "\n\nFor each manual verification requirement, provide a `manual_evidence` entry in the verdict with name, candidate_sha, the actual executed command, result (pass for a successful measurement), and an HTTPS evidence_url pointing to the retained result. Match a declared Manual command exactly."
