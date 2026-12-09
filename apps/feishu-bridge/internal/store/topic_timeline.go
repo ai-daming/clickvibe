@@ -46,17 +46,27 @@ func (s *Store) RecordTopicMessage(ctx context.Context, m TopicMessage) error {
 	case m.Bot == "", m.ChatID == "", m.MessageID == "":
 		return errors.New("topic message requires bot, chat id and message id")
 	}
-	card := 0
-	if m.Card {
-		card = 1
-	}
-	remote := int64(0)
-	if !m.RemoteCreatedAt.IsZero() {
-		remote = ms(m.RemoteCreatedAt)
-	}
 	return s.Change(ctx, func(tx *Tx) error {
-		return insertTopicMessageTx(tx, m.Bot, m.ChatID, m.RootID, m.ThreadID, m.MessageID, card, m.Source, ms(m.CreatedAt), remote)
+		return insertTopicMessageTx(tx, m.Bot, m.ChatID, m.RootID, m.ThreadID, m.MessageID,
+			topicCardFlag(m.Card), m.Source, ms(m.CreatedAt), topicRemoteMS(m.RemoteCreatedAt))
 	})
+}
+
+// topicCardFlag encodes the card anchor marker; every non-card row is 0.
+func topicCardFlag(card bool) int {
+	if card {
+		return 1
+	}
+	return 0
+}
+
+// topicRemoteMS encodes the comparable Feishu server creation fact; a zero
+// time keeps the row on its local observation instant alone.
+func topicRemoteMS(remote time.Time) int64 {
+	if remote.IsZero() {
+		return 0
+	}
+	return ms(remote)
 }
 
 func insertTopicMessageTx(tx *Tx, bot, chatID, rootID, threadID, messageID string, card int, source string, createdAt, remoteCreatedAt int64) error {

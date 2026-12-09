@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
@@ -59,38 +58,39 @@ func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feish
 		if err != nil {
 			return fmt.Errorf("normalize message: %w", err)
 		}
-		// Durable dedup + payload admission; the inbox loop owns routing.
-		admitted, err := a.Store.AdmitInbound(ctx, store.Inbound{
+		// Issue #417: durable dedup + payload admission with the
+		// topic-timeline evidence in ONE transaction (issue #417 review). A
+		// failed evidence insert rolls the admission back, so the redelivery
+		// Feishu already performs re-admits both atomically — inbox
+		// consumption can never observe an event without its evidence, and a
+		// reply whose evidence row was lost can no longer leave the old
+		// execution card PATCHable above it. The failure returns a
+		// phase-named, bounded, redacted cause before the ack; raw driver,
+		// trigger or payload text never crosses this boundary. Without topic
+		// aliases the call admits exactly as before, and a matching duplicate
+		// redelivery repairs evidence the legacy two-step admission may have
+		// lost without re-enqueuing a completed event or rewriting an
+		// existing observation.
+		var observed *store.TopicMessage
+		if msg.RootID != "" || msg.ThreadID != "" {
+			observed = &store.TopicMessage{
+				Bot: name, ChatID: msg.ChatID,
+				RootID: msg.RootID, ThreadID: msg.ThreadID,
+				MessageID: msg.MessageID, Source: "inbound",
+				RemoteCreatedAt: msg.CreatedAt,
+			}
+		}
+		admitted, err := a.Store.AdmitInboundObserved(ctx, store.Inbound{
 			Bot:       name,
 			EventID:   msg.EventID,
 			MessageID: msg.MessageID,
 			Payload:   payload,
-		})
+		}, observed)
 		if err != nil {
-			return err
+			return fmt.Errorf("inbound admission before inbox ack: %s", store.RootReactionPersistenceCause(err))
 		}
 		if !admitted {
 			a.logger().Debug("duplicate event ignored", "bot", name)
-			return nil
-		}
-		// Issue #417: durable topic-timeline evidence for the incoming
-		// message. It lives outside inbound_events (whose payload is erased
-		// at completion) so it survives inbox completion and retries. The
-		// normalized Feishu CreateTime rides along as the comparable
-		// authoritative creation fact (issue #417 review); a row without
-		// it keeps the local admission instant only. A recording failure
-		// never fails admission — the message still processes; the
-		// timeline just misses this one observation.
-		if msg.RootID != "" || msg.ThreadID != "" {
-			if err := a.Store.RecordTopicMessage(ctx, store.TopicMessage{
-				Bot: name, ChatID: msg.ChatID,
-				RootID: msg.RootID, ThreadID: msg.ThreadID,
-				MessageID: msg.MessageID, Source: "inbound", CreatedAt: time.Now(),
-				RemoteCreatedAt: msg.CreatedAt,
-			}); err != nil && ctx.Err() == nil {
-				a.logger().Warn("topic timeline admission failed", "bot", name,
-					"cause", store.RootReactionPersistenceCause(err))
-			}
 		}
 		return nil
 	}

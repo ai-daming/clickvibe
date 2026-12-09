@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -111,6 +112,204 @@ func TestInboundDedupAndPendingOrder(t *testing.T) {
 	}
 	if _, err := db.PendingInbound(ctx, 0); err == nil {
 		t.Fatal("non-positive limit must fail")
+	}
+}
+
+// TestAdmitInboundObservedAtomicEvidence is the issue #417 review F6 store
+// contract: admission and its topic-timeline evidence commit or roll back
+// together in one Change transaction. A failed evidence insert leaves neither
+// an inbox row nor evidence behind, so the redelivery Feishu already performs
+// re-admits both atomically. One observation instant stamps both rows; the
+// normalized server time and both aliases ride along. Alias-free observations
+// keep the original admission behavior, a repeated event ID for a different
+// message invents no observation, and a matching duplicate repairs evidence a
+// legacy two-step admission lost — preserving the stored admission instant,
+// never rewriting an existing observation and never re-enqueuing a completed
+// event.
+func TestAdmitInboundObservedAtomicEvidence(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const bot = "main-bot"
+
+	countEvidence := func(messageID string) int {
+		t.Helper()
+		var n int
+		if err := db.Change(ctx, func(tx *Tx) error {
+			return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=? AND message_id=?", bot, messageID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	countInbox := func(eventID string) int {
+		t.Helper()
+		var n int
+		if err := db.Change(ctx, func(tx *Tx) error {
+			return tx.QueryRow("SELECT count(*) FROM inbound_events WHERE bot=? AND event_id=?", bot, eventID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	execSQL := func(statement string) {
+		t.Helper()
+		if err := db.Change(ctx, func(tx *Tx) error {
+			_, err := tx.Exec(statement)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Alias-free observations keep the original admission behavior: no
+	// evidence row, and identity mismatches fail validation without
+	// admitting anything.
+	aliasFree := &TopicMessage{Bot: bot, ChatID: "oc_chat", MessageID: "om_af"}
+	if ok, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-af", MessageID: "om_af", Payload: []byte("{}")}, aliasFree); err != nil || !ok {
+		t.Fatalf("alias-free admission = %v, %v", ok, err)
+	}
+	if n := countEvidence("om_af"); n != 0 {
+		t.Fatalf("alias-free admission recorded %d evidence rows", n)
+	}
+	mismatch := &TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", MessageID: "om_other"}
+	if _, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-af2", MessageID: "om_af2", Payload: []byte("{}")}, mismatch); err == nil {
+		t.Fatal("observation identity mismatch must fail validation")
+	}
+	if n := countInbox("e-af2"); n != 0 {
+		t.Fatalf("rejected observation admitted an inbox row: %d", n)
+	}
+
+	// The atomic success path: one observation instant on both rows, the
+	// normalized server time and both aliases preserved.
+	remote := time.UnixMilli(1700000000000)
+	ok, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-ok", MessageID: "om_ok", Payload: []byte("{}")},
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_root", ThreadID: "om_thread", MessageID: "om_ok", Source: "inbound", RemoteCreatedAt: remote})
+	if err != nil || !ok {
+		t.Fatalf("atomic admission = %v, %v", ok, err)
+	}
+	var inboxAt, evidenceAt, evidenceRemote int64
+	var rootID, threadID, source string
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.QueryRow("SELECT created_at FROM inbound_events WHERE bot=? AND event_id=?", bot, "e-ok").Scan(&inboxAt); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT created_at, remote_created_at, root_id, thread_id, source FROM topic_messages WHERE bot=? AND message_id=?",
+			bot, "om_ok").Scan(&evidenceAt, &evidenceRemote, &rootID, &threadID, &source)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if inboxAt == 0 || inboxAt != evidenceAt {
+		t.Fatalf("observation instants diverged: inbox=%d evidence=%d", inboxAt, evidenceAt)
+	}
+	if evidenceRemote != remote.UnixMilli() || rootID != "om_root" || threadID != "om_thread" || source != "inbound" {
+		t.Fatalf("evidence facts lost: remote=%d %q %q %q", evidenceRemote, rootID, threadID, source)
+	}
+
+	// An injected evidence write failure rolls BOTH writes back and returns
+	// the classified bounded cause; the redelivery then persists both once.
+	execSQL(`CREATE TRIGGER fail_f6_evidence BEFORE INSERT ON topic_messages
+		WHEN NEW.message_id = 'om_rb'
+		BEGIN SELECT RAISE(ABORT, 'private multiline
+trigger text'); END`)
+	_, err = db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-rb", MessageID: "om_rb", Payload: []byte("{}")},
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", ThreadID: "om_t", MessageID: "om_rb", Source: "inbound", RemoteCreatedAt: remote})
+	execSQL("DROP TRIGGER fail_f6_evidence")
+	if err == nil {
+		t.Fatal("injected evidence failure must fail admission")
+	}
+	if cause := RootReactionPersistenceCause(err); cause != "constraint violation" || strings.ContainsAny(cause, "\n") || strings.Contains(cause, "private") {
+		t.Fatalf("admission failure cause not bounded and redacted: %q", cause)
+	}
+	if n := countInbox("e-rb"); n != 0 {
+		t.Fatalf("failed admission left %d inbox rows", n)
+	}
+	if n := countEvidence("om_rb"); n != 0 {
+		t.Fatalf("failed admission left %d evidence rows", n)
+	}
+	if ok, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-rb", MessageID: "om_rb", Payload: []byte("{}")},
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", ThreadID: "om_t", MessageID: "om_rb", Source: "inbound", RemoteCreatedAt: remote}); err != nil || !ok {
+		t.Fatalf("redelivery after recovery = %v, %v", ok, err)
+	}
+	if n := countEvidence("om_rb"); n != 1 {
+		t.Fatalf("recovered redelivery recorded %d evidence rows", n)
+	}
+
+	// A repeated event ID for a different message invents no observation and
+	// admits nothing.
+	if ok, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-ok", MessageID: "om_ok_b", Payload: []byte("{}")},
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", ThreadID: "om_t", MessageID: "om_ok_b", Source: "inbound", RemoteCreatedAt: remote}); err != nil || ok {
+		t.Fatalf("reused event ID for another message = %v, %v", ok, err)
+	}
+	if n := countEvidence("om_ok_b"); n != 0 {
+		t.Fatalf("reused event ID invented evidence: %d rows", n)
+	}
+	// A duplicate by message ID under a new event ID invents no observation.
+	if ok, err := db.AdmitInboundObserved(ctx, Inbound{Bot: bot, EventID: "e-ok-new", MessageID: "om_ok", Payload: []byte("{}")},
+		&TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_r", ThreadID: "om_t", MessageID: "om_ok", Source: "inbound", RemoteCreatedAt: remote}); err != nil || ok {
+		t.Fatalf("duplicate message ID under a new event = %v, %v", ok, err)
+	}
+
+	// Legacy repair: a row the prior two-step implementation admitted without
+	// evidence is healed by the matching redelivery, keeping the stored
+	// admission instant, the original aliases (first-write-wins) and never
+	// re-enqueuing a completed event.
+	legacy := Inbound{Bot: bot, EventID: "e-legacy", MessageID: "om_legacy", Payload: []byte("{}")}
+	if ok, err := db.AdmitInbound(ctx, legacy); err != nil || !ok {
+		t.Fatalf("legacy admission = %v, %v", ok, err)
+	}
+	if n := countEvidence("om_legacy"); n != 0 {
+		t.Fatalf("legacy admission invented evidence: %d rows", n)
+	}
+	repair := &TopicMessage{Bot: bot, ChatID: "oc_chat", RootID: "om_lr", ThreadID: "om_lt", MessageID: "om_legacy", Source: "inbound", RemoteCreatedAt: remote}
+	if ok, err := db.AdmitInboundObserved(ctx, legacy, repair); err != nil || ok {
+		t.Fatalf("legacy repair redelivery = %v, %v", ok, err)
+	}
+	var storedAt, legacyEvidenceAt int64
+	var legacyRoot string
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.QueryRow("SELECT created_at FROM inbound_events WHERE bot=? AND event_id=?", bot, "e-legacy").Scan(&storedAt); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT created_at, root_id FROM topic_messages WHERE bot=? AND message_id=?", bot, "om_legacy").Scan(&legacyEvidenceAt, &legacyRoot)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if storedAt == 0 || legacyEvidenceAt != storedAt {
+		t.Fatalf("repair lost the stored admission instant: evidence=%d stored=%d", legacyEvidenceAt, storedAt)
+	}
+	if legacyRoot != "om_lr" {
+		t.Fatalf("repair lost the aliases: %q", legacyRoot)
+	}
+	// First-write-wins: a redelivery with different aliases changes nothing.
+	moved := *repair
+	moved.RootID, moved.ThreadID = "om_moved", "om_moved_t"
+	if ok, err := db.AdmitInboundObserved(ctx, legacy, &moved); err != nil || ok {
+		t.Fatalf("moved-alias redelivery = %v, %v", ok, err)
+	}
+	if n := countEvidence("om_legacy"); n != 1 {
+		t.Fatalf("moved-alias redelivery grew the evidence to %d rows", n)
+	}
+	// A completed legacy event is never re-enqueued by the repair.
+	if err := db.CompleteInbound(ctx, bot, "e-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.AdmitInboundObserved(ctx, legacy, repair); err != nil || ok {
+		t.Fatalf("completed redelivery = %v, %v", ok, err)
+	}
+	if n := countInbox("e-legacy"); n != 1 {
+		t.Fatalf("completed redelivery re-enqueued the event: %d rows", n)
+	}
+	var status string
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.QueryRow("SELECT status FROM inbound_events WHERE bot=? AND event_id=?", bot, "e-legacy").Scan(&status)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status != InboundComplete {
+		t.Fatalf("completed redelivery changed the stored status to %q", status)
+	}
+	if n := countEvidence("om_legacy"); n != 1 {
+		t.Fatalf("completed redelivery changed the evidence: %d rows", n)
 	}
 }
 

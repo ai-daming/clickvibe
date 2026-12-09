@@ -1118,6 +1118,139 @@ func TestDelayedCallbackWithServerFactKeepsCardPatchable(t *testing.T) {
 	}
 }
 
+// TestInboundEvidenceFailureRollsBackAdmissionAndBlocksOldCardPatch is the
+// issue #417 review F6 regression: admission and its topic-timeline evidence
+// commit or roll back together through the real callback. An injected local
+// write failure fails the callback before the ack with a phase-named,
+// bounded, redacted cause (never the raw multiline trigger text) and leaves
+// neither an inbox row nor evidence behind. The redelivery Feishu already
+// performs then admits both once; repeated duplicates stay one inbox row and
+// one evidence row; inbox completion keeps the evidence; and the pending
+// phase PATCH probe sees the recovered reply below the card, so the old card
+// is never PATCHed above it — zero old-card PATCH writes.
+func TestInboundEvidenceFailureRollsBackAdmissionAndBlocksOldCardPatch(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+
+	msg := baseMessage("evt_f6_rollback", "om_f6_reply", testRequester, time.Now().Add(time.Second))
+	msg.RootID, msg.ThreadID, msg.Text = "om_root1", "om_thread", "后续进展如何"
+	execSQL := func(statement string) {
+		t.Helper()
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec(statement)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const privateCause = "private-line1\nprivate-line2 secret=token"
+	execSQL(`CREATE TRIGGER fail_f6_topic_observation BEFORE INSERT ON topic_messages
+		WHEN NEW.message_id = 'om_f6_reply'
+		BEGIN SELECT RAISE(ABORT, '` + privateCause + `'); END`)
+	callback := h.app.onMessage(testBotName, h.app.Config.Bots[testBotName])
+
+	firstErr := callback(ctx, msg)
+	if firstErr == nil {
+		t.Fatal("a failed timeline evidence insert must fail admission before the ack")
+	}
+	rendered := firstErr.Error()
+	if strings.ContainsRune(rendered, '\n') || strings.Contains(rendered, "private") ||
+		strings.Contains(rendered, "secret") || strings.Contains(rendered, "token") ||
+		strings.Contains(rendered, "om_f6_reply") || len(rendered) > 200 {
+		t.Fatalf("admission failure leaked an unbounded or unredacted cause: %q", rendered)
+	}
+	if !strings.Contains(rendered, "inbound admission") {
+		t.Fatalf("admission failure does not name the phase: %q", rendered)
+	}
+	evidence := func() int {
+		t.Helper()
+		var n int
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=? AND message_id=?",
+				testBotName, msg.MessageID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if h.pendingInbound(t, ctx)[msg.MessageID] {
+		t.Fatal("the failed admission left an inbox row behind")
+	}
+	if n := evidence(); n != 0 {
+		t.Fatalf("the failed admission left %d evidence rows behind", n)
+	}
+
+	// The database recovers; the same Feishu event is redelivered and both
+	// rows persist exactly once, sharing one observation instant.
+	execSQL("DROP TRIGGER fail_f6_topic_observation")
+	if err := callback(ctx, msg); err != nil {
+		t.Fatalf("redelivery after recovery failed: %v", err)
+	}
+	if !h.pendingInbound(t, ctx)[msg.MessageID] {
+		t.Fatal("the redelivery did not admit the event")
+	}
+	if n := evidence(); n != 1 {
+		t.Fatalf("the redelivery recorded %d evidence rows, want 1", n)
+	}
+	var inboxAt, evidenceAt, remoteAt int64
+	var rootID, threadID, source string
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.QueryRow("SELECT created_at FROM inbound_events WHERE bot=? AND event_id=?",
+			testBotName, msg.EventID).Scan(&inboxAt); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT created_at, remote_created_at, root_id, thread_id, source FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, msg.MessageID).Scan(&evidenceAt, &remoteAt, &rootID, &threadID, &source)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if inboxAt == 0 || inboxAt != evidenceAt {
+		t.Fatalf("admission and evidence observation instants diverged: inbox=%d evidence=%d", inboxAt, evidenceAt)
+	}
+	if remoteAt != msg.CreatedAt.UnixMilli() {
+		t.Fatalf("evidence server fact = %d, want the normalized CreateTime %d", remoteAt, msg.CreatedAt.UnixMilli())
+	}
+	if rootID != "om_root1" || threadID != "om_thread" || source != "inbound" {
+		t.Fatalf("evidence aliases or source lost: %q %q %q", rootID, threadID, source)
+	}
+
+	// Repeated duplicates stay one inbox row and one evidence row.
+	for range 2 {
+		if err := callback(ctx, msg); err != nil {
+			t.Fatalf("duplicate delivery failed: %v", err)
+		}
+	}
+	if n := evidence(); n != 1 {
+		t.Fatalf("duplicates grew the evidence to %d rows", n)
+	}
+	if n := len(h.pendingInbound(t, ctx)); n != 1 {
+		t.Fatalf("duplicates grew the inbox to %d rows", n)
+	}
+
+	// The evidence outlives inbox completion, which erases the payload.
+	h.pollInbound(t, ctx)
+	if h.pendingInbound(t, ctx)[msg.MessageID] {
+		t.Fatal("unmatched chatter did not complete")
+	}
+	if n := evidence(); n != 1 {
+		t.Fatalf("inbox completion lost the evidence row: %d", n)
+	}
+
+	// The recovered reply keeps the old card covered: the pending phase
+	// PATCH completes without writing and the old card stays unpatched.
+	progressKey := timelineCardAnchor + "/update/41"
+	queueExecCardRow(t, ctx, h, progressKey, "", true)
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, progressKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("covered progress row = %s %q %q, want completed without a PATCH", status, receipt, marker)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("old card %s was PATCHed above the recovered reply: %d writes", execCardMessage, fx.patches.Load())
+	}
+}
+
 // queueExecutionAnchorCreateRow enqueues one refused-anchor create row with
 // an explicit snapshot, so direct active/final creates can exercise the
 // fallback wording derivation.
