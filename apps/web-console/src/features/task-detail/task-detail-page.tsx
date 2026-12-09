@@ -33,7 +33,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ExternalLink } from 'lucide-react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
@@ -165,7 +165,8 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   // The context client keeps every read/write/refresh inside the provider tree.
   const queryClient = useQueryClient()
   const isDesktop = useIsDesktop()
-  const [tab, setTab] = useState<TabId>('controls')
+  const [searchParams] = useSearchParams()
+  const [tab, setTab] = useState<TabId>(() => (searchParams.get('tab') === 'logs' ? 'logs' : 'controls'))
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [drafts, setDrafts] = useState<ActionDrafts>({})
   const [reviewDraft, setReviewDraft] = useState<{ scope: string; value: string } | null>(null)

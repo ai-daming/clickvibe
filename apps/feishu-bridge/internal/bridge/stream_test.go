@@ -688,14 +688,15 @@ func TestVerboseProgressAggregation(t *testing.T) {
 			}
 		}
 		must(daemon.sendEvent("11", "run.progress", daemonclientProgress(1, 1000)))
-		counters := daemonclientProgress(2, 51200)
+		must(daemon.sendEvent("12", "run.progress", daemonclientProgress(2, 51200)))
+		counters := daemonclientProgress(3, 120000)
 		counters["tokens_in"] = 1200
-		must(daemon.sendEvent("12", "run.progress", counters))
+		must(daemon.sendEvent("13", "run.progress", counters))
 		// Fold the frames before advancing the injected clock: the window's
 		// anchor timestamp comes from that clock.
 		waitFor(t, st, func() bool {
 			c, err := st.Cursor(context.Background(), testNode)
-			return err == nil && c == "12"
+			return err == nil && c == "13"
 		}, "progress frames folded")
 		clock.Advance(60 * time.Millisecond)
 		waitFor(t, st, func() bool { return countKeys(t, st, "progress:") == 1 }, "progress flush")
@@ -781,7 +782,7 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: previous}); err != nil {
+	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, IssueKey: testIssue, Payload: previous}); err != nil {
 		t.Fatal(err)
 	}
 	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
@@ -793,12 +794,13 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 	}
 	sendRunFrame(t, svc, node, "101", "run.progress", heartbeat)
 	sendRunFrame(t, svc, node, "102", "run.progress", heartbeat)
+	flushDueExecutionProgress(t, svc, node)
 	item, payload := latestExecutionCard(t, st, anchor)
 	want := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1,
 		Label: "组件接入", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
 	if item.Key != anchor+"/update/101" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) ||
 		!slices.Equal(payload.IntakeCard.ExecutionSteps, []store.ExecutionStep{legacyStep}) {
-		t.Fatalf("heartbeat must persist actor metadata only: %s %+v", item.Key, payload.IntakeCard)
+		t.Fatalf("heartbeat must preserve legacy history and reconcile actor metadata: %s %+v", item.Key, payload.IntakeCard)
 	}
 
 	round2 := daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2}
@@ -828,7 +830,12 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 }
 
 func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
+	origFlush := defaultProgressFlushEvery
+	defaultProgressFlushEvery = 5 * time.Millisecond
+	t.Cleanup(func() { defaultProgressFlushEvery = origFlush })
 	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
 	daemon := newMockDaemon()
 	ctx := context.Background()
 	seedBinding(t, st, testIssue, testRequester, "running")
@@ -876,6 +883,8 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移",
 		Type: "bash", Action: `bash cd web && rg -l 'Dialog|Drawer' src/ | head -30`})
 	waitForCursor("18")
+	clock.Advance(store.ExecutionHeartbeatInterval)
+	waitFor(t, st, func() bool { return latest().IntakeCard.LastExecutionEvent == 18 }, "coalesced worker activity")
 	open := latest()
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
 		t.Fatalf("open card = %+v", open)
@@ -1859,7 +1868,7 @@ func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
 	}
 
 	anchor := executionCardKey(testIssue)
-	send("11", "thinking", "")
+	send("11", "bash", "bash go test ./...")
 	_, before := latestExecutionCard(t, st, anchor)
 	send("12", "transport_notice", "reconnect 2/5")
 	send("13", "transport_notice", "reconnect 3/5")
@@ -1933,7 +1942,7 @@ func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
 	}
 	if err := daemon.sendEvent("11", "run.progress", daemonclient.Progress{
 		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
-		Type: "thinking", TS: t0,
+		Type: "thinking", AnalysisSummary: "正在核对执行结果", TS: t0,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1957,7 +1966,7 @@ func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
 	// Issue #288: notice counts and time ranges survive inside the actor's
 	// grouped window; the same-label distinct actor keeps its own window.
 	group, other := card.IntakeCard.Groups[0], card.IntakeCard.Groups[1]
-	if !slices.Equal(groupTexts(group), []string{"正在思考", "连接重试中（2/5）"}) ||
+	if !slices.Equal(groupTexts(group), []string{"正在思考 · 正在核对执行结果", "连接重试中（2/5）"}) ||
 		len(group.Events) != 2 || group.Events[1].Count != 2 ||
 		!group.Events[1].Since.Equal(t0) || !group.Events[1].At.Equal(t0.Add(5*time.Second)) {
 		t.Fatalf("consecutive group lost its time range and count: %+v", group.Events)
@@ -2465,6 +2474,11 @@ func TestExecutionUsageOnlyProgressSnapshot(t *testing.T) {
 
 func TestExecutionUsageLifecycleSSE(t *testing.T) {
 	svc, db := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	originalTick := defaultProgressFlushEvery
+	defaultProgressFlushEvery = 5 * time.Millisecond
+	t.Cleanup(func() { defaultProgressFlushEvery = originalTick })
 	ctx := t.Context()
 	running := testTask(stateRunning)
 	seedBinding(t, db, testIssue, testRequester, stateRunning)
@@ -2493,6 +2507,14 @@ func TestExecutionUsageLifecycleSSE(t *testing.T) {
 		waitCursor(id)
 	}
 	anchor := executionCardKey(testIssue)
+	flush := func(eventID string) {
+		t.Helper()
+		clock.Advance(store.ExecutionHeartbeatInterval)
+		waitFor(t, db, func() bool {
+			_, err := db.OutboxItem(ctx, anchor+"/update/"+eventID)
+			return err == nil
+		}, "coalesced heartbeat "+eventID)
+	}
 	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
 	send("11", "run.model_resolved", map[string]any{
 		"run_id": 8, "role": "worker", "model": "old-model",
@@ -2510,13 +2532,17 @@ func TestExecutionUsageLifecycleSSE(t *testing.T) {
 	send("14", "run.progress", map[string]any{
 		"run_id": 8, "role": "worker", "actor_id": "w-a", "type": "thinking", "ts": at.Add(time.Second),
 	})
+	flush("14")
 	_, beforeFold := latestExecutionCard(t, db, anchor)
 	send("15", "run.progress", map[string]any{
 		"run_id": 8, "role": "worker", "actor_id": "w-a", "type": "thinking", "ts": at.Add(2 * time.Second),
 		"tokens_in": 1200, "tokens_out": 70,
 	})
+	flush("15")
 	item, afterFold := latestExecutionCard(t, db, anchor)
-	if item.Key != anchor+"/update/15" || !slices.Equal(beforeFold.IntakeCard.Workers, afterFold.IntakeCard.Workers) ||
+	if item.Key != anchor+"/update/15" || len(afterFold.IntakeCard.Workers) != len(beforeFold.IntakeCard.Workers) ||
+		afterFold.IntakeCard.Workers[0].Activity != beforeFold.IntakeCard.Workers[0].Activity ||
+		!afterFold.IntakeCard.ActiveRuns[0].LastObservedAt.Equal(at.Add(2*time.Second)) ||
 		!reflect.DeepEqual(beforeFold.IntakeCard.Groups, afterFold.IntakeCard.Groups) {
 		t.Fatalf("folded activity should checkpoint counters only: %s %+v", item.Key, afterFold.IntakeCard)
 	}
@@ -2543,6 +2569,7 @@ func TestExecutionUsageLifecycleSSE(t *testing.T) {
 		"run_id": 8, "role": "worker", "type": "thinking", "ts": at.Add(5 * time.Second),
 		"tokens_in": 1900, "tokens_out": 80,
 	})
+	flush("20")
 	item, late := latestExecutionCard(t, db, anchor)
 	if item.Key != anchor+"/update/20" || !slices.Equal(current.IntakeCard.Workers, late.IntakeCard.Workers) ||
 		!reflect.DeepEqual(current.IntakeCard.Groups, late.IntakeCard.Groups) {
@@ -2790,6 +2817,11 @@ func testExecutionUsageReconnect(t *testing.T, counterOnly bool) {
 				wantSuffix, checkpointValue = "（existing-model，入 1.2K / 出 20）", `"tokens_in":1200`
 				card.RunUsage = map[int64]store.RunUsage{8: {Role: tc.role, ActorID: "a", Model: "existing-model"}}
 			}
+			runID := int64(8)
+			if tc.role == "lead" {
+				// The paused Lead and the visible Worker are distinct runs.
+				runID = 9
+			}
 			root := binding.RootMessageID
 			if tc.differentTopic {
 				root = "om_previous_topic"
@@ -2842,7 +2874,7 @@ func testExecutionUsageReconnect(t *testing.T, counterOnly bool) {
 					t.Errorf("reconnect cursor = %q, want 20", got)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprintf(w, "id: 21\nevent: %s\ndata: {\"task_id\":\"t1\",\"run_id\":8,\"role\":%q,\"actor_id\":\"a\",%s}\n\n", eventType, tc.role, fields)
+				fmt.Fprintf(w, "id: 21\nevent: %s\ndata: {\"task_id\":\"t1\",\"run_id\":%d,\"role\":%q,\"actor_id\":\"a\",%s}\n\n", eventType, runID, tc.role, fields)
 				w.(http.Flusher).Flush()
 				<-r.Context().Done()
 			}))
@@ -3254,29 +3286,16 @@ func TestExecutionUsageReconnectProgressModes(t *testing.T) {
 			if err := svc.flushProgressWindows(ctx, cold); err != nil {
 				t.Fatal(err)
 			}
-			item, err := db.OutboxItem(ctx, "progress:"+testIssue+":21")
-			if err != nil {
-				t.Fatal(err)
+			if got := countKeys(t, db, "progress:"); got != 0 {
+				t.Fatalf("bound card progress also generated %d standalone summaries", got)
 			}
-			body := decodePayload(t, item).Text
-			if item.RootMessageID != binding.RootMessageID || item.ThreadID != binding.ThreadID ||
-				!strings.Contains(body, testIssue) || !strings.Contains(body, "1 个执行单元") ||
-				!strings.Contains(body, "51 秒") || !strings.Contains(body, "https://github.com/"+testRepo+"/issues/7") {
-				t.Fatalf("incorrect scoped verbose summary: %+v %q", item, body)
+			if latest.RootMessageID != binding.RootMessageID || latest.ThreadID != binding.ThreadID {
+				t.Fatalf("local progress crossed topic scope: %+v", latest)
 			}
-			send("23", 1600, 53000)
-			task.Title = "Authoritative issue title"
-			sendRunFrame(t, svc, cold, "24", "task.updated", task)
-			clock.Advance(defaultProgressAfter)
-			if err := svc.flushProgressWindows(ctx, cold); err != nil {
-				t.Fatal(err)
+			if tc.progressType == "turn" && after.IntakeCard.LastExecutionEvent != previous.IntakeCard.LastExecutionEvent {
+				t.Fatalf("counter-only frames advanced activity: %s", latest.Payload)
 			}
-			if body := outboxText(t, db, "progress:"+testIssue+":23"); !strings.Contains(body, task.Title) {
-				t.Fatalf("lifecycle did not restore the authoritative title: %q", body)
-			}
-			if gets != 0 {
-				t.Fatalf("verbose progress or lifecycle caused %d detail GETs", gets)
-			}
+
 		})
 	}
 }

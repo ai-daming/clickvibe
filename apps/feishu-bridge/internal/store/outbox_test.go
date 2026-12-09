@@ -1828,6 +1828,147 @@ func TestIntakeRetryClaimWaitsForSameTargetReconciliation(t *testing.T) {
 	}
 }
 
+func TestExecutionHeartbeatCannotSupersedeQueuedLifecycle(t *testing.T) {
+	for _, phase := range []string{"needs_input", "reconcile", "merged", "cancelled"} {
+		t.Run(phase, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := t.Context()
+			if _, err := db.ReserveExternalBinding(ctx, Binding{
+				IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+				Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+			}, Outbox{Key: "root:heartbeat-fixture"}); err != nil {
+				t.Fatal(err)
+			}
+			payload := func(phase string, event int64, heartbeat, finished bool) []byte {
+				t.Helper()
+				encoded, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+					IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: phase, LastExecutionEvent: event,
+						Heartbeat: heartbeat, Finished: finished, CardOnly: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return encoded
+			}
+			seedOutboxRow(t, db, executionTestAnchor, payload("running", 500, false, false))
+			base, err := db.OutboxItem(ctx, executionTestAnchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := base
+			pending.Key = executionTestUpdateKey
+			pending.Payload = payload("running", 501, true, false)
+			id, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, base.ID, pending)
+			if err != nil || id <= base.ID {
+				t.Fatalf("heartbeat append ID %d from %d: %v", id, base.ID, err)
+			}
+			terminal := executionTestAnchor + "/update/state/" + phase + "/2"
+			seedOutboxRow(t, db, terminal, payload(phase, 501, false, true))
+			pending.Key = executionTestAnchor + "/update/502"
+			pending.Payload = payload("running", 502, true, false)
+			if next, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, id, pending); next != 0 || err != nil {
+				t.Fatalf("stale heartbeat appended after phase change: %d, %v", next, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); claimed ||
+				!errors.Is(err, ErrOutboxSuperseded) || claimedMarker(t, db, executionTestUpdateKey) != "" {
+				t.Fatalf("heartbeat escaped dispatch gate: claimed=%v, err=%v", claimed, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, terminal, executionTestCardMsg); !claimed || err != nil {
+				t.Fatalf("lifecycle could not advance: claimed=%v, err=%v", claimed, err)
+			}
+		})
+	}
+}
+
+func TestExecutionHeartbeatCooldownAcrossRestartAndResume(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "heartbeat.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.UnixMilli(1700000000000).UTC()
+	db.now = func() time.Time { return now }
+	if _, err := db.ReserveExternalBinding(ctx, Binding{
+		IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+		Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+	}, Outbox{Key: "root:heartbeat-cooldown"}); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(anchor, key string, heartbeat bool) {
+		t.Helper()
+		data, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+			IntakeCard: &IntakeCard{Anchor: anchor, Phase: "running", CardOnly: true, Heartbeat: heartbeat}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedOutboxRow(t, db, key, data)
+	}
+	claim := func(key, target string, want error) {
+		t.Helper()
+		first, err := db.BeginExecutionCardPatch(ctx, key, target)
+		if !errors.Is(err, want) || first != (want == nil) {
+			t.Fatalf("claim %s: first=%v err=%v, want %v", key, first, err, want)
+		}
+		if want != nil && claimedMarker(t, db, key) != "" {
+			t.Fatalf("deferred or stale heartbeat %s was journaled", key)
+		}
+	}
+	queue(executionTestAnchor, executionTestAnchor, false)
+	first := executionTestAnchor + "/update/501"
+	queue(executionTestAnchor, first, true)
+	now = now.Add(time.Minute) // enqueue age has no bearing on PATCH cadence.
+	claim(first, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, first, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	db.now = func() time.Time { return now }
+	now = now.Add(ExecutionHeartbeatInterval - time.Millisecond)
+	second := executionTestAnchor + "/update/502"
+	queue(executionTestAnchor, second, true)
+	claim(second, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	items, err := db.PendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Key == second {
+			t.Fatal("deferred heartbeat still occupies the polling batch")
+		}
+	}
+
+	third := executionTestAnchor + "/update/503"
+	queue(executionTestAnchor, third, true)
+	claim(third, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	now = now.Add(time.Millisecond)
+	claim(second, executionTestCardMsg, ErrOutboxSuperseded)
+	claim(third, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, third, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := executionTestAnchor + "/resume/2"
+	queue(resumed, resumed, false)
+	resumeHeartbeat := resumed + "/update/504"
+	queue(resumed, resumeHeartbeat, true)
+	claim(resumeHeartbeat, "om_resumed", ErrExecutionHeartbeatDeferred)
+	now = now.Add(ExecutionHeartbeatInterval)
+	claim(resumeHeartbeat, "om_resumed", nil)
+}
+
 func TestExecutionUsageCheckpointStaysLocalAndDeduplicated(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,10 +20,12 @@ import (
 // taskIndex entries are pruned when tasks reach a terminal state, progress
 // windows are deleted on every flush tick.
 type nodeState struct {
-	client    *daemonclient.Client
-	resynced  bool
-	taskIndex map[string]taskRef         // daemon task id -> bound task reference
-	progress  map[string]*progressWindow // issue key -> aggregation window
+	client         *daemonclient.Client
+	resynced       bool
+	taskIndex      map[string]taskRef          // daemon task id -> bound task reference
+	progress       map[string]*progressWindow  // issue key -> aggregation window
+	execution      map[string]*executionWindow // daemon task id -> current card projection
+	snapshotCursor int64                       // resume floor for progress without a run start
 	// Keep the burst window bounded even during a long-running task.
 	transport     [128]recentTransportNotice
 	transportNext int
@@ -60,7 +63,7 @@ type taskRef struct {
 	rootMessage       string
 	lastAttentionID   int64
 	lastNotifiedState string
-	localProgress     *string // phase proved by enqueue for this transient ref
+	localProgress     bool // local reconnect proof required before a card write
 }
 
 // nodeWork is one unit of serialized work. All store mutations for a node —
@@ -188,6 +191,13 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 		streamErr := st.client.Stream(ctx, cursor, func(ev daemonclient.Event) error {
 			if ev.Type == "resync" {
 				st.resynced = true
+				if err := s.submit(ctx, work, func(context.Context) error {
+					st.execution = nil
+					st.progress = make(map[string]*progressWindow)
+					return nil
+				}); err != nil {
+					return err
+				}
 				// Resync reception wakes the dashboard too: the following
 				// snapshot may change what the card should show.
 				s.NotifyDashboardRefresh()
@@ -200,7 +210,8 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 			return ctx.Err()
 		}
 		if streamErr != nil {
-			s.logger().Warn("event stream interrupted; reconnecting", "node", st.client.ID(), "err", streamErr)
+			s.logger().Warn("event stream interrupted; reconnecting", "node", st.client.ID(),
+				"phase", "SSE", "cause", st.client.ErrorSummary(streamErr))
 			s.sleep(ctx, defaultReconnectBackoff)
 		}
 		// Clean EOF or handled resync: loop immediately (resync triggers a
@@ -275,6 +286,7 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 	return s.submit(ctx, work, func(ctx context.Context) error {
 		st.taskIndex = make(map[string]taskRef)
 		st.progress = make(map[string]*progressWindow)
+		st.execution = nil
 		st.revs = make(map[string]int64)
 		for i := range snap.Tasks {
 			if err := s.recoverLeadReplies(ctx, st, &snap.Tasks[i]); err != nil {
@@ -301,7 +313,11 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 		if !validEventID(snap.Cursor) {
 			return nil // daemon did not expose a valid snapshot cursor yet
 		}
-		return s.Store.SetCursor(ctx, st.client.ID(), snap.Cursor)
+		if err := s.Store.SetCursor(ctx, st.client.ID(), snap.Cursor); err != nil {
+			return err
+		}
+		st.snapshotCursor, _ = strconv.ParseInt(snap.Cursor, 10, 64)
+		return nil
 	})
 }
 
@@ -344,7 +360,7 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 	case "run.progress":
 		var frame daemonclient.ProgressFrame
 		if err := decodeEventPayload(ev.Data, &frame); err != nil {
-			s.logger().Warn("malformed run.progress payload dropped", "err", err)
+			s.logger().Warn("progress payload dropped", "phase", "run.progress", "cause", "invalid progress JSON or fields")
 			return nil
 		}
 		progress := frame.Progress
@@ -363,7 +379,14 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		} else {
 			activity = executionActivity(progress)
 		}
-		metadataOnly := activity == "" && (frame.TokensIn != nil || frame.TokensOut != nil)
+		// The daemon attaches counters to real actions as well as usage
+		// updates. Codex usage notifications also carry a timestamp and action.
+		action := strings.TrimSpace(progress.Action)
+		timedAction := !progress.TS.IsZero() && strings.TrimSpace(progress.Type) != "" && action != ""
+		unprojectedWithCounters := activity == "" && (frame.TokensIn != nil || frame.TokensOut != nil)
+		if action == "thread/tokenUsage/updated" || (unprojectedWithCounters && !timedAction) {
+			return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
+		}
 		var line string
 		var worker *store.ExecutionWorker
 		var detail *executionDetail
@@ -381,28 +404,33 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			}
 		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
-			handled, err := s.resumeExecutionProgress(ctx, st, ev.ID, progress, kind, line, worker, detail, usage)
+			handled, err := s.resumeExecutionProgress(ctx, st, ev.ID, progress, kind, activity, line, worker, detail, usage)
 			if handled || err != nil {
 				return err
 			}
-			// Cold activity can discover a task. Counter-only frames keep
-			// the local metadata path even without a card.
-			if !metadataOnly {
-				if err := s.hydrateProgressTask(ctx, st, progress.TaskID); err != nil {
-					return err
-				}
+			if unprojectedWithCounters {
+				// A verified card can observe these frames locally.
+				// Otherwise keep collecting usage without task discovery.
+				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
+			}
+			// Preserve cold discovery for legacy and projected activity.
+			if err := s.hydrateProgressTask(ctx, st, progress.TaskID); err != nil {
+				return err
 			}
 		}
+		ref := st.taskIndex[progress.TaskID]
 		if kind == transportUnknown {
-			s.recordProgress(st, ev.ID, &progress, st.taskIndex[progress.TaskID])
-			if activity == "" {
+			if executionActive(ref.state) && ref.mode != config.NotifyQuiet {
+				return s.recordExecutionProgress(ctx, st, ref, ev.ID, progress, activity, usage)
+			}
+			if ref.state != stateNeedsInput || activity == "" || executionEmptyThinking(activity) {
 				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
 		}
 		if kind != transportUnknown {
 			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail, usage)
 		}
-		return s.recordExecutionRun(ctx, st, ev.ID, progress.TaskID, line, progress.TS, worker, detail, usage)
+		return s.recordExecutionRun(ctx, st, ev.ID, progress.TaskID, line, progress.TS, worker, detail, usage, nil)
 	case "run.started", "run.finished", "run.model_resolved":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
@@ -421,7 +449,7 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			run.Summary = s.recoveryRunSummary(run.Summary)
 		}
 		line, at, worker, detail := executionRunUpdate(ev.Type, run)
-		return s.recordExecutionRun(ctx, st, ev.ID, run.TaskID, line, at, worker, detail, usage)
+		return s.recordExecutionRun(ctx, st, ev.ID, run.TaskID, line, at, worker, detail, usage, executionRunObservation(run, ev.Type))
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}
@@ -761,7 +789,8 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 		final = "本轮执行暂停 · 等待人工核对"
 	}
 	ref := s.executionTaskRef(route, binding, &detail.Task)
-	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil, nil); err != nil {
+	if _, err := s.enqueueExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final,
+		detail.UpdatedAt, nil, nil, store.ExecutionNotice{}, nil, nil, executionUsageDelta{}, nil, st.execution[ref.taskID]); err != nil {
 		return err
 	}
 	s.indexTask(st, route, binding, &detail.Task)
@@ -770,6 +799,11 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 
 // indexTask records the bound task reference and prunes terminal state.
 func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Binding, task *daemonclient.Task) {
+	prior := st.taskIndex[task.ID]
+	if prior.state != task.State || prior.rootMessage != binding.RootMessageID || prior.threadID != binding.ThreadID ||
+		prior.bot != binding.Bot || prior.chatID != binding.ChatID || prior.mode != route.NotifyMode {
+		delete(st.execution, task.ID)
+	}
 	if task.State == stateMerged || task.State == stateCancelled {
 		delete(st.taskIndex, task.ID)
 		delete(st.progress, task.IssueKey)
@@ -860,6 +894,9 @@ func (s *Service) retryDeferredTasks(ctx context.Context, st *nodeState) error {
 // hydrateProgressTask lazily indexes a task that progress frames reference
 // before any task.updated event arrived (resumed stream without snapshot).
 func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id string) error {
+	if st.client == nil || id == "" {
+		return nil
+	}
 	detail, err := st.client.Task(ctx, id)
 	if err != nil {
 		if isMissingTask(err) {
@@ -896,12 +933,27 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 // drops a terminal task. Use the binding's persisted scope and phase to
 // verify any existing card refresh without a task detail request.
 func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, eventID, taskID string, usage executionUsageDelta) error {
-	if !usage.valid() {
+	if !usage.valid() || (!hasUsageEvidence(usage.RunUsage) && !usage.Finished) {
 		return nil
 	}
 	ref, indexed := st.taskIndex[taskID]
+	if ref.taskID != "" && ref.taskID != taskID {
+		return nil
+	}
+	if ref.taskID == "" {
+		ref.taskID = taskID
+	}
+	if window := st.execution[taskID]; window != nil {
+		if !indexed && window.ref.localProgress {
+			ref = window.ref
+		}
+		if window.matches(ref) {
+			id, _ := strconv.ParseInt(eventID, 10, 64)
+			return s.foldExecutionWindowUsage(ctx, window, ref, eventID, id, usage)
+		}
+	}
 	if !indexed {
-		if !hasUsageEvidence(usage.RunUsage) {
+		if !hasUsageEvidence(usage.RunUsage) && !usage.Finished {
 			return nil
 		}
 		var err error
@@ -916,8 +968,27 @@ func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, ev
 			}
 		}
 	}
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage, nil, nil)
 	return err
+}
+
+// foldExecutionWindowUsage checkpoints metadata before the stream cursor can
+// advance. The next heartbeat carries it without changing the activity cursor.
+func (s *Service) foldExecutionWindowUsage(ctx context.Context, window *executionWindow, ref taskRef, eventID string, id int64, usage executionUsageDelta) error {
+	card := window.snapshot.IntakeCard
+	if !hasUsageEvidence(usage.RunUsage) || id <= card.LastUsageEvent || id < card.LastExecutionEvent ||
+		!executionUsageMatchesRun(card, usage) {
+		return nil
+	}
+	updated := store.IntakeCard{RunUsage: maps.Clone(card.RunUsage), LastUsageEvent: id}
+	if !upsertExecutionUsage(&updated, usage) {
+		return nil
+	}
+	if err := s.checkpointExecutionUsage(ctx, executionUsageKey(ref), ref, eventID, updated); err != nil {
+		return fmt.Errorf("execution heartbeat phase %s: usage checkpoint: %s", ref.state, store.RootReactionPersistenceCause(err))
+	}
+	card.RunUsage, card.LastUsageEvent, window.dirty = updated.RunUsage, id, true
+	return nil
 }
 
 // boundExecutionRef supplies only the durable task and recipient scope.
@@ -948,31 +1019,74 @@ func (s *Service) boundExecutionRef(ctx context.Context, st *nodeState, taskID s
 	}, nil
 }
 
-// resumeExecutionProgress uses a transient ref for the local card and
-// supplies verified topic and phase to any verbose summary window.
-func (s *Service) resumeExecutionProgress(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) (bool, error) {
-	if !usage.valid() || !hasUsageEvidence(usage.RunUsage) {
+// Resume from a locally proven card when possible. Only an unknown card with
+// actual activity falls through to live task discovery.
+func (s *Service) resumeExecutionProgress(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, activity, line string, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) (bool, error) {
+	timedActivity := kind == transportUnknown && !progress.TS.IsZero()
+	if !usage.valid() || (!timedActivity && !hasUsageEvidence(usage.RunUsage)) {
 		return false, nil
+	}
+	if window := st.execution[progress.TaskID]; timedActivity && window != nil && window.ref.localProgress {
+		return true, s.recordExecutionProgress(ctx, st, window.ref, eventID, progress, activity, usage)
 	}
 	ref, err := s.boundExecutionRef(ctx, st, progress.TaskID)
 	if err != nil || ref.issueKey == "" {
 		return false, err
 	}
-	var phase string
-	ref.localProgress = &phase
+	if ref.mode == config.NotifyQuiet {
+		return true, nil
+	}
+	if timedActivity && ref.rootMessage != "" && executionActive(ref.lastNotifiedState) {
+		handled, err := s.resumeExecutionHeartbeat(ctx, st, ref, eventID, progress, activity, usage)
+		if handled || err != nil {
+			return handled, err
+		}
+	}
+	if !hasUsageEvidence(usage.RunUsage) {
+		return false, nil
+	}
+	ref.localProgress = true
 	if kind != transportUnknown {
 		err = s.enqueueTransportNotice(ctx, st, ref, eventID, progress, kind, line, worker, detail, usage)
 	} else {
-		_, err = s.enqueueExecutionLine(ctx, ref, eventID, line, "", progress.TS, worker, detail, store.ExecutionNotice{}, nil, nil, usage)
+		_, err = s.enqueueExecutionLine(ctx, ref, eventID, line, "", progress.TS, worker, detail, store.ExecutionNotice{}, nil, nil, usage, nil, nil)
 	}
 	if errors.Is(err, errNoBoundExecutionCard) {
 		return false, nil
 	}
-	if err == nil && kind == transportUnknown && ref.rootMessage != "" {
-		ref.state = phase
-		s.recordProgress(st, eventID, &progress, ref)
-	}
 	return true, err
+}
+
+func (s *Service) resumeExecutionHeartbeat(ctx context.Context, st *nodeState, ref taskRef, eventID string, progress daemonclient.Progress, activity string, usage executionUsageDelta) (bool, error) {
+	latest, err := s.Store.LatestExecutionCardProgress(ctx, executionCardKey(ref.issueKey))
+	if isNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var snapshot executionSnapshot
+	if err := json.Unmarshal(latest.Payload, &snapshot); err != nil {
+		return false, err
+	}
+	proven, err := s.proveBoundExecutionCard(ctx, ref, latest, snapshot, usage.Role)
+	if err != nil || !proven {
+		if err == nil && hasUsageEvidence(usage.RunUsage) {
+			// The ordinary reconnect path preserves usage locally even when
+			// the current delivery or topic cannot be proved.
+			return true, s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
+		}
+		return false, err
+	}
+	if err := s.restoreExecutionUsage(ctx, executionUsageKey(ref), ref.taskID, latest.ID, snapshot.IntakeCard); err != nil {
+		return false, err
+	}
+	ref.state, ref.branchHighlight, ref.localProgress = snapshot.IntakeCard.Phase, snapshot.BranchHighlight, true
+	if st.execution == nil {
+		st.execution = make(map[string]*executionWindow)
+	}
+	st.execution[ref.taskID] = &executionWindow{ref: ref, baseID: latest.ID, since: s.now(), snapshot: snapshot}
+	return true, s.recordExecutionProgress(ctx, st, ref, eventID, progress, activity, usage)
 }
 
 // A topic awaiting its root receipt can have an execution card draft. Recover
@@ -1030,12 +1144,16 @@ func (s *Service) proveDraftExecutionCard(ctx context.Context, ref taskRef, late
 	return draft(anchor, original), nil
 }
 
-func (s *Service) recordExecutionRun(ctx context.Context, st *nodeState, eventID, taskID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) error {
+func (s *Service) recordExecutionRun(ctx context.Context, st *nodeState, eventID, taskID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta, run *store.ExecutionRun) error {
 	ref, indexed := st.taskIndex[taskID]
 	if !indexed {
 		return s.recordExecutionMetadata(ctx, st, eventID, taskID, usage)
 	}
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, "", at, worker, detail, store.ExecutionNotice{}, nil, nil, usage)
+	if ref.taskID != "" && ref.taskID != taskID {
+		return nil
+	}
+	ref.taskID = taskID
+	_, err := s.recordExecutionCheckpoint(ctx, st, ref, eventID, line, at, worker, detail, store.ExecutionNotice{}, run, usage)
 	return err
 }
 
@@ -1044,6 +1162,10 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 	if !indexed {
 		return s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
 	}
+	if ref.taskID != "" && ref.taskID != progress.TaskID {
+		return nil
+	}
+	ref.taskID = progress.TaskID
 	return s.enqueueTransportNotice(ctx, st, ref, eventID, progress, kind, line, worker, detail, usage)
 }
 
@@ -1053,13 +1175,10 @@ func (s *Service) enqueueTransportNotice(ctx context.Context, st *nodeState, ref
 	now := s.now()
 	for _, last := range st.transport {
 		if last.key == key && now.Sub(last.at) < transportNoticeWindow {
-			_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
-			return err
+			return s.recordExecutionMetadata(ctx, st, eventID, progress.TaskID, usage)
 		}
 	}
-	// The card writer applies the same terminal and late-turn checks for
-	// both live and resumed transport notices.
-	stored, err := s.enqueueExecutionLine(ctx, ref, eventID, line, "", progress.TS, worker, detail, notice, nil, nil, usage)
+	stored, err := s.recordExecutionCheckpoint(ctx, st, ref, eventID, line, progress.TS, worker, detail, notice, nil, usage)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)
