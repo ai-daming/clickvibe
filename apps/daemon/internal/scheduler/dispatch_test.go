@@ -676,6 +676,7 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 	defer log.SetOutput(logger)
 
 	first := make(chan store.Task, 1)
+	release := make(chan struct{})
 	next := make(chan store.Task, 1)
 	done := make(chan struct{})
 	go func() {
@@ -684,6 +685,11 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 			func(ctx context.Context, task store.Task) error {
 				if task.ID == id {
 					first <- task
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 					return fmt.Errorf("base fetch failed: %w\nBearer fixtureSecret", context.DeadlineExceeded)
 				}
 				next <- task
@@ -698,6 +704,17 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first task was not executed")
 	}
+	if err := steerFinalizationFixture(ctx, db, id); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := db.UpdateTask(ctx, id, store.Running, func(task *store.Task) error {
+		task.LeadSessionID = "refreshed-session"
+		return nil
+	})
+	if err != nil || saved.Revision <= claimed.Revision {
+		t.Fatalf("same-execution writes: %+v (%v)", saved, err)
+	}
+	close(release)
 	select {
 	case second := <-next:
 		if second.IssueNumber != 2 {
@@ -710,7 +727,8 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 		t.Fatalf("slot count must include only the newly running task: %d (%v)", count, err)
 	}
 	current, err := db.Task(ctx, id)
-	if err != nil || current.State != store.Running || current.Revision != claimed.Revision || current.PendingEffect != pending {
+	if err != nil || current.State != store.Running || current.Revision != saved.Revision || current.PendingEffect != pending ||
+		current.LeadSessionID != saved.LeadSessionID || !reflect.DeepEqual(current.Steering, saved.Steering) {
 		t.Fatalf("failed transition changed durable task: %+v (%v)", current, err)
 	}
 	open, err := db.OpenAttention(ctx, id)
@@ -718,7 +736,7 @@ func TestDispatchFailedFinalizationReleasesSlot(t *testing.T) {
 		t.Fatalf("failed transition retired the blocker: %+v (%v)", open, err)
 	}
 	mail, err := db.PendingActorMessages(ctx, id, store.LeadActorID(id))
-	if err != nil || !reflect.DeepEqual(mail, original) {
+	if err != nil || len(mail) != 2 || !reflect.DeepEqual(mail[:1], original) || mail[1].Kind != store.MailboxSteer {
 		t.Fatalf("failed transition changed the mailbox: %+v (%v)", mail, err)
 	}
 	events, _, _, err := db.Events(ctx, 0)

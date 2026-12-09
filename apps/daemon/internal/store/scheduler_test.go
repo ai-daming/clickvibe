@@ -493,7 +493,7 @@ func TestGitMergeQueueWaitingDoesNotConsumeDevelopmentSlot(t *testing.T) {
 	}
 }
 
-func TestFailedFinalizationHoldRequiresExactRevisionAndNoLiveRun(t *testing.T) {
+func TestFailedFinalizationHoldRequiresExactGenerationAndNoLiveRun(t *testing.T) {
 	ctx := t.Context()
 	db := openSchedulerFixture(t)
 	const repo = "org/hold"
@@ -508,7 +508,7 @@ func TestFailedFinalizationHoldRequiresExactRevisionAndNoLiveRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.HoldFailedFinalization(claimed.ID, claimed.Revision)
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
 	assertSlotHeld := func() {
 		t.Helper()
 		if count, err := db.ActiveCount(ctx); err != nil || count != 1 {
@@ -524,20 +524,34 @@ func TestFailedFinalizationHoldRequiresExactRevisionAndNoLiveRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A competing state update in the same phase restores ordinary accounting
-	// even if the old finalizer races and records its hold afterward.
+	// Metadata can still be saved after a failed pause. It belongs to the
+	// same dead execution and must leave capacity available.
 	current, err := db.UpdateTask(ctx, first.ID, Running, func(task *Task) error {
 		task.Steering = append(task.Steering, "new revision")
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || current.ExecutionGeneration != claimed.ExecutionGeneration {
+		t.Fatalf("same-execution write: %+v (%v)", current, err)
 	}
-	assertSlotHeld()
-	db.HoldFailedFinalization(current.ID, current.Revision)
 	if count, err := db.ActiveCount(ctx); err != nil || count != 0 {
 		t.Fatalf("expected dead execution to release slot, got %d (%v)", count, err)
 	}
+	// A park and successor claim restore ordinary accounting even when
+	// they return to the original phase and a stale finalizer repeats its hold.
+	if _, err := db.UpdateTask(ctx, first.ID, Running, func(task *Task) error {
+		task.State, task.ResumeState = Queued, Running
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	successor, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok || successor.ID != first.ID || successor.ExecutionGeneration <= claimed.ExecutionGeneration {
+		t.Fatalf("successor claim: %+v, %t (%v)", successor, ok, err)
+	}
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
+	assertSlotHeld()
+	db.HoldFailedFinalization(successor.ID, successor.ExecutionGeneration)
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
 	if next, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok || next.ID != second.ID {
 		t.Fatalf("second claim: %+v, %t (%v)", next, ok, err)
 	}

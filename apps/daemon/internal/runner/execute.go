@@ -294,13 +294,11 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		detail = summarizeExecutionError(cause.Error())
 	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), detail)
-	failedRevision := task.Revision
 	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
 	}, nil, nil, func(tx *store.Tx, task *store.Task) (bool, error) {
-		failedRevision = task.Revision
 		var metadataErr leadMetadataDeliveryError
 		if !errors.As(cause, &metadataErr) {
 			return false, nil
@@ -312,7 +310,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		if errors.Is(err, store.ErrConflict) {
 			return fmt.Errorf("%s: %w", detail, store.ErrConflict)
 		}
-		return store.PausePersistenceError{Revision: failedRevision,
+		return store.PausePersistenceError{ExecutionGeneration: task.ExecutionGeneration,
 			Diagnostic: prompt + ". Persist reconcile pause: " + store.FinalizationDiagnostic(err)}
 	}
 	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
@@ -414,6 +412,9 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		}
 		if current.State != task.State || (kind != "" && (current.PendingEffect != task.PendingEffect ||
 			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction))) {
+			return store.ErrConflict
+		}
+		if kind == store.AttentionReconcile && current.ExecutionGeneration != task.ExecutionGeneration {
 			return store.ErrConflict
 		}
 		// A same-state merging task whose operation identity changed (re-based

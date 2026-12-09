@@ -46,7 +46,7 @@ func steerFinalizationFixture(ctx context.Context, db *store.Store, id string) e
 }
 
 func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
-	for _, name := range []string{"park", "successor", "phase", "pending effect", "operation", "effect round trip", "conflict", "failed pause for prior claim"} {
+	for _, name := range []string{"park", "successor", "phase", "pending effect", "operation", "phase round trip", "effect round trip", "operation round trip", "conflict", "failed pause for prior claim"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			db, adopted := claimFinalizationFixture(t)
@@ -76,7 +76,7 @@ func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
 					}
 				}
 				if name == "failed pause for prior claim" {
-					exit = store.PausePersistenceError{Revision: adopted.Revision, Diagnostic: "running stage: local persistence failed"}
+					exit = store.PausePersistenceError{ExecutionGeneration: adopted.ExecutionGeneration, Diagnostic: "running stage: local persistence failed"}
 				}
 			case "phase":
 				update(func(task *store.Task) { task.State = store.Reviewing })
@@ -84,6 +84,17 @@ func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
 				update(func(task *store.Task) { task.PendingEffect = "push:new-head" })
 			case "operation":
 				update(func(task *store.Task) { task.ReconcileAction = "resume" })
+			case "phase round trip":
+				update(func(task *store.Task) { task.State = store.Reviewing })
+				if _, err := db.UpdateTask(ctx, adopted.ID, store.Reviewing, func(task *store.Task) error {
+					task.State = store.Running
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "operation round trip":
+				update(func(task *store.Task) { task.ReconcileAction = "resume" })
+				update(func(task *store.Task) { task.ReconcileAction = "" })
 			case "effect round trip":
 				update(func(task *store.Task) { task.PendingEffect = "push:new-head" })
 				update(func(task *store.Task) { task.PendingEffect = "" })

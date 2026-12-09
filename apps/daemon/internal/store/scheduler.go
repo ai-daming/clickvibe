@@ -39,13 +39,13 @@ func (x ClaimExclusion) deferredPredicate() (string, []any) {
 	return condition + " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value)", append(args, string(encoded))
 }
 
-func failedFinalizationPredicate(revisions map[string]int64) (string, []any) {
-	if len(revisions) == 0 {
+func failedFinalizationPredicate(generations map[string]int64) (string, []any) {
+	if len(generations) == 0 {
 		return "", nil
 	}
-	encoded, _ := json.Marshal(revisions)
-	// A competing revision and any potentially live runner retain their slots.
-	return ` AND NOT (EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value=tasks.revision)
+	encoded, _ := json.Marshal(generations)
+	// A successor generation and any potentially live runner retain their slots.
+	return ` AND NOT (EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value=tasks.execution_generation)
 		AND NOT ` + taskRunningWorkers + `
 		AND NOT EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running')))`,
 		[]any{string(encoded)}
@@ -123,22 +123,24 @@ func (s *Store) ActiveCountAndUnattachedRunners(ctx context.Context) (int, int, 
 }
 
 // HoldFailedFinalization releases capacity for an execution that has returned
-// but whose final pause could not be persisted. Only this revision can be held.
+// but whose final pause could not be persisted. Only this generation can be held.
 // The durable recovery records are left for the normal startup settle path.
-func (s *Store) HoldFailedFinalization(id string, revision int64) {
+func (s *Store) HoldFailedFinalization(id string, generation int64) {
 	s.holdsMu.Lock()
 	defer s.holdsMu.Unlock()
 	if s.failedFinalizations == nil {
 		s.failedFinalizations = make(map[string]int64)
 	}
-	s.failedFinalizations[id] = revision
+	if previous, held := s.failedFinalizations[id]; !held || generation > previous {
+		s.failedFinalizations[id] = generation
+	}
 }
 
-// PausePersistenceError carries the revision for which the engine could not
+// PausePersistenceError carries the generation for which the engine could not
 // finalize, and diagnostics already made safe for logs.
 type PausePersistenceError struct {
-	Revision   int64
-	Diagnostic string
+	ExecutionGeneration int64
+	Diagnostic          string
 }
 
 func (e PausePersistenceError) Error() string { return e.Diagnostic }

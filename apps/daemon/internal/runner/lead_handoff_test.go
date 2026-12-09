@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -846,7 +847,21 @@ func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
 }
 
 func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	testAdoptedLeadTimeoutReleasesSlot(t, "", false)
+}
+
+func TestAdoptedLeadTimeoutAfterNaturalReplyReleasesSlot(t *testing.T) {
+	t.Run("running", func(t *testing.T) {
+		testAdoptedLeadTimeoutReleasesSlot(t, "Proceed with option one", false)
+	})
+	t.Run("retained blocker", func(t *testing.T) {
+		testAdoptedLeadTimeoutReleasesSlot(t, "One more detail about the first option", true)
+	})
+}
+
+func testAdoptedLeadTimeoutReleasesSlot(t *testing.T, reply string, retainedBlocker bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	root, logs := checkpointDir(t)
 	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
@@ -855,12 +870,30 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 	}
 	defer db.Close()
 	repo := testRepo("unused")
+	repo.Roles.Lead.Backend = config.BackendCodex
 	const branch = "cv/issue-7"
 	task := newResumeTask(t, db, repo.Repo, branch, 7)
 	if _, err := db.BindBaseBranch(ctx, task.ID, "main"); err != nil {
 		t.Fatal(err)
 	}
+	var old store.Attention
+	if retainedBlocker {
+		if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, store.NeedsInput, "Which option?"); err != nil {
+			t.Fatal(err)
+		}
+		old, err = db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replyToNeedsInput(t, ctx, db, task.ID, "Use the first option")
+		var ok bool
+		task, ok, err = db.Claim(ctx, 1, []string{repo.Repo})
+		if err != nil || !ok || task.State != store.Running {
+			t.Fatalf("claim with retained blocker: %+v, %t (%v)", task, ok, err)
+		}
+	}
 	lead := newMockDetached()
+	lead.running, lead.blockSteer = true, true
 	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
 		task.LeadSessionID = lead.SessionID()
 		return nil
@@ -884,7 +917,14 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 	actor.PID, actor.ProcessStartTime = lead.ProcessInfo()
 	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
 	if err := db.Change(ctx, func(tx *store.Tx) error {
-		if err := tx.CreateActor(&actor); err != nil {
+		if retainedBlocker {
+			if err := tx.HydrateLeadActor(&actor); err != nil {
+				return err
+			}
+			if err := tx.SaveActor(&actor); err != nil {
+				return err
+			}
+		} else if err := tx.CreateActor(&actor); err != nil {
 			return err
 		}
 		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
@@ -898,7 +938,7 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine := &Engine{
-		Store: db, LogRoot: logs, Worktrees: &fakeWorktrees{t: t},
+		Store: db, LogRoot: logs, GitHub: &reconHost{t: t}, Worktrees: &fakeWorktrees{t: t},
 		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
 		Detached: &DetachedSessions{Attach: func(_ context.Context, _ SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
 			if meta.ActorID != actor.ID || anchor != turnAnchor(&turn) {
@@ -944,16 +984,56 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 	changed, unwatch := db.WatchTask(task.ID)
 	defer unwatch()
 	const steering = "Preserve my new direction"
-	var steered store.Task
-	if err := db.Change(ctx, func(tx *store.Tx) error {
-		var err error
-		steered, err = hitl.Apply(ctx, tx, task.ID, "steer", hitl.ChannelControlAPI, []byte(`{"text":"`+steering+`"}`))
-		return err
-	}); err != nil {
-		t.Fatal(err)
+	apply := func(action, body string) (updated store.Task, err error) {
+		err = db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			updated, err = hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, []byte(body))
+			return err
+		})
+		return updated, err
 	}
-	if steered.Revision != task.Revision+1 || steered.State != store.Running {
-		t.Fatalf("steering changed the wrong task snapshot: %+v", steered)
+	var pending []store.ActorMessage
+	if reply != "" {
+		replied, err := apply("reply", `{"text":"`+reply+`"}`)
+		if err != nil || replied.Revision != task.Revision+1 || replied.State != store.Running ||
+			len(replied.Steering) != len(task.Steering) {
+			t.Fatalf("ordinary reply changed the wrong task snapshot: %+v (%v)", replied, err)
+		}
+	}
+	if retainedBlocker {
+		stillOpen, err := db.OpenAttention(ctx, task.ID)
+		if err != nil || stillOpen.ID != old.ID {
+			t.Fatalf("reply did not retain the original blocker: %+v (%v)", stillOpen, err)
+		}
+		// Mirror the in-place task metadata writes made by saveDriverIdentity
+		// and the fresh Lead turn's session reset.
+		for _, session := range []string{"replacement-session", ""} {
+			saved, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+				row.LeadSessionID = session
+				return nil
+			})
+			if err != nil || saved.ExecutionGeneration != task.ExecutionGeneration {
+				t.Fatalf("Lead session metadata write changed ownership: %+v (%v)", saved, err)
+			}
+		}
+	}
+	steered, err := apply("steer", `{"text":"`+steering+`"}`)
+	if err != nil || steered.State != store.Running || steered.ExecutionGeneration != task.ExecutionGeneration {
+		t.Fatalf("steer changed the wrong task snapshot: %+v (%v)", steered, err)
+	}
+	if retainedBlocker {
+		pending, err = db.PendingActorMessages(ctx, task.ID, actor.ID)
+		found := false
+		for _, message := range pending {
+			found = found || message.Kind == store.MailboxHumanReply && strings.Contains(string(message.Payload), reply)
+		}
+		if err != nil || !found {
+			t.Fatalf("reply missing before timeout: %+v (%v)", pending, err)
+		}
+	}
+	_, cursor, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
 	lead.events <- SessionEvent{Kind: SessionTurnFinished, Err: fmt.Errorf("Lead execution: %w\nBearer fixtureSecret", context.DeadlineExceeded)}
 	if err := nextValue(t, ctx, result); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, store.ErrConflict) {
@@ -976,8 +1056,9 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 				task.Revision, steered.Revision, paused.State, count, err)
 		}
 	}
-	if paused.ResumeState != store.Running || !reflect.DeepEqual(paused.Steering, []string{steering}) {
-		t.Fatalf("pause lost the running phase or steering: %+v", paused)
+	if paused.ResumeState != store.Running || paused.ReplyText != reply ||
+		!reflect.DeepEqual(paused.Steering, []string{steering}) {
+		t.Fatalf("pause lost the running phase or human input: %+v", paused)
 	}
 	att, err := db.OpenAttention(ctx, task.ID)
 	if err != nil || att.Kind != store.AttentionReconcile || att.Revision != paused.Revision ||
@@ -989,6 +1070,37 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 	if !bound || phase != store.Running || !strings.Contains(cause.String(), "deadline exceeded") || strings.Contains(cause.String(), "fixtureSecret") {
 		t.Fatalf("incorrect outbound pause evidence: %s, %q, %t", phase, cause.String(), bound)
 	}
+	if retainedBlocker {
+		var retired store.Attention
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			retired, err = tx.Attention(task.ID, old.ID)
+			return err
+		}); err != nil || retired.Status != "resolved" || retired.ResolvedAt == nil ||
+			retired.ResolvedByChannel != "" || retired.Response != "" || retired.Revision != old.Revision {
+			t.Fatalf("original reminder was not retired without a human decision: %+v (%v)", retired, err)
+		}
+		events, _, _, err := db.Events(ctx, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var attentionEvents []store.Attention
+		for _, event := range events {
+			if event.TaskID != task.ID || event.Type != "attention.changed" {
+				continue
+			}
+			var changed store.Attention
+			if err := json.Unmarshal(event.Payload, &changed); err != nil {
+				t.Fatal(err)
+			}
+			attentionEvents = append(attentionEvents, changed)
+		}
+		if len(attentionEvents) != 2 || attentionEvents[0].ID != old.ID || attentionEvents[0].Status != "resolved" ||
+			attentionEvents[1].ID != att.ID || attentionEvents[1].Status != "open" ||
+			attentionEvents[1].Kind != store.AttentionReconcile || attentionEvents[1].Revision != paused.Revision {
+			t.Fatalf("wrong attention events: %+v", attentionEvents)
+		}
+	}
 	if count, err := db.ActiveCount(ctx); err != nil || count != 0 {
 		t.Fatalf("paused execution still consumes capacity: %d (%v)", count, err)
 	}
@@ -996,11 +1108,55 @@ func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
 	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 8 {
 		t.Fatalf("expected next task to acquire the slot, got %+v", claimed)
 	}
-	if err := db.Change(ctx, func(tx *store.Tx) error {
-		body := fmt.Sprintf(`{"text":"/resume","attention_id":%d,"revision":%d}`, att.ID, att.Revision)
-		_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, []byte(body))
+	recovery := func(att store.Attention) error {
+		_, err := apply("resume", fmt.Sprintf(`{"text":"/resume","attention_id":%d,"revision":%d}`, att.ID, att.Revision))
 		return err
-	}); err != nil {
+	}
+	if retainedBlocker {
+		if err := recovery(old); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale blocker accepted for recovery: %v", err)
+		}
+	}
+	if err := recovery(att); err != nil {
 		t.Fatalf("valid recovery action rejected: %v", err)
+	}
+	if !retainedBlocker {
+		return
+	}
+	saved, err := db.PendingActorMessages(ctx, task.ID, actor.ID)
+	if err != nil || !reflect.DeepEqual(saved, pending) {
+		t.Fatalf("pause and resume changed pending mailbox: before=%+v after=%+v (%v)", pending, saved, err)
+	}
+	resumed, ok, err := db.Claim(ctx, 2, []string{repo.Repo})
+	if err != nil || !ok || resumed.ID != task.ID || resumed.State != store.Running {
+		t.Fatalf("claim after /resume: %+v, %t (%v)", resumed, ok, err)
+	}
+	resumedLead := newMockDetached()
+	recoveryEngine := &Engine{
+		Store: db, LogRoot: logs, GitHub: &reconHost{t: t},
+		Worktrees:   &startupFetchWorktrees{fakeWorktrees: &fakeWorktrees{t: t}, ws: ws},
+		ResolveRepo: engine.ResolveRepo,
+		Detached:    &DetachedSessions{New: func(ShimIdentity) DetachableSession { return resumedLead }},
+	}
+	recovered := make(chan error, 1)
+	go func() { recovered <- recoveryEngine.Run(ctx, resumed) }()
+	defer func() { cancel(); <-recovered }()
+	if prompt := nextValue(t, ctx, resumedLead.initial); !strings.Contains(prompt, reply) {
+		t.Fatalf("resumed Lead did not receive pending reply: %s", prompt)
+	}
+	// Completing the turn also waits for the controller to acknowledge the
+	// send. Mailbox delivery alone does not wake task watchers.
+	resumedLead.finish(t, `{"status":"answer","summary":"Proceeding with the first option"}`)
+	if prompt := nextValue(t, ctx, resumedLead.initial); !strings.Contains(prompt, "Continue the work") {
+		t.Fatalf("reply tried to restore the retired blocker: %s", prompt)
+	}
+	var delivered store.LeadReply
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		delivered, err = tx.LastDeliveredLeadReply(task.ID)
+		return err
+	}); err != nil || delivered.Message != reply || delivered.AttentionID == nil ||
+		*delivered.AttentionID != old.ID || delivered.Phase != store.NeedsInput {
+		t.Fatalf("pending reply delivery was not persisted: %+v (%v)", delivered, err)
 	}
 }

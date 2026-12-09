@@ -245,11 +245,11 @@ func TestEnginePausePersistenceErrorReleasesSchedulerSlot(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	first := nextValue(t, ctx, result)
 	var persistence store.PausePersistenceError
-	if !errors.As(first.err, &persistence) || persistence.Revision != first.steered.Revision ||
+	if !errors.As(first.err, &persistence) || persistence.ExecutionGeneration != first.steered.ExecutionGeneration ||
 		!strings.Contains(persistence.Diagnostic, "开发执行阶段") || !strings.Contains(persistence.Diagnostic, "context deadline exceeded") ||
 		!strings.Contains(persistence.Diagnostic, "SQLite error (code 1811)") || strings.ContainsAny(persistence.Diagnostic, "\r\n") ||
 		strings.Contains(persistence.Diagnostic, "fixtureSecret") || strings.Contains(persistence.Diagnostic, "fixture-private-row") {
-		t.Fatalf("expected safe pause-persistence error for steered revision %d, got %v", first.steered.Revision, first.err)
+		t.Fatalf("expected safe pause-persistence error for generation %d, got %v", first.steered.ExecutionGeneration, first.err)
 	}
 	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 2 {
 		t.Fatalf("failed Engine pause stranded the slot: next=%+v", claimed)

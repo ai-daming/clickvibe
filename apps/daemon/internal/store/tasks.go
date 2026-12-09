@@ -35,6 +35,7 @@ type Task struct {
 	CreatedAt              time.Time `json:"created_at"`
 	UpdatedAt              time.Time `json:"updated_at"`
 	Revision               int64     `json:"revision"`
+	ExecutionGeneration    int64     `json:"-"`
 	ResumeState            string    `json:"-"`
 	LeadSessionID          string    `json:"lead_session_id,omitempty"`
 	PendingEffect          string    `json:"pending_effect,omitempty"`
@@ -56,7 +57,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
-	reviewed_issue_digest, external_merge_json, reviewer_verification_json`
+	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -74,7 +75,8 @@ func readTask(row rowScanner) (Task, error) {
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
-		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification)
+		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
+		&task.ExecutionGeneration)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -269,19 +271,27 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 			return err
 		}
 	}
+	// A claim, phase transition, or pending operation change invalidates
+	// earlier execution snapshots, including round trips to the same values.
+	// In-place updates such as mailbox input and session metadata still use
+	// revision CAS without changing execution ownership.
 	err = tx.QueryRow(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
-		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=? WHERE id=? AND revision=?
-		RETURNING base_branch, base_branch_error, effective_base_branch`,
+		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
+		execution_generation=execution_generation+CASE WHEN state<>? OR resume_state<>?
+			OR pending_effect<>? OR reconcile_action<>? THEN 1 ELSE 0 END
+		WHERE id=? AND revision=?
+		RETURNING base_branch, base_branch_error, effective_base_branch, execution_generation`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
-		task.ReviewedIssueDigest, externalMerge, reviewerVerification, task.ID, task.Revision).
-		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
+		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
+		task.State, task.ResumeState, task.PendingEffect, task.ReconcileAction, task.ID, task.Revision).
+		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch, &task.ExecutionGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrConflict
 	}

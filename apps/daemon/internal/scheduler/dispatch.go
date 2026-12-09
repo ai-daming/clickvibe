@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"sync"
 	"time"
 
@@ -119,7 +118,7 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 			// on the Store during finalization is observed by every later
 			// admission pass, so a durable successor never strands a slot.
 			latestClaim := sessions[task.ID]
-			finishTask(admissionCtx, db, latestClaim, err, latestClaim.Revision != task.Revision)
+			finishTask(admissionCtx, db, latestClaim, err, latestClaim.ExecutionGeneration != task.ExecutionGeneration)
 			delete(sessions, task.ID)
 			delete(tracked, task.ID)
 			sessionsMu.Unlock()
@@ -172,25 +171,6 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	}
 }
 
-// sameExecutionForPause accepts a newer running snapshot only when steering
-// accounts for every intervening task save. HITL appends at most one entry
-// per save. Leaving Running, claiming a queued task, or changing a pending
-// operation spends a revision without an append, even if the final phase
-// and effect match again. Dispatch serializes its own claims and finalizers.
-func sameExecutionForPause(expected, current store.Task, allowSteering bool) bool {
-	if current.State != expected.State || current.ResumeState != expected.ResumeState ||
-		current.PendingEffect != expected.PendingEffect || current.ReconcileAction != expected.ReconcileAction {
-		return false
-	}
-	if current.Revision == expected.Revision {
-		return true
-	}
-	added := len(current.Steering) - len(expected.Steering)
-	return allowSteering && current.State == store.Running && added > 0 &&
-		current.Revision-expected.Revision == int64(added) &&
-		slices.Equal(expected.Steering, current.Steering[:len(expected.Steering)])
-}
-
 func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool) {
 	if errors.Is(err, store.ErrDeferredReviewerCleanup) {
 		// A committed detached Reviewer CI handoff deferred its verified
@@ -210,7 +190,9 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 	}
 	var persistence store.PausePersistenceError
 	if errors.As(err, &persistence) {
-		db.HoldFailedFinalization(task.ID, persistence.Revision)
+		// The typed error carries only its owner execution's generation, so a
+		// newer claim or ABA round trip already outlives the hold.
+		db.HoldFailedFinalization(task.ID, persistence.ExecutionGeneration)
 		log.Printf("task %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.", task.ID, persistence.Diagnostic)
 		return
 	}
@@ -226,17 +208,19 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		}
 		return github.SummarizeDiagnostic(err.Error())
 	}
-	operation, revision := "read task for finalization", task.Revision
+	operation := "read task for finalization"
 	var prompt string
 	finalizeErr := db.Change(ctx, func(tx *store.Tx) error {
 		current, readErr := tx.Task(task.ID)
 		if readErr != nil {
 			return readErr
 		}
-		if !store.IsActive(current.State) || !sameExecutionForPause(task, current, err != nil && !reclaimed) {
+		// Check ownership and pause in the same transaction. A scheduler
+		// reclaim updates the registered claim for the existing controller
+		// under sessionsMu; a claim outside that session leaves it stale.
+		if !store.IsActive(current.State) || current.ExecutionGeneration != task.ExecutionGeneration {
 			return nil
 		}
-		revision = current.Revision
 		if reclaimed && err == nil && current.PendingEffect == "" {
 			operation = "persist re-queue after claim"
 			current.State, current.ResumeState = store.Queued, current.State
@@ -258,7 +242,7 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		if errors.Is(finalizeErr, store.ErrConflict) || errors.Is(finalizeErr, store.ErrNotFound) || ctx.Err() != nil {
 			return
 		}
-		db.HoldFailedFinalization(task.ID, revision)
+		db.HoldFailedFinalization(task.ID, task.ExecutionGeneration)
 		log.Printf("task %s %s stage: %s. %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.",
 			task.ID, task.State, diagnosticText(), operation, store.FinalizationDiagnostic(finalizeErr))
 		return
