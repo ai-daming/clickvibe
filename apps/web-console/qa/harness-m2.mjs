@@ -524,14 +524,16 @@ async function repoFilter(ui) {
 }
 
 // --- #421: failed list reads keep their distinct state ---------------------
-// With the cached snapshot gone stale, navigating back remounts the query;
-// three managed 503s (initial attempt + the two bounded retries) must
-// surface the shared error card — never the filter row, board or empty
-// notices — and the explicit retry recovers with the project filter intact.
+// The stats stage arms three managed 503s and stages a second retention
+// resync while the tasks query is inactive on /stats: the resync
+// invalidation marks the cached snapshot stale without any staleTime
+// wall-clock wait, so navigating back remounts into a deterministic
+// refetch. The three failures (initial attempt + the two bounded retries)
+// must surface the shared error card — never the filter row, board or
+// empty notices — and the explicit retry recovers with the project filter
+// intact.
 async function repoQueryFailure(ui) {
   const { q, text, click, navigate, visible } = ui
-  await post('/qa/m2/tasks503', { count: 3 })
-  await sleep(16000) // outlast the 15s staleTime for a deterministic remount refetch
   await navigate('/tasks', 'tasks-page')
   await waitFor('failed tasks query renders its error card', () => visible(q('tasks-error')), 10000)
   check(!q('tasks-filtered-empty') && !q('tasks-empty'), 'A failed query must not render filter/empty notices')
@@ -1045,15 +1047,16 @@ async function auditRequests() {
   )
   // Scoped audited attention recovery: detail GETs only ever target the
   // attention-state tasks (cookie transport proven above) with bounded counts —
-  // the deterministic core is three commits' worth of scoped reads plus the
-  // cockpit stage's single detail visit.
+  // the deterministic core is four commits' worth of scoped reads (initial,
+  // first resync, failed-list recovery, mobile) plus the cockpit stage's
+  // single detail visit.
   const detailCounts = ['input', 'merge', 'reconcile'].map(
     (id) => reads.filter(({ path }) => path === detailPath(id)).length,
   )
   check(
-    detailCounts[0] >= 4 &&
-      detailCounts[1] >= 3 &&
-      detailCounts[2] >= 2 &&
+    detailCounts[0] >= 5 &&
+      detailCounts[1] >= 4 &&
+      detailCounts[2] >= 3 &&
       detailCounts.reduce((a, b) => a + b, 0) <= 12,
     'Unexpected task detail GET counts (input/merge/reconcile): ' + detailCounts.join('/'),
   )
@@ -1066,15 +1069,16 @@ async function auditRequests() {
     'Unexpected detail-visit read counts (actors/run-log): ' + actorsReads + '/' + logReads,
   )
   // Audit the retention reconnects, the acknowledgement while the list is
-  // parked, and the fresh mobile stream.
+  // parked, the staged second resync's reclaim, and the fresh mobile stream.
   const streamCalls = reads.filter(({ path }) => path === '/api/v1/events/stream')
   check(
-    streamCalls.length === 5 && snapshot.streams === 2,
-    'Expected 5 stream calls with 2 live connections, got ' + streamCalls.length + ' and ' + snapshot.streams,
+    streamCalls.length === 6 && snapshot.streams === 2,
+    'Expected 6 stream calls with 2 live connections, got ' + streamCalls.length + ' and ' + snapshot.streams,
   )
   const resumes = streamCalls.map(({ lastEventId }) => lastEventId)
   check(
-    JSON.stringify(resumes) === JSON.stringify([null, f1.preCursor, f1.resyncCursor, f1.beforeCommitCursor, null]),
+    JSON.stringify(resumes) ===
+      JSON.stringify([null, f1.preCursor, f1.resyncCursor, f1.beforeCommitCursor, f1.failureCursor, null]),
     'Unexpected Last-Event-ID resume sequence: ' + JSON.stringify(resumes),
   )
   // Only the stream may carry a resume cursor; every other request must
@@ -1120,9 +1124,24 @@ async function run() {
     await waitFor('30-day tokens', () => desktop.text('stats-tokens-total') === '240')
     await desktop.click('stats-range-7d')
     await waitFor('7-day tokens restored', () => desktop.text('stats-tokens-total') === '120')
+    // Stage the failed-list scenario while the tasks query is inactive: the
+    // armed transient failures only fire on the failure stage's remount.
+    // The second retention resync invalidates the cached snapshot (stale on
+    // remount) with no staleTime wall-clock wait; its reconnect must
+    // consume the fixture's retention handoff here so the later mobile
+    // document still connects with a fresh stream.
+    await post('/qa/m2/tasks503', { count: 3 })
+    const staged = await post('/qa/m2/resync')
+    f1.failureCursor = staged.previousCursor
+    await waitForState('desktop stream reclaimed after the staged resync', (snapshot) =>
+      snapshot.streams === 1 && snapshot.streamLastEventIds.at(-1) === f1.failureCursor ? snapshot : null,
+    )
   })
   await verify('repo filter failure', () => repoQueryFailure(desktop))
 
+  // Close the staged second-resync attention so the mobile document's merge
+  // detail read still proves the null verdict keeps its prompt closed.
+  await post('/qa/m2/attention', { task: 'merge', status: 'resolved' })
   await post('/qa/m2/gate', { detail: true })
   const reserved = await post('/qa/m2/attention', {
     task: 'input',
