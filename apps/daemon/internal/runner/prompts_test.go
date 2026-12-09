@@ -322,6 +322,7 @@ func TestLeadPromptNeedsInputHumanOwnedFailureContract(t *testing.T) {
 	for _, want := range []string{
 		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
 		"Name the phase",
+		"a bounded specific single-line redacted cause",
 		"specific single-line redacted cause",
 		"an actionable human request",
 		"omit credentials and private log content",
@@ -347,11 +348,15 @@ func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
 		`{"status":"needs_input","question":"`,
 		`"options":[]}`,
 		"without inventing options",
+		// The escalation names the CI repair phase and speaks without
+		// low-level jargon so a non-expert can act on it.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
 		// The question is plain Chinese naming the check, the human recovery
 		// step, and why only a person can perform it.
 		"concise plain Chinese",
 		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
-		"Name the failed check and the actionable recovery step in the question",
+		"name the failed check and the actionable recovery step in the question",
 		"briefly explain a technical identifier only when it changes the decision",
 		// Redaction and remote-write safeguards stay intact.
 		"single-line redacted cause",
@@ -360,6 +365,31 @@ func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("ci repair brief is missing external blocker needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: for the usual repo config (no Git merge queue) the rendered
+// Lead prompt itself carries the ciRepairBrief escalation wording, so the
+// production inclusion path is covered, not just the standalone constant.
+func TestLeadPromptIncludesCiRepairExternalBlockerWording(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// Phase naming and plain-Chinese structure survive rendering.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"name the failed check and the actionable recovery step in the question",
+		// The escalation JSON keeps empty options for confirmed blockers.
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("rendered lead prompt is missing ci repair needs_input guidance %q", want)
 		}
 	}
 }

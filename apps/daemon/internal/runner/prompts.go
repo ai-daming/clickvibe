@@ -51,13 +51,13 @@ Delegate the code, test, type, lint, or build fixes and their local checks to a 
 and check the reported evidence before reporting done. For a confirmed external service,
 billing, permission, missing secret, or infrastructure blocker, immediately return
 {"status":"needs_input","question":"<concise plain-Chinese question>","options":[]}
-without inventing options. Write the question in concise plain Chinese as three short
-parts: the progress so far, the concrete blocked check, and the human recovery action
-plus why only a person can perform it. Name the failed check and the actionable recovery
-step in the question; briefly explain a technical identifier only when it changes the
-decision. Give one bounded single-line redacted cause, and omit credential values and
-private log content. The daemon owns all remote writes, including pushes, PR changes,
-and workflow reruns.`
+without inventing options. Name the CI repair phase, and write the question in concise
+plain Chinese as three short parts: the progress so far, the concrete blocked check, and
+the human recovery action plus why only a person can perform it. Avoid low-level jargon;
+name the failed check and the actionable recovery step in the question, and briefly
+explain a technical identifier only when it changes the decision. Give one bounded
+single-line redacted cause, and omit credential values and private log content.
+The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
 
@@ -156,9 +156,9 @@ Chinese for the decision-maker: start with the progress, the concrete blocker, a
 cannot decide or fix it alone. Avoid low-level jargon; briefly explain a technical identifier
 only when it changes the decision. When several valid options exist, state each option's
 outcome and concrete trade-off and recommend one with a one-sentence reason so the human can
-confirm by reply. Name the phase, give a specific single-line redacted cause and an
-actionable human request, omit credentials and private log content, and offer only options
-valid for the current state and pending effect.
+confirm by reply. Name the phase, give a bounded specific single-line redacted cause and
+an actionable human request, omit credentials and private log content, and offer only
+options valid for the current state and pending effect.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
