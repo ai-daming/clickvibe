@@ -50,6 +50,8 @@ type repository interface {
 	Verify(context.Context, string, []GitChange) error
 	Publish(context.Context, string, string, *Candidate) error
 	Inspect(context.Context, string, string, string) (string, bool, error)
+	validateBranchContext(context.Context, string) (string, error)
+	validateChange(context.Context, GitChange, int) error
 }
 
 type repairError struct {
@@ -94,10 +96,10 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		req.Ref == "" || req.Head == "" || strings.TrimSpace(req.CheckCommand) == "" {
 		return Result{}, errors.New("Git merge queue requires a target, change, reviewed head and check command")
 	}
-	if _, err := (Git{}).validateBranch(req.Branch); err != nil {
+	if _, err := q.git.validateBranchContext(ctx, req.Branch); err != nil {
 		return Result{}, err
 	}
-	if err := validateChange(GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
+	if err := q.git.validateChange(ctx, GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
 		return Result{}, err
 	}
 	if req.BatchSize < 1 || req.BatchSize > 128 || req.ParallelChecks < 1 || req.ParallelChecks > 32 {
@@ -326,6 +328,11 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 				_ = outcome.candidate.Close()
 			}
 			stopChecks()
+			if errors.Is(outcome.err, errCheckProxy) {
+				// Proxy failures leave the current batch queued, including
+				// when an earlier prefix has already landed.
+				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
+			}
 			if start > 0 {
 				// A cumulative prefix may have failed on a source ref
 				// that has since landed. Test only these entries on the

@@ -25,10 +25,19 @@ describe('repository configuration drafts', () => {
       repo: 'owner/name',
       gh_config_dir: '/private',
       base_branch: 'main',
+      protected_branches: ['release/**', 'main'],
       control_token: 'secret',
       roles: { worker: { ...editable.roles.worker, credentials: 'secret' } },
     }
+    const draft = loadRepoDraft({ config: snapshot, etag: '"loaded"' })
+    expect(draft.defaultBranch).toBe('main')
+    expect(draft.protectedBranches).toEqual(['release/**', 'main'])
     expect(parseRepoDraft(formatRepoDraft(snapshot))).toEqual(editable)
+    expect(repoSaveRequest({ ...draft, text: '{"required_label":"new"}' })).toEqual({
+      etag: '"loaded"',
+      override: { required_label: 'new' },
+    })
+    expect(() => parseRepoDraft('{"protected_branches":["main"]}')).toThrow('supported hot override fields')
     expect(() => parseRepoDraft(JSON.stringify(snapshot))).toThrow('supported hot override fields')
     expect(() => parseRepoDraft('{"roles":{"worker":{"credentials":"secret"}}}')).toThrow(
       'supported hot override fields',

@@ -1,24 +1,34 @@
 package mergequeue
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 func hexHead(s string) string { return fmt.Sprintf("%x", sha1.Sum([]byte(s))) }
 
 type queueTestGit struct {
+	Git
 	mu             sync.Mutex
 	tip            string
 	parents        map[string]string
@@ -120,6 +130,82 @@ func testRequest(i int) Request {
 		Lane: "repo:main", Remote: "/repository", Branch: "main", TaskID: task,
 		Ref: "refs/heads/" + task, Head: hexHead(task), CheckCommand: "test",
 		BatchSize: 20, ParallelChecks: 3,
+	}
+}
+
+func TestSubmitCancelsInFlightRefValidation(t *testing.T) {
+	q, _, _ := testQueue(t)
+	q.git = Git{}
+	shim := t.TempDir()
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(`#!/bin/sh
+for ref do :; done
+if [ "$1" != check-ref-format ]; then exit 128; fi
+if [ "$ref" = "$CLICKVIBE_TEST_BLOCK_REF" ]; then
+    : > "$CLICKVIBE_TEST_REF_STARTED"
+    exec sleep 30
+fi
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	req := testRequest(0)
+	for _, tc := range []struct{ name, ref, phase string }{
+		{"target", "refs/heads/" + req.Branch, "validate target branch"},
+		{"source", req.Ref, "validate source ref"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := filepath.Join(t.TempDir(), "started")
+			t.Setenv("CLICKVIBE_TEST_BLOCK_REF", tc.ref)
+			t.Setenv("CLICKVIBE_TEST_REF_STARTED", started)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := q.Submit(ctx, req)
+				done <- err
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("Submit returned before %s validation started: %v", tc.name, err)
+				case <-ticker.C:
+				case <-ctx.Done():
+					t.Fatalf("%s validation did not start: %v", tc.name, ctx.Err())
+				}
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), tc.phase) {
+					t.Fatalf("expected cancellation during %s, got %v", tc.phase, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Submit did not cancel %s validation", tc.name)
+			}
+		})
+	}
+}
+
+func TestSubmitInvalidRefClassification(t *testing.T) {
+	q, _, _ := testQueue(t)
+	q.git = Git{}
+	req := testRequest(0)
+	badTarget, badSource := req, req
+	badTarget.Branch = "bad..target"
+	badSource.Ref = "refs/heads/bad..source"
+	if _, err := q.Submit(t.Context(), badTarget); err == nil || errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), "validate target branch: git check-ref-format") {
+		t.Fatalf("expected a target ref validation error, got %v", err)
+	}
+	if _, err := q.Submit(t.Context(), badSource); !errors.Is(err, ErrInvalidChange) || !strings.Contains(err.Error(), "invalid source ref") {
+		t.Fatalf("expected an invalid source ref error, got %v", err)
+	}
+	if _, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no entry for invalid refs, got %v", err)
 	}
 }
 
@@ -511,5 +597,572 @@ func TestManagedQueueRechecksEvidenceBeforeReplayingPublish(t *testing.T) {
 	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, false)
 	if !errors.Is(err, ErrPublishUnknown) || calls != 1 || git.publishCalls != 0 {
 		t.Fatalf("replay calls=%d writes=%d error=%v", calls, git.publishCalls, err)
+	}
+}
+
+const (
+	proxyFixtureUser     = "cv-review-user"
+	proxyFixturePassword = "cv-review-password"
+	proxyFixtureHost     = "dependency.invalid"
+)
+
+func startSOCKS5AuthFixture(t *testing.T, ready *atomic.Bool, requests *atomic.Int32, dependencyAddr string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		var handlers sync.WaitGroup
+		defer close(done)
+		defer handlers.Wait()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			handlers.Go(func() {
+				serveSOCKS5Auth(conn, ready, requests, dependencyAddr)
+			})
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	return listener.Addr().String()
+}
+
+// serveSOCKS5Auth handles the SOCKS5 greeting, the fixture's RFC 1929
+// credentials, and a CONNECT to the TLS server for dependency.invalid:443.
+func serveSOCKS5Auth(conn net.Conn, ready *atomic.Bool, requests *atomic.Int32, dependencyAddr string) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var greeting [2]byte
+	if _, err := io.ReadFull(conn, greeting[:]); err != nil || greeting[0] != 5 {
+		return
+	}
+	methods := make([]byte, greeting[1])
+	if _, err := io.ReadFull(conn, methods); err != nil || !slices.Contains(methods, byte(2)) {
+		return
+	}
+	if _, err := conn.Write([]byte{5, 2}); err != nil {
+		return
+	}
+
+	auth := append([]byte{1, byte(len(proxyFixtureUser))}, proxyFixtureUser...)
+	auth = append(auth, byte(len(proxyFixturePassword)))
+	auth = append(auth, proxyFixturePassword...)
+	gotAuth := make([]byte, len(auth))
+	if _, err := io.ReadFull(conn, gotAuth); err != nil || !bytes.Equal(gotAuth, auth) {
+		return
+	}
+	requests.Add(1)
+	if !ready.Load() {
+		_, _ = conn.Write([]byte{1, 1})
+		return
+	}
+	if _, err := conn.Write([]byte{1, 0}); err != nil {
+		return
+	}
+
+	// CONNECT with a domain name (address type 3) and port 443.
+	connect := append([]byte{5, 1, 0, 3, byte(len(proxyFixtureHost))}, proxyFixtureHost...)
+	connect = append(connect, 0x01, 0xbb)
+	gotConnect := make([]byte, len(connect))
+	if _, err := io.ReadFull(conn, gotConnect); err != nil || !bytes.Equal(gotConnect, connect) {
+		return
+	}
+	upstream, err := net.DialTimeout("tcp", dependencyAddr, time.Second)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	relayTunnel(conn, conn, upstream)
+}
+
+// relayTunnel copies between an established proxy client and the upstream
+// service with bounded deadlines, closing both ends once either direction
+// drains. clientIn may differ from client when the proxy handed back a
+// buffered reader (HTTP CONNECT hijack).
+func relayTunnel(client net.Conn, clientIn io.Reader, upstream net.Conn) {
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = upstream.SetDeadline(time.Now().Add(5 * time.Second))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(upstream, clientIn)
+		if tcp, ok := upstream.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(client, upstream)
+	_ = client.Close()
+	<-done
+}
+
+func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
+	t.Run("http-407-quiet-prefix", func(t *testing.T) {
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", cleanPrefix: true})
+	})
+	t.Run("http-407-after-oversized-build-output", func(t *testing.T) {
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http",
+			buildOutput: `awk 'BEGIN { for (i=0; i<400; i++) print "integration check preparing dependency cache and build configuration" }'`})
+	})
+	t.Run("http-407-without-final-newline", func(t *testing.T) {
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", stripNewline: true})
+	})
+	t.Run("socks5h-auth-rejected-then-accepted", func(t *testing.T) {
+		testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "socks5h"})
+	})
+}
+
+// TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair pins the material
+// classification decision for a generic curl connect timeout under a
+// configured proxy: curl 8.18 emits the identical record for a bypassed
+// direct stall and a hung proxy CONNECT, and the check runner cannot
+// observe which route the child took, so without route evidence the change
+// takes the recoverable repair route instead of the proxy pause. The
+// reviewed delivery is preserved for repair, the target never moves, and
+// an explicit resubmission once the same proxy recovers lands through the
+// working tunnel. Before this contract changed, this scenario kept the
+// change queued for resume (a previously accepted recovery path).
+func TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy timeout fixture requires curl: %v", err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl})
+}
+
+// TestMergeQueueProxyGatewayTimeoutPreservesDelivery exercises a real curl
+// CONNECT whose tunnel reports a recoverable proxy-side 504: the record
+// names the proxy hop, so the reviewed delivery stays queued and lands
+// through the recovered tunnel on explicit resubmission. The check runs
+// without curl's --fail flag on purpose: with --fail the same failure
+// degrades to the unattributed "The requested URL returned error: 504",
+// which keeps the ordinary repair route.
+func TestMergeQueueProxyGatewayTimeoutPreservesDelivery(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy gateway timeout fixture requires curl: %v", err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{scheme: "http", curl: curl, gatewayTimeout: true})
+}
+
+// checkGenericCurlTimeoutText is the bare timeout text that genuine curl
+// emits identically for a bypassed direct stall, a hung proxy CONNECT, and a
+// proxy endpoint connect timeout (verified with the local curl). The
+// route-blind repair pair below pins that this text alone never pauses the
+// queue; only route-attributed diagnostics do.
+const checkGenericCurlTimeoutText = "curl: (28) Connection timed out after "
+
+// TestMergeQueueDirectOriginTimeoutRoutesToRepair matches the reviewer's
+// route-control fixture with the local curl: the configured proxy endpoint
+// is a distinct loopback listener that receives nothing, while a stall
+// listener (which accepts TCP and never speaks TLS) receives the actual
+// connection through Proxy.ApplyEnv's guaranteed loopback bypass. The
+// generic curl (28) timeout carries no route evidence, so the reviewed
+// delivery takes the ordinary repair route and the target never moves.
+func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("bypassed direct timeout fixture requires curl: %v", err)
+	}
+	git, remote, seed := newFixture(t)
+	q, _, _ := testQueue(t)
+
+	// The direct origin accepts TCP handshakes and stalls; the configured
+	// proxy endpoint stays empty. Accept counts are the route evidence.
+	stall, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stall.Close() })
+	var stallAccepts, proxyAccepts atomic.Int32
+	go func() {
+		for {
+			conn, err := stall.Accept()
+			if err != nil {
+				return
+			}
+			stallAccepts.Add(1)
+			// Hold the connection open: an early close would reset the TLS
+			// handshake instead of stalling it.
+			_ = conn
+		}
+	}()
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	go func() {
+		for {
+			conn, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			proxyAccepts.Add(1)
+			_ = conn
+		}
+	}()
+	credentials := proxyFixtureUser + ":" + proxyFixturePassword + "@"
+	git.Proxy = config.Proxy{URL: "http://" + credentials + proxy.Addr().String()}
+	q.git = *git
+
+	reviewed := testRequest(0)
+	reviewed.Head = pushChange(t, seed, reviewed.TaskID, "independently-reviewed.txt")
+	reviewed.Remote, reviewed.Branch = remote, "dev"
+	reviewed.CheckCommand = strconv.Quote(curl) + " -q -fkSs --connect-timeout 0.2 --max-time 2 https://" + stall.Addr().String() + "/"
+	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
+	_, err = q.Submit(t.Context(), reviewed)
+	if !errors.Is(err, ErrNeedsRepair) ||
+		!strings.Contains(err.Error(), checkGenericCurlTimeoutText) ||
+		!strings.Contains(err.Error(), "exited with status 28") ||
+		strings.Contains(err.Error(), proxyFixtureUser) || strings.Contains(err.Error(), proxyFixturePassword) ||
+		strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("expected the bypassed direct timeout on the repair route with a redacted cause, got %v", err)
+	}
+	// Settle the accept counters after the check process has exited.
+	time.Sleep(50 * time.Millisecond)
+	if stallAccepts.Load() < 1 {
+		t.Fatal("the direct endpoint received no TCP connection")
+	}
+	if proxyAccepts.Load() != 0 {
+		t.Fatalf("the bypassed proxy received %d connections, want zero", proxyAccepts.Load())
+	}
+	entry, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
+	if err != nil || entry.State != store.MergeRepair || entry.Head != reviewed.Head || entry.Candidate != "" {
+		t.Fatalf("direct timeout did not preserve the reviewed delivery for repair: %+v, %v", entry, err)
+	}
+	if tip := sh(t, remote, "rev-parse", "refs/heads/dev"); tip != initialTip {
+		t.Fatalf("direct timeout moved target from %s to %s", initialTip, tip)
+	}
+	t.Logf("direct=%s accepted=%d proxy=%s accepted=%d state=repair target=%s",
+		stall.Addr(), stallAccepts.Load(), proxy.Addr(), proxyAccepts.Load(), initialTip)
+}
+
+func TestMergeQueueProxyConnectionRefusedRecoversOriginalDelivery(t *testing.T) {
+	curl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Skipf("real proxy refusal fixture requires curl: %v", err)
+	}
+	version, err := exec.CommandContext(t.Context(), curl, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{
+		scheme: "http", curl: curl, refuseConnection: true,
+		requireViaRefusal: bytes.HasPrefix(version, []byte("curl 8.18.")),
+	})
+}
+
+// TestMergeQueueGitProxyRefusalRecoversOriginalDelivery exercises Check
+// running git ls-remote against the local bare repo through the same
+// loopback endpoint: Git 2.53 (libcurl 8.18) reports a genuine proxy
+// refusal with exit 128 wrapped in a fatal diagnostic, and the original
+// reviewed delivery must stay queued until the same endpoint recovers.
+// The strict via-refusal spelling is required only when libcurl 8.18.x
+// is detected; other toolchains are not version-checked here.
+func TestMergeQueueGitProxyRefusalRecoversOriginalDelivery(t *testing.T) {
+	version, err := exec.CommandContext(t.Context(), "git", "version", "--build-options").Output()
+	if err != nil {
+		t.Skipf("real git refusal fixture requires git build options: %v", err)
+	}
+	libcurl818 := bytes.Contains(version, []byte("libcurl: 8.18."))
+	testMergeQueueProxyRecovery(t, proxyRecoveryOptions{
+		scheme: "http", gitCheck: true, refuseConnection: true,
+		requireViaRefusal: libcurl818,
+	})
+}
+
+type proxyRecoveryOptions struct {
+	scheme            string
+	buildOutput       string
+	cleanPrefix       bool
+	stripNewline      bool
+	curl              string
+	gitCheck          bool
+	refuseConnection  bool
+	gatewayTimeout    bool
+	requireViaRefusal bool
+}
+
+func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
+	t.Helper()
+	git, remote, seed := newFixture(t)
+	q, _, _ := testQueue(t)
+	first, reviewed := testRequest(0), testRequest(1)
+	if opts.cleanPrefix {
+		first.Head = pushChange(t, seed, first.TaskID, "first.txt")
+	}
+	reviewed.Head = pushChange(t, seed, reviewed.TaskID, "independently-reviewed.txt")
+	sh(t, remote, "update-server-info")
+	dependency := httptest.NewTLSServer(http.FileServer(http.Dir(remote)))
+	t.Cleanup(dependency.Close)
+
+	var ready atomic.Bool
+	var requests atomic.Int32
+	var proxyURL, proxyAddr string
+	var refusedProxy *httptest.Server
+	expectedCause := "CONNECT tunnel failed, response 407"
+	expectedExit := "exit status 128"
+	credentials := proxyFixtureUser + ":" + proxyFixturePassword + "@"
+	if opts.scheme == "socks5h" {
+		expectedCause = "User was rejected by the SOCKS5 server (1 1)."
+		proxyURL = "socks5h://" + credentials +
+			startSOCKS5AuthFixture(t, &ready, &requests, dependency.Listener.Addr().String())
+	} else {
+		release := make(chan struct{})
+		proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.Host != proxyFixtureHost+":443" {
+				http.Error(w, "unexpected proxy request", http.StatusBadRequest)
+				return
+			}
+			requests.Add(1)
+			if !ready.Load() {
+				if opts.gatewayTimeout {
+					// Recoverable proxy-side gateway timeout: the tunnel response
+					// names the proxy hop, so the failure stays route-attributed.
+					time.Sleep(200 * time.Millisecond)
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				if opts.curl != "" {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				w.Header().Set("Proxy-Authenticate", `Basic realm="review-fixture"`)
+				w.WriteHeader(http.StatusProxyAuthRequired)
+				return
+			}
+			upstream, err := net.DialTimeout("tcp", dependency.Listener.Addr().String(), time.Second)
+			if err != nil {
+				http.Error(w, "test TLS server unavailable", http.StatusBadGateway)
+				return
+			}
+			defer upstream.Close()
+			client, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack CONNECT: %v", err)
+				return
+			}
+			defer client.Close()
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+				return
+			}
+			if err := rw.Flush(); err != nil {
+				return
+			}
+			relayTunnel(client, rw, upstream)
+		}))
+		t.Cleanup(proxy.Close)
+		t.Cleanup(func() { close(release) })
+		proxyAddr = proxy.Listener.Addr().String()
+		proxyURL = "http://" + credentials + proxyAddr
+		if opts.refuseConnection {
+			refusedProxy = proxy
+			if err := proxy.Listener.Close(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			proxy.Start()
+		}
+	}
+	git.Proxy = config.Proxy{URL: proxyURL}
+	q.git = *git
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	checkLog := filepath.Join(t.TempDir(), "checks")
+	t.Setenv("REVIEW_CHECK_LOG", checkLog)
+
+	// The quiet variant queues a clean prefix first: only the later
+	// cumulative prefix needs the dependency, so the first prefix can
+	// land while the second pauses on the rejecting proxy.
+	if opts.cleanPrefix {
+		if _, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+			Lane: first.Lane, TaskID: first.TaskID, Ref: first.Ref, Head: first.Head,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reviewed.Remote, reviewed.Branch = remote, "dev"
+	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
+	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
+	var legacyCause, legacySkip string
+	if opts.gatewayTimeout {
+		// Without --fail a failed CONNECT keeps the proxy-attributed
+		// diagnostic; with --fail it degrades to the unattributed
+		// application error, which the classifier table covers instead.
+		dependencyCheck = strconv.Quote(opts.curl) + " -q -ksS --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
+		expectedCause = "CONNECT tunnel failed, response 504"
+		expectedExit = "exit status 7"
+	} else if opts.curl != "" {
+		dependencyCheck = strconv.Quote(opts.curl) + " -q -fkSs --connect-timeout 1 --max-time 5 https://" + proxyFixtureHost + "/"
+		expectedCause = checkGenericCurlTimeoutText
+		expectedExit = "status 28"
+	}
+	if opts.refuseConnection {
+		host, port, err := net.SplitHostPort(proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedCause = "Failed to connect to " + proxyFixtureHost + " port 443 via " + host + " after "
+		if !opts.requireViaRefusal {
+			// Without a detected libcurl 8.18.x the strict via-refusal spelling
+			// is not required (this is not an <8.18 version check). A
+			// recognized direct-endpoint refusal keeps only its detail, so
+			// legacyCause stays detail-only; the unrecognized contraction lands
+			// on the repair route with the full tool framing, which only the
+			// guarded skip matches through legacySkip.
+			legacyCause = "Failed to connect to " + host + " port " + port + " "
+			if opts.gitCheck {
+				legacySkip = "exit status 128 fatal: unable to access 'https://" + proxyFixtureHost + "/': " + legacyCause
+			} else {
+				legacySkip = "exit status 7 curl: (7) " + legacyCause
+			}
+		}
+		if opts.curl != "" {
+			expectedExit = "exit status 7"
+		}
+	}
+	if opts.stripNewline {
+		dependencyCheck = `output=$(` + dependencyCheck + ` 2>&1)
+		status=$?
+		printf '%s' "$output" >&2
+		exit "$status"`
+	}
+	reviewed.CheckCommand = `if test -f independently-reviewed.txt; then
+		printf 'check\n' >> "$REVIEW_CHECK_LOG" || exit
+		` + opts.buildOutput + `
+		` + dependencyCheck + `
+	fi`
+	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
+	_, err := q.Submit(t.Context(), reviewed)
+	ambiguous := opts.curl != "" && !opts.refuseConnection && !opts.gatewayTimeout
+	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
+		strings.Contains(err.Error(), legacySkip) &&
+		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
+		t.Skip("libcurl reports the older direct-endpoint refusal spelling outside this classifier")
+	}
+	if ambiguous {
+		if !errors.Is(err, ErrNeedsRepair) ||
+			!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
+			strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
+			t.Fatalf("expected the ambiguous connect timeout on the repair route with a redacted cause, got %v (%d requests)", err, requests.Load())
+		}
+	} else if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
+		!(strings.Contains(err.Error(), expectedCause) || legacyCause != "" && strings.Contains(err.Error(), legacyCause)) ||
+		!strings.Contains(err.Error(), expectedExit) ||
+		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("expected %s proxy failure with a redacted cause, got %v (%d requests)", opts.scheme, err, requests.Load())
+	}
+	switch {
+	case opts.refuseConnection:
+		if requests.Load() != 0 {
+			t.Fatalf("closed loopback proxy received %d CONNECTs", requests.Load())
+		}
+		t.Logf("proxy=%s reviewed=%s target=%s paused cause=%v", proxyAddr, reviewed.Head, initialTip, err)
+	case opts.curl != "":
+		if requests.Load() != 1 {
+			t.Fatalf("check sent %d CONNECTs, want one", requests.Load())
+		}
+	default:
+		if requests.Load() == 0 {
+			t.Fatal("check did not reach the proxy")
+		}
+	}
+	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\n" {
+		t.Fatalf("proxy failure reran the logical check: %q, %v", checks, err)
+	}
+	paused, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
+	wantPausedState := store.MergeQueued
+	if ambiguous {
+		wantPausedState = store.MergeRepair
+	}
+	if err != nil || paused.State != wantPausedState || paused.Head != reviewed.Head ||
+		paused.Ref != reviewed.Ref || paused.Candidate != "" {
+		t.Fatalf("original delivery was disturbed: %+v, %v", paused, err)
+	}
+	tip := sh(t, remote, "rev-parse", "refs/heads/dev")
+	if opts.cleanPrefix {
+		sh(t, remote, "merge-base", "--is-ancestor", first.Head, tip)
+		if files := sh(t, remote, "ls-tree", "-r", "--name-only", tip); strings.Contains(files, "independently-reviewed.txt") {
+			t.Fatal("the failed prefix reached the target")
+		}
+	} else if tip != initialTip {
+		t.Fatalf("proxy failure moved target from %s to %s", initialTip, tip)
+	}
+	if ambiguous {
+		// Repair is terminal for the exact reviewed head: an explicit
+		// resubmission replays the stored repair without rerunning the
+		// check (the check is never probed or retried), and the reviewed
+		// delivery stays preserved for the ordinary repair workflow. The
+		// gateway-timeout variant below keeps the queued pause whose
+		// resubmission lands through the recovered proxy.
+		if _, err := q.Submit(t.Context(), reviewed); !errors.Is(err, ErrNeedsRepair) ||
+			!strings.Contains(err.Error(), expectedCause) || requests.Load() != 1 {
+			t.Fatalf("repair replay reran the check or lost the cause: %v (%d requests)", err, requests.Load())
+		}
+		t.Logf("proxy=%s reviewed=%s target=%s terminal repair replayed without rerun",
+			proxyAddr, reviewed.Head, initialTip)
+		return
+	}
+
+	// Turn the same loopback proxy healthy and explicitly resubmit the
+	// original request: the preserved head must land as an ancestor of
+	// the target through the working tunnel.
+	ready.Store(true)
+	if refusedProxy != nil {
+		listener, err := net.Listen("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("reopen proxy on %s: %v", proxyAddr, err)
+		}
+		refusedProxy.Listener = listener
+		refusedProxy.Start()
+		if tip := sh(t, remote, "rev-parse", "refs/heads/dev"); tip != initialTip {
+			t.Fatalf("target changed before resubmit: %s to %s", initialTip, tip)
+		}
+	}
+	failedRequests := requests.Load()
+	result, err := q.Submit(t.Context(), reviewed)
+	if err != nil || requests.Load() <= failedRequests || result.Candidate != sh(t, remote, "rev-parse", "refs/heads/dev") {
+		t.Fatalf("original Submit did not land through the working proxy: %+v, %v", result, err)
+	}
+	if opts.curl != "" && requests.Load() != failedRequests+1 {
+		t.Fatalf("recovered curl check sent %d CONNECTs, want one", requests.Load()-failedRequests)
+	}
+	sh(t, remote, "merge-base", "--is-ancestor", reviewed.Head, result.Candidate)
+	if opts.refuseConnection {
+		t.Logf("proxy=%s reviewed=%s landed target=%s", proxyAddr, reviewed.Head, result.Candidate)
+	}
+	if checks, err := os.ReadFile(checkLog); err != nil || string(checks) != "check\ncheck\n" {
+		t.Fatalf("expected one check per explicit submission: %q, %v", checks, err)
+	}
+
+	if !opts.cleanPrefix && !opts.gitCheck && opts.curl == "" {
+		return
+	}
+	failing := reviewed
+	failing.TaskID = "ordinary-check-failure"
+	failing.Ref = "refs/heads/" + failing.TaskID
+	sh(t, seed, "fetch", "origin", "dev")
+	failing.Head = pushChange(t, seed, failing.TaskID, "broken.txt")
+	failing.CheckCommand = `printf '%s\n' 'application test expected 200, got 407'; exit 1`
+	if _, err := q.Submit(t.Context(), failing); !errors.Is(err, ErrNeedsRepair) || !strings.Contains(err.Error(), "expected 200, got 407") {
+		t.Fatalf("ordinary candidate failure lost its repair route: %v", err)
+	}
+	failed, err := q.store.MergeQueueEntry(t.Context(), failing.Lane, failing.TaskID)
+	if err != nil || failed.State != store.MergeRepair || sh(t, remote, "rev-parse", "refs/heads/dev") != result.Candidate {
+		t.Fatalf("ordinary candidate failure modified the target or skipped repair: %+v, %v", failed, err)
 	}
 }
