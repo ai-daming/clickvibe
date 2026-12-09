@@ -562,9 +562,11 @@ func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
 // canceled checks, failed checks, tracked changes to the index or worktree,
 // or a HEAD mutation. Untracked build output is allowed. Ordinary check
 // failures carry a typed, secret-redacted summary and a bounded sanitized
-// tail for the coordinator's stored diagnostics; recognized proxy failures
-// and context cancellation are reported separately so the coordinator can
-// preserve the queued change.
+// tail for the coordinator's stored diagnostics; when late chatter has
+// pushed the first stderr record out of the tail window, a bounded capture
+// of that record recovers the early actionable cause. Recognized proxy
+// failures and context cancellation are reported separately so the
+// coordinator can preserve the queued change.
 func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
 		return errors.New("mergequeue: candidate not created by Prepare")
@@ -580,8 +582,9 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	var out checkOutput
 	capture := &checkCapture{out: &out}
 	match := proxyDiagMatcher(g.Proxy.URL)
+	early := &checkEarlyRecord{}
 	stdout := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
-	stderr := checkOutputStream{capture: capture, scan: proxyScan{match: match}}
+	stderr := checkOutputStream{capture: capture, scan: proxyScan{match: match}, early: early}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 	if err := ctx.Err(); err != nil {
@@ -593,7 +596,8 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		// file's byte budget, since replacements can expand dense output.
 		safe := redactor.redact(out.completeLines())
 		if cause == "" {
-			cause = checkFailureSummary(safe)
+			exit := redactor.redact(checkProcessCause(runErr))
+			cause = selectCheckSummary(safe, out.full, redactor.redact(early.kept), exit)
 			if cause == "" {
 				cause = redactor.redact(checkProcessCause(runErr) + " (no usable output)")
 			}
@@ -645,6 +649,56 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	return nil
 }
 
+// checkEarlyRecordLimit bounds the retained first stderr record.
+const checkEarlyRecordLimit = 1024
+
+// checkEarlyRecord keeps the first bounded, complete stderr record so an
+// actionable early cause can still be recovered when late teardown chatter
+// pushes it out of the tail window. Records longer than the bound are
+// discarded whole: a clipped record could split a credential before
+// redaction. Framing stays inside the stderr stream, so a partial stdout
+// record can never complete an stderr cause, and a trailing partial stderr
+// record is never finalized. Private key markers are skipped: they are
+// framing, not a cause.
+type checkEarlyRecord struct {
+	line      []byte
+	kept      string
+	oversized bool
+}
+
+func (e *checkEarlyRecord) scan(p []byte) {
+	for len(p) > 0 {
+		part, rest, complete := bytes.Cut(p, []byte{'\n'})
+		if !e.oversized {
+			if len(e.line)+len(part) > checkEarlyRecordLimit {
+				e.oversized = true
+				e.line = e.line[:0]
+			} else {
+				e.line = append(e.line, part...)
+			}
+		}
+		if !complete {
+			return
+		}
+		e.endRecord()
+		if e.kept != "" {
+			return
+		}
+		p = rest
+	}
+}
+
+func (e *checkEarlyRecord) endRecord() {
+	if e.kept == "" && !e.oversized {
+		if record := strings.TrimSpace(string(e.line)); record != "" &&
+			!genericFailure.MatchString(record) && !privateKeyBegin.MatchString(record) {
+			e.kept = record
+		}
+	}
+	e.line = e.line[:0]
+	e.oversized = false
+}
+
 // checkCapture serializes the stdout and stderr copy goroutines behind the
 // shared sanitized tail capture plus the first complete proxy match between
 // streams. Each checkOutputStream keeps an independent scanner, so a record
@@ -660,6 +714,7 @@ type checkCapture struct {
 type checkOutputStream struct {
 	capture *checkCapture
 	scan    proxyScan
+	early   *checkEarlyRecord // stderr only: bounded first-record recovery
 }
 
 func (s *checkOutputStream) Write(p []byte) (int, error) {
@@ -668,6 +723,9 @@ func (s *checkOutputStream) Write(p []byte) (int, error) {
 	if s.capture.detail == "" {
 		_, _ = s.scan.Write(p)
 		s.capture.detail = s.scan.detail
+	}
+	if s.early != nil && s.early.kept == "" {
+		s.early.scan(p)
 	}
 	if _, err := s.capture.out.Write(p); err != nil {
 		return 0, err

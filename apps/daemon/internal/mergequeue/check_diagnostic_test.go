@@ -2,6 +2,7 @@ package mergequeue
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode"
@@ -94,6 +95,215 @@ func TestCheckFailureEmptyOutputRetainsPhaseAndExit(t *testing.T) {
 		!strings.Contains(err.Error(), "integration check failed: command exited with status 38 (no usable output)") ||
 		strings.Contains(err.Error(), "internal command marker") {
 		t.Fatalf("empty output check failure: %v", err)
+	}
+}
+
+func TestCheckFailureSummaryTierClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		wantTier   checkSummaryTier
+	}{
+		{"empty", "\n \n", checkSummaryNone},
+		{"unranked chatter", "starting check\nteardown complete", checkSummaryFallback},
+		{"blank and generic failure words", "\nFAIL\n\n", checkSummaryNone},
+		{"aggregate status", "FAIL example.test/pkg 0.010s\nteardown complete", checkSummaryRanked},
+		{"failure word", "--- FAIL: TestExample (0.00s)\nFAIL", checkSummaryRanked},
+		{"assertion pair", "got 0, want 1\nteardown complete", checkSummaryRanked},
+		{"source diagnostic", "pkg/util/sort.go:41:7: mismatch", checkSummaryRanked},
+		{"explicit error", "fatal: corrupt cache\nteardown complete", checkSummaryRanked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, tier := checkFailureSummaryTier(tc.tail); tier != tc.wantTier {
+				t.Fatalf("tier = %v, want %v", tier, tc.wantTier)
+			}
+		})
+	}
+}
+
+func TestSelectCheckSummary(t *testing.T) {
+	const (
+		chatter  = "verbose teardown filler padding lines"
+		early    = "stage gate: sample dataset absent"
+		ranked   = "error: late ranked blocker"
+		exitText = "command exited with status 7"
+	)
+	for _, tc := range []struct {
+		name                 string
+		safe                 string
+		overflowed, hasEarly bool
+		want                 string
+	}{
+		{"ranked late cause retains precedence", "\n" + ranked + "\n" + chatter, true, true, ranked},
+		{"ranked cause even without overflow", "\n" + ranked, false, true, ranked},
+		{"early record recovered from chatter tail", "\n" + chatter + "\n" + chatter, true, true, early},
+		{"early record still visible keeps tail selection", "\n" + early + "\n" + chatter, true, true, chatter + " (" + exitText + ")"},
+		{"early record ignored without overflow", "\n" + chatter, false, true, chatter + " (" + exitText + ")"},
+		{"withheld tail keeps phase-and-exit phrase", "", true, true, ""},
+		{"without early record unranked keeps exit context", "\n" + chatter, true, false, chatter + " (" + exitText + ")"},
+		{"nothing usable stays empty", "", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			earlyText := ""
+			if tc.hasEarly {
+				earlyText = early
+			}
+			if got := selectCheckSummary(tc.safe, tc.overflowed, earlyText, exitText); got != tc.want {
+				t.Fatalf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckEarlyRecordScan(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(e *checkEarlyRecord)
+		want  string
+	}{
+		{"split record completes at its newline", func(e *checkEarlyRecord) {
+			e.scan([]byte("stage gate: sample"))
+			e.scan([]byte(" dataset absent\n"))
+		}, "stage gate: sample dataset absent"},
+		{"oversized record keeps scanning for the next one", func(e *checkEarlyRecord) {
+			e.scan([]byte(strings.Repeat("x", checkEarlyRecordLimit+1) + "\n"))
+			e.scan([]byte("stage gate: sample dataset absent\n"))
+		}, "stage gate: sample dataset absent"},
+		{"oversized whole record is never clipped", func(e *checkEarlyRecord) {
+			e.scan([]byte("head " + strings.Repeat("x", checkEarlyRecordLimit) + "\n"))
+			e.scan([]byte("later record\n"))
+		}, "later record"},
+		{"generic and blank records skipped", func(e *checkEarlyRecord) {
+			e.scan([]byte("\nfail\nERROR\nstage gate: sample dataset absent\n"))
+		}, "stage gate: sample dataset absent"},
+		{"private key marker skipped", func(e *checkEarlyRecord) {
+			e.scan([]byte("-----BEGIN PRIVATE KEY-----\nstage gate: sample dataset absent\n"))
+		}, "stage gate: sample dataset absent"},
+		{"trailing partial record not finalized", func(e *checkEarlyRecord) {
+			e.scan([]byte("stage gate: sample dataset absent"))
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var e checkEarlyRecord
+			tc.write(&e)
+			if e.kept != tc.want {
+				t.Fatalf("kept = %q, want %q", e.kept, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckRecoversEarlyStderrCauseAfterChatter(t *testing.T) {
+	const ( // distinct markers keep this independent of any reviewed fixture text
+		cause   = "stage gate: sample dataset absent"
+		chatter = "verbose teardown filler padding lines"
+	)
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	command := fmt.Sprintf("printf '%%s\\n' '%s' >&2; for i in $(seq 600); do printf '%%s\\n' '%s' >&2; done; exit 7", cause, chatter)
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("expected a classified integration check failure: %v", err)
+	}
+	if want := ErrCheckFailed.Error() + ": " + cause; err.Error() != want {
+		t.Fatalf("summary = %q, want the recovered early cause %q", err.Error(), want)
+	}
+	if strings.Contains(failure.tail, cause) || strings.Contains(failure.summary, chatter) {
+		t.Fatal("early cause was not disjoint from the chatter tail")
+	}
+	if len(failure.tail) > checkOutputLimit || strings.ContainsAny(failure.summary, "\n\r") {
+		t.Fatal("stored tail or summary lost its bounds")
+	}
+}
+
+func TestCheckEarlyCauseRedactsEnvironmentSecret(t *testing.T) {
+	t.Setenv("EARLY_DEPLOY_TOKEN", "early-hush-value")
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	command := fmt.Sprintf(`printf '%%s\n' 'stage gate: token early-hush-value rejected' >&2
+for i in $(seq 600); do printf '%%s\n' '%s' >&2; done
+exit 7`, "verbose teardown filler padding lines")
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("expected a classified integration check failure: %v", err)
+	}
+	for _, view := range []string{err.Error(), failure.summary, failure.tail} {
+		if strings.Contains(view, "early-hush-value") {
+			t.Errorf("recovered cause disclosed the environment secret: %q", view)
+		}
+	}
+	if !strings.Contains(failure.summary, "stage gate") || !strings.Contains(failure.summary, "[REDACTED]") || !strings.Contains(failure.summary, "rejected") {
+		t.Fatalf("recovered cause lost its redacted context: %q", failure.summary)
+	}
+}
+
+func TestCheckStreamFramingKeepsPartialStdoutOutOfCause(t *testing.T) {
+	const ( // the stdout fragment is a partial record: no newline ever completes it
+		cause          = "stage gate: sample dataset absent"
+		chatter        = "verbose teardown filler padding lines"
+		stdoutFragment = "error: st"
+	)
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	command := fmt.Sprintf(`printf '%%s' '%s'
+printf '%%s\n' '%s' >&2
+for i in $(seq 600); do printf '%%s\n' '%s' >&2; done
+exit 6`, stdoutFragment, cause, chatter)
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("expected a classified integration check failure: %v", err)
+	}
+	if failure.summary != cause {
+		t.Fatalf("summary = %q, want the separately framed stderr cause %q", failure.summary, cause)
+	}
+	if strings.Contains(err.Error(), stdoutFragment) || strings.Contains(failure.summary, "error:") {
+		t.Fatalf("a partial stdout record leaked into the cause: %q", err.Error())
+	}
+}
+
+func TestCheckUnrankedChatterKeepsExitContext(t *testing.T) {
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	command := "printf '%s\\n' 'teardown chatter only' 'teardown chatter only'; exit 4"
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("expected a classified integration check failure: %v", err)
+	}
+	if want := "teardown chatter only (command exited with status 4)"; failure.summary != want {
+		t.Fatalf("summary = %q, want the unranked line with exit context %q", failure.summary, want)
+	}
+}
+
+func TestCheckLateRankedCauseBeatsEarlyRecord(t *testing.T) {
+	const (
+		early   = "stage gate: sample dataset absent"
+		chatter = "verbose teardown filler padding lines"
+		ranked  = "error: late ranked blocker"
+	)
+	candidate := &Candidate{
+		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
+	}
+	command := fmt.Sprintf(`printf '%%s\n' '%s'
+for i in $(seq 600); do printf '%%s\n' '%s' >&2; done
+printf '%%s\n' '%s'
+exit 5`, early, chatter, ranked)
+	err := (Git{}).Check(t.Context(), candidate, command)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("expected a classified integration check failure: %v", err)
+	}
+	if failure.summary != ranked {
+		t.Fatalf("summary = %q, want the late ranked cause %q", failure.summary, ranked)
+	}
+	if strings.Contains(failure.summary, early) {
+		t.Fatal("recovery overrode a ranked tail selection")
 	}
 }
 

@@ -451,6 +451,42 @@ GOWORK=off GOFLAGS= GOPROXY=off GOTOOLCHAIN=local go test ./...
 	}
 }
 
+func TestCheckEarlyStderrCauseSurvivesTailOverflow(t *testing.T) {
+	mq, remote, seed := newFixture(t)
+	headA := pushChange(t, seed, "task-a", "a.txt")
+	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: headA}})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer cand.Close()
+
+	// An early stderr diagnosis, then success-looking chatter on both
+	// streams well past the tail capacity. The actionable early cause must
+	// still surface in the summary even though the tail kept only chatter.
+	script := fmt.Sprintf(`
+printf '%%s\n' 'stage gate: expected sample dataset' >&2
+for i in $(seq 600); do
+	printf 'ok build %%06d\n' "$i"
+	printf 'verbose teardown filler padding lines\n' >&2
+done
+exit 9
+`)
+	err = mq.Check(t.Context(), cand, script)
+	var failure *checkFailure
+	if !errors.Is(err, ErrCheckFailed) || !errors.As(err, &failure) {
+		t.Fatalf("integration check misclassified: %v", err)
+	}
+	if want := ErrCheckFailed.Error() + ": stage gate: expected sample dataset"; err.Error() != want {
+		t.Fatalf("summary = %q, want the early actionable cause %q", err.Error(), want)
+	}
+	if strings.Contains(failure.summary, "verbose teardown") || strings.Contains(failure.summary, "ok build") {
+		t.Fatalf("summary kept chatter instead of the early cause: %q", failure.summary)
+	}
+	if len(failure.tail) > checkOutputLimit {
+		t.Fatalf("stored tail = %d bytes, want at most %d", len(failure.tail), checkOutputLimit)
+	}
+}
+
 func TestPublishUnknownNoRetry(t *testing.T) {
 	mq, remote, seed := newFixture(t)
 	headA := pushChange(t, seed, "task-a", "a.txt")

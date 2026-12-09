@@ -29,18 +29,21 @@ func (e *checkFailure) Error() string { return ErrCheckFailed.Error() + ": " + e
 func (e *checkFailure) Unwrap() error { return ErrCheckFailed }
 
 // checkOutput captures the last bytes from the shared stdout/stderr writer.
-// An extra byte tells us whether the retained output begins mid-line.
+// An extra byte tells us whether the retained output begins mid-line. The
+// full flag records that at least one byte has scrolled out of the window,
+// so earlier records are no longer part of the tail.
 type checkOutput struct {
 	buf   [checkOutputLimit + 1]byte
 	start int
 	size  int
+	full  bool
 }
 
 func (b *checkOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	if n >= len(b.buf) {
 		copy(b.buf[:], p[n-len(b.buf):])
-		b.start, b.size = 0, len(b.buf)
+		b.start, b.size, b.full = 0, len(b.buf), true
 		return n, nil
 	}
 	end := (b.start + b.size) % len(b.buf)
@@ -49,6 +52,9 @@ func (b *checkOutput) Write(p []byte) (int, error) {
 	overflow := max(0, b.size+n-len(b.buf))
 	b.start = (b.start + overflow) % len(b.buf)
 	b.size += n - overflow
+	if overflow > 0 {
+		b.full = true
+	}
 	return n, nil
 }
 
@@ -216,11 +222,31 @@ var genericFailure = regexp.MustCompile(`(?i)^[\s-]*(?:fail(?:ed|ure)?|error)[\s
 // timestamps, and decimal durations.
 var sourceDiagnostic = regexp.MustCompile(`^(?:[A-Za-z]:)?[\\/]?(?:[\w.-]+[\\/])*[A-Za-z0-9_][\w.-]*\.[A-Za-z][\w.-]*:[0-9]+(?::[0-9]+)?:[ \t]\S`)
 
+// checkSummaryTier ranks how a summary line was selected from the tail.
+type checkSummaryTier int
+
+const (
+	// checkSummaryNone means the tail held no usable text at all.
+	checkSummaryNone checkSummaryTier = iota
+	// checkSummaryFallback is the latest ordinary line: unranked chatter.
+	checkSummaryFallback
+	// checkSummaryRanked is an explicit error, aggregate status, failure
+	// word, assertion pair or anchored source diagnostic.
+	checkSummaryRanked
+)
+
 // checkFailureSummary scans the tail in reverse so the latest evidence wins
 // within each tier: explicit strong errors return immediately, then failure
 // words, assertion pairs, and anchored source diagnostics, then aggregate
 // status lines ahead of ordinary text in the fallback.
 func checkFailureSummary(tail string) string {
+	line, _ := checkFailureSummaryTier(tail)
+	return line
+}
+
+// checkFailureSummaryTier is checkFailureSummary with the selection tier, so
+// callers can tell a ranked cause from unranked chatter.
+func checkFailureSummaryTier(tail string) (string, checkSummaryTier) {
 	lines := strings.Split(tail, "\n")
 	var fallback, aggregate, failure string
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -229,7 +255,7 @@ func checkFailureSummary(tail string) string {
 			continue
 		}
 		if explicitFailure.MatchString(line) {
-			return boundCheckSummary(line)
+			return boundCheckSummary(line), checkSummaryRanked
 		}
 		if aggregateStatus.MatchString(line) {
 			if aggregate == "" {
@@ -245,12 +271,38 @@ func checkFailureSummary(tail string) string {
 		}
 	}
 	if failure != "" {
-		return boundCheckSummary(failure)
+		return boundCheckSummary(failure), checkSummaryRanked
 	}
 	if aggregate != "" {
-		return boundCheckSummary(aggregate)
+		return boundCheckSummary(aggregate), checkSummaryRanked
 	}
-	return boundCheckSummary(fallback)
+	if fallback == "" {
+		return "", checkSummaryNone
+	}
+	return boundCheckSummary(fallback), checkSummaryFallback
+}
+
+// selectCheckSummary chooses the summary of an ordinary check failure from
+// the sanitized tail, the first bounded stderr record captured before the
+// tail window overflowed, and the redacted process cause. Ranked tail
+// selections keep precedence over earlier evidence. When the tail kept only
+// generic or unranked chatter and the window overflowed, that early record
+// recovers the actionable stderr cause, provided the sanitized tail no
+// longer shows it. A withheld or empty tail keeps the caller's existing
+// phase-and-exit phrase, and an unranked tail line keeps the bounded
+// redacted exit context.
+func selectCheckSummary(safe string, overflowed bool, early, exit string) string {
+	summary, tier := checkFailureSummaryTier(safe)
+	if tier == checkSummaryRanked {
+		return summary
+	}
+	if tier == checkSummaryFallback && early != "" && overflowed && !strings.Contains(safe, early) {
+		return early
+	}
+	if summary == "" {
+		return ""
+	}
+	return summary + " (" + exit + ")"
 }
 
 func boundCheckSummary(line string) string {
