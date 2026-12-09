@@ -141,7 +141,7 @@ func TestNodeInfoCountsUnattachedRunnerRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := newControlHandler(config.Config{ControlToken: "test-token"}, repos, rt, func() {})
+	handler := newControlHandler(config.Config{ControlToken: "test-token"}, repos, rt, nil, func() {})
 
 	check := func(wantRunners, wantSlots int) {
 		t.Helper()

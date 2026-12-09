@@ -10,9 +10,9 @@
 
 `apps/feishu-bridge` 是一个**独立运行的 Go 单二进制服务**，同时承担两个角色，且对 `apps/daemon` **零代码侵入、零共享数据库**：
 
-1. **上游需求入口（Feishu Intake → GitHub Issue）**：
-   - 群内 `@Bot` 开话题并立即收到回执，可继续补充文字、图文混排、截图和文件。先轻量澄清业务范围，获得提出人授权后再做只读总结、查重和建单；
-   - 建单产物直接落到 **GitHub Issue**，先落库话题绑定，再调用 `POST /api/v1/discovery/scan` 唤醒归属节点的 `apps/daemon` 秒级领单。
+1. **上游需求入口（Feishu → Daemon Intake）**
+   - 群内 `@Bot` 开话题，可继续补充文字、图文混排、截图和文件。Bridge 转发消息和可信送达回执，在原话题呈现 [Daemon Intake](intake.md) 的澄清、确认、恢复状态和 Issue 链接。
+   - Daemon 托管授权、模型调用、仓库读取、查重和建单。Bridge 保存 GitHub Issue 与原话题的绑定，沿用既有任务发现及通知机制。
 2. **下游反馈与审批通路（Daemon SSE ↔ 飞书话题）**：
    - 订阅一个或多个 `apps/daemon` 节点的 `GET /api/v1/events/stream`（`Last-Event-ID` 断点续传）；
    - 按 `quiet / compact(默认) / verbose` 三档通知模式将进展推回对应飞书话题（**1 Issue = 1 话题**），并将群成员在话题内的回复翻译为 Daemon Control API 调用（`/reply`、`/steer`、`/actions/*`）。
@@ -20,8 +20,8 @@
 ```mermaid
 flowchart LR
   User["飞书群成员 (含非技术人员)"] <-->|"WebSocket 长连接 (无需公网域名)"| Bridge["apps/feishu-bridge (Go 单二进制)"]
-  Bridge -->|"授权后整理需求、查重并创建 Issue"| GH["GitHub Issues"]
-  Bridge <-->|"SSE 订阅事件 + HTTP 动作 (scan/reply/steer/approve)"| Daemon["apps/daemon (N 台节点)"]
+  Bridge <-->|"HTTP Intake、Control API 与 SSE"| Daemon["apps/daemon (N 台节点)"]
+  Daemon -->|"授权后查重、创建 Issue"| GH["GitHub Issues"]
   GH <-->|"自动发现 / 交付 PR / 自动或人工合并"| Daemon
 ```
 
@@ -183,6 +183,8 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 ---
 
 ## 6. 飞书多轮需求收集与建单（Intake 详细规格）
+
+新入口以 [Daemon Intake](intake.md) 和 [Control API](../contracts/daemon-api.openapi.yaml) 为准。切换后，旧会话、授权和草稿留在原处。旧话题不能继续建单。已有 Issue 的话题绑定继续承担执行通知。以下 Bridge 本地 Intake 细节用于理解旧版行为和核对历史写入。
 
 ### 6.1 开场回执、持续收集与防抖
 

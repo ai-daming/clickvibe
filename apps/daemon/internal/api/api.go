@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
 )
@@ -56,6 +57,8 @@ type Options struct {
 	CheckReviewTakeover func(context.Context, store.Task, store.ReviewBinding) (store.ReviewObservation, error)
 	ApplyAction         func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
 	Stats               func(context.Context, time.Duration) (any, error)
+	// Intake serves the conversation intake domain; nil disables intake.
+	Intake *intake.Service
 }
 
 type server struct {
@@ -104,6 +107,12 @@ func New(opts Options) http.Handler {
 	registerControl("POST /api/v1/tasks/{id}/actions/{action}", s.handleTaskAction)
 	registerControl("GET /api/v1/events/stream", s.handleEventsStream)
 	registerControl("GET /api/v1/stats", s.handleStats)
+	registerControl("POST /api/v1/intakes", s.handleCreateIntake)
+	registerControl("GET /api/v1/intakes", s.handleListIntakes)
+	registerControl("GET /api/v1/intakes/{id}", s.handleGetIntake)
+	registerControl("POST /api/v1/intakes/{id}/inputs", s.handleAddIntakeInput)
+	registerControl("POST /api/v1/intakes/{id}/reconcile", s.handleReconcileIntake)
+	registerControl("GET /api/v1/intakes/pending", s.handleIntakePending)
 
 	register("GET /api/v1/auth/status", s.handleAuthStatus)
 	register("POST /api/v1/auth/setup", s.handleAuthSetup)
