@@ -83,8 +83,32 @@ describe('readBranchMarker', () => {
     expect(readBranchMarker('release/[REDACTED]...')).toBe('release/[REDACTED]...')
   })
 
+  it('preserves real 240-rune truncation prefixes of valid branches', () => {
+    // The summarizer truncates at 240 runes and appends '...'. Git accepts a
+    // branch of 239 a's plus '/b', whose stored marker ends in '/...' — the
+    // ellipsis rides a slash and the bare prefix is not itself a valid ref.
+    const slashMarker = 'a'.repeat(239) + '/...'
+    expect(readBranchMarker(slashMarker)).toBe(slashMarker)
+    // The same cutoff can land inside the '[REDACTED]' placeholder itself,
+    // leaving only a partial span before the ellipsis.
+    const partialMarker = 'a'.repeat(234) + '/rel/[REDACT...'
+    expect(readBranchMarker(partialMarker)).toBe(partialMarker)
+    // A mid-segment cutoff completes to a valid short ref directly.
+    const midMarker = 'a'.repeat(240) + '...'
+    expect(readBranchMarker(midMarker)).toBe(midMarker)
+    expect(readAttentionRefs({ protected_branch: slashMarker, pause_cause_v2: 'kept' })).toEqual({
+      protected_branch: slashMarker,
+      pause_cause_v2: 'kept',
+    })
+  })
+
   it('rejects glob rules and other non-producer values as branch markers', () => {
     for (const invalid of ['release/*', 'release/**', '*', 'release/[REDACTED]*', 'release/*...', '', ' release/v2']) {
+      expect(readBranchMarker(invalid)).toBeUndefined()
+    }
+    // Malformed full markers stay rejected even with a truncation ellipsis,
+    // and the ellipsis alone is never a marker (a real cutoff keeps 240 runes).
+    for (const invalid of ['release/**...', 'release/[BROKEN]...', 'release/v2.', '...']) {
       expect(readBranchMarker(invalid)).toBeUndefined()
     }
     expect(readBranchMarker(['integration'])).toBeUndefined()
