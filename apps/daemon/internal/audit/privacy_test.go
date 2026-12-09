@@ -892,6 +892,47 @@ func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
 		}
 	})
 
+	t.Run("next-line block indicator", func(t *testing.T) {
+		for _, tc := range []struct{ src, body string }{
+			{"config excerpt\npassword:\n  |\n  SYNTH_NEXTLINE_BODY\nbenign after", "SYNTH_NEXTLINE_BODY"},
+			{"password:\n  !!str >\n  SYNTH_TAGGED_NEXT_BODY\nbenign after", "SYNTH_TAGGED_NEXT_BODY"},
+			{"password:\n  &anchor\n  |-\n  SYNTH_ANCHOR_NEXT_BODY\nbenign after", "SYNTH_ANCHOR_NEXT_BODY"},
+			{"deploy:\n  credentials:\n    |\n    SYNTH_NESTED_NEXT_BODY\nbenign after", "SYNTH_NESTED_NEXT_BODY"},
+		} {
+			got := p.Text(tc.src)
+			if strings.Contains(got.String(), tc.body) {
+				t.Errorf("%q leaked %q: %q", tc.src, tc.body, got.String())
+			}
+			if !strings.Contains(got.String(), "benign after") || !strings.Contains(got.String(), "[REDACTED]") || got.Reason() != "" {
+				t.Errorf("%q lost context or withheld: %q reason=%q", tc.src, got.String(), got.Reason())
+			}
+		}
+		got := p.Diagnostic(FreshCause{Detail: "hold; config\npassword:\n  |\n  SYNTH_PAUSE_NEXT_BODY\nresume after"})
+		if strings.Contains(got.String(), "SYNTH_PAUSE_NEXT_BODY") {
+			t.Fatalf("FreshCause leaked the next-line block body: %q", got.String())
+		}
+		for _, want := range []string{"hold; config", "password: [REDACTED]", "resume after"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("FreshCause lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" || strings.ContainsAny(got.String(), "\n\r") {
+			t.Fatalf("FreshCause = %q reason=%q, want a folded clean cause", got.String(), got.Reason())
+		}
+	})
+
+	t.Run("non-credential next-line shapes preserved", func(t *testing.T) {
+		for _, src := range []string{
+			"note:\n  |\n  public release notes",
+			"the mapping puts its indicator on the next line:\n  |\n  harmless excerpt",
+		} {
+			got := p.Text(src)
+			if got.String() != src || got.Reason() != "" {
+				t.Errorf("Text(%q) = %q reason=%q, want verbatim", src, got.String(), got.Reason())
+			}
+		}
+	})
+
 	t.Run("CRLF block body", func(t *testing.T) {
 		got := p.Text("excerpt\r\npasswd: |\r\n  SYNTH_CRLF_BODY\r\nbenign after")
 		if strings.Contains(got.String(), "SYNTH_CRLF_BODY") {
@@ -934,6 +975,10 @@ func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
 			{"tagged marker with junk tail", "password: !!str | junk\n  SYNTH_TAGJUNK_BODY", "SYNTH_TAGJUNK_BODY"},
 			{"anchored plain words before marker", "password: &anchor stray words |", ""},
 			{"anchored value with unprovable node", "password: &anchor\n  SYNTH_ANCHOR_BODY", "SYNTH_ANCHOR_BODY"},
+			{"next-line marker with junk tail", "password:\n  | junk\n  SYNTH_NLJUNK_BODY", "SYNTH_NLJUNK_BODY"},
+			{"plain words before next-line marker", "password:\n  stray words\n  |\n  SYNTH_NLPLAIN_BODY", "SYNTH_NLPLAIN_BODY"},
+			{"next-line marker without body", "pause password:\n  |", ""},
+			{"tab-indented next-line marker", "password:\n\t|\n  SYNTH_TABNL_BODY", "SYNTH_TABNL_BODY"},
 		} {
 			got := p.Text(tc.src)
 			if got.String() != labelBudget || got.Reason() != reasonAmbiguous {

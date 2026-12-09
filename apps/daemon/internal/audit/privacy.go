@@ -480,16 +480,38 @@ var (
 	yamlBlockMarkerCandidate = regexp.MustCompile(yamlBlockKeyPattern +
 		`(?:(?:` + blockProps + `)?(?:\||>)` +
 		`|(?:` + blockProps + `)(?:[^\n\r\x{0085}\x{2028}\x{2029}]*[|>]|` + blockTerm + `))`)
+
+	// yamlNextLineKey matches a credential key whose assignment separator
+	// ends its line (optionally after a trailing comment): the value node —
+	// and with it a YAML block indicator — starts on the following lines.
+	yamlNextLineKey = regexp.MustCompile(yamlBlockKeyPattern +
+		`(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?` + blockTerm)
+
+	// Line-content classifiers for the continuation scan (matched against
+	// one line without its leading indent or terminator):
+	// yamlStrictMarkerLine is a WELL-FORMED block indicator line — optional
+	// node properties, the marker, valid modifiers, then only spaces or a
+	// comment;
+	// yamlLooseMarkerLine carries a marker anywhere (malformed headers fail
+	// closed through it);
+	// yamlPropsOnlyLine is an anchor/tag on its own line;
+	// yamlKeyTerminated is a mapping key whose value starts on later lines
+	// (the innermost such line owns the next marker).
+	yamlStrictMarkerLine = regexp.MustCompile(`^(?:` + blockProps + `)?(?:\||>)(?:[1-9][+-]?|[+-][1-9]?)?[\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?$`)
+	yamlLooseMarkerLine  = regexp.MustCompile(`^(?:(?:` + blockProps + `)?(?:\||>)|(?:` + blockProps + `)[^\n\r\x{0085}\x{2028}\x{2029}]*[|>])`)
+	yamlPropsOnlyLine    = regexp.MustCompile(`^(?:` + blockProps + `)$`)
+	yamlKeyTerminated    = regexp.MustCompile(`[:=][\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?$`)
 )
 
 // blockLine is one line of the normalized field as far as block-scalar
 // boundary decisions are concerned.
 type blockLine struct {
-	start  int  // byte offset of the line's first byte
-	end    int  // byte offset just past the line's content, before its terminator
-	indent int  // count of leading spaces
-	odd    bool // leading whitespace contains a byte other than spaces
-	blank  bool // every rune of the line is whitespace
+	start   int  // byte offset of the line's first byte
+	end     int  // byte offset just past the line's content, before its terminator
+	content int  // byte offset of the first byte after the leading indent
+	indent  int  // count of leading spaces
+	odd     bool // leading whitespace contains a byte other than spaces
+	blank   bool // every rune of the line is whitespace
 }
 
 // blockLines splits the normalized field on its line terminators. Indentation
@@ -511,20 +533,23 @@ func blockLines(field string) []blockLine {
 				break
 			}
 		}
+		content := end
 		indent, odd := 0, false
 		if !blank {
-			for _, r := range line {
+			for i, r := range line {
 				if !unicode.IsSpace(r) {
+					content = at + i
 					break
 				}
 				if r != ' ' {
 					odd = true
+					content = at + i
 					break
 				}
 				indent++
 			}
 		}
-		lines = append(lines, blockLine{start: at, end: end, indent: indent, odd: odd, blank: blank})
+		lines = append(lines, blockLine{start: at, end: end, content: content, indent: indent, odd: odd, blank: blank})
 		if end == len(field) {
 			break
 		}
@@ -542,22 +567,24 @@ func blockLines(field string) []blockLine {
 }
 
 // yamlBlockValueEdits finds one whole-value edit per credential key that
-// introduces a YAML block scalar: the header marker through the end of the
-// last provable body line (the more-indented lines after the header). Blank
-// lines never prove a body; a header with no provable body line, an oddly
-// indented candidate line, or a header line that is itself oddly indented
-// reports ambiguous so the caller withholds the whole field. Collection is
-// limited to the sweep's span budget before any body is traversed, and
-// every loose marker candidate must have been consumed by a strict header.
+// introduces a YAML block scalar — with the header marker on the key's own
+// line or on a following more-indented line — covering the marker through
+// the end of the last provable body line. Blank lines never prove a body; a
+// header with no provable body line, an oddly indented line, or plain words
+// between the owning key and its marker reports ambiguous so the caller
+// withholds the whole field. Collection is limited to the sweep's span
+// budget before any body is traversed, and every loose marker candidate
+// must have been consumed by a strict header.
 func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 	headers := yamlBlockHeader.FindAllStringSubmatchIndex(field, -1)
 	markers := yamlBlockMarkerCandidate.FindAllStringIndex(field, -1)
-	if len(headers) == 0 {
+	nextKeys := yamlNextLineKey.FindAllStringSubmatchIndex(field, -1)
+	if len(headers) == 0 && len(nextKeys) == 0 {
 		// No well-formed header at all: any recognized marker shape fails
 		// closed without traversing bodies.
 		return nil, len(markers) > 0
 	}
-	if len(headers) > maxSweepSpans || len(markers) > maxSweepSpans {
+	if len(headers) > maxSweepSpans || len(markers) > maxSweepSpans || len(nextKeys) > maxSweepSpans {
 		// More block shapes than the sweep's span budget can prove: fail
 		// closed before traversing any bodies.
 		return nil, true
@@ -599,6 +626,89 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 		if !consumedByHeader(headers, marker) {
 			return nil, true
 		}
+	}
+	// Next-line continuations: a YAML mapping may put the value node on the
+	// lines after a credential key whose separator ends its line. The key is
+	// owned by its own line until the innermost key-terminated region line;
+	// between that owner and the marker only property-only lines are
+	// provable, the marker line must be more indented and well-formed, and
+	// the body is the more-indented lines after it. Anything else in an
+	// engaged continuation — plain words in the chain, a malformed marker
+	// line, unprovable indentation, or no provable body — fails closed.
+	keyScan := 0
+	for _, loc := range nextKeys {
+		keyIdx := keyScan
+		for keyIdx+1 < len(lines) && lines[keyIdx+1].start <= loc[0] {
+			keyIdx++
+		}
+		keyScan = keyIdx
+		parent := lines[keyIdx]
+		region := []int{}
+		for i := keyIdx + 1; i < len(lines); i++ {
+			line := lines[i]
+			if line.blank {
+				continue
+			}
+			if line.odd {
+				return nil, true // tab or exotic indentation: unprovable boundary
+			}
+			if line.indent <= parent.indent {
+				break // less-or-equal indent: the value node ended before this line
+			}
+			region = append(region, i)
+		}
+		if len(region) == 0 {
+			continue // a null value: benign, nothing block-shaped
+		}
+		if parent.odd {
+			return nil, true // engaged continuation under an unprovable key indent
+		}
+		first := -1
+		for k, idx := range region {
+			if yamlLooseMarkerLine.MatchString(field[lines[idx].content:lines[idx].end]) {
+				first = k
+				break
+			}
+		}
+		if first < 0 {
+			continue // plain or property-only values: no block indicator
+		}
+		owner := parent
+		for k := first - 1; k >= 0; k-- {
+			content := field[lines[region[k]].content:lines[region[k]].end]
+			if yamlPropsOnlyLine.MatchString(content) {
+				continue
+			}
+			if yamlKeyTerminated.MatchString(content) {
+				owner = lines[region[k]]
+				break
+			}
+			return nil, true // plain words between the owning key and its marker
+		}
+		marker := lines[region[first]]
+		if marker.indent <= owner.indent {
+			return nil, true
+		}
+		if !yamlStrictMarkerLine.MatchString(field[marker.content:marker.end]) {
+			return nil, true // malformed marker line
+		}
+		sawBody := false
+		end := marker.end
+		for i := region[first] + 1; i < len(lines); i++ {
+			line := lines[i]
+			if line.blank {
+				continue
+			}
+			if line.indent <= owner.indent {
+				break
+			}
+			sawBody = true
+			end = line.end
+		}
+		if !sawBody {
+			return nil, true
+		}
+		edits = append(edits, edit{start: marker.content, end: end, repl: redactedPlaceholder})
 	}
 	return edits, false
 }
