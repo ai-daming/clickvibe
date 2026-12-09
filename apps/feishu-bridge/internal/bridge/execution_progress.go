@@ -1301,10 +1301,15 @@ var errNoBoundExecutionCard = errors.New("no local execution card for progress")
 
 func boundExecutionCardScope(ref taskRef, row store.Outbox, snapshot executionSnapshot) bool {
 	card := snapshot.IntakeCard
+	// Root completion and intake promotion only fill missing binding
+	// locators. Check the raw root as well as the effective delivery root
+	// because an explicit reply target takes precedence over the raw root.
 	return !row.Root && ref.taskID != "" && snapshot.ExecutionTaskID == ref.taskID &&
 		card != nil && card.CardOnly && strings.EqualFold(row.IssueKey, ref.issueKey) &&
-		row.Bot == ref.bot && row.ChatID == ref.chatID && row.ThreadID == ref.threadID &&
-		row.RootMessageID == ref.rootMessage && snapshot.ReplyTo == ref.rootMessage
+		row.Bot == ref.bot && row.ChatID == ref.chatID &&
+		(row.ThreadID == "" || row.ThreadID == ref.threadID) &&
+		store.CardPatchRootEligible(row, ref.rootMessage, true, ref.issueKey) &&
+		store.EffectiveCardPatchRoot(snapshot.OutboundPayload, row.RootMessageID, ref.rootMessage) == ref.rootMessage
 }
 
 // A notification may extend an undispatched draft or a card with a receipt.
@@ -1314,7 +1319,7 @@ func reusableExecutionCardRow(row store.Outbox, snapshot executionSnapshot) bool
 	case store.OutboxPending:
 		return row.FirstAttemptAt.IsZero() && row.MessageID == "" && snapshot.ExecutionCardPatchMessageID == ""
 	case store.OutboxSent:
-		return row.MessageID != "" && (snapshot.ExecutionCardPatchMessageID == "" || snapshot.ExecutionCardPatchMessageID == row.MessageID)
+		return strings.TrimSpace(row.MessageID) != "" && (snapshot.ExecutionCardPatchMessageID == "" || snapshot.ExecutionCardPatchMessageID == row.MessageID)
 	}
 	return false
 }

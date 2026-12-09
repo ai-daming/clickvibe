@@ -233,3 +233,114 @@ func TestExecutionUsageProgressSSEWithoutModel(t *testing.T) {
 		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","model":"worker-model"}`,
 		"（worker-model，入 1.2K / 出 20）", "（入 1.2K", 3)
 }
+
+func TestExecutionUsageReconnectAfterDraftDelivery(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "正在思考"}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	task := daemonclient.Task{
+		ID: testTaskID, Repo: testRepo, IssueKey: testRepo + "#17", IssueNumber: 17,
+		State: "running", Revision: 1, Title: "交付验证", UpdatedAt: time.Now(),
+	}
+	const rootKey, root, thread = "fixture-execution-topic-before-root", "om_root1", "om_thread"
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: task.IssueKey, TaskID: task.ID, DaemonNodeID: testNodeID,
+		Bot: testBotName, ChatID: testChatID,
+	}, store.Outbox{Key: rootKey, Bot: testBotName, ChatID: testChatID, Root: true}); err != nil {
+		t.Fatal(err)
+	}
+	runNode := func(cursor string, send func()) {
+		t.Helper()
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- h.app.Bridge.RunNode(runCtx, h.app.Nodes[testNodeID]) }()
+		defer func() { cancel(); <-done }()
+		send()
+		waitFor(t, "execution SSE "+cursor, func() bool {
+			got, err := h.db.Cursor(ctx, testNodeID)
+			return err == nil && got == cursor
+		})
+	}
+	readCard := func(key string) (store.Outbox, store.OutboundPayload) {
+		t.Helper()
+		row, err := h.db.OutboxItem(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p store.OutboundPayload
+		if err := json.Unmarshal(row.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		return row, p
+	}
+	requireDraftLocators := func(row store.Outbox, p store.OutboundPayload) {
+		t.Helper()
+		if row.RootMessageID != "" || row.ThreadID != "" || p.ReplyTo != "" {
+			t.Fatalf("expected raw draft locators to stay blank: root=%q thread=%q reply=%q",
+				row.RootMessageID, row.ThreadID, p.ReplyTo)
+		}
+	}
+
+	runNode("2", func() {
+		h.daemon.sendTaskUpdated(t, "1", task)
+		h.daemon.sse <- "id: 2\nevent: run.started\ndata: " +
+			`{"task_id":"t1","run_id":8,"actor_id":"a","role":"worker","model":"m","label":"交付验证"}` + "\n\n"
+	})
+	row, p := readCard(execCardAnchor)
+	requireDraftLocators(row, p)
+	if row.Status != store.OutboxPending || !row.FirstAttemptAt.IsZero() {
+		t.Fatalf("expected a card queued before its topic receipt: status=%q first attempt=%v", row.Status, row.FirstAttemptAt)
+	}
+	if err := h.db.CompleteOutbox(ctx, rootKey, root, thread); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	row, p = readCard(execCardAnchor)
+	requireDraftLocators(row, p)
+	if row.Status != store.OutboxSent || row.MessageID != execCardMessage || fx.createdCard() == "" {
+		t.Fatalf("missing Feishu card create receipt: status=%q receipt=%q", row.Status, row.MessageID)
+	}
+
+	var details atomic.Int32
+	h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+		details.Add(1)
+		http.Error(w, "unexpected task detail GET", http.StatusServiceUnavailable)
+	})
+	resume := func(id, data, suffix string, wantPatches int32) {
+		t.Helper()
+		runNode(id, func() { h.daemon.sse <- "id: " + id + "\nevent: run.progress\ndata: " + data + "\n\n" })
+		h.pollOutbox(t, ctx)
+		row, p := readCard(execCardAnchor + "/update/" + id)
+		body := fx.lastPatchContent()
+		var card struct {
+			Body struct {
+				Elements []json.RawMessage
+			}
+		}
+		if err := json.Unmarshal([]byte(body), &card); err != nil {
+			t.Fatalf("decode Feishu PATCH body: %v", err)
+		}
+		occurrences := strings.Count(body, suffix)
+		t.Logf("event %s: task detail GET=%d Feishu GET=%d cumulative PATCH=%d visible suffix=%q occurrences=%d",
+			id, details.Load(), fx.reads.Load(), fx.patches.Load(), suffix, occurrences)
+		if details.Load() != 0 || fx.reads.Load() != 0 || fx.patches.Load() != wantPatches || occurrences != 2 ||
+			row.Status != store.OutboxSent || row.MessageID != execCardMessage || p.ExecutionCardPatchMessageID != execCardMessage ||
+			row.RootMessageID != root || row.ThreadID != thread || p.ReplyTo != root {
+			t.Fatalf("expected one acknowledged update to the original card: row=%+v body=%q", row, body)
+		}
+		elements := card.Body.Elements
+		if len(elements) < 2 || strings.Count(string(elements[0]), suffix) != 1 ||
+			!strings.Contains(string(elements[1]), "处理过程") ||
+			!strings.Contains(string(elements[1]), suffix+`\n`) {
+			t.Fatalf("expected identical suffix in Worker status and group title: %s", body)
+		}
+	}
+	resume("3", `{"task_id":"t1","run_id":8,"actor_id":"a","role":"worker","type":"thinking","tokens_in":1200,"tokens_out":20}`,
+		"交付验证（m，入 1.2K / 出 20）", 1)
+	// The latest snapshot now has explicit locators, but its anchor still
+	// depends on the binding for its topic. Reconnect with counters only.
+	row, p = readCard(execCardAnchor)
+	requireDraftLocators(row, p)
+	resume("4", `{"task_id":"t1","run_id":8,"actor_id":"a","role":"worker","type":"turn","tokens_out":30}`,
+		"交付验证（m，入 1.2K / 出 30）", 2)
+}
