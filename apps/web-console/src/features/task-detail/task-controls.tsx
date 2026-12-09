@@ -59,6 +59,7 @@ export interface TaskControlsProps {
   heldResolutions?: Partial<Record<TaskActionId, HeldResolutionView>> | undefined
   /** False while waiting for the first successful snapshot after a failure. */
   snapshotFresh: boolean
+  approvalTarget?: string | undefined
   drafts: ActionDrafts
   onDraftChange: (actionId: TaskActionId, value: string) => void
   onSubmit: (action: PlannedAction, text: string) => void
@@ -103,6 +104,7 @@ export function TaskControls({
   failure,
   heldResolutions,
   snapshotFresh,
+  approvalTarget,
   drafts,
   onDraftChange,
   onSubmit,
@@ -237,7 +239,11 @@ export function TaskControls({
                     onClick={() => onSubmit(action, draft)}
                     className="min-h-9 rounded-md border border-border bg-secondary px-3 text-sm font-medium text-secondary-foreground hover:bg-secondary/80 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {busyAction === action.id ? 'Working…' : action.label}
+                    {busyAction === action.id
+                      ? 'Working…'
+                      : action.id === 'approve_merge' && approvalTarget
+                        ? `Approve merge into ${approvalTarget}`
+                        : action.label}
                   </button>
                   {held?.kind === 'reuse' && !finalDisabled && (
                     <span
