@@ -844,7 +844,7 @@ func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
 	})
 
 	t.Run("folded chomping and comment header forms", func(t *testing.T) {
-		for _, header := range []string{"|", "|-", "|+", "|2", "|2-", ">", ">-", ">2+", "| # annotated", ">2-   # trailing note"} {
+		for _, header := range []string{"|", "|-", "|+", "|2", "|2-", "|+2", ">", ">-", ">2+", ">-2", "| # annotated", ">2-   # trailing note"} {
 			src := "config excerpt\npassword: " + header + "\n  SYNTH_FORM_BODY\nbenign after"
 			got := p.Text(src)
 			if strings.Contains(got.String(), "SYNTH_FORM_BODY") {
@@ -875,6 +875,19 @@ func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
 			}
 			if !strings.Contains(got.String(), "benign after") || !strings.Contains(got.String(), "[REDACTED]") || got.Reason() != "" {
 				t.Errorf("%q lost context or withheld: %q reason=%q", tc.src, got.String(), got.Reason())
+			}
+		}
+	})
+
+	t.Run("tag and anchor node properties before the marker", func(t *testing.T) {
+		for _, props := range []string{"!!str |", "&anchor |", "&anchor !!str |", "!!str &anchor |", "!custom |"} {
+			src := "config excerpt\npassword: " + props + "\n  SYNTH_PROPS_BODY\nbenign after"
+			got := p.Text(src)
+			if strings.Contains(got.String(), "SYNTH_PROPS_BODY") {
+				t.Errorf("props %q leaked the block body: %q", props, got.String())
+			}
+			if !strings.Contains(got.String(), "config excerpt") || !strings.Contains(got.String(), "benign after") || got.Reason() != "" {
+				t.Errorf("props %q lost context or withheld: %q reason=%q", props, got.String(), got.Reason())
 			}
 		}
 	})
@@ -917,6 +930,10 @@ func TestYAMLBlockScalarCredentialBodies(t *testing.T) {
 			{"tab-indented body", "password: |\n\tSYNTH_TAB_BODY", "SYNTH_TAB_BODY"},
 			{"tab-indented key line", "\tpassword: |\n  SYNTH_TABKEY_BODY", "SYNTH_TABKEY_BODY"},
 			{"blank-only remainder", "password: |\n\nbenign after", ""},
+			{"malformed indicator tail", "password: |+2junk\n  SYNTH_MALFORMED_BODY", "SYNTH_MALFORMED_BODY"},
+			{"tagged marker with junk tail", "password: !!str | junk\n  SYNTH_TAGJUNK_BODY", "SYNTH_TAGJUNK_BODY"},
+			{"anchored plain words before marker", "password: &anchor stray words |", ""},
+			{"anchored value with unprovable node", "password: &anchor\n  SYNTH_ANCHOR_BODY", "SYNTH_ANCHOR_BODY"},
 		} {
 			got := p.Text(tc.src)
 			if got.String() != labelBudget || got.Reason() != reasonAmbiguous {

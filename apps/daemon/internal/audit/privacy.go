@@ -427,31 +427,59 @@ func collect(raw, field string) (edits []edit, ambiguous bool, ok bool) {
 // folded ('>') block value puts the secret on the FOLLOWING more-indented
 // lines, where the scalar assignment detectors see only the header marker.
 // The sweep therefore consumes the whole value range — header marker through
-// the last provable body line — and a header whose body boundary cannot be
-// proven fails closed.
+// the last provable body line — and a recognized marker whose header cannot
+// be proven fails closed instead of falling through to the scalar
+// assignment detectors.
 var (
-	// yamlBlockHeader matches one credential key introducing a YAML block
-	// scalar: the key vocabularies of the assignment detectors (audit's own
-	// secret keys plus the shared token/auth keys, qualified, quoted and
-	// nested forms included), the assignment separator on the same line, and
-	// the block header — '|' or '>' with an optional indentation indicator
-	// and chomping control in either order — followed only by spaces or a
-	// comment up to the line terminator. Terminators are matched explicitly
-	// (never synthesized across one) so the body scan starts on the true
-	// next line.
-	yamlBlockHeader = regexp.MustCompile(`(?i)(?:\b|_)` +
+	// Horizontal whitespace: the spacing normalizeField keeps on one line.
+	blockHSpace = `[\t\x{000b}\x{000c}\x{0085}\p{Z} ]`
+	// One byte of an anchor or tag token: never horizontal whitespace or a
+	// line terminator.
+	blockPropChar = `[^\t\x{000b}\x{000c}\x{0085}\p{Z}\r\n ]`
+	// One or more YAML node properties — anchors (&anchor) and tags (!!str)
+	// in either order — separated by horizontal spacing.
+	blockProps = `(?:[!&]` + blockPropChar + `*` + blockHSpace + `+)*` + `[!&]` + blockPropChar + `*` + blockHSpace + `*`
+	// The line terminators the block header patterns end on and blockLines
+	// splits on: the breaks YAML recognizes (LF, CR, CRLF, NEL, LS, PS).
+	blockTerm = `(?:\r\n|\n|\r|\x{0085}|\x{2028}|\x{2029}|$)`
+	// blockTerminators is blockTerm's IndexAny cutset.
+	blockTerminators = "\n\r\u0085\u2028\u2029"
+	// yamlBlockKeyPattern matches a credential key with its optional closing
+	// quote and same-line assignment separator; the strict header and the
+	// loose marker candidate share it so both anchor on the same leftmost
+	// key.
+	yamlBlockKeyPattern = `(?i)(?:\b|_)` +
 		`((?:[a-z0-9_-]*[_-])?(?:token|api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?|authorization))` +
 		`(["'` + "`" + `]?)` +
-		`([\t\x{000b}\x{000c}\x{0085}\p{Z} ]*[:=][\t\x{000b}\x{000c}\x{0085}\p{Z} ]*)` +
+		`(` + blockHSpace + `*[:=]` + blockHSpace + `*)`
+
+	// yamlBlockHeader matches one credential key introducing a WELL-FORMED
+	// YAML block scalar: the key vocabularies of the assignment detectors
+	// (audit's own secret keys plus the shared token/auth keys, qualified,
+	// quoted and nested forms included), optional node properties (anchors
+	// and tags in either order), the block header — '|' or '>' with an
+	// optional indentation indicator and chomping control in either order —
+	// and only spaces or a comment up to the line terminator. Terminators
+	// are matched explicitly (never synthesized across one) so the body
+	// scan starts on the true next line.
+	yamlBlockHeader = regexp.MustCompile(yamlBlockKeyPattern +
+		`(?:` + blockProps + `)?` +
 		`(\||>)` +
-		`(?:[1-9][+-]?|[+-])?` +
+		`(?:[1-9][+-]?|[+-][1-9]?)?` +
 		`[\t\x{000b}\x{000c}\x{0085}\p{Z}\r ]*` +
 		`(?:#[^\n\r\x{0085}\x{2028}\x{2029}]*)?` +
-		`(?:\r\n|\n|\r|\x{0085}|\x{2028}|\x{2029}|$)`)
+		blockTerm)
 
-	// blockTerminators are the line breaks blockLines splits on: the line
-	// breaks YAML recognizes (LF, CR, CRLF, NEL, LS, PS).
-	blockTerminators = "\n\r\u0085\u2028\u2029"
+	// yamlBlockMarkerCandidate recognizes the same value-slot shapes
+	// loosely: a marker right after optional node properties, or properties
+	// with a marker anywhere later on the line or with nothing but the line
+	// end after them. Any candidate the strict header did not consume is a
+	// malformed or unprovable block header and fails closed instead of
+	// falling through to the scalar assignment detectors, which would
+	// otherwise redact only the marker and leak the body.
+	yamlBlockMarkerCandidate = regexp.MustCompile(yamlBlockKeyPattern +
+		`(?:(?:` + blockProps + `)?(?:\||>)` +
+		`|(?:` + blockProps + `)(?:[^\n\r\x{0085}\x{2028}\x{2029}]*[|>]|` + blockTerm + `))`)
 )
 
 // blockLine is one line of the normalized field as far as block-scalar
@@ -518,11 +546,21 @@ func blockLines(field string) []blockLine {
 // last provable body line (the more-indented lines after the header). Blank
 // lines never prove a body; a header with no provable body line, an oddly
 // indented candidate line, or a header line that is itself oddly indented
-// reports ambiguous so the caller withholds the whole field.
+// reports ambiguous so the caller withholds the whole field. Collection is
+// limited to the sweep's span budget before any body is traversed, and
+// every loose marker candidate must have been consumed by a strict header.
 func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 	headers := yamlBlockHeader.FindAllStringSubmatchIndex(field, -1)
+	markers := yamlBlockMarkerCandidate.FindAllStringIndex(field, -1)
 	if len(headers) == 0 {
-		return nil, false
+		// No well-formed header at all: any recognized marker shape fails
+		// closed without traversing bodies.
+		return nil, len(markers) > 0
+	}
+	if len(headers) > maxSweepSpans || len(markers) > maxSweepSpans {
+		// More block shapes than the sweep's span budget can prove: fail
+		// closed before traversing any bodies.
+		return nil, true
 	}
 	lines := blockLines(field)
 	scanned := 0
@@ -557,7 +595,23 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 		}
 		edits = append(edits, edit{start: loc[8], end: end, repl: redactedPlaceholder})
 	}
+	for _, marker := range markers {
+		if !consumedByHeader(headers, marker) {
+			return nil, true
+		}
+	}
 	return edits, false
+}
+
+// consumedByHeader reports whether one loose marker-candidate range sits
+// inside a strict header match, i.e. the well-formed header consumed it.
+func consumedByHeader(headers [][]int, marker []int) bool {
+	for _, loc := range headers {
+		if loc[0] <= marker[0] && loc[1] >= marker[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizedCredentialSpans translates original source ranges through the
