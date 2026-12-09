@@ -941,8 +941,25 @@ func intakeProgress(p OutboundPayload) bool {
 		!card.Finished && !card.WaitingForInput
 }
 
-const intakeCardTopic = `f.key<>a.key AND f.bot=a.bot AND f.chat_id=a.chat_id AND
-	CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.reply_to')=a.root_message_id END`
+// Keep these guarded expressions identical in the queries and indexes. TEXT
+// matches the affinity of the anchor key and root message ID columns, so
+// SQLite can seek on the indexed expressions when comparing to those columns.
+const (
+	intakeCardAnchorExpr  = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.intake_card.anchor') END AS TEXT)`
+	intakeFinalAnchorExpr = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.intake_final_anchor') END AS TEXT)`
+	intakeReplyToExpr     = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reply_to') END AS TEXT)`
+)
+
+const intakeEvidenceScope = ` AND bot=a.bot AND chat_id=a.chat_id AND ` + intakeReplyToExpr + `=a.root_message_id`
+
+// Probe both anchors independently. Legacy mixed payloads can carry
+// different values for the card anchor and the plain-text final marker.
+// NOT INDEXED keeps SQLite on the matching row IDs even when the evidence
+// predicates include status.
+const intakeEvidenceCandidates = `SELECT 1 FROM outbox f NOT INDEXED WHERE f.key<>a.key AND f.id IN (
+	SELECT id FROM outbox WHERE ` + intakeCardAnchorExpr + `=a.key` + intakeEvidenceScope + `
+	UNION ALL
+	SELECT id FROM outbox WHERE ` + intakeFinalAnchorExpr + `=a.key` + intakeEvidenceScope + `)`
 
 const intakeFinishedCard = `CASE WHEN json_valid(f.payload) THEN
 	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
@@ -1026,6 +1043,11 @@ const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
 	json_extract(a.payload,'$.reply_to')=a.root_message_id
 	END`
 
+var closeIntakeCardsSQL = "SELECT " + outboxPrefix("a.", outboxColumns) +
+	" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND " + intakeProgressAnchor +
+	" AND NOT EXISTS (" + intakeEvidenceCandidates +
+	" AND ((" + intakeFinalDelivery + " AND NOT " + intakeReopenedAfterFinal + ") OR (" + intakeRecoveryCloseRow + "))) ORDER BY a.id"
+
 // CloseIntakeCards stages an outbox final for each abandoned progress anchor.
 // An empty intakeID is the startup sweep across all sessions, even terminal
 // sessions and collecting sessions without unhandled messages. An ambiguous
@@ -1038,11 +1060,7 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 	}
 	keep := prefix + keepThrough
 	return s.Change(ctx, func(tx *Tx) error {
-		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
-			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
-			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+
-			" AND (("+intakeFinalDelivery+" AND NOT "+intakeReopenedAfterFinal+") OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
-			prefix, prefix[:len(prefix)-1]+";", keep)
+		rows, err := tx.Query(closeIntakeCardsSQL, prefix, prefix[:len(prefix)-1]+";", keep)
 		if err != nil {
 			return err
 		}
@@ -1089,14 +1107,25 @@ func intakeAnchorFinalExists(tx *Tx, item Outbox, p OutboundPayload, condition s
 	return intakeAnchorEvidenceExists(tx, item, p, intakeFinalForAnchor+condition, args...)
 }
 
+func intakeAnchorEvidenceSQL(evidence string) string {
+	return "SELECT EXISTS (SELECT 1 FROM outbox a WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=?" +
+		" AND EXISTS (" + intakeEvidenceCandidates + " AND " + evidence + "))"
+}
+
 func intakeAnchorEvidenceExists(tx *Tx, item Outbox, p OutboundPayload, evidence string, args ...any) (bool, error) {
-	query := "SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON " + intakeCardTopic +
-		" WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " + evidence
 	scope := []any{p.IntakeCard.Anchor, item.Bot, item.ChatID, p.ReplyTo}
 	var exists bool
-	err := tx.QueryRow(query+")", append(scope, args...)...).Scan(&exists)
+	err := tx.QueryRow(intakeAnchorEvidenceSQL(evidence), append(scope, args...)...).Scan(&exists)
 	return exists, err
 }
+
+// The unary + keeps SQLite on the anchor key range for the older rows.
+const olderIntakeClosurePendingSQL = "SELECT EXISTS (SELECT 1 FROM outbox a" +
+	" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " +
+	intakeProgressAnchor + " AND +a.status=? AND trim(a.message_id)<>''" +
+	" AND EXISTS (" + intakeEvidenceCandidates + " AND " + intakeFinalForAnchor +
+	" AND f.status=? AND CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND" +
+	" coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END))"
 
 // A newer card can wait behind the older card's first closure dispatch.
 // The analysis and its substantive final remain independent of this gate.
@@ -1104,11 +1133,7 @@ func olderIntakeClosurePending(tx *Tx, item Outbox) (bool, error) {
 	id, _, _ := strings.Cut(item.Key, ":card:")
 	prefix := id + ":card:"
 	var exists bool
-	err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON "+intakeCardTopic+" AND "+intakeFinalForAnchor+
-		" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND "+
-		intakeProgressAnchor+" AND a.status=? AND trim(a.message_id)<>'' AND f.status=? AND"+
-		" CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND"+
-		" coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END)",
+	err := tx.QueryRow(olderIntakeClosurePendingSQL,
 		prefix, id+":card;", item.ID, item.Bot, item.ChatID, item.RootMessageID, OutboxSent, OutboxPending).Scan(&exists)
 	return exists, err
 }
