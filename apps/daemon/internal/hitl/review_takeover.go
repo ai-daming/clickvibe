@@ -56,6 +56,12 @@ func applyReviewTakeover(ctx context.Context, tx *store.Tx, id, channel string, 
 	if len(runs) != 0 {
 		return store.Task{}, store.ErrReviewStale
 	}
+	// A human pass must not accept a candidate whose required hosted checks
+	// are pending or failing; changes_requested stays accepted so code
+	// feedback remains early.
+	if input.Verdict == "pass" && observation.HostedChecksNotGreen {
+		return store.Task{}, store.ErrReviewChecksNotGreen
+	}
 
 	detail := attention.ReviewTakeover()
 	// The read verified the Issue digest. Derive requirements from that

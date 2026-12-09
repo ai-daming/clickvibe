@@ -256,6 +256,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
 	runtime.CheckReviewTakeover = engine.CheckReviewTakeover
+	runtime.ObserveExternalMerge = engine.ObserveExternalMerge
 	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
 	engine.DrainMode = runtime.DrainMode
 

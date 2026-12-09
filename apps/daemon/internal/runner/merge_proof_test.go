@@ -217,7 +217,7 @@ func TestPostMergeBranchCleanupAfterRecovery(t *testing.T) {
 			task := f.claimMerging()
 			var logs bytes.Buffer
 			oldLogger := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 			t.Cleanup(func() { slog.SetDefault(oldLogger) })
 			const secret = "ghp_fixture_delete_secret"
 			f.host.onDeleteBranch = func(ctx context.Context, repo config.Repo, branch string) error {

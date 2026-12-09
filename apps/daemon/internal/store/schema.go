@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 19
+const schemaVersion = 21
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -716,7 +716,7 @@ PRAGMA user_version = 17;
 
 // verification_records stores append-only evidence by task, source and
 // daemon-supplied request ID.
-const migrationV18 = `
+const migrationV20 = `
 CREATE TABLE IF NOT EXISTS verification_records (
 	id INTEGER PRIMARY KEY,
 	task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -726,12 +726,12 @@ CREATE TABLE IF NOT EXISTS verification_records (
 	UNIQUE (task_id, source, request_id)
 );
 CREATE INDEX IF NOT EXISTS verification_records_by_task ON verification_records (task_id, id);
-PRAGMA user_version = 18;
+PRAGMA user_version = 20;
 `
 
 // Worker actors retain the Issue snapshot they started with across adoption.
 // Older mixed-shape databases may already contain the column.
-func migrateV19(tx *Tx) error {
+func migrateV21(tx *Tx) error {
 	var present bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors')
 		WHERE name='verification_issue_digest')`).Scan(&present); err != nil {
@@ -742,7 +742,7 @@ func migrateV19(tx *Tx) error {
 			return err
 		}
 	}
-	_, err := tx.Exec("PRAGMA user_version = 19")
+	_, err := tx.Exec("PRAGMA user_version = 21")
 	return err
 }
 
@@ -850,18 +850,64 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 17:
-			if _, err := tx.Exec(migrationV18); err != nil {
+			if err := migrateV18(tx); err != nil {
 				return err
 			}
 			fallthrough
 		case 18:
-			return migrateV19(tx)
+			if err := migrateV19(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 19:
+			if _, err := tx.Exec(migrationV20); err != nil {
+				return err
+			}
+			fallthrough
+		case 20:
+			if err := migrateV21(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+// migrateV18 appends the task-durable external merge state on top of the
+// incoming v17 boundary. An empty column preserves the absence of state on
+// legacy rows.
+func migrateV18(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "external_merge_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN external_merge_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 18")
+	return err
+}
+
+// migrateV19 appends the Reviewer verification snapshot. An empty column
+// preserves the absence of a snapshot on legacy rows.
+func migrateV19(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "reviewer_verification_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN reviewer_verification_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 19")
+	return err
 }
 
 func migrateV3(tx *Tx) error {

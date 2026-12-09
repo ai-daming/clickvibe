@@ -45,6 +45,41 @@ type Writer struct {
 	framed       map[frameIdentity]struct{}
 	partialWrite error
 	lastProgress time.Time
+	// lastStreamProgress throttles high-frequency Codex stream deltas on
+	// their own cadence, independent of semantic progress activity.
+	lastStreamProgress time.Time
+	// maxTokensIn/maxTokensOut cache the cumulative usage maxima; a delta
+	// carrying increased usage is never suppressed.
+	maxTokensIn, maxTokensOut int
+}
+
+type traceObserverKey struct{}
+
+// TraceTiming reports the separately measured raw-file and SQLite progress
+// write durations for a single traced entry. Durations are only measured
+// when a trace observer is attached.
+type TraceTiming struct {
+	RawWrite               time.Duration
+	ProgressWrite          time.Duration
+	RawWriteAttempted      bool
+	ProgressWriteAttempted bool
+}
+
+// WithTraceObserver attaches a timing observer to ctx. The observer is
+// invoked exactly once per traced entry, after the writer's lock is
+// released, with no additional side effects.
+func WithTraceObserver(ctx context.Context, observe func(TraceTiming)) context.Context {
+	if observe == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, traceObserverKey{}, observe)
+}
+
+func traceObserver(ctx context.Context) func(TraceTiming) {
+	if observe, ok := ctx.Value(traceObserverKey{}).(func(TraceTiming)); ok {
+		return observe
+	}
+	return nil
 }
 
 func Open(ctx context.Context, db *store.Store, root string, task store.Task, run store.Run, prompt string) (*Writer, error) {
@@ -148,6 +183,13 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 
 func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, int, int, any) error, checkpoint func() error) error {
 	entry = normalize(entry)
+	// The observer defer is registered before the mutex is acquired so Go's
+	// LIFO defer order releases the lock before invoking the observer.
+	observe := traceObserver(ctx)
+	var timing TraceTiming
+	if observe != nil {
+		defer func() { observe(timing) }()
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -156,7 +198,16 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	identity := frameIdentity{Seq: entry.SourceSeq, Index: entry.SourceIndex}
 	_, recorded := w.framed[identity]
 	if !recorded {
-		if err := w.write(entry); err != nil {
+		timing.RawWriteAttempted = true
+		var start time.Time
+		if observe != nil {
+			start = time.Now()
+		}
+		err := w.write(entry)
+		if observe != nil {
+			timing.RawWrite = time.Since(start)
+		}
+		if err != nil {
 			return err
 		}
 		if identity.Seq != 0 {
@@ -172,24 +223,66 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		return nil
 	}
 	if checkpoint != nil {
-		return checkpoint()
+		timing.ProgressWriteAttempted = true
+		var start time.Time
+		if observe != nil {
+			start = time.Now()
+		}
+		err := checkpoint()
+		if observe != nil {
+			timing.ProgressWrite = time.Since(start)
+		}
+		return err
 	}
 	// Throttle new native deltas. Already logged frames can have a missing
 	// SQLite checkpoint, so let the store decide whether to publish them.
+	// Private checkpoints, usage growth over the cached cumulative maxima,
+	// and semantic events are never suppressed. Codex stream deltas keep
+	// their own cadence, so the first delta publishes even when it follows
+	// normal semantic activity immediately.
+	var last *time.Time
 	if !recorded && entry.Type != "thinking" {
 		switch entry.Action {
 		case "message_update", "content_block_delta", "tool_execution_update", "item.updated":
+			// Legacy actions keep the original interval-only check unchanged.
 			if entry.TS.Sub(w.lastProgress) < 250*time.Millisecond {
 				return nil
 			}
+			last = &w.lastProgress
+		case "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+			"item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+			// New Codex delta actions add the cached usage-increase bypass.
+			if entry.TS.Sub(w.lastStreamProgress) < 250*time.Millisecond &&
+				entry.TokensIn <= w.maxTokensIn && entry.TokensOut <= w.maxTokensOut {
+				return nil
+			}
+			last = &w.lastStreamProgress
 		}
 	}
 	// The event and stored last_action share the same sanitized action.
 	action := publicAction(entry)
-	if err := progress(action, entry.TokensIn, entry.TokensOut, progressPayload(w.Run, entry, action)); err != nil {
+	timing.ProgressWriteAttempted = true
+	var start time.Time
+	if observe != nil {
+		start = time.Now()
+	}
+	err := progress(action, entry.TokensIn, entry.TokensOut, progressPayload(w.Run, entry, action))
+	if observe != nil {
+		timing.ProgressWrite = time.Since(start)
+	}
+	if err != nil {
 		return err
 	}
+	if entry.TokensIn > w.maxTokensIn {
+		w.maxTokensIn = entry.TokensIn
+	}
+	if entry.TokensOut > w.maxTokensOut {
+		w.maxTokensOut = entry.TokensOut
+	}
 	w.lastProgress = entry.TS
+	if last == &w.lastStreamProgress {
+		w.lastStreamProgress = entry.TS
+	}
 	return nil
 }
 

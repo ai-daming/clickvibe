@@ -485,7 +485,11 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	ok := event.Err == nil && !event.Aborted
 	var outOfScope []string
 	if c.config.WorkerChanges != nil {
+		changesStart := time.Now()
 		changed, extra, err := c.config.WorkerChanges(ctx, rt.actor, ok, c.activePeerScopes(rt.actor.ID))
+		if rt.timing != nil {
+			rt.timing.ChangesDuration = time.Since(changesStart)
+		}
 		rt.actor.ChangedFiles = changed
 		outOfScope = extra
 		if ok && err != nil {

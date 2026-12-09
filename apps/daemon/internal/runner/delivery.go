@@ -213,6 +213,7 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 }
 
 func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	started := time.Now()
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
@@ -224,7 +225,7 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
 	ctx = context.WithValue(ctx, settledPRDeliveryKey{}, true)
-	return e.updateDelivery(ctx, task, func(t *store.Task) {
+	err := e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
 		t.ApprovedSHA, t.ReconcileReason = "", ""
 		if t.ReviewedSHA != head || t.ReviewedIssueDigest == "" {
@@ -232,6 +233,13 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 		}
 		t.State = store.Reviewing
 	})
+	if err == nil && task.State == store.Reviewing {
+		// Successful candidate binding/freeze (#378): one bounded timing
+		// milestone at the exact head argument and frozen base.
+		logPhaseTiming(task, "candidate_frozen", started,
+			"candidate", head, "base", task.ReviewedBaseSHA)
+	}
+	return err
 }
 
 func matchesTaskPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) bool {
@@ -1011,6 +1019,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 // before any durable reviewed merge completion, and the terminal write itself
 // goes through the common commitMergedTask transaction.
 func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	started := time.Now()
 	if task.State != store.Merging {
 		return fmt.Errorf("%w: reviewed merge-delivery finalization requires the merging phase", store.ErrConflict)
 	}
@@ -1037,6 +1046,10 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 		// only resume the proof (or cancel): no re-merge, no Issue I/O.
 		return fmt.Errorf("merge proof: %w", err)
 	}
+	// Hosted merge commit proven (#378): one bounded timing milestone with
+	// the exact merge-commit identity the proof just validated.
+	logPhaseTiming(task, "hosted_merge_commit_proven", started,
+		"merge_commit", pr.MergeCommitOID)
 	// Staleness gate before the first Issue GET: the persisted row must still
 	// describe the exact operation this engine just proved, or another
 	// admission owns the task and this instance must not touch the issue.
@@ -1264,15 +1277,17 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 // isolated audit failure leaves the state transition intact and is logged
 // after commit. The publisher wakes after the outbox write commits.
 func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	return e.settleMergedTask(ctx, task, pr, nil)
+}
+
+func (e *Engine) settleMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest, external *config.Repo) error {
 	var merged store.Task
 	var auditErr error
-	err := e.Store.Change(ctx, func(tx *store.Tx) error {
-		current, err := tx.Task(task.ID)
-		if err != nil {
-			return err
-		}
-		if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
-			return store.ErrConflict
+	commit := func(tx *store.Tx, current *store.Task) error {
+		if external != nil {
+			if err := settleExternalMergeEvidence(tx, current, *external, pr); err != nil {
+				return err
+			}
 		}
 		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
@@ -1283,13 +1298,28 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 		// A confirmed merge is the definitive end of consecutive drift; later
 		// branch advances never resurrect a merged task.
 		current.BaseDriftRounds = 0
-		if err := tx.SaveTask(&current); err != nil {
+		if err := tx.SaveTask(current); err != nil {
 			return err
 		}
-		merged = current
-		auditErr = audit.EnqueueMergeTx(tx, current, pr.Number, pr.HeadSHA)
+		merged = *current
+		auditErr = audit.EnqueueMergeTx(tx, merged, pr.Number, pr.HeadSHA)
 		return nil
-	})
+	}
+	var err error
+	if external != nil {
+		err = e.Store.ChangeExternalMerge(ctx, *task, commit)
+	} else {
+		err = e.Store.Change(ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
+				return store.ErrConflict
+			}
+			return commit(tx, &current)
+		})
+	}
 	if err != nil {
 		return err
 	}
