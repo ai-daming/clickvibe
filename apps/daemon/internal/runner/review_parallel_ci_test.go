@@ -265,9 +265,9 @@ func TestReviewRunsWhileRequiredCIIsPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	if blocked.State != store.Reviewing || blocked.ReviewedSHA != "" || blocked.ApprovedSHA != "" ||
-		blocked.ReviewReport != "" {
-		t.Errorf("approval persisted while CI pending: state=%s reviewed=%q approved=%q report=%q",
-			blocked.State, blocked.ReviewedSHA, blocked.ApprovedSHA, blocked.ReviewReport)
+		blocked.ReviewReport != "" || blocked.ReviewerVerification != nil {
+		t.Errorf("approval persisted while CI pending: state=%s reviewed=%q approved=%q report=%q verification=%+v",
+			blocked.State, blocked.ReviewedSHA, blocked.ApprovedSHA, blocked.ReviewReport, blocked.ReviewerVerification)
 	}
 	// Prove the gate is genuinely waiting on fresh green before flipping it.
 	waitPendingPollBarrier(t, r)
@@ -286,6 +286,15 @@ func TestReviewRunsWhileRequiredCIIsPending(t *testing.T) {
 		final.ReviewedBaseSHA != r.base || final.ReviewRounds != 1 {
 		t.Errorf("approved task fields drifted: state=%s reviewed=%q approved=%q base=%q rounds=%d",
 			final.State, final.ReviewedSHA, final.ApprovedSHA, final.ReviewedBaseSHA, final.ReviewRounds)
+	}
+	persisted, err := r.f.db.Task(r.ctx, r.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := persisted.ReviewerVerification
+	if snapshot == nil || snapshot.CandidateSHA != r.head || snapshot.BaseSHA != r.base ||
+		snapshot.PRNumber != persisted.PRNumber || snapshot.IssueDigest != persisted.ReviewedIssueDigest {
+		t.Fatalf("green CI did not persist the frozen reviewer verification: %+v", snapshot)
 	}
 	if !strings.Contains(final.ReviewReport, "APPROVE") ||
 		strings.Contains(final.ReviewReport, staleHistoricalReview) {

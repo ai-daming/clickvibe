@@ -234,6 +234,9 @@ func TestReviewContractGateLeadStopAfterWaitKeepsProvisionalApprovalUnapplied(t 
 	if stored.CIRepairRounds != 2 {
 		t.Errorf("CIRepairRounds = %d, want 2 (stale reset not applied)", stored.CIRepairRounds)
 	}
+	if stored.ReviewerVerification != nil {
+		t.Errorf("late Lead reply recorded provisional verification: %+v", stored.ReviewerVerification)
+	}
 	if stored.ReviewedSHA != "" || stored.ApprovedSHA != "" {
 		t.Errorf("ReviewedSHA = %q ApprovedSHA = %q, want both empty", stored.ReviewedSHA, stored.ApprovedSHA)
 	}
