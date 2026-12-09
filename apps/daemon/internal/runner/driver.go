@@ -564,12 +564,6 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	if err != nil {
 		return err
 	}
-	if err := issueWorkerPrompt(ctx); err != nil {
-		if release != nil {
-			release()
-		}
-		return err
-	}
 	completed := false
 	if release != nil {
 		var cancel context.CancelFunc
