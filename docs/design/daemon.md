@@ -74,7 +74,7 @@ apps/daemon/
   "skills_dir": "",
   "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
-  "max_concurrent_pi_turns": 2,
+  "max_concurrent_pi_turns": 4,
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",
     "base_branch": "main",
@@ -134,7 +134,9 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `2`，重启 daemon 后生效。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，已有轮次仍可完成。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+
+`SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
 纯 Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
 
@@ -156,7 +158,7 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 
 可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
 
-部署后修改文件中的路径规则需重启 Daemon 生效。SIGHUP 也校验路径规则，成功时仅更新节点并发容量。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
+部署后修改文件中的路径规则需重启 Daemon 生效。`SIGHUP` 也校验路径规则，成功时应用配置文件中的全部热字段，包括节点并发容量 `max_concurrent_tasks`、各托管 Repo 的文件上限 `repos[].max_active_tasks` 和 Pi 轮次上限 `max_concurrent_pi_turns`。其余字段（如路径规则、`proxy`、`login_proxy`、`roles`）仍只在启动时读取。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -313,6 +315,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮仅在最近一次成功完成的 Lead turn 的持久化会话 ID 与 Lead actor 将恢复的会话一致时读取该 turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。会话 ID 缺失或不匹配，或日志缺失、不可读或缺少有效记录时沿用当前会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
 - **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
+- **直接 Pi Worker** 等待 Daemon 槽位时记录排队时长，允许随时取消。拿到槽位后，从准入时刻开始计算执行预算和无活动时长。运行中的实际活动只刷新无活动计时。取消仍在排队的轮次后，释放槽位也不会派发该轮 prompt。热重启接管已执行的轮次时沿用原执行截止时间，已发出的 prompt 继续由原会话处理。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
@@ -454,9 +457,9 @@ mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemo
 systemctl restart clickvibe-daemon
 ```
 
-`systemctl reload clickvibe-daemon` 应用配置文件中的节点并发值。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
+`systemctl reload clickvibe-daemon` 通过 `SIGHUP` 应用配置文件中的热字段，包括节点并发值、Repo 文件上限和 Pi 轮次上限，非法值保留当前生效配置。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
 
-macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
+macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发或 Pi 轮次等热配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
 
 宿主机维护前用 `POST /api/v1/node/drain` 排空，轮询 `GET /api/v1/node/info` 直到 `active_runners=0`。排空跨重启保留，恢复服务后调用 `POST /api/v1/node/undrain`。需要终止执行进程时，使用经过 Bearer 鉴权的 `POST /api/v1/node/shutdown?kill_runners=true`。
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
@@ -303,5 +304,160 @@ func TestActorMailboxPreservesOrderAcrossRestart(t *testing.T) {
 	pending, err = reopened.PendingActorMessages(ctx, task.ID, lead.ID)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("delivered messages still pending: %+v, %v", pending, err)
+	}
+}
+
+// TestActorTurnExecutionTimestampsPersistAndStayFirst covers the queue and
+// execution clocks behind issue #411: stamps reload, cannot be reset, a late
+// queue event leaves execution intact, and wait-only runs report zero duration.
+func TestActorTurnExecutionTimestampsPersistAndStayFirst(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	seedTasks(t, db, "test/actors-clocks", Running)
+	tasks, _, err := db.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) == 0 {
+		t.Fatalf("seed: %v (%d)", err, len(tasks))
+	}
+	task := tasks[0]
+	worker := Actor{ID: "pi-worker", TaskID: task.ID, Role: "worker", Backend: "pi"}
+	turn := ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !turn.QueueStartedAt.IsZero() || !turn.ExecutionStartedAt.IsZero() || !turn.ExecutionDeadline.IsZero() {
+		t.Fatalf("fresh turn carries clocks: %+v", turn)
+	}
+	// Backdate the legacy start clock so a duration taken from it instead of
+	// the execution clock cannot coincide with the expected value.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE actor_turns SET started_at=? WHERE id=?", ns(turn.StartedAt.Add(-2*time.Hour)), turn.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	queuedAt := time.Now().UTC().Add(-2 * time.Second)
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnQueueStart(task.ID, worker.ID, turn.ID, queuedAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A second queue event must not move the first admission time.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnQueueStart(task.ID, worker.ID, turn.ID, queuedAt.Add(-time.Second))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startedAt := time.Now().UTC()
+	deadline := startedAt.Add(time.Minute)
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnExecution(task.ID, worker.ID, turn.ID, startedAt, deadline)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Re-stamping execution must fail rather than overwrite the first run.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnExecution(task.ID, worker.ID, turn.ID, startedAt.Add(time.Hour), deadline.Add(time.Hour))
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second execution stamp: %v", err)
+	}
+	// A late queue event after execution persisted keeps execution clocks.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnQueueStart(task.ID, worker.ID, turn.ID, queuedAt.Add(-2*time.Second))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong turn identity is rejected.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnExecution(task.ID, worker.ID, turn.ID+1000, startedAt, deadline)
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unknown turn stamp: %v", err)
+	}
+
+	running, err := db.ActiveActorTurn(ctx, task.ID, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !running.QueueStartedAt.Equal(queuedAt) || !running.ExecutionStartedAt.Equal(startedAt) ||
+		!running.ExecutionDeadline.Equal(deadline) || !running.StartedAt.Equal(turn.StartedAt.Add(-2*time.Hour)) {
+		t.Fatalf("reloaded clocks = queue %s execution %s deadline %s start %s", running.QueueStartedAt,
+			running.ExecutionStartedAt, running.ExecutionDeadline, running.StartedAt)
+	}
+
+	if err := db.Change(ctx, func(tx *Tx) error {
+		actor, err := tx.Actor(task.ID, worker.ID)
+		if err != nil {
+			return err
+		}
+		actor.State = ActorIdle
+		running.Status = TurnDone
+		return tx.FinishActorTurn(&running, actor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantDuration := max(int64(0), running.FinishedAt.Sub(startedAt).Milliseconds())
+	if running.DurationMS != wantDuration {
+		t.Fatalf("duration measured from execution start: %d, want %d", running.DurationMS, wantDuration)
+	}
+	finished, err := db.ActorTurns(ctx, task.ID, worker.ID)
+	if err != nil || len(finished) != 1 {
+		t.Fatalf("persisted turns: %+v (%v)", finished, err)
+	}
+	if !finished[0].QueueStartedAt.Equal(queuedAt) || !finished[0].ExecutionStartedAt.Equal(startedAt) ||
+		!finished[0].ExecutionDeadline.Equal(deadline) {
+		t.Fatalf("finished clocks = %+v", finished[0])
+	}
+
+	// A queued turn that never executes reports zero duration.
+	waiter := ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "steer"}
+	if err := db.Change(ctx, func(tx *Tx) error { return tx.StartActorTurn(&waiter, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	waitQueued := time.Now().UTC().Add(-5 * time.Second)
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.RecordActorTurnQueueStart(task.ID, worker.ID, waiter.ID, waitQueued)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		actor, err := tx.Actor(task.ID, worker.ID)
+		if err != nil {
+			return err
+		}
+		actor.State = ActorIdle
+		waiter.Status = TurnAborted
+		return tx.FinishActorTurn(&waiter, actor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if waiter.DurationMS != 0 || !waiter.ExecutionStartedAt.IsZero() {
+		t.Fatalf("wait-only duration = %d (execution %s)", waiter.DurationMS, waiter.ExecutionStartedAt)
+	}
+
+	// Clocks survive a reopen of the database file.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	reloaded, err := reopened.ActorTurns(ctx, task.ID, worker.ID)
+	if err != nil || len(reloaded) != 2 {
+		t.Fatalf("reopened turns: %+v (%v)", reloaded, err)
+	}
+	if !reloaded[0].ExecutionStartedAt.Equal(startedAt) || !reloaded[0].ExecutionDeadline.Equal(deadline) {
+		t.Fatalf("reopened execution clocks = %+v", reloaded[0])
 	}
 }

@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -70,6 +72,22 @@ func TestPiTurnsAcrossDetachedWorkerControllers(t *testing.T) {
 	waitPiWireCount(t, next.WorktreePath, "prompt", 1)
 	if got := piWireCount(queued.WorktreePath, "prompt"); got != 0 {
 		t.Fatalf("cancelled worker acquired a slot later: %d prompts", got)
+	}
+
+	turns, err := db.ActorTurns(ctx, task.ID, queued.WorkerID)
+	if err != nil || len(turns) != 1 || turns[0].Status != store.TurnAborted || !strings.Contains(turns[0].Summary, "aborted") {
+		t.Fatalf("cancelled queued turn: %+v (%v)", turns, err)
+	}
+	if _, err := b.Abort(ctx, next.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Send(ctx, queued.WorkerID, "fresh command after cancellation", false); err != nil {
+		t.Fatal(err)
+	}
+	waitPiWireCount(t, queued.WorktreePath, "prompt", 1)
+	wire, err := os.ReadFile(filepath.Join(queued.WorktreePath, "mock-agent.log"))
+	if err != nil || !strings.Contains(string(wire), "fresh command after cancellation") || strings.Contains(string(wire), "queued assignment") {
+		t.Fatalf("fresh dispatch replayed cancelled assignment or omitted new input: %s (%v)", wire, err)
 	}
 
 	handoff := spawnPiWorker(t, b, "handoff")
@@ -224,6 +242,153 @@ func waitPiWireCount(t *testing.T, workdir, kind string, want int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("%s writes = %d, want %d", kind, piWireCount(workdir, kind), want)
+}
+
+// newPiAdmissionDriver builds a bare Pi driver for exercising acquirePiTurn
+// in-process, without a shim subprocess.
+func newPiAdmissionDriver(turns *PiTurns) *stdioDriver {
+	return newStdioDriver(CLI{PiTurns: turns}, SessionConfig{Role: config.Role{Backend: "pi"}}, piProtocol{})
+}
+
+// waitPiWaitingAnnounce waits until an acquire visibly announced that it is
+// parked waiting for "waiting for daemon Pi turn slot".
+func waitPiWaitingAnnounce(t *testing.T, d *stdioDriver) {
+	t.Helper()
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		d.queueMu.Lock()
+		waiting := len(d.queue) > 0
+		d.queueMu.Unlock()
+		if waiting {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("acquire never announced the Pi slot wait")
+}
+
+func piTurnsState(t *testing.T, p *PiTurns) (limit, active int) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.limit, p.active
+}
+
+// piAdmissionOutcome carries one acquirePiTurn result from its attempt
+// goroutine to the test.
+type piAdmissionOutcome struct {
+	release func()
+	err     error
+}
+
+func startPiAdmission(ctx context.Context, d *stdioDriver) <-chan piAdmissionOutcome {
+	outcomes := make(chan piAdmissionOutcome, 1)
+	go func() {
+		release, err := d.acquirePiTurn(ctx)
+		outcomes <- piAdmissionOutcome{release: release, err: err}
+	}()
+	return outcomes
+}
+
+func wantPiAdmitted(t *testing.T, outcomes <-chan piAdmissionOutcome) piAdmissionOutcome {
+	t.Helper()
+	select {
+	case out := <-outcomes:
+		if out.err != nil {
+			t.Fatal(out.err)
+		}
+		return out
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn was not admitted")
+		return piAdmissionOutcome{}
+	}
+}
+
+func wantPiWaiting(t *testing.T, d *stdioDriver, outcomes <-chan piAdmissionOutcome) {
+	t.Helper()
+	waitPiWaitingAnnounce(t, d)
+	select {
+	case out := <-outcomes:
+		t.Fatalf("turn admitted while over the limit: admitted=%v err=%v", out.release != nil, out.err)
+	default:
+	}
+}
+
+// wantPiStillWaiting gives a parked waiter a bounded window to react to a
+// wake and confirms it still was not admitted (gate still closed).
+func wantPiStillWaiting(t *testing.T, outcomes <-chan piAdmissionOutcome) {
+	t.Helper()
+	select {
+	case out := <-outcomes:
+		t.Fatalf("turn admitted while at or over the limit: admitted=%v err=%v", out.release != nil, out.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// TestPiTurnsSetLimitResizesAdmission drives the production acquirePiTurn
+// path on bare drivers: 2 slots, queue at 4, resize up admits the queue,
+// resize down parks a new waiter until active falls strictly below 2.
+func TestPiTurnsSetLimitResizesAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	turns := NewPiTurns(2)
+	drivers := make([]*stdioDriver, 5)
+	for i := range drivers {
+		drivers[i] = newPiAdmissionDriver(turns)
+	}
+	outcomes := make([]<-chan piAdmissionOutcome, len(drivers))
+	// Each admitted slot is released exactly once: manual calls during the
+	// scenario and the deferred cleanup share one sync.OnceFunc per slot.
+	var releases [5]func()
+	track := func(i int, out piAdmissionOutcome) func() {
+		releases[i] = sync.OnceFunc(func() {
+			if out.release != nil {
+				out.release()
+			}
+		})
+		return releases[i]
+	}
+
+	for i := range drivers[:2] {
+		outcomes[i] = startPiAdmission(ctx, drivers[i])
+	}
+	defer track(0, wantPiAdmitted(t, outcomes[0]))()
+	defer track(1, wantPiAdmitted(t, outcomes[1]))()
+
+	for i := 2; i < 4; i++ {
+		outcomes[i] = startPiAdmission(ctx, drivers[i])
+		wantPiWaiting(t, drivers[i], outcomes[i])
+	}
+
+	turns.SetLimit(4)
+	defer track(3, wantPiAdmitted(t, outcomes[3]))()
+	defer track(2, wantPiAdmitted(t, outcomes[2]))()
+	if limit, active := piTurnsState(t, turns); limit != 4 || active != 4 {
+		t.Fatalf("after increase limit=%d active=%d, want 4/4", limit, active)
+	}
+
+	turns.SetLimit(2)
+	if limit, active := piTurnsState(t, turns); limit != 2 || active != 4 {
+		t.Fatalf("after downgrade limit=%d active=%d, want 2/4 (no active turn cancelled)", limit, active)
+	}
+	outcomes[4] = startPiAdmission(ctx, drivers[4])
+	wantPiWaiting(t, drivers[4], outcomes[4])
+
+	releases[0]()
+	if _, active := piTurnsState(t, turns); active != 3 {
+		t.Fatalf("active turns after first release = %d, want 3", active)
+	}
+	wantPiStillWaiting(t, outcomes[4])
+	releases[1]()
+	if _, active := piTurnsState(t, turns); active != 2 {
+		t.Fatalf("active turns after second release = %d, want 2", active)
+	}
+	wantPiStillWaiting(t, outcomes[4])
+
+	releases[2]()
+	defer track(4, wantPiAdmitted(t, outcomes[4]))()
+	if limit, active := piTurnsState(t, turns); limit != 2 || active != 2 {
+		t.Fatalf("after readmission limit=%d active=%d, want 2/2", limit, active)
+	}
 }
 
 func TestPiTurnsAdoptLiveWithoutReplay(t *testing.T) {

@@ -41,6 +41,7 @@ type actorStop struct {
 	reply       chan workerResponse
 	interrupted bool
 	closing     bool
+	dropInputs  []int64
 }
 
 type actorUpdate struct {
@@ -49,6 +50,13 @@ type actorUpdate struct {
 	operation *actorOperation
 	event     *SessionEvent
 	err       error
+
+	// Slot timing is sent by the launch operation before the prompt crosses
+	// the wire. The event loop owns the matching actor turn.
+	piTurnID           int64
+	queueStartedAt     time.Time
+	executionStartedAt time.Time
+	executionDeadline  time.Time
 }
 
 // actorRole builds the runtime Role for a Lead or Worker actor, keeping its
@@ -498,6 +506,9 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 		})
 	}
 	if pi {
+		if worker != nil {
+			worker.piTurnID, worker.piBudget = rt.turn.ID, c.workerTurnTimeout()
+		}
 		c.startOperationTimeout(rt, actorLaunch, ids, nil, 0, work)
 		rt.operation.seedLead = seedLead
 		rt.operation.worker = worker
@@ -590,11 +601,22 @@ func (c *TaskController) receive(update actorUpdate) error {
 	if rt == nil || rt.driver != update.driver {
 		return nil
 	}
+	if update.piTurnID != 0 {
+		if rt.turn != nil && rt.turn.ID == update.piTurnID {
+			if !update.queueStartedAt.IsZero() {
+				rt.turn.QueueStartedAt = update.queueStartedAt
+			}
+			if !update.executionStartedAt.IsZero() {
+				rt.turn.ExecutionStartedAt = update.executionStartedAt
+				rt.turn.ExecutionDeadline = update.executionDeadline
+				rt.lastActivity = update.executionStartedAt
+			}
+		}
+		return nil
+	}
 	if update.event != nil {
 		event := *update.event
-		if event.Kind != SessionExited {
-			rt.lastActivity = time.Now()
-		}
+		rt.recordActivity(event)
 		rt.timing.observeEvent(event)
 		if rt.operation != nil && (event.Kind == SessionTurnFinished || event.Kind == SessionExited || len(rt.events) > 0) {
 			rt.events = append(rt.events, event)
@@ -606,6 +628,33 @@ func (c *TaskController) receive(update actorUpdate) error {
 		return nil
 	}
 	return c.finishOperation(rt, update.err)
+}
+
+// waitingForPiAdmission covers just the launch with a reserved controller
+// turn but no execution clock. Legacy adopted turns have no launch operation.
+func (rt *controllerActor) waitingForPiAdmission() bool {
+	return rt.turn != nil && rt.turn.ExecutionStartedAt.IsZero() &&
+		rt.operation != nil && rt.operation.worker != nil && rt.operation.worker.piTurnID == rt.turn.ID
+}
+
+func (rt *controllerActor) recordActivity(event SessionEvent) {
+	if event.Kind == SessionExited || rt.waitingForPiAdmission() {
+		return
+	}
+	if rt.turn == nil || rt.turn.ExecutionStartedAt.IsZero() {
+		rt.lastActivity = time.Now()
+		return
+	}
+	if event.Kind != SessionActivity {
+		return
+	}
+	at := event.EmittedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if at.After(rt.lastActivity) {
+		rt.lastActivity = at
+	}
 }
 
 func (c *TaskController) finishOperation(rt *controllerActor, operationErr error) error {
@@ -624,6 +673,13 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 	eventErr := c.saveDriverIdentity(c.ctx, rt)
 	switch op.kind {
 	case actorLaunch:
+		if rt.stop != nil && op.worker != nil && op.worker.piTurnID != 0 && !op.worker.issued {
+			// Stop cancelled this launch before the mailbox issue transaction.
+			// Discard its inputs with the receipt, keeping any newer command.
+			rt.stop.dropInputs = op.ids
+			rt.stop.reason += " before Pi slot admission"
+			return errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
+		}
 		if (errors.Is(operationErr, errPiAdmission) && (rt.stop != nil || c.quiescing)) ||
 			(op.worker != nil && workerDispatchDeferred(operationErr)) {
 			if rt.stop != nil {
@@ -969,14 +1025,16 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		if rt.turn != nil && c.config.WorkerChanges != nil {
 			rt.actor.ChangedFiles, _, _ = c.config.WorkerChanges(c.ctx, rt.actor, false, nil)
 		}
-		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, "worker_interrupted", nil)
+		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, "worker_interrupted", func(tx *store.Tx) error {
+			return tx.DropWorkerMessages(c.task.ID, rt.actor.ID, stop.dropInputs)
+		})
 	case rt.turn != nil:
 		action := "worker_aborted"
 		if stop.eventKind == "worker_stalled" {
 			action = stop.eventKind
 		}
 		rt.blocked = true
-		err = c.workerFinished(c.ctx, rt, event, stop.eventKind, store.ActorFailed, action)
+		err = c.workerFinished(c.ctx, rt, event, stop.eventKind, store.ActorFailed, action, stop.dropInputs...)
 	}
 	if err == nil && stop.interrupted && !c.handoffRequested() {
 		// During a hot hand-off quiesce no replacement turn may launch; the
@@ -1103,9 +1161,9 @@ func (c *TaskController) nextDeadline() time.Time {
 		}
 	}
 	for _, rt := range c.actors {
-		if rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil {
-			add(rt.turn.StartedAt.Add(c.workerTurnTimeout()))
-			add(rt.lastActivity.Add(c.workerIdleTimeout()))
+		if total, idle := c.workerDeadlines(rt); !total.IsZero() {
+			add(total)
+			add(idle)
 		}
 		if rt.turn == nil && rt.operation == nil && rt.canReclaim() {
 			add(rt.idleSince.Add(c.reclaimAfter()))
@@ -1124,19 +1182,47 @@ func (c *TaskController) onDeadline(now time.Time) error {
 			if err := c.releaseDriver(c.ctx, rt); err != nil {
 				return err
 			}
-		case rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil:
-			var reason string
-			if !now.Before(rt.turn.StartedAt.Add(c.workerTurnTimeout())) {
-				reason = fmt.Sprintf("worker turn exceeded %s", c.workerTurnTimeout())
-			} else if !now.Before(rt.lastActivity.Add(c.workerIdleTimeout())) {
-				reason = fmt.Sprintf("worker emitted no activity for %s", c.workerIdleTimeout())
-			}
-			if reason != "" {
+		default:
+			if reason := c.workerStall(rt, now); reason != "" {
 				c.stopActor(rt, actorStop{reason: reason, eventKind: "worker_stalled"})
 			}
 		}
 	}
 	return nil
+}
+
+func (c *TaskController) workerDeadlines(rt *controllerActor) (total, idle time.Time) {
+	if rt.turn == nil || rt.actor.Role != "worker" || rt.stop != nil || rt.waitingForPiAdmission() {
+		return time.Time{}, time.Time{}
+	}
+	total = rt.turn.ExecutionDeadline
+	if total.IsZero() {
+		total = rt.turn.StartedAt.Add(c.workerTurnTimeout())
+	}
+	return total, rt.lastActivity.Add(c.workerIdleTimeout())
+}
+
+func (c *TaskController) workerStall(rt *controllerActor, now time.Time) string {
+	total, idle := c.workerDeadlines(rt)
+	if total.IsZero() {
+		return ""
+	}
+	if rt.turn.ExecutionStartedAt.IsZero() {
+		if !now.Before(total) {
+			return fmt.Sprintf("worker turn exceeded %s", c.workerTurnTimeout())
+		}
+		if !now.Before(idle) {
+			return fmt.Sprintf("worker emitted no activity for %s", c.workerIdleTimeout())
+		}
+		return ""
+	}
+	if idle.Before(total) && !now.Before(idle) {
+		return fmt.Sprintf("worker emitted no activity for %s after Pi slot admission", c.workerIdleTimeout())
+	}
+	if !now.Before(total) {
+		return fmt.Sprintf("worker turn exceeded %s after Pi slot admission", total.Sub(rt.turn.ExecutionStartedAt))
+	}
+	return ""
 }
 
 func (c *TaskController) reclaimAfter() time.Duration {

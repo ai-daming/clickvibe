@@ -52,7 +52,7 @@ const (
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
 
 	defaultMaxConcurrentTasks   = 3
-	defaultMaxConcurrentPiTurns = 2
+	defaultMaxConcurrentPiTurns = 4
 
 	// DefaultLeadSessionResetTokens is the context-size threshold (input
 	// tokens of the last model call in the prior completed Lead turn) above
@@ -264,9 +264,10 @@ type rawDoc struct {
 }
 
 type reloadDoc struct {
-	Defaults           json.RawMessage `json:"defaults"`
-	MaxConcurrentTasks json.RawMessage `json:"max_concurrent_tasks"`
-	Repos              json.RawMessage `json:"repos"`
+	Defaults             json.RawMessage `json:"defaults"`
+	MaxConcurrentTasks   json.RawMessage `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns json.RawMessage `json:"max_concurrent_pi_turns"`
+	Repos                json.RawMessage `json:"repos"`
 }
 
 func readReloadDoc(path string) (reloadDoc, int, error) {
@@ -306,14 +307,35 @@ func ReloadCapacity(path string) (int, error) {
 
 // HotSettings holds the complete result of reading a reload file.
 type HotSettings struct {
-	Capacity int
-	RepoCaps map[string]int
+	Capacity             int
+	RepoCaps             map[string]int
+	MaxConcurrentPiTurns int
+}
+
+// parseMaxConcurrentPiTurns is the single validation rule for
+// max_concurrent_pi_turns shared by startup Parse and hot reload: an omitted
+// field uses the shared default, and any present value must be a positive
+// integer. Rejections name the field with a static, bounded diagnostic and
+// never echo the raw input.
+func parseMaxConcurrentPiTurns(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 {
+		return defaultMaxConcurrentPiTurns, nil
+	}
+	var limit int
+	if err := json.Unmarshal(raw, &limit); err != nil || limit <= 0 {
+		return 0, fmt.Errorf("config: max_concurrent_pi_turns must be a positive integer")
+	}
+	return limit, nil
 }
 
 // ReloadSettings reads and validates the hot settings from a single copy of the
 // file. The caller applies file caps only to repos it already manages.
 func ReloadSettings(path string) (HotSettings, error) {
 	doc, capacity, err := readReloadDoc(path)
+	if err != nil {
+		return HotSettings{}, err
+	}
+	piTurns, err := parseMaxConcurrentPiTurns(doc.MaxConcurrentPiTurns)
 	if err != nil {
 		return HotSettings{}, err
 	}
@@ -348,7 +370,7 @@ func ReloadSettings(path string) (HotSettings, error) {
 		}
 		caps[key] = capacity
 	}
-	return HotSettings{Capacity: capacity, RepoCaps: caps}, nil
+	return HotSettings{Capacity: capacity, RepoCaps: caps, MaxConcurrentPiTurns: piTurns}, nil
 }
 
 // Load reads the config file at path and parses it.
@@ -391,14 +413,11 @@ func Parse(data []byte) (Config, error) {
 		}
 		cfg.MaxConcurrentTasks = *raw.MaxConcurrentTasks
 	}
-	cfg.MaxConcurrentPiTurns = defaultMaxConcurrentPiTurns
-	if len(raw.MaxConcurrentPiTurns) != 0 {
-		var limit int
-		if err := json.Unmarshal(raw.MaxConcurrentPiTurns, &limit); err != nil || limit <= 0 {
-			return Config{}, fmt.Errorf("config: max_concurrent_pi_turns must be a positive integer")
-		}
-		cfg.MaxConcurrentPiTurns = limit
+	limit, err := parseMaxConcurrentPiTurns(raw.MaxConcurrentPiTurns)
+	if err != nil {
+		return Config{}, err
 	}
+	cfg.MaxConcurrentPiTurns = limit
 	cfg.GitMergeQueueMaxChecks = 4
 	if raw.GitMergeQueueMaxChecks != nil {
 		if *raw.GitMergeQueueMaxChecks < 1 || *raw.GitMergeQueueMaxChecks > 256 {

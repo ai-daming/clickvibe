@@ -27,9 +27,14 @@ func TestDaemonReloadsNodeCapacityOnSIGHUP(t *testing.T) {
 	if err := json.Unmarshal(data, &config); err != nil {
 		t.Fatal(err)
 	}
-	reload := func(value string) {
+	reload := func(tasks, pi string) {
 		t.Helper()
-		config["max_concurrent_tasks"] = json.RawMessage(value)
+		config["max_concurrent_tasks"] = json.RawMessage(tasks)
+		if pi == "" {
+			delete(config, "max_concurrent_pi_turns")
+		} else {
+			config["max_concurrent_pi_turns"] = json.RawMessage(pi)
+		}
 		data, err := json.Marshal(config)
 		if err != nil {
 			t.Fatal(err)
@@ -45,12 +50,36 @@ func TestDaemonReloadsNodeCapacityOnSIGHUP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reload("4")
+	// A skipped reload names the offending Pi field and the positive
+	// integer rule on one line; the invalid node skip never mentions the
+	// Pi field, so this can only match the invalid Pi reload.
+	skipNamesPi := func() bool {
+		log, err := os.ReadFile(child.log)
+		if err != nil {
+			return false
+		}
+		for _, line := range bytes.Split(log, []byte("\n")) {
+			if bytes.Contains(line, []byte("config reload skipped")) &&
+				bytes.Contains(line, []byte("max_concurrent_pi_turns")) &&
+				bytes.Contains(line, []byte("positive integer")) {
+				return true
+			}
+		}
+		return false
+	}
+	reload("4", "")
 	child.await(t, func(ctx context.Context) bool { return smokeCapacityIs(ctx, fixture, 4) })
-	reload("0")
+	reload("0", "")
 	child.await(t, func(ctx context.Context) bool {
 		log, err := os.ReadFile(child.log)
 		return err == nil && bytes.Contains(log, []byte("config reload skipped")) && smokeCapacityIs(ctx, fixture, 4)
+	})
+	// An invalid Pi value skips the whole reload even though the node
+	// capacity is valid: the diagnostic names the field and the reason, and
+	// the previous capacity of 4 stays applied.
+	reload("6", "0")
+	child.await(t, func(ctx context.Context) bool {
+		return skipNamesPi() && smokeCapacityIs(ctx, fixture, 4)
 	})
 	if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
