@@ -139,53 +139,91 @@ func TestVerificationLedgerConcurrentReplayAndOrder(t *testing.T) {
 }
 
 func TestVerificationLedgerMigratesExistingTasksAndManualReviews(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "state.sqlite")
-	s, err := Open(path, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedVerificationTask(t, s, "historical")
-	binding := ReviewBinding{PRNumber: 38, CandidateSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("c", 40),
-		BaseBranch: "dev", IssueDigest: strings.Repeat("b", 64)}
-	human := HumanReview{ReviewBinding: binding, Accepted: true, Verdict: "pass",
-		Evidence: []review.ManualEvidence{{Name: "smoke", CandidateSHA: binding.CandidateSHA,
-			Command: "./smoke", Result: "pass", EvidenceURL: "https://example.invalid/report"}}}
-	raw, err := json.Marshal(human)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO attentions
-		(task_id,kind,revision,prompt_text,status,resolved_by_channel,response_text,created_at)
-		VALUES ('historical',?,1,'review','resolved',?,?,1)`, AttentionReviewTakeover, ReviewTakeoverChannel, string(raw)); err != nil {
-		t.Fatal(err)
-	}
-	// Recreate v17 while preserving real task and review data.
-	if _, err := s.db.Exec(`DROP TABLE verification_records;
-		ALTER TABLE task_actors DROP COLUMN verification_issue_digest; PRAGMA user_version = 17`); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s, err = Open(path, 25)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	rows, err := s.ListVerification(ctx, "historical")
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("historical ledger = %+v, %v", rows, err)
-	}
-	if got := verification.EvaluateCI(verification.Candidate{Commit: binding.CandidateSHA, IssueDigest: binding.IssueDigest}, nil); got.Status != verification.Missing {
-		t.Fatalf("historical CI status = %+v", got)
-	}
-	got, err := s.LatestHumanReview(ctx, "historical")
-	if err != nil || !reflect.DeepEqual(got, &human) {
-		t.Fatalf("historical human review = %+v, %v", got, err)
-	}
-	if _, _, err := s.AddVerification(ctx, "historical", "ci-first", verificationFixture(verification.SourceCI)); err != nil {
-		t.Fatal(err)
+	for _, version := range []int{17, 19} {
+		t.Run(fmt.Sprintf("dev-v%d", version), func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "state.sqlite")
+			s, err := Open(path, 25)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedVerificationTask(t, s, "historical")
+			binding := ReviewBinding{PRNumber: 38, CandidateSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("c", 40),
+				BaseBranch: "dev", IssueDigest: strings.Repeat("b", 64)}
+			human := HumanReview{ReviewBinding: binding, Accepted: true, Verdict: "pass",
+				Evidence: []review.ManualEvidence{{Name: "smoke", CandidateSHA: binding.CandidateSHA,
+					Command: "./smoke", Result: "pass", EvidenceURL: "https://example.invalid/report"}}}
+			raw, err := json.Marshal(human)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec(`INSERT INTO attentions
+				(task_id,kind,revision,prompt_text,status,resolved_by_channel,response_text,created_at)
+				VALUES ('historical',?,1,'review','resolved',?,?,1)`, AttentionReviewTakeover, ReviewTakeoverChannel, string(raw)); err != nil {
+				t.Fatal(err)
+			}
+			// Recreate a released dev layout and preserve the records it supports.
+			if _, err := s.db.Exec(`DROP TABLE verification_records;
+				ALTER TABLE task_actors DROP COLUMN verification_issue_digest`); err != nil {
+				t.Fatal(err)
+			}
+			var external *ExternalMerge
+			var snapshot *ReviewerVerification
+			if version == 17 {
+				if _, err := s.db.Exec(`ALTER TABLE tasks DROP COLUMN external_merge_json;
+					ALTER TABLE tasks DROP COLUMN reviewer_verification_json; PRAGMA user_version = 17`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				external = &ExternalMerge{Source: "external", CandidateSHA: binding.CandidateSHA, MergeCommitSHA: strings.Repeat("d", 40)}
+				snapshot = &ReviewerVerification{ReviewVerification: ReviewVerification{ReviewBinding: binding}, PRDigest: strings.Repeat("e", 64)}
+				if _, err := s.UpdateTask(ctx, "historical", Running, func(task *Task) error {
+					task.ExternalMerge = external
+					task.ReviewerVerification = snapshot
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec("PRAGMA user_version = 19"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err = Open(path, 25)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			var migratedVersion int
+			if err := s.db.QueryRow("PRAGMA user_version").Scan(&migratedVersion); err != nil || migratedVersion != schemaVersion {
+				t.Fatalf("migrated version = %d, error %v", migratedVersion, err)
+			}
+			task, err := s.Task(ctx, "historical")
+			if err != nil || !reflect.DeepEqual(task.ExternalMerge, external) || !reflect.DeepEqual(task.ReviewerVerification, snapshot) {
+				t.Fatalf("historical merge and Reviewer state = %+v / %+v, error %v", task.ExternalMerge, task.ReviewerVerification, err)
+			}
+			var digestColumn bool
+			if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors')
+				WHERE name='verification_issue_digest')`).Scan(&digestColumn); err != nil || !digestColumn {
+				t.Fatalf("migrated worker digest column missing: %v", err)
+			}
+			rows, err := s.ListVerification(ctx, "historical")
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("historical ledger = %+v, %v", rows, err)
+			}
+			if got := verification.EvaluateCI(verification.Candidate{Commit: binding.CandidateSHA, IssueDigest: binding.IssueDigest}, nil); got.Status != verification.Missing {
+				t.Fatalf("historical CI status = %+v", got)
+			}
+			got, err := s.LatestHumanReview(ctx, "historical")
+			if err != nil || !reflect.DeepEqual(got, &human) {
+				t.Fatalf("historical human review = %+v, %v", got, err)
+			}
+			if _, _, err := s.AddVerification(ctx, "historical", "ci-first", verificationFixture(verification.SourceCI)); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

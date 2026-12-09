@@ -28,7 +28,10 @@ import (
 // direct and detached review flows.
 func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	ctx := t.Context()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Lead workspace: a real Git repository.
 	lead := filepath.Join(root, "lead")
@@ -210,10 +213,31 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	assertPrompt(candidate, "verification local: Issue digest changed", verification.Stale, true)
 	remote.issue.Body = issueBody
 
-	if err := os.WriteFile(filepath.Join(lead, "src", "hello.txt"), []byte("edited\n"), 0o644); err != nil {
+	// Replay the Worker commit onto a Lead branch that independently added
+	// the same covered file, and resolve the actual add/add conflict.
+	gitT(t, lead, "reset", "--hard", leadHead)
+	if err := os.MkdirAll(filepath.Join(lead, "src"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitT(t, lead, "commit", "-a", "-q", "-m", "covered edit")
+	covered := filepath.Join(lead, "src", "hello.txt")
+	if err := os.WriteFile(covered, []byte("lead version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "add", "--", "src/hello.txt")
+	gitT(t, lead, "commit", "-q", "-m", "parallel Lead edit")
+	pick := exec.CommandContext(ctx, "git", "cherry-pick", tested)
+	pick.Dir = lead
+	if out, err := pick.CombinedOutput(); err == nil {
+		t.Fatalf("expected an add/add conflict: %s", out)
+	}
+	if status := gitT(t, lead, "status", "--porcelain", "--", "src/hello.txt"); status != "AA src/hello.txt" {
+		t.Fatalf("covered file is not in an add/add conflict: %q", status)
+	}
+	if err := os.WriteFile(covered, []byte("resolved version\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "add", "--", "src/hello.txt")
+	gitT(t, lead, "-c", "core.editor=true", "cherry-pick", "--continue")
 	edited := gitT(t, lead, "rev-parse", "HEAD")
 	remote.pr.HeadSHA = edited
 	assertPrompt(edited, "verification local: covered content or mode changed", verification.Stale, false)
@@ -301,6 +325,10 @@ func TestLeadVerificationLedgerFailureDoesNotBlockWorkerWake(t *testing.T) {
 
 func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
 	db, task, repo, root := newDetachedStore(t)
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	lead := filepath.Join(root, "repo")

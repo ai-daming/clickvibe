@@ -70,7 +70,11 @@ func assertEvaluation(t *testing.T, got Evaluation, status Status, cause string)
 
 func TestLocalEvidenceAcrossCherryPick(t *testing.T) {
 	lead := gitFixture(t)
-	worker := filepath.Join(t.TempDir(), "worker")
+	workerRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := filepath.Join(workerRoot, "worker")
 	gitTest(t, lead, "worktree", "add", "--detach", worker, "HEAD")
 	writeTest(t, worker, "scope/file", "tested")
 	gitTest(t, worker, "commit", "-am", "worker change")
@@ -281,6 +285,29 @@ exit 42`)
 	_, err := Capture(ctx, dir, testDigest, []string{"scope"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("capture cancellation = %v", err)
+	}
+	assertSafeCause(t, err.Error(), dir)
+}
+
+func TestGitObjectFailureIncludesOnlySanitizedExitDetail(t *testing.T) {
+	dir := gitFixture(t)
+	wrapGit(t, `case " $* " in *" cat-file "*)
+		printf '%s\n' 'decoder diagnostic ghp_privateSecret' >&2
+		printf '%s\n' 'bad object header'
+		exit 42
+	esac`)
+	assertCaptureCause(t, dir, []string{"scope"}, "committed object missing, unreadable or wrong type")
+
+	ctx := WithGitDiagnostic(t.Context(), func(raw string) string {
+		if !strings.Contains(raw, "decoder diagnostic") {
+			return ""
+		}
+		return "decoder diagnostic [redacted]"
+	})
+	_, err := Capture(ctx, dir, testDigest, []string{"scope"})
+	if err == nil || !strings.Contains(err.Error(), "committed object missing, unreadable or wrong type") ||
+		!strings.Contains(err.Error(), "decoder diagnostic [redacted]") {
+		t.Fatalf("capture error = %v, want both the parsing cause and the safe diagnostic", err)
 	}
 	assertSafeCause(t, err.Error(), dir)
 }

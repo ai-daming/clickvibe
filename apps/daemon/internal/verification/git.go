@@ -378,6 +378,11 @@ func (git gitReader) verifyObjects(ctx context.Context, objects map[string]strin
 	case ctx.Err() != nil:
 		return git.failure(ctx, "verify committed objects", ctx.Err(), "")
 	case err != nil:
+		if waitErr != nil {
+			if detail := stderr.sanitized(ctx); detail != "" {
+				return git.cause(err.Error() + ": " + detail)
+			}
+		}
 		return git.cause(err.Error())
 	case waitErr != nil:
 		return git.failure(ctx, "verify committed objects", waitErr, stderr.sanitized(ctx))
