@@ -455,6 +455,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
         >
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             <ActorPanel
+              taskId={taskId}
               actors={actorsQuery.data?.actors ?? []}
               mailbox={actorsQuery.data?.mailbox ?? []}
               isLoading={actorsQuery.isPending}

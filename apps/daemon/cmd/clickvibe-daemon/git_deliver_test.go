@@ -12,7 +12,34 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 )
 
+// proxyGuardShim is installed as git on PATH ahead of the real binary. It
+// resolves the real Git first through CLICKVIBE_TEST_REAL_GIT, records every
+// check-ref-format ref argument in CLICKVIBE_TEST_GIT_CALL_LOG, and requires
+// both proxy variables to carry the daemon-configured proxy for those
+// validations before delegating every command to the real Git.
+const proxyGuardShim = `#!/bin/sh
+real=${CLICKVIBE_TEST_REAL_GIT:?'CLICKVIBE_TEST_REAL_GIT must point at the real Git binary'}
+if [ "$1" = "check-ref-format" ]; then
+	ref=
+	for arg in "$@"; do
+		case $arg in
+		-*) ;;
+		*) ref=$arg ;;
+		esac
+	done
+	printf '%s\n' "$ref" >>"$CLICKVIBE_TEST_GIT_CALL_LOG"
+	if [ "$HTTPS_PROXY" != "socks5h://configured.invalid:1080" ] ||
+		[ "$https_proxy" != "socks5h://configured.invalid:1080" ]; then
+		echo 'check-ref-format: configured proxy missing' >&2
+		exit 1
+	fi
+fi
+exec "$real" "$@"
+`
+
 func TestGitDeliverBareRepository(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://inherited.invalid:3128")
+	t.Setenv("https_proxy", "http://inherited.invalid:3129")
 	root := t.TempDir()
 	origin := filepath.Join(root, "origin.git")
 	source := filepath.Join(root, "source")
@@ -33,10 +60,14 @@ func TestGitDeliverBareRepository(t *testing.T) {
 	configPath := filepath.Join(root, "config.json")
 	body, err := json.Marshal(map[string]any{
 		"node_id": "native", "state_dir": filepath.Join(root, "state"),
+		"proxy": "socks5h://configured.invalid:1080",
 		"repos": []any{map[string]any{
 			"repo": "local/delivery", "base_branch": "dev",
 			"git_merge_queue": map[string]any{
-				"remote": origin, "check_command": "grep -qx 'approved change' verified",
+				"remote": origin,
+				"check_command": `test "$HTTPS_PROXY" = socks5h://configured.invalid:1080 &&
+test "$https_proxy" = "$HTTPS_PROXY" || { echo 'configured proxy missing' >&2; exit 1; }
+grep -qx 'approved change' verified`,
 			},
 		}},
 	})
@@ -46,6 +77,24 @@ func TestGitDeliverBareRepository(t *testing.T) {
 	if err := os.WriteFile(configPath, body, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// After fixture setup, place the proxy-guard shim ahead of the real Git
+	// so the daemon's ref validations run with the configured proxy or fail
+	// with a safe diagnostic instead of inheriting ambient proxy variables.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimDir := filepath.Join(root, "git-shim", "bin")
+	if err := os.MkdirAll(shimDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(proxyGuardShim), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CLICKVIBE_TEST_REAL_GIT", realGit)
+	callLog := filepath.Join(root, "git-shim", "calls.log")
+	t.Setenv("CLICKVIBE_TEST_GIT_CALL_LOG", callLog)
 	var out bytes.Buffer
 	args := []string{
 		"git-deliver", "--config", configPath, "--repo", "local/delivery",
@@ -68,6 +117,19 @@ func TestGitDeliverBareRepository(t *testing.T) {
 	}
 	if tip := runTestGit(t, origin, "rev-parse", "refs/heads/dev"); tip != result.Candidate {
 		t.Fatalf("repeat unexpectedly advanced dev to %s", tip)
+	}
+	// Queue.Submit must run the first two ref validations with the daemon
+	// proxy: the destination branch before the reviewed source ref.
+	data, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := strings.Fields(string(data))
+	if len(refs) < 2 {
+		t.Fatalf("expected at least two logged ref validations, got %d: %q", len(refs), string(data))
+	}
+	if refs[0] != "refs/heads/dev" || refs[1] != "refs/heads/reviewed" {
+		t.Fatalf("first two ref validations = %v, want destination refs/heads/dev then source refs/heads/reviewed", refs[:2])
 	}
 }
 

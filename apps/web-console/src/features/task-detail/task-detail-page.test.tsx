@@ -577,6 +577,28 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('base_branch_stale')
   })
 
+  it('offers the talk-log audit download link from the task ID, not from mailbox data', () => {
+    const html = renderPage()
+    const link = /<a[^>]*data-testid="talk-log-download"[^>]*>[^<]*<\/a>/.exec(html)?.[0] ?? ''
+    expect(link).toContain('href="/api/v1/tasks/t-abc/talk-log"')
+    expect(link).toContain('download=""')
+    expect(link).toContain('Download talk log')
+    // A plain same-origin GET link: no session fetch or Blob workaround.
+    expect(link).not.toContain('target=')
+  })
+
+  it('encodes the task ID in the talk-log href', () => {
+    const cache = makeCache()
+    const html = renderToString(
+      <MemoryRouter>
+        <QueryClientProvider client={cache}>
+          <TaskDetailPage taskId="t a/b" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(html).toContain('href="/api/v1/tasks/t%20a%2Fb/talk-log"')
+  })
+
   it('shows a loading state when the snapshot is missing', () => {
     const cache = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity, refetchOnMount: false } },
@@ -861,6 +883,9 @@ describe('TaskDetailPage guards', () => {
     const a1 = /<li[^>]*data-actor-id="a-1"[^>]*><button([^>]*)>/.exec(html)?.[1] ?? ''
     expect(a1).toContain('disabled=""')
     expect(a1).toContain('data-turns="0"')
+    // The talk-log audit link is task-scoped, so it stays available without actors.
+    expect(html).toContain('data-testid="talk-log-download"')
+    expect(html).toContain('href="/api/v1/tasks/t-abc/talk-log"')
   })
 
   it('shows the local read error with a manual retry for a failed snapshot in the initial view', async () => {

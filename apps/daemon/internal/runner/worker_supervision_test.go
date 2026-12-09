@@ -69,15 +69,24 @@ func TestLeadPromptRightSizedDelegation(t *testing.T) {
 		discovery.Issue{Number: 258, Title: "Test"},
 		"base-sha", nil, "", "",
 	)
+	words := strings.Join(strings.Fields(prompt), " ")
 	for _, want := range []string{
-		"Give parallel workers disjoint file scopes.",
-		"Right-size delegation:",
-		"rather than splitting implementation and tests across two parallel worktrees",
+		"identify what can make useful progress now and what requires a prerequisite",
+		"Run work in parallel when it helps delivery or verification",
+		"a distinct write scope and a clear, verifiable deliverable",
+		"an agreed interface before the other side is implemented",
+		"Keep changes that must evolve together with one Worker",
+		"Integrate prerequisite commits before dispatching work that needs them",
+		"Use cv-worker talk to coordinate during execution and cv-worker send for formal changes to assignments",
 		"out_of_scope_files",
 	} {
-		if !strings.Contains(prompt, want) {
-			t.Fatalf("leadPrompt missing %q:\n%s", want, prompt)
+		if !strings.Contains(words, want) {
+			t.Errorf("leadPrompt missing %q", want)
 		}
+	}
+	if strings.Contains(words, "for small or single-module changes, use one worker end to end") ||
+		strings.Contains(words, "Spawn multiple parallel workers only when modules have clear, independent boundaries") {
+		t.Error("leadPrompt retained the old single-module or module-boundary dispatch rule")
 	}
 }
 

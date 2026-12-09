@@ -107,6 +107,12 @@ func postToAttempt(ctx context.Context, dir, token string, req Request) (Respons
 	if ID == "" {
 		ID = uuid.NewString()
 	}
+	if actorID, ok := workerTalkTeamCredential(token, req.Op); ok {
+		// Worker-signed talk/team requests from two Workers may share one
+		// client request UUID. Namespace only their mailbox filenames so
+		// neither can claim the other's request or stored reply.
+		ID = workerScopedRequestID(actorID, ID)
+	}
 	request, claim, reply := fileNames(ID)
 	data, err := json.Marshal(requestEnvelope{Context: recordContext(token, req), Request: req})
 	if err != nil {
@@ -166,6 +172,58 @@ func postToAttempt(ctx context.Context, dir, token string, req Request) (Respons
 
 func fileNames(id string) (request, claim, reply string) {
 	return "req-" + id + ".json", "claimed-" + id + ".json", "res-" + id + ".json"
+}
+
+// workerTalkTeamScope is the deterministic domain for namespacing
+// Worker-signed talk/team mailbox filenames. It is separate from the
+// request UUID so the envelope and signature keep carrying the original ID.
+var workerTalkTeamScope = uuid.NewSHA1(uuid.NameSpaceURL, []byte("clickvibe/worker/talk-team"))
+
+// workerScopedRequestID derives the mailbox file UUID for one Worker's
+// talk/team request from its identity and the original request UUID.
+func workerScopedRequestID(actorID, requestID string) string {
+	return uuid.NewSHA1(workerTalkTeamScope, []byte(actorID+"\x00"+requestID)).String()
+}
+
+// workerTalkTeamCredential reports whether a credential is a Worker
+// identity for a talk/team request and returns that actor ID.
+func workerTalkTeamCredential(credential, op string) (string, bool) {
+	if op != talkOp && op != teamOp {
+		return "", false
+	}
+	actorID, _, ok := strings.Cut(credential, ".")
+	if !ok || !strings.HasPrefix(actorID, "w-") || !isRequestID(strings.TrimPrefix(actorID, "w-")) {
+		return "", false
+	}
+	return actorID, true
+}
+
+// authenticateMailboxClaim authenticates one claimed envelope and returns
+// the request ID the manager must dispatch. Worker-signed talk/team requests
+// authenticate their original request UUID, then the claimed filename must be
+// exactly that Worker's scoped UUID. Every other request keeps the legacy
+// filename UUID rule and may not disagree with an explicit request ID.
+func authenticateMailboxClaim(ctx context.Context, env requestEnvelope, fileID string, auth taskAuthorization) (context.Context, string, bool) {
+	if actorID, ok := workerTalkTeamCredential(env.Context, env.Request.Op); ok {
+		original := env.Request.RequestID
+		actorCtx, ok := auth.authenticateWorker(ctx, env, original)
+		if !ok {
+			return ctx, "", false
+		}
+		identity, ok := actorCtx.Value(workerIdentityKey{}).(string)
+		if !ok || identity != actorID || workerScopedRequestID(identity, original) != fileID {
+			return ctx, "", false
+		}
+		return actorCtx, original, true
+	}
+	if env.Request.RequestID != "" && env.Request.RequestID != fileID {
+		return ctx, "", false
+	}
+	authorizedCtx, ok := auth.authenticate(ctx, env, fileID)
+	if !ok {
+		return ctx, "", false
+	}
+	return authorizedCtx, fileID, true
 }
 
 func requestID(name string) (string, bool) {
@@ -284,15 +342,9 @@ func reclaimMailbox(dir string, auth taskAuthorization) error {
 			_ = root.Remove(claim)
 			continue
 		}
-		if env.Request.RequestID != "" && env.Request.RequestID != id {
-			// Envelope and file name disagree; the entry cannot be served
-			// safely under either identity.
-			_ = root.Remove(claim)
-			continue
-		}
 		// Authentication precedes any reclaim decision, and an
 		// unauthenticated claim can never be served under any identity.
-		if _, ok := auth.authenticate(context.Background(), env, id); !ok {
+		if _, _, ok := authenticateMailboxClaim(context.Background(), env, id, auth); !ok {
 			_ = root.Remove(claim)
 			continue
 		}
@@ -405,10 +457,12 @@ func handleClaim(ctx context.Context, root *os.Root, claim, reply string, auth t
 		}
 	}
 	// Authentication precedes any journal inspection or dispatch, and
-	// error messages never expose the worker context token.
+	// error messages never expose the worker context token. Worker talk/team
+	// claims dispatch under their original request ID, not the scoped file ID.
+	dispatchID := id
 	if err == nil {
 		var authorized bool
-		ctx, authorized = auth.authenticate(ctx, env, id)
+		ctx, dispatchID, authorized = authenticateMailboxClaim(ctx, env, id, auth)
 		if !authorized {
 			err = errUnauthorized
 		}
@@ -418,7 +472,7 @@ func handleClaim(ctx context.Context, root *os.Root, claim, reply string, auth t
 	}
 	var response Response
 	if err == nil && ctx.Err() == nil {
-		response, err = dispatch(ctx, id, env.Request)
+		response, err = dispatch(ctx, dispatchID, env.Request)
 	}
 	if err != nil {
 		response = Response{Error: redactToken(err.Error(), auth.lead)}
