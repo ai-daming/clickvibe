@@ -172,7 +172,14 @@ func CardPatchRootEligible(anchor Outbox, root string, execution bool, issueKey 
 // and their update rows key as <anchor>/update/<event id>.
 const (
 	executionCardAnchorPrefix = "execution-card:"
-	executionCardUpdateInfix  = "/update/"
+
+	// ExecutionCardUpdateInfix separates an execution card's own anchor row
+	// from its update rows (<anchor>/update/<event id>). Exported so the
+	// app-side dispatch can recognize the same key spans the store's bounded
+	// scoped reads use; the store remains authoritative for span rules.
+	ExecutionCardUpdateInfix = "/update/"
+
+	executionCardUpdateInfix = ExecutionCardUpdateInfix
 
 	// executionCardPatchMarker is the OutboundPayload JSON key of
 	// ExecutionCardPatchMessageID; keep it in sync with the struct tag.
@@ -2020,6 +2027,53 @@ func (s *Store) NewestExecutionAnchorUpdate(ctx context.Context, anchor, taskID 
 	return found, nil
 }
 
+// executionClosureEligible reports whether one decoded execution update row
+// carries a closure/wait state the refused chain must keep visible: a final
+// (cancelled, merged) or a wait-for-human state (needs_input,
+// ready_to_merge, reconcile). Plain active and queued progress rows keep
+// their silent-completion contract.
+func executionClosureEligible(card *IntakeCard) bool {
+	return card != nil && (card.Finished || card.WaitingForInput)
+}
+
+// NewerExecutionClosureExists reports whether a newer eligible closure/wait
+// row of the same refused anchor and task exists after item's id (issue
+// #417 review F3). A stranded older closure defers to it instead of staging
+// its own bottom text, so an outdated status never lands below the later
+// one. The walk is the same bounded update-span range the newest-row
+// selection uses (key-range hit, per-row JSON decoded in Go — no per-row
+// SQL JSON extraction), and iteration errors outrank the negative answer.
+func (s *Store) NewerExecutionClosureExists(ctx context.Context, item Outbox, anchor, taskID string) (bool, error) {
+	rows, err := s.db.Query(
+		"SELECT "+outboxColumns+" FROM outbox"+
+			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id ASC",
+		anchor+executionCardUpdateInfix, anchor+"/update0", item.ID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		candidate, err := scanOutbox(rows)
+		if err != nil {
+			return false, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || p.IntakeCard.Anchor != anchor {
+			continue
+		}
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		if executionClosureEligible(p.IntakeCard) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // RefreshExecutionFallbackText re-renders one staged refusal fallback's
 // text at its FIRST dispatch boundary (issue #417 review): the initial
 // send picks up the newest eligible lifecycle state queued for the same
@@ -2201,6 +2255,107 @@ func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, lat
 			return err
 		} else if affected != 1 {
 			return fmt.Errorf("%w: execution create text fallback %s changed concurrently", ErrConflict, key)
+		}
+		return nil
+	})
+}
+
+// PrepareExecutionClosureTextFallback converts one definitively-stranded
+// execution closure/wait update row into a durable, idempotent bottom text
+// row (issue #417 review F3): the row's anchor create was definitively
+// refused (proof: the anchor's own refusal fallback row exists and carries
+// the archived snapshot of the same anchor), so a later cancelled/merged
+// final or wait state can never PATCH a card — the old silent completion
+// made the state invisible. In one transaction the closure row completes
+// without a fabricated receipt (payload kept untouched for inspection;
+// sent status alone stops re-dispatch) and a derived text row under
+// executionFallbackKeyPrefix+key — a distinct stable delivery identity per
+// later final state, so the closure's Feishu UUID is never reused and a
+// re-poll or restart insert-or-hits the same row instead of duplicating the
+// send — carries the pre-rendered closure text (status line plus the
+// closure card's sanitized sections, archived under archived_execution_card)
+// on the row's actual bound topic. The initial refusal fallback row and its
+// sent text are never touched. Only update rows of the refused anchor's own
+// update span with a closure/wait state qualify; a row naming a different
+// task than the proof row is refused (never fold or stage a foreign task).
+// A persistence failure leaves the closure row pending, so the next poll
+// re-observes the stranded state and retries the conversion deterministically.
+func (s *Store) PrepareExecutionClosureTextFallback(ctx context.Context, key, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution closure text fallback %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		p, err := decodeCardPatchUpdate(item, key)
+		if err != nil {
+			return err
+		}
+		card := p.IntakeCard
+		if !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) || !executionClosureEligible(card) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: not an eligible closure row", ErrConflict, key)
+		}
+		// Proof: the anchor's refusal fallback row exists and carries the
+		// archived snapshot of exactly this anchor. A plain sent-without-receipt
+		// anchor row is never proof on its own.
+		proof, err := readOutboxTx(tx, ExecutionFallbackKeyPrefix+card.Anchor)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: no refusal fallback proof for %s", ErrConflict, key, card.Anchor)
+		}
+		if err != nil {
+			return err
+		}
+		var proofPayload OutboundPayload
+		if json.Unmarshal(proof.Payload, &proofPayload) != nil || proofPayload.ArchivedExecutionCard == nil ||
+			proofPayload.ArchivedExecutionCard.Anchor != card.Anchor {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: refusal fallback row does not prove the refused chain of %s", ErrConflict, key, card.Anchor)
+		}
+		// Task scope: a named task on the closure row never converts against a
+		// proof row naming a different task; blank legacy task ids stay
+		// compatible within the same anchor.
+		if p.ExecutionTaskID != "" && proofPayload.ExecutionTaskID != "" && p.ExecutionTaskID != proofPayload.ExecutionTaskID {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: foreign task %s on refused anchor %s", ErrConflict, key, p.ExecutionTaskID, card.Anchor)
+		}
+		replyTo := p.ReplyTo
+		if replyTo == "" {
+			replyTo = item.RootMessageID
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, "reply_to", replyTo); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, archivedExecutionCardMarker, card); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = removePayloadKeys(encoded, intakeCardMarker); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		derived := Outbox{
+			Key: ExecutionFallbackKeyPrefix + key, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+			RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+		}
+		// Insert-or-hit: a replayed conversion finds the earlier fallback row
+		// and can never create a second send identity.
+		if _, err := enqueueOutboxTx(tx, derived, s.now()); err != nil {
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution closure text fallback %s changed concurrently", ErrConflict, key)
 		}
 		return nil
 	})

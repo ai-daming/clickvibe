@@ -132,9 +132,13 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	// attempted — once dispatch has begun the text is immutable, retries
 	// keep the same payload and UUID, and uncertain sends are never
 	// replayed into a rewrite. A best-effort refresh failure or a lost race
-	// sends the staged text unchanged; that boundary is documented.
+	// sends the staged text unchanged; that boundary is documented. Derived
+	// closure rows (keys below the update span) never refresh: their staged
+	// text is their final identity, so a newer closure cannot repaint them
+	// into a duplicate of its own bottom text.
 	if p.IntakeCard == nil && p.ArchivedExecutionCard != nil &&
-		strings.HasPrefix(item.Key, store.ExecutionFallbackKeyPrefix) && item.FirstAttemptAt.IsZero() {
+		strings.HasPrefix(item.Key, store.ExecutionFallbackKeyPrefix) &&
+		!strings.Contains(item.Key, store.ExecutionCardUpdateInfix) && item.FirstAttemptAt.IsZero() {
 		a.refreshExecutionFallbackBeforeFirstDispatch(ctx, item.Key, &p)
 	}
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
@@ -507,6 +511,17 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 					"key", item.Key, "phase", card.Phase, "cause", "no eligible anchor delivery receipt")
 			}
 		}
+		// Issue #417 review F3: a closure/wait update of a definitively
+		// refused anchor must not vanish with the silent completion — the
+		// later terminal state surfaces once at the topic bottom under its
+		// own durable identity. The helper decides fold, supersede or stage
+		// and owns the row's completion; false keeps today's silent contract
+		// (no refusal proof, foreign task, ordinary progress rows).
+		if execution && item.Key != card.Anchor && (card.Finished || card.WaitingForInput) {
+			if a.resolveStrandedExecutionClosure(ctx, item, card, p, completeEmpty) {
+				return true
+			}
+		}
 		completeEmpty()
 		return true
 	}
@@ -533,6 +548,105 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// uncertain outcome parks the row instead of ever replaying a write.
 	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID,
 		func(messageID string) { complete(messageID, "", 0) }, phrases, fallback)
+}
+
+// resolveStrandedExecutionClosure resolves one eligible closure/wait update
+// row whose anchor create was definitively refused (issue #417 review F3):
+// the anchor is dead (sent without a receipt), so the row can never PATCH a
+// card and the plain silent completion made the later terminal state
+// invisible. Proof of the refused chain is the anchor's durable refusal
+// fallback row (execution-fallback:<anchor>) carrying the archived snapshot
+// — never a missing message id alone — and a row naming a different task
+// than the proof never folds or stages. The decision, in order:
+//
+//  1. Fold: the initial fallback's durable payload text already equals the
+//     fold-render of THIS closure (the first-dispatch refresh folded it as
+//     its newest source), so the state is visible in that text once; the
+//     row completes silently. A pending never-attempted initial fallback
+//     folds the same way: its first-dispatch refresh selects the newest
+//     applicable row of the span regardless of completion status, so the
+//     closure reaches the topic with that send ("fold once"); a pending
+//     first fallback is not proof of delivery, but it is the documented
+//     first-dispatch fold boundary, not a new silent loss.
+//  2. Supersede: a newer eligible closure row of the same anchor/task
+//     exists — the older closure stays silent so an outdated status never
+//     lands below the later one; the newer row carries the state.
+//  3. Stage: convert the row durably (PrepareExecutionClosureTextFallback)
+//     so the closure appears once at the bottom under its own stable
+//     identity, atomically with the undeliverable row's disposition. The
+//     initial sent text row is never rewritten, the frozen card is never
+//     PATCHed, and a failed conversion leaves the closure row pending for
+//     a deterministic insert-or-hit retry — never replayed, never
+//     permanently swallowed (an attempted-but-ambiguous initial fallback
+//     keeps its immutable text, and a closure it does not already carry
+//     still stages its own row).
+//
+// Every read is a bounded point read or update-span walk; no new Feishu
+// phase and no scheduling read is introduced. The helper returns whether it
+// took ownership of the row's completion; false falls back to the ordinary
+// silent completion (no proof, foreign task, ordinary progress rows).
+func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Outbox, card *store.IntakeCard, p *store.OutboundPayload, completeEmpty func()) bool {
+	phase := cardDeliveryPhase(card, item.Key)
+	fallback, err := a.Store.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+card.Anchor)
+	if errors.Is(err, store.ErrNotFound) {
+		return false // no durable refusal proof: keep the silent contract
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure proof read failed; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	var fb store.OutboundPayload
+	if json.Unmarshal(fallback.Payload, &fb) != nil || fb.ArchivedExecutionCard == nil ||
+		fb.ArchivedExecutionCard.Anchor != card.Anchor {
+		return false
+	}
+	if p.ExecutionTaskID != "" && fb.ExecutionTaskID != "" && p.ExecutionTaskID != fb.ExecutionTaskID {
+		return false // foreign task on a refused anchor: never fold or stage
+	}
+	// Fold-render: exactly what the initial fallback's first-dispatch refresh
+	// would have persisted had it folded this closure as its newest source.
+	// Equality with the durable payload text proves the state is already
+	// visible in that text (the text is immutable once dispatch began), with
+	// no new metadata and regardless of restarts or older persisted rows.
+	closure := item
+	if foldText := executionCreateFallbackText(fb.ArchivedExecutionCard, &fb, &closure, true); foldText == fb.Text {
+		completeEmpty()
+		return true
+	}
+	if fallback.Status == store.OutboxPending && fallback.FirstAttemptAt.IsZero() {
+		completeEmpty() // fold once at the initial fallback's first dispatch
+		return true
+	}
+	newer, err := a.Store.NewerExecutionClosureExists(ctx, item, card.Anchor, p.ExecutionTaskID)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure supersession read failed; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	if newer {
+		completeEmpty() // the newer closure row carries the state
+		return true
+	}
+	text := executionCreateFallbackText(card, p, nil, false)
+	if err := a.Store.PrepareExecutionClosureTextFallback(ctx, item.Key, text); err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure bottom text not staged; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	if ctx.Err() == nil {
+		a.logger().Info("refused-anchor closure staged as durable bottom text",
+			"key", item.Key, "phase", phase)
+	}
+	// The conversion completed the row (idempotent re-completion is a no-op).
+	completeEmpty()
+	return true
 }
 
 // cardPatchTextBearing reports whether an ordinary final snapshot must keep
@@ -852,12 +966,17 @@ func (a *App) refreshExecutionFallbackBeforeFirstDispatch(ctx context.Context, k
 		return a.Store.NewestExecutionAnchorUpdate(ctx, anchor, p.ExecutionTaskID, 0)
 	}
 	latest, err := read()
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		if ctx.Err() == nil {
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
 			a.logger().Warn("execution fallback re-render read failed; sending staged text",
 				"key", key, "phase", "execution:fallback-text",
 				"persist_cause", store.RootReactionPersistenceCause(err))
 		}
+		// No applicable lifecycle row exists (the conversion itself had none
+		// to fold — update rows of the anchor always carry a higher id): the
+		// staged text already renders the newest applicable state, so reusing
+		// it unchanged never feeds rendered text back through the renderer
+		// (issue #417 review F4).
 		return
 	}
 	latestKey := ""

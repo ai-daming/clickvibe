@@ -69,6 +69,11 @@ type execCardFixture struct {
 	// without recording content: a post-dispatch create failure whose
 	// Feishu UUID dedupe keeps the retry idempotent.
 	failNextCardReply atomic.Bool
+	// failNextTextReply makes exactly one ordinary text reply POST answer 500
+	// without recording content: a post-dispatch send whose outcome stays
+	// ambiguous — the row may have landed remotely while the local receipt
+	// is lost, so the retry keeps the same stable client UUID and payload.
+	failNextTextReply atomic.Bool
 	// rejectNextReviewCreate makes exactly one interactive reply POST answer
 	// 400 — Feishu definitively processed and refused the card render —
 	// without recording content, so the refused create is deterministic on
@@ -160,6 +165,10 @@ func (fx *execCardFixture) replyReply(t *testing.T, w http.ResponseWriter, r *ht
 	if body.MsgType != "interactive" {
 		// Ordinary text sends (the finished rejection fallback path replies
 		// on the topic root through the SDK Reply endpoint).
+		if fx.failNextTextReply.CompareAndSwap(true, false) {
+			http.Error(w, "text reply outage", http.StatusInternalServerError)
+			return
+		}
 		var content struct {
 			Text string `json:"text"`
 		}

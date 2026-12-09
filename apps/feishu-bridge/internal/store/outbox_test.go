@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2447,4 +2448,224 @@ func TestExecutionFallbackFoldPlanIsIndexBound(t *testing.T) {
 		t.Fatalf("fold selection plan is not index-bound: %s", joined)
 	}
 	t.Logf("fold selection plan: %s", joined)
+}
+
+// seedRefusedAnchorChain stages one definitively-refused execution anchor
+// through the real conversion (issue #417 review): the anchor create row
+// converts into the sent-without-receipt refusal plus the pending derived
+// fallback row that later closure rows use as durable proof.
+func seedRefusedAnchorChain(t *testing.T, db *Store, anchor, taskID, fallbackText string) {
+	t.Helper()
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: taskID,
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(context.Background(), Outbox{Key: anchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(context.Background(), anchor, "", fallbackText); err != nil {
+		t.Fatalf("refused anchor chain staging failed: %v", err)
+	}
+}
+
+func seedExecutionClosureRow(t *testing.T, db *Store, anchor, taskID, phase, text string, finished, waiting bool) string {
+	t.Helper()
+	key := anchor + ExecutionCardUpdateInfix + "state/" + phase + "/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: taskID, Text: text,
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: phase, Finished: finished, WaitingForInput: waiting}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(context.Background(), Outbox{Key: key, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// TestPrepareExecutionClosureTextFallbackConversion covers the F3 store
+// contract (issue #417 review): one transaction completes the stranded
+// closure row without a receipt and stages the derived per-closure text row
+// (distinct stable identity, insert-or-hit), while the closure row's own
+// payload stays untouched for inspection; non-eligible rows, rows without
+// refusal proof and foreign-task rows are refused without state change.
+func TestPrepareExecutionClosureTextFallbackConversion(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/2"
+	seedRefusedAnchorChain(t, db, anchor, "t1", "已收到你的答复，任务已重新排队，继续处理。")
+
+	closureKey := seedExecutionClosureRow(t, db, anchor, "t1", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, closureKey, "任务已取消"); err != nil {
+		t.Fatalf("eligible closure refused: %v", err)
+	}
+	closure, err := db.OutboxItem(ctx, closureKey)
+	if err != nil || closure.Status != OutboxSent || closure.MessageID != "" {
+		t.Fatalf("closure row = %+v, %v; want sent without a receipt", closure, err)
+	}
+	var closurePayload OutboundPayload
+	if err := json.Unmarshal(closure.Payload, &closurePayload); err != nil ||
+		closurePayload.IntakeCard == nil || closurePayload.Text != "任务已取消" {
+		t.Fatalf("closure payload must stay untouched for inspection: %+v (%v)", closurePayload, err)
+	}
+	derived, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+closureKey)
+	if err != nil || derived.Status != OutboxPending {
+		t.Fatalf("derived closure text row = %+v, %v; want pending", derived, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(derived.Payload, &p); err != nil || p.Text != "任务已取消" ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.Finished ||
+		p.ArchivedExecutionCard.Phase != "cancelled" || p.ReplyTo != "om_topic_root" || p.ExecutionTaskID != "t1" {
+		t.Fatalf("derived payload = %+v (%v)", p, err)
+	}
+	if derived.Bot != "bot" || derived.ChatID != "oc_chat" || derived.RootMessageID != "om_topic_root" || derived.IssueKey != "o/r#1" {
+		t.Fatalf("derived row left the bound topic: %+v", derived)
+	}
+	// The initial refusal fallback row and its text are untouched.
+	initial, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+anchor)
+	if err != nil || initial.Status != OutboxPending || initial.ID == derived.ID {
+		t.Fatalf("initial fallback row changed: %+v %v", initial, err)
+	}
+
+	// A replayed conversion is refused without touching the derived row.
+	if err := db.PrepareExecutionClosureTextFallback(ctx, closureKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replayed closure conversion = %v, want ErrConflict", err)
+	}
+	again, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+closureKey)
+	if err != nil || again.ID != derived.ID || again.Status != OutboxPending {
+		t.Fatalf("replay changed the derived row: %+v %v", again, err)
+	}
+
+	// A wait state (needs_input) qualifies too.
+	waitKey := anchor + ExecutionCardUpdateInfix + "state/needs_input/14"
+	waitPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "等待补充信息",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: waitKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: waitPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, waitKey, "等待补充信息"); err != nil {
+		t.Fatalf("wait-state closure refused: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+waitKey); err != nil {
+		t.Fatalf("wait-state derived row missing: %v", err)
+	}
+
+	// Plain progress rows keep the silent-completion contract.
+	activeKey := seedExecutionClosureRow(t, db, anchor, "t1", "running", "", false, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, activeKey, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain progress row converted: %v", err)
+	}
+
+	// A closure naming a foreign task never converts against the proof row.
+	foreignKey := seedExecutionClosureRow(t, db, anchor, "other-task", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-task closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task closure staged a row: %v", err)
+	}
+
+	// An anchor without refusal proof (plain sent row, no fallback) is never
+	// enough: a missing message id alone proves nothing.
+	bareAnchor := executionTestAnchor + "/resume/9"
+	barePayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root",
+		IntakeCard: &IntakeCard{Anchor: bareAnchor, CardOnly: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: bareAnchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: barePayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, bareAnchor, ""); err != nil {
+		t.Fatal(err)
+	}
+	bareClosure := seedExecutionClosureRow(t, db, bareAnchor, "t1", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, bareClosure, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("closure without refusal proof converted: %v", err)
+	}
+}
+
+// TestNewerExecutionClosureExistsScopesAndOrders pins the supersession
+// probe (issue #417 review F3): a newer eligible closure of the same
+// anchor/task supersedes an older stranded one, plain progress rows and
+// foreign-task closures never supersede, and the newest closure sees none.
+func TestNewerExecutionClosureExistsScopesAndOrders(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/3"
+	seedRefusedAnchorChain(t, db, anchor, "t1", "已收到你的答复，任务已重新排队，继续处理。")
+
+	cancelled := seedExecutionClosureRow(t, db, anchor, "t1", "cancelled", "任务已取消", true, false)
+	cancelledRow, err := db.OutboxItem(ctx, cancelled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No newer closure yet.
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("newer closure without one = %t, %v; want false", newer, err)
+	}
+	merged := seedExecutionClosureRow(t, db, anchor, "t1", "merged", "已合并交付", true, false)
+	mergedRow, err := db.OutboxItem(ctx, merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The older cancellation defers to the newer merged closure.
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || !newer {
+		t.Fatalf("older closure missed the newer one = %t, %v; want true", newer, err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, mergedRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("newest closure found a newer one = %t, %v; want false", newer, err)
+	}
+
+	// A plain progress row after a closure never supersedes it.
+	seedExecutionClosureRow(t, db, anchor, "t1", "running", "", false, false)
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || !newer {
+		t.Fatalf("merged closure lost as superseder = %t, %v; want true", newer, err)
+	}
+
+	// A newer closure of a foreign task never supersedes a same-task closure.
+	foreign := seedExecutionClosureRow(t, db, anchor, "other-task", "cancelled", "任务已取消", true, false)
+	foreignRow, err := db.OutboxItem(ctx, foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, mergedRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("foreign-task closure superseded a same-task closure = %t, %v; want false", newer, err)
+	}
+
+	// A named task never sees another task's closure: the other-task closure
+	// is invisible to t1, and it is the newest of its own task.
+	if newer, err := db.NewerExecutionClosureExists(ctx, foreignRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("task scope leaked across tasks = %t, %v; want false", newer, err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, foreignRow, anchor, "other-task"); err != nil || newer {
+		t.Fatalf("newest same-task closure found a newer one = %t, %v; want false", newer, err)
+	}
+}
+
+// TestExecutionClosureFallbackPlanIsIndexBound pins the supersession probe
+// plan (issue #417 review F3): the newer-closure walk stays inside the
+// bounded anchor update key span — no table scan.
+func TestExecutionClosureFallbackPlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1/resume/2"
+	query := "SELECT " + outboxColumns + " FROM outbox" +
+		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id ASC"
+	plan, err := explain(t, db, query, anchor+"/update/", anchor+"/update0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+		t.Fatalf("closure supersession plan is not index-bound: %s", joined)
+	}
+	t.Logf("closure supersession plan: %s", joined)
 }
