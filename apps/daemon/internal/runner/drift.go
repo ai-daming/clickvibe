@@ -165,6 +165,19 @@ func enqueueLeadReviewEvent(tx *store.Tx, task store.Task, repo config.Repo, ws 
 // reported even when that transition errors, so callers stop either way.
 func (e *Engine) gateCandidateAncestry(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace) (string, bool, error) {
+	return e.gateCandidateAncestryAdmission(ctx, task, repo, ws, nil)
+}
+
+// gateCandidateAncestryAdmission is the shared gate with the strict Done-gate
+// decision admission hook: when the candidate misses the latest base,
+// admitDrift runs before handleBaseDrift accounts the round. The Done path
+// passes the claimLeadDecision admission, whose accepted-decision checks and
+// human-reply reset must land before the new drift is counted (a stale,
+// rejected, superseded or ordinary automated sync decision never resets the
+// budget); a nil hook keeps the plain shared-gate behavior for callers with
+// no undecided Lead turn.
+func (e *Engine) gateCandidateAncestryAdmission(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, admitDrift func() error) (string, bool, error) {
 	latest, err := e.checkBase(ctx, repo, ws, "")
 	if err != nil {
 		return "", false, err
@@ -172,12 +185,18 @@ func (e *Engine) gateCandidateAncestry(ctx context.Context, task *store.Task, re
 	if repo.GitMergeQueue != nil {
 		return ws.BaseSHA, false, nil
 	}
-	drifted, err := e.gateCandidateAtBase(ctx, task, repo, ws, latest)
+	drifted, err := e.gateCandidateAtBaseAdmission(ctx, task, repo, ws, latest, admitDrift)
 	return latest, drifted, err
 }
 
 func (e *Engine) gateCandidateAtBase(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace, latest string,
+) (bool, error) {
+	return e.gateCandidateAtBaseAdmission(ctx, task, repo, ws, latest, nil)
+}
+
+func (e *Engine) gateCandidateAtBaseAdmission(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, latest string, admitDrift func() error,
 ) (bool, error) {
 	contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
 	if err != nil {
@@ -191,6 +210,14 @@ func (e *Engine) gateCandidateAtBase(ctx context.Context, task *store.Task, repo
 	stale := task.ReviewedBaseSHA
 	if stale == "" {
 		stale = ws.BaseSHA
+	}
+	// Done-gate admission ordering: the accepted decision is claimed —
+	// authority, state and decision checks plus the human-reply budget
+	// reset — strictly before the drift transition accounts the round.
+	if admitDrift != nil {
+		if err := admitDrift(); err != nil {
+			return true, err
+		}
 	}
 	return true, e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 }

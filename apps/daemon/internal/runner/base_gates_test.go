@@ -288,6 +288,11 @@ type strictFixture struct {
 	// queuedParks counts dispatch() iterations parked back to queued, so
 	// tests can pin whether a gate transition re-queued the task.
 	queuedParks int
+	// onLeadEntry, when set, observes the persisted task at the start of the
+	// Lead's nth call, before the fake Lead syncs or reports done. Tests pin
+	// the strict-gate counters (e.g. the drift budget) exactly when the Lead
+	// turn begins, without intercepting the engine.
+	onLeadEntry func(call int, task store.Task)
 
 	// driftOnLead returns true when the Lead's nth call should advance
 	// origin/<base> before reporting done.
@@ -516,6 +521,13 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				// original behavior (sync is skipped anyway).
 				if f.driftOnLead != nil && f.driftOnLead(f.leadCalls) {
 					f.advanceOrigin(fmt.Sprintf("drift-lead-%d", f.leadCalls))
+				}
+				if f.onLeadEntry != nil {
+					entry, err := f.db.Task(f.ctx, f.taskID)
+					if err != nil {
+						return Result{}, err
+					}
+					f.onLeadEntry(f.leadCalls, entry)
 				}
 				return Result{Text: string(data)}, os.WriteFile(path, []byte(patch), 0600)
 			case "claude":
@@ -886,6 +898,73 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	}
 	if len(f.obs) != 1 || !f.obs[0].candidateContainsBase {
 		t.Fatalf("post-reply delivery must run exactly one synced review: obs=%+v", f.obs)
+	}
+}
+
+// TestStrictBaseGateReplyDriftRestartsBudget pins the Done-gate decision
+// admission ordering after an accepted human recovery: the cap pause (three
+// consecutive Done drifts) is answered by a human reply, and a further
+// external base advance lands after the post-reply Done — before the
+// candidate is delivered. The admitted decision's human reset must land
+// strictly before the drift transition accounts that advance, so the new
+// budget starts at 1 (never 4), the Lead gets exactly one synchronization
+// for it, and no extra pause, review round or premature push happens before
+// the final synced delivery reviews and merges as the fixture permits.
+func TestStrictBaseGateReplyDriftRestartsBudget(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	f.driftOnLead = func(call int) bool { return call <= 4 }
+	type entry struct {
+		drift    int
+		pushed   int
+		reviewed int
+	}
+	var entries []entry
+	f.onLeadEntry = func(call int, task store.Task) {
+		entries = append(entries, entry{drift: task.BaseDriftRounds,
+			pushed: f.host.published, reviewed: f.reviews})
+	}
+	paused := f.dispatch()
+	if paused.State != store.NeedsInput || paused.BaseDriftRounds != 3 || f.leadCalls != 3 {
+		t.Fatalf("three consecutive drifts must pause at the cap with the budget intact: state=%s drift=%d lead=%d",
+			paused.State, paused.BaseDriftRounds, f.leadCalls)
+	}
+	requireNoPRYet(f.t, f, paused, "drift cap pause")
+	if f.reviews != 0 || len(f.obs) != 0 || f.queuedParks != 0 {
+		t.Fatalf("the cap pause must not review or park: reviews=%d obs=%d parks=%d",
+			f.reviews, len(f.obs), f.queuedParks)
+	}
+	replied := f.hitl("reply", "please sync the newest base and finish")
+	if replied.BaseDriftRounds != 3 {
+		t.Fatalf("the reply itself must not change the drift budget: drift=%d", replied.BaseDriftRounds)
+	}
+	result := f.dispatch()
+	if result.State != store.Merged || result.BaseDriftRounds != 0 || result.ReviewRounds != 1 ||
+		f.leadCalls != 5 || f.reviews != 1 || f.host.published != 1 || f.host.merged != 1 || f.host.mergeCalls != 1 {
+		t.Fatalf("one further target advance after the reply must leave one sync turn and a delivered merge: "+
+			"state=%s drift=%d rounds=%d lead=%d reviews=%d published=%d merged=%d mergeCalls=%d",
+			result.State, result.BaseDriftRounds, result.ReviewRounds, f.leadCalls, f.reviews,
+			f.host.published, f.host.merged, f.host.mergeCalls)
+	}
+	// Lead call 4 acted on the human reply and drifted again; its budget was
+	// still the paused one at entry. Call 5 is the single synchronization for
+	// that post-reply drift: the admitted human reset landed first, so the
+	// budget restarts at exactly 1, with no premature push, review or merge.
+	if len(entries) != 5 || entries[3].drift != 3 || entries[4].drift != 1 ||
+		entries[4].pushed != 0 || entries[4].reviewed != 0 || entries[4].drift != f.obs[0].baseDriftRounds {
+		t.Fatalf("drift budget did not restart at 1 for exactly one sync turn: entries=%+v obs=%+v",
+			entries, f.obs)
+	}
+	if len(f.obs) != 1 || f.obs[0].leadCalls != 5 || f.obs[0].published != 1 || !f.obs[0].candidateContainsBase {
+		t.Fatalf("the only review must observe the synced candidate after the restart: obs=%+v", f.obs)
+	}
+	if !strings.Contains(f.prompts[3], "please sync the newest base and finish") {
+		t.Fatalf("the human reply did not reach the resumed Lead: %.400q", f.prompts[3])
+	}
+	if !strings.Contains(f.prompts[4], "base_branch_stale") || !strings.Contains(f.prompts[4], "please sync the newest base and finish") {
+		t.Fatalf("the post-reply drift must reach the Lead as a base_branch_stale synchronization coalesced with the reply: %.400q", f.prompts[4])
+	}
+	if f.queuedParks != 0 {
+		t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
 	}
 }
 

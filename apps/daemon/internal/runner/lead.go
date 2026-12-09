@@ -355,8 +355,12 @@ func (e *Engine) deliverLeadDone(ctx context.Context, task *store.Task, repo con
 	// contain the latest origin/<base> before any push, PR write or review
 	// hand-off. The check runs after the controller released its workers and
 	// before the same-HEAD bypass below, so a stale candidate can never be
-	// pushed or frozen into a PR.
-	latest, drifted, err := e.gateCandidateAncestry(ctx, task, repo, ws)
+	// pushed or frozen into a PR. On drift the accepted decision is claimed
+	// first (admission, authority/state checks and the human-reply budget
+	// reset) and only then does the drift transition account the round.
+	latest, drifted, err := e.gateCandidateAncestryAdmission(ctx, task, repo, ws, func() error {
+		return e.claimLeadDecision(ctx, task, decision, nil)
+	})
 	if err != nil || drifted {
 		return err
 	}
