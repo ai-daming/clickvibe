@@ -906,8 +906,8 @@ func TestRunDrainRechecksRoundWhenReceiptChanges(t *testing.T) {
 
 		time.Sleep(5*poll + poll/2)
 		synctest.Wait()
-		if got := fs.closeCount(); got != 1 {
-			t.Fatalf("closure calls while the failure receipt is pending = %d, want 1", got)
+		if got := fs.closeCount(); got != 2 {
+			t.Fatalf("closure calls while the failure receipt is pending = %d, want 2", got)
 		}
 		setRetryTestReceipt(t, ctx, fs.fakeStore, firstRound, store.OutboxSent, receipt)
 		time.Sleep(2*time.Second + poll)
@@ -915,15 +915,15 @@ func TestRunDrainRechecksRoundWhenReceiptChanges(t *testing.T) {
 		if _, err := fs.OutboxItem(ctx, anchor+"/update/attempt/2/0"); err != nil {
 			t.Fatalf("new receipt for the unchanged message did not reopen round 2 progress: %v", err)
 		}
-		if got := fs.closeCount(); got != 1 {
-			t.Fatalf("closure calls with round 2 still in flight = %d, want 1", got)
+		if got := fs.closeCount(); got != 2 {
+			t.Fatalf("closure calls with round 2 still in flight = %d, want 2", got)
 		}
 		close(stages)
 		stages = nil
 		time.Sleep(4 * poll)
 		synctest.Wait()
-		if got := fs.closeCount(); got != 2 {
-			t.Fatalf("closure calls after round 2 settles = %d, want first observation and final sweep", got)
+		if got := fs.closeCount(); got != 3 {
+			t.Fatalf("closure calls after round 2 settles = %d, want supersession, idle sweep and final sweep", got)
 		}
 	})
 }

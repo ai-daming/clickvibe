@@ -208,17 +208,19 @@ func (s *Service) clearFailure(intakeID string) {
 }
 
 const (
-	backoffStep = 5 * time.Second
-	backoffMax  = 60 * time.Second
-	cardEnded   = "本轮分析已结束。"
-	cardStopped = "本轮分析已中断。"
-	cardNewTurn = "本轮分析已结束，点点会按最新消息继续处理。"
+	backoffStep             = 5 * time.Second
+	backoffMax              = 60 * time.Second
+	intakeIdleSweepInterval = 30 * time.Second
+	cardEnded               = "本轮分析已结束。"
+	cardStopped             = "本轮分析已中断。"
+	cardNewTurn             = "本轮分析已结束，点点会按最新消息继续处理。"
 )
 
 type intakeCardCleanup struct {
-	through  string
-	sweptAll bool
-	final    *intakeFinalCleanup
+	through       string
+	sweptAll      bool
+	nextIdleSweep time.Time
+	final         *intakeFinalCleanup
 }
 
 type intakeFinalCleanup struct {
@@ -306,6 +308,9 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 		s.clearFailure(in.ID)
 		return
 	}
+	// Even after a full sweep, a nonempty batch can have a final whose
+	// delivery still blocks recovery. Keep the sweep on exit eligible.
+	cards.sweptAll = false
 	if cleanupOnly {
 		// A user message arrived after the list read. Leave admission to
 		// the next poll with that message present in the pending list.
@@ -313,11 +318,11 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 	}
 	last := batch[len(batch)-1]
 	if cards.through != last.MessageID {
-		cards.sweptAll = false
 		if !s.closeIntakeCards(ctx, in.ID, last.MessageID, cardNewTurn) {
 			return
 		}
 		cards.through = last.MessageID
+		cards.nextIdleSweep = time.Time{}
 	}
 	pendingPreflight := latestPreflightNotice(rows) >= 0
 	s.mu.Lock()
@@ -380,6 +385,7 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 		return
 	}
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
+		s.sweepIdleIntakeCards(ctx, in.ID, cards)
 		return
 	}
 
@@ -390,7 +396,9 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 			return
 		}
 		if round == 0 {
-			s.clearFailure(in.ID)
+			if s.sweepIdleIntakeCards(ctx, in.ID, cards) {
+				s.clearFailure(in.ID)
+			}
 			return
 		}
 	}
@@ -398,6 +406,16 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 	atts, err := s.be.Attachments(ctx, in.ID)
 	if err != nil {
 		s.intakeStoreFailure(in.ID, "intake:attachments", err)
+		if !time.Now().Before(cards.nextIdleSweep) {
+			// The round is known, so an attachment read outage need not
+			// strand its abandoned anchor. Settle cleanup on the next
+			// admission, after the store backoff.
+			text := cardEnded
+			if ctx.Err() != nil {
+				text = cardStopped
+			}
+			cards.final = &intakeFinalCleanup{text: text}
+		}
 		return
 	}
 	round = max(round, 1)
@@ -715,6 +733,27 @@ func (s *Service) processScheduledIntake(ctx context.Context, id string, cleanup
 	}
 }
 
+// A final can park or fall back after the first sweep. Bound the idle
+// sweep rate independently of round reads, which can discover a usable
+// receipt on any poll. The store checks final and PATCH evidence atomically
+// when deciding whether to stage recovery.
+func (s *Service) sweepIdleIntakeCards(ctx context.Context, id string, cards *intakeCardCleanup) bool {
+	if time.Now().Before(cards.nextIdleSweep) {
+		return true
+	}
+	text := cardEnded
+	if ctx.Err() != nil {
+		text = cardStopped
+	}
+	settleCtx, cancel := settleContext(ctx)
+	defer cancel()
+	if !s.closeIntakeCards(settleCtx, id, "", text) {
+		return false
+	}
+	cards.nextIdleSweep = time.Now().Add(intakeIdleSweepInterval)
+	return true
+}
+
 func (s *Service) finishIntakeCleanup(ctx context.Context, id string, cards *intakeCardCleanup) bool {
 	final := cards.final
 	keepThrough := ""
@@ -733,6 +772,9 @@ func (s *Service) finishIntakeCleanup(ctx context.Context, id string, cards *int
 	}
 	cards.final = nil
 	cards.sweptAll = keepThrough == ""
+	if cards.sweptAll {
+		cards.nextIdleSweep = time.Now().Add(intakeIdleSweepInterval)
+	}
 	return true
 }
 

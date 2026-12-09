@@ -154,7 +154,7 @@ func TestRunDrainDoesNotRepeatIdleIntakeCardCleanup(t *testing.T) {
 				if isEmpty {
 					fs.assertCalls(t, 0, "")
 				} else {
-					fs.assertCalls(t, 5, through)
+					fs.assertCalls(t, 5, through, "")
 				}
 				if got := ag.callCount(); got != 0 {
 					t.Fatalf("model calls = %d, want 0", got)
@@ -162,6 +162,23 @@ func TestRunDrainDoesNotRepeatIdleIntakeCardCleanup(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRunDrainSweepsDebouncingBatchOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, fs, ag, in := newClosureFixture(t)
+		const through = "om_debounce"
+		addCleanupTurn(t, fs, in, through, false)
+		svc.opts.Debounce = 2 * time.Minute
+		fs.analysisKey = intakeAnalysisRoundKey(in.ID, through, 1)
+		defer startCleanupDrain(t, svc)()
+		time.Sleep(closurePoll / 2)
+		advanceCleanupTicks(5)
+		fs.assertCalls(t, 0, through, "")
+		if got := ag.callCount(); got != 0 {
+			t.Fatalf("model calls during debounce = %d, want 0", got)
+		}
+	})
 }
 
 func TestRunDrainIdleCleanupTracksBatchChangesUntilCancelled(t *testing.T) {
@@ -177,13 +194,13 @@ func TestRunDrainIdleCleanupTracksBatchChangesUntilCancelled(t *testing.T) {
 
 		addCleanupTurn(t, fs, in, through, false)
 		advanceCleanupTicks(3)
-		fs.assertCalls(t, 3, "", through)
+		fs.assertCalls(t, 3, "", through, "")
 
 		if err := fs.TransitionIntake(t.Context(), in.ID, StateCollecting, StateCancelled); err != nil {
 			t.Fatal(err)
 		}
 		advanceCleanupTicks(4)
-		fs.assertCalls(t, 3, "", through, "")
+		fs.assertCalls(t, 3, "", through, "", "")
 		if got := ag.callCount(); got != 0 {
 			t.Fatalf("model calls = %d, want 0", got)
 		}
@@ -245,9 +262,9 @@ func TestRunDrainEarlyStoreFailuresBackOffAndResume(t *testing.T) {
 				fs.assertCalls(t, firstReads, through)
 				advanceCleanupTicks(int(backoffStep/closurePoll) - 4)
 				if tc.close {
-					fs.assertCalls(t, 1, through, through)
+					fs.assertCalls(t, 1, through, through, "")
 				} else {
-					fs.assertCalls(t, 2, through)
+					fs.assertCalls(t, 2, through, "")
 				}
 				if got := ag.callCount(); got != 0 {
 					t.Fatalf("model calls = %d, want 0", got)
@@ -280,14 +297,42 @@ func TestRunDrainRetriesCleanupVerification(t *testing.T) {
 	})
 }
 
+func TestRunDrainRetriesFailedIdleSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureCleanupLogs(t)
+		svc, fs, _, in := newClosureFixture(t)
+		const through = "om_idle"
+		addCleanupTurn(t, fs, in, through, false)
+		stageRoundZero(t, svc, fs, in, through)
+		defer startCleanupDrain(t, svc)()
+		time.Sleep(closurePoll / 2)
+		advanceCleanupTicks(1)
+		fs.assertCalls(t, 1, through, "")
+
+		fs.mu.Lock()
+		fs.closeErr = cleanupTestError()
+		fs.mu.Unlock()
+		idleTicks := int(intakeIdleSweepInterval / closurePoll)
+		advanceCleanupTicks(idleTicks)
+		fs.assertCalls(t, idleTicks+1, through, "", "")
+		assertCleanupDiagnostic(t, logs, "intake:close")
+
+		advanceCleanupTicks(4)
+		fs.assertCalls(t, idleTicks+1, through, "", "")
+		advanceCleanupTicks(int(backoffStep/closurePoll) - 4)
+		fs.assertCalls(t, idleTicks+2, through, "", "", "")
+	})
+}
+
 type cleanupReadFailureStore struct {
 	Backend
-	phase string
-	calls atomic.Int32
+	phase    string
+	failures int32
+	calls    atomic.Int32
 }
 
 func (f *cleanupReadFailureStore) maybeFail(phase string) error {
-	if phase == f.phase && f.calls.Add(1) == 1 {
+	if phase == f.phase && f.calls.Add(1) <= f.failures {
 		return cleanupTestError()
 	}
 	return nil
@@ -327,7 +372,7 @@ func TestRunDrainOrdinaryStoreReadsBackOff(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				logs := captureCleanupLogs(t)
 				svc, fs, ag, in := newClosureFixture(t)
-				backend := &cleanupReadFailureStore{Backend: fs, phase: phase}
+				backend := &cleanupReadFailureStore{Backend: fs, phase: phase, failures: 1}
 				svc.be = backend
 				const through = "om_pending"
 				addCleanupTurn(t, fs, in, through, false)
@@ -341,6 +386,9 @@ func TestRunDrainOrdinaryStoreReadsBackOff(t *testing.T) {
 				if got := ag.callCount(); got != 0 {
 					t.Fatalf("model calls during backoff = %d, want 0", got)
 				}
+				if phase == "intake:attachments" {
+					fs.assertCalls(t, 0, through)
+				}
 				assertCleanupDiagnostic(t, logs, phase)
 				advanceCleanupTicks(int(backoffStep/closurePoll) - 4)
 				if got := backend.calls.Load(); got != 2 {
@@ -349,8 +397,132 @@ func TestRunDrainOrdinaryStoreReadsBackOff(t *testing.T) {
 				if got := ag.callCount(); got != 1 {
 					t.Fatalf("model calls after backoff = %d, want 1", got)
 				}
-				fs.assertCalls(t, 0, through, "")
+				if phase == "intake:attachments" {
+					fs.assertCalls(t, 0, through, "", "")
+				} else {
+					fs.assertCalls(t, 0, through, "")
+				}
 			})
 		})
 	}
+}
+
+func TestRunDrainSettlesCardWhileAttachmentReadsStillFail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, fs, ag, in := newClosureFixture(t)
+		svc.be = &cleanupReadFailureStore{Backend: fs, phase: "intake:attachments", failures: 2}
+		const through = "om_attachments"
+		addCleanupTurn(t, fs, in, through, false)
+		defer startCleanupDrain(t, svc)()
+		time.Sleep(closurePoll / 2)
+		advanceCleanupTicks(5)
+		fs.assertCalls(t, 0, through)
+
+		advanceCleanupTicks(int(backoffStep/closurePoll) - 4)
+		fs.assertCalls(t, 0, through, "")
+		if got := ag.callCount(); got != 0 {
+			t.Fatalf("model calls during the attachment read outage = %d, want 0", got)
+		}
+	})
+}
+
+type sqliteCleanupCounter struct {
+	Backend
+	calls atomic.Int32
+}
+
+func (f *sqliteCleanupCounter) CloseIntakeCards(ctx context.Context, id, keep, text string) error {
+	f.calls.Add(1)
+	return f.Backend.CloseIntakeCards(ctx, id, keep, text)
+}
+
+func newPendingAnalysisClosure(t *testing.T) (*promotionEnv, *sqliteCleanupCounter, string, string) {
+	t.Helper()
+	const through = "om_latest"
+	const receipt = "om_card"
+	e := newPromotionEnv(t)
+	e.addUserMessage(through, "你好")
+	e.svc.opts.pollInterval = closurePoll
+	count := &sqliteCleanupCounter{Backend: e.db}
+	e.svc.be = count
+	ctx := t.Context()
+	anchor := intakeCardKey(e.intake.ID, through)
+	if err := e.svc.enqueueIntakeCard(ctx, &e.intake, anchor, "", store.IntakeCard{Anchor: anchor, Phase: "intake"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.CompleteOutbox(ctx, anchor, receipt); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := intakeAnalysisRoundKey(e.intake.ID, through, 1)
+	if err := e.svc.enqueueIntakeCard(ctx, &e.intake, finalKey, "分析未完成", store.IntakeCard{Anchor: anchor, Finished: true}); err != nil {
+		t.Fatal(err)
+	}
+	return e, count, anchor, finalKey
+}
+
+// TestRunDrainClosesLatestAfterLocalOnlyFinal is a real-SQLite regression:
+// once the ordinary analysis final is proven local-only (sent with an empty
+// receipt), the latest progress anchor must still reach its bounded
+// recovery-close sweep, without per-tick re-closure and without a model run.
+func TestRunDrainClosesLatestAfterLocalOnlyFinal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, count, anchor, key := newPendingAnalysisClosure(t)
+		ctx := t.Context()
+		recoveryKey := anchor + "/recovery-close"
+		defer startCleanupDrain(t, e.svc)()
+		time.Sleep(closurePoll / 2)
+		advanceCleanupTicks(5)
+		if _, err := e.db.OutboxItem(ctx, recoveryKey); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("recovery-close staged while analysis final pending: err=%v, want ErrNotFound", err)
+		}
+		pending := count.calls.Load()
+		if pending != 2 {
+			t.Fatalf("CloseIntakeCards calls while final pending = %d, want 2", pending)
+		}
+		if err := e.db.CompleteOutbox(ctx, key, ""); err != nil {
+			t.Fatal(err)
+		}
+		advanceCleanupTicks(4)
+		if got := count.calls.Load(); got != pending {
+			t.Fatalf("CloseIntakeCards calls after local-only final = %d, want unchanged %d", got, pending)
+		}
+		advanceCleanupTicks(int(intakeIdleSweepInterval / closurePoll))
+		if _, err := e.db.OutboxItem(ctx, recoveryKey); err != nil {
+			t.Fatalf("recovery-close missing after bounded interval: %v", err)
+		}
+		if got := count.calls.Load(); got != pending+1 {
+			t.Fatalf("CloseIntakeCards calls after bounded interval = %d, want exactly %d", got, pending+1)
+		}
+		if got := e.ag.callCount(); got != 0 {
+			t.Fatalf("model calls = %d, want 0", got)
+		}
+	})
+}
+
+func TestRunDrainReopensLatestAfterConfirmedFinal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, count, anchor, key := newPendingAnalysisClosure(t)
+		e.ag.results = []Result{{Intent: IntentHold}}
+		ctx := t.Context()
+		defer startCleanupDrain(t, e.svc)()
+		time.Sleep(closurePoll / 2)
+		advanceCleanupTicks(5)
+		if calls, runs := count.calls.Load(), e.ag.callCount(); calls != 2 || runs != 0 {
+			t.Fatalf("while final pending, closure calls = %d and model runs = %d, want 2 and 0", calls, runs)
+		}
+		card, err := e.db.OutboxItem(ctx, anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.CompleteOutbox(ctx, key, card.MessageID); err != nil {
+			t.Fatal(err)
+		}
+		advanceCleanupTicks(1)
+		if got := e.ag.callCount(); got != 1 {
+			t.Fatalf("model runs on the first tick after confirming the receipt = %d, want 1", got)
+		}
+		if _, err := e.db.OutboxItem(ctx, anchor+"/recovery-close"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("recovery-close after confirmed receipt = %v, want ErrNotFound", err)
+		}
+	})
 }
