@@ -490,6 +490,24 @@ async function repoFilter(ui) {
   fill('tasks-state-filter', 'running')
   await waitFor('search + project + state combined', () => boardSignature(ui) === 'task-item-build')
   check(!q('tasks-filtered-empty'), 'The combined result must render')
+  // With search and state pinned, the project alone flips the result: the
+  // live build belongs to the second project, so the primary repo renders
+  // the shared empty notice, and switching back recovers the row without
+  // dropping any other filter.
+  fill('tasks-repo-filter', repo)
+  await waitFor(
+    'repo alone empties the combined result',
+    () => visible(q('tasks-filtered-empty')) && boardSignature(ui) === '',
+  )
+  checkProjectFilter(ui)
+  check(select.value === repo, 'The emptied combined result lost the flipped project')
+  fill('tasks-repo-filter', SITE_REPO)
+  await waitFor(
+    'repo change recovers the combined row',
+    () => !q('tasks-filtered-empty') && boardSignature(ui) === 'task-item-build',
+  )
+  checkProjectFilter(ui)
+  check(select.value === SITE_REPO, 'The recovered combined result lost the second project')
   fill('tasks-state-filter', 'queued')
   await waitFor('combined filters render the shared empty notice', () => visible(q('tasks-filtered-empty')))
   check(boardSignature(ui) === '', 'The empty notice must replace every board card')
@@ -523,6 +541,10 @@ async function repoQueryFailure(ui) {
     message.includes('503') && message.includes('***') && !message.includes(REDACTION_PROBE),
     'Unsafe failed-list cause: ' + message,
   )
+  // The shared cause contract: bounded and single-line, so the fixture's
+  // embedded newline and secret must both be gone from the rendered copy.
+  check(!/[\r\n\u0085\u2028\u2029]/.test(message), 'Multi-line failed-list cause: ' + JSON.stringify(message))
+  check(message.length <= 280, 'Unbounded failed-list cause: ' + message.length + ' chars')
   await click('tasks-error-retry')
   await waitFor(
     'recovered board after the explicit retry',
