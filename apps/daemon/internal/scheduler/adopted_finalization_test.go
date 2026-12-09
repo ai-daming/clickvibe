@@ -1,0 +1,171 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func claimFinalizationFixture(t *testing.T) (*store.Store, store.Task) {
+	t.Helper()
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	const repo = "fixture/reconcile"
+	now := time.Now()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{{
+		Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %t (%v)", ok, err)
+	}
+	return db, task
+}
+
+func steerFinalizationFixture(ctx context.Context, db *store.Store, id string) error {
+	return db.Change(ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(ctx, tx, id, "steer", hitl.ChannelControlAPI, []byte(`{"text":"Keep this direction"}`))
+		return err
+	})
+}
+
+func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
+	for _, name := range []string{"park", "successor", "phase", "pending effect", "operation", "effect round trip", "conflict", "failed pause for prior claim"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, adopted := claimFinalizationFixture(t)
+			if err := steerFinalizationFixture(ctx, db, adopted.ID); err != nil {
+				t.Fatal(err)
+			}
+			update := func(fn func(*store.Task)) {
+				t.Helper()
+				if _, err := db.UpdateTask(ctx, adopted.ID, store.Running, func(task *store.Task) error {
+					fn(task)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exit := error(context.DeadlineExceeded)
+			switch name {
+			case "park", "successor", "failed pause for prior claim":
+				update(func(task *store.Task) { task.State, task.ResumeState = store.Queued, store.Running })
+				if name != "park" {
+					successor, ok, err := db.Claim(ctx, 1, []string{adopted.Repo})
+					if err != nil || !ok || successor.ID != adopted.ID || successor.Revision <= adopted.Revision {
+						t.Fatalf("successor claim: %+v, %t (%v)", successor, ok, err)
+					}
+					if err := steerFinalizationFixture(ctx, db, adopted.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if name == "failed pause for prior claim" {
+					exit = store.PausePersistenceError{Revision: adopted.Revision, Diagnostic: "running stage: local persistence failed"}
+				}
+			case "phase":
+				update(func(task *store.Task) { task.State = store.Reviewing })
+			case "pending effect":
+				update(func(task *store.Task) { task.PendingEffect = "push:new-head" })
+			case "operation":
+				update(func(task *store.Task) { task.ReconcileAction = "resume" })
+			case "effect round trip":
+				update(func(task *store.Task) { task.PendingEffect = "push:new-head" })
+				update(func(task *store.Task) { task.PendingEffect = "" })
+			case "conflict":
+				exit = errors.Join(context.DeadlineExceeded, store.ErrConflict)
+			}
+
+			before, err := db.Task(ctx, adopted.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finishTask(ctx, db, adopted, exit, false)
+			after, err := db.Task(ctx, adopted.ID)
+			if err != nil || !reflect.DeepEqual(after, before) {
+				t.Fatalf("stale exit changed the current task: before=%+v after=%+v (%v)", before, after, err)
+			}
+			if att, err := db.OpenAttention(ctx, adopted.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("stale exit created an Attention: %+v (%v)", att, err)
+			}
+			wantSlots := 1
+			if name == "park" {
+				wantSlots = 0
+			}
+			if slots, err := db.ActiveCount(ctx); err != nil || slots != wantSlots {
+				t.Fatalf("current slot count = %d (%v), want %d", slots, err, wantSlots)
+			}
+		})
+	}
+}
+
+type blockedFinalizationCause struct {
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (e *blockedFinalizationCause) Error() string {
+	e.once.Do(func() {
+		close(e.entered)
+		<-e.release
+	})
+	return "Lead execution: context deadline exceeded"
+}
+
+func (*blockedFinalizationCause) Unwrap() error { return context.DeadlineExceeded }
+
+func TestAdoptedFinalizationSerializesPauseWithSteering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, adopted := claimFinalizationFixture(t)
+	if err := steerFinalizationFixture(ctx, db, adopted.ID); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	cause := &blockedFinalizationCause{entered: make(chan struct{}), release: release}
+	finalized := make(chan struct{})
+	go func() {
+		defer close(finalized)
+		finishTask(ctx, db, adopted, cause, false)
+	}()
+	// Wait for prompt rendering, after the ownership check and before saving
+	// the pause. A competing steer must wait for this SQLite transaction.
+	select {
+	case <-cause.entered:
+	case <-ctx.Done():
+		close(release)
+		<-finalized
+		t.Fatal("finalizer never reached the checked pause")
+	}
+	competingCtx, stopCompeting := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := steerFinalizationFixture(competingCtx, db, adopted.ID)
+	stopCompeting()
+	close(release)
+	<-finalized
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("competing steer entered the finalization transaction window: %v", err)
+	}
+	if err := steerFinalizationFixture(ctx, db, adopted.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("steer after pause should see the paused task: %v", err)
+	}
+	current, err := db.Task(ctx, adopted.ID)
+	if err != nil || current.State != store.Reconcile || !reflect.DeepEqual(current.Steering, []string{"Keep this direction"}) {
+		t.Fatalf("pause must preserve the committed steering: %+v (%v)", current, err)
+	}
+}

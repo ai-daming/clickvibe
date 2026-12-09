@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -171,6 +172,25 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	}
 }
 
+// sameExecutionForPause accepts a newer running snapshot only when steering
+// accounts for every intervening task save. HITL appends at most one entry
+// per save. Leaving Running, claiming a queued task, or changing a pending
+// operation spends a revision without an append, even if the final phase
+// and effect match again. Dispatch serializes its own claims and finalizers.
+func sameExecutionForPause(expected, current store.Task, allowSteering bool) bool {
+	if current.State != expected.State || current.ResumeState != expected.ResumeState ||
+		current.PendingEffect != expected.PendingEffect || current.ReconcileAction != expected.ReconcileAction {
+		return false
+	}
+	if current.Revision == expected.Revision {
+		return true
+	}
+	added := len(current.Steering) - len(expected.Steering)
+	return allowSteering && current.State == store.Running && added > 0 &&
+		current.Revision-expected.Revision == int64(added) &&
+		slices.Equal(expected.Steering, current.Steering[:len(expected.Steering)])
+}
+
 func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool) {
 	if errors.Is(err, store.ErrDeferredReviewerCleanup) {
 		// A committed detached Reviewer CI handoff deferred its verified
@@ -206,48 +226,44 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		}
 		return github.SummarizeDiagnostic(err.Error())
 	}
-	persistenceFailed := func(operation string, cause error) {
-		if errors.Is(cause, store.ErrConflict) || errors.Is(cause, store.ErrNotFound) || ctx.Err() != nil {
-			return
+	operation, revision := "read task for finalization", task.Revision
+	var prompt string
+	finalizeErr := db.Change(ctx, func(tx *store.Tx) error {
+		current, readErr := tx.Task(task.ID)
+		if readErr != nil {
+			return readErr
 		}
-		db.HoldFailedFinalization(task.ID, task.Revision)
-		log.Printf("task %s %s stage: %s. %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.",
-			task.ID, task.State, diagnosticText(), operation, store.FinalizationDiagnostic(cause))
-	}
-	current, readErr := db.Task(ctx, task.ID)
-	if readErr != nil {
-		persistenceFailed("read task for finalization", readErr)
-		return
-	}
-	if current.Revision != task.Revision {
-		return
-	}
-	switch current.State {
-	case store.Running, store.Reviewing, store.Merging:
+		if !store.IsActive(current.State) || !sameExecutionForPause(task, current, err != nil && !reclaimed) {
+			return nil
+		}
+		revision = current.Revision
 		if reclaimed && err == nil && current.PendingEffect == "" {
-			_, queueErr := db.UpdateTask(ctx, task.ID, current.State, func(t *store.Task) error {
-				if t.Revision != current.Revision {
-					return store.ErrConflict
-				}
-				t.State, t.ResumeState = store.Queued, current.State
-				return nil
-			})
-			if queueErr != nil {
-				persistenceFailed("persist re-queue after claim", queueErr)
-			}
-			return
+			operation = "persist re-queue after claim"
+			current.State, current.ResumeState = store.Queued, current.State
+			return tx.SaveTask(&current)
 		}
-		channel := hitl.ControlAPI{Store: db}
+		operation = "persist reconcile pause"
+		prompt = fmt.Sprintf("Execution paused during the %s stage: %s", current.State, diagnosticText())
+		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}
+		var produce func(*store.Tx, store.Task) (string, error)
 		// Only typed CLI and context diagnostics have fresh outbound evidence.
 		var diagnostic github.Diagnostic
 		if errors.As(err, &diagnostic) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			channel.ProduceReconcileEvidence = hitl.ReconcileCauseEvidence(err)
+			bind := hitl.ReconcileCauseEvidence(err)
+			produce = func(tx *store.Tx, current store.Task) (string, error) { return bind(ctx, tx, current, attention) }
 		}
-		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: fmt.Sprintf("Execution paused during the %s stage: %s", current.State, diagnosticText())}
-		if noteErr := channel.Notify(ctx, attention, current); noteErr != nil {
-			persistenceFailed("persist reconcile pause", noteErr)
+		return tx.SetAttention(current, store.Reconcile, attention.Kind, prompt, produce)
+	})
+	if finalizeErr != nil {
+		if errors.Is(finalizeErr, store.ErrConflict) || errors.Is(finalizeErr, store.ErrNotFound) || ctx.Err() != nil {
 			return
 		}
-		log.Printf("task %s: %s", task.ID, attention.Prompt)
+		db.HoldFailedFinalization(task.ID, revision)
+		log.Printf("task %s %s stage: %s. %s: %s. Restore local storage and restart the daemon to reconcile the recorded state.",
+			task.ID, task.State, diagnosticText(), operation, store.FinalizationDiagnostic(finalizeErr))
+		return
+	}
+	if prompt != "" {
+		log.Printf("task %s: %s", task.ID, prompt)
 	}
 }

@@ -474,30 +474,40 @@ func (s *Store) setAttention(ctx context.Context, id, expectedState, newState, k
 			task.PendingEffect != expected.PendingEffect || task.ReconcileAction != expected.ReconcileAction) {
 			return ErrConflict
 		}
-		if newState == Reconcile {
-			task.ReconcileReason = prompt
-			task.ResumeState = task.State
-		}
-		task.State = newState
-		if err := tx.SaveTask(&task); err != nil {
-			return err
-		}
-		if produce == nil {
-			return tx.NewAttention(task, kind, prompt)
-		}
-		if newState != Reconcile || kind != AttentionReconcile {
-			return errors.New("attention evidence producer requires a reconcile pause")
-		}
-		payload, err := produce(tx, task)
-		if err != nil {
-			return err
-		}
-		refs := map[string]string{}
-		if payload != "" {
-			refs[AttentionCauseRef] = payload
-		}
-		return tx.NewReconcileAttention(task, prompt, refs)
+		return tx.SetAttention(task, newState, kind, prompt, produce)
 	})
+}
+
+// SetAttention mutates the caller's fresh in-transaction task snapshot to
+// newState, saves it, and creates the attention in the same transaction. A
+// reconcile transition parks the prior state as ResumeState, and a non-nil
+// produce binds the reserved cause-ref evidence (or "" for the legacy
+// metadata-only pause); any producer error aborts the whole transition.
+func (tx *Tx) SetAttention(task Task, newState, kind, prompt string,
+	produce func(tx *Tx, task Task) (string, error)) error {
+	if newState == Reconcile {
+		task.ReconcileReason = prompt
+		task.ResumeState = task.State
+	}
+	task.State = newState
+	if err := tx.SaveTask(&task); err != nil {
+		return err
+	}
+	if produce == nil {
+		return tx.NewAttention(task, kind, prompt)
+	}
+	if newState != Reconcile || kind != AttentionReconcile {
+		return errors.New("attention evidence producer requires a reconcile pause")
+	}
+	payload, err := produce(tx, task)
+	if err != nil {
+		return err
+	}
+	refs := map[string]string{}
+	if payload != "" {
+		refs[AttentionCauseRef] = payload
+	}
+	return tx.NewReconcileAttention(task, prompt, refs)
 }
 
 type Override struct {

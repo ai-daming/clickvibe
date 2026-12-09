@@ -16,8 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/scheduler"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"modernc.org/libc"
@@ -839,5 +842,165 @@ func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
 	}
 	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
 		t.Fatalf("paused Lead kept a resumable checkpoint: %v", err)
+	}
+}
+
+func TestAdoptedLeadTimeoutAfterSteeringReleasesSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	const branch = "cv/issue-7"
+	task := newResumeTask(t, db, repo.Repo, branch, 7)
+	if _, err := db.BindBaseBranch(ctx, task.ID, "main"); err != nil {
+		t.Fatal(err)
+	}
+	lead := newMockDetached()
+	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.LeadSessionID = lead.SessionID()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := db.CommitDiscovery(ctx, repo.Repo, now, []store.Task{{
+		Repo: repo.Repo, IssueKey: repo.Repo + "#8", IssueNumber: 8, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wsDir, head := initGitWorkspace(t, root, branch)
+	ws := Workspace{Dir: wsDir, Branch: branch, BaseSHA: head}
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, head, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	actor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	actor.SessionID = lead.SessionID()
+	actor.PID, actor.ProcessStartTime = lead.ProcessInfo()
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, actor, active, "already sent")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine := &Engine{
+		Store: db, LogRoot: logs, Worktrees: &fakeWorktrees{t: t},
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{Attach: func(_ context.Context, _ SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+			if meta.ActorID != actor.ID || anchor != turnAnchor(&turn) {
+				return nil, errors.New("unexpected Lead turn adoption")
+			}
+			return lead, nil
+		}},
+	}
+	ready, result, adoptedDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+	resumeDone := make(chan struct{})
+	go func() {
+		defer close(resumeDone)
+		err := engine.ResumeActors(ctx, task, []shim.Meta{{TaskID: task.ID, ActorID: actor.ID, Role: "lead", ShimPID: 4242}},
+			func(err error) { ready <- err })
+		result <- err
+		adoptedDone <- err
+	}()
+	defer func() { cancel(); <-resumeDone }()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gate the next claim so we can observe the released slot first.
+	admit := make(chan struct{})
+	next := make(chan store.Task, 1)
+	dispatchDone := make(chan struct{})
+	go func() {
+		defer close(dispatchDone)
+		scheduler.DispatchOwnedWithClaim(ctx, ctx, db, func(ctx context.Context, exclude store.ClaimExclusion) (store.Task, bool, error) {
+			select {
+			case <-admit:
+				return db.ClaimExcluding(ctx, 1, []string{repo.Repo}, exclude)
+			default:
+				return store.Task{}, false, nil
+			}
+		}, func(ctx context.Context, task store.Task) error {
+			next <- task
+			<-ctx.Done()
+			return ctx.Err()
+		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+	}()
+	defer func() { cancel(); <-dispatchDone }()
+	changed, unwatch := db.WatchTask(task.ID)
+	defer unwatch()
+	const steering = "Preserve my new direction"
+	var steered store.Task
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		steered, err = hitl.Apply(ctx, tx, task.ID, "steer", hitl.ChannelControlAPI, []byte(`{"text":"`+steering+`"}`))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if steered.Revision != task.Revision+1 || steered.State != store.Running {
+		t.Fatalf("steering changed the wrong task snapshot: %+v", steered)
+	}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Err: fmt.Errorf("Lead execution: %w\nBearer fixtureSecret", context.DeadlineExceeded)}
+	if err := nextValue(t, ctx, result); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, store.ErrConflict) {
+		t.Fatalf("adopted Lead exit = %v", err)
+	}
+	var paused store.Task
+	for {
+		paused, err = db.Task(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paused.State == store.Reconcile {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			count, err := db.ActiveCount(context.WithoutCancel(ctx))
+			t.Fatalf("adopted revision=%d steered revision=%d persisted state=%s active_slots=%d (%v)",
+				task.Revision, steered.Revision, paused.State, count, err)
+		}
+	}
+	if paused.ResumeState != store.Running || !reflect.DeepEqual(paused.Steering, []string{steering}) {
+		t.Fatalf("pause lost the running phase or steering: %+v", paused)
+	}
+	att, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || att.Kind != store.AttentionReconcile || att.Revision != paused.Revision ||
+		!strings.Contains(att.Prompt, "running stage: Lead execution: context deadline exceeded") ||
+		strings.Contains(att.Prompt, "fixtureSecret") || strings.ContainsAny(att.Prompt, "\r\n") {
+		t.Fatalf("incorrect or unsafe reconcile Attention: %+v (%v)", att, err)
+	}
+	phase, cause, bound := audit.PauseEvidence(att)
+	if !bound || phase != store.Running || !strings.Contains(cause.String(), "deadline exceeded") || strings.Contains(cause.String(), "fixtureSecret") {
+		t.Fatalf("incorrect outbound pause evidence: %s, %q, %t", phase, cause.String(), bound)
+	}
+	if count, err := db.ActiveCount(ctx); err != nil || count != 0 {
+		t.Fatalf("paused execution still consumes capacity: %d (%v)", count, err)
+	}
+	close(admit)
+	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 8 {
+		t.Fatalf("expected next task to acquire the slot, got %+v", claimed)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		body := fmt.Sprintf(`{"text":"/resume","attention_id":%d,"revision":%d}`, att.ID, att.Revision)
+		_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, []byte(body))
+		return err
+	}); err != nil {
+		t.Fatalf("valid recovery action rejected: %v", err)
 	}
 }

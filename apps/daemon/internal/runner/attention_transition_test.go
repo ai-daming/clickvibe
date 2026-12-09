@@ -13,6 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/scheduler"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -180,5 +181,88 @@ func TestStartupFetchTimeoutWithPendingHumanReply(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEnginePausePersistenceErrorReleasesSchedulerSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/reconcile"
+	now := time.Now()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now},
+		{Repo: repo, IssueKey: repo + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now.Add(time.Second)},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER fail_engine_pause BEFORE INSERT ON attentions
+			WHEN NEW.kind='reconcile_required'
+			BEGIN SELECT RAISE(ABORT, 'fixture-private-row'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine := &Engine{Store: db, ResolveRepo: func(context.Context, string) (config.Repo, error) {
+		return config.Repo{}, fmt.Errorf("resolve repository: %w\nBearer fixtureSecret", context.DeadlineExceeded)
+	}}
+	type executionResult struct {
+		steered store.Task
+		err     error
+	}
+	result, next := make(chan executionResult, 1), make(chan store.Task, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scheduler.Dispatch(ctx, db, 1, func(context.Context) ([]string, error) { return []string{repo}, nil },
+			func(ctx context.Context, claimed store.Task) error {
+				if claimed.IssueNumber == 2 {
+					next <- claimed
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				var steered store.Task
+				err := db.Change(ctx, func(tx *store.Tx) error {
+					var err error
+					steered, err = hitl.Apply(ctx, tx, claimed.ID, "steer", hitl.ChannelControlAPI, []byte(`{"text":"Keep the new direction"}`))
+					return err
+				})
+				if err == nil {
+					err = engine.Run(ctx, claimed)
+				}
+				result <- executionResult{steered, err}
+				return err
+			})
+	}()
+	defer func() { cancel(); <-done }()
+	first := nextValue(t, ctx, result)
+	var persistence store.PausePersistenceError
+	if !errors.As(first.err, &persistence) || persistence.Revision != first.steered.Revision ||
+		!strings.Contains(persistence.Diagnostic, "开发执行阶段") || !strings.Contains(persistence.Diagnostic, "context deadline exceeded") ||
+		!strings.Contains(persistence.Diagnostic, "SQLite error (code 1811)") || strings.ContainsAny(persistence.Diagnostic, "\r\n") ||
+		strings.Contains(persistence.Diagnostic, "fixtureSecret") || strings.Contains(persistence.Diagnostic, "fixture-private-row") {
+		t.Fatalf("expected safe pause-persistence error for steered revision %d, got %v", first.steered.Revision, first.err)
+	}
+	if claimed := nextValue(t, ctx, next); claimed.IssueNumber != 2 {
+		t.Fatalf("failed Engine pause stranded the slot: next=%+v", claimed)
+	}
+	current, err := db.Task(ctx, first.steered.ID)
+	if err != nil || current.State != store.Running || current.Revision != first.steered.Revision ||
+		len(current.Steering) != 1 || current.Steering[0] != "Keep the new direction" {
+		t.Fatalf("failed Engine pause modified the durable task: %+v (%v)", current, err)
+	}
+	if _, err := db.OpenAttention(ctx, current.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed Engine pause left an Attention: %v", err)
+	}
+	if count, err := db.ActiveCount(ctx); err != nil || count != 1 {
+		t.Fatalf("only the successor should consume capacity: %d (%v)", count, err)
 	}
 }
