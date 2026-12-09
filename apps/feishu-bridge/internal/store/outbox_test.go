@@ -2346,3 +2346,105 @@ func TestExecutionCreateFallbackFoldsNewestLifecycleRow(t *testing.T) {
 		t.Fatalf("converted refused row = %+v %v", row, err)
 	}
 }
+
+// TestRefreshExecutionFallbackText pins the first-dispatch fold guards
+// (issue #417 review): the staged text is only re-rendered while the row is
+// pending and never attempted, only on a refusal-fallback payload shape,
+// and only when the named newest lifecycle row still matches — a dispatch
+// that already began keeps the text immutable, and a lost race aborts so
+// the staged text sends unchanged.
+func TestRefreshExecutionFallbackText(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	replyKey := executionTestAnchor + "/resume/2"
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: replyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); err != nil {
+		t.Fatal(err)
+	}
+	fallbackKey := ExecutionFallbackKeyPrefix + replyKey
+
+	// A lifecycle update enqueued after staging is folded at the refresh
+	// when the caller names it as the newest row.
+	runningKey := replyKey + "/update/state/running/3"
+	runningPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: runningKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: runningPayload}); err != nil {
+		t.Fatal(err)
+	}
+	// A stale newest-row key aborts so the caller re-renders.
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale refresh accepted: %v", err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, runningKey,
+		"已收到你的答复，任务继续执行中。"); err != nil {
+		t.Fatalf("refresh refused: %v", err)
+	}
+	row, err := db.OutboxItem(ctx, fallbackKey)
+	if err != nil || row.Status != OutboxPending {
+		t.Fatalf("refreshed fallback row = %+v %v", row, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(row.Payload, &p); err != nil || p.Text != "已收到你的答复，任务继续执行中。" ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || p.ExecutionTaskID != "t1" {
+		t.Fatalf("refreshed payload = %+v (%v)", p, err)
+	}
+
+	// Once the first attempt began, the text is immutable.
+	if _, err := db.BeginOutbox(ctx, fallbackKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, runningKey,
+		"已收到你的答复，任务继续执行中。（已改）"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("refresh after first attempt accepted: %v", err)
+	}
+	row, err = db.OutboxItem(ctx, fallbackKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(row.Payload, &p); err != nil || p.Text != "已收到你的答复，任务继续执行中。" {
+		t.Fatalf("attempted fallback text mutated: %+v", p)
+	}
+
+	// Ordinary text rows (no archived snapshot) stay out of scope.
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: "hint:plain", Bot: "bot", ChatID: "oc_chat",
+		Payload: []byte(`{"text":"plain"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, "hint:plain", "", "x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain text row refreshed: %v", err)
+	}
+}
+
+// TestExecutionFallbackFoldPlanIsIndexBound pins the fold-selection query
+// plan (issue #417 review): the newest-lifecycle lookup walks the bounded
+// anchor update key span with no table scan.
+func TestExecutionFallbackFoldPlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1/resume/2"
+	query := "SELECT " + outboxColumns + " FROM outbox" +
+		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC"
+	plan, err := explain(t, db, query, anchor+"/update/", anchor+"/update0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+		t.Fatalf("fold selection plan is not index-bound: %s", joined)
+	}
+	t.Logf("fold selection plan: %s", joined)
+}

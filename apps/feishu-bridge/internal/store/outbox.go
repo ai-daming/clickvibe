@@ -2020,6 +2020,74 @@ func (s *Store) NewestExecutionAnchorUpdate(ctx context.Context, anchor, taskID 
 	return found, nil
 }
 
+// RefreshExecutionFallbackText re-renders one staged refusal fallback's
+// text at its FIRST dispatch boundary (issue #417 review): the initial
+// send picks up the newest eligible lifecycle state queued for the same
+// anchor/task since the conversion, so a lifecycle update that arrived
+// only after staging still reaches the topic instead of leaving a stale
+// "requeued" claim. The re-render is durable BEFORE the send and strictly
+// bounded to rows that were never attempted (pending with a zero
+// first_attempt_at): once a dispatch has begun the text is immutable — the
+// payload and its Feishu UUID never change, retries keep the exact same
+// send, and uncertain outcomes are never replayed into a rewrite. The
+// newest-row consistency check matches the conversion: latestUpdateKey
+// must still be the newest applicable update row, otherwise the refresh
+// aborts and the staged text sends unchanged. shape guards (no live card,
+// archived snapshot present) keep ordinary text rows out of scope.
+func (s *Store) RefreshExecutionFallbackText(ctx context.Context, key, latestUpdateKey, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution fallback refresh %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		if !item.FirstAttemptAt.IsZero() {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: dispatch already began; the text is immutable", ErrConflict, key)
+		}
+		var p OutboundPayload
+		if len(item.Payload) > 0 {
+			if err := json.Unmarshal(item.Payload, &p); err != nil {
+				return fmt.Errorf("%w: execution fallback refresh %s refused: undecodable payload", ErrConflict, key)
+			}
+		}
+		if p.IntakeCard != nil || p.ArchivedExecutionCard == nil {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: not a refusal fallback row", ErrConflict, key)
+		}
+		anchor := p.ArchivedExecutionCard.Anchor
+		if !strings.HasPrefix(anchor, executionCardAnchorPrefix) {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: archived snapshot has no execution anchor", ErrConflict, key)
+		}
+		latest, err := newestExecutionAnchorUpdateTx(tx, anchor, p.ExecutionTaskID, 0)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if latest.Key != latestUpdateKey {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: newest lifecycle row %q does not match the rendered %q",
+				ErrConflict, key, latest.Key, latestUpdateKey)
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: %v", ErrConflict, key, err)
+		}
+		result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+			encoded, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution fallback refresh %s changed concurrently", ErrConflict, key)
+		}
+		return nil
+	})
+}
+
 // newestExecutionAnchorUpdateTx is the in-transaction selection the
 // fallback conversion verifies against: newest-by-id card update of the
 // anchor's own update span passing the anchor and task scope checks.
@@ -2047,7 +2115,12 @@ func newestExecutionAnchorUpdateTx(tx *Tx, anchor, taskID string, afterID int64)
 		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
 			continue
 		}
-		return candidate, rows.Err()
+		return candidate, nil
+	}
+	// Iteration errors must outrank the not-found sentinel: an exhausted
+	// scan with a driver error is never "no applicable row".
+	if err := rows.Err(); err != nil {
+		return Outbox{}, err
 	}
 	return Outbox{}, ErrNotFound
 }

@@ -126,6 +126,17 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 	}
 
+	// A refusal fallback's INITIAL text send picks up the newest eligible
+	// lifecycle state queued since staging (issue #417 review): the re-render
+	// is durable before the send and strictly bounded to rows never
+	// attempted — once dispatch has begun the text is immutable, retries
+	// keep the same payload and UUID, and uncertain sends are never
+	// replayed into a rewrite. A best-effort refresh failure or a lost race
+	// sends the staged text unchanged; that boundary is documented.
+	if p.IntakeCard == nil && p.ArchivedExecutionCard != nil &&
+		strings.HasPrefix(item.Key, store.ExecutionFallbackKeyPrefix) && item.FirstAttemptAt.IsZero() {
+		a.refreshExecutionFallbackBeforeFirstDispatch(ctx, item.Key, &p)
+	}
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
 	if err != nil {
 		if card := p.IntakeCard; card != nil && strings.HasPrefix(card.Anchor, "notice:intake:") &&
@@ -761,21 +772,21 @@ func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phra
 }
 
 // executionCreateFallbackText renders the durable plain-text status a
-// refused execution-card create must keep visible: the accepted reply's
-// acknowledgement (the ordinary success text this card owns was
-// suppressed at inbound time) plus the latest applicable lifecycle status,
-// each followed by the card's sanitized sections through the same renderer
-// the covered-card fallbacks use. The claim distinguishes queued, active
-// and final: with newer rows queued for the same anchor/task (a pending
-// update alone is no delivery proof, but its daemon-observed state is the
-// only chance to make it visible once the anchor is dead), the newest
-// snapshot's phase decides — active or final status instead of a stale
-// "requeued" — and its snapshot (which inherits the reply step and the
-// accumulated history) is the render source. Without any newer row the
-// refused row claims its own queued status. The text stays inside the
-// ordinary outgoing budget so the derived send never clips.
+// refused execution-card create must keep visible: the newest applicable
+// lifecycle state of the refused chain plus, only on explicit reply
+// evidence, the accepted reply's acknowledgement — followed by the card's
+// sanitized sections through the same renderer the covered-card fallbacks
+// use. The SOURCE is selected first (the newest lifecycle snapshot queued
+// for the same anchor/task — a pending update alone is no delivery proof,
+// but its daemon-observed state is the only chance to make it visible once
+// the anchor is dead — else the refused row's own snapshot), and the
+// wording is then derived from the source phase on every path: final,
+// active or queued. The reply acknowledgement requires explicit evidence
+// (the refused row or the folded snapshot marked ReplyCard), so a final
+// without an accepted reply never claims one and no active or final state
+// ever presents a stale "requeued". The text stays inside the ordinary
+// outgoing budget so the derived send never clips.
 func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayload, latest *store.Outbox, hasLatest bool) string {
-	intro := "已收到你的答复，任务已重新排队，继续处理。"
 	source := card
 	text := p.Text
 	if hasLatest && latest != nil {
@@ -783,23 +794,118 @@ func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayloa
 		if err := json.Unmarshal(latest.Payload, &snapshot); err == nil && snapshot.IntakeCard != nil {
 			source = snapshot.IntakeCard
 			text = snapshot.Text
-			intro = "已收到你的答复。以下为当前任务进展。"
-			switch {
-			case source.Finished || source.WaitingForInput:
-				intro = "已收到你的答复。"
-			case executionFallbackActive(source.Phase):
-				intro = "已收到你的答复，任务继续执行中。"
-			}
+		}
+	}
+	// Explicit reply evidence: the refused row carried the accepted reply
+	// (its ordinary acknowledgement was suppressed), or the folded snapshot
+	// marks one. A final clearing the marker keeps only its own status.
+	replyEvidence := card.ReplyCard || source.ReplyCard
+	var intro string
+	switch {
+	case source.Finished || source.WaitingForInput:
+		if replyEvidence {
+			intro = "已收到你的答复。"
+		}
+	case executionFallbackActive(source.Phase):
+		if replyEvidence {
+			intro = "已收到你的答复，任务继续执行中。"
+		} else {
+			intro = "任务继续执行中。"
+		}
+	default:
+		if replyEvidence {
+			intro = "已收到你的答复，任务已重新排队，继续处理。"
+		} else {
+			intro = "以下为当前任务进展。"
 		}
 	}
 	final := text
 	switch {
 	case strings.TrimSpace(final) == "":
 		final = intro
+		if final == "" {
+			final = "以下为当前任务进展。"
+		}
 	case intro != "":
 		final = intro + "\n" + final
 	}
 	return cardFallbackText(source, final, len(p.MentionOpenIDs))
+}
+
+// refreshExecutionFallbackBeforeFirstDispatch re-renders one staged
+// refusal fallback's text from the newest applicable lifecycle snapshot and
+// persists it before the initial send. Best-effort: a scope-read failure, a
+// persistence failure, or a lost consistency race (a newer update row
+// appeared between read and verify — retried once against the new newest
+// row) sends the staged text unchanged. Identical re-renders skip the
+// write. p is updated in place so this dispatch and every later retry of
+// the same attempt carry the folded text.
+func (a *App) refreshExecutionFallbackBeforeFirstDispatch(ctx context.Context, key string, p *store.OutboundPayload) {
+	anchor := ""
+	if p.ArchivedExecutionCard != nil {
+		anchor = p.ArchivedExecutionCard.Anchor
+	}
+	if anchor == "" {
+		return
+	}
+	read := func() (store.Outbox, error) {
+		return a.Store.NewestExecutionAnchorUpdate(ctx, anchor, p.ExecutionTaskID, 0)
+	}
+	latest, err := read()
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution fallback re-render read failed; sending staged text",
+				"key", key, "phase", "execution:fallback-text",
+				"persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return
+	}
+	latestKey := ""
+	if err == nil {
+		latestKey = latest.Key
+	}
+	text := executionCreateFallbackText(p.ArchivedExecutionCard, p, &latest, err == nil)
+	if text == p.Text {
+		return // the staged text already carries the newest state
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		ferr := a.Store.RefreshExecutionFallbackText(ctx, key, latestKey, text)
+		if ferr == nil {
+			p.Text = text
+			if ctx.Err() == nil {
+				a.logger().Info("execution fallback re-rendered before first dispatch",
+					"key", key, "phase", "execution:fallback-text")
+			}
+			return
+		}
+		if errors.Is(ferr, store.ErrConflict) && attempt == 0 {
+			// A newer lifecycle row appeared since the read: re-read once
+			// so this dispatch folds it instead of the staged claim.
+			latest, err = read()
+			if err != nil {
+				break
+			}
+			latestKey = ""
+			if err == nil {
+				latestKey = latest.Key
+			}
+			text = executionCreateFallbackText(p.ArchivedExecutionCard, p, &latest, err == nil)
+			if text == p.Text {
+				return
+			}
+			continue
+		}
+		if ctx.Err() == nil {
+			a.logger().Warn("execution fallback re-render refused; sending staged text",
+				"key", key, "phase", "execution:fallback-text",
+				"persist_cause", store.RootReactionPersistenceCause(ferr))
+		}
+		return
+	}
+	if ctx.Err() == nil {
+		a.logger().Warn("execution fallback re-render lost twice; sending staged text",
+			"key", key, "phase", "execution:fallback-text")
+	}
 }
 
 // executionFallbackActive reports whether the refused chain's newest

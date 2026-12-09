@@ -1097,3 +1097,156 @@ func TestDelayedCallbackWithServerFactKeepsCardPatchable(t *testing.T) {
 		t.Fatalf("covered progress patched the card: %d", fx.patches.Load())
 	}
 }
+
+// queueExecutionAnchorCreateRow enqueues one refused-anchor create row with
+// an explicit snapshot, so direct active/final creates can exercise the
+// fallback wording derivation.
+func queueExecutionAnchorCreateRow(t *testing.T, ctx context.Context, h *harness, key string, card *store.IntakeCard, text string) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+		Text: text, IntakeCard: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", ThreadID: "om_thread", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRefusedActiveDirectCreateClaimsActiveStatus: an accepted reply's
+// re-anchored ACTIVE card create (running snapshot marked ReplyCard) is
+// definitively refused with no newer lifecycle row queued — the one
+// durable fallback claims the active status with the reply acknowledgement,
+// never a stale "requeued".
+func TestRefusedActiveDirectCreateClaimsActiveStatus(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueExecutionAnchorCreateRow(t, ctx, h, key, &store.IntakeCard{Anchor: key, CardOnly: true,
+		ReplyCard: true, Phase: "running",
+		ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}, "")
+
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "已收到你的答复") ||
+		!containsRunes(texts[0], "任务继续执行中") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") ||
+		containsRunes(texts[0], "已重新排队") {
+		t.Fatalf("active direct-create fallback claim wrong: %q", texts)
+	}
+	if fx.patches.Load() != 0 || fx.cardReplies.Load() != 1 {
+		t.Fatalf("active direct create wrote beside the refusal: PATCH=%d cards=%d",
+			fx.patches.Load(), fx.cardReplies.Load())
+	}
+}
+
+// TestRefusedFinalDirectCreateShowsFinalStatus: a lifecycle final card
+// create (merged, no accepted reply) is definitively refused — the fallback
+// shows the final status alone, with no false reply acknowledgement and no
+// requeued claim.
+func TestRefusedFinalDirectCreateShowsFinalStatus(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueExecutionAnchorCreateRow(t, ctx, h, key, &store.IntakeCard{Anchor: key, CardOnly: true,
+		Phase: "merged", Finished: true}, "已合并交付")
+
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || containsRunes(texts[0], "已收到你的答复") ||
+		containsRunes(texts[0], "已重新排队") || !containsRunes(texts[0], "已合并交付") {
+		t.Fatalf("final direct-create fallback claimed a reply or lost the final status: %q", texts)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("final direct create refusal patched: %d", fx.patches.Load())
+	}
+}
+
+// TestFallbackFirstDispatchFoldsLateRunning pins the pre-dispatch fold
+// (issue #417 review): a lifecycle update enqueued only AFTER the refusal
+// conversion staged the queued-claim text — but before the text's first
+// dispatch — is folded into that initial send, so the topic sees exactly
+// one text with the active status. After dispatch has begun the text is
+// immutable: later events never rewrite or duplicate it.
+func TestFallbackFirstDispatchFoldsLateRunning(t *testing.T) {
+	fx := &execCardFixture{rejectNextReviewCreate: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueTimelineAnchor(t, ctx, h)
+	fx.failNextCardReply.Store(true)
+	key := timelineCardAnchor + "/resume/2"
+	queueReplyCardRow(t, ctx, h, key, key, "queued")
+
+	// Poll 1: the refusal is resolved durably; the queued-claim fallback
+	// row is staged and nothing has dispatched it yet.
+	h.pollOutbox(t, ctx)
+	staged, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+key)
+	if err != nil || staged.Status != store.OutboxPending {
+		t.Fatalf("staged fallback row = %+v, %v", staged, err)
+	}
+	var stagedView store.OutboundPayload
+	if err := json.Unmarshal(staged.Payload, &stagedView); err != nil ||
+		stagedView.IntakeCard != nil || stagedView.ArchivedExecutionCard == nil {
+		t.Fatalf("staged fallback payload = %+v (%v)", stagedView, err)
+	}
+	if fx.textReplies.Load() != 0 {
+		t.Fatalf("staged fallback dispatched during staging: %d", fx.textReplies.Load())
+	}
+
+	// The lifecycle update arrives only after staging, before text polling.
+	runningKey := key + "/update/state/running/3"
+	queueReplyCardRow(t, ctx, h, runningKey, key, "running")
+
+	// Poll 2: the fallback's first dispatch folds the running state —
+	// exactly one text with the active claim — and the update itself
+	// completes without a write against the dead anchor.
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("fallback sends = %d, want exactly one", fx.textReplies.Load())
+	}
+	texts := fx.texts()
+	if len(texts) != 1 || !containsRunes(texts[0], "任务继续执行中") ||
+		!containsRunes(texts[0], "收到回复（飞书）：用方案A") ||
+		containsRunes(texts[0], "已重新排队") {
+		t.Fatalf("first dispatch did not fold the late running update: %q", texts)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, runningKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("late running row = %s %q, want completed without a write", status, receipt)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("folded dispatch patched the frozen card: %d", fx.patches.Load())
+	}
+
+	// After dispatch has begun the text is immutable: a later lifecycle
+	// event completes silently and never rewrites or duplicates the send.
+	lateKey := key + "/update/state/reviewing/7"
+	queueReplyCardRow(t, ctx, h, lateKey, key, "reviewing")
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 || fx.patches.Load() != 0 {
+		t.Fatalf("post-dispatch lifecycle event changed the visible state: texts=%d PATCH=%d",
+			fx.textReplies.Load(), fx.patches.Load())
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, lateKey); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("late reviewing row = %s %q", status, receipt)
+	}
+	// Re-polls stay one visible message.
+	h.pollOutbox(t, ctx)
+	if fx.textReplies.Load() != 1 {
+		t.Fatalf("re-poll duplicated the fallback: %d", fx.textReplies.Load())
+	}
+}
