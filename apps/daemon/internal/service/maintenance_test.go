@@ -167,6 +167,19 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	diagnosticPath := func(task store.Task) string {
+		t.Helper()
+		id, err := runlog.WriteMergeCheckDiagnostic(logRoot, task.ID, "check failed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := runlog.MergeCheckDiagnosticPath(logRoot, task.ID, id)
+		if path == "" {
+			t.Fatal("missing check diagnostic")
+		}
+		return path
+	}
+	mergedDiagnostic, pausedDiagnostic := diagnosticPath(merged), diagnosticPath(paused)
 	moveTask(merged, store.Merged)
 	moveTask(paused, store.Reconcile)
 	moveTask(active, store.Merged)
@@ -207,7 +220,7 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 	if len(workerCleanups) != 1 || workerCleanups[merged.ID] != 2 {
 		t.Fatalf("worker cleanup must retry only the eligible merged task: %v", workerCleanups)
 	}
-	checkMaintenancePaths(t, false, worker.Run.LogPath)
+	checkMaintenancePaths(t, false, worker.Run.LogPath, mergedDiagnostic)
 	checkMaintenancePaths(t, true, lead.Run.PromptPath, worker.Run.PromptPath, worktree(paused), pausedLog.Run.LogPath,
 		worktree(active), activeLog.Run.LogPath)
 	task, runs, _, err := db.TaskDetails(ctx, merged.ID)
@@ -223,7 +236,17 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 		t.Fatalf("worker cleanup did not wait for the active run: %v", workerCleanups)
 	}
 	checkMaintenancePaths(t, false, worktree(active), activeLog.Run.LogPath)
-	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath)
+	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath, pausedDiagnostic)
+	if _, err := db.UpdateTask(ctx, paused.ID, store.Reconcile, func(task *store.Task) error {
+		task.State = store.Cancelled
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cleanTerminalResources(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkMaintenancePaths(t, false, pausedDiagnostic)
 }
 
 func checkMaintenancePaths(t *testing.T, present bool, paths ...string) {

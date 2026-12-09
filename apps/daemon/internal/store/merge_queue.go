@@ -28,16 +28,17 @@ const legacyMergeQueuePruneReason = "head moved: " + mergeQueuePruneReason
 // foreign key into tasks: bare Git entries are simply Managed=false. Managed
 // is part of the immutable identity and must stay stable across reworks.
 type MergeQueueEntry struct {
-	Seq       int64
-	Lane      string
-	TaskID    string
-	Ref       string
-	Head      string
-	Base      string
-	Candidate string
-	State     string
-	Reason    string
-	Managed   bool
+	Seq          int64
+	Lane         string
+	TaskID       string
+	Ref          string
+	Head         string
+	Base         string
+	Candidate    string
+	State        string
+	Reason       string
+	Managed      bool
+	DiagnosticID string // optional local log index, set only on check repair
 }
 
 // AuthorizationRevoked distinguishes a local authorization change from a
@@ -59,12 +60,12 @@ func mergeQueueAuthorized(tx *Tx, entry MergeQueueEntry) (bool, error) {
 	return authorized, nil
 }
 
-const mergeQueueFields = `seq, lane, task_id, ref, head, base, candidate, state, reason, managed`
+const mergeQueueFields = `seq, lane, task_id, ref, head, base, candidate, state, reason, managed, diagnostic_id`
 
 func scanMergeQueue(row rowScanner) (MergeQueueEntry, error) {
 	entry := MergeQueueEntry{}
 	err := row.Scan(&entry.Seq, &entry.Lane, &entry.TaskID, &entry.Ref, &entry.Head,
-		&entry.Base, &entry.Candidate, &entry.State, &entry.Reason, &entry.Managed)
+		&entry.Base, &entry.Candidate, &entry.State, &entry.Reason, &entry.Managed, &entry.DiagnosticID)
 	return entry, ifMissing(err)
 }
 
@@ -295,6 +296,18 @@ func requirePublishingBatch(tx *Tx, lane string, stored []MergeQueueEntry, base,
 // and reason, and repair drops the proof and stores the reason so an
 // unpublishable merge can be restarted with clear evidence.
 func (s *Store) SetMergeQueueState(ctx context.Context, entries []MergeQueueEntry, from, to, base, candidate, reason string) error {
+	return s.setMergeQueueState(ctx, entries, from, to, base, candidate, reason, nil)
+}
+
+// RecordMergeQueueCheckFailure attaches a diagnostic only while the managed
+// task still authorizes this entry. The save callback runs inside the repair
+// transaction, before terminal cleanup can see a canceled or merged task.
+// It returns an empty index when diagnostic storage is unavailable.
+func (s *Store) RecordMergeQueueCheckFailure(ctx context.Context, entry MergeQueueEntry, reason string, save func() string) error {
+	return s.setMergeQueueState(ctx, []MergeQueueEntry{entry}, MergeQueued, MergeRepair, "", "", reason, save)
+}
+
+func (s *Store) setMergeQueueState(ctx context.Context, entries []MergeQueueEntry, from, to, base, candidate, reason string, save func() string) error {
 	if err := validMergeQueueTransition(from, to, reason); err != nil {
 		return err
 	}
@@ -392,8 +405,18 @@ func (s *Store) SetMergeQueueState(ctx context.Context, entries []MergeQueueEntr
 				storedReason = reason
 			}
 			for _, got := range stored {
-				if _, err := tx.Exec(`UPDATE merge_queue SET state=?, base='', candidate='', reason=?
-					WHERE seq=?`, to, storedReason, got.Seq); err != nil {
+				var diagnosticID string
+				if save != nil && got.Managed {
+					authorized, err := mergeQueueAuthorized(tx, got)
+					if err != nil {
+						return err
+					}
+					if authorized {
+						diagnosticID = save()
+					}
+				}
+				if _, err := tx.Exec(`UPDATE merge_queue SET state=?, base='', candidate='', reason=?, diagnostic_id=?
+					WHERE seq=?`, to, storedReason, diagnosticID, got.Seq); err != nil {
 					return fmt.Errorf("merge queue move seq %d to %s: %w", got.Seq, to, err)
 				}
 			}
