@@ -9,14 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	// Embed the IANA timezone database so attention_reminder.timezone
 	// validation and scheduling work in static (CGO_ENABLED=0) single-binary
@@ -166,15 +169,16 @@ type IntakeAgent struct {
 
 // Config is the parsed feishu-bridge configuration.
 type Config struct {
-	Database         string         `json:"database"`
-	AttachmentDir    string         `json:"attachment_dir"`
-	SkillsDir        string         `json:"skills_dir,omitempty"`
-	MaxAttachmentMB  int            `json:"max_attachment_mb"`
-	IntakeDebounceMS int            `json:"intake_debounce_ms"`
-	Daemons          []Daemon       `json:"daemons"`
-	Bots             map[string]Bot `json:"bots"`
-	Routes           []Route        `json:"routes"`
-	IntakeAgent      IntakeAgent    `json:"intake_agent"`
+	Database          string         `json:"database"`
+	AttachmentDir     string         `json:"attachment_dir"`
+	SkillsDir         string         `json:"skills_dir,omitempty"`
+	WebConsoleBaseURL string         `json:"web_console_base_url,omitempty"`
+	MaxAttachmentMB   int            `json:"max_attachment_mb"`
+	IntakeDebounceMS  int            `json:"intake_debounce_ms"`
+	Daemons           []Daemon       `json:"daemons"`
+	Bots              map[string]Bot `json:"bots"`
+	Routes            []Route        `json:"routes"`
+	IntakeAgent       IntakeAgent    `json:"intake_agent"`
 	// FrontDeskReportDirs is retained for strict decoding of legacy JSON.
 	//
 	// Deprecated: This field is ignored.
@@ -452,6 +456,9 @@ func ValidateReminder(r AttentionReminder) error {
 
 // Validate checks identifiers, references, uniqueness and URL forms.
 func (c Config) Validate() error {
+	if c.WebConsoleBaseURL != "" && webConsoleBase(c.WebConsoleBaseURL) == nil {
+		return errors.New("web_console_base_url must be an absolute HTTP(S) origin with only an optional trailing slash and no credentials, query, or fragment")
+	}
 	if strings.TrimSpace(c.Database) == "" {
 		return errors.New("database path is required")
 	}
@@ -605,6 +612,49 @@ func validateRepo(repo string) error {
 		return fmt.Errorf("repo name %q is not a valid GitHub repository name", name)
 	}
 	return nil
+}
+
+// TaskLogsURL returns a task detail link at the console origin root.
+// A task ID must be a single identifier segment.
+func (c Config) TaskLogsURL(taskID string) string {
+	base := webConsoleBase(c.WebConsoleBaseURL)
+	if base == nil || !identifierRe.MatchString(taskID) {
+		return ""
+	}
+	target := base.JoinPath("tasks", taskID)
+	target.RawQuery = "tab=logs"
+	return target.String()
+}
+
+var webConsoleHost = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?$`)
+
+func webConsoleBase(raw string) *url.URL {
+	if raw == "" || len(raw) > 1024 || strings.ContainsAny(raw, "\\?#") ||
+		strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return nil
+	}
+	base, err := url.Parse(raw)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil ||
+		base.RawPath != "" || (base.Path != "" && base.Path != "/") {
+		return nil
+	}
+	host := base.Hostname()
+	if strings.HasPrefix(base.Host, "[") {
+		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return nil
+		}
+	} else if !webConsoleHost.MatchString(host) || strings.Contains(host, "..") {
+		return nil
+	}
+	if strings.HasSuffix(base.Host, ":") {
+		return nil
+	}
+	if port := base.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil
+		}
+	}
+	return base
 }
 
 func validateBaseURL(field, raw string) error {

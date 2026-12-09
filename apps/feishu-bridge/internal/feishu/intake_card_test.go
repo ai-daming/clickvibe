@@ -767,9 +767,11 @@ func TestPatchExecutionCardWire(t *testing.T) {
 
 func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 	// Success is exactly HTTP 200 plus an explicitly parsed code=0. Definite
-	// 400/403/404 refusals and known 200 semantic codes wrap
-	// ErrIntakeCardRejected; 5xx stays ambiguous regardless of body code;
-	// malformed/oversized acks are never confirmed. One request per call.
+	// 400/403/404 refusals, known 200 semantic codes and the documented
+	// rate-limit signature (429 + well-formed 99991400) wrap
+	// ErrIntakeCardRejected; 5xx and bare/malformed/unknown-code 429 stay
+	// ambiguous regardless of body code; malformed/oversized acks are never
+	// confirmed. One request per call.
 	cases := []struct {
 		name     string
 		status   int
@@ -784,6 +786,11 @@ func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 		{"code-230001", 200, `{"code":230001,"msg":"card rejected"}`, true, []string{"status=200", "code=230001"}},
 		{"code-230099", 200, `{"code":230099}`, true, []string{"status=200", "code=230099"}},
 		{"code-99991672", 200, `{"code":99991672}`, true, []string{"status=200", "code=99991672"}},
+		{"http-429-throttle-code", 429, `{"code":99991400}`, true, []string{"status=429", "code=99991400"}},
+		{"ordinary-http-429-throttle-code", 429, `{"code":99991400}`, false, []string{"not confirmed", "status=429", "code=99991400"}},
+		{"http-429-bare", 429, `"busy"`, false, []string{"not confirmed", "status=429", "code=unknown"}},
+		{"http-429-malformed-code", 429, `{"code":"99991400"}`, false, []string{"not confirmed", "status=429", "code=unknown"}},
+		{"http-429-other-code", 429, `{"code":99991668}`, false, []string{"not confirmed", "status=429", "code=99991668"}},
 		{"http-500-rejected-code", 500, `{"code":99991672}`, false, []string{"not confirmed", "status=500", "code=99991672"}},
 		{"http-502-html", 502, "<html>bad gateway</html>", false, []string{"not confirmed", "status=502", "code=unknown"}},
 		{"http-200-html", 200, "<html>busy</html>", false, []string{"not confirmed", "status=200", "code=unknown"}},
@@ -800,7 +807,9 @@ func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 				respondJSON(w, tc.status, tc.payload)
 			})
 			c := newTestClient(m.srv.URL, m.srv.Client())
-			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), nil)
+			card := executionSampleCard()
+			card.Heartbeat = strings.HasPrefix(tc.name, "http-429")
+			err := c.PatchExecutionCard(context.Background(), "om_1", card, nil)
 			if tc.name == "success" {
 				if err != nil {
 					t.Fatalf("success ack failed: %v", err)

@@ -82,7 +82,7 @@ var executionModelLiterals = strings.NewReplacer("·", "•", "：", ":", "<", "
 
 func executionUsageModel(raw string) (label, key string) {
 	raw = strings.TrimSpace(raw)
-	label = SanitizeSummary(stripExecutionControls(raw), executionUsageModelBudget)
+	label = SanitizeSummary(RedactExecutionPaths(stripExecutionControls(raw)), executionUsageModelBudget)
 	if label == "" || strings.EqualFold(label, "default") {
 		return "", ""
 	}
@@ -425,7 +425,7 @@ func (s *Service) restoreExecutionUsage(ctx context.Context, key, taskID string,
 	if saved.ExecutionTaskID == taskID && saved.IntakeCard != nil {
 		FillExecutionUsage(saved.IntakeCard, card)
 		card.RunUsage = saved.IntakeCard.RunUsage
-		card.LastExecutionEvent = max(card.LastExecutionEvent, saved.IntakeCard.LastExecutionEvent)
+		card.LastUsageEvent = max(card.LastUsageEvent, saved.IntakeCard.LastUsageEvent, saved.IntakeCard.LastExecutionEvent)
 	}
 	return nil
 }
@@ -436,7 +436,7 @@ func (s *Service) checkpointExecutionUsage(ctx context.Context, key string, ref 
 	}
 	payload, err := json.Marshal(store.OutboundPayload{
 		ExecutionTaskID: ref.taskID,
-		IntakeCard:      &store.IntakeCard{RunUsage: card.RunUsage, LastExecutionEvent: card.LastExecutionEvent},
+		IntakeCard:      &store.IntakeCard{RunUsage: card.RunUsage, LastUsageEvent: card.LastUsageEvent},
 	})
 	if err != nil {
 		return fmt.Errorf("bridge: encode execution usage checkpoint: %w", err)

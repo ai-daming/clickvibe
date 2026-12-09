@@ -263,9 +263,9 @@ function makeCache(): QueryClient {
   return cache
 }
 
-function renderPage(cache: QueryClient = makeCache()): string {
+function renderPage(cache: QueryClient = makeCache(), url = '/tasks/t-abc'): string {
   return renderToString(
-    <MemoryRouter initialEntries={['/tasks/t-abc']}>
+    <MemoryRouter initialEntries={[url]}>
       <QueryClientProvider client={cache}>
         <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
       </QueryClientProvider>
@@ -348,6 +348,14 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('aria-controls="panel-logs"')
     expect(html).toContain('aria-controls="panel-actors"')
     expect(html).toContain('aria-controls="panel-details"')
+  })
+
+  it('opens Logs for the explicit task link and defaults to Controls for other query values', () => {
+    const logs = renderPage(makeCache(), '/tasks/t-abc?tab=logs')
+    expect(logs).toMatch(/aria-selected="true"[^>]*data-testid="tab-logs"/)
+    expect(logs).toMatch(/data-testid="panel-logs"[^>]*data-offscreen="false"/)
+    const other = renderPage(makeCache(), '/tasks/t-abc?tab=actors')
+    expect(other).toMatch(/aria-selected="true"[^>]*data-testid="tab-controls"/)
   })
 
   it('keeps every panel mounted so controls, drafts and the log panel survive tab toggles', () => {

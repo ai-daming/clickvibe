@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -176,6 +177,9 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 func TestExecutionUsageProgressSSEWithoutModel(t *testing.T) {
 	fx := &execCardFixture{patchAccept: "正在思考"}
 	h := newExecCardHarness(t, fx)
+	clockStart := time.Now()
+	var advance atomic.Int64
+	h.app.Bridge.Now = func() time.Time { return clockStart.Add(time.Duration(advance.Load())) }
 	ctx, stop := context.WithCancel(t.Context())
 	running := daemonclient.Task{
 		ID: testTaskID, Repo: testRepo, IssueKey: testRepo + "#17", IssueNumber: 17,
@@ -211,27 +215,31 @@ func TestExecutionUsageProgressSSEWithoutModel(t *testing.T) {
 		t.Fatal("running execution did not create its card")
 	}
 
-	checkPatch := func(id, wire, suffix, absent string, count int32) {
+	textReplies := fx.textReplies.Load()
+	send := func(id, event, data string) {
 		t.Helper()
-		h.daemon.sse <- "id: " + id + "\n" + wire + "\n\n"
+		h.daemon.sse <- "id: " + id + "\nevent: " + event + "\ndata: " + data + "\n\n"
 		waitCursor(id)
-		h.pollOutbox(t, ctx)
-		body := fx.lastPatchContent()
-		if fx.patches.Load() != count || strings.Count(body, "交付验证"+suffix) != 2 ||
-			!strings.Contains(body, "正在思考") || !strings.Contains(body, "处理过程") ||
-			(absent != "" && strings.Contains(body, absent)) {
-			t.Fatalf("PATCH=%d body=%q", fx.patches.Load(), body)
-		}
 	}
-	checkPatch("3", "event: run.progress\ndata: "+
-		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_in":1200}`,
-		"（入 1.2K）", "出 0", 1)
-	checkPatch("4", "event: run.progress\ndata: "+
-		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_out":20}`,
-		"（入 1.2K / 出 20）", "", 2)
-	checkPatch("5", "event: run.model_resolved\ndata: "+
-		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","model":"worker-model"}`,
-		"（worker-model，入 1.2K / 出 20）", "（入 1.2K", 3)
+	send("3", "run.progress", `{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_in":1200}`)
+	send("4", "run.progress", `{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_out":20}`)
+	send("5", "run.model_resolved", `{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","model":"worker-model"}`)
+	h.pollOutbox(t, ctx)
+	if fx.patches.Load() != 0 {
+		t.Fatal("progress or model metadata escaped the 45s enqueue window")
+	}
+	advance.Store(int64(store.ExecutionHeartbeatInterval))
+	waitFor(t, "coalesced execution usage heartbeat", func() bool {
+		_, err := h.db.OutboxItem(ctx, execCardAnchor+"/update/5")
+		return err == nil
+	})
+	h.pollOutbox(t, ctx)
+	body := fx.lastPatchContent()
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 || fx.cardReplies.Load() != 1 || fx.textReplies.Load() != textReplies ||
+		strings.Count(body, "交付验证（worker-model，入 1.2K / 出 20）") != 2 ||
+		!strings.Contains(body, "正在思考") || !strings.Contains(body, "处理过程") {
+		t.Fatalf("PATCH=%d GET=%d card replies=%d body=%q", fx.patches.Load(), fx.reads.Load(), fx.cardReplies.Load(), body)
+	}
 }
 
 func TestExecutionUsageReconnectAfterDraftDelivery(t *testing.T) {
@@ -310,6 +318,28 @@ func TestExecutionUsageReconnectAfterDraftDelivery(t *testing.T) {
 		t.Helper()
 		runNode(id, func() { h.daemon.sse <- "id: " + id + "\nevent: run.progress\ndata: " + data + "\n\n" })
 		h.pollOutbox(t, ctx)
+		if id == "4" {
+			row, p := readCard(execCardAnchor + "/update/4")
+			if fx.patches.Load() != 1 || row.Status != store.OutboxPending || p.ExecutionCardPatchMessageID != "" {
+				t.Fatal("metadata PATCH bypassed the durable heartbeat cooldown")
+			}
+			// Move the persisted deadline to the simulated dispatch boundary.
+			raw, err := sql.Open("sqlite", h.app.Config.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			past := time.Now().Add(-store.ExecutionHeartbeatInterval).UnixMilli()
+			if _, err := raw.ExecContext(ctx, `UPDATE outbox SET payload=json_set(CAST(payload AS TEXT), '$.execution_heartbeat_dispatch_ms', ?) WHERE key=?`,
+				past, execCardAnchor+"/update/3"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, `UPDATE outbox SET payload=json_set(CAST(payload AS TEXT), '$.execution_heartbeat_not_before_ms', ?) WHERE key=?`,
+				time.Now().UnixMilli(), execCardAnchor+"/update/4"); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+		}
 		row, p := readCard(execCardAnchor + "/update/" + id)
 		body := fx.lastPatchContent()
 		var card struct {
