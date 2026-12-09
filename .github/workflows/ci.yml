@@ -34,9 +34,13 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: apps/daemon/go.mod
-          cache-dependency-path: |
-            apps/daemon/go.sum
-            .github/scripts/daemon-test-shards.py
+          cache-dependency-path: apps/daemon/go.sum
+      - name: Restore daemon shard build cache
+        id: daemon-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/go-build
+          key: daemon-shards-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/daemon/go.mod', 'apps/daemon/go.sum') }}
       - name: Vet, test in 12 parallel lanes, and build
         run: |
           go vet ./... &
@@ -49,6 +53,12 @@ jobs:
           wait "$vet_pid" || status=1
           wait "$build_pid" || status=1
           exit "$status"
+      - name: Save daemon shard build cache
+        if: ${{ !cancelled() && steps.daemon-build-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.daemon-build-cache.outputs.cache-primary-key }}
 
   apps-daemon-race:
     runs-on: ubuntu-latest

@@ -82,7 +82,7 @@ def run_shards(shards, test2json, workers):
         ]
         result = subprocess.run(
             command, cwd=shard.directory,
-            env={**os.environ, "GOMAXPROCS": "1"},
+            env={**os.environ, "GOMAXPROCS": "2"},
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
 
