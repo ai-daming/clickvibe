@@ -650,8 +650,8 @@ func TestGitQueueProxyFailureRedaction(t *testing.T) {
 		t.Fatal("Check diagnostic must redact the whole username before truncating")
 	}
 
-	// A bounded raw capture can end inside userinfo. The capture is
-	// discarded in that case, while the exit status remains available.
+	// A bounded capture with no complete record can end inside userinfo.
+	// The diagnostic still carries the real exit status.
 	t.Setenv("GIT_QUEUE_TEST_OUTPUT", "socks5h://"+strings.Repeat("synthetic-overflow-", checkOutputLimit/10)+"@proxy.invalid")
 	err = g.Check(ctx, c, `printf '%s' "$GIT_QUEUE_TEST_OUTPUT"; exit 19`)
 	if !errors.Is(err, ErrCheckFailed) || strings.Contains(err.Error(), "synthetic-overflow-") ||
@@ -770,26 +770,89 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	}
 }
 
+func TestCheckOverflowPreservesSafeDiagnostics(t *testing.T) {
+	const cause = "integration: missing SDK manifest"
+	const marker = "[check output exceeded capture limit]"
+	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
+	complete := cause + " https://full-user:" + strings.Repeat("full-secret", 90) + "@dependency.invalid/sdk\n"
+	oversized := "https://clipped-user:" + strings.Repeat("clipped-secret", checkOutputLimit/10) + "@dependency.invalid/log"
+	for _, proxy := range []struct {
+		name  string
+		value config.Proxy
+	}{
+		{name: "configured", value: config.Proxy{URL: "http://proxy.invalid:3128"}},
+		{name: "zero-value"},
+	} {
+		t.Run(proxy.name, func(t *testing.T) {
+			g := Git{Proxy: proxy.value}
+			for _, tc := range []struct {
+				name, output, want string
+			}{
+				{name: "intact cause", output: complete + oversized + "\n", want: cause + " https://[REDACTED]@dependency.invalid/sdk"},
+				{name: "no complete record", output: oversized, want: marker},
+				{name: "only blank records", output: "\n \t\x1b\n" + oversized, want: marker},
+				{name: "clipped token", output: cause + "\ntoken=\"" + strings.Repeat("clipped-secret", checkOutputLimit/10) + "\"\n", want: cause},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("QUEUE_TEST_OVERFLOW", tc.output)
+					err := g.Check(t.Context(), c, `printf '%s' "$QUEUE_TEST_OVERFLOW" >&2; exit 19`)
+					if !errors.Is(err, ErrCheckFailed) || errors.Is(err, errCheckProxy) {
+						t.Fatalf("expected ordinary check failure, got %v", err)
+					}
+					got := err.Error()
+					if strings.Contains(got, "full-user") || strings.Contains(got, "full-secret") ||
+						strings.Contains(got, "clipped-user") || strings.Contains(got, "clipped-secret") {
+						t.Fatal("check diagnostic exposed a credential")
+					}
+					if !strings.Contains(got, "exit status 19 "+tc.want) || strings.ContainsAny(got, "\r\n\t") || len(got) > 350 {
+						t.Fatalf("lost bounded check cause: %q", got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCheckOverflowKeepsStreamsSeparate(t *testing.T) {
+	const cause = "integration: missing SDK manifest"
+	const userinfo = "https://clipped-user:"
+	var output checkOutput
+	stdout := checkOutputStream{out: &output}
+	stderr := checkOutputStream{out: &output}
+
+	userinfoPrefix := userinfo + strings.Repeat("s", checkOutputLimit-len(userinfo)-len(cause)-2)
+	_, _ = io.WriteString(&stdout, userinfoPrefix)
+	_, _ = io.WriteString(&stderr, "\n"+cause+"\n")
+	// Stderr filled the capture. The remaining bytes, including stdout's
+	// actual record boundary, are outside the retained prefix.
+	_, _ = io.WriteString(&stdout, "clipped-password@dependency.invalid\n")
+
+	if got := strings.TrimSpace(output.fallback(&stdout, &stderr)); got != cause {
+		t.Fatal("overflow fallback must keep the complete stderr cause and discard clipped stdout userinfo")
+	}
+}
+
 func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 	const (
 		cause = "CONNECT tunnel failed, response 407"
 		line  = "curl: (56) " + cause
 	)
 	g := Git{Proxy: config.Proxy{URL: "http://proxy.invalid:3128"}}
-	var capture boundedBuffer
-	scan := proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}
-	output := io.MultiWriter(&capture, &scan)
+	var output checkOutput
+	stdout := checkOutputStream{out: &output, scan: proxyScan{match: proxyDiagMatcher(g.Proxy.URL)}}
+	stderr := checkOutputStream{out: &output}
 	write := func(parts ...string) {
 		t.Helper()
 		for _, part := range parts {
-			if n, err := io.WriteString(output, part); n != len(part) || err != nil {
+			if n, err := io.WriteString(&stdout, part); n != len(part) || err != nil {
 				t.Fatalf("write = (%d, %v), want (%d, nil)", n, err, len(part))
 			}
 		}
 	}
 
+	const record = "https://fixture-user:fixture-password@dependency.invalid/payload\n"
 	write("https://fixture-user:", "fixture-password", "@dependency.invalid/payload\n")
-	if got := g.commandCause("exit status 19", capture.String()); strings.Contains(got, "fixture-") ||
+	if got := g.commandCause("exit status 19", output.fallback(&stdout, &stderr)); strings.Contains(got, "fixture-") ||
 		!strings.Contains(got, "dependency.invalid/payload") {
 		t.Fatalf("split URL userinfo must be redacted: %q", got)
 	}
@@ -797,17 +860,17 @@ func TestCheckScannerSplitWriteBoundaries(t *testing.T) {
 	// The capture limit cuts through the long URL's userinfo. A diagnostic
 	// appearing at the end of that same line cannot classify independently.
 	write("socks5h://", strings.Repeat("long-fixture-user:", checkOutputLimit/8), "fixture-password@proxy.invalid ", line+"\n")
-	if scan.detail != "" || capture.String() != "[check output exceeded capture limit]" {
-		t.Fatal("oversized record should yield neither a proxy match nor a partial capture")
+	if output.detail != "" || output.fallback(&stdout, &stderr) != record {
+		t.Fatal("overflow should retain only the preceding complete record")
 	}
 
 	write("curl: (56) CONNECT tunnel ", "failed, response 407")
-	if scan.detail != "" {
+	if output.detail != "" {
 		t.Fatal("unfinished record matched")
 	}
 	write("\n")
-	if scan.detail != cause {
-		t.Fatalf("complete record split across writes lost its cause: %q", scan.detail)
+	if output.detail != cause {
+		t.Fatalf("complete record split across writes lost its cause: %q", output.detail)
 	}
 }
 

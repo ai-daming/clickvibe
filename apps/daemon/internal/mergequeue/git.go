@@ -573,10 +573,7 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	match := proxyDiagMatcher(g.Proxy.URL)
 	stdout := checkOutputStream{out: &out, scan: proxyScan{match: match}}
 	stderr := checkOutputStream{out: &out, scan: proxyScan{match: match}}
-	cmd.Stdout, cmd.Stderr = &out.capture, &out.capture
-	if match != nil {
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	}
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			// Canceled shell: report the context error, not a check failure.
@@ -593,7 +590,7 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		if out.detail != "" {
 			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(err.Error(), out.detail))
 		}
-		cause := g.commandCause(err.Error(), out.capture.String())
+		cause := g.commandCause(err.Error(), out.fallback(&stdout, &stderr))
 		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, cause)
 	}
 
@@ -668,17 +665,21 @@ func proxyDiagMatcher(proxyURL string) func(string) string {
 	}
 }
 
-// checkOutput shares the fallback capture and first complete match between
-// streams. Each stream frames its own records.
+const checkOutputLimit = 16 << 10
+
+// checkOutput shares the capture budget and first complete proxy match
+// between streams. The combined capture preserves small-output diagnostics.
 type checkOutput struct {
-	mu      sync.Mutex
-	capture boundedBuffer
-	detail  string
+	mu        sync.Mutex
+	capture   bytes.Buffer
+	truncated bool
+	detail    string
 }
 
 type checkOutputStream struct {
-	out  *checkOutput
-	scan proxyScan
+	out      *checkOutput
+	scan     proxyScan
+	captured bytes.Buffer
 }
 
 func (s *checkOutputStream) Write(p []byte) (int, error) {
@@ -688,7 +689,29 @@ func (s *checkOutputStream) Write(p []byte) (int, error) {
 		_, _ = s.scan.Write(p)
 		s.out.detail = s.scan.detail
 	}
-	return s.out.capture.Write(p)
+	size := min(len(p), checkOutputLimit-s.out.capture.Len())
+	s.out.truncated = s.out.truncated || size < len(p)
+	s.out.capture.Write(p[:size])
+	s.captured.Write(p[:size])
+	return len(p), nil
+}
+
+func (o *checkOutput) fallback(stdout, stderr *checkOutputStream) string {
+	if !o.truncated {
+		return o.capture.String()
+	}
+	// A cutoff can split credentials before redaction. Keep only complete
+	// records from each stream and prefer stderr diagnostics on overflow.
+	records := stderr.completeRecords() + stdout.completeRecords()
+	if strings.ContainsFunc(records, func(r rune) bool { return !unicode.IsSpace(r) && !unicode.IsControl(r) }) {
+		return records
+	}
+	return "[check output exceeded capture limit]"
+}
+
+func (s *checkOutputStream) completeRecords() string {
+	p := s.captured.Bytes()
+	return string(p[:bytes.LastIndexByte(p, '\n')+1])
 }
 
 // proxyScan finds the first matching bounded record in one stream.
@@ -735,37 +758,6 @@ func (s *proxyScan) endRecord() string {
 	s.line = s.line[:0]
 	s.oversized = false
 	return s.detail
-}
-
-// boundedBuffer captures a command's stdout and stderr, keeping only the
-// first checkOutputLimit bytes. On overflow, discard the partial capture
-// because its cutoff can split credentials before redaction.
-type boundedBuffer struct {
-	buf       bytes.Buffer
-	truncated bool
-}
-
-const checkOutputLimit = 16 << 10
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	size := len(p)
-	if room := checkOutputLimit - b.buf.Len(); room > 0 {
-		if room < len(p) {
-			b.truncated = true
-			p = p[:room]
-		}
-		b.buf.Write(p)
-	} else if len(p) > 0 {
-		b.truncated = true
-	}
-	return size, nil
-}
-
-func (b *boundedBuffer) String() string {
-	if b.truncated {
-		return "[check output exceeded capture limit]"
-	}
-	return b.buf.String()
 }
 
 // internal helpers -----------------------------------------------------------
