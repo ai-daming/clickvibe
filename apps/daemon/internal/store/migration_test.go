@@ -1557,6 +1557,73 @@ func TestRunEventAppendsScoped(t *testing.T) {
 	}
 }
 
+// TestLeadEditColumnMigrationPreservesLegacyRows strips the two additive
+// issue #420 columns and rewinds to version 25: the guarded migration must
+// restore both columns with empty defaults and keep the journaled legacy
+// row (and its exact-match contract) intact.
+func TestLeadEditColumnMigrationPreservesLegacyRows(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := seedLeadMailboxTask(t, db, "fixture/migration")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.PutLeadGitHubEdits(LeadGitHubPlan{
+			TaskID: task.ID, AttentionID: 1, Repo: "fixture/migration", IssueNumber: task.IssueNumber,
+			Edits: []LeadGitHubEdit{{Field: LeadEditIssueBody, Expected: "old body", Desired: "new body"}},
+		})
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.db.Exec(`ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
+		ALTER TABLE lead_github_edits DROP COLUMN resolved_desired;
+		PRAGMA user_version=25;`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		rows, err := tx.LeadGitHubEdits(task.ID)
+		if err != nil || len(rows) != 1 {
+			return err
+		}
+		row := rows[0]
+		if row.Field != LeadEditIssueBody || row.Expected != "old body" || row.Desired != "new body" ||
+			row.State != "pending" || row.BaselineProof != "" || row.ResolvedDesired != "" {
+			t.Fatalf("migrated legacy row = %+v", row)
+		}
+		// The legacy row keeps its exact-match contract: re-persisting the
+		// same plan without proofs stays idempotent.
+		return tx.PutLeadGitHubEdits(LeadGitHubPlan{
+			TaskID: task.ID, AttentionID: 1, Repo: "fixture/migration", IssueNumber: task.IssueNumber,
+			Edits: []LeadGitHubEdit{{Field: LeadEditIssueBody, Expected: "old body", Desired: "new body"}},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")

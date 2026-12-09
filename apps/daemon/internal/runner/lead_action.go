@@ -135,7 +135,7 @@ func (e *Engine) claimLeadDecision(ctx context.Context, task *store.Task, decisi
 					current.ConsecutiveDesignTrips = 0
 				}
 			}
-			if err := checkLeadGitHubEdits(tx, current, verdict.GitHubEdits, stored.TurnID, true); err != nil {
+			if err := checkLeadGitHubEdits(tx, current, verdict.GitHubEdits, stored.TurnID, true, plan.Baselines); err != nil {
 				return err
 			}
 			if _, deferred := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); !deferred {

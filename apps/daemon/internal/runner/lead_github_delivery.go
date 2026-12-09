@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -29,6 +30,21 @@ type leadMetadataClient interface {
 // expected content the Lead's authorization was interpreted against. The
 // durable journal is retained and nothing is written.
 var errLeadMetadataConflict = errors.New("remote content differs from the recorded Lead expectation")
+
+// leadMetadataConflictError composes the bounded conflict cause; the
+// delivery error wrapper already names the affected field and phase.
+func leadMetadataConflictError(detail string) error {
+	return fmt.Errorf("%w: %s", errLeadMetadataConflict, detail)
+}
+
+// leadMetadataAmbiguousError builds the fail-closed rejection for a plan
+// that cannot be proven exactly against the authoritative text. It wraps
+// both sentinels: the delivery routing retires such plans exactly like a
+// conflict, and the ambiguous sentinel carries the precise re-propose
+// diagnosis. The cause stays single-line and credential-free.
+func leadMetadataAmbiguousError(detail string) error {
+	return fmt.Errorf("%w: %s: %w", errLeadMetadataAmbiguous, detail, errLeadMetadataConflict)
+}
 
 type leadMetadataDeliveryError struct {
 	field string
@@ -169,16 +185,36 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 	if err != nil {
 		return err
 	}
-	if deliveredBodyMatches(actual, row.Desired) {
+	// One exact interpretation of the journaled plan against the
+	// identity-checked authoritative read: an exact baseline passes as
+	// before, a proof-verified baseline allows anchored restoration, and
+	// lossy-only matches fail closed without any write.
+	desired, err := resolveLeadDeliveryText(actual, row, repo.Repo, task)
+	if err != nil {
+		if recovering && row.Candidate != "" {
+			message := "GitHub metadata recovery observed different remote content. Recheck it before proposing an edit."
+			if errors.Is(err, errLeadMetadataAmbiguous) {
+				message = "GitHub metadata recovery could not verify the recorded plan against the authoritative text. Propose it again from the current remote text."
+			}
+			return errors.Join(err, e.retireReadBackLeadEdit(ctx, task, row, message))
+		}
+		return err
+	}
+	if deliveredBodyMatches(actual, desired) {
 		return e.markLeadEditDone(ctx, task, row, head)
 	}
-	if !deliveredBodyMatches(actual, row.Expected) {
-		conflict := fmt.Errorf("%w: %s changed on GitHub since the recorded Lead authorization", errLeadMetadataConflict, row.Field)
+	// The exact payload is about to be written to the public field: refuse
+	// anything that quotes the task's private reply transcript. The
+	// credential inventory was already screened against the authoritative
+	// text inside the resolver.
+	if guard, _ := audit.LoadPrivacy(ctx, e.Store, *task); guard != nil && guard.Text(desired).Reason() != "" {
+		ambiguous := leadMetadataAmbiguousError(
+			"the authorized text quotes private reply material that must never be written to GitHub")
 		if recovering && row.Candidate != "" {
-			return errors.Join(conflict, e.retireReadBackLeadEdit(ctx, task, row,
-				"GitHub metadata recovery observed different remote content. Recheck it before proposing an edit."))
+			return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
+				"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
 		}
-		return conflict
+		return ambiguous
 	}
 	if row.Field == store.LeadEditIssueBody && row.PRNumber > 0 {
 		pr, err := mc.GetPRMetadata(ctx, repo, row.PRNumber)
@@ -199,7 +235,7 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 		return err
 	}
 	defer leave()
-	if err := e.bindLeadEdit(ctx, task, head, row, recovering); err != nil {
+	if err := e.bindLeadEdit(ctx, task, head, row, recovering, desired); err != nil {
 		if recovering && row.Candidate != "" && errors.Is(err, errUndeliveredLeadInput) {
 			return errors.Join(err, e.retireReadBackLeadEdit(ctx, task, row,
 				"GitHub metadata recovery observed the previous content. New input stopped replay."))
@@ -209,9 +245,9 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 
 	var writeErr error
 	if row.Field == store.LeadEditIssueBody {
-		writeErr = mc.UpdateIssueBody(ctx, repo, row.IssueNumber, row.Desired)
+		writeErr = mc.UpdateIssueBody(ctx, repo, row.IssueNumber, desired)
 	} else {
-		writeErr = mc.UpdatePRTitle(ctx, repo, row.PRNumber, row.Desired)
+		writeErr = mc.UpdatePRTitle(ctx, repo, row.PRNumber, desired)
 	}
 
 	// The write may have landed even on a transport error: read the exact
@@ -223,7 +259,7 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 		}
 		return readErr
 	}
-	if deliveredBodyMatches(actual, row.Desired) {
+	if deliveredBodyMatches(actual, desired) {
 		// Proven delivery, including a lost write response: record progress.
 		return e.markLeadEditDone(ctx, task, row, head)
 	}
@@ -265,11 +301,13 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 // bindLeadEdit journals the write intent durably BEFORE the write: one
 // transaction compare-and-sets the task row onto the exact
 // update_github_metadata:<head> effect (never overwriting a pending effect
-// other than the confirmed push handoff) and pins the row's candidate. A
-// row already bound to a candidate is an uncertain earlier attempt: the
-// replay proceeds only under the exact live explicit recovery authorization.
+// other than the confirmed push handoff), pins the row's candidate and
+// records the exact resolved payload, so an uncertain-write recovery can
+// prove that content even after the write replaced the baseline. A row
+// already bound to a candidate is an uncertain earlier attempt: the replay
+// proceeds only under the exact live explicit recovery authorization.
 func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string,
-	row store.LeadGitHubEditRow, recovering bool) error {
+	row store.LeadGitHubEditRow, recovering bool, desired string) error {
 	effect := reconcile.Effect{Kind: reconcile.UpdateGitHubMetadata, Identity: head}
 	var updated store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
@@ -305,7 +343,18 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 				bound = &journal[i]
 			}
 		}
-		if bound == nil || *bound != row {
+		if bound == nil {
+			return fmt.Errorf("%w: %s edit is no longer journaled as pending with the accepted content",
+				store.ErrLeadEditConflict, row.Field)
+		}
+		// The resolved payload is set by this very transaction on the first
+		// bind and by an earlier uncertain attempt afterwards; it never
+		// changes the authorization content, so it stays out of the
+		// stale-row comparison.
+		journaled := *bound
+		check := row
+		check.ResolvedDesired = journaled.ResolvedDesired
+		if journaled != check {
 			return fmt.Errorf("%w: %s edit is no longer journaled as pending with the accepted content",
 				store.ErrLeadEditConflict, row.Field)
 		}
@@ -368,6 +417,9 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 		if err := tx.BindLeadGitHubEditCandidate(task.ID, row.Field, head); err != nil {
 			return err
 		}
+		if err := tx.ResolveLeadGitHubEditDesired(task.ID, row.Field, desired); err != nil {
+			return err
+		}
 		updated = current
 		return nil
 	})
@@ -421,6 +473,7 @@ func (e *Engine) markLeadEditDone(ctx context.Context, task *store.Task, row sto
 			}
 			want := row
 			want.Candidate = saved.Candidate
+			want.ResolvedDesired = saved.ResolvedDesired
 			if saved.State == "done" {
 				want.State = "done"
 			}

@@ -15,10 +15,14 @@ var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an a
 
 // leadDecisionPlan is the private payload of the accepted actor turn. Before
 // is the workspace HEAD recorded at controller entry, including on takeover.
+// Baselines records the per-field snapshot proofs accepted with the plan, so
+// the journal can re-verify the exact authorization baseline at delivery
+// even from a later daemon process.
 type leadDecisionPlan struct {
-	Verdict     leadResult       `json:"verdict"`
-	Before      string           `json:"before,omitempty"`
-	GitHubScope *leadGitHubScope `json:"github_scope,omitempty"`
+	Verdict     leadResult        `json:"verdict"`
+	Before      string            `json:"before,omitempty"`
+	GitHubScope *leadGitHubScope  `json:"github_scope,omitempty"`
+	Baselines   map[string]string `json:"baselines,omitempty"`
 }
 
 func publicLeadReply(ctx context.Context, source audit.ReplySource, task store.Task, summary string) string {
@@ -38,6 +42,14 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 	disposition, actorAction := store.LeadDecisionPending, leadDone
 	if verdict.Status == "answer" || verdict.Status == "needs_input" {
 		disposition, actorAction = store.LeadDecisionCompleted, leadWaiting
+	}
+	if verdict.Status == "done" && verdict.GitHubEdits != nil {
+		baselines, err := corroborateLeadSnapshotBaselines(c.task.ID, verdict.GitHubEdits)
+		if err != nil {
+			return c.rejectLeadDecision(rt, event, err, "GitHub metadata delivery was rejected. "+
+				summarizeExecutionError(err.Error())+" Cite the snapshot proof delivered with the current GitHub text, or explain the specific decision needed.")
+		}
+		plan.Baselines = baselines
 	}
 	var settledState string
 	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, actorAction, func(tx *store.Tx) error {
@@ -75,7 +87,7 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 			}
 			err = c.config.NeedsInput(tx, verdict)
 		case "done":
-			err = checkLeadGitHubEdits(tx, task, verdict.GitHubEdits, verdict.turnID, false)
+			err = checkLeadGitHubEdits(tx, task, verdict.GitHubEdits, verdict.turnID, false, plan.Baselines)
 		case "no_changes":
 			err = authorizeNoChanges(tx, task, verdict.turnID)
 		}
@@ -160,6 +172,54 @@ func (c *TaskController) rejectLeadDecision(rt *controllerActor, event SessionEv
 		return terminal
 	}
 	return err
+}
+
+// corroborateLeadSnapshotBaselines validates each cited baseline proof
+// against the latest proof this process delivered for the field. A daemon
+// restart clears that memory: a proof cited from an earlier process is
+// carried into the durable decision and re-verified at delivery, where the
+// identity-checked authoritative read must reproduce it exactly. An uncited
+// plan keeps the exact-match contract and needs no proof.
+func corroborateLeadSnapshotBaselines(taskID string, edits *leadGitHubEdits) (map[string]string, error) {
+	baselines := make(map[string]string)
+	cite := func(field string, edit *githubTextEdit) error {
+		if edit == nil || edit.Baseline == "" {
+			return nil
+		}
+		if !isLeadBaselineProof(edit.Baseline) {
+			return fmt.Errorf("%w: the %s edit cites a malformed snapshot proof", errInvalidLeadGitHubEdits, field)
+		}
+		if latest := latestLeadSnapshotProof(taskID, field); latest != "" && latest != edit.Baseline {
+			return fmt.Errorf("%w: the %s edit cites a stale snapshot proof; cite the proof delivered with the current GitHub text",
+				errInvalidLeadGitHubEdits, field)
+		}
+		baselines[field] = edit.Baseline
+		return nil
+	}
+	if err := cite(store.LeadEditIssueBody, edits.IssueBody); err != nil {
+		return nil, err
+	}
+	if err := cite(store.LeadEditPRTitle, edits.PRTitle); err != nil {
+		return nil, err
+	}
+	if len(baselines) == 0 {
+		return nil, nil
+	}
+	return baselines, nil
+}
+
+// isLeadBaselineProof reports whether value looks like a snapshot proof:
+// 64 lowercase hexadecimal digits (a SHA-256 digest).
+func isLeadBaselineProof(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 var errLeadDecisionNotClaimed = errors.New("Lead decision is no longer available to claim")

@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 25
+const schemaVersion = 26
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -889,6 +889,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 25:
+			if err := migrateV26(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -992,6 +997,7 @@ func migrateV24(tx *Tx) error {
 }
 
 // migrateV25 appends the queue and execution clocks on actor turns. Zero
+
 // preserves the absence of the event on legacy rows, and databases that
 // already carry the columns (rewound mixed-shape lineages) keep their stamps.
 func migrateV25(tx *Tx) error {
@@ -1009,6 +1015,37 @@ func migrateV25(tx *Tx) error {
 		}
 	}
 	_, err := tx.Exec(`PRAGMA user_version = 25`)
+	return err
+}
+
+// migrateV26 appends two additive columns to the Lead GitHub metadata edit
+// journal (issue #420). baseline_proof carries the opaque exact baseline
+// proof (a salted SHA-256 over the delivery-normalized authoritative text
+// and its source identity) captured from the same identity-checked snapshot
+// the Lead context delivered; rows journaled before the column existed keep
+// the empty default and stay on the exact-match delivery contract.
+// resolved_desired durably records the exact reconstructed write payload at
+// bind time, so an uncertain-write recovery proves that exact content even
+// after the write replaced the baseline. Both defaults are backward
+// compatible: legacy rows keep their exact legacy delivery behavior.
+func migrateV26(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"baseline_proof", "TEXT NOT NULL DEFAULT ''"},
+		{"resolved_desired", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM pragma_table_info('lead_github_edits') WHERE name=?
+		)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE lead_github_edits ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 26")
 	return err
 }
 

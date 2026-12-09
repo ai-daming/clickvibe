@@ -148,13 +148,19 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
 	issue *issue.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
+	// The opaque snapshot proofs published by this control phase belong to
+	// it alone; a later phase re-publishes them from its own reads.
+	defer clearLeadSnapshotProofs(task.ID)
 	var prompt, verificationDigest string
 	if issue != nil {
 		if validateReviewIssue(*issue, task, repo) == nil {
 			verificationDigest = issueReviewDigest(issue.Body)
 		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
-		prompt += e.leadGitHubEditContext(ctx, task, repo)
+		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
+			prompt += metadataContext
+			prompt += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
+		}
 		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
 		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
 			redactReviewRequirements(review.Requirements(issue.Body)), nil).prompt()
