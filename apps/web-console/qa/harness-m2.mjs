@@ -1069,16 +1069,25 @@ async function auditRequests() {
     'Unexpected detail-visit read counts (actors/run-log): ' + actorsReads + '/' + logReads,
   )
   // Audit the retention reconnects, the acknowledgement while the list is
-  // parked, the staged second resync's reclaim, and the fresh mobile stream.
+  // parked, the staged second resync's reclaim pair, and the fresh mobile
+  // stream.
   const streamCalls = reads.filter(({ path }) => path === '/api/v1/events/stream')
   check(
-    streamCalls.length === 6 && snapshot.streams === 2,
-    'Expected 6 stream calls with 2 live connections, got ' + streamCalls.length + ' and ' + snapshot.streams,
+    streamCalls.length === 7 && snapshot.streams === 2,
+    'Expected 7 stream calls with 2 live connections, got ' + streamCalls.length + ' and ' + snapshot.streams,
   )
   const resumes = streamCalls.map(({ lastEventId }) => lastEventId)
   check(
     JSON.stringify(resumes) ===
-      JSON.stringify([null, f1.preCursor, f1.resyncCursor, f1.beforeCommitCursor, f1.failureCursor, null]),
+      JSON.stringify([
+        null,
+        f1.preCursor,
+        f1.resyncCursor,
+        f1.beforeCommitCursor,
+        f1.failureCursor,
+        f1.failureResyncCursor,
+        null,
+      ]),
     'Unexpected Last-Event-ID resume sequence: ' + JSON.stringify(resumes),
   )
   // Only the stream may carry a resume cursor; every other request must
@@ -1133,8 +1142,16 @@ async function run() {
     await post('/qa/m2/tasks503', { count: 3 })
     const staged = await post('/qa/m2/resync')
     f1.failureCursor = staged.previousCursor
+    f1.failureResyncCursor = staged.resyncCursor
+    // The reclaim lands in two ledger entries: the backoff reconnect at the
+    // staged previous cursor receives the resync frame and reconnects
+    // immediately at the new cursor.
     await waitForState('desktop stream reclaimed after the staged resync', (snapshot) =>
-      snapshot.streams === 1 && snapshot.streamLastEventIds.at(-1) === f1.failureCursor ? snapshot : null,
+      snapshot.streams === 1 &&
+      snapshot.streamLastEventIds.at(-2) === f1.failureCursor &&
+      snapshot.streamLastEventIds.at(-1) === f1.failureResyncCursor
+        ? snapshot
+        : null,
     )
   })
   await verify('repo filter failure', () => repoQueryFailure(desktop))
