@@ -2739,20 +2739,25 @@ func seedExecutionRoundCreate(t *testing.T, db *Store, anchor string, round int,
 	return item
 }
 
-// TestNewestExecutionRoundAfterScope pins the cross-round fence selection
-// (issue #417 review F5): only resumed-round create rows of the same
-// conversation fence — newer update or heartbeat rows in the span never
-// do, a foreign task or recipient round is not ordering evidence, legacy
-// rows with blank task/recipient fields stay compatible, and the newest
-// qualifying row wins.
-func TestNewestExecutionRoundAfterScope(t *testing.T) {
+// TestNewerExecutionRoundEvidenceScope pins the cross-round fence
+// selection (issue #417 review F5): only resumed-round create rows of the
+// same conversation with QUALIFYING superseding evidence fence — a
+// confirmed card receipt, or a refused create whose matched durable
+// refusal fallback took responsibility for the newer state. A merely
+// pending round never masks an older confirmed one, a sent row without a
+// receipt and without a replacement (plain progress refused into the
+// silent contract) is not evidence, newer update or heartbeat rows in the
+// span never do, a foreign task or recipient round is not ordering
+// evidence, legacy rows with blank task/recipient fields stay compatible,
+// and the newest qualifying row wins.
+func TestNewerExecutionRoundEvidenceScope(t *testing.T) {
 	ctx := context.Background()
 	db := openTopicTimelineStore(t)
 	anchor := executionTestAnchor + "/resume/2"
 	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
 
 	// No round rows yet.
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("empty namespace = %v, want ErrNotFound", err)
 	}
 
@@ -2767,71 +2772,218 @@ func TestNewestExecutionRoundAfterScope(t *testing.T) {
 		RootMessageID: "om_topic_root", Payload: heartbeatPayload}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("heartbeat row fenced: %v", err)
 	}
 
 	// A foreign-task round never fences.
 	seedExecutionRoundCreate(t, db, executionTestAnchor, 9, "other-task", "bot", "oc_chat", "om_topic_root", false)
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign-task round fenced: %v", err)
 	}
 
 	// A round on another chat never fences this conversation.
 	seedExecutionRoundCreate(t, db, executionTestAnchor, 11, "t1", "bot", "oc_elsewhere", "om_topic_root", false)
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign-chat round fenced: %v", err)
 	}
 
 	// A round on another root never fences this conversation.
 	seedExecutionRoundCreate(t, db, executionTestAnchor, 12, "t1", "bot", "oc_chat", "om_other_root", false)
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign-root round fenced: %v", err)
 	}
 
-	// Legacy rows with blank task and recipient fields stay compatible:
-	// a blank-task, blank-bot/chat round still fences a scoped deciding row.
-	legacyKey := fmt.Sprintf("%s/resume/13", executionTestAnchor)
+	// A merely pending round carries no superseding evidence.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 13, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pending round fenced: %v", err)
+	}
+
+	// A sent row without a receipt and without a replacement — a plain
+	// progress create resolved into the silent refusal contract — is not
+	// evidence either.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 14, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, fmt.Sprintf("%s/resume/14", executionTestAnchor), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("sent-empty round without replacement fenced: %v", err)
+	}
+
+	// A sent row whose only proof is an UNMATCHED replacement (archived
+	// snapshot anchored on another round) is not evidence.
+	mismatched := seedExecutionRoundCreate(t, db, executionTestAnchor, 15, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, mismatched.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	otherPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "x",
+		ArchivedExecutionCard: &IntakeCard{Anchor: executionTestAnchor + "/resume/other", CardOnly: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + mismatched.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: otherPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mismatched replacement fenced: %v", err)
+	}
+
+	// A raw row with blank bot/chat and no binding has no routing at all:
+	// its card could never reach this topic, so it is not ordering
+	// evidence even when sent.
+	unroutableKey := fmt.Sprintf("%s/resume/16", executionTestAnchor)
+	unroutablePayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: unroutableKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: unroutableKey, Payload: unroutablePayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, unroutableKey, "om_unroutable_card"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unroutable blank round fenced: %v", err)
+	}
+
+	// Legacy rows with a blank task but explicit routing stay compatible
+	// and fence once they carry qualifying evidence.
+	legacyKey := fmt.Sprintf("%s/resume/17", executionTestAnchor)
 	legacyPayload, err := json.Marshal(OutboundPayload{
 		IntakeCard: &IntakeCard{Anchor: legacyKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: legacyKey, Payload: legacyPayload}); err != nil {
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: legacyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: legacyPayload}); err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy pending round fenced: %v", err)
+	}
+	if err := db.CompleteOutbox(ctx, legacyKey, "om_legacy_card"); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
 	if err != nil || legacy.Key != legacyKey {
-		t.Fatalf("legacy blank-scope round did not fence: %+v %v", legacy, err)
+		t.Fatalf("legacy blank-task round did not fence: %+v %v", legacy, err)
 	}
 
-	// The newest same-scope round wins, and the afterID cursor holds.
-	sameTask := seedExecutionRoundCreate(t, db, executionTestAnchor, 14, "t1", "bot", "oc_chat", "om_topic_root", false)
-	if _, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", sameTask.ID, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("afterID cursor ignored: %v", err)
+	// A refused create with a MATCHED durable replacement qualifies even
+	// without a receipt.
+	refused := seedExecutionRoundCreate(t, db, executionTestAnchor, 18, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, refused.Key, ""); err != nil {
+		t.Fatal(err)
 	}
-	seedExecutionRoundCreate(t, db, executionTestAnchor, 15, "t1", "bot", "oc_chat", "om_topic_root", true)
-	newest := seedExecutionRoundCreate(t, db, executionTestAnchor, 16, "t1", "bot", "oc_chat", "om_topic_root", true)
-	round, err := db.NewestExecutionRoundAfter(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
-	if err != nil || round.Key != newest.Key || round.Status != OutboxSent {
-		t.Fatalf("newest same-scope round = %+v %v, want %s sent", round, err, newest.Key)
+	refusedPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "x",
+		ArchivedExecutionCard: &IntakeCard{Anchor: refused.Key, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + refused.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: refusedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != refused.Key {
+		t.Fatalf("refused round with matched replacement did not fence: %+v %v", round, err)
+	}
+
+	// Any qualifying round counts: a newer still-pending round never masks
+	// an older confirmed one.
+	older := seedExecutionRoundCreate(t, db, executionTestAnchor, 20, "t1", "bot", "oc_chat", "om_topic_root", true)
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 21, "t1", "bot", "oc_chat", "om_topic_root", false)
+	round, err = db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", legacy.ID, scope, "om_topic_root")
+	if err != nil || round.Key != older.Key {
+		t.Fatalf("pending newer round masked the confirmed older round: %+v %v, want %s", round, err, older.Key)
+	}
+
+	// The newest qualifying round wins, and the afterID cursor holds.
+	newest := seedExecutionRoundCreate(t, db, executionTestAnchor, 22, "t1", "bot", "oc_chat", "om_topic_root", true)
+	round, err = db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != newest.Key || round.Status != OutboxSent || round.MessageID == "" {
+		t.Fatalf("newest same-scope round = %+v %v, want %s sent with receipt", round, err, newest.Key)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", newest.ID, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("afterID cursor ignored: %v", err)
 	}
 }
 
+// TestNewerExecutionRoundEvidenceBindingScope pins the effective-recipient
+// resolution (issue #417 review F5): raw round rows with blank bot/chat
+// inherit the thread binding exactly like the delivery pending query, so a
+// binding-routed round fences while a row explicitly bound to another
+// topic does not.
+func TestNewerExecutionRoundEvidenceBindingScope(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	if _, err := db.ReserveExternalBinding(ctx, Binding{
+		IssueKey: "o/r#1", Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root",
+	}, Outbox{Key: "test:binding:round-fence:root"}); err != nil {
+		t.Fatal(err)
+	}
+	// A raw legacy row with blank bot/chat/root inherits the binding's
+	// routing; once confirmed it fences the binding-scoped deciding row.
+	blankKey := fmt.Sprintf("%s/resume/5", executionTestAnchor)
+	blankPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: blankKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: blankKey, IssueKey: "o/r#1", Payload: blankPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, blankKey, "om_blank_card"); err != nil {
+		t.Fatal(err)
+	}
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != blankKey {
+		t.Fatalf("binding-routed blank round did not fence: %+v %v", round, err)
+	}
+
+	// An explicitly foreign topic is not ordering evidence even though the
+	// binding would fill blank roots on this issue.
+	foreignKey := fmt.Sprintf("%s/resume/7", executionTestAnchor)
+	foreignPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: foreignKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignKey, IssueKey: "o/r#1",
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_explicit_other_root", Payload: foreignPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, foreignKey, "om_foreign_card"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", blankKeyLast(round), scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("explicit foreign-root round fenced: %v", err)
+	}
+	// The deciding row's root resolved through the binding must also
+	// compare equal for the binding-routed round above (blank root row
+	// inherits om_topic_root, scopeRoot om_topic_root → match) — and the
+	// explicit mismatch above is skipped regardless of the binding.
+}
+
+func blankKeyLast(round Outbox) int { return round.ID }
+
 // TestExecutionRoundFencePlanIsIndexBound pins the cross-round fence plan
 // (issue #417 review F5): the walk stays inside the bounded
-// <firstAnchor>/resume/ key range — no full outbox scan.
+// <firstAnchor>/resume/ key range with the binding-aware effective
+// recipient filter — no full outbox scan.
 func TestExecutionRoundFencePlanIsIndexBound(t *testing.T) {
 	db := openTopicTimelineStore(t)
 	firstAnchor := "execution-card:o/r#1"
-	query := "SELECT " + outboxColumns + " FROM outbox" +
-		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC"
-	plan, err := explain(t, db, query, firstAnchor+"/resume/", firstAnchor+"/resume0", 0)
+	plan, err := explain(t, db, newerRoundEvidenceQuery, 0, "bot", "oc_chat", firstAnchor+"/resume/", firstAnchor+"/resume0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(plan, " | ")
-	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+	if strings.Contains(joined, "SCAN o") || !strings.Contains(joined, "SEARCH o USING") {
 		t.Fatalf("round fence plan is not index-bound: %s", joined)
 	}
 	t.Logf("round fence plan: %s", joined)

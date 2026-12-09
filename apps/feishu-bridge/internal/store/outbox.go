@@ -2036,13 +2036,6 @@ func executionClosureEligible(card *IntakeCard) bool {
 	return card != nil && (card.Finished || card.WaitingForInput)
 }
 
-// executionFirstAnchor cuts a card anchor back to its conversation's first
-// anchor: the segment before the first /resume/ step.
-func executionFirstAnchor(anchor string) string {
-	first, _, _ := strings.Cut(anchor, "/resume/")
-	return first
-}
-
 // executionRoundCreateSegment reports whether key is a resumed-round create
 // row of firstAnchor: exactly one further segment <n> after the
 // <firstAnchor>/resume/ prefix. Rows with a further segment (update rows,
@@ -2074,17 +2067,88 @@ func executionRoundCreateSegment(firstAnchor, key string) bool {
 // foreign task or another topic's round is not ordering evidence for this
 // conversation. ErrNotFound when no qualifying round exists; iteration
 // errors outrank the negative answer.
-func (s *Store) NewestExecutionRoundAfter(ctx context.Context, firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string) (Outbox, error) {
-	rows, err := s.db.Query(
-		"SELECT "+outboxColumns+" FROM outbox"+
-			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC",
-		firstAnchor+"/resume/", firstAnchor+"/resume0", afterID)
+// aliasedOutboxColumns mirrors outboxColumns with the outbox table alias
+// used by joined fence reads; scanOutbox scans positionally.
+const aliasedOutboxColumns = "o.id,o.key,o.bot,o.chat_id,o.thread_id,o.root_message_id,o.issue_key," +
+	"o.message_id,o.payload,o.root,o.first_attempt_at,o.status,o.created_at"
+
+// newerRoundEvidenceQuery walks one conversation's resumed-round span with
+// the same binding-aware effective-recipient filter the delivery pending
+// query applies (PendingOutbox): raw rows with blank bot/chat inherit the
+// thread binding, so routing-equivalent rounds fence and explicitly
+// mismatched recipients do not. The last column is the binding-resolved
+// raw root for the effective-topic comparison.
+const newerRoundEvidenceQuery = "SELECT " + aliasedOutboxColumns +
+	", CASE WHEN b.bot != '' THEN COALESCE(b.root_message_id,'') ELSE '' END" +
+	newerOutboxInRecipient +
+	" AND o.key >= ? AND o.key < ?" +
+	" ORDER BY o.id DESC"
+
+// executionRoundSuperseding reports whether one same-scope newer round
+// create row carries qualifying superseding evidence (issue #417 review
+// F5): a confirmed Feishu card receipt, or a definitively refused create
+// whose matched durable refusal fallback row (execution-fallback:<row
+// key>, archived snapshot anchored on the same round) took responsibility
+// for the newer state. A sent row without a receipt and without that
+// replacement — a plain progress create resolved into the silent refusal
+// contract — proves nothing about what the topic shows and is not
+// evidence, and neither is a merely pending or parked round.
+func (s *Store) executionRoundSuperseding(ctx context.Context, candidate Outbox) bool {
+	if candidate.Status != OutboxSent {
+		return false
+	}
+	if candidate.MessageID != "" {
+		return true
+	}
+	var payload []byte
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT payload FROM outbox WHERE key = ?", ExecutionFallbackKeyPrefix+candidate.Key,
+	).Scan(&payload); err != nil {
+		return false
+	}
+	var p OutboundPayload
+	if json.Unmarshal(payload, &p) != nil || p.ArchivedExecutionCard == nil {
+		return false
+	}
+	return p.ArchivedExecutionCard.Anchor == candidate.Key
+}
+
+// NewerExecutionRoundEvidence returns the newest same-scope resumed-round
+// create row of firstAnchor enqueued after afterID that carries qualifying
+// superseding evidence (issue #417 review F5): the durable cross-round
+// fence for stranded refusal fallbacks. A newer round of the same
+// conversation — its accepted reply or resumed work supersedes the older
+// round's wait/closure — orders above the stranded row's derived text, so
+// the caller never stages or sends that text below it. The walk is the
+// bounded <firstAnchor>/resume/ key range joined to the thread binding
+// (same index range and effective-recipient rules the pending delivery
+// query applies; per-row JSON decoded in Go — no per-row SQL JSON
+// extraction); non-create rows in the span (updates, heartbeats) never
+// qualify, so checkpoint or heartbeat activity cannot coalesce a
+// still-current wait. ANY qualifying round in the span counts — a newer
+// still-pending round never masks an older one's confirmed delivery. Task
+// scope is blank-compatible, and the topic comparison resolves blank raw
+// roots through the binding; legacy rows with missing fields fence and are
+// fenced exactly as before, while a foreign task or another topic's round
+// is not ordering evidence for this conversation. ErrNotFound when no
+// qualifying round exists; iteration errors outrank the negative answer.
+func (s *Store) NewerExecutionRoundEvidence(ctx context.Context, firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string) (Outbox, error) {
+	rows, err := s.db.QueryContext(ctx, newerRoundEvidenceQuery,
+		afterID, scope.Bot, scope.ChatID, firstAnchor+"/resume/", firstAnchor+"/resume0")
 	if err != nil {
 		return Outbox{}, err
 	}
-	defer rows.Close()
+	// The single-connection pool forbids nested queries while rows are
+	// open, so the scope-filtered candidates are collected first and the
+	// superseding-evidence point reads run after the walk closes.
+	type roundCandidate struct {
+		row      Outbox
+		bindRoot string
+	}
+	var candidates []roundCandidate
 	for rows.Next() {
-		candidate, err := scanOutbox(rows)
+		var bindRoot string
+		candidate, err := scanOutboxExtra(rows, &bindRoot)
 		if err != nil {
 			return Outbox{}, err
 		}
@@ -2101,21 +2165,33 @@ func (s *Store) NewestExecutionRoundAfter(ctx context.Context, firstAnchor, task
 		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
 			continue
 		}
-		// Recipient/topic scope: a round on another bot, chat or root never
-		// orders above this conversation's text.
+		// Topic scope: effective bot and chat are already filtered in SQL;
+		// the root resolves payload reply, raw root, then the binding — a
+		// round on another root never orders above this conversation's text.
 		candRoot := p.ReplyTo
 		if candRoot == "" {
 			candRoot = candidate.RootMessageID
+			if candRoot == "" {
+				candRoot = bindRoot
+			}
 		}
-		if (scope.Bot != "" && candidate.Bot != "" && scope.Bot != candidate.Bot) ||
-			(scope.ChatID != "" && candidate.ChatID != "" && scope.ChatID != candidate.ChatID) ||
-			(scopeRoot != "" && candRoot != "" && scopeRoot != candRoot) {
+		if scopeRoot != "" && candRoot != "" && scopeRoot != candRoot {
 			continue
 		}
-		return candidate, nil
+		candidates = append(candidates, roundCandidate{row: candidate, bindRoot: bindRoot})
 	}
 	if err := rows.Err(); err != nil {
 		return Outbox{}, err
+	}
+	rows.Close()
+	// Newest first: the walk order already holds, and ANY qualifying round
+	// in the span counts — a newer still-pending round never masks an older
+	// one's confirmed delivery.
+	for _, candidate := range candidates {
+		if !s.executionRoundSuperseding(ctx, candidate.row) {
+			continue
+		}
+		return candidate.row, nil
 	}
 	return Outbox{}, ErrNotFound
 }

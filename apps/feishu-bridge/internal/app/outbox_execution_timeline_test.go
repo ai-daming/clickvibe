@@ -2172,32 +2172,147 @@ func TestStrandedWaitCrossRoundFence(t *testing.T) {
 		queueStrandedWaitRow(t, ctx, h, round, waitKey)
 		return fx, h, ctx, waitKey
 	}
-	t.Run("stage fenced while newer round pending in the same batch", func(t *testing.T) {
+	t.Run("pending round preserves the staged wait, dispatch fenced once the card resolves", func(t *testing.T) {
 		fx, h, ctx, waitKey := newHarness(t)
 		round2 := queueNextRound(t, ctx, h, firstAnchor, 5, "改用方案B", "t1")
-		// One poll resolves the batch: the stranded wait decides first,
-		// fences against the still-pending round (its derived text would
-		// only ever dispatch after the round's own dispatch), and the round
-		// card lands with the newest answer.
+		// One poll resolves the batch: a merely pending round never erases
+		// the still-current wait (the closure stages durably), then the
+		// round card lands with the newest answer.
 		h.pollOutbox(t, ctx)
+		derived := store.ExecutionFallbackKeyPrefix + waitKey
+		if staged, err := h.db.OutboxItem(ctx, derived); err != nil || staged.Status != store.OutboxPending {
+			t.Fatalf("derived wait row = %+v, %v; want durably staged while the round is pending", staged, err)
+		}
 		h.pollOutbox(t, ctx)
-		if strings.Contains(strings.Join(fx.texts(), "\n"), "等待补充信息") {
-			t.Fatalf("obsolete wait text delivered: %q", fx.texts())
-		}
-		if status, receipt, marker := execCardRowState(t, ctx, h, waitKey); status != store.OutboxSent || receipt != "" || marker != "" {
-			t.Fatalf("fenced wait row = %s/%q/%q; want silent sent", status, receipt, marker)
-		}
-		if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+waitKey); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("fenced wait staged a derived row: %v", err)
-		}
 		if status, receipt, _ := execCardRowState(t, ctx, h, round2); status != store.OutboxSent || receipt == "" {
 			t.Fatalf("new round card did not land: %s/%q", status, receipt)
 		}
 		if !strings.Contains(fx.createdCard(), "改用方案B") {
 			t.Fatalf("new card lost the latest answer: %q", fx.createdCard())
 		}
+		// The next dispatch sees the confirmed receipt and resolves the
+		// staged text without sending: the obsolete wait never lands below
+		// the newer round.
+		h.pollOutbox(t, ctx)
+		if strings.Contains(strings.Join(fx.texts(), "\n"), "等待补充信息") {
+			t.Fatalf("obsolete wait text delivered: %q", fx.texts())
+		}
+		if status, receipt, marker := execCardRowState(t, ctx, h, waitKey); status != store.OutboxSent || receipt != "" || marker != "" {
+			t.Fatalf("staged-over wait row = %s/%q/%q; want silent sent", status, receipt, marker)
+		}
+		if resolved, err := h.db.OutboxItem(ctx, derived); err != nil || resolved.Status != store.OutboxSent || resolved.MessageID != "" {
+			t.Fatalf("fenced derived row = %+v, %v; want resolved without a receipt", resolved, err)
+		}
 		if fx.patches.Load() != 0 {
 			t.Fatalf("frozen card patched %d times", fx.patches.Load())
+		}
+	})
+	t.Run("sent-empty newer round without replacement is not evidence", func(t *testing.T) {
+		fx, h, ctx, _ := newHarness(t)
+		// A plain progress create refused into the silent contract completes
+		// sent without a receipt and without any text conversion: nothing
+		// visible or recoverable exists above, so it must not fence.
+		h.pollOutbox(t, ctx) // stages the derived wait text
+		emptyRound := queueNextRound(t, ctx, h, firstAnchor, 5, "改用方案B", "t1")
+		if err := h.db.CompleteOutbox(ctx, emptyRound, ""); err != nil {
+			t.Fatal(err)
+		}
+		if status, receipt, _ := execCardRowState(t, ctx, h, emptyRound); status != store.OutboxSent || receipt != "" {
+			t.Fatalf("empty round row = %s/%q; want sent without a receipt", status, receipt)
+		}
+		h.pollOutbox(t, ctx)
+		texts := fx.texts()
+		if len(texts) != 2 || !strings.Contains(texts[1], "等待补充信息") {
+			t.Fatalf("wait coalesced against a sent-empty round with no replacement: %q", texts)
+		}
+	})
+	t.Run("sent-empty round at stage keeps the closure staged and deliverable", func(t *testing.T) {
+		fx, h, ctx, waitKey := newHarness(t)
+		// The newer create definitively failed before the closure decided:
+		// nothing visible or recoverable exists, so the wait must not be
+		// erased and must keep its recovery path.
+		emptyRound := queueNextRound(t, ctx, h, firstAnchor, 5, "改用方案B", "t1")
+		if err := h.db.CompleteOutbox(ctx, emptyRound, ""); err != nil {
+			t.Fatal(err)
+		}
+		h.pollOutbox(t, ctx)
+		derived := store.ExecutionFallbackKeyPrefix + waitKey
+		if staged, err := h.db.OutboxItem(ctx, derived); err != nil || staged.Status != store.OutboxPending {
+			t.Fatalf("closure erased by a sent-empty round: %+v %v", staged, err)
+		}
+		h.pollOutbox(t, ctx)
+		texts := fx.texts()
+		if len(texts) != 2 || !strings.Contains(texts[1], "等待补充信息") {
+			t.Fatalf("still-current wait lost its bottom text after a failed newer create: %q", texts)
+		}
+	})
+	t.Run("refused newer round with matched replacement supersedes at stage", func(t *testing.T) {
+		// The newer create was definitively refused and its own durable
+		// fallback row took responsibility for the newer state: the older
+		// closure silently yields, and the replacement still delivers.
+		fx := &execCardFixture{rejectNextReviewCreate: true}
+		h := newExecCardHarness(t, fx)
+		ctx := t.Context()
+		round1 := firstAnchor + "/resume/2"
+		stageRefusedRound(t, ctx, h, fx, round1)
+		h.pollOutbox(t, ctx) // initial refusal text sends
+		round2 := round2Key(firstAnchor, 5)
+		round2Payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+			IntakeCard: &store.IntakeCard{Anchor: round2, CardOnly: true, ReplyCard: true, Phase: "queued",
+				ExecutionSteps: []store.ExecutionStep{{Text: "收到回复（飞书）：改用方案B"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: round2, Bot: testBotName, ChatID: testChatID,
+			RootMessageID: "om_root1", ThreadID: "om_thread", Payload: round2Payload}); err != nil {
+			t.Fatal(err)
+		}
+		fx.rejectNextReviewCreate = true // re-arm the one-shot definite refusal
+		fx.failNextCardReply.Store(true)
+		h.pollOutbox(t, ctx) // round2 is definitively refused and durably converted
+		waitKey := round1 + "/update/state/needs_input/13"
+		queueStrandedWaitRow(t, ctx, h, round1, waitKey)
+		h.pollOutbox(t, ctx) // closure decision: qualifying replacement supersedes
+		if status, receipt, marker := execCardRowState(t, ctx, h, waitKey); status != store.OutboxSent || receipt != "" || marker != "" {
+			t.Fatalf("superseded closure row = %s/%q/%q; want silent sent", status, receipt, marker)
+		}
+		if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+waitKey); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("superseded closure staged a derived row: %v", err)
+		}
+		h.pollOutbox(t, ctx) // the newer round's replacement delivers its state
+		texts := fx.texts()
+		if len(texts) < 2 || !strings.Contains(texts[len(texts)-1], "改用方案B") {
+			t.Fatalf("newer round replacement lost the newest state: %q", texts)
+		}
+	})
+	t.Run("anchor probe failure keeps the text pending unsent", func(t *testing.T) {
+		fx := &execCardFixture{rejectNextReviewCreate: true}
+		h := newExecCardHarness(t, fx)
+		ctx := t.Context()
+		// A legacy staged row whose archived anchor row does not exist:
+		// the fence cannot decide and must not release the send.
+		legacyPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+			Text: "等待补充信息", ArchivedExecutionCard: &store.IntakeCard{
+				Anchor: firstAnchor + "/resume/99", CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		derived := store.ExecutionFallbackKeyPrefix + firstAnchor + "/resume/99/update/state/needs_input/13"
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: derived, Bot: testBotName, ChatID: testChatID,
+			RootMessageID: "om_root1", ThreadID: "om_thread", Payload: legacyPayload}); err != nil {
+			t.Fatal(err)
+		}
+		h.pollOutbox(t, ctx)
+		h.pollOutbox(t, ctx)
+		if strings.Contains(strings.Join(fx.texts(), "\n"), "等待补充信息") {
+			t.Fatalf("undecidable fence released the send: %q", fx.texts())
+		}
+		if status, receipt, _ := execCardRowState(t, ctx, h, derived); status != store.OutboxPending || receipt != "" {
+			t.Fatalf("undecidable row = %s/%q; want pending unsent", status, receipt)
+		}
+		logs := fx.logs.String()
+		if !strings.Contains(logs, "execution fallback cross-round fence read failed; row stays pending unsent") {
+			t.Fatalf("undecidable fence lost its bounded log line: %q", logs)
 		}
 	})
 	t.Run("staged text still delivers first while the round is pending", func(t *testing.T) {
@@ -2220,6 +2335,46 @@ func TestStrandedWaitCrossRoundFence(t *testing.T) {
 		}
 		if status, receipt, _ := execCardRowState(t, ctx, h, round2); status != store.OutboxSent || receipt == "" {
 			t.Fatalf("new round card did not land: %s/%q", status, receipt)
+		}
+		if fx.patches.Load() != 0 {
+			t.Fatalf("frozen card patched %d times", fx.patches.Load())
+		}
+	})
+	t.Run("older confirmed round still fences despite a newer pending round", func(t *testing.T) {
+		// Round B was confirmed delivered, then round C was merely enqueued:
+		// C carries no superseding evidence yet, so it must not mask B — the
+		// staged text still fences against B's receipt.
+		fx := &execCardFixture{rejectNextReviewCreate: true}
+		h := newExecCardHarness(t, fx)
+		ctx := t.Context()
+		roundQ := firstAnchor + "/resume/2"
+		stageRefusedRound(t, ctx, h, fx, roundQ)
+		h.pollOutbox(t, ctx) // initial refusal text sends
+		roundB := queueNextRound(t, ctx, h, firstAnchor, 5, "改用方案B", "t1")
+		h.pollOutbox(t, ctx) // B's card resolves above with a receipt
+		if status, receipt, _ := execCardRowState(t, ctx, h, roundB); status != store.OutboxSent || receipt == "" {
+			t.Fatalf("round B card did not land: %s/%q", status, receipt)
+		}
+		queueNextRound(t, ctx, h, firstAnchor, 8, "再改方案C", "t1") // C stays pending
+		legacyPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", ExecutionTaskID: "t1",
+			Text: "等待补充信息", ArchivedExecutionCard: &store.IntakeCard{
+				Anchor: roundQ, CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		derived := store.ExecutionFallbackKeyPrefix + roundQ + "/update/state/needs_input/13"
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: derived, Bot: testBotName, ChatID: testChatID,
+			RootMessageID: "om_root1", ThreadID: "om_thread", Payload: legacyPayload}); err != nil {
+			t.Fatal(err)
+		}
+		texts := fx.texts()
+		h.pollOutbox(t, ctx)
+		h.pollOutbox(t, ctx)
+		if len(fx.texts()) != len(texts) {
+			t.Fatalf("wait text landed below the confirmed round: %q", fx.texts())
+		}
+		if status, receipt, _ := execCardRowState(t, ctx, h, derived); status != store.OutboxSent || receipt != "" {
+			t.Fatalf("fenced row = %s/%q; want resolved without a receipt", status, receipt)
 		}
 		if fx.patches.Load() != 0 {
 			t.Fatalf("frozen card patched %d times", fx.patches.Load())
@@ -2433,8 +2588,12 @@ func TestConsoleReplyRoundFencesStrandedWait(t *testing.T) {
 	if len(fx.texts()) != len(prior) {
 		t.Fatalf("obsolete waiting text landed under the next round: texts=%q card POSTs=%d PATCH=%d", fx.texts(), fx.cardReplies.Load(), fx.patches.Load())
 	}
-	if _, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+waiting.Key); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("fenced wait staged a derived text row: %v", err)
+	// The wait was durably staged while the round was still pending (it is
+	// never erased on enqueue alone), then resolved without sending once
+	// the round card's receipt proved the newer round orders above it.
+	if staged, err := h.db.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+waiting.Key); err != nil ||
+		staged.Status != store.OutboxSent || staged.MessageID != "" {
+		t.Fatalf("fenced wait derived row = %+v, %v; want durably staged then resolved without a receipt", staged, err)
 	}
 	joined := strings.Join(fx.texts(), "\n")
 	if strings.Contains(joined, "等待补充信息") {

@@ -527,7 +527,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		// and owns the row's completion; false keeps today's silent contract
 		// (no refusal proof, foreign task, ordinary progress rows).
 		if execution && item.Key != card.Anchor && (card.Finished || card.WaitingForInput) {
-			if a.resolveStrandedExecutionClosure(ctx, item, card, p, completeEmpty) {
+			if a.resolveStrandedExecutionClosure(ctx, item, anchor, card, p, completeEmpty) {
 				return true
 			}
 		}
@@ -601,7 +601,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 // took ownership of the row's completion; false falls back to the ordinary
 // silent completion (no proof, foreign task or topic, ordinary progress
 // rows).
-func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Outbox, card *store.IntakeCard, p *store.OutboundPayload, completeEmpty func()) bool {
+func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Outbox, anchor store.Outbox, card *store.IntakeCard, p *store.OutboundPayload, completeEmpty func()) bool {
 	phase := cardDeliveryPhase(card, item.Key)
 	fallback, err := a.Store.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+card.Anchor)
 	if errors.Is(err, store.ErrNotFound) {
@@ -656,18 +656,21 @@ func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Ou
 		completeEmpty()
 		return true
 	}
-	// Issue #417 review F5: a newer resumed round of the same conversation
-	// supersedes the stranded wait/closure. Existence alone fences the
-	// stage: the derived row's dispatch always comes after the round's own
-	// dispatch (a still-pending round delivers within this batch or the
-	// next, before any later-staged text), so staging could only ever land
-	// the obsolete wait below the newer round's card or refusal text. The
-	// round — opened by the accepted reply or resumed work that ended the
-	// wait — carries the conversation forward, and when its own create is
-	// refused its fallback keeps the latest state representable. Heartbeat
-	// or checkpoint activity never qualifies as a round.
+	// Issue #417 review F5: qualifying newer-round evidence — a confirmed
+	// card receipt, or a definitively refused create whose matched durable
+	// refusal fallback took responsibility for the newer state — supersedes
+	// the stranded wait/closure and keeps the silent completion: the derived
+	// row could only land below that receipt or replacement text. A merely
+	// pending round, or a round resolved without any visible or recoverable
+	// replacement (sent-empty plain progress, parked), never erases the
+	// still-current wait here: the closure stages durably and the dispatch
+	// boundary re-decides on the then-current evidence. Heartbeat or
+	// checkpoint activity never qualifies as a round.
 	firstAnchor, _, _ := strings.Cut(card.Anchor, "/resume/")
-	_, roundErr := a.Store.NewestExecutionRoundAfter(ctx, firstAnchor, p.ExecutionTaskID, item.ID, item, closureRoot)
+	// The cursor is the closure's own round create row id, not the closure
+	// row's id: a newer round can be enqueued before the closure row (the
+	// SSE event order) and must still supersede it (issue #417 review F5).
+	_, roundErr := a.Store.NewerExecutionRoundEvidence(ctx, firstAnchor, p.ExecutionTaskID, anchor.ID, item, closureRoot)
 	if roundErr != nil && !errors.Is(roundErr, store.ErrNotFound) {
 		if ctx.Err() == nil {
 			a.logger().Warn("execution closure cross-round fence read failed; row stays pending",
@@ -676,7 +679,7 @@ func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Ou
 		return true
 	}
 	if roundErr == nil {
-		completeEmpty() // the newer round orders above anything this row could stage
+		completeEmpty() // the newer round's receipt or replacement orders above anything this row could stage
 		return true
 	}
 	newer, err := a.Store.NewerExecutionClosureExists(ctx, item, card.Anchor, p.ExecutionTaskID)
@@ -1009,19 +1012,27 @@ func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayloa
 // the cross-round fence (issue #417 review F5): a staged refusal fallback —
 // a refused create's initial text or a stranded closure's derived bottom
 // text — must never be SENT once a newer resumed round of the same
-// conversation has already resolved above it (the round create row is
-// sent: confirmed card delivery, or a definitively refused create whose
-// own fallback text dispatches after this row). It runs before the first
-// send and before every retry of a pending row, decides on durable row
-// evidence only, and never rewrites the payload or UUID; a fenced row
-// completes without a receipt — an unproven round send never counts as
-// delivered, so a merely pending (including parked-pending) round keeps
-// the staged text eligible: id order still lands it above the round's own
-// dispatch, chronologically. A fence-read failure or an unscopeable legacy
-// payload sends the staged text unchanged. True means the caller must not
-// send: the row was completed, or a persistence failure left it pending
-// for the next poll's deterministic re-fence.
+// conversation has already resolved above it with qualifying evidence: a
+// confirmed card receipt, or a definitively refused create whose matched
+// durable refusal fallback took responsibility for the newer state. It
+// runs before the first send and before every retry of a pending row,
+// decides on durable row evidence only, and never rewrites the payload or
+// UUID; a fenced row completes without a receipt — an unproven round send
+// never counts as delivered, so a merely pending (including parked
+// pending) round, or a round resolved without any visible or recoverable
+// replacement (sent-empty plain progress), keeps the staged text eligible:
+// id order still lands it above a pending round's own dispatch, and an
+// empty round left nothing above to misorder against. The cursor is the
+// text's own round create row id, not the deciding row's id: rounds
+// enqueued between the stage decision and the derived row's insert (the
+// SSE race), or rows staged by an older binary, still fence. Every fence
+// read failure — anchor probe, evidence walk, completion — keeps the row
+// pending UNSENT with a bounded redacted cause; the check guards this very
+// send, so an undecided fence never releases it. True means the caller
+// must not send: the row was completed, or a persistence failure left it
+// pending for the next poll's deterministic re-fence.
 func (a *App) fenceExecutionFallbackBelowNewerRound(ctx context.Context, item store.Outbox, p *store.OutboundPayload) bool {
+	const phase = "execution:fallback-text"
 	arch := p.ArchivedExecutionCard
 	if arch == nil || !strings.HasPrefix(arch.Anchor, executionCardAnchorPrefix) {
 		return false // no scopeable anchor: never coalesce on a guess
@@ -1031,33 +1042,30 @@ func (a *App) fenceExecutionFallbackBelowNewerRound(ctx context.Context, item st
 	// row's insert (the SSE race), or rows staged by an older binary, still
 	// fence (issue #417 review F5).
 	roundAnchor, err := a.Store.OutboxItem(ctx, arch.Anchor)
-	if errors.Is(err, store.ErrNotFound) {
-		return false // the text's own round row is gone: never coalesce on a guess
-	}
 	if err != nil {
 		if ctx.Err() == nil {
-			a.logger().Warn("execution fallback cross-round fence read failed; sending staged text",
-				"key", item.Key, "phase", "execution:fallback-text",
+			a.logger().Warn("execution fallback cross-round fence read failed; row stays pending unsent",
+				"key", item.Key, "phase", phase,
 				"persist_cause", store.RootReactionPersistenceCause(err))
 		}
-		return false
+		return true
 	}
 	firstAnchor, _, _ := strings.Cut(arch.Anchor, "/resume/")
 	root := p.ReplyTo
 	if root == "" {
 		root = item.RootMessageID
 	}
-	round, err := a.Store.NewestExecutionRoundAfter(ctx, firstAnchor, p.ExecutionTaskID, roundAnchor.ID, item, root)
+	round, err := a.Store.NewerExecutionRoundEvidence(ctx, firstAnchor, p.ExecutionTaskID, roundAnchor.ID, item, root)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		if ctx.Err() == nil {
-			a.logger().Warn("execution fallback cross-round fence read failed; sending staged text",
-				"key", item.Key, "phase", "execution:fallback-text",
+			a.logger().Warn("execution fallback cross-round fence read failed; row stays pending unsent",
+				"key", item.Key, "phase", phase,
 				"persist_cause", store.RootReactionPersistenceCause(err))
 		}
-		return false
+		return true
 	}
-	if err != nil || round.Status != store.OutboxSent {
-		return false // no resolved newer round above: the staged text still orders first
+	if err != nil {
+		return false // no qualifying newer round: the staged text still orders first or lands on an empty topic
 	}
 	if cerr := a.Store.CompleteOutbox(ctx, item.Key, ""); cerr != nil && ctx.Err() == nil {
 		a.logger().Warn("execution fallback cross-round fence completion failed; row stays pending unsent",
@@ -1067,7 +1075,7 @@ func (a *App) fenceExecutionFallbackBelowNewerRound(ctx context.Context, item st
 	}
 	if ctx.Err() == nil {
 		a.logger().Info("execution fallback resolved without sending; a newer round orders above it",
-			"key", item.Key, "phase", "execution:fallback-text", "round", round.Key)
+			"key", item.Key, "phase", phase, "round", round.Key)
 	}
 	return true
 }
