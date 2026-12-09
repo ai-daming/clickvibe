@@ -66,45 +66,47 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput
-			// A natural reply always resumes into the normal Lead execution
-			// phase and rides the mailbox as a human_reply message.
-			task.ResumeState = store.Running
-			// Leaving needs_input is human recovery (daemon.md §6.3): a drift
-			// pause cleared here starts a fresh consecutive-drift count.
-			task.BaseDriftRounds = 0
-			// Existing Lead pauses start a new streak. A review WAIT already
-			// settled its streak when the verdict was recorded.
-			if originalResume != store.Reviewing {
-				task.ConsecutiveDesignTrips = 0
-			}
-			actorKind = store.MailboxHumanReply
 			retainSlot, err = tx.HasRunningWorkers(id)
 			if err != nil {
 				return store.Task{}, err
 			}
 		case store.ReadyToMerge:
 			attentionKind = KindReadyToMerge
-			task.Steering = append(task.Steering, text)
-			actorKind = store.MailboxHumanReply
-			task.ResumeState = store.Running
-			// Retire this approval action while the Lead determines whether
-			// to retain the reviewed candidate or request rework.
-			task.ApprovedSHA = ""
-			task.BaseDriftRounds = 0
-		case store.Running, store.Reviewing:
-			// Natural replies during active work need no attention and leave the
-			// task state untouched; the reply reaches the Lead via the mailbox.
-			actorKind = store.MailboxHumanReply
+		case store.Queued, store.Running, store.Reviewing:
+			// A reply can arrive during the temporary dispatch of an earlier
+			// question. Carry the retained blocker into the new mailbox entry.
+			open, err := tx.OpenAttention(id)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return store.Task{}, err
+			}
+			if phase := open.LeadReplyPhase(); phase != "" {
+				prior, err := tx.LatestLeadReply(id)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, err
+				}
+				if prior.AttentionID != nil && *prior.AttentionID == open.ID {
+					attentionKind = phase
+					originalPhase, originalResume = prior.Phase, prior.ResumePhase
+				}
+			}
+			if task.State == store.Queued && (task.ResumeState != store.Running || attentionKind == "") {
+				return store.Task{}, store.ErrConflict
+			}
 		default:
 			return store.Task{}, store.ErrConflict
 		}
+		actorKind = store.MailboxHumanReply
 		task.ReplyText = text
-		if attentionKind != "" {
-			task.State = store.Queued
+		if originalPhase == store.ReadyToMerge {
+			task.Steering = append(task.Steering, text)
+		}
+		if task.State == store.NeedsInput || task.State == store.ReadyToMerge {
+			task.State, task.ResumeState = store.Queued, store.Running
 			if retainSlot {
 				task.State, task.ResumeState = store.Running, ""
 			}
 		}
+
 	case "steer":
 		if task.State != store.Running && task.State != store.Reviewing {
 			return store.Task{}, store.ErrConflict
@@ -197,8 +199,33 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 			}
 			attentionKind = KindReconcileRequired
 		case store.Running, store.Queued, store.WaitingDeps:
-			if task.PendingEffect != "" || input.AttentionID != nil || input.Revision != nil {
+			if task.PendingEffect != "" {
 				return store.Task{}, store.ErrConflict
+			}
+			if input.AttentionID != nil || input.Revision != nil {
+				// A cancellation can still bind the exact paused blocker while
+				// its natural reply is queued or being discussed.
+				attention, err := tx.OpenAttention(id)
+				if errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, store.ErrConflict
+				}
+				if err != nil {
+					return store.Task{}, err
+				}
+				if attention.LeadReplyPhase() == "" || task.State == store.WaitingDeps {
+					return store.Task{}, store.ErrConflict
+				}
+				previous, err := tx.LatestLeadReply(id)
+				if errors.Is(err, store.ErrNotFound) {
+					return store.Task{}, store.ErrConflict
+				}
+				if err != nil {
+					return store.Task{}, err
+				}
+				if previous.AttentionID == nil || *previous.AttentionID != attention.ID {
+					return store.Task{}, store.ErrConflict
+				}
+				attentionKind = attention.LeadReplyPhase()
 			}
 		default:
 			return store.Task{}, store.ErrConflict
@@ -218,7 +245,7 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		if err != nil {
 			return store.Task{}, err
 		}
-		if (attention.Kind != attentionKind && !(attentionKind == KindNeedsInput && attention.Kind == store.AttentionReviewTakeover)) ||
+		if (attention.Kind != attentionKind && attention.LeadReplyPhase() != attentionKind) ||
 			(bindRecoveryAttention && attention.Revision != task.Revision) ||
 			(input.AttentionID != nil && *input.AttentionID != attention.ID) ||
 			(input.Revision != nil && *input.Revision != attention.Revision) {
@@ -237,19 +264,48 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		if text == "" {
 			text = action
 		}
-		if err := tx.ResolveAttention(attention, channel, text); err != nil {
-			return store.Task{}, err
+		explicitClose := action == "reply" && attentionKind == KindNeedsInput &&
+			(channel == ChannelControlAPI || channel == ChannelGitHubComment) && store.IsNoChangesConfirmation(text)
+		if action != "reply" || explicitClose {
+			if err := tx.ResolveAttention(attention, channel, text); err != nil {
+				return store.Task{}, err
+			}
+		}
+		if explicitClose {
+			task.BaseDriftRounds = 0
+			if originalResume != store.Reviewing {
+				task.ConsecutiveDesignTrips = 0
+			}
 		}
 		attentionID = &attention.ID
 	}
+	if action == reconcile.Cancel && attentionKind == "" {
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return store.Task{}, err
+		}
+		if attention.LeadReplyPhase() != "" {
+			if err := tx.ResolveAttention(attention, channel, action); err != nil {
+				return store.Task{}, err
+			}
+		}
+	}
 	if actorKind != "" {
 		reply := store.LeadReply{Message: text, Phase: originalPhase, ResumePhase: originalResume, AttentionID: attentionID}
+		if channel == ChannelControlAPI || channel == ChannelGitHubComment {
+			reply.Channel = channel
+		}
 		if err := mailLeadReply(tx, id, actorKind, reply); err != nil {
 			return store.Task{}, err
 		}
 	}
 	if action == "reply" {
-		err = tx.SaveTaskWithHumanReply(&task, displayReply(channel, input.ReplySource, text))
+		reply := displayReply(channel, input.ReplySource, text)
+		if retainSlot {
+			err = tx.SaveRetainedWorkerReply(&task, reply)
+		} else {
+			err = tx.SaveTaskWithHumanReply(&task, reply)
+		}
 	} else {
 		err = tx.SaveTask(&task)
 	}

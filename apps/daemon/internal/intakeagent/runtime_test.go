@@ -1,0 +1,65 @@
+package intakeagent
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+)
+
+func TestIntakeProxyReachesGitAndModelWithoutGitHubCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HTTPS_PROXY", "http://ambient.example")
+	t.Setenv("NO_PROXY", ".existing.example")
+	t.Setenv("GH_TOKEN", "intake-fixture-secret")
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(`#!/bin/sh
+[ "$HTTPS_PROXY" = "http://configured.example" ] || exit 1
+[ -n "$GH_CONFIG_DIR" ] && [ -z "$GH_TOKEN" ] || exit 1
+case ",$NO_PROXY," in *,".existing.example",*) ;; *) exit 1 ;; esac
+case ",$NO_PROXY," in *,".fixture.example",*) ;; *) exit 1 ;; esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewPiAgent(PiOptions{Proxy: config.Proxy{URL: "http://configured.example", NoProxy: []string{".fixture.example"}}})
+	if err := a.fetch(t.Context(), dir, dir, "+refs/heads/dev:refs/heads/dev"); err != nil {
+		t.Fatalf("git fetch did not use the daemon proxy or repo credentials: %v", err)
+	}
+	modelEnv := strings.Join(a.piEnv(nil), "\n")
+	if !strings.Contains(modelEnv, "HTTPS_PROXY=http://configured.example") ||
+		strings.Contains(modelEnv, "ambient.example") || strings.Contains(modelEnv, "intake-fixture-secret") {
+		t.Fatalf("model environment did not preserve the daemon proxy and credential boundary")
+	}
+}
+
+func TestIntakeClassifiesOnlyKnownReadFailuresForRetry(t *testing.T) {
+	a := &gitFetchFailure{diagnostic: "timeout", reason: errTransientGit}
+	b := &gitFetchFailure{diagnostic: "proxy authorization", reason: errProxyAuthentication}
+	if !Retryable(a) || !Retryable(&codexProviderServerFailure{status: 503}) || Retryable(b) ||
+		Retryable(errCodexProviderAuth) || Retryable(errors.New("invalid draft")) {
+		t.Fatal("unexpected intake read-retry classification")
+	}
+}
+
+func TestIntakePiFailureRetainsSafeTransientCategory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pi")
+	if err := os.WriteFile(path, []byte(`#!/bin/sh
+printf '%s\n' 'HTTP 429 token=example-private-credential' >&2
+exit 1
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewPiAgent(PiOptions{})
+	a.bin = path
+	_, err := a.runPi(t.Context(), dir, nil, "fixture", nil, nil, nil)
+	if !errors.Is(err, errPiRateLimit) || !Retryable(err) || strings.Contains(err.Error(), "example-private") {
+		t.Fatalf("unclassified or unsafe model error: %v", err)
+	}
+	if !Retryable(piFailureCause("UND_ERR_SOCKET")) || piFailureCause("HTTP 401") != nil {
+		t.Fatal("unexpected model failure classification")
+	}
+}

@@ -332,3 +332,164 @@ func TestTargetBranchSurvivesDuplicateDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexSnapshotFailureNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, phase, branchCause string
+		proxy, summary                   bool
+	}{
+		{name: "proxy clarification", branch: "v2", phase: "需求澄清", proxy: true},
+		{name: "proxy authorized summary", branch: "v2", phase: "建单摘要", proxy: true, summary: true},
+		{name: "missing branch", branch: "release/missing", branchCause: "couldn't find remote ref"},
+		{name: "invalid branch", branch: "release/.invalid", branchCause: "invalid branch name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			agent, dir := newFakeCodex(t, "summary", "")
+			codexTestRepo(t, agent, dir)
+			submitBranchTestTurn(t, e, "m1", "/base-branch "+tc.branch+"\n修复登录跳转", attRequester, "text")
+			through := "m1"
+			if tc.summary {
+				e.ag.results = []Result{branchTestScope()}
+				e.svc.processIntake(t.Context(), e.intake)
+				deliverBranchTestScope(t, e, "m1", tc.branch)
+				through = "m2"
+				submitBranchTestTurn(t, e, through, confirmIssueText, attRequester, "text")
+			}
+			if tc.proxy {
+				git, err := exec.LookPath("git")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fetches := filepath.Join(dir, "fetches")
+				script := "#!/bin/sh\nif [ \"$7\" = fetch ]; then echo attempt >> " + shellQuoteCodex(fetches) +
+					"\nprintf '%s\\n' 'fatal: unable to access https://user:secret-branch-fixture@example.test/repo: CONNECT tunnel failed, response 407' 'Authorization: Bearer secret-branch-fixture' >&2\nexit 128\nfi\nexec " + shellQuoteCodex(git) + " \"$@\"\n"
+				if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				defer func() {
+					got, err := os.ReadFile(fetches)
+					if err != nil || string(got) != "attempt\n" {
+						t.Errorf("proxy authentication fetch attempts = %q, %v", got, err)
+					}
+				}()
+			}
+			e.svc.opts.Agent = agent
+			e.svc.processIntake(t.Context(), e.intake)
+			if !tc.proxy {
+				assertBlockedBranchNotice(t, e, through, tc.branchCause)
+				return
+			}
+			replyKey := "notice:intake:" + e.intake.ID + ":reply:" + through
+			key := replyKey
+			if tc.summary {
+				key = intakeAnalysisFailureKey(e.intake.ID, through)
+			}
+			item, err := e.db.OutboxItem(t.Context(), key)
+			if err != nil {
+				branchItem, _ := e.db.OutboxItem(t.Context(), replyKey)
+				t.Fatalf("missing infrastructure notice: %v, branch reply: %s", err, branchItem.Payload)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(payload.Text, tc.phase) || !strings.Contains(payload.Text, "407") ||
+				!strings.Contains(payload.Text, "检查代理认证") || !strings.Contains(payload.Text, "恢复后") ||
+				strings.Contains(payload.Text, targetBranchCorrection) || strings.Contains(payload.Text, "/base-branch") ||
+				strings.Contains(payload.Text, "secret-branch-fixture") || strings.Contains(payload.Text, "example.test") ||
+				strings.ContainsAny(payload.Text, "\r\n") || utf8.RuneCountInString(payload.Text) > 350 {
+				t.Fatalf("unexpected infrastructure notice: %q", payload.Text)
+			}
+			e.svc.processIntake(t.Context(), e.intake)
+			if e.gh.attempts != 0 {
+				t.Fatalf("snapshot failure dispatched create %d times", e.gh.attempts)
+			}
+			if tc.summary {
+				submitBranchTestTurn(t, e, "m3", confirmIssueText, attRequester, "text")
+				e.ag.results = append(e.ag.results, completeResult("m3"))
+				e.svc.opts.Agent = e.ag
+				e.svc.processIntake(t.Context(), e.intake)
+				if len(e.ag.calls) != 2 || e.ag.calls[1].phase != phaseSummary ||
+					e.ag.calls[1].authority.messageID != "m3" || e.gh.attempts != 1 {
+					t.Fatalf("repeat did not resume authorized summary: analysis calls=%d create attempts=%d", len(e.ag.calls), e.gh.attempts)
+				}
+			}
+		})
+	}
+}
+
+const codexProviderRetry401 = `{"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":true,"error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":401}},"message":"Reconnecting... 1/5","additionalDetails":"PRIVATE-fixture-never-report"}}}`
+
+// Terminal failed turn/completed emitted by the pinned CLI (codex-cli
+// 0.174.0) when the model provider answers HTTP 5xx: codexErrorInfo carries
+// the internalServerError enum variant, while message and additionalDetails
+// hold provider-controlled text that must never reach Feishu.
+const codexProviderServerFailedTurn = `{"method":"turn/completed","params":{"threadId":"thread","turnId":"turn","turn":{"id":"turn","status":"failed","error":{"codexErrorInfo":"internalServerError","message":"POST https://user:` + codexSecretFixture + `@provider.example.invalid/v1/responses returned 503 server-details-fixture","additionalDetails":"` + codexSecretFixture + ` server-body-fixture"}}}}`
+
+func TestCodexProviderAuthPersistsFeishuNotice(t *testing.T) {
+	for _, tt := range []struct {
+		name, phase, events, cause, advice, action, cardPhase string
+		summary                                               bool
+	}{
+		{"clarification", "需求澄清", codexProviderRetry401, "HTTP 401", "请联系管理员检查 Codex 服务密钥", "恢复后，请重新发送需求。", "", false},
+		{"authorized summary", "建单摘要", codexProviderRetry401, "HTTP 401", "请联系管理员检查 Codex 服务密钥", "需求提出人原样重发刚才的确认消息", summaryProviderAuthRetryPhase, true},
+		{"server clarification", "需求澄清", codexProviderServerFailedTurn, "Codex model provider server error (HTTP 500-599)", "", "恢复后，请重新发送需求。", "", false},
+		{"server authorized summary", "建单摘要", codexProviderServerFailedTurn, "Codex model provider server error (HTTP 500-599)", "", "需求提出人原样重发刚才的确认消息", summaryProviderServerRetryPhase, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.svc.opts.Debounce = 0
+			agent, dir := newFakeCodex(t, "provider-events", tt.events)
+			codexTestRepo(t, agent, dir)
+			ctx := t.Context()
+			submitBranchTestTurn(t, e, "m1", "/base-branch v2\n修复登录跳转", attRequester, "text")
+			through := "m1"
+			if tt.summary {
+				e.ag.results = []Result{branchTestScope()}
+				e.svc.processIntake(ctx, e.intake)
+				deliverBranchTestScope(t, e, "m1", "v2")
+				through = "m2"
+				submitBranchTestTurn(t, e, through, confirmIssueText, attRequester, "text")
+			}
+			e.svc.opts.Agent = agent
+			e.svc.processIntake(ctx, e.intake)
+			key := "notice:intake:" + e.intake.ID + ":reply:" + through
+			if tt.summary {
+				key = intakeAnalysisFailureKey(e.intake.ID, through)
+			}
+			item, err := e.db.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(payload.Text, tt.phase) || !strings.Contains(payload.Text, tt.cause) ||
+				(tt.advice != "" && !strings.Contains(payload.Text, tt.advice)) ||
+				(tt.advice == "" && strings.Contains(payload.Text, "服务密钥")) ||
+				!strings.Contains(payload.Text, tt.action) ||
+				strings.Contains(payload.Text, codexSecretFixture) ||
+				strings.Contains(payload.Text, "provider.example.invalid") ||
+				strings.Contains(payload.Text, "server-details-fixture") ||
+				strings.Contains(payload.Text, "server-body-fixture") ||
+				strings.ContainsAny(payload.Text, "\r\n") {
+				t.Fatalf("unexpected persisted Feishu notice: %q", payload.Text)
+			}
+			if tt.summary && (payload.IntakeCard == nil || payload.IntakeCard.Phase != tt.cardPhase) {
+				t.Fatalf("summary did not preserve the exact requester recovery path: %s", item.Payload)
+			}
+			// Reprocessing the persisted failure must not run the agent again.
+			e.svc.opts.Agent = nil
+			e.svc.processIntake(ctx, e.intake)
+			fresh, err := e.db.IntakeByID(ctx, e.intake.ID)
+			if err != nil || fresh.State != StateCollecting || e.gh.attempts != 0 || len(e.gh.cfgDirs) != 0 {
+				t.Fatalf("provider failure reached GitHub or promotion: state=%+v err=%v GitHub=%v creates=%d",
+					fresh, err, e.gh.cfgDirs, e.gh.attempts)
+			}
+		})
+	}
+}

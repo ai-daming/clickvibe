@@ -100,7 +100,7 @@ printf '%s\n' '{"number":23,"html_url":"https://github.com/Acme/Project/issues/2
 	}
 	waitForScan() // The normal initial scan.
 
-	handler := newControlHandler(cfg, repos, runtime, func() {})
+	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
 	request := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/issues", strings.NewReader(
 			`{"repo":"acme/project","playbook_id":"prune-code","target_scope":"internal/cache"}`))
@@ -185,7 +185,7 @@ esac
 		}
 		return err
 	}
-	handler := newControlHandler(cfg, repos, runtime, func() {})
+	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
 	request := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer fixture-token")
@@ -243,6 +243,12 @@ esac
 	scan := request(http.MethodPost, "/api/v1/discovery/scan", `{"repo":"acme/project"}`, nil)
 	if scan.Code != http.StatusAccepted {
 		t.Fatalf("request discovery: %d %s", scan.Code, scan.Body)
+	}
+	// Run discovery with admissions paused so the new task stays queued.
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		return tx.SetNodeDrain(store.DrainTask)
+	}); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := runtime.Start(ctx)

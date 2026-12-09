@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -38,10 +37,10 @@ func PrepareActorLog(root string, task store.Task, actor store.Actor, turn *stor
 	return &ActorLog{writer: Writer{Run: run, file: file}, turn: *turn}, nil
 }
 
-// ResumeActorLog reopens the raw log of an active persisted turn append-only
+// ResumeActorLog reopens the raw log of an active persisted turn
 // after a daemon restart adopts a still-running actor. The persisted
 // turn.LogPath must exactly match the path derived from the task directory
-// scope, and the existing file is never truncated. The caller closes the
+// scope, and complete records are preserved. The caller closes the
 // returned log.
 func ResumeActorLog(root string, task store.Task, actor store.Actor, turn *store.ActorTurn) (*ActorLog, error) {
 	if root == "" || turn == nil || turn.Status != store.TurnRunning || turn.LogPath == "" {
@@ -60,11 +59,11 @@ func ResumeActorLog(root string, task store.Task, actor store.Actor, turn *store
 	if turn.LogPath != filepath.Join(root, logName) {
 		return nil, fmt.Errorf("runlog: persisted log path %q does not match expected %q", turn.LogPath, filepath.Join(root, logName))
 	}
-	file, err := scope.OpenFile(logName, os.O_WRONLY|os.O_APPEND, 0600)
+	file, framed, err := openRecoveredLog(context.Background(), scope, logName)
 	if err != nil {
 		return nil, err
 	}
-	return &ActorLog{writer: Writer{Run: run, file: file}, turn: *turn}, nil
+	return &ActorLog{writer: Writer{Run: run, file: file, framed: framed}, turn: *turn}, nil
 }
 
 func (l *ActorLog) Trace(ctx context.Context, db *store.Store, entry Entry) error {

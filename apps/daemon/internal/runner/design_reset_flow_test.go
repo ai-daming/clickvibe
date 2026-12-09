@@ -70,9 +70,9 @@ func TestDesignResetThroughReviewDriftAndHumanReply(t *testing.T) {
 	const reply = "Apply the same sanitizer at each public output boundary"
 	resumed := f.hitl("reply", reply)
 	if resumed.State != store.Queued || resumed.ResumeState != store.Running ||
-		resumed.ConsecutiveDesignTrips != 0 || resumed.ReviewReport != paused.ReviewReport ||
+		resumed.ConsecutiveDesignTrips != paused.ConsecutiveDesignTrips || resumed.ReviewReport != paused.ReviewReport ||
 		resumed.ReviewRounds != paused.ReviewRounds {
-		t.Fatalf("reply did not restart only the consecutive counter: %+v", resumed)
+		t.Fatalf("dialogue changed the review evidence: %+v", resumed)
 	}
 
 	final := f.dispatch()

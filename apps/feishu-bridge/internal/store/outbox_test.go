@@ -1522,7 +1522,7 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
 	}
 	const fallback = "评审完成，可合并。\n🛠️ 组件接入\n23:46:14 · 已完成 · 交付"
-	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); err != nil {
+	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); err != nil {
 		t.Fatal(err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1547,6 +1547,88 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 	}
 }
 
+func TestPrepareCardPatchTextFallbackMergedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*OutboundPayload)
+		superseded  bool
+		noRendering bool
+	}{
+		{name: "claimed merged execution"},
+		{name: "superseded before dispatch", superseded: true},
+		{name: "live progress", change: func(p *OutboundPayload) {
+			p.IntakeCard.Finished, p.IntakeCard.Phase = false, "running"
+		}},
+		{name: "other final", change: func(p *OutboundPayload) { p.IntakeCard.Phase = "cancelled" }},
+		{name: "missing task", change: func(p *OutboundPayload) { p.ExecutionTaskID = "" }},
+		{name: "missing usage", change: func(p *OutboundPayload) { p.IntakeCard.RunUsage = nil }},
+		{name: "missing rendering", noRendering: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openTestStore(t)
+			const key = executionTestAnchor + "/update/state/merged/3"
+			p := OutboundPayload{
+				ExecutionTaskID: "t1", ReplyTo: "om_topic_root", Text: "已合并交付",
+				IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: "merged", CardOnly: true, Finished: true,
+					RunUsage: map[int64]RunUsage{7: {Role: "worker", ActorID: "a", Model: "known", TokensIn: new(int64(1200))}}},
+			}
+			if tc.change != nil {
+				tc.change(&p)
+			}
+			payload, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedOutboxRow(t, db, key, payload)
+			const rendered = "已合并交付\n🛠️ 组件接入（known，入 1.2K）"
+			fallback := CardPatchFallback{Text: rendered, History: p.IntakeCard}
+			if tc.noRendering {
+				fallback = CardPatchFallback{}
+			}
+			if tc.superseded {
+				newer := executionTestAnchor + "/update/900"
+				outboxEvidenceRow(t, db, newer, executionTestAnchor, "main-bot", "oc_group", true)
+				if err := db.CompleteOutbox(ctx, newer, executionTestCardMsg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			claimed, err := db.BeginExecutionCardPatch(ctx, key, executionTestCardMsg, fallback)
+			if tc.superseded {
+				if claimed || !errors.Is(err, ErrOutboxSuperseded) {
+					t.Fatalf("superseded row unexpectedly claimed: %v, %v", claimed, err)
+				}
+			} else if err != nil || !claimed {
+				t.Fatalf("claim: %v, %v", claimed, err)
+			}
+			err = db.PrepareCardPatchTextFallback(ctx, key, executionTestCardMsg, fallback)
+			wantConversion := tc.change == nil && !tc.superseded && !tc.noRendering
+			if wantConversion && err != nil || !wantConversion && !errors.Is(err, ErrConflict) {
+				t.Fatalf("conversion=%v, got %v", wantConversion, err)
+			}
+			item, err := db.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved OutboundPayload
+			if err := json.Unmarshal(item.Payload, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if wantConversion {
+				if saved.IntakeCard != nil || saved.ExecutionCardPatchMessageID != "" || saved.Text != rendered ||
+					saved.ArchivedExecutionCard == nil || saved.ArchivedExecutionCard.RunUsage[7].Model != "known" ||
+					saved.ReplyTo != p.ReplyTo || item.Bot != "main-bot" || item.ChatID != "oc_group" ||
+					item.Status != OutboxPending || item.MessageID != "" {
+					t.Fatalf("conversion lost text, history or routing: %+v payload=%s", item, item.Payload)
+				}
+			} else if saved.IntakeCard == nil || saved.Text != p.Text || saved.ArchivedExecutionCard != nil ||
+				(tc.superseded && saved.ExecutionCardPatchMessageID != "") {
+				t.Fatalf("refusal unexpectedly converted the row: %s", item.Payload)
+			}
+		})
+	}
+}
+
 // TestBeginExecutionCardPatchSupersededPersistsFallbackText pins the stale
 // conversion leg: the refusing first claim converts the text-bearing final
 // inside its transaction to the exact rendered fallback, not the original
@@ -1561,7 +1643,7 @@ func TestBeginExecutionCardPatchSupersededPersistsFallbackText(t *testing.T) {
 		t.Fatal(err)
 	}
 	const fallback = "评审完成，可合并。\n🧑‍✈️ Lead\n23:46:13 · 已开始"
-	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); !errors.Is(err, ErrOutboxSuperseded) {
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); !errors.Is(err, ErrOutboxSuperseded) {
 		t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1743,5 +1825,172 @@ func TestIntakeRetryClaimWaitsForSameTargetReconciliation(t *testing.T) {
 	}
 	if claimed, err := db.BeginExecutionCardPatch(ctx, nextBeat, target); !claimed || err != nil {
 		t.Fatalf("claim after reconciliation: %v %v", claimed, err)
+	}
+}
+
+func TestExecutionHeartbeatCannotSupersedeQueuedLifecycle(t *testing.T) {
+	for _, phase := range []string{"needs_input", "reconcile", "merged", "cancelled"} {
+		t.Run(phase, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := t.Context()
+			if _, err := db.ReserveExternalBinding(ctx, Binding{
+				IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+				Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+			}, Outbox{Key: "root:heartbeat-fixture"}); err != nil {
+				t.Fatal(err)
+			}
+			payload := func(phase string, event int64, heartbeat, finished bool) []byte {
+				t.Helper()
+				encoded, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+					IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: phase, LastExecutionEvent: event,
+						Heartbeat: heartbeat, Finished: finished, CardOnly: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return encoded
+			}
+			seedOutboxRow(t, db, executionTestAnchor, payload("running", 500, false, false))
+			base, err := db.OutboxItem(ctx, executionTestAnchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := base
+			pending.Key = executionTestUpdateKey
+			pending.Payload = payload("running", 501, true, false)
+			id, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, base.ID, pending)
+			if err != nil || id <= base.ID {
+				t.Fatalf("heartbeat append ID %d from %d: %v", id, base.ID, err)
+			}
+			terminal := executionTestAnchor + "/update/state/" + phase + "/2"
+			seedOutboxRow(t, db, terminal, payload(phase, 501, false, true))
+			pending.Key = executionTestAnchor + "/update/502"
+			pending.Payload = payload("running", 502, true, false)
+			if next, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, id, pending); next != 0 || err != nil {
+				t.Fatalf("stale heartbeat appended after phase change: %d, %v", next, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); claimed ||
+				!errors.Is(err, ErrOutboxSuperseded) || claimedMarker(t, db, executionTestUpdateKey) != "" {
+				t.Fatalf("heartbeat escaped dispatch gate: claimed=%v, err=%v", claimed, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, terminal, executionTestCardMsg); !claimed || err != nil {
+				t.Fatalf("lifecycle could not advance: claimed=%v, err=%v", claimed, err)
+			}
+		})
+	}
+}
+
+func TestExecutionHeartbeatCooldownAcrossRestartAndResume(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "heartbeat.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.UnixMilli(1700000000000).UTC()
+	db.now = func() time.Time { return now }
+	if _, err := db.ReserveExternalBinding(ctx, Binding{
+		IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+		Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+	}, Outbox{Key: "root:heartbeat-cooldown"}); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(anchor, key string, heartbeat bool) {
+		t.Helper()
+		data, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+			IntakeCard: &IntakeCard{Anchor: anchor, Phase: "running", CardOnly: true, Heartbeat: heartbeat}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedOutboxRow(t, db, key, data)
+	}
+	claim := func(key, target string, want error) {
+		t.Helper()
+		first, err := db.BeginExecutionCardPatch(ctx, key, target)
+		if !errors.Is(err, want) || first != (want == nil) {
+			t.Fatalf("claim %s: first=%v err=%v, want %v", key, first, err, want)
+		}
+		if want != nil && claimedMarker(t, db, key) != "" {
+			t.Fatalf("deferred or stale heartbeat %s was journaled", key)
+		}
+	}
+	queue(executionTestAnchor, executionTestAnchor, false)
+	first := executionTestAnchor + "/update/501"
+	queue(executionTestAnchor, first, true)
+	now = now.Add(time.Minute) // enqueue age has no bearing on PATCH cadence.
+	claim(first, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, first, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	db.now = func() time.Time { return now }
+	now = now.Add(ExecutionHeartbeatInterval - time.Millisecond)
+	second := executionTestAnchor + "/update/502"
+	queue(executionTestAnchor, second, true)
+	claim(second, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	items, err := db.PendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Key == second {
+			t.Fatal("deferred heartbeat still occupies the polling batch")
+		}
+	}
+
+	third := executionTestAnchor + "/update/503"
+	queue(executionTestAnchor, third, true)
+	claim(third, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	now = now.Add(time.Millisecond)
+	claim(second, executionTestCardMsg, ErrOutboxSuperseded)
+	claim(third, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, third, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := executionTestAnchor + "/resume/2"
+	queue(resumed, resumed, false)
+	resumeHeartbeat := resumed + "/update/504"
+	queue(resumed, resumeHeartbeat, true)
+	claim(resumeHeartbeat, "om_resumed", ErrExecutionHeartbeatDeferred)
+	now = now.Add(ExecutionHeartbeatInterval)
+	claim(resumeHeartbeat, "om_resumed", nil)
+}
+
+func TestExecutionUsageCheckpointStaysLocalAndDeduplicated(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t)
+	const key = "execution-usage:1b-coach/mr-1b#23/t1"
+	first := Outbox{Key: key + "/10", Payload: []byte(`{"execution_task_id":"t1"}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, first); !inserted || err != nil {
+		t.Fatalf("checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second := Outbox{Key: key + "/11", Payload: []byte(`{"execution_task_id":"t1","intake_card":{"anchor":"","last_execution_event":11}}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); !inserted || err != nil {
+		t.Fatalf("second checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second.Payload = []byte(`{"discard":"replay"}`)
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); inserted || err != nil {
+		t.Fatalf("replay checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	latest, err := db.LatestExecutionUsageCheckpoint(ctx, key)
+	if err != nil || latest.Key != second.Key || latest.Status != OutboxSent || latest.MessageID != "" ||
+		!strings.Contains(string(latest.Payload), `"last_execution_event":11`) {
+		t.Fatalf("checkpoint snapshot %+v: %v", latest, err)
+	}
+	if items, err := db.PendingOutbox(ctx, 10); err != nil || len(items) != 0 {
+		t.Fatalf("checkpoint entered outbound delivery: %+v %v", items, err)
 	}
 }

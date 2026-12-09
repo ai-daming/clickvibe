@@ -82,7 +82,7 @@
     {
       "action": "expect_text",
       "selector": "#m-lost-response",
-      "text": "lost response ok"
+      "text": "lost response reconciled, old reply blocked, new reply sent once"
     },
     {
       "action": "click",

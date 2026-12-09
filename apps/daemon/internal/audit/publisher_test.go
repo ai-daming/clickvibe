@@ -99,10 +99,11 @@ func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 	task := seedPublisherTask(t, db)
 	const legacyBody = "Legacy rendered notes: ghp_F16SyntheticPublisherFixture at /home/f16/.config/clickvibe"
 	const attemptedBody = "Already attempted: ghp_F16SyntheticAttemptedFixture"
-	// Reuse the shared task schema and journal, and replace the current outbox
-	// with the #224 v7 outbox shape so Store.Open runs the real migration.
+	// Reuse the shared task schema and journal. Restore the v7 outbox and
+	// remove the later reply table so Store.Open can run the migrations.
 	requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
 		if _, err := tx.Exec(`DROP TABLE audit_events;
+			DROP TABLE lead_public_replies;
 			CREATE TABLE audit_pending (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -1101,5 +1102,25 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 	}))
 	if pending, err = db.AuditEvents(ctx, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("attempted review identity was re-queued: %+v, %v", pending, err)
+	}
+}
+
+func TestExternalMergeMilestoneKeepsMarkerAndIdentifiesSource(t *testing.T) {
+	task := store.Task{ID: "t-external", Repo: "fixture/project", IssueNumber: 1, PRNumber: 2,
+		IssueKey: "fixture/project#1", State: store.Merged}
+	event, err := mergeMilestone(task, task.PRNumber, publisherHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := renderEvent(event, task, task.Repo)
+	mergeCommit := strings.Repeat("b", 40)
+	task.ExternalMerge = &store.ExternalMerge{Source: store.ExternalMergeSource, CandidateSHA: publisherHead, MergeCommitSHA: mergeCommit}
+	external := renderEvent(event, task, task.Repo)
+	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
+	if !strings.Contains(legacy, "ClickVibe — merged, awaiting acceptance") ||
+		!strings.Contains(external, "external merge observed, awaiting acceptance") ||
+		!strings.Contains(external, "Merged HEAD: "+publisherHead) || !strings.Contains(external, "Merge commit: "+mergeCommit) ||
+		!strings.Contains(legacy, marker) || !strings.Contains(external, marker) {
+		t.Fatalf("legacy milestone=%q\nexternal milestone=%q", legacy, external)
 	}
 }

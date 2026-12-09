@@ -66,21 +66,42 @@ func (e *Engine) StopEffects() <-chan struct{} {
 	return e.Detached.effects.seal()
 }
 
-func (e *Engine) pushLeadCandidate(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head, latest string) error {
-	ctx, leave, err := e.beginEffect(ctx)
-	if err != nil {
+func (e *Engine) deliverLeadCandidate(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head, latest string,
+	decision store.LeadDecision, sameHead bool) (err error) {
+	claimGeneration := task.ExecutionGeneration
+	var prepare func(*store.Task)
+	if !sameHead {
+		var leave func()
+		ctx, leave, err = e.beginEffect(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		prepare = func(t *store.Task) {
+			t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
+			t.PendingEffect = "push:" + head
+			t.ReviewedBaseSHA = latest
+		}
+	}
+	ctx = context.WithValue(ctx, leadEffectTurnKey{}, decision.TurnID)
+	if err := e.claimLeadDecision(ctx, task, decision, prepare); err != nil {
 		return err
 	}
-	defer leave()
-	if err := e.update(ctx, task, func(t *store.Task) {
-		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
-		t.PendingEffect = "push:" + head
-		t.ReviewedBaseSHA = latest
-	}); err != nil {
-		return err
-	}
-	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
-		return err
+	// Delivery advances task only through committed transactions that check
+	// the previous generation. Carry the resulting generation even when a
+	// read fails or delivery has moved on to a subsequent journal.
+	defer func() {
+		if err != nil && task.ExecutionGeneration != claimGeneration {
+			err = store.EffectExecutionError{
+				TaskID: task.ID, ClaimGeneration: claimGeneration,
+				EffectGeneration: task.ExecutionGeneration, Cause: err,
+			}
+		}
+	}()
+	if !sameHead {
+		if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
+			return err
+		}
 	}
 	return e.afterPush(ctx, task, repo, head)
 }

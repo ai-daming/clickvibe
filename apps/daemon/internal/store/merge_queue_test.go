@@ -613,8 +613,8 @@ func TestMergeQueueCheckDiagnosticMigrationRestartAndNewHead(t *testing.T) {
 	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{legacy}, MergeQueued, MergeRepair, "", "", "legacy cause"); err != nil {
 		t.Fatal(err)
 	}
-	// Recreate the exact pre-diagnostic column set with a populated repair row.
-	if _, err := db.db.Exec(`ALTER TABLE merge_queue DROP COLUMN diagnostic_id; PRAGMA user_version = 14;`); err != nil {
+	// Recreate the v23 schema with a populated repair row.
+	if _, err := db.db.Exec(`ALTER TABLE merge_queue DROP COLUMN diagnostic_id; PRAGMA user_version = 23;`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

@@ -71,15 +71,15 @@ describe('TaskControls rendering', () => {
     expect(html).toContain('Cancel task')
   })
 
-  it('renders steer + enabled cancel for a clean running task', () => {
+  it('renders reply + enabled cancel for a clean running task', () => {
     const html = renderControls(snapshot())
-    expect(html).toContain('data-testid="action-steer"')
+    expect(html).toContain('data-testid="action-reply"')
     expect(html).toContain('data-testid="action-cancel"')
-    // The cancel control is live; steer waits for non-empty text.
+    // The cancel control is live; reply waits for non-empty text.
     const cancel = /<button[^>]*data-testid="action-cancel"[^>]*>/.exec(html)?.[0] ?? ''
     expect(cancel).not.toContain(' disabled=""')
-    const steer = /<button[^>]*data-testid="action-steer"[^>]*>/.exec(html)?.[0] ?? ''
-    expect(steer).toContain(' disabled=""')
+    const reply = /<button[^>]*data-testid="action-reply"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(reply).toContain(' disabled=""')
     expect(html).toContain('Enter a non-empty message')
   })
 
@@ -261,7 +261,7 @@ describe('TaskControls rendering', () => {
   })
 
   it('renders the preserved draft read-only in the alert once the action disappeared', () => {
-    const state = snapshot() // running: no reply action in the plan anymore
+    const state = snapshot({ task: { id: 't-1', state: 'merging', revision: 7 } })
     const html = renderControls(state, {
       failure: {
         actionId: 'reply',
