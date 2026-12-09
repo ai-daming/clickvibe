@@ -150,6 +150,80 @@ describe('fetchTaskDetail', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('carries the snapshot default and keeps glob evidence out of the parsed refs', async () => {
+    const { fetchImpl } = fetchOnce(
+      jsonResponse(200, {
+        ...DETAIL,
+        state: 'ready_to_merge',
+        reviewed_sha: 'reviewed-commit',
+        default_base_branch: 'release/v2',
+        attention: {
+          ...DETAIL.attention,
+          kind: 'ready_to_merge',
+          prompt_text: 'Persisted approval reason',
+          external_refs: { protected_branch: 'release/*', pause_cause_v2: 'kept' },
+        },
+      }),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+    expect(detail.default_base_branch).toBe('release/v2')
+    expect(detail.attention?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+  })
+
+  it('binds review takeover to the authoritative bound target even when the default matches', async () => {
+    // The display fallback must not feed the takeover guard: an unmatched
+    // effective binding stays forbidden while the projected default equals
+    // the reviewed base branch; a matched binding stays offered.
+    const takeover = {
+      id: 7,
+      task_id: DETAIL.id,
+      kind: 'review_takeover',
+      revision: DETAIL.revision,
+      prompt_text: 'Independent review requested.',
+      status: 'open',
+      external_refs: {},
+      created_at: '2026-02-10T09:00:00Z',
+      review_takeover: {
+        pr_number: 354,
+        candidate_sha: 'candidate',
+        base_sha: 'baseline',
+        base_branch: 'release/v2',
+        issue_digest: 'digest',
+        run_id: 9,
+        reason: 'Review interrupted',
+        requirements: null,
+      },
+    }
+    const base = {
+      ...DETAIL,
+      state: 'needs_input',
+      pr_number: 354,
+      reviewed_sha: undefined,
+      reviewed_base_sha: 'baseline',
+      pending_effect: '',
+      runs: [],
+    }
+    for (const [effective_base_branch, offered] of [
+      ['release/other', false],
+      ['release/v2', true],
+      [undefined, true],
+    ] as const) {
+      const { fetchImpl } = fetchOnce(
+        jsonResponse(200, {
+          ...base,
+          effective_base_branch,
+          default_base_branch: 'release/v2',
+          attention: takeover,
+        }),
+      )
+      const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+      expect(detail.default_base_branch).toBe('release/v2')
+      expect(planTaskActions(toControlSnapshot(detail, true)).some((action) => action.id === 'review_takeover')).toBe(
+        offered,
+      )
+    }
+  })
+
   it('GETs the absolute task path over the same-origin cookie transport', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
     const detail = await fetchTaskDetail('t-abc', fetchImpl)

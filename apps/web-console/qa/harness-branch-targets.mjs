@@ -70,8 +70,17 @@ document.getElementById('verify').addEventListener('click', async (event) => {
         assert(!hasBadgeStyle(target), `bound target styled as a badge for ${id}`)
         assert(!/Explicit target/i.test(row(id).textContent), `false target badge for ${id}`)
       }
+      // qa-build's bound target wins over its different projected default.
+      assert(!row('qa-build').textContent.includes('release/v2'), 'projected default beat the bound target')
+      // A queued task with only the projected default shows it as plain text.
+      const projected = Array.from(row('qa-default').querySelectorAll('span, p')).find(
+        (element) => element.textContent === 'release/v2',
+      )
+      assert(projected?.getClientRects().length > 0, 'projected default target missing for qa-default')
+      assert(!hasBadgeStyle(projected), 'projected default styled as a badge for qa-default')
+      assert(!/Explicit target/i.test(row('qa-default').textContent), 'false target badge for qa-default')
     },
-    'PASS explicit default badge and plain ordinary and malformed bound targets',
+    'PASS explicit default badge and plain ordinary, projected and malformed bound targets',
   )
 
   await verify(
@@ -106,9 +115,45 @@ document.getElementById('verify').addEventListener('click', async (event) => {
       assert(!hasBadgeStyle(branches.lastElementChild ?? branches), 'malformed header target styled as a badge')
       assert(!/protected branch|explicit target/i.test(get('attention-card').textContent), 'false warning')
       assert(approve().textContent === 'Approve merge into integration', 'reviewed approval label missing')
+      const card = get('attention-card').textContent
+      assert(!card.includes('release/*'), 'glob evidence leaked as a branch marker')
       assert(!(await requests()).some(({ path }) => path === repoPath), 'task views read repository configuration')
     },
     'PASS malformed metadata stays plain and preserves the reviewed approval without warnings',
+  )
+
+  await verify(
+    'stream',
+    async () => {
+      // The malformed step left the detail page open; fold checks need the list.
+      get('back-link')?.click()
+      await waitFor(() => row('qa-default'), 'Cockpit did not reopen before the stream check')
+      const emit = (params) =>
+        fetch('/qa/emit?' + new URLSearchParams(params)).then((response) => {
+          assert(response.ok, 'emit failed')
+          return response.json()
+        })
+      // A live frame projects the current repo default onto the row.
+      await emit({ kind: 'projection', task_id: 'qa-default', revision: '2', default: 'release/v9' })
+      await waitFor(
+        () => row('qa-default')?.textContent.includes('release/v9'),
+        'SSE default projection missing for qa-default',
+      )
+      assert(!/Explicit target/i.test(row('qa-default').textContent), 'projected default styled as a badge')
+      // The projection rides the revision guard: a same-revision replay with
+      // a different default never regresses the folded row.
+      await emit({ kind: 'projection', task_id: 'qa-default', revision: '1', default: 'release/v2' })
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert(row('qa-default').textContent.includes('release/v9'), 'stale projection regressed the cache')
+      // An authoritative empty projection clears the displayed default.
+      await emit({ kind: 'projection', task_id: 'qa-default', revision: '3', default: '' })
+      await waitFor(
+        () => !/release\/v\d/.test(row('qa-default')?.textContent ?? 'pending'),
+        'authoritative empty projection kept the stale default',
+      )
+      assert(!(await requests()).some(({ path }) => path === repoPath), 'the stream fold read repository configuration')
+    },
+    'PASS stream default projections with revision-bound cache behavior',
   )
 
   await verify(

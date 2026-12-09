@@ -207,7 +207,12 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
 
   const snapshotFresh = detailQuery.isSuccess && detailQuery.fetchStatus === 'idle'
   const refreshFailed = detail !== null && detailQuery.isError
-  const target = detail?.effective_base_branch || detail?.base_branch
+  // Precedence mirrors the cockpit row: persisted bound target, valid
+  // explicit declaration, then the projected repository default. The badge
+  // and 'Explicit target' warning stay tied to a declaration; the default
+  // alone renders as plain text. Approval guards keep reading the
+  // authoritative effective_base_branch only (see toControlSnapshot).
+  const target = detail?.effective_base_branch || detail?.base_branch || detail?.default_base_branch
   const approval = detail?.attention
   // The attention can precede the task revision, but cannot belong to a
   // future revision or a different task. This only gates branch display.

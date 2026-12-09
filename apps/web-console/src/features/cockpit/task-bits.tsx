@@ -67,7 +67,10 @@ export function byRecentUpdate(a: TaskRecord, b: TaskRecord): number {
 }
 
 function TaskListItem({ task, attention }: { task: TaskRecord; attention: AttentionRecord | undefined }) {
-  const target = task.effective_base_branch || task.base_branch
+  // Precedence: persisted bound target, valid explicit declaration, then the
+  // repository default projected onto the snapshot. Only a valid declaration
+  // badges; a default alone stays plain text.
+  const target = task.effective_base_branch || task.base_branch || task.default_base_branch
   return (
     <li>
       <Link

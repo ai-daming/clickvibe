@@ -92,6 +92,25 @@ describe('parseTasksSnapshot', () => {
     expect(snapshot.tasks.every((task) => task.id === TASK.id && task.state === TASK.state)).toBe(true)
   })
 
+  it('carries a valid snapshot default and degrades safely on invalid or empty projections', () => {
+    const tasks = ['release/v2', 'main', '', 'release/*', 'refs/heads/release', 42, null, undefined].map(
+      (default_base_branch) => ({ ...TASK, default_base_branch, base_branch: '', effective_base_branch: undefined }),
+    )
+    const snapshot = parseTasksSnapshot({ tasks, stream_cursor: '12' })
+    expect(snapshot.tasks.map((task) => task.default_base_branch)).toEqual([
+      'release/v2',
+      'main',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ])
+    // An authoritative empty default never invents a target.
+    expect(snapshot.tasks[2]).toMatchObject({ id: TASK.id, effective_base_branch: undefined })
+  })
+
   it('normalizes a null tasks array (Go nil slice) to an empty list', () => {
     const snapshot = parseTasksSnapshot({ tasks: null, stream_cursor: '0' })
     expect(snapshot.tasks).toEqual([])
@@ -216,7 +235,7 @@ describe('flattened task detail (attention recovery source)', () => {
   })
 
   it('retains approval prompts and normalizes optional protected branch evidence', async () => {
-    for (const protected_branch of ['release/[REDACTED]', '', ['release/v2'], undefined]) {
+    for (const protected_branch of ['release/[REDACTED]', 'release/*', '', ['release/v2'], undefined]) {
       const detail = await fetchTaskDetail(
         TASK.id,
         okFetch({
@@ -241,6 +260,22 @@ describe('flattened task detail (attention recovery source)', () => {
         ...(protected_branch === 'release/[REDACTED]' && { protected_branch }),
       })
     }
+  })
+
+  it('carries the snapshot default through the detail parser and degrades on malformed projections', async () => {
+    expect(parseTaskDetail({ ...TASK, default_base_branch: 'main', attention: null }).task).toMatchObject({
+      default_base_branch: 'main',
+    })
+    for (const default_base_branch of ['release/*', '', 42, null]) {
+      expect(
+        parseTaskDetail({ ...TASK, default_base_branch, attention: null }).task.default_base_branch,
+      ).toBeUndefined()
+    }
+    const detail = await fetchTaskDetail(
+      TASK.id,
+      okFetch({ ...TASK, default_base_branch: 'release/v2', attention: { ...ATTENTION } }),
+    )
+    expect(detail.task.default_base_branch).toBe('release/v2')
   })
 
   it('treats an explicit null attention as none and rejects malformed payloads', () => {

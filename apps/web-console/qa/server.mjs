@@ -175,10 +175,13 @@ function branchTargetDetail(malformed = false) {
       title: 'Malformed branch metadata',
       base_branch: { name: 'release/legacy' },
       effective_base_branch: 'integration',
+      // Authoritative empty default plus a protected-branch ref that is a
+      // glob rule instead of the daemon's persisted branch marker.
+      default_base_branch: '',
       attention: {
         ...detail.attention,
         task_id: PROTECTED_TASK_ID,
-        external_refs: { protected_branch: ['integration'] },
+        external_refs: { protected_branch: 'release/*', pause_cause_v2: 'target branch under protection' },
       },
     }
   }
@@ -187,6 +190,7 @@ function branchTargetDetail(malformed = false) {
     title: 'Explicit release target',
     base_branch: 'release/v2',
     effective_base_branch: 'release/v2',
+    default_base_branch: 'release/v2',
     attention: {
       ...detail.attention,
       prompt_text: 'Saved approval prompt for the release branch.',
@@ -200,7 +204,23 @@ function branchTargetTasks() {
   return {
     tasks: [
       ...[branchTargetDetail(), branchTargetDetail(true)].map(({ attention, runs, ...task }) => task),
-      { ...FULL_TASKS[1], title: 'Ordinary bound target task', base_branch: '', effective_base_branch: 'integration' },
+      {
+        ...FULL_TASKS[1],
+        title: 'Ordinary bound target task',
+        base_branch: '',
+        effective_base_branch: 'integration',
+        default_base_branch: 'integration',
+      },
+      {
+        ...FULL_TASKS[1],
+        id: 'qa-default',
+        issue_number: 274,
+        issue_key: 'ai-daming/clickvibe#274',
+        branch: 'fixture/qa-default',
+        title: 'Unbound default target task',
+        base_branch: '',
+        default_base_branch: 'release/v2',
+      },
     ],
     stream_cursor: '0',
   }
@@ -254,7 +274,7 @@ function progressFrame(taskId, runId) {
   }
 }
 
-function emitSse(kind, taskId, runId) {
+function emitSse(kind, taskId, runId, query = new URLSearchParams()) {
   switch (kind) {
     case 'signal': {
       // A matched run.progress frame WITHOUT a fixture append: a live window
@@ -300,6 +320,25 @@ function emitSse(kind, taskId, runId) {
           : FULL_ATTENTION_FRAME
       for (const client of [...sseClients]) writeSseFrame(client, 'attention.changed', frame)
       return { emitted: kind, task_id: FULL_ATTENTION_FRAME.task_id, clients: sseClients.size }
+    }
+    case 'projection': {
+      // A full task.updated snapshot for a branch-targets list row, with the
+      // repo default projected at send time (mirrors the daemon contract).
+      if (mode !== 'branch-targets') {
+        return { error: { code: 'bad_kind', message: 'projection requires the branch-targets mode' } }
+      }
+      const base = branchTargetTasks().tasks.find((task) => task.id === taskId)
+      if (base === undefined) return { error: { code: 'unknown_task', message: 'no branch-targets row: ' + taskId } }
+      const revision = Number(query.get('revision') ?? '0')
+      const frame = { ...base, revision, default_base_branch: query.get('default') ?? '' }
+      for (const client of [...sseClients]) writeSseFrame(client, 'task.updated', frame)
+      return {
+        emitted: kind,
+        task_id: taskId,
+        revision,
+        default_base_branch: frame.default_base_branch,
+        clients: sseClients.size,
+      }
     }
     case 'drop': {
       const dropped = sseClients.size
@@ -700,6 +739,7 @@ async function handleRequest(req, res) {
         url.searchParams.get('kind') ?? '',
         url.searchParams.get('task_id') ?? TASK_ID,
         Number(url.searchParams.get('run_id') ?? '0'),
+        url.searchParams,
       ),
     )
     return

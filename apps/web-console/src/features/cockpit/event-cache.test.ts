@@ -169,6 +169,51 @@ describe('snapshot commit and live updates', () => {
     expect(getTaskAttention('t-abc')).toMatchObject({ id: 2, prompt_text: attention.prompt_text, external_refs: {} })
   })
 
+  it('folds snapshot default projections on the SSE path and never keeps a stale default', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued' })], streamCursor: '5' })
+    // A regular lifecycle frame carries the repo default projected at send time.
+    ingestStreamEvent(event('6', 'task.updated', task({ revision: 6, default_base_branch: 'release/v2' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, default_base_branch: 'release/v2' })
+    // A strictly newer frame carries the authoritative empty projection: the
+    // stale default must not survive for display.
+    ingestStreamEvent(event('7', 'task.updated', task({ revision: 7, default_base_branch: '' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+    // Malformed projections are dropped, not rendered.
+    ingestStreamEvent(event('8', 'task.updated', task({ revision: 8, default_base_branch: 'release/*' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+    // The default rides the revision guard: a same-revision replay with a
+    // different projection never regresses the folded row.
+    ingestStreamEvent(event('9', 'task.updated', task({ revision: 8, default_base_branch: 'release/v2' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+  })
+
+  it('keeps redacted branch markers and unrelated refs while rejecting glob evidence on the stream', () => {
+    commitSnapshot({ tasks: [task({ state: 'ready_to_merge' })], streamCursor: '5' })
+    const frame = (id: number, refs: Record<string, string>) => ({
+      id,
+      task_id: 't-abc',
+      kind: 'ready_to_merge',
+      prompt_text: 'Persisted branch approval',
+      revision: 5,
+      status: 'open',
+      external_refs: refs,
+    })
+    ingestStreamEvent(
+      event('6', 'attention.changed', frame(1, { protected_branch: 'release/*', pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+    ingestStreamEvent(
+      event('7', 'attention.changed', frame(2, { protected_branch: 'release/[REDACTED]...', pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({
+      protected_branch: 'release/[REDACTED]...',
+      pause_cause_v2: 'kept',
+    })
+  })
+
   it('commits a snapshot (null tasks normalized) and applies newer task events live', () => {
     commitSnapshot({ tasks: [], streamCursor: '5' })
     expect(cachedTasks()).toEqual([])

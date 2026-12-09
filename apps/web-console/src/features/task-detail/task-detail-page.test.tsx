@@ -3,7 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { readTaskBranches } from '@/lib/wire-fields'
+import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
 import { type TaskActorsData, taskActorsKey, taskDetailKey } from './task-detail-api'
@@ -862,6 +862,135 @@ describe('TaskDetailPage protected-path approval evidence', () => {
     expect(html).not.toContain('Read full saved list')
     expect(html).not.toMatch(/Protected branch|Approve merge into/i)
     expect(/<button[^>]*data-testid="action-approve_merge"[^>]*>/.exec(html)?.[0]).toContain(' disabled=')
+  })
+})
+
+describe('TaskDetailPage branch target display (F4/F5)', () => {
+  // Zustand uses the initial store snapshot during server rendering.
+  const initialSession = useSessionStore.getInitialState()
+  const originalSession = { ...initialSession }
+
+  beforeEach(() => {
+    Object.assign(initialSession, { phase: 'ready', sessionId: 3 })
+  })
+
+  afterEach(() => {
+    Object.assign(initialSession, originalSession)
+  })
+
+  const approval = { ...DETAIL.attention!, kind: 'ready_to_merge', revision: 10 } as TaskAttention
+
+  function expectEnabledApproval(html: string) {
+    const button = /<button[^>]*data-testid="action-approve_merge"[^>]*>/.exec(html)?.[0]
+    expect(button).toBeDefined()
+    expect(button).not.toContain(' disabled=')
+  }
+
+  it('falls back to the snapshot default as plain text with the target-specific approval label', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: '',
+        effective_base_branch: undefined,
+        default_base_branch: 'release/v2',
+        state: 'ready_to_merge',
+        attention: approval,
+      }),
+    )
+    expect(html).toContain('clickvibe/issue-270 → release/v2')
+    expect(html).not.toMatch(/Explicit target|Protected branch/i)
+    expect(html).not.toMatch(/rounded-full[^>]*>release\/v2</)
+    expect(html).toContain('Approve merge into release/v2')
+    expectEnabledApproval(html)
+  })
+
+  it('keeps the bound target ahead of the projected default', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: '',
+        effective_base_branch: 'integration',
+        default_base_branch: 'release/v2',
+        state: 'ready_to_merge',
+        attention: approval,
+      }),
+    )
+    expect(html).toContain('clickvibe/issue-270 → integration')
+    expect(html).not.toContain('release/v2')
+    expect(html).toContain('Approve merge into integration')
+  })
+
+  it('keeps a valid declaration ahead of the projected default and highlights both equal values', () => {
+    const declared = textOf(
+      renderWithDetail({
+        base_branch: 'release/requested',
+        effective_base_branch: undefined,
+        default_base_branch: 'release/v2',
+        state: 'ready_to_merge',
+        attention: approval,
+      }),
+    )
+    expect(declared).toMatch(/clickvibe\/issue-270 → <span class="[^"]*rounded-full[^"]*">release\/requested<\/span>/)
+    expect(declared).toContain('Explicit target release/requested')
+    expect(declared).toContain('Approve merge into release/requested')
+    expect(declared).not.toContain('release/v2')
+
+    const equal = textOf(
+      renderWithDetail({
+        base_branch: 'integration',
+        effective_base_branch: 'integration',
+        default_base_branch: 'integration',
+        state: 'ready_to_merge',
+        attention: approval,
+      }),
+    )
+    expect(equal).toMatch(/clickvibe\/issue-270 → <span class="[^"]*rounded-full[^"]*">integration<\/span>/)
+    expect(equal).toContain('Explicit target integration')
+    expect(equal).toContain('Approve merge into integration')
+  })
+
+  it('degrades safely on invalid or empty projections', () => {
+    for (const default_base_branch of ['release/*', '']) {
+      const html = textOf(
+        renderWithDetail({
+          // The page renders parser output: production reaches it only via
+          // fetchTaskDetail → readTaskBranches, so seed the parsed projection.
+          ...readTaskBranches({ branch: DETAIL.branch, base_branch: '', default_base_branch }),
+          state: 'ready_to_merge',
+          attention: approval,
+        }),
+      )
+      expect(html).not.toContain('clickvibe/issue-270 →')
+      expect(html).toContain('>Approve merge</button>')
+      expectEnabledApproval(html)
+    }
+  })
+
+  it('preserves the redacted approval marker when no target is available', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: '',
+        effective_base_branch: undefined,
+        default_base_branch: undefined,
+        state: 'ready_to_merge',
+        attention: { ...approval, external_refs: { protected_branch: 'release/[REDACTED]' } },
+      }),
+    )
+    expect(html).toContain('Protected branch approval required for release/[REDACTED]')
+    expectEnabledApproval(html)
+  })
+
+  it('rejects glob evidence as a branch marker and keeps the approval label on the bound target', () => {
+    const html = textOf(
+      renderWithDetail({
+        base_branch: '',
+        effective_base_branch: 'integration',
+        state: 'ready_to_merge',
+        // Production attention refs always pass through readAttentionRefs.
+        attention: { ...approval, external_refs: readAttentionRefs({ protected_branch: 'release/*' }) },
+      }),
+    )
+    expect(html).not.toMatch(/Protected branch|release\/\*/)
+    expect(html).toContain('Approve merge into integration')
+    expectEnabledApproval(html)
   })
 })
 

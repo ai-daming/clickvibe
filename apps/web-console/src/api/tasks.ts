@@ -36,6 +36,12 @@ export interface TaskRecord {
   base_branch_error?: string | undefined
   /** Persisted, validated target branch. */
   effective_base_branch?: string | undefined
+  /**
+   * Repository default target branch as of this read; omitted when absent,
+   * empty or malformed on the wire. Display fallback only — after the bound
+   * target and a valid explicit declaration, never an approval guard.
+   */
+  default_base_branch?: string | undefined
   pr_number: number
   pr_url: string
   created_at: string

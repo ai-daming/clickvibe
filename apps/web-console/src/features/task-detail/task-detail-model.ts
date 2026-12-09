@@ -199,6 +199,8 @@ export interface TaskSnapshot {
   base_branch?: string | undefined
   effective_base_branch?: string | undefined
   base_branch_error?: string | undefined
+  /** Repo default at read time; '' on the wire when the config is unreadable. */
+  default_base_branch?: string | undefined
   pr_number?: number
   pr_url?: string
   reviewed_sha?: string
