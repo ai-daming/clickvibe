@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,8 +54,9 @@ const leadRedactionPlaceholder = "[REDACTED]"
 const leadBaselineProofSalt = "clickvibe/lead-edit-baseline/v1\x00"
 
 // leadAnchorWindowBytes bounds how much literal context on each side of a
-// placeholder verifies its position. The value only has to exceed realistic
-// localized edit spans while staying far below body size.
+// title credential occurrence anchors it to a source occurrence. The value
+// only has to exceed realistic localized edit spans while staying far below
+// the field size.
 const leadAnchorWindowBytes = 64
 
 // errLeadMetadataAmbiguous marks a journaled plan that can only be matched
@@ -207,19 +209,120 @@ func leadCredentialValueCounts(text string) map[string]int {
 	return counts
 }
 
-// leadPayloadReusesCredentials reports whether the payload contains more
-// occurrences of any credential value than the authoritative source text.
-// Copying an existing credential — or a plaintext word — into a new
-// position is arbitrary reuse even though the value exists in the source;
-// only removals and unchanged occurrences preserve provenance.
-func leadPayloadReusesCredentials(actualN, payloadN string) bool {
-	source := leadCredentialValueCounts(actualN)
-	for value, count := range leadCredentialValueCounts(payloadN) {
-		if count > source[value] {
-			return true
+// leadLineCounts counts complete lines of the exact text.
+func leadLineCounts(text string) map[string]int {
+	counts := map[string]int{}
+	for _, line := range strings.Split(text, "\n") {
+		counts[line]++
+	}
+	return counts
+}
+
+// leadContainingLine returns the complete line of text that covers byte q.
+func leadContainingLine(text string, q int) string {
+	start := strings.LastIndexByte(text[:q], '\n') + 1
+	end := strings.IndexByte(text[q:], '\n')
+	if end < 0 {
+		end = len(text)
+	} else {
+		end += q
+	}
+	return text[start:end]
+}
+
+// leadCredentialURLPattern matches a complete credential-bearing URL up to
+// the first whitespace, so a placeholder or credential occurrence can be
+// anchored to its full URL instead of a clipped window (PR titles carry the
+// field's whole text in one line, where a line rule would be the field
+// itself).
+// The class keeps square brackets because a redacted placeholder carries
+// them, and stops at whitespace, quotes and common delimiters.
+var leadCredentialURLPattern = regexp.MustCompile(`(?:https?|socks5h?)://[^\s"'` + "`" + `<>(){}]+`)
+
+// leadContainingURL returns the complete URL covering byte q, if any.
+func leadContainingURL(text string, q int) (string, bool) {
+	for _, loc := range leadCredentialURLPattern.FindAllStringIndex(text, -1) {
+		if loc[0] <= q && q < loc[1] {
+			return text[loc[0]:loc[1]], true
 		}
 	}
-	return false
+	return "", false
+}
+
+// leadPayloadCredentialsProvenanced reports whether every credential
+// occurrence in the payload is proven part of unchanged source context.
+// On the Issue body each credential-bearing line must appear in the
+// authoritative source with at least the same multiplicity — moving an
+// occurrence to another line, changing the host or path around a retained
+// userinfo, or swapping occurrences all change the line. On a PR title the
+// occurrence must sit in a complete URL that the source also carries and
+// its surrounding windows must anchor to that source occurrence (append or
+// prepend elsewhere tolerated). Beyond that, no known source credential
+// value may occur more often than in the source — in a recognized span or
+// as plain text.
+func leadPayloadCredentialsProvenanced(actualN, payloadN, field string) bool {
+	payloadSpans := leadMergedCredentialSpans(payloadN)
+	sourceValues := leadCredentialValueCounts(actualN)
+	// Value multiplicity covers newly minted values, plain-text propagation
+	// of a known source credential outside recognized spans, and duplicates.
+	for value, count := range leadCredentialValueCounts(payloadN) {
+		if count > sourceValues[value] {
+			return false
+		}
+	}
+	for value := range sourceValues {
+		if strings.Count(payloadN, value) > strings.Count(actualN, value) {
+			return false
+		}
+	}
+	if len(payloadSpans) == 0 {
+		return true
+	}
+	if field == store.LeadEditPRTitle {
+		return leadTitleOccurrencesProvenanced(actualN, payloadN, payloadSpans)
+	}
+	sourceLines := leadLineCounts(actualN)
+	payloadLines := leadLineCounts(payloadN)
+	for _, span := range payloadSpans {
+		line := leadContainingLine(payloadN, span.Start)
+		if payloadLines[line] > sourceLines[line] {
+			return false
+		}
+	}
+	return true
+}
+
+// leadTitleOccurrencesProvenanced anchors every PR title credential
+// occurrence to a source occurrence of the same value: the containing URL
+// (when the value sits inside one) must exist verbatim in the source and
+// the adjacent windows must anchor to that occurrence, tolerating append or
+// prepend elsewhere but not a destination change.
+func leadTitleOccurrencesProvenanced(actualN, payloadN string, payloadSpans []github.CredentialSpan) bool {
+	for _, span := range payloadSpans {
+		value := payloadN[span.Start:span.End]
+		if unit, ok := leadContainingURL(payloadN, span.Start); ok && !strings.Contains(actualN, unit) {
+			return false
+		}
+		before := leadLiteralWindowBefore(payloadN, []int{span.Start}, 0)
+		after := leadLiteralWindowAfter(payloadN, []int{span.Start}, 0)
+		// The occurrence must anchor to some source occurrence of the same
+		// value: adjacent windows agree (append or prepend tolerated, a
+		// destination change is not).
+		anchored := false
+		for from := 0; !anchored; {
+			at := strings.Index(actualN[from:], value)
+			if at < 0 {
+				return false
+			}
+			pos := from + at
+			from = pos + len(value)
+			if suffixPrefixAgrees(before, leadLiteralWindowBefore(actualN, []int{pos}, 0)) &&
+				prefixSuffixAgrees(after, leadLiteralWindowAfter(actualN, []int{pos}, 0)) {
+				anchored = true
+			}
+		}
+	}
+	return true
 }
 
 // resolveLeadDeliveryText maps one journaled field onto the identity-checked
@@ -241,9 +344,9 @@ func resolveLeadDeliveryText(actual string, row store.LeadGitHubEditRow, repoNam
 		// The remote field already holds the exact intended content.
 		return payload, nil
 	}
-	if leadPayloadReusesCredentials(actualN, payloadN) {
+	if !leadPayloadCredentialsProvenanced(actualN, payloadN, row.Field) {
 		return "", leadMetadataAmbiguousError(
-			"the plan reuses credential material beyond its unchanged occurrences in the authoritative field text")
+			"the plan moves, copies or reuses credential material outside its unchanged source context")
 	}
 	return payload, nil
 }
@@ -255,7 +358,8 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 	// A bound uncertain write reconciles against its own recorded target:
 	// the digest proves the read-back is this row's landed write, and an
 	// explicit recovery replays only a payload reconstructed from a proven
-	// baseline whose digest still matches the record. A moved field never
+	// baseline whose digest still matches the record — through the same
+	// baseline-to-target resolver the fresh path uses. A moved field never
 	// reconciles, even during recovery.
 	if row.ResolvedTargetDigest != "" {
 		if row.Candidate != "" && leadResolvedTargetDigest(actualN) == row.ResolvedTargetDigest {
@@ -266,13 +370,15 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 			return "", leadMetadataConflictError(
 				row.Field + " changed on GitHub since its recorded metadata write")
 		}
-		payload := row.Desired
+		var payload string
 		if row.BaselineProof != "" {
-			restored, err := restoreLeadDesiredText(actualN, desiredN, row.Field)
+			restored, err := leadResolveTargetFromBaseline(actualN, expectedN, desiredN, row.Field)
 			if err != nil {
 				return "", err
 			}
 			payload = restored
+		} else {
+			payload = desiredN
 		}
 		if leadResolvedTargetDigest(leadDeliveryNormalize(payload)) != row.ResolvedTargetDigest {
 			return "", leadMetadataConflictError(
@@ -296,15 +402,13 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 		return row.Desired, nil
 	}
 	if expectedN == actualN {
-		// The baseline is proven by exact comparison. A proof-backed plan
-		// with placeholders goes through the restoration contract; without
-		// placeholders (or on the legacy path) the proposed text is
-		// delivered as authored, and the credential screen in
-		// resolveLeadDeliveryText guards what it may reuse.
-		if row.BaselineProof != "" && len(leadMergedCredentialSpans(actualN)) > 0 &&
-			len(leadMarkerOccurrences(desiredN, leadRedactionPlaceholder)) > 0 {
-			return restoreLeadDesiredText(actualN, desiredN, row.Field)
+		if row.BaselineProof != "" {
+			// The baseline is proven by exact comparison; resolve the target
+			// through the shared baseline-to-target contract.
+			return leadResolveTargetFromBaseline(actualN, expectedN, desiredN, row.Field)
 		}
+		// Legacy exact: the proposed text is delivered as authored; markers
+		// beyond the ones the source itself carries are refused.
 		if strings.Count(desiredN, leadRedactionPlaceholder) > strings.Count(actualN, leadRedactionPlaceholder) {
 			return "", leadMetadataAmbiguousError(
 				"the desired text carries placeholder markers that the exact baseline does not explain")
@@ -323,13 +427,29 @@ func resolveLeadDeliveryPayload(actualN string, row store.LeadGitHubEditRow, rep
 		return "", leadMetadataConflictError(
 			row.Field + " changed on GitHub since the recorded Lead authorization")
 	}
-	// The proof matches, so the baseline text is proven; the plan's expected
-	// must be that text or its canonical redaction.
+	// The proof matches, so the baseline text is proven; resolve through the
+	// shared baseline-to-target contract.
+	return leadResolveTargetFromBaseline(actualN, expectedN, desiredN, row.Field)
+}
+
+// leadResolveTargetFromBaseline is the single baseline-to-target resolver
+// shared by the fresh and the explicit-recovery paths after proof
+// verification: an exact echo resolves through the restoration contract
+// when the proposal carries placeholders, and otherwise delivers the
+// proposed text as authored; a redacted proposal must be the canonical
+// redaction of the proven baseline and is restored from it.
+func leadResolveTargetFromBaseline(actualN, expectedN, desiredN, field string) (string, error) {
+	if expectedN == actualN {
+		if len(leadMarkerOccurrences(desiredN, leadRedactionPlaceholder)) > 0 {
+			return restoreLeadDesiredText(actualN, desiredN, field)
+		}
+		return desiredN, nil
+	}
 	if leadRedactedText(actualN) != expectedN {
 		return "", leadMetadataConflictError(
-			row.Field + " changed on GitHub since the recorded Lead authorization")
+			field + " changed on GitHub since the recorded Lead authorization")
 	}
-	return restoreLeadDesiredText(actualN, desiredN, row.Field)
+	return restoreLeadDesiredText(actualN, desiredN, field)
 }
 
 // leadRedactedMarker is one placeholder occurrence in the redacted baseline
@@ -344,9 +464,12 @@ type leadRedactedMarker struct {
 // restoreLeadDesiredText rebuilds the exact desired payload against the
 // authoritative baseline: the caller has already proven expectedN to be the
 // canonical redaction of actualN. The desired text must quote every redacted
-// placeholder exactly once, in order, each inside a literal context that
-// still agrees with its source occurrence — reordered, relocated, dropped,
-// duplicated or context-rewritten markers refuse the plan. Substitution then
+// placeholder exactly once, in order, inside its complete unchanged
+// containing unit — the full credential-bearing URL when the placeholder
+// sits inside one, otherwise the complete containing line — so no
+// destination change outside a clipped window can bypass the anchor;
+// relocated, dropped, duplicated or context-rewritten markers refuse the
+// plan. Substitution then
 // round-trips: the reconstructed payload's credential occurrences must be
 // precisely the injected spans.
 func restoreLeadDesiredText(actualN, desiredN, field string) (string, error) {
@@ -388,59 +511,26 @@ func restoreLeadDesiredText(actualN, desiredN, field string) (string, error) {
 			"the desired text must quote every redacted example marker exactly once, in order")
 	}
 
-	// Adjacent literal runs of each redacted marker, clipped to the
-	// verification window.
-	beforeRun := func(k int) string {
-		start := 0
-		if k > 0 {
-			start = markers[k-1].pos + markerLen
-		}
-		run := redactedN[start:markers[k].pos]
-		if len(run) > leadAnchorWindowBytes {
-			run = run[len(run)-leadAnchorWindowBytes:]
-		}
-		return run
-	}
-	afterRun := func(k int) string {
-		run := redactedN[markers[k].pos+markerLen:]
-		if k+1 < len(markers) && markers[k+1].pos-markers[k].pos-markerLen < len(run) {
-			run = run[:markers[k+1].pos-markers[k].pos-markerLen]
-		}
-		if len(run) > leadAnchorWindowBytes {
-			run = run[:leadAnchorWindowBytes]
-		}
-		return run
-	}
-
-	// Each desired placeholder must sit in a context that still agrees with
-	// its positional source occurrence, and the context must be unique among
-	// the source markers unless the values coincide.
-	for k := range desiredMarkers {
-		before := leadLiteralWindowBefore(desiredN, desiredMarkers, k)
-		after := leadLiteralWindowAfter(desiredN, desiredMarkers, k)
-		if len(before) == 0 && len(beforeRun(k)) > 0 {
-			return "", leadMetadataAmbiguousError(
-				"a placeholder marker lost its preceding source context")
-		}
-		if len(after) == 0 && len(afterRun(k)) > 0 {
-			return "", leadMetadataAmbiguousError(
-				"a placeholder marker lost its following source context")
-		}
-		if len(before) == 0 && len(after) == 0 {
-			return "", leadMetadataAmbiguousError(
-				"a placeholder marker carries no verifiable source context")
-		}
-		if !leadContextAgrees(beforeRun(k), afterRun(k), before, after) {
-			return "", leadMetadataAmbiguousError(
-				"a placeholder marker no longer sits in its unchanged source context")
-		}
-		for j := range markers {
-			if j == k || markers[j].value == markers[k].value ||
-				!leadContextAgrees(beforeRun(j), afterRun(j), before, after) {
-				continue
+	// The complete containing unit of each placeholder must remain
+	// unchanged between the redacted baseline and the desired text — the
+	// complete containing line on an Issue body, the full
+	// credential-bearing URL on a PR title (where the containing line is
+	// the whole field) — so no destination change outside a clipped window
+	// can bypass the anchor. Unit equality pins each desired placeholder to
+	// its positional source occurrence, including identical neighborhoods:
+	// reordering would change the unit and refuse the plan.
+	unitOf := func(text string, q int) string {
+		if field == store.LeadEditPRTitle {
+			if unit, ok := leadContainingURL(text, q); ok {
+				return unit
 			}
+		}
+		return leadContainingLine(text, q)
+	}
+	for k, q := range desiredMarkers {
+		if unitOf(desiredN, q) != unitOf(redactedN, markers[k].pos) {
 			return "", leadMetadataAmbiguousError(
-				"a placeholder marker anchors ambiguously to different credential values in the authoritative text")
+				"a placeholder marker no longer sits in its unchanged source URL or line")
 		}
 	}
 
@@ -477,14 +567,6 @@ func restoreLeadDesiredText(actualN, desiredN, field string) (string, error) {
 		}
 	}
 	return payload, nil
-}
-
-// leadContextAgrees verifies one placeholder's position: the desired
-// half-windows must suffix- and prefix-agree with the adjacent literal runs
-// of its source occurrence, tolerating append or prepend elsewhere in a run
-// but never a rewrite of the verified window.
-func leadContextAgrees(baseBefore, baseAfter, before, after string) bool {
-	return suffixPrefixAgrees(before, baseBefore) && prefixSuffixAgrees(after, baseAfter)
 }
 
 // suffixPrefixAgrees reports whether the shorter of window and run is a

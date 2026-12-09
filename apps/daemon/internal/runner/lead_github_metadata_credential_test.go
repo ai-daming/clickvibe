@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // Illustrative values only: the authoritative field text is a documentation
@@ -407,5 +408,67 @@ func TestLeadReplyContextPublishesProofOnlyForValidIdentity(t *testing.T) {
 	}
 	if latest := latestLeadSnapshotProof(task.ID, store.LeadEditIssueBody); latest != "" {
 		t.Fatalf("identity-invalid read recorded an issue snapshot proof: %s", latest)
+	}
+}
+
+// Exact-path recovery goes through the same baseline-to-target resolver as
+// the fresh path: a proof-backed plan whose expected quoted the raw snapshot
+// (no placeholders) and whose desired keeps the credential occurrences in
+// place must recover after an uncertain write instead of failing a
+// marker-based reconstruction.
+func TestLeadGitHubMetadataExactPathRecoveryReplaysResolvedTarget(t *testing.T) {
+	engine, host, task, repo, head := metadataFixture(t, "更新冒烟检查说明")
+	ctx := t.Context()
+	host.issue.Body = metadataRawBody
+	proof := leadBaselineProof(repo.Repo, task.IssueNumber, store.LeadEditIssueBody, metadataRawBody)
+	desired := metadataRawBody + "\n\nRecorded by the authorized update."
+	persistEditsWithBaselines(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1,
+		IssueBody:   &githubTextEdit{Expected: metadataRawBody, Desired: desired, Baseline: proof},
+	}, map[string]string{store.LeadEditIssueBody: proof})
+	// The write is refused without applying and its read-back fails: the
+	// result stays unproven and the journal retains the bound intent.
+	host.issueBlocked = true
+	host.issueReadFailureAt = 2
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err == nil || current.PendingEffect == "" {
+		t.Fatalf("unproven exact-path write must retain the pending effect: err=%v effect=%q", err, current.PendingEffect)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("a blocked write applied %d times", host.issueBodyEdits)
+	}
+	var bound store.LeadGitHubEditRow
+	for _, row := range metadataBodyRows(t, engine.Store, task.ID) {
+		if row.Field == store.LeadEditIssueBody {
+			bound = row
+		}
+	}
+	if bound.Candidate == "" || bound.ResolvedTargetDigest != leadResolvedTargetDigest(leadDeliveryNormalize(desired)) {
+		t.Fatalf("uncertain exact-path write lost its resolved-target digest: %+v", bound)
+	}
+	// Recovery reconstructs the target from the proven baseline through the
+	// shared resolver and replays exactly once under the live explicit
+	// recovery confirmation.
+	host.issueBlocked = false
+	host.issueReadFailureAt = 0
+	confirm := (reconcile.Effect{Kind: reconcile.UpdateGitHubMetadata, Identity: head}).ConfirmAction()
+	current, err = engine.Store.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
+		current.ReconcileAction = confirm
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true); err != nil {
+		t.Fatalf("exact-path recovery: %v", err)
+	}
+	if host.issueBodyEdits != 1 || host.issue.Body != desired {
+		t.Fatalf("exact-path recovery: writes=%d body=%q", host.issueBodyEdits, host.issue.Body)
+	}
+	if current.PendingEffect != "push:"+head {
+		t.Fatalf("journal was not handed back: %q", current.PendingEffect)
 	}
 }

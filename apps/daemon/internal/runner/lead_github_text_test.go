@@ -192,37 +192,20 @@ func TestRestoreLeadDesiredTextRejectsPartialExampleDrop(t *testing.T) {
 }
 
 func TestRestoreLeadDesiredTextKeepsLiteralMarkers(t *testing.T) {
-	actualN := "Note [REDACTED] is a literal placeholder, see http://user:s1@h1 end."
+	actualN := "Note [REDACTED] is a literal placeholder.\nSee http://user:s1@h1 end."
 	spans := leadMergedCredentialSpans(actualN)
 	if len(spans) != 1 {
 		t.Fatalf("fixture spans: %v", spans)
 	}
 	redactedN := leadRedactedText(actualN)
-	desired := redactedN + " Updated."
+	desired := redactedN + "\nUpdated."
 	payload, err := restoreLeadDesiredText(actualN, desired, store.LeadEditIssueBody)
 	if err != nil {
 		t.Fatalf("literal marker restoration: %v", err)
 	}
-	want := actualN + " Updated."
+	want := actualN + "\nUpdated."
 	if payload != want {
 		t.Fatalf("literal marker payload = %q, want %q", payload, want)
-	}
-}
-
-func TestRestoreLeadDesiredTextRejectsAmbiguousCollisions(t *testing.T) {
-	// Identical neighborhoods but different values: the same desired
-	// windows also agree with the other occurrence, so the assignment is
-	// ambiguous and the plan is refused.
-	ambiguousActual := "x http://one:s1@h1 x http://two:s2@h1 x"
-	ambiguousDesired := "x http://[REDACTED]@h1 x http://[REDACTED]@h1 x"
-	// The first marker anchors uniquely (its preceding run "x " also starts
-	// the text, but the second has " x " before and " x" after): this
-	// fixture intentionally makes both contexts identical.
-	if spans := leadMergedCredentialSpans(ambiguousActual); len(spans) != 2 {
-		t.Fatalf("fixture spans: %v", spans)
-	}
-	if _, err := restoreLeadDesiredText(ambiguousActual, ambiguousDesired, store.LeadEditIssueBody); !errorsIsAmbiguous(err) {
-		t.Fatalf("identical neighborhoods with different values must refuse: %v", err)
 	}
 }
 
@@ -232,6 +215,23 @@ func TestRestoreLeadDesiredTextAnchorsAdjacentMarkers(t *testing.T) {
 	payload, err := restoreLeadDesiredText(actualN, desired, store.LeadEditIssueBody)
 	if err != nil || payload != actualN {
 		t.Fatalf("adjacent markers: payload=%q err=%v", payload, err)
+	}
+	// Identical neighborhoods with different values restore positionally:
+	// the intact line pins every placeholder to its source occurrence.
+	sameNeighborhood := "x http://one:s1@h1 x http://two:s2@h1 x"
+	sameDesired := "x http://[REDACTED]@h1 x http://[REDACTED]@h1 x"
+	if spans := leadMergedCredentialSpans(sameNeighborhood); len(spans) != 2 {
+		t.Fatalf("fixture spans: %v", spans)
+	}
+	payload, err = restoreLeadDesiredText(sameNeighborhood, sameDesired, store.LeadEditIssueBody)
+	if err != nil || payload != sameNeighborhood {
+		t.Fatalf("identical neighborhoods: payload=%q err=%v", payload, err)
+	}
+	// Reordering or dropping markers changes the containing unit and
+	// refuses the plan.
+	swapped := "x http://[REDACTED]@h1 x [REDACTED] x"
+	if _, err := restoreLeadDesiredText(sameNeighborhood, swapped, store.LeadEditIssueBody); !errorsIsAmbiguous(err) {
+		t.Fatalf("reordered markers: %v", err)
 	}
 }
 
@@ -262,26 +262,85 @@ func TestResolveLeadDeliveryTextResolvedPayloadRecovery(t *testing.T) {
 	}
 }
 
-func TestLeadPayloadReusesCredentials(t *testing.T) {
+func TestLeadPayloadCredentialsProvenanced(t *testing.T) {
 	actualN, _ := metadataResolveFixture()
-	if leadPayloadReusesCredentials(actualN, actualN+"\nmore prose") {
-		t.Fatal("unchanged source credentials are not reuse")
+	if !leadPayloadCredentialsProvenanced(actualN, actualN+"\nmore prose", store.LeadEditIssueBody) {
+		t.Fatal("unchanged source credentials are provenanced")
 	}
 	// A newly minted credential value is flagged even though its password
 	// word appears in the source prose.
-	if !leadPayloadReusesCredentials(actualN, actualN+"\nproxy = http://alice:fresh-pass@127.0.0.1:8080") {
-		t.Fatal("a newly introduced credential value must be flagged")
+	if leadPayloadCredentialsProvenanced(actualN, actualN+"\nproxy = http://alice:fresh-pass@127.0.0.1:8080", store.LeadEditIssueBody) {
+		t.Fatal("a newly introduced credential value was not flagged")
 	}
-	if !leadPayloadReusesCredentials(actualN, actualN+"\nsame userinfo at a new host http://user:secret@10.0.0.1:9") {
-		t.Fatal("copying an existing credential occurrence to a new destination must be flagged")
+	// Copying an existing credential occurrence to a new destination.
+	if leadPayloadCredentialsProvenanced(actualN, actualN+"\nsame userinfo at a new host http://user:secret@10.0.0.1:9", store.LeadEditIssueBody) {
+		t.Fatal("a copied occurrence was not flagged")
 	}
 	// Removal and relocation keep the per-value occurrence counts.
 	removed := strings.Replace(actualN, "\n", "\n\n", 1)
-	if leadPayloadReusesCredentials(actualN, removed) {
-		t.Fatal("removal or relocation is not reuse")
+	if !leadPayloadCredentialsProvenanced(actualN, removed, store.LeadEditIssueBody) {
+		t.Fatal("removal is not reuse")
 	}
-	if leadPayloadReusesCredentials(actualN, "no credentials here at all") {
-		t.Fatal("plain prose must not be flagged")
+	if !leadPayloadCredentialsProvenanced(actualN, "no credentials here at all", store.LeadEditIssueBody) {
+		t.Fatal("plain prose was flagged")
+	}
+	// A plain-text repetition of a known source credential value outside a
+	// recognized span must not propagate either.
+	if leadPayloadCredentialsProvenanced(actualN, actualN+"\nthe credential user:secret stays required.", store.LeadEditIssueBody) {
+		t.Fatal("plain-text propagation of a known credential value was not flagged")
+	}
+}
+
+func TestExactPathCredentialDestinationChangesAreRefused(t *testing.T) {
+	actualN := leadDeliveryNormalize("alpha http://user:secret@127.0.0.1:8080/health.\nbeta gamma")
+	task := &store.Task{IssueNumber: 5}
+	const repoName = "org/repo"
+	// The same credential value moved to a different destination line.
+	moved := leadDeliveryNormalize("alpha beta gamma\nhttp://user:secret@127.0.0.1:8080/health.")
+	if _, err := resolveLeadDeliveryText(actualN, metadataBodyRow(actualN, moved, "", ""), repoName, task); !errorsIsAmbiguous(err) {
+		t.Fatalf("moved credential on the exact path: %v", err)
+	}
+	// The host and port changed around the retained raw userinfo.
+	rehosted := leadDeliveryNormalize("alpha http://user:secret@10.0.0.9:9999/health.\nbeta gamma")
+	if _, err := resolveLeadDeliveryText(actualN, metadataBodyRow(actualN, rehosted, "", ""), repoName, task); !errorsIsAmbiguous(err) {
+		t.Fatalf("rehosted credential on the exact path: %v", err)
+	}
+	// One occurrence removed, another introduced elsewhere: the counts
+	// match, the provenance does not.
+	swapped := leadDeliveryNormalize("alpha beta gamma\nsee http://user:secret@127.0.0.1:8080/health. notes")
+	if _, err := resolveLeadDeliveryText(actualN, metadataBodyRow(actualN, swapped, "", ""), repoName, task); !errorsIsAmbiguous(err) {
+		t.Fatalf("swapped credential occurrence on the exact path: %v", err)
+	}
+	// An in-place edit that keeps the credential-bearing line intact stays
+	// legal.
+	inplace := leadDeliveryNormalize("alpha http://user:secret@127.0.0.1:8080/health.\nbeta gamma\ndelta")
+	payload, err := resolveLeadDeliveryText(actualN, metadataBodyRow(actualN, inplace, "", ""), repoName, task)
+	if err != nil || payload != "alpha http://user:secret@127.0.0.1:8080/health.\nbeta gamma\ndelta" {
+		t.Fatalf("in-place edit: payload=%q err=%v", payload, err)
+	}
+}
+
+func TestExactPathTitleCredentialDestinationChangesAreRefused(t *testing.T) {
+	actualN := "Smoke check notes for http://user:secret@127.0.0.1:8080"
+	// The URL moved to the front of the title.
+	if leadPayloadCredentialsProvenanced(actualN, "Smoke http://user:secret@127.0.0.1:8080 check notes", store.LeadEditPRTitle) {
+		t.Fatal("a moved title credential must be flagged")
+	}
+	// An in-place append tolerates the destination.
+	if !leadPayloadCredentialsProvenanced(actualN, actualN+" (local runs only)", store.LeadEditPRTitle) {
+		t.Fatal("an in-place title append must stay legal")
+	}
+}
+
+func TestRestoreLeadDesiredTextRejectsSameLineEditsBeyondTheWindow(t *testing.T) {
+	actualN, redactedN := metadataResolveFixture()
+	// A rewrite on the marker's line beyond any clipped window still
+	// changes the containing line, so the anchor cannot be bypassed.
+	beyond := strings.Replace(redactedN,
+		"Cover the smoke check at http://[REDACTED]@127.0.0.1:8080/health.",
+		"Completely rewritten sentence http://[REDACTED]@127.0.0.1:8080/health. with more prose to push past any window that could ever be clipped for anchoring purposes.", 1)
+	if _, err := restoreLeadDesiredText(actualN, beyond, store.LeadEditIssueBody); !errorsIsAmbiguous(err) {
+		t.Fatalf("same-line rewrite beyond the window: %v", err)
 	}
 }
 

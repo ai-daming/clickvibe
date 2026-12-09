@@ -40,6 +40,7 @@ type metadataHost struct {
 	afterIssueWrite    func()
 	titleEdits         int
 	loseIssue          bool // response lost: write applied, transport error
+	issueBlocked       bool // permanent failure: write not applied
 	loseTitle          bool // response lost: write applied, transport error
 	titleBlocked       bool // permanent failure: write not applied
 }
@@ -75,6 +76,9 @@ func (h *metadataHost) GetPRMetadata(_ context.Context, _ config.Repo, number in
 func (h *metadataHost) UpdateIssueBody(_ context.Context, _ config.Repo, number int, body string) error {
 	if number != h.issue.Number {
 		return errors.New("issue body edit targeted another issue")
+	}
+	if h.issueBlocked {
+		return errors.New("GitHub CLI exited with status 1: http 403")
 	}
 	h.issue.Body = body
 	h.issueBodyEdits++
