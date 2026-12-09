@@ -2899,3 +2899,226 @@ func testExecutionUsageReconnect(t *testing.T, counterOnly bool) {
 		})
 	}
 }
+
+func TestExecutionUsageReconnectActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		draft           bool
+		waiting         bool
+		differentTopic  bool
+		attemptedCreate bool
+		uncertainAnchor bool
+		claimedPatch    bool
+		finishedRun     bool
+	}{
+		{name: "established topic with undispatched card"},
+		{name: "undispatched topic and card", draft: true},
+		{name: "confirmed card waiting for input", waiting: true},
+		{name: "different thread", differentTopic: true},
+		{name: "uncertain card creation", attemptedCreate: true},
+		{name: "untouched update of uncertain anchor", uncertainAnchor: true},
+		{name: "journaled PATCH", claimedPatch: true},
+		{name: "late frame on finished run", finishedRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := testRoute("compact")
+			svc, db := newTestService(t, route)
+			task := testTask(stateRunning)
+			phase := stateRunning
+			if tc.waiting {
+				phase = stateNeedsInput
+			}
+			var binding *store.Binding
+			if tc.draft {
+				var err error
+				binding, err = db.ReserveExternalBinding(ctx, store.Binding{
+					IssueKey: testIssue, DaemonNodeID: testNode, TaskID: task.ID, Bot: route.Bot, ChatID: route.ChatID,
+				}, store.Outbox{Key: "pending-execution-topic", Bot: route.Bot, ChatID: route.ChatID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.RecordNotification(ctx, testIssue, phase, 0, store.Outbox{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				binding = seedBinding(t, db, testIssue, testRequester, phase)
+				if err := db.UpdateBindingTask(ctx, testIssue, testNode, task.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ref := svc.executionTaskRef(route, binding, &task)
+			if tc.differentTopic {
+				ref.threadID = "ot_previous_thread"
+			}
+			warm := &nodeState{taskIndex: map[string]taskRef{task.ID: ref}}
+			runStart := daemonclient.RunLifecycle{
+				TaskID: task.ID, RunID: 8, Role: "worker", ActorID: "actor-a", Label: "交付验证", Model: "existing-model",
+			}
+			sendRunFrame(t, svc, warm, "19", "run.started", runStart)
+			anchor := executionCardKey(testIssue)
+			if tc.claimedPatch || tc.finishedRun {
+				if err := db.CompleteOutbox(ctx, anchor, "om_card"); err != nil {
+					t.Fatal(err)
+				}
+				runFinish := runStart
+				runFinish.Status = "done"
+				sendRunFrame(t, svc, warm, "20", "run.finished", runFinish)
+				key := anchor + "/update/20"
+				if claimed, err := db.BeginExecutionCardPatch(ctx, key, "om_card"); !claimed || err != nil {
+					t.Fatalf("claim execution card update: claimed=%v err=%v", claimed, err)
+				}
+				if tc.finishedRun {
+					if err := db.CompleteOutbox(ctx, key, "om_card"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.attemptedCreate || tc.uncertainAnchor {
+				if eligible, err := db.BeginOutbox(ctx, anchor); !eligible || err != nil {
+					t.Fatalf("begin card create: eligible=%v err=%v", eligible, err)
+				}
+				if tc.uncertainAnchor {
+					runFinish := runStart
+					runFinish.Status = "done"
+					sendRunFrame(t, svc, warm, "20", "run.finished", runFinish)
+				}
+			}
+			if tc.waiting {
+				if err := db.CompleteOutbox(ctx, anchor, "om_card"); err != nil {
+					t.Fatal(err)
+				}
+				ref.state = phase
+				if err := svc.recordExecutionLine(ctx, ref, "state/needs_input/2", "", executionWaitingText, time.Time{}, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, prior := latestExecutionCard(t, db, anchor)
+			if err := db.SetCursor(ctx, testNode, "20"); err != nil {
+				t.Fatal(err)
+			}
+			var detailReads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/events/stream":
+					if got := r.Header.Get("Last-Event-ID"); got != "20" {
+						t.Errorf("reconnect cursor = %q, want 20", got)
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "id: 21\nevent: run.progress\ndata: "+
+						`{"task_id":"t1","run_id":8,"role":"worker","actor_id":"actor-a","type":"thinking","tokens_in":1200,"tokens_out":20}`+"\n\n")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				case "/api/v1/tasks/" + task.ID:
+					detailReads.Add(1)
+					http.Error(w, "fixture detail service unavailable", http.StatusServiceUnavailable)
+				default:
+					t.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			client := daemonclient.New(testNode, srv.URL, "test-token", srv.Client())
+			svc.Owners[testRepo] = client
+			runCtx, cancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- svc.RunNode(runCtx, client) }()
+			defer func() { cancel(); <-done }()
+			waitFor(t, db, func() bool {
+				cursor, err := db.Cursor(ctx, testNode)
+				return err == nil && cursor == "21"
+			}, "activity progress SSE cursor")
+			if got := detailReads.Load(); got != 0 {
+				t.Fatalf("activity progress made %d task detail GETs", got)
+			}
+
+			latest, payload := latestExecutionCard(t, db, anchor)
+			if tc.attemptedCreate || tc.uncertainAnchor || tc.differentTopic || tc.claimedPatch {
+				if latest.Key != before.Key || !bytes.Equal(latest.Payload, before.Payload) {
+					t.Fatalf("unverified card changed: %s", latest.Key)
+				}
+				checkpoint, err := db.LatestExecutionUsageCheckpoint(ctx, executionUsageKey(ref))
+				if err != nil || !strings.Contains(string(checkpoint.Payload), `"tokens_in":1200`) ||
+					!strings.Contains(string(checkpoint.Payload), `"tokens_out":20`) {
+					t.Fatalf("checkpoint lost counters: %s %v", checkpoint.Payload, err)
+				}
+				return
+			}
+			card := payload.IntakeCard
+			if latest.Key != anchor+"/update/21" || card == nil || card.Phase != phase ||
+				card.Finished != tc.waiting || card.WaitingForInput != tc.waiting ||
+				payload.ReplyTo != binding.RootMessageID || latest.ThreadID != binding.ThreadID {
+				t.Fatalf("progress changed card lifecycle or topic: %s %s", latest.Key, latest.Payload)
+			}
+			run := card.RunUsage[8]
+			if run.Model != "existing-model" || run.TokensIn == nil || *run.TokensIn != 1200 ||
+				run.TokensOut == nil || *run.TokensOut != 20 {
+				t.Fatalf("progress lost counters: %s", latest.Payload)
+			}
+			if tc.finishedRun {
+				if !run.Finished || !slices.Equal(card.Workers, prior.IntakeCard.Workers) ||
+					!reflect.DeepEqual(card.Groups, prior.IntakeCard.Groups) {
+					t.Fatalf("late progress revived a finished run: %s", latest.Payload)
+				}
+				return
+			}
+			group := findExecutionGroup(card, "worker", "actor-a", 8)
+			if len(card.Workers) != 1 ||
+				card.Workers[0].Status != "running" || card.Workers[0].Activity != "正在思考" ||
+				group == nil || !slices.Contains(groupTexts(*group), "正在思考") {
+				t.Fatalf("progress lost activity, status or counters: %s", latest.Payload)
+			}
+		})
+	}
+}
+
+func TestExecutionUsageActivityKeepsColdDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bound bool
+	}{
+		{name: "unbound"},
+		{name: "bound without card", bound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, db := newTestService(t, testRoute("compact"))
+			task := testTask(stateRunning)
+			if tc.bound {
+				seedBinding(t, db, testIssue, testRequester, stateRunning)
+				if err := db.UpdateBindingTask(ctx, testIssue, testNode, task.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const secret = "fixture-cold-detail-token"
+			gets := 0
+			client := daemonclient.New(testNode, "http://daemon", secret, &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/"+task.ID {
+						t.Errorf("unexpected cold lookup %s %s", r.Method, r.URL.Path)
+					}
+					gets++
+					http.Error(w, "fixture detail service unavailable\nBearer "+secret, http.StatusServiceUnavailable)
+				}),
+			})
+			svc.Owners[testRepo] = client
+			cold := &nodeState{client: client, taskIndex: make(map[string]taskRef)}
+			err := svc.handleEvent(ctx, cold, daemonclient.Event{
+				ID: "21", Type: "run.progress",
+				Data: []byte(`{"task_id":"t1","run_id":8,"role":"worker","actor_id":"actor-a","type":"thinking","tokens_in":1200}`),
+			})
+			var serviceErr *daemonclient.Error
+			if gets != 1 || !errors.As(err, &serviceErr) || serviceErr.Status != http.StatusServiceUnavailable {
+				t.Fatalf("cold lookup: GETs=%d error=%v", gets, err)
+			}
+			message := client.ErrorSummary(err)
+			if !strings.Contains(message, "fixture detail service unavailable") ||
+				strings.Contains(message, secret) || strings.ContainsAny(message, "\r\n") {
+				t.Fatalf("unexpected detail diagnostic: %q", message)
+			}
+			if len(cold.taskIndex) != 0 {
+				t.Fatalf("failed lookup populated the task index: %+v", cold.taskIndex)
+			}
+		})
+	}
+}

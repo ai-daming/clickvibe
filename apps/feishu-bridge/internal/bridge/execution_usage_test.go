@@ -26,8 +26,8 @@ func TestExecutionUsageProjectionKeepsExactIdentityAndBoundedModels(t *testing.T
 	add(1, "", "a", new(int64(1200)), nil)
 	add(2, "other", "a", new(int64(3000)), nil)
 	add(3, "actor", "default", new(int64(25)), nil)
-	if got := ExecutionUsageSuffix(card, "worker", "actor", 3); got != "" {
-		t.Fatalf("unresolved or anonymous run attributed to another Worker: %q", got)
+	if got := ExecutionUsageSuffix(card, "worker", "actor", 3); got != "（入 25）" {
+		t.Fatalf("unresolved model lost or misattributed its counters: %q", got)
 	}
 	if got := ExecutionUsageSuffix(card, "worker", "", 1); got != "（a，入 1.2K）" {
 		t.Fatalf("legacy exact-run usage = %q", got)
@@ -41,8 +41,8 @@ func TestExecutionUsageProjectionKeepsExactIdentityAndBoundedModels(t *testing.T
 	add(4, "actor", "b", nil, new(int64(0)))
 	add(5, "actor", "c", nil, nil)
 	add(6, "actor", "d", new(int64(25)), nil)
-	if got := ExecutionUsageSuffix(card, "worker", "actor", 6); got != "（a，入 1.2K；b；c；+1）" {
-		t.Fatalf("bounded aggregate = %q", got)
+	if got := ExecutionUsageSuffix(card, "worker", "actor", 6); got != "（a，入 1.2K；b；c；入 25；+1）" {
+		t.Fatalf("bounded aggregate with the reserved bare bucket = %q", got)
 	}
 	if got := ExecutionUsageSuffix(card, "worker", "other", 2); got != "（a，入 3K）" {
 		t.Fatalf("same model of a different worker = %q", got)
@@ -256,5 +256,68 @@ func TestExecutionUsageLegacyZeroOnlySnapshot(t *testing.T) {
 	}))
 	if got := ExecutionUsageSuffix(card, "worker", "a", 1); got != "（m，入 1.2K / 出 0）" {
 		t.Fatalf("legacy zero-only terminal flags blocked observed usage: %q", got)
+	}
+}
+
+func TestExecutionUsageBareCountersBucket(t *testing.T) {
+	card := &store.IntakeCard{}
+	add := func(id int64, role, actor, model string, in, out *int64) {
+		t.Helper()
+		upsertExecutionUsage(card, executionLifecycleUsage("run.finished", daemonclient.RunLifecycle{
+			RunID: id, Role: role, ActorID: actor, Model: model, TokensIn: in, TokensOut: out,
+		}))
+	}
+	// Absent and unresolved models share one bare counters bucket, and a
+	// zero-only producer pair adds no placeholder to it.
+	add(1, "worker", "a", "default", new(int64(25)), nil)
+	add(2, "worker", "a", "", nil, new(int64(600)))
+	add(3, "worker", "a", "default", new(int64(0)), new(int64(0)))
+	if got := ExecutionUsageSuffix(card, "worker", "a", 1); got != "（入 25 / 出 600）" {
+		t.Fatalf("bare counters bucket = %q", got)
+	}
+	if got := ExecutionUsageSuffix(card, "lead", "", 0); got != "" {
+		t.Fatalf("worker bare counters leaked into Lead: %q", got)
+	}
+
+	// A named model keeps rendering alone, and another actor's bare
+	// counters stay out of this projection.
+	add(4, "worker", "a", "m", new(int64(0)), new(int64(0)))
+	add(5, "worker", "b", "", new(int64(70)), nil)
+	if got := ExecutionUsageSuffix(card, "worker", "a", 4); got != "（m；入 25 / 出 600）" {
+		t.Fatalf("model-only beside the bare bucket or leaked actor = %q", got)
+	}
+	if got := ExecutionUsageSuffix(card, "worker", "b", 5); got != "（入 70）" {
+		t.Fatalf("other actor's own bucket = %q", got)
+	}
+
+	// Resolving the exact run's model folds its existing evidence into
+	// the named total once, leaving no duplicated bare bucket.
+	upsertExecutionUsage(card, executionLifecycleUsage("run.model_resolved", daemonclient.RunLifecycle{
+		RunID: 1, Role: "worker", ActorID: "a", Model: "m",
+	}))
+	if got := ExecutionUsageSuffix(card, "worker", "a", 4); got != "（m，入 25；出 600）" {
+		t.Fatalf("resolved exact run duplicated its evidence: %q", got)
+	}
+
+	// Named overflow keeps its limit and indication, while every bare run
+	// still folds into the single reserved bucket.
+	add(6, "worker", "a", "p", new(int64(1)), nil)
+	add(7, "worker", "a", "q", new(int64(2)), nil)
+	add(8, "worker", "a", "r", new(int64(3)), nil)
+	add(9, "worker", "a", "s", new(int64(4)), nil)
+	add(10, "worker", "a", "", new(int64(30)), new(int64(0)))
+	if got := ExecutionUsageSuffix(card, "worker", "a", 10); got != "（m，入 25；p，入 1；q，入 2；入 30 / 出 600；+2）" {
+		t.Fatalf("bounded overflow with the reserved bucket = %q", got)
+	}
+
+	// Task-wide roles project their own bare counters, and a legacy
+	// anonymous exact run resolves only through its bare evidence.
+	add(11, "review", "", "", new(int64(90)), nil)
+	if got := ExecutionUsageSuffix(card, "reviewer", "", 0); got != "（入 90）" {
+		t.Fatalf("reviewer bare counters = %q", got)
+	}
+	add(12, "worker", "", "", new(int64(40)), nil)
+	if got := ExecutionUsageSuffix(card, "worker", "", 12); got != "（入 40）" {
+		t.Fatalf("anonymous exact-run bare counters = %q", got)
 	}
 }

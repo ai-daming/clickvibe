@@ -1297,27 +1297,72 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	return err
 }
 
-// canRefreshBoundExecutionCard admits a metadata-only refresh after stream
-// resume when the live task index is empty. The binding and latest card
-// must agree on the task, recipient, topic and phase.
+var errNoBoundExecutionCard = errors.New("no local execution card for progress")
+
+func boundExecutionCardScope(ref taskRef, row store.Outbox, snapshot executionSnapshot) bool {
+	card := snapshot.IntakeCard
+	return !row.Root && ref.taskID != "" && snapshot.ExecutionTaskID == ref.taskID &&
+		card != nil && card.CardOnly && strings.EqualFold(row.IssueKey, ref.issueKey) &&
+		row.Bot == ref.bot && row.ChatID == ref.chatID && row.ThreadID == ref.threadID &&
+		row.RootMessageID == ref.rootMessage && snapshot.ReplyTo == ref.rootMessage
+}
+
+// A notification may extend an undispatched draft or a card with a receipt.
+// Pending attempts, journaled PATCHes and parked rows need reconciliation.
+func reusableExecutionCardRow(row store.Outbox, snapshot executionSnapshot) bool {
+	switch row.Status {
+	case store.OutboxPending:
+		return row.FirstAttemptAt.IsZero() && row.MessageID == "" && snapshot.ExecutionCardPatchMessageID == ""
+	case store.OutboxSent:
+		return row.MessageID != "" && (snapshot.ExecutionCardPatchMessageID == "" || snapshot.ExecutionCardPatchMessageID == row.MessageID)
+	}
+	return false
+}
+
+// canRefreshBoundExecutionCard admits a refresh only in the binding's
+// existing scope and phase.
 func canRefreshBoundExecutionCard(ref taskRef, latest store.Outbox, previous executionSnapshot, role string) bool {
 	card := previous.IntakeCard
-	if ref.state != "" || ref.taskID == "" || previous.ExecutionTaskID != ref.taskID ||
-		card == nil || !card.CardOnly || card.Phase != ref.lastNotifiedState || card.Anchor == "" {
+	if ref.state != "" || ref.rootMessage == "" || !boundExecutionCardScope(ref, latest, previous) ||
+		card.Phase != ref.lastNotifiedState || !reusableExecutionCardRow(latest, previous) {
 		return false
 	}
-	if !strings.EqualFold(latest.IssueKey, ref.issueKey) || latest.Bot != ref.bot || latest.ChatID != ref.chatID ||
-		ref.rootMessage == "" || latest.RootMessageID != ref.rootMessage || previous.ReplyTo != ref.rootMessage ||
-		latest.ThreadID != ref.threadID ||
-		(latest.Key != card.Anchor && !strings.HasPrefix(latest.Key, card.Anchor+"/update/")) {
-		return false
+	firstAnchor := executionCardKey(ref.issueKey)
+	if card.Anchor != firstAnchor {
+		resumeID, ok := strings.CutPrefix(card.Anchor, firstAnchor+"/resume/")
+		if !ok || !validEventID(resumeID) {
+			return false
+		}
 	}
-	if latest.Status == store.OutboxParked ||
-		(latest.Status != store.OutboxSent && previous.ExecutionCardPatchMessageID != "") {
+	if latest.Key != card.Anchor && !strings.HasPrefix(latest.Key, card.Anchor+"/update/") {
 		return false
 	}
 	return (executionActive(card.Phase) && !card.Finished && !card.WaitingForInput) ||
 		(card.Phase == stateNeedsInput && card.Finished && card.WaitingForInput && role == "worker")
+}
+
+func (s *Service) proveBoundExecutionCard(ctx context.Context, ref taskRef, latest store.Outbox, previous executionSnapshot, role string) (bool, error) {
+	if !canRefreshBoundExecutionCard(ref, latest, previous, role) {
+		return false, nil
+	}
+	anchorKey := previous.IntakeCard.Anchor
+	if latest.Key == anchorKey {
+		return true, nil
+	}
+	anchor, err := s.Store.OutboxItem(ctx, anchorKey)
+	if isNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var original executionSnapshot
+	if err := json.Unmarshal(anchor.Payload, &original); err != nil {
+		return false, err
+	}
+	return boundExecutionCardScope(ref, anchor, original) && reusableExecutionCardRow(anchor, original) &&
+		original.IntakeCard.Anchor == anchorKey &&
+		(latest.Status != store.OutboxSent || latest.MessageID == anchor.MessageID), nil
 }
 
 // enqueueExecutionLine persists one execution snapshot. A non-zero notice
@@ -1342,6 +1387,34 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if err != nil && !first {
 		return false, err
 	}
+	var previous executionSnapshot
+	if !first {
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return false, err
+		}
+	}
+	if ref.localActivity {
+		// A missing card still needs live discovery. With an existing card,
+		// an unproven scope can only checkpoint the counters.
+		if first {
+			return false, errNoBoundExecutionCard
+		}
+		var proven bool
+		var err error
+		if ref.rootMessage == "" {
+			proven, err = s.proveDraftExecutionCard(ctx, ref, latest, previous)
+		} else {
+			proven, err = s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
+		}
+		if err != nil {
+			return false, err
+		}
+		if proven {
+			ref.state, ref.branchHighlight = previous.IntakeCard.Phase, previous.BranchHighlight
+			active, waiting = executionActive(ref.state), ref.state == stateNeedsInput
+			visual = line != "" && (active || (waiting && worker != nil))
+		}
+	}
 	var fallbackReason string
 	if first {
 		if final != "" || (resumeCheck && ref.lastAttentionID == 0) {
@@ -1364,12 +1437,6 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		card.PRURL = strings.TrimSpace(ref.prURL)
 	}
 
-	var previous executionSnapshot
-	if !first {
-		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
-			return false, err
-		}
-	}
 	old := previous.IntakeCard
 	if old == nil {
 		old = previous.ArchivedExecutionCard
@@ -1452,12 +1519,18 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		return false, s.checkpointExecutionUsage(ctx, checkpointKey, ref, eventID, card)
 	}
 	if reply == nil && final == "" && !resumeCheck && !visual {
-		if usageChanged && canRefreshBoundExecutionCard(ref, latest, previous, usage.Role) {
-			previous.IntakeCard.RunUsage = card.RunUsage
-			previous.IntakeCard.LastExecutionEvent = card.LastExecutionEvent
-			previous.ExecutionCardPatchMessageID = ""
-			_, err := s.enqueueExecutionSnapshot(ctx, ref, previous.IntakeCard.Anchor+"/update/"+eventID, previous)
-			return false, err
+		if usageChanged && !ref.localActivity {
+			proven, err := s.proveBoundExecutionCard(ctx, ref, latest, previous, usage.Role)
+			if err != nil {
+				return false, err
+			}
+			if proven {
+				previous.IntakeCard.RunUsage = card.RunUsage
+				previous.IntakeCard.LastExecutionEvent = card.LastExecutionEvent
+				previous.ExecutionCardPatchMessageID = ""
+				_, err := s.enqueueExecutionSnapshot(ctx, ref, previous.IntakeCard.Anchor+"/update/"+eventID, previous)
+				return false, err
+			}
 		}
 		if !canPatchUsage {
 			return saveUsageOnly()

@@ -22,6 +22,7 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 		mergedKey    = execCardAnchor + "/update/state/merged/2"
 		workerSuffix = "交付验证（worker-model，入 1.2K / 出 20）"
 		leadSuffix   = "Lead（lead-model，入 900）"
+		reviewSuffix = "Review（出 60）"
 	)
 	for _, tc := range []struct {
 		name    string
@@ -104,8 +105,14 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 			}
 			h.daemon.sse <- "id: 3\nevent: run.started\ndata: " +
 				`{"task_id":"t1","run_id":9,"role":"lead","model":"lead-model","tokens_in":900}` + "\n\n"
-			h.daemon.sendTaskUpdated(t, "4", merged)
-			waitCursor("4")
+			// A model-less Review run joins before the merge: its
+			// output-only counters must reach the merged PATCH and the
+			// rejection fallback through the bare counters bucket, without a
+			// named model.
+			h.daemon.sse <- "id: 4\nevent: run.started\ndata: " +
+				`{"task_id":"t1","run_id":12,"role":"reviewer","tokens_out":60}` + "\n\n"
+			h.daemon.sendTaskUpdated(t, "5", merged)
+			waitCursor("5")
 			row, err := h.db.OutboxItem(ctx, mergedKey)
 			if err != nil {
 				t.Fatal(err)
@@ -125,7 +132,8 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 			status, receipt, marker := execCardRowState(t, ctx, h, mergedKey)
 			texts := fx.texts()
 			if fx.patches.Load() != 1 || fx.reads.Load() != 0 ||
-				!strings.Contains(fx.lastPatchContent(), workerSuffix) || !strings.Contains(fx.lastPatchContent(), leadSuffix) {
+				!strings.Contains(fx.lastPatchContent(), workerSuffix) || !strings.Contains(fx.lastPatchContent(), leadSuffix) ||
+				!strings.Contains(fx.lastPatchContent(), reviewSuffix) {
 				t.Fatalf("wrong Feishu PATCH activity: PATCH=%d GET=%d body=%q", fx.patches.Load(), fx.reads.Load(), fx.lastPatchContent())
 			}
 			if !strings.Contains(strings.Join(texts, "\n"), "🎉 已合并交付，本次需求完成。") {
@@ -146,12 +154,13 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 				}
 				var matching int
 				for _, text := range texts {
-					if strings.Contains(text, workerSuffix) && strings.Contains(text, leadSuffix) {
+					if strings.Contains(text, workerSuffix) && strings.Contains(text, leadSuffix) &&
+						strings.Contains(text, reviewSuffix) {
 						matching++
 					}
 				}
 				if matching != 1 {
-					t.Fatalf("expected one text with both usage suffixes: %q", texts)
+					t.Fatalf("expected one text with every usage suffix: %q", texts)
 				}
 				requireSafeExecCardLog(t, fx, []string{"phase=merged", "status=400", "code=230099"}, "execution card patch rejected")
 			}
@@ -162,4 +171,65 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 				fx.patches.Load(), fx.reads.Load(), fallbackRequests.Load(), status)
 		})
 	}
+}
+
+func TestExecutionUsageProgressSSEWithoutModel(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "正在思考"}
+	h := newExecCardHarness(t, fx)
+	ctx, stop := context.WithCancel(t.Context())
+	running := daemonclient.Task{
+		ID: testTaskID, Repo: testRepo, IssueKey: testRepo + "#17", IssueNumber: 17,
+		State: "running", Revision: 1, Title: "交付验证", UpdatedAt: time.Now(),
+	}
+	const rootKey = "fixture-counters-execution-topic"
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: running.IssueKey, TaskID: running.ID, DaemonNodeID: testNodeID,
+		Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1",
+	}, store.Outbox{Key: rootKey, Bot: testBotName, ChatID: testChatID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.app.Bridge.RunNode(ctx, h.app.Nodes[testNodeID]) }()
+	defer func() { stop(); <-done }()
+	waitCursor := func(want string) {
+		t.Helper()
+		waitFor(t, "execution SSE "+want, func() bool {
+			got, err := h.db.Cursor(ctx, testNodeID)
+			return err == nil && got == want
+		})
+	}
+
+	h.daemon.sendTaskUpdated(t, "1", running)
+	h.daemon.sse <- "id: 2\nevent: run.started\ndata: " +
+		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","label":"交付验证"}` + "\n\n"
+	waitCursor("2")
+	h.pollOutbox(t, ctx)
+	if fx.createdCard() == "" {
+		t.Fatal("running execution did not create its card")
+	}
+
+	checkPatch := func(id, wire, suffix, absent string, count int32) {
+		t.Helper()
+		h.daemon.sse <- "id: " + id + "\n" + wire + "\n\n"
+		waitCursor(id)
+		h.pollOutbox(t, ctx)
+		body := fx.lastPatchContent()
+		if fx.patches.Load() != count || strings.Count(body, "交付验证"+suffix) != 2 ||
+			!strings.Contains(body, "正在思考") || !strings.Contains(body, "处理过程") ||
+			(absent != "" && strings.Contains(body, absent)) {
+			t.Fatalf("PATCH=%d body=%q", fx.patches.Load(), body)
+		}
+	}
+	checkPatch("3", "event: run.progress\ndata: "+
+		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_in":1200}`,
+		"（入 1.2K）", "出 0", 1)
+	checkPatch("4", "event: run.progress\ndata: "+
+		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","type":"thinking","tokens_out":20}`,
+		"（入 1.2K / 出 20）", "", 2)
+	checkPatch("5", "event: run.model_resolved\ndata: "+
+		`{"task_id":"t1","run_id":8,"actor_id":"worker-a","role":"worker","model":"worker-model"}`,
+		"（worker-model，入 1.2K / 出 20）", "（入 1.2K", 3)
 }

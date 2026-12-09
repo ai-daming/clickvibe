@@ -229,6 +229,8 @@ type executionModelLabel struct {
 
 // ExecutionUsageSuffix projects task-wide usage for Lead and Review,
 // per-actor usage for Workers, and exact-run usage for a legacy Worker row.
+// Models that stay absent or unresolved reserve one bare counters bucket
+// beside the bounded named ranking.
 func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID int64) string {
 	if len(card.RunUsage) == 0 {
 		return ""
@@ -267,6 +269,7 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 		}
 	}
 	models := make(map[executionModelLabel]executionUsageTotals)
+	var bare executionUsageTotals
 	for id, run := range card.RunUsage {
 		if run.Role != role && !(run.Role == "" && role == "worker" && (id == runID || workerActors[id] != "")) {
 			continue
@@ -281,8 +284,14 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 				continue
 			}
 		}
+		in, out := usageCounters(run.TokensIn, run.TokensOut)
 		label, key := executionUsageModel(run.Model)
 		if label == "" {
+			// Absent or unresolved models stay out of the named ranking,
+			// but their observed counters still reach the one bounded bare
+			// bucket instead of being silently dropped.
+			bare.in = addUsageCounter(bare.in, in)
+			bare.out = addUsageCounter(bare.out, out)
 			continue
 		}
 		if run.ModelKey != "" {
@@ -290,12 +299,11 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 		}
 		model := executionModelLabel{label, key}
 		total := models[model]
-		in, out := usageCounters(run.TokensIn, run.TokensOut)
 		total.in = addUsageCounter(total.in, in)
 		total.out = addUsageCounter(total.out, out)
 		models[model] = total
 	}
-	if len(models) == 0 {
+	if len(models) == 0 && bare.in == nil && bare.out == nil {
 		return ""
 	}
 	keys := slices.SortedFunc(maps.Keys(models), func(a, b executionModelLabel) int {
@@ -305,26 +313,37 @@ func ExecutionUsageSuffix(card *store.IntakeCard, role, actorID string, runID in
 		return cmp.Compare(a.key, b.key)
 	})
 	n := min(len(keys), executionUsageModelLimit)
-	parts := make([]string, 0, n+1)
+	parts := make([]string, 0, n+2)
 	for _, key := range keys[:n] {
-		total := models[key]
-		var counters []string
-		if total.in != nil {
-			counters = append(counters, "入 "+mergedFormatTokens(*total.in))
-		}
-		if total.out != nil {
-			counters = append(counters, "出 "+mergedFormatTokens(*total.out))
-		}
 		text := key.label
-		if len(counters) > 0 {
-			text += "，" + strings.Join(counters, " / ")
+		if counters := formatUsageTotals(models[key]); counters != "" {
+			text += "，" + counters
 		}
 		parts = append(parts, text)
+	}
+	// The reserved bare bucket stays one bounded part beyond the named
+	// limit, so the omitted indication keeps counting named models only.
+	if counters := formatUsageTotals(bare); counters != "" {
+		parts = append(parts, counters)
 	}
 	if omitted := len(keys) - n; omitted > 0 {
 		parts = append(parts, fmt.Sprintf("+%d", omitted))
 	}
 	return "（" + strings.Join(parts, "；") + "）"
+}
+
+// formatUsageTotals renders one normalized counter pair: a known zero
+// stays as the counterpart of a positive value, while an absent or
+// zero-only pair contributes nothing.
+func formatUsageTotals(total executionUsageTotals) string {
+	var counters []string
+	if total.in != nil {
+		counters = append(counters, "入 "+mergedFormatTokens(*total.in))
+	}
+	if total.out != nil {
+		counters = append(counters, "出 "+mergedFormatTokens(*total.out))
+	}
+	return strings.Join(counters, " / ")
 }
 
 func addUsageCounter(total, value *int64) *int64 {

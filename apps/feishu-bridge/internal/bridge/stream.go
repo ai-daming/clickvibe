@@ -60,6 +60,7 @@ type taskRef struct {
 	rootMessage       string
 	lastAttentionID   int64
 	lastNotifiedState string
+	localActivity     bool
 }
 
 // nodeWork is one unit of serialized work. All store mutations for a node —
@@ -368,7 +369,24 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
 		}
+		actor := executionRole(progress.Role, progress.RunID, progress.Label)
+		turn := executionActorTurn(progress.ActorID, progress.Attempt)
+		if progress.Role == "worker" {
+			actor = executionWorkerTitle(progress.Label, turn)
+		}
+		line := actor + " · " + activity
+		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
+		detail := &executionDetail{
+			role: executionGroupRole(progress.Role), actorID: progress.ActorID,
+			runID: progress.RunID, title: actor, text: activity,
+		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
+			if kind == transportUnknown && activity != "" {
+				handled, err := s.resumeExecutionProgress(ctx, st, ev.ID, progress, line, worker, detail, usage)
+				if handled || err != nil {
+					return err
+				}
+			}
 			// Lazy live hydration: resumed streams skip the snapshot, so the
 			// first progress frame for an unknown task hydrates the index.
 			if err := s.hydrateProgressTask(ctx, st, progress.TaskID); err != nil {
@@ -380,17 +398,6 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			if activity == "" {
 				return s.recordExecutionMetadata(ctx, st, ev.ID, progress.TaskID, usage)
 			}
-		}
-		actor := executionRole(progress.Role, progress.RunID, progress.Label)
-		turn := executionActorTurn(progress.ActorID, progress.Attempt)
-		if progress.Role == "worker" {
-			actor = executionWorkerTitle(progress.Label, turn)
-		}
-		line := actor + " · " + activity
-		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
-		detail := &executionDetail{
-			role: executionGroupRole(progress.Role), actorID: progress.ActorID,
-			runID: progress.RunID, title: actor, text: activity,
 		}
 		if kind != transportUnknown {
 			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail, usage)
@@ -889,25 +896,13 @@ func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, ev
 	}
 	ref, indexed := st.taskIndex[taskID]
 	if !indexed {
-		if st.client == nil || taskID == "" || !hasUsageEvidence(usage.RunUsage) {
+		if !hasUsageEvidence(usage.RunUsage) {
 			return nil
 		}
-		binding, err := s.Store.BindingByDaemonTask(ctx, st.client.ID(), taskID)
-		if isNotFound(err) {
-			return nil
-		}
-		if err != nil {
+		var err error
+		ref, err = s.boundExecutionRef(ctx, st, taskID)
+		if err != nil || ref.issueKey == "" {
 			return err
-		}
-		repo, _, _ := strings.Cut(binding.IssueKey, "#")
-		route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-		if !ok || !strings.EqualFold(route.Repo, repo) {
-			return nil
-		}
-		ref = taskRef{
-			taskID: taskID, issueKey: binding.IssueKey, mode: route.NotifyMode,
-			bot: binding.Bot, chatID: binding.ChatID, threadID: binding.ThreadID,
-			rootMessage: binding.RootMessageID, lastNotifiedState: binding.LastNotifiedState,
 		}
 		if (usage.TokensIn != nil || usage.TokensOut != nil) &&
 			ref.rootMessage == "" && ref.threadID == "" && executionActive(ref.lastNotifiedState) {
@@ -918,6 +913,51 @@ func (s *Service) recordExecutionMetadata(ctx context.Context, st *nodeState, ev
 	}
 	_, err := s.enqueueExecutionLine(ctx, ref, eventID, "", "", time.Time{}, nil, nil, store.ExecutionNotice{}, nil, nil, usage)
 	return err
+}
+
+// boundExecutionRef supplies only the durable task and recipient scope.
+func (s *Service) boundExecutionRef(ctx context.Context, st *nodeState, taskID string) (taskRef, error) {
+	if st.client == nil || taskID == "" {
+		return taskRef{}, nil
+	}
+	binding, err := s.Store.BindingByDaemonTask(ctx, st.client.ID(), taskID)
+	if isNotFound(err) {
+		return taskRef{}, nil
+	}
+	if err != nil {
+		return taskRef{}, err
+	}
+	repo, _, _ := strings.Cut(binding.IssueKey, "#")
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok || !strings.EqualFold(strings.TrimSpace(route.Repo), repo) {
+		return taskRef{}, nil
+	}
+	if owner, ok := s.Owners[strings.ToLower(repo)]; ok && (owner == nil || owner.ID() != st.client.ID()) {
+		return taskRef{}, nil
+	}
+	return taskRef{
+		taskID: taskID, issueKey: binding.IssueKey, mode: route.NotifyMode,
+		bot: binding.Bot, chatID: binding.ChatID, threadID: binding.ThreadID,
+		rootMessage: binding.RootMessageID, lastNotifiedState: binding.LastNotifiedState,
+	}, nil
+}
+
+// resumeExecutionProgress uses a transient binding ref for a compact card.
+// Verbose progress still hydrates the task fields needed by its aggregation.
+func (s *Service) resumeExecutionProgress(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, line string, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) (bool, error) {
+	if !usage.valid() || !hasUsageEvidence(usage.RunUsage) {
+		return false, nil
+	}
+	ref, err := s.boundExecutionRef(ctx, st, progress.TaskID)
+	if err != nil || ref.mode != config.NotifyCompact {
+		return false, err
+	}
+	ref.localActivity = true
+	_, err = s.enqueueExecutionLine(ctx, ref, eventID, line, "", progress.TS, worker, detail, store.ExecutionNotice{}, nil, nil, usage)
+	if errors.Is(err, errNoBoundExecutionCard) {
+		return false, nil
+	}
+	return true, err
 }
 
 // A topic awaiting its root receipt can have an execution card draft. Recover
@@ -931,51 +971,48 @@ func (s *Service) restoreDraftExecutionRef(ctx context.Context, ref *taskRef) er
 	if err != nil {
 		return err
 	}
-	draft := func(row store.Outbox) bool {
-		return row.Status == store.OutboxPending && !row.Root && row.MessageID == "" && row.FirstAttemptAt.IsZero() &&
-			row.IssueKey == ref.issueKey && row.Bot == ref.bot && row.ChatID == ref.chatID &&
-			row.RootMessageID == "" && row.ThreadID == ""
-	}
-	if !draft(latest) {
-		return nil
-	}
 	var snapshot executionSnapshot
 	if err := json.Unmarshal(latest.Payload, &snapshot); err != nil {
 		return err
 	}
-	card := snapshot.IntakeCard
-	if snapshot.ExecutionTaskID != ref.taskID || snapshot.ReplyTo != "" || snapshot.Text != "" ||
-		snapshot.ExecutionCardPatchMessageID != "" || card == nil || !card.CardOnly ||
-		card.Finished || card.WaitingForInput || card.Phase != ref.lastNotifiedState || card.Anchor != firstAnchor {
-		return nil
+	if ok, err := s.proveDraftExecutionCard(ctx, *ref, latest, snapshot); !ok || err != nil {
+		return err
 	}
-	if latest.Key != firstAnchor {
-		if !strings.HasPrefix(latest.Key, firstAnchor+"/update/") {
-			return nil
-		}
-		anchor, err := s.Store.OutboxItem(ctx, firstAnchor)
-		if isNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !draft(anchor) {
-			return nil
-		}
-		var original executionSnapshot
-		if err := json.Unmarshal(anchor.Payload, &original); err != nil {
-			return err
-		}
-		if original.ExecutionTaskID != ref.taskID || original.ReplyTo != "" ||
-			original.ExecutionCardPatchMessageID != "" || original.IntakeCard == nil ||
-			original.IntakeCard.Anchor != firstAnchor || !original.IntakeCard.CardOnly {
-			return nil
-		}
-	}
-	ref.state = card.Phase
+	ref.state = snapshot.IntakeCard.Phase
 	ref.branchHighlight = snapshot.BranchHighlight
 	return nil
+}
+
+func (s *Service) proveDraftExecutionCard(ctx context.Context, ref taskRef, latest store.Outbox, snapshot executionSnapshot) (bool, error) {
+	firstAnchor := executionCardKey(ref.issueKey)
+	draft := func(row store.Outbox, snapshot executionSnapshot) bool {
+		return row.Status == store.OutboxPending &&
+			boundExecutionCardScope(ref, row, snapshot) && reusableExecutionCardRow(row, snapshot) &&
+			snapshot.IntakeCard.Anchor == firstAnchor && snapshot.Text == ""
+	}
+	card := snapshot.IntakeCard
+	if ref.rootMessage != "" || ref.threadID != "" || !draft(latest, snapshot) ||
+		card.Finished || card.WaitingForInput || card.Phase != ref.lastNotifiedState || !executionActive(card.Phase) {
+		return false, nil
+	}
+	if latest.Key == firstAnchor {
+		return true, nil
+	}
+	if !strings.HasPrefix(latest.Key, firstAnchor+"/update/") {
+		return false, nil
+	}
+	anchor, err := s.Store.OutboxItem(ctx, firstAnchor)
+	if isNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var original executionSnapshot
+	if err := json.Unmarshal(anchor.Payload, &original); err != nil {
+		return false, err
+	}
+	return draft(anchor, original), nil
 }
 
 func (s *Service) recordExecutionRun(ctx context.Context, st *nodeState, eventID, taskID, line string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, usage executionUsageDelta) error {
