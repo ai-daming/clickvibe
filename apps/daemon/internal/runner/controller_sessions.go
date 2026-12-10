@@ -346,6 +346,9 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	if rt.actor.ID == c.leadID && hasHumanReply(messages) {
+		prompt += "\n\n" + leadReplyContinuation
+	}
 	var worker *workerTurnDispatch
 	if rt.actor.Role == "worker" {
 		worker = &workerTurnDispatch{
