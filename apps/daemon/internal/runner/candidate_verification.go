@@ -112,7 +112,7 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		item := candidateVerificationItem{
 			Identifier: ev.Identifier, Command: ev.Command, Source: ev.Source,
 			Scope: scope, RecordID: record.ID, TestedHEAD: ev.Binding.ObservedCommit,
-			Artifact: ev.ArtifactIndex, Status: status.Status, Cause: status.Cause,
+			Artifact: displayArtifactReference(ev.ArtifactIndex), Status: status.Status, Cause: status.Cause,
 		}
 		if bound {
 			// Resolve only the bound managed entry: a missing, unreadable or

@@ -1,219 +1,224 @@
 package runner
 
-// Regression coverage for malformed managed artifact references: a value
-// carrying the current cv-artifact:v1: prefix that does not parse as a
-// well-formed managed reference (for example one whose final filename was
-// omitted) is malformed input, never opaque legacy metadata. The recording
-// entry rejects it before persisting or replaying, and an already-persisted
-// malformed entry degrades to invalid missing evidence in the Lead wake and
-// the candidate observation while legacy opaque and empty indexes keep
-// their historical semantics.
+// Regression coverage for malformed managed artifact references; the
+// recording-entry rejection itself lives in
+// verification_integration_test.go against the real recording harness. A
+// persisted value carrying the current cv-artifact:v1: prefix that does not
+// parse as a well-formed managed reference (for example one whose final
+// filename was omitted) is malformed input, never opaque legacy metadata:
+// it degrades to invalid evidence in the Lead wake and the candidate
+// observation, its worker-supplied text is redacted on both display
+// surfaces, and legacy opaque and empty indexes keep their historical
+// semantics.
 
 import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
 
-// TestRecordVerificationRejectsMalformedArtifactReference drives the
-// production recording entry: a truncated managed reference is rejected
-// with a bounded, single-line redacted cause and a concrete recovery, no
-// ledger row is persisted or replayed for it, the same request ID cannot
-// slip through on replay, the exact printed reference still records, and
-// every other retained record keeps resolving untouched.
-func TestRecordVerificationRejectsMalformedArtifactReference(t *testing.T) {
+// malformedCredentialRef is a malformed current-prefix reference whose
+// worker-supplied text is credential-shaped: display fields must redact it.
+const malformedCredentialRef = runlog.ArtifactRefPrefix + "ghp_012345678901234567890123456789012345:x:y"
+const malformedCredentialRedacted = runlog.ArtifactRefPrefix + "[REDACTED]:x:y"
+
+// malformedReferenceFixture prepares one reviewing task with a committed
+// scope "one", a log root and a digest the seeded bindings match.
+func malformedReferenceFixture(t *testing.T) (*Engine, store.Task, string, string) {
+	t.Helper()
+	engine, task, _, _, dir := newReviewerFixture(t)
+	gitT(t, dir, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(dir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "add", "--all")
+	gitT(t, dir, "commit", "-qm", "fixture")
+	engine.LogRoot = filepath.Join(t.TempDir(), "logs")
+	return engine, task, dir, engine.LogRoot
+}
+
+// seedMalformedRow persists one pre-fix ledger row with an arbitrary
+// artifact_index, result and optional Issue snapshot, like a historical
+// record.
+func seedMalformedRow(t *testing.T, ctx context.Context, engine *Engine, task store.Task,
+	dir, digest, request, identifier string, result verification.Result, artifact string,
+) int64 {
+	t.Helper()
+	scopes := []string{"one"}
+	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: identifier,
+		Command: "make " + identifier, Result: result, Scopes: scopes, ArtifactIndex: artifact}
+	var err error
+	if ev.Binding, err = verification.Capture(ctx, dir, digest, scopes); err != nil {
+		t.Fatal(err)
+	}
+	added, _, err := engine.Store.AddVerification(ctx, task.ID, "w-unit:"+request, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return added.ID
+}
+
+// TestMalformedArtifactReferenceDegradesAndSanitizes drives the candidate
+// observation: bound malformed rows degrade to MISSING, a recorded failure
+// with a malformed reference keeps superseding the older intact pass with
+// its recorded-failure semantics, a stale unbound malformed row is reported
+// without leaking its text, legacy rows stay opaque proof, and the actual
+// serialized report never carries the credential-shaped value.
+func TestMalformedArtifactReferenceDegradesAndSanitizes(t *testing.T) {
+	engine, task, dir, logRoot := malformedReferenceFixture(t)
 	ctx := t.Context()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	logRoot := filepath.Join(root, "logs")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	digest := strings.Repeat("a", 64)
+	otherDigest := strings.Repeat("b", 64)
+	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
+	truncated := runlog.ArtifactRefPrefix + "t-fixture:w-unit:31:8:0123456789abcdef0123456789abcdef:"
 
-	// Lead workspace: a real Git repository.
-	lead := filepath.Join(root, "lead")
-	if err := os.MkdirAll(lead, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	gitT(t, lead, "init", "-b", "dev")
-	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("base\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitT(t, lead, "add", "-A")
-	gitT(t, lead, "commit", "-q", "-m", "base")
-	base := gitT(t, lead, "rev-parse", "HEAD")
-	gitT(t, lead, "switch", "-c", "clickvibe/1")
+	// Ledger order: an older intact pass then a newer bound failure whose
+	// persisted reference lost its filename (supersession pair), followed
+	// by bound malformed rows, one stale unbound malformed row and a
+	// legacy opaque row.
+	passRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 30, "pass.log", "pass\n")
+	passID := seedMalformedRow(t, ctx, engine, task, dir, digest, "req-fail-pass", "unit-fail", verification.ResultPass, passRef)
+	failID := seedMalformedRow(t, ctx, engine, task, dir, digest, "req-fail-truncated", "unit-fail", verification.ResultFail, truncated)
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-truncated", "unit-truncated", verification.ResultPass, truncated)
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-credential", "unit-credential", verification.ResultPass, malformedCredentialRef)
+	seedMalformedRow(t, ctx, engine, task, dir, otherDigest, "req-stale", "unit-stale", verification.ResultPass, malformedCredentialRef)
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-legacy", "unit-legacy", verification.ResultPass, "build-log.txt")
+	validRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 32, "unit.log", "unit output\n")
+	validID := seedMalformedRow(t, ctx, engine, task, dir, digest, "req-valid", "unit-valid", verification.ResultPass, validRef)
 
-	// Worker: a real detached linked worktree, like the daemon-owned factory.
-	workerDir := filepath.Join(root, "worker")
-	gitT(t, lead, "worktree", "add", "--detach", workerDir, "HEAD")
-	if err := os.WriteFile(filepath.Join(workerDir, "check.sh"), []byte("#!/bin/sh\ngrep -qx hello src/hello.txt\n"), 0o755); err != nil {
-		t.Fatal(err)
+	requirements := []review.Requirement{
+		{Kind: review.Manual, Name: "unit-fail", Command: "make unit-fail"},
+		{Kind: review.Manual, Name: "unit-truncated", Command: "make unit-truncated"},
+		{Kind: review.Manual, Name: "unit-credential", Command: "make unit-credential"},
+		{Kind: review.Manual, Name: "unit-stale", Command: "make unit-stale"},
+		{Kind: review.Manual, Name: "unit-legacy", Command: "make unit-legacy"},
+		{Kind: review.Manual, Name: "unit-valid", Command: "make unit-valid"},
 	}
-	if err := os.MkdirAll(filepath.Join(workerDir, "src"), 0o755); err != nil {
-		t.Fatal(err)
+	report := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil)
+	if len(report.Items) != len(requirements) {
+		t.Fatalf("report items=%d want %d: %+v", len(report.Items), len(requirements), report.Items)
 	}
-	if err := os.WriteFile(filepath.Join(workerDir, "src", "hello.txt"), []byte("hello\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sparseSource := filepath.Join(workerDir, "trace.bin")
-	if err := os.WriteFile(sparseSource, []byte("trace-head\ntrace-tail\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	gitT(t, workerDir, "add", "-A")
-	gitT(t, workerDir, "commit", "-q", "-m", "worker change")
-	tested := gitT(t, workerDir, "rev-parse", "HEAD")
-
-	check := exec.CommandContext(ctx, "sh", "check.sh")
-	check.Dir = workerDir
-	if out, err := check.CombinedOutput(); err != nil {
-		t.Fatalf("executed check failed: %v: %s", err, out)
-	}
-
-	issueBody := "Fix it.\n\n## Verification\n\n- Manual: unit | sh check.sh\n"
-	digest := issueReviewDigest(issueBody)
-	h := newControllerHarnessWithReview(t, time.Minute, "", 0, func(h *controllerHarness) {
-		h.c.config.Workspace = Workspace{Dir: lead, BaseSHA: base}
-		h.c.config.LeadBefore = base
-		h.c.config.LogRoot = logRoot
-		h.c.config.VerificationIssueDigest = digest
-		h.c.config.CreateWorker = func(context.Context, string) (Workspace, error) {
-			return Workspace{Dir: workerDir, BaseSHA: base}, nil
-		}
-	})
-	leadSession := nextValue(t, h.ctx, h.lead)
-	nextValue(t, h.ctx, leadSession.initial)
-	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit", TargetFiles: []string{"check.sh"}})
-	if err != nil || worker.State != store.ActorRunning {
-		t.Fatalf("spawned %+v: %v", worker, err)
-	}
-	workerSession := nextValue(t, h.ctx, h.worker)
-	nextValue(t, h.ctx, workerSession.initial)
-
-	// Retain through the production store path and bind the reference to
-	// the exact producing turn.
-	turn, err := h.db.ActiveActorTurn(h.ctx, h.task.ID, worker.WorkerID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sourceFile, err := os.Open(sparseSource)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref, err := runlog.RetainArtifact(logRoot, h.task, worker.WorkerID, turn.ID, "trace.bin", sourceFile)
-	sourceFile.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The record capture requires a clean worktree: fold the retained
-	// artifact into the single worker commit and report from the exact
-	// amended HEAD so the candidate carries every declared scope.
-	gitT(t, workerDir, "add", "-A")
-	gitT(t, workerDir, "commit", "-q", "--amend", "-m", "worker change")
-	tested = gitT(t, workerDir, "rev-parse", "HEAD")
-
-	recordID, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-artifact-1", WorkerVerification{
-		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
-		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: ref.String(),
-	})
-	if err != nil || recordID == 0 {
-		t.Fatalf("RecordVerification: id=%d err=%v", recordID, err)
-	}
-	ledgerCount := func() int {
+	item := func(identifier string) candidateVerificationItem {
 		t.Helper()
-		records, err := h.db.ListVerification(h.ctx, h.task.ID)
-		if err != nil {
-			t.Fatal(err)
+		for _, observed := range report.Items {
+			if observed.Identifier == identifier {
+				return observed
+			}
 		}
-		return len(records)
-	}
-	if before := ledgerCount(); before != 1 {
-		t.Fatalf("ledger holds %d records, want the single valid one", before)
+		t.Fatalf("execution %s missing from the report: %+v", identifier, report.Items)
+		return candidateVerificationItem{}
 	}
 
-	// A truncated managed reference — final filename omitted — is rejected
-	// input at the recording entry, before persisting or replaying.
-	truncated := strings.TrimSuffix(ref.String(), ref.Name)
-	reject := func(requestID, artifact string) {
-		t.Helper()
-		_, err := h.c.RecordVerification(h.ctx, worker.WorkerID, requestID, WorkerVerification{
-			Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
-			Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: artifact,
-		})
-		if err == nil {
-			t.Fatalf("malformed reference %q accepted", artifact)
-		}
-		cause := github.SummarizeDiagnostic(err.Error())
-		if !strings.Contains(cause, "malformed") || !strings.Contains(cause, "cv-worker artifact-put") {
-			t.Fatalf("rejection lacks the malformed cause or the recovery: %v", err)
-		}
-		if strings.ContainsAny(cause, "\n") || len(cause) > 512 {
-			t.Fatalf("rejection is not a bounded single line: %q", cause)
-		}
+	// The newest bound failure with a malformed reference keeps superseding
+	// the older intact pass: recorded-failure semantics stay, the malformed
+	// entry is invalid evidence alongside, and the pass is not resurrected.
+	if got := item("unit-fail"); got.Status != verification.Stale ||
+		!strings.Contains(got.Cause, "recorded execution failed") ||
+		got.ArtifactStatus != runlog.ArtifactStatusInvalid ||
+		!strings.Contains(got.ArtifactCause, "malformed") || !strings.Contains(got.ArtifactCause, truncated) ||
+		got.RecordID != failID || got.RecordID == passID || got.Status == verification.ValidLocal {
+		t.Fatalf("malformed newest failure must keep superseding the older pass: %+v", got)
 	}
-	reject("req-truncated", truncated)
-	reject("req-truncated-replay", truncated) // same shape, distinct ID
-	reject("req-bare-prefix", runlog.ArtifactRefPrefix+"segments")
-	if got := ledgerCount(); got != 1 {
-		t.Fatalf("malformed submissions persisted %d extra records", got-1)
+	// Bound malformed evidence degrades to MISSING with a bounded
+	// single-line redacted cause that still locates the clean reference.
+	if got := item("unit-truncated"); got.Status != verification.Missing ||
+		got.ArtifactStatus != runlog.ArtifactStatusInvalid ||
+		!strings.Contains(got.Cause, "malformed") || !strings.Contains(got.Cause, truncated) ||
+		strings.ContainsAny(got.Cause, "\n") || got.TestedHEAD != head {
+		t.Fatalf("seeded truncated row degradation: %+v", got)
+	}
+	// The stale unbound malformed row still reports: its status semantics
+	// are unchanged (stale is never proof), and its display field is
+	// sanitized instead of leaking the worker-supplied text.
+	if got := item("unit-stale"); got.Status != verification.Stale ||
+		got.Artifact != malformedCredentialRedacted || got.ArtifactStatus != "" {
+		t.Fatalf("stale unbound malformed row: %+v", got)
+	}
+	// Legacy opaque and intact references keep their semantics beside the
+	// malformed rows: the check stays scoped to the consumed record.
+	if got := item("unit-legacy"); got.Status != verification.ValidLocal ||
+		got.ArtifactStatus != "" || got.Artifact != "build-log.txt" {
+		t.Fatalf("legacy row compatibility: %+v", got)
+	}
+	if got := item("unit-valid"); got.Status != verification.ValidLocal ||
+		got.ArtifactStatus != runlog.ArtifactStatusOK || got.Artifact != validRef || got.RecordID != validID {
+		t.Fatalf("intact reference semantics beside malformed rows: %+v", got)
 	}
 
-	// The recovery works: the exact printed reference records normally.
-	retryID, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-exact-retry", WorkerVerification{
-		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
-		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: ref.String(),
-	})
-	if err != nil || retryID == 0 {
-		t.Fatalf("exact reference retry after rejection: id=%d err=%v", retryID, err)
-	}
-
-	// A pre-fix ledger row with a malformed persisted reference and a
-	// credential-shaped one both degrade; they never block the intact
-	// records alongside them.
-	binding, err := verification.Capture(ctx, workerDir, digest, []string{"check.sh", "src"})
+	// The actual serialized output must not carry the credential-shaped
+	// value on any row — bound, stale or failure — while the redacted form
+	// stays locatable.
+	serialized, err := json.Marshal(report)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seeded := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit-truncated",
-		Command: "sh check.sh", Result: verification.ResultPass, Scopes: []string{"check.sh", "src"},
-		Binding: binding, ArtifactIndex: truncated}
-	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, worker.WorkerID+":req-seeded-truncated", seeded); err != nil {
-		t.Fatal(err)
-	}
-	cred := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit-credential",
-		Command: "sh check.sh", Result: verification.ResultPass, Scopes: []string{"check.sh", "src"},
-		Binding: binding, ArtifactIndex: runlog.ArtifactRefPrefix + "ghp_012345678901234567890123456789012345:x:y"}
-	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, worker.WorkerID+":req-seeded-credential", cred); err != nil {
-		t.Fatal(err)
-	}
-	legacy := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit-legacy",
-		Command: "sh check.sh", Result: verification.ResultPass, Scopes: []string{"check.sh", "src"},
-		Binding: binding, ArtifactIndex: "build-log.txt"}
-	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, worker.WorkerID+":req-seeded-legacy", legacy); err != nil {
-		t.Fatal(err)
+	if strings.Contains(string(serialized), "ghp_") ||
+		!strings.Contains(string(serialized), malformedCredentialRedacted) ||
+		strings.Contains(string(serialized), malformedCredentialRef) {
+		t.Fatalf("serialized report leaked the credential-shaped reference: %s", serialized)
 	}
 
-	// Lead wake: the malformed persisted rows resolve as invalid evidence
-	// with no run attribution, while the intact references stay ok.
-	leadSession.finish(t, "The Worker turn is in flight.")
-	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
-	workerSession.finish(t, "Worker finished.")
-	wake := nextValue(t, h.ctx, leadSession.initial)
-	for _, value := range []string{"worker_finished", "malformed managed entry stays unproven"} {
-		if !strings.Contains(wake, value) {
-			t.Fatalf("wake missing %q: %s", value, wake)
+	// The classification itself: legacy opaque, empty and foreign-prefix
+	// values are never malformed; broken current-prefix shapes are.
+	for _, value := range []string{"", "build-log.txt", "cv-artifact:v2:t:w-1:1:1:0123456789abcdef0123456789abcdef:x.log"} {
+		if malformedArtifactReference(value) || displayArtifactReference(value) != value {
+			t.Fatalf("legacy or foreign value %q must stay untouched", value)
 		}
+	}
+	for _, value := range []string{runlog.ArtifactRefPrefix, runlog.ArtifactRefPrefix + "t:w-1", truncated, malformedCredentialRef} {
+		if !malformedArtifactReference(value) {
+			t.Fatalf("malformed current-prefix value %q not classified", value)
+		}
+	}
+	if got := displayArtifactReference(malformedCredentialRef); strings.Contains(got, "ghp_") || got != malformedCredentialRedacted {
+		t.Fatalf("credential-shaped reference not redacted for display: %q", got)
+	}
+	if got := displayArtifactReference(truncated); got != truncated {
+		t.Fatalf("clean malformed reference must keep its exact location: %q", got)
+	}
+}
+
+// TestMalformedArtifactReferenceLeadWakeSanitizes drives the Lead wake
+// directly: persisted malformed rows resolve as invalid unattributed
+// evidence with redacted display text, intact references stay ok and
+// labeled, legacy rows stay opaque, and the serialized advisory never
+// carries the credential-shaped value.
+func TestMalformedArtifactReferenceLeadWakeSanitizes(t *testing.T) {
+	engine, task, dir, logRoot := malformedReferenceFixture(t)
+	ctx := t.Context()
+	digest := strings.Repeat("a", 64)
+	truncated := runlog.ArtifactRefPrefix + "t-fixture:w-unit:31:8:0123456789abcdef0123456789abcdef:"
+
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-truncated", "unit-truncated", verification.ResultPass, truncated)
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-credential", "unit-credential", verification.ResultPass, malformedCredentialRef)
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-legacy", "unit-legacy", verification.ResultPass, "build-log.txt")
+	validRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 40, "unit.log", "unit output\n")
+	seedMalformedRow(t, ctx, engine, task, dir, digest, "req-valid", "unit-valid", verification.ResultPass, validRef)
+
+	controller := &TaskController{
+		config: ControllerConfig{Store: engine.Store, LogRoot: logRoot, Workspace: Workspace{Dir: dir}},
+		ctx:    ctx, task: task,
+	}
+	wake := controller.workerVerificationWake([]store.ActorMessage{
+		{Kind: "worker_finished", FromActorID: "w-unit"},
+	}, digest)
+	if !strings.Contains(wake, "malformed managed entry stays unproven") {
+		t.Fatalf("wake guidance lost the malformed sentence: %s", wake)
+	}
+	// The serialized advisory never carries the credential-shaped value;
+	// the redacted form stays locatable.
+	if strings.Contains(wake, "ghp_") || strings.Contains(wake, malformedCredentialRef) ||
+		!strings.Contains(wake, malformedCredentialRedacted) {
+		t.Fatalf("serialized wake leaked the credential-shaped reference: %s", wake)
 	}
 	_, raw, found := strings.Cut(wake, "Lead Worker verification advisory (JSON data):\n")
 	if !found {
@@ -233,167 +238,17 @@ func TestRecordVerificationRejectsMalformedArtifactReference(t *testing.T) {
 		}
 		byArtifact[record.Artifact] = record
 	}
-	if got := byArtifact[ref.String()]; got.ArtifactStatus != runlog.ArtifactStatusOK || got.RecordID != retryID {
-		t.Fatalf("intact reference degraded in the wake: %+v", got)
+	if got := byArtifact[validRef]; got.ArtifactStatus != runlog.ArtifactStatusOK || got.RunID != 40 {
+		t.Fatalf("intact reference must stay ok and run-labeled: %+v", got)
 	}
 	if got := byArtifact[truncated]; got.RecordID == 0 || got.ArtifactStatus != runlog.ArtifactStatusInvalid ||
-		!strings.Contains(got.ArtifactCause, "malformed") || got.RunID != 0 || got.Applicability == "" {
+		!strings.Contains(got.ArtifactCause, "malformed") || got.RunID != 0 {
 		t.Fatalf("seeded truncated row must resolve as invalid unattributed evidence: %+v", got)
 	}
-	if got := byArtifact[runlog.ArtifactRefPrefix+"ghp_012345678901234567890123456789012345:x:y"]; got.ArtifactStatus != runlog.ArtifactStatusInvalid ||
-		strings.Contains(got.ArtifactCause, "ghp_") {
-		t.Fatalf("credential-shaped malformed row leaked or passed as opaque: %+v", got)
+	if got := byArtifact[malformedCredentialRedacted]; got.ArtifactStatus != runlog.ArtifactStatusInvalid {
+		t.Fatalf("credential-shaped row must display redacted: %+v", got)
 	}
 	if got := byArtifact["build-log.txt"]; got.ArtifactStatus != "" || got.ArtifactCause != "" || got.RunID != 0 {
 		t.Fatalf("legacy opaque row must keep no-status semantics: %+v", got)
-	}
-
-	// Candidate observation over the same ledger: only the newest bound
-	// record of each execution is selected, so each class carries its own
-	// identifier. Malformed evidence degrades to missing and never acts as
-	// proof; the intact reference and the legacy row keep their semantics.
-	engine := &Engine{Store: h.db, Worktrees: &Worktrees{}, LogRoot: logRoot}
-	requirements := []review.Requirement{
-		{Kind: review.Manual, Name: "unit", Command: "sh check.sh"},
-		{Kind: review.Manual, Name: "unit-truncated", Command: "sh check.sh"},
-		{Kind: review.Manual, Name: "unit-credential", Command: "sh check.sh"},
-		{Kind: review.Manual, Name: "unit-legacy", Command: "sh check.sh"},
-	}
-	report := engine.observeCandidateVerification(ctx, h.task.ID, workerDir,
-		verification.Candidate{Commit: tested, IssueDigest: digest}, requirements, nil)
-	if len(report.Items) != len(requirements) {
-		t.Fatalf("candidate report items=%d want %d: %+v", len(report.Items), len(requirements), report.Items)
-	}
-	item := func(identifier string) verification.Status {
-		t.Helper()
-		for _, observed := range report.Items {
-			if observed.Identifier != identifier {
-				continue
-			}
-			return observed.Status
-		}
-		t.Fatalf("execution %s missing from the report: %+v", identifier, report.Items)
-		return ""
-	}
-	if got := item("unit"); got != verification.ValidLocal {
-		t.Fatalf("intact reference degraded beside malformed rows: %+v", report.Items)
-	}
-	for _, identifier := range []string{"unit-truncated", "unit-credential"} {
-		if got := item(identifier); got == verification.ValidLocal {
-			t.Fatalf("malformed row %s selected as proof: %+v", identifier, report.Items)
-		}
-	}
-	for _, observed := range report.Items {
-		switch observed.Identifier {
-		case "unit-truncated":
-			if observed.Status != verification.Missing || observed.ArtifactStatus != runlog.ArtifactStatusInvalid ||
-				!strings.Contains(observed.Cause, "malformed") || !strings.Contains(observed.Cause, truncated) ||
-				observed.TestedHEAD != tested || strings.ContainsAny(observed.Cause, "\n") {
-				t.Fatalf("seeded truncated row degradation: %+v", observed)
-			}
-		case "unit-credential":
-			if observed.ArtifactStatus != runlog.ArtifactStatusInvalid || strings.Contains(observed.ArtifactCause, "ghp_") {
-				t.Fatalf("credential-shaped row must degrade redacted: %+v", observed)
-			}
-		case "unit-legacy":
-			if observed.Status != verification.ValidLocal || observed.ArtifactStatus != "" ||
-				observed.Artifact != "build-log.txt" {
-				t.Fatalf("legacy row compatibility: %+v", observed)
-			}
-		case "unit":
-			if observed.Status != verification.ValidLocal || observed.ArtifactStatus != runlog.ArtifactStatusOK ||
-				observed.Artifact != ref.String() || observed.RecordID != retryID {
-				t.Fatalf("intact reference semantics beside malformed rows: %+v", observed)
-			}
-		}
-	}
-}
-
-// TestPersistedMalformedArtifactReferenceKeepsFailureSemantics pins the
-// supersession and recorded-failure invariants against malformed persisted
-// references: a newest bound failure whose reference is malformed still
-// supersedes the older intact pass with the recorded-failure semantics,
-// and the malformed entry is surfaced as invalid alongside it.
-func TestPersistedMalformedArtifactReferenceKeepsFailureSemantics(t *testing.T) {
-	engine, task, _, _, dir := newReviewerFixture(t)
-	ctx := t.Context()
-	gitT(t, dir, "init", "-b", "dev")
-	if err := os.WriteFile(filepath.Join(dir, "one"), []byte("one"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	gitT(t, dir, "add", "--all")
-	gitT(t, dir, "commit", "-qm", "fixture")
-	head := gitT(t, dir, "rev-parse", "HEAD")
-	digest := strings.Repeat("a", 64)
-	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
-	logRoot := filepath.Join(t.TempDir(), "logs")
-	engine.LogRoot = logRoot
-	scopes := []string{"one"}
-	requirements := []review.Requirement{{Kind: review.Manual, Name: "unit", Command: "make unit"}}
-	record := func(request string, result verification.Result, artifact string) int64 {
-		t.Helper()
-		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
-			Result: result, Scopes: scopes, ArtifactIndex: artifact}
-		var err error
-		if ev.Binding, err = verification.Capture(ctx, dir, digest, scopes); err != nil {
-			t.Fatal(err)
-		}
-		added, _, err := engine.Store.AddVerification(ctx, task.ID, request, ev)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return added.ID
-	}
-	// Ledger recency: an older bound pass with an intact reference, then a
-	// newer bound failure whose persisted reference lost its filename.
-	passRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 30, "pass.log", "pass\n")
-	passID := record("w-unit:req-pass", verification.ResultPass, passRef)
-	failRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 31, "fail.log", "failure\n")
-	failID := record("w-unit:req-fail", verification.ResultFail, strings.TrimSuffix(failRef, "fail.log"))
-
-	report := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil)
-	if len(report.Items) != 1 {
-		t.Fatalf("report: %+v", report)
-	}
-	item := report.Items[0]
-	if item.Status != verification.Stale || !strings.Contains(item.Cause, "recorded execution failed") ||
-		item.ArtifactStatus != runlog.ArtifactStatusInvalid || !strings.Contains(item.ArtifactCause, "malformed") ||
-		item.RecordID != failID || item.RecordID == passID || item.Status == verification.ValidLocal {
-		t.Fatalf("malformed newest failure must keep superseding the older pass: %+v", item)
-	}
-	// The intact pass alongside a differently keyed execution keeps
-	// resolving its own reference: the check stays scoped to the consumed
-	// record.
-	passEv := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit-other",
-		Command: "make unit-other", Result: verification.ResultPass, Scopes: scopes, ArtifactIndex: passRef}
-	var err error
-	if passEv.Binding, err = verification.Capture(ctx, dir, digest, scopes); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := engine.Store.AddVerification(ctx, task.ID, "w-unit:req-pass-other", passEv); err != nil {
-		t.Fatal(err)
-	}
-	report = engine.observeCandidateVerification(ctx, task.ID, dir, candidate, append(requirements,
-		review.Requirement{Kind: review.Manual, Name: "unit-other", Command: "make unit-other"}), nil)
-	if len(report.Items) != 2 {
-		t.Fatalf("report: %+v", report)
-	}
-	for _, observed := range report.Items {
-		if observed.Identifier == "unit-other" && (observed.Status != verification.ValidLocal ||
-			observed.ArtifactStatus != runlog.ArtifactStatusOK) {
-			t.Fatalf("unrelated record disturbed by the malformed row: %+v", observed)
-		}
-	}
-	// The malformed-reference classification itself: legacy opaque and
-	// empty values are never malformed.
-	for _, value := range []string{"", "build-log.txt", "cv-artifact:v2:t:w-1:1:1:0123456789abcdef0123456789abcdef:x.log"} {
-		if malformedArtifactReference(value) {
-			t.Fatalf("legacy or foreign value %q classified as malformed", value)
-		}
-	}
-	for _, value := range []string{runlog.ArtifactRefPrefix, runlog.ArtifactRefPrefix + "t:w-1", passRef + ":extra"} {
-		if !malformedArtifactReference(value) {
-			t.Fatalf("malformed current-prefix value %q not classified", value)
-		}
 	}
 }

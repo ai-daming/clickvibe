@@ -97,7 +97,7 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		observation := workerVerificationObservation{
 			RecordID: record.ID, WorkerID: worker, Identifier: ev.Identifier,
 			Command: ev.Command, Scopes: ev.Scopes, Result: ev.Result,
-			Binding: ev.Binding, Artifact: ev.ArtifactIndex, RunID: runLabel(worker, ev.ArtifactIndex),
+			Binding: ev.Binding, Artifact: displayArtifactReference(ev.ArtifactIndex), RunID: runLabel(worker, ev.ArtifactIndex),
 		}
 		if resolution := resolveVerificationArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
 			observation.ArtifactStatus = resolution.Status
@@ -179,6 +179,18 @@ func malformedArtifactReference(reference string) bool {
 	}
 	_, ok := runlog.ParseArtifactRef(reference)
 	return !ok
+}
+
+// displayArtifactReference renders an artifact_index for Lead-visible
+// surfaces. A malformed current-prefix reference may carry worker-supplied
+// text, so it is shown redacted; a clean malformed reference keeps its
+// exact shape for location, and legacy opaque values and well-formed
+// references are displayed unchanged.
+func displayArtifactReference(reference string) string {
+	if malformedArtifactReference(reference) {
+		return github.RedactDiagnostic(reference)
+	}
+	return reference
 }
 
 // resolveVerificationArtifact resolves one verification record's managed

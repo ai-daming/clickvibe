@@ -592,12 +592,18 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 	// replaying; the exact printed reference stays the only acceptable
 	// citation.
 	truncated := strings.TrimSuffix(ref.String(), ref.Name)
-	_, err = h.c.RecordVerification(h.ctx, worker.WorkerID, "req-truncated", WorkerVerification{
+	truncatedEntry := WorkerVerification{
 		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
 		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: truncated,
-	})
+	}
+	_, err = h.c.RecordVerification(h.ctx, worker.WorkerID, "req-truncated", truncatedEntry)
 	if err == nil || !strings.Contains(err.Error(), "malformed") || !strings.Contains(err.Error(), "cv-worker artifact-put") {
 		t.Fatalf("truncated managed reference accepted: %v", err)
+	}
+	// The exact same request ID replays to the same rejection: no ledger
+	// row exists for the malformed input and no replay path resurrects it.
+	if _, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-truncated", truncatedEntry); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("repeated truncated request replayed instead of rejected: %v", err)
 	}
 
 	// The worker worktree disappears (post-close) before the Lead wakes.
