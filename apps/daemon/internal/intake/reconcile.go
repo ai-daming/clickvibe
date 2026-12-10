@@ -97,6 +97,10 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 			r.Pending = pendingSummary
 			appendAssistant(r, "管理员已核对 GitHub，确认该建单请求未创建 Issue。回复「继续处理」将继续按已确认的范围建单。")
 			r.ApprovedRevision = r.Revision
+			// Carry the approval binding forward atomically with the approval
+			// itself: the same validated unchanged scope re-arms the exact
+			// payload under the new revision.
+			r.CreateApprovedID, r.CreateApprovedRevision = r.ApprovedID, r.ApprovedRevision
 			r.Status, r.Error = statusPaused, ""
 			next.NextAt = 0
 			return nil

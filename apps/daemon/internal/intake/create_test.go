@@ -112,7 +112,7 @@ func startDirectCreate(t *testing.T, s *Service, conversation string) Session {
 
 // runCreateWorker drives one worker pass over due work, the same entry point
 // the daemon loop uses.
-func runCreateWorker(t *testing.T, s *Service, g *createGitHub, a *createAgent) {
+func runCreateWorker(t *testing.T, s *Service, g *createGitHub, a intakeagent.Agent) {
 	t.Helper()
 	s.runDue(t.Context(), WorkerOptions{GitHub: g, Agent: a})
 }
@@ -728,5 +728,339 @@ func TestIntakeCreateWriteUnknownStillGatesInputsAndPending(t *testing.T) {
 	}
 	if pending, err := s.Pending(t.Context(), "acme/app", "acme/app#5"); err != nil || !pending {
 		t.Fatalf("unknown create write stopped gating scheduling: %t %v", pending, err)
+	}
+}
+
+type scriptStep struct {
+	intent      string
+	title       string
+	restatement string
+	reply       string
+}
+
+// scriptedAgent plays a fixed sequence of intake turns for entry-point tests.
+type scriptedAgent struct {
+	script []scriptStep
+	calls  int
+}
+
+func (a *scriptedAgent) Intake(_ context.Context, _ intakeagent.Request) (intakeagent.Result, error) {
+	step := a.script[min(a.calls, len(a.script)-1)]
+	a.calls++
+	res := intakeagent.Result{Intent: step.intent, Reply: step.reply, ScopeRestatement: step.restatement,
+		DecisionMessageID: "original", DecisionSenderOpenID: "requester"}
+	if step.intent == intakeagent.IntentComplete {
+		title := step.title
+		if title == "" {
+			title = "任务列表增加项目筛选"
+		}
+		res.Draft = &intakeagent.Draft{
+			Title: title, Goal: "任务列表支持按项目筛选",
+			ProblemEvidence: "任务列表缺少项目筛选", NonGoals: "不改变权限模型",
+			AcceptanceCriteria: "- 任务列表可以按项目筛选",
+		}
+	}
+	return res, nil
+}
+
+func (*scriptedAgent) Dedupe(context.Context, intakeagent.DedupeRequest) (intakeagent.DedupeResult, error) {
+	return intakeagent.DedupeResult{}, nil
+}
+
+// TestIntakeCreateScopeChangeDuringBackoffDiscardsOldDraft reproduces the
+// integration finding through normal entry points: a scope change during the
+// unsent backoff, a fresh approval on the SAME target, and proof that the
+// old persisted draft is never POSTed — the fresh draft ships with a fresh
+// marker instead.
+// REPRODUCTION of the integration finding: scope change + reapproval on the
+// same target while the old journal persists must never POST the old draft.
+func TestReproOldDraftDispatchedAfterScopeChangeReapproval(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{postErr: func(attempt int) error {
+		if attempt == 1 {
+			return unsentFailure()
+		}
+		return nil
+	}}
+	a := &scriptedAgent{script: []scriptStep{
+		{intent: "complete"}, // initial summary
+		{intent: "supplement", restatement: "按新范围：新增标签筛选功能", reply: "已按新范围更新。"},
+		{intent: "complete", title: "新增标签筛选功能"}, // fresh summary
+	}}
+	runCreateWorker(t, s, g, a)
+	_, before := loadIntakeRecord(t, db, session.ID)
+	oldMarker := before.CreateMarker
+	if oldMarker == "" || before.Status != statusRetrying || len(g.postBodies) != 1 {
+		t.Fatalf("precondition: marker=%q status=%s posts=%d", oldMarker, before.Status, len(g.postBodies))
+	}
+	postsBeforeChange := len(g.postBodies)
+	// Requester changes scope while the unsent retry is pending.
+	if _, err := s.Add(t.Context(), "", session.ID, Input{
+		ID: "scope-2", Kind: "message", Actor: "requester", Text: "改成新增标签筛选功能", SentAt: nowMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, mid := loadIntakeRecord(t, db, session.ID)
+	if mid.CreateMarker != "" {
+		t.Errorf("journal survived the scope change at source: %q", mid.CreateMarker)
+	}
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a) // discussion turn -> new offer
+	row, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusAwaitingConfirmation {
+		t.Fatalf("discussion state: %s (%v)", r.Status, row.NextAt)
+	}
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "d1", Kind: "delivered", Actor: "requester", DeliveryID: r.DeliveryID, SentAt: r.OfferAt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: r.OfferAt + 1}); err != nil {
+		t.Fatal(err)
+	}
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a)
+	for i, body := range g.postBodies[postsBeforeChange:] {
+		if strings.Contains(body, oldMarker) {
+			t.Fatalf("post-change POST %d carried the OLD marker/journal: %.80s", postsBeforeChange+i, body)
+		}
+	}
+	if len(g.postBodies) != postsBeforeChange+1 || !strings.Contains(g.postTitles[postsBeforeChange], "标签筛选") {
+		t.Fatalf("want exactly one fresh-draft POST, got %d; last title %.60s", len(g.postBodies), g.postTitles[len(g.postTitles)-1])
+	}
+}
+
+func TestIntakeCreateScopeChangeDuringPausedAfterReopenDiscardsOldDraft(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{postErr: func(attempt int) error {
+		if attempt == 1 {
+			return ambiguousTLSFailure()
+		}
+		return nil
+	}}
+	a := &scriptedAgent{script: []scriptStep{
+		{intent: intakeagent.IntentComplete}, // initial summary
+		{intent: intakeagent.IntentSupplement, restatement: "按新范围：新增标签筛选功能", reply: "已按新范围更新。"},
+		{intent: intakeagent.IntentComplete, title: "新增标签筛选功能"}, // fresh summary
+	}}
+	runCreateWorker(t, s, g, a)
+	_, unknown := loadIntakeRecord(t, db, session.ID)
+	if _, err := s.Reconcile(t.Context(), session.ID, Reconciliation{Revision: unknown.Revision, Reopen: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, paused := loadIntakeRecord(t, db, session.ID)
+	reopenMarker := paused.CreateMarker
+	if reopenMarker == "" || paused.Status != statusPaused || !createJournalMatchesApproval(paused) {
+		t.Fatalf("reopened journal: marker=%q status=%s", reopenMarker, paused.Status)
+	}
+	// The requester changes scope instead of resuming the old payload.
+	if _, err := s.Add(t.Context(), "", session.ID, Input{
+		ID: "scope-2", Kind: "message", Actor: "requester", Text: "改成新增标签筛选功能", SentAt: nowMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, mid := loadIntakeRecord(t, db, session.ID)
+	if mid.CreateMarker != "" {
+		t.Fatalf("reopened journal survived the scope change: %q", mid.CreateMarker)
+	}
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a) // discussion turn -> new offer
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusAwaitingConfirmation {
+		t.Fatalf("discussion state: %s", r.Status)
+	}
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "d1", Kind: "delivered", Actor: "requester", DeliveryID: r.DeliveryID, SentAt: r.OfferAt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "c2", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: r.OfferAt + 1}); err != nil {
+		t.Fatal(err)
+	}
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a)
+	_, after := loadIntakeRecord(t, db, session.ID)
+	if len(g.postBodies) != 2 {
+		t.Fatalf("posts=%d", len(g.postBodies))
+	}
+	for i, body := range g.postBodies[1:] {
+		if strings.Contains(body, reopenMarker) {
+			t.Fatalf("post-reopen POST %d carried the rotated old journal", 1+i)
+		}
+	}
+	if after.Status != statusCompleted || !strings.Contains(g.postTitles[1], "标签筛选") {
+		t.Fatalf("fresh draft not dispatched: status=%s title=%q", after.Status, g.postTitles[1])
+	}
+}
+
+// TestIntakeCreateStaleJournalBindingFailsClosed proves the defensive layer
+// for legacy or incoherent records: a dispatchable journal whose originating
+// approval differs from the current approval is discarded and re-summarized,
+// never POSTed.
+func TestIntakeCreateStaleJournalBindingFailsClosed(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{}
+	a := &scriptedAgent{script: []scriptStep{
+		{intent: intakeagent.IntentComplete, title: "新增标签筛选功能"},
+	}}
+	// Craft the incoherent state the source fix prevents: the old journal
+	// body still sits in the record while a NEW approval on the same target
+	// is already valid.
+	row, r := loadIntakeRecord(t, db, session.ID)
+	staleMarker := "<!-- clickvibe-intake-create:11111111111111111111111111111111 -->"
+	if _, err := s.mutate(t.Context(), row, func(_ *store.IntakeRow, r *record) error {
+		r.Pending = pendingSummary
+		r.Status = statusProcessing
+		r.CreateMarker, r.CreateTitle, r.CreateBody = staleMarker, "旧标题", "旧的正文"
+		r.CreateRepo, r.CreateBranch, r.CreateDispatchedAt = "acme/app", "dev", nowMilli()
+		r.CreateApprovedID, r.CreateApprovedRevision = "gone-approval", 1
+		r.CreateAttempts, r.CreateUnsent = 0, false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = r
+	// The fresh summary of the current approval produces a brand-new draft.
+	runCreateWorker(t, s, g, a)
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if g.posts != 1 || r.Status != statusCompleted {
+		t.Fatalf("fresh flow: posts=%d status=%s", g.posts, r.Status)
+	}
+	if strings.Contains(g.postBodies[0], staleMarker) || g.postBodies[0] == "旧的正文" {
+		t.Fatal("the stale journal body or marker was POSTed")
+	}
+}
+
+func TestIntakeCreateLookupRefusesRepoSlugDrift(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	resolved := config.Repo{Repo: "acme/app", BaseBranch: "dev", Enabled: true}
+	s := New(db, func(context.Context, string) (config.Repo, error) { return resolved, nil })
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{postErr: func(int) error { return ambiguousTLSFailure() }}
+	a := &createAgent{}
+	runCreateWorker(t, s, g, a)
+	// The recorded repository now resolves to a different slug: the marker
+	// lookup must not query GitHub at all.
+	resolved.Repo = "other/app"
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a)
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if g.lookups != 0 || g.posts != 1 {
+		t.Fatalf("slug drift still called GitHub: lookups=%d posts=%d", g.lookups, g.posts)
+	}
+	if r.Status != statusWriteUnknown || !r.LookedUp || rowNextAt(t, s, session.ID) != 0 {
+		t.Fatalf("slug drift state: status=%s lookedUp=%t", r.Status, r.LookedUp)
+	}
+	if !strings.Contains(r.Error, "目标仓库与当前配置不一致") || !strings.Contains(r.Error, "TLS handshake timeout") {
+		t.Fatalf("drift note or write cause missing: %q", r.Error)
+	}
+}
+
+func TestIntakeCreateExplicitBranchResetStaysCoherent(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	// resetTarget keeps the pair coherent for the non-explicit flow.
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{postErr: func(int) error { return unsentFailure() }}
+	a := &createAgent{}
+	runCreateWorker(t, s, g, a)
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a) // retry pending: journal with approval binding
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.CreateApprovedID != "original" || r.CreateApprovedRevision != r.ApprovedRevision {
+		t.Fatalf("journal not bound to its originating approval: %+v", r)
+	}
+	// restartCreateScope (the defensive re-clarify) resets branch and
+	// explicit flag together.
+	row, r := loadIntakeRecord(t, db, session.ID)
+	r.Branch, r.ExplicitBranch = "release", true
+	row, err := func() (store.IntakeRow, error) {
+		updated, err := s.mutate(t.Context(), row, func(_ *store.IntakeRow, rec *record) error {
+			rec.Branch, rec.ExplicitBranch = "release", true
+			return nil
+		})
+		return updated, err
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.restartCreateScope(t.Context(), row, config.Repo{Repo: "acme/app", BaseBranch: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.Branch != "dev" || r.ExplicitBranch || r.CreateMarker != "" || r.ApprovedID != "" {
+		t.Fatalf("reset lost coherence: branch=%s explicit=%t journal=%q approval=%q", r.Branch, r.ExplicitBranch, r.CreateMarker, r.ApprovedID)
+	}
+	if !strings.Contains(lastAssistantText(t, s, session.ID), "建单目标已变化") {
+		t.Fatal("re-clarify notice missing")
+	}
+}
+
+// TestIntakeCreateDrainReleaseKeepsUnsentProofResumeOnce covers the
+// consumed CreateUnsent guard on the drain path: an admission stop before
+// the POST keeps the journal dispatchable exactly once afterwards.
+func TestIntakeCreateDrainReleaseKeepsUnsentProofResumeOnce(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{}
+	a := &createAgent{}
+	// Drain the moment the dispatch is journalled: the boundary persists,
+	// then admission stops the POST before any byte is sent.
+	steps := 0
+	row, r := loadIntakeRecord(t, db, session.ID)
+	o := WorkerOptions{GitHub: g, Agent: a, DrainMode: func(context.Context) (string, error) {
+		steps++
+		if steps >= 3 {
+			return "draining", nil
+		}
+		return "", nil
+	}}
+	if err := s.createIssue(t.Context(), o, row, r, config.Repo{Repo: "acme/app", BaseBranch: "dev"}, "标题", "正文", nil); err != nil {
+		t.Fatal(err)
+	}
+	row, r = loadIntakeRecord(t, db, session.ID)
+	if g.posts != 0 || r.Writing || !r.CreateUnsent || !trustworthyIntakeMarker(r.CreateMarker) {
+		t.Fatalf("drain release: posts=%d writing=%t unsent=%t", g.posts, r.Writing, r.CreateUnsent)
+	}
+	runCreateWorker(t, s, g, a)
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if g.posts != 1 || r.Status != statusCompleted {
+		t.Fatalf("resume after drain: posts=%d status=%s", g.posts, r.Status)
+	}
+}
+
+// TestIntakeCreateMissingUnsentProofFailsClosedToUnknown consumes the
+// CreateUnsent guard defensively: a journal with a recorded dispatch but no
+// nothing-sent proof can never re-POST; it reconciles as unknown.
+func TestIntakeCreateMissingUnsentProofFailsClosedToUnknown(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{}
+	a := &createAgent{}
+	row, _ := loadIntakeRecord(t, db, session.ID)
+	marker := "<!-- clickvibe-intake-create:22222222222222222222222222222222 -->"
+	if _, err := s.mutate(t.Context(), row, func(_ *store.IntakeRow, r *record) error {
+		r.Pending = pendingSummary
+		r.Status = statusProcessing
+		r.CreateMarker, r.CreateTitle, r.CreateBody = marker, "标题", "正文"
+		r.CreateRepo, r.CreateBranch, r.CreateDispatchedAt = "acme/app", "dev", nowMilli()
+		r.CreateApprovedID, r.CreateApprovedRevision = "original", 1
+		r.CreateAttempts, r.CreateUnsent = 0, false
+		r.Writing, r.WritePhase = false, writeIssue
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runCreateWorker(t, s, g, a)
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if g.posts != 0 || r.Status != statusWriteUnknown {
+		t.Fatalf("guard did not fail closed: posts=%d status=%s", g.posts, r.Status)
+	}
+	if !strings.Contains(r.Error, "缺少未发送证明") || rowNextAt(t, s, session.ID) <= 0 {
+		t.Fatalf("guard cause or lookup schedule missing: %q next=%d", r.Error, rowNextAt(t, s, session.ID))
 	}
 }

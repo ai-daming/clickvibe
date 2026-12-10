@@ -152,6 +152,10 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		}
 	}
 	r.Messages = append(r.Messages, inputMessage(in))
+	// A new discussion turn is a scope change: the previously approved
+	// create operation loses its dispatchable journal together with its
+	// approval, so no later approval can ever send the old persisted body.
+	clearCreateJournal(r)
 	r.Revision++
 	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
 	r.ApprovedID, r.ApprovedRevision = "", 0
@@ -208,6 +212,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.Status, r.Pending, r.Error = statusCancelled, "", ""
 		r.ApprovedID, r.ApprovedRevision = "", 0
+		clearCreateJournal(r)
 		r.clearOffer()
 		row.NextAt = 0
 		return nil

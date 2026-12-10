@@ -119,12 +119,23 @@ func createTargetUnchanged(repo config.Repo, r record) bool {
 	return repo.BaseBranch == r.CreateBranch
 }
 
-// clearCreateJournal drops the pending operation. Completed writes, reopened
-// unknowns and re-clarified scopes must not leave a dispatchable payload.
+// clearCreateJournal drops the pending operation. Completed writes,
+// reopened unknowns, scope changes and re-clarified scopes must not leave a
+// dispatchable payload.
 func clearCreateJournal(r *record) {
 	r.CreateMarker, r.CreateTitle, r.CreateBody = "", "", ""
 	r.CreateRepo, r.CreateBranch, r.CreateDispatchedAt = "", "", 0
+	r.CreateApprovedID, r.CreateApprovedRevision = "", 0
 	r.CreateAttempts, r.CreateUnsent, r.LookedUp = 0, false, false
+}
+
+// createJournalMatchesApproval reports whether the dispatchable journal
+// still belongs to the session's current originating approval. Any other
+// approval — in particular a fresh one after a scope change — invalidates
+// the journaled payload.
+func createJournalMatchesApproval(r record) bool {
+	return r.CreateApprovedID != "" && r.CreateApprovedID == r.ApprovedID &&
+		r.CreateApprovedRevision == r.ApprovedRevision
 }
 
 // beginCreate journals and dispatches a freshly approved draft. It generates
@@ -151,6 +162,7 @@ func (s *Service) beginCreate(ctx context.Context, o WorkerOptions, row store.In
 		r.Writing, r.WritePhase = true, writeIssue
 		r.CreateMarker, r.CreateTitle, r.CreateBody = marker, title, body
 		r.CreateRepo, r.CreateBranch, r.CreateDispatchedAt = repo.Repo, r.Branch, nowMilli()
+		r.CreateApprovedID, r.CreateApprovedRevision = r.ApprovedID, r.ApprovedRevision
 		row.NextAt = nowMilli()
 		return nil
 	})
@@ -169,6 +181,17 @@ func (s *Service) resumeCreate(ctx context.Context, o WorkerOptions, row store.I
 	if !admitting(ctx, o) {
 		return nil
 	}
+	if r.CreateDispatchedAt > 0 && !r.CreateUnsent {
+		// Fail closed: this operation already recorded a dispatch whose
+		// outcome carries no positive proof of never having been sent. It is
+		// an unknown outcome and must reconcile, never re-POST. Reachable
+		// only through incoherent state, but never through a POST.
+		_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+			setWriteUnknown(row, r, errors.New("建单日志缺少未发送证明"))
+			return nil
+		})
+		return err
+	}
 	repo, err := s.Resolve(ctx, r.Repo)
 	if err != nil || !repo.Enabled {
 		if err == nil {
@@ -176,14 +199,15 @@ func (s *Service) resumeCreate(ctx context.Context, o WorkerOptions, row store.I
 		}
 		return s.failRead(ctx, row, "核对建单目标", err, errors.Is(err, context.DeadlineExceeded))
 	}
-	if !r.validApproval() || !hasCreateJournal(r) || !createTargetUnchanged(repo, r) {
+	if !r.validApproval() || !hasCreateJournal(r) || !createJournalMatchesApproval(r) || !createTargetUnchanged(repo, r) {
 		// The prior approval no longer covers this dispatch: re-clarify,
 		// never POST the journaled payload under stale authorization.
 		return s.restartCreateScope(ctx, row, repo)
 	}
 	payload := joinCreatePayload(r.CreateBody, r.CreateMarker)
 	writing, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
-		if !r.validApproval() || r.Writing || r.Pending != pendingSummary || !hasCreateJournal(*r) {
+		if !r.validApproval() || r.Writing || r.Pending != pendingSummary || !hasCreateJournal(*r) ||
+			!createJournalMatchesApproval(*r) {
 			return store.ErrConflict
 		}
 		r.Writing, r.WritePhase = true, writeIssue
@@ -201,12 +225,14 @@ func (s *Service) resumeCreate(ctx context.Context, o WorkerOptions, row store.I
 
 // restartCreateScope re-clarifies after the journal's authorization or
 // target stopped matching: the payload is dropped, the approval is cleared
-// and the session returns to ordinary scope discussion. Never POSTs.
+// and the session returns to ordinary scope discussion. Never POSTs. The
+// explicit branch selection is reset together with the branch so the pair
+// stays coherent.
 func (s *Service) restartCreateScope(ctx context.Context, row store.IntakeRow, repo config.Repo) error {
 	_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		clearCreateJournal(r)
 		clearApproval(r)
-		r.Branch, r.Pending = repo.BaseBranch, pendingDiscussion
+		r.Branch, r.ExplicitBranch, r.Pending = repo.BaseBranch, false, pendingDiscussion
 		r.Status, r.Error = statusProcessing, ""
 		r.Preflight, r.PreflightAt = false, 0
 		r.Writing, r.WritePhase, r.UploadKey = false, "", ""
@@ -279,12 +305,15 @@ func (s *Service) settleUnsentCreate(ctx context.Context, row store.IntakeRow, c
 }
 
 // releaseUnsentBoundary clears the dispatch-in-progress boundary while the
-// journal stays. Only called before any POST of this dispatch.
+// journal stays. Only called before any POST of this dispatch: admission
+// stopped it, so nothing has been sent and the journal keeps its positive
+// unsent proof for the later resume.
 func (s *Service) releaseUnsentBoundary(ctx context.Context, row store.IntakeRow) error {
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_, err := s.mutate(settle, row, func(_ *store.IntakeRow, r *record) error {
 		r.Writing, r.WritePhase = false, ""
+		r.CreateUnsent = true
 		return nil
 	})
 	return err
@@ -319,6 +348,13 @@ func (s *Service) lookupCreateOutcome(ctx context.Context, o WorkerOptions, row 
 	repo, err := s.Resolve(ctx, r.CreateRepo)
 	if err != nil {
 		return s.settleCreateLookup(ctx, marking, err)
+	}
+	if !strings.EqualFold(repo.Repo, r.CreateRepo) {
+		// The configured repository no longer resolves to the recorded slug:
+		// the historical marker must never be searched in a different
+		// repository, so no GitHub call happens and the operator decides.
+		return s.settleCreateLookupNote(ctx, marking,
+			"记录的目标仓库与当前配置不一致，请管理员核对")
 	}
 	lookup, cancel := context.WithTimeout(ctx, createLookupBudget)
 	defer cancel()

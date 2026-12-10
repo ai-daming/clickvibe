@@ -45,11 +45,35 @@ func (s *Service) executeIntake(ctx context.Context, o WorkerOptions, row store.
 		return nil
 	}
 	if hasCreateJournal(r) {
-		// An approved operation already carries its exact persisted payload:
-		// resume it instead of regenerating a possibly changed draft.
-		return s.resumeCreate(ctx, o, row, r)
+		if createJournalMatchesApproval(r) {
+			// An approved operation already carries its exact persisted
+			// payload, bound to this very approval: resume it instead of
+			// regenerating a possibly changed draft.
+			return s.resumeCreate(ctx, o, row, r)
+		}
+		// The approval moved on (scope change and re-approval on the same
+		// target): the journaled payload lost its authorizing approval, so
+		// drop it and summarize the newly approved scope fresh. No POST can
+		// carry the old draft.
+		row, err = s.discardCreateJournal(ctx, row)
+		if err != nil {
+			return err
+		}
+		r, err = unpack(row)
+		if err != nil {
+			return err
+		}
 	}
 	return s.runSummary(ctx, o, row, r, repo)
+}
+
+// discardCreateJournal drops a dispatchable payload whose originating
+// approval no longer matches the session's current approval.
+func (s *Service) discardCreateJournal(ctx context.Context, row store.IntakeRow) (store.IntakeRow, error) {
+	return s.mutate(ctx, row, func(_ *store.IntakeRow, r *record) error {
+		clearCreateJournal(r)
+		return nil
+	})
 }
 
 func (r record) validApproval() bool {
@@ -68,7 +92,7 @@ func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch s
 	_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		clearApproval(r)
 		clearCreateJournal(r)
-		r.Branch, r.Pending = branch, pendingDiscussion
+		r.Branch, r.ExplicitBranch, r.Pending = branch, false, pendingDiscussion
 		r.Status, r.Error = statusProcessing, ""
 		r.Preflight, r.PreflightAt = false, 0
 		r.clearOffer()

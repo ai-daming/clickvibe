@@ -128,18 +128,28 @@ type record struct {
 	// Pending Issue-create journal. Every field below is persisted before
 	// the create POST and kept until the outcome is durably settled, so a
 	// resume can never regenerate a changed draft and an unknown outcome can
-	// be reconciled with the exact recorded evidence.
+	// be reconciled with the exact recorded evidence. CreateApprovedID and
+	// CreateApprovedRevision bind the dispatchable payload to the exact
+	// originating approval: a later approval (scope change) can never send
+	// the old body under its authority.
 	CreateMarker       string `json:"create_marker,omitempty"`
 	CreateTitle        string `json:"create_title,omitempty"`
 	CreateBody         string `json:"create_body,omitempty"`
 	CreateRepo         string `json:"create_repo,omitempty"`
 	CreateBranch       string `json:"create_branch,omitempty"`
 	CreateDispatchedAt int64  `json:"create_dispatched_at,omitempty"`
+	CreateApprovedID   string `json:"create_approved_id,omitempty"`
+	// CreateApprovedRevision pairs with CreateApprovedID; the administrator
+	// verified same-scope reopen carries both forward atomically.
+	CreateApprovedRevision int64 `json:"create_approved_revision,omitempty"`
 	// CreateAttempts counts automatic dispatch attempts consumed by this
-	// operation; CreateUnsent records that the last failure positively
-	// proved the POST never began. LookedUp records that the automated
-	// bounded marker reconciliation read already completed for this unknown
-	// outcome, so restarts never loop the read.
+	// operation. CreateUnsent is the nothing-has-been-sent guard: it is set
+	// only when a dispatch positively never began — the adapter's typed
+	// pre-send failure, or an admission stop before the POST — and a journal
+	// with a recorded dispatch time but no unsent proof can never dispatch
+	// again; it must reconcile as unknown. LookedUp records that the
+	// automated bounded marker reconciliation read already completed for
+	// this unknown outcome, so restarts never loop the read.
 	CreateAttempts  int    `json:"create_attempts,omitempty"`
 	CreateUnsent    bool   `json:"create_unsent,omitempty"`
 	LookedUp        bool   `json:"create_looked_up,omitempty"`
