@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -184,6 +186,135 @@ func TestWorkerReplacementRequiresFreshCommandAfterLeadInput(t *testing.T) {
 	}
 	assertWorkerMailboxOrder(t, h, worker.WorkerID, inputTurn.ID, "Replacement assignment", "Fresh assignment")
 	t.Log("replacement prompts before receipt/after receipt and answer=0, explicit prompts=1, original turns=1, final turns=2")
+}
+
+// TestWorkerFinishedPayloadStaysBoundedWithExactRunReference is the issue
+// #425 regression: a huge successful result reaches the Lead as one bounded,
+// single-line payload summary with the exact run reference, while the full
+// text stays on the persisted run surfaces and in the managed log reference.
+func TestWorkerFinishedPayloadStaysBoundedWithExactRunReference(t *testing.T) {
+	const marker = "unbounded-evidence-marker"
+	long := strings.Repeat("完成段落。", 3000) + marker + strings.Repeat(" tail", 500)
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	lead.mu.Lock()
+	lead.blockSteer = true // keep the result mailbox payload pending for inspection
+	lead.mu.Unlock()
+	worker, driver := h.startWorker(t, "verbose", "verbose.txt")
+	driver.settle(t, SessionEvent{Text: long, Usage: Usage{In: 12, Out: 3}})
+	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
+
+	turn := h.lastTurn(t, worker.WorkerID)
+	if turn.Status != store.TurnDone || turn.Summary != long {
+		t.Fatalf("managed run summary lost the full result text: status=%s runes=%d", turn.Status, utf8.RuneCountInString(turn.Summary))
+	}
+	eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
+	if eventStatus != store.TurnDone || eventSummary != long {
+		t.Fatalf("run.finished summary did not retain the full source: status=%s runes=%d", eventStatus, utf8.RuneCountInString(eventSummary))
+	}
+	actor, err := h.db.Actor(h.ctx, h.task.ID, worker.WorkerID)
+	if err != nil || actor.LastSummary != long {
+		t.Fatalf("actor summary did not retain the full source: %+v (%v)", actor, err)
+	}
+
+	var payload workerEventPayload
+	if err := json.Unmarshal(h.pendingLeadPayload(t, "worker_finished"), &payload); err != nil {
+		t.Fatalf("decode worker_finished payload: %v", err)
+	}
+	if payload.RunID != turn.ID || payload.RunID <= 0 {
+		t.Fatalf("payload run_id = %d, want the exact finished run %d", payload.RunID, turn.ID)
+	}
+	if payload.LogPath != turn.LogPath {
+		t.Fatalf("payload log_path = %q, want the managed run log %q", payload.LogPath, turn.LogPath)
+	}
+	if payload.WorkerID != worker.WorkerID || payload.Label != "verbose" || !slices.Equal(payload.ChangedFiles, []string{"verbose.txt"}) {
+		t.Fatalf("payload identity or scope metadata changed: %+v", payload)
+	}
+	if runes := utf8.RuneCountInString(payload.Summary); runes > diagnosticSummaryLimit {
+		t.Fatalf("payload summary is unbounded with %d runes", runes)
+	}
+	if strings.Contains(payload.Summary, marker) || strings.Contains(payload.Summary, long) {
+		t.Fatal("payload duplicated the unbounded result text")
+	}
+	if strings.ContainsAny(payload.Summary, "\n\r\t") || !utf8.ValidString(payload.Summary) {
+		t.Fatalf("payload summary is not one valid line: %q", clampSummary(payload.Summary))
+	}
+	folded := strings.Join(strings.Fields(shortActorSummary(long)), " ")
+	if !strings.HasPrefix(folded, strings.TrimSuffix(payload.Summary, "...")) || !strings.HasSuffix(payload.Summary, "...") {
+		t.Fatalf("payload summary is not a bounded prefix of the result: %q", clampSummary(payload.Summary))
+	}
+
+	h.apply(t, "cancel", "")
+	exit := nextValue(t, h.ctx, h.exit)
+	if exit.err != nil || !exit.outcome.Cancelled {
+		t.Fatalf("cancel: %+v", exit)
+	}
+	h.awaitActor(t, worker.WorkerID, store.ActorClosed)
+}
+
+// TestWorkerStalledPayloadNamesPhaseAndExactRun pins the stalled handoff: the
+// watchdog result names its phase, stays bounded and carries the exact run.
+func TestWorkerStalledPayloadNamesPhaseAndExactRun(t *testing.T) {
+	h := newControllerHarness(t, 100*time.Millisecond)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	lead.mu.Lock()
+	lead.blockSteer = true // keep the stalled payload pending for inspection
+	lead.mu.Unlock()
+	worker, driver := h.startWorker(t, "stalled", "stalled.txt")
+	nextValue(t, h.ctx, driver.aborts)
+	nextValue(t, h.ctx, lead.rejected) // the blocked stall wake stays pending
+	h.awaitActor(t, worker.WorkerID, store.ActorFailed)
+
+	turn := h.lastTurn(t, worker.WorkerID)
+	var payload workerEventPayload
+	if err := json.Unmarshal(h.pendingLeadPayload(t, "worker_stalled"), &payload); err != nil {
+		t.Fatalf("decode worker_stalled payload: %v", err)
+	}
+	if payload.RunID != turn.ID || payload.RunID <= 0 {
+		t.Fatalf("stalled payload run_id = %d, want the exact stalled run %d", payload.RunID, turn.ID)
+	}
+	if payload.State != store.ActorFailed || payload.WorkerID != worker.WorkerID {
+		t.Fatalf("stalled payload identity: %+v", payload)
+	}
+	if !strings.Contains(payload.Summary, "Worker watchdog stall:") {
+		t.Fatalf("stalled payload lost its phase: %q", payload.Summary)
+	}
+	if strings.ContainsAny(payload.Summary, "\n\r") || utf8.RuneCountInString(payload.Summary) > diagnosticSummaryLimit {
+		t.Fatalf("stalled payload is unbounded: %q", payload.Summary)
+	}
+
+	h.apply(t, "cancel", "")
+	exit := nextValue(t, h.ctx, h.exit)
+	if exit.err != nil || !exit.outcome.Cancelled {
+		t.Fatalf("cancel: %+v", exit)
+	}
+	h.awaitActor(t, worker.WorkerID, store.ActorClosed)
+}
+
+// TestLeadWakeCarriesHandoffGuidance pins the near-dispatch guidance: a Lead
+// wake carrying a Worker result event explains the exact-run log read, raw
+// paging and the verification advisory usage.
+func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, driver := h.startWorker(t, "guided", "guided.txt")
+	lead.finish(t, "waiting for the guided worker result")
+	driver.finish(t, "guided result")
+	prompt := nextValue(t, h.ctx, lead.initial)
+	for _, want := range []string{"worker_finished", worker.WorkerID, "Worker result handoff", "--run-id", "--raw --offset", "verification advisory"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("Lead wake lost %q", want)
+		}
+	}
+	h.awaitLeadMailboxEmpty(t)
+	lead.finish(t, `{"status":"done","summary":"integrated the guided result"}`)
+	exit := nextValue(t, h.ctx, h.exit)
+	if exit.err != nil || exit.outcome.Verdict.Status != "done" {
+		t.Fatalf("completion: %+v", exit)
+	}
 }
 
 func assertWorkerMailboxOrder(t *testing.T, h *controllerHarness, workerID string, leadTurnID int64, staleText, freshText string) {
