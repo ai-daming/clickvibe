@@ -52,12 +52,14 @@ const approveTailPattern = `(?:谢谢|多谢|感谢|辛苦了|辛苦啦|麻烦�
 
 // approveRefCorePattern matches a creation directive anchored to the
 // displayed scope, in reference-then-verb or verb-then-reference order. It
-// may authorize without an affirmative head.
+// may authorize without an affirmative head. Verbs must name Issue
+// creation; a scope reference with generic 执行/办 is ambiguous between
+// authorizing the Issue and doing the work, so it stays in discussion.
 const approveRefCorePattern = `那?就?(?:麻烦|劳驾|请|帮我)?(?:你|您)?` +
 	`(?:(?:按|照|依|遵|按照|依照|根据|根據|依据)?` +
 	`(?:这么|這麼|这样|這樣|这个|這個|此|该|該|如上|上述|以上|上面|刚才|剛才|刚刚|所示|前述|你说的|您说的)` +
 	`(?:说的|讲的|講的)?(?:的)?(?:范围|範圍|方案|内容|內容|版本|清单|清單)?(?:的)?(?:去|来|來)?` +
-	`(?:建|创建|創建|新建|建单|建單|提单|提單|开单|開單|提交|办|辦|执行|執行)` +
+	`(?:建|创建|創建|新建|建单|建單|提单|提單|开单|開單|提交)` +
 	`|(?:建|创建|創建|新建|建单|建單|提单|提單|开单|開單|提交)(?:个|一個|一个)?` +
 	`(?:这么|這麼|这样|這樣|这个|這個))` +
 	`(?:个|一個|一个)?(?:\s?issue|\s?工单|单)?(?:吧|呗|唄|了|啦|哦|哈|嘛|就好|就行|即可|就是了|就是)*`

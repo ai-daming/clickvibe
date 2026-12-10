@@ -63,7 +63,7 @@ func TestIntakeNaturalLanguageConfirmsDeliveredScope(t *testing.T) {
 		"可以就这么建",
 		"可以，就按这个范围建单",
 		"好的，按以上范围创建 issue",
-		"同意，就这么办",
+		"同意，按这个范围建单",
 		"行，那就按刚才说的建",
 		"没问题，就这么建，谢谢",
 		"可以，确认建单",
@@ -353,7 +353,7 @@ func TestApprovesDisplayedScopeGrammar(t *testing.T) {
 		"可以，就这么建，谢谢",
 		"嗯，可以，就这么建",
 		"好的，就这么建",
-		"同意，就这么办",
+		"同意，按这个范围建单",
 		"行，那就这么建",
 		"没问题，就这么建",
 		// Scope-anchored directives, with or without an affirmative head.
@@ -362,7 +362,6 @@ func TestApprovesDisplayedScopeGrammar(t *testing.T) {
 		"就这么建",
 		"就按刚才说的建",
 		"行，那就按刚才说的建",
-		"好的，按以上范围创建 issue",
 		"按你说的建",
 		"好的，麻烦按这个范围建",
 		"可以，建这个",
@@ -403,6 +402,12 @@ func TestApprovesDisplayedScopeGrammar(t *testing.T) {
 		// Indirect or non-creation phrasing.
 		"好的，就这样",
 		"就这么定",
+		// A scope reference with generic 执行/办 is ambiguous between
+		// authorizing the Issue and doing the work.
+		"按以上执行",
+		"可以，按这个办",
+		"同意，就这么办",
+		"就这么办",
 		// Decorated or padded replies are ordinary discussion.
 		"可以，就这么建666",
 		strings.Repeat("可以，", 30) + "就这么建",
@@ -450,5 +455,52 @@ func TestIntakeConfirmationWireFieldsDecodeAndDigestStable(t *testing.T) {
 	}
 	if digest(legacy) != digest(Input{ID: "m1", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: 42}) {
 		t.Fatal("digest of a legacy-shaped payload is not stable")
+	}
+}
+
+// TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins keeps the new
+// recognizer on Feishu origins, whose events the bridge verifies: on any
+// other trusted connector the same reply stays ordinary discussion while the
+// historical fixed confirmation map keeps working.
+func TestIntakeNaturalLanguageConfirmationBoundToFeishuOrigins(t *testing.T) {
+	start := func(t *testing.T, s *Service, connector string) Session {
+		t.Helper()
+		session, err := s.Start(t.Context(), "", "", Create{Repo: "acme/app", Origin: &Origin{
+			Connector: connector, Conversation: "chat/root", Requester: "requester",
+		}, Input: Input{ID: "original-" + connector, Kind: "message", Text: "给任务列表加项目筛选"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := start(t, s, "other:bot")
+	offerAt := nowMilli() - 100
+	offerConfirmation(t, s, session, offerAt)
+	deliverConfirmation(t, s, session, offerAt+50, "om_current")
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "nl-other", Kind: "message",
+		Actor: session.Origin.Requester, Text: "可以，就这么建", SentAt: offerAt + 60}); err != nil {
+		t.Fatalf("non-Feishu natural-language reply must stay discussion: %v", err)
+	}
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != "" || r.Pending != pendingDiscussion || r.Status != statusProcessing {
+		t.Fatalf("non-Feishu natural-language reply authorized creation: approved=%q pending=%s status=%s",
+			r.ApprovedID, r.Pending, r.Status)
+	}
+	// The historical fixed confirmation map is preserved for that connector.
+	db2, _ := openIntakeStore(t)
+	s2 := New(db2, testResolve)
+	session2 := start(t, s2, "other:bot")
+	offerAt2 := nowMilli() - 100
+	offerConfirmation(t, s2, session2, offerAt2)
+	deliverConfirmation(t, s2, session2, offerAt2+50, "om_current")
+	if _, err := s2.Add(t.Context(), "", session2.ID, Input{ID: "fixed-other", Kind: "message",
+		Actor: session2.Origin.Requester, Text: "确认建单", SentAt: offerAt2 + 60}); err != nil {
+		t.Fatalf("fixed confirmation on another connector: %v", err)
+	}
+	_, r = loadIntakeRecord(t, db2, session2.ID)
+	if r.ApprovedID != "fixed-other" || r.Pending != pendingSummary || r.Status != statusProcessing {
+		t.Fatalf("fixed confirmation map broken on another connector: %+v", r)
 	}
 }

@@ -98,10 +98,13 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 			in.Kind, in.Revision = "cancel", r.Revision
 		} else if kind := chatActions[text]; kind != "" {
 			in.Kind, in.Revision = kind, r.Revision
-		} else if r.Status == statusAwaitingConfirmation && approvesDisplayedScope(text) {
+		} else if r.Status == statusAwaitingConfirmation && strings.HasPrefix(r.Origin.Connector, "feishu:") &&
+			approvesDisplayedScope(text) {
 			// An unambiguous natural-language approval of the displayed
-			// scope selects the confirm action only; every authorization
-			// check stays in applyDecision.
+			// scope selects the confirm action only. It is bound to Feishu
+			// origins, whose events the bridge verifies; other connectors
+			// keep the fixed confirmation map. Every authorization check
+			// stays in applyDecision.
 			in.Kind, in.Revision = "confirm", r.Revision
 		}
 	}
