@@ -4,6 +4,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,11 @@ type Client struct {
 	// provably complete, so Error(), ordinary formatting and persistence stay
 	// bounded and redacted without it.
 	OnDiagnostic func(ctx context.Context, d Diagnostic)
+	// intakeTLSRoots and intakeAPIBaseOverride exist only for loopback TLS
+	// tests of the single-shot intake create transport. Zero values keep the
+	// production api.github.com base and the system root store.
+	intakeTLSRoots        *x509.CertPool
+	intakeAPIBaseOverride string
 }
 
 func New(resolve func(context.Context, string) (config.Repo, error)) *Client {
