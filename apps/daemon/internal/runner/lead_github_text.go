@@ -250,8 +250,8 @@ func leadContainingURL(text string, q int) (string, bool) {
 // userinfo, or swapping occurrences all change the line. On a PR title the
 // payload must carry the intact normalized source title exactly once — an
 // edit confined to a prefix or suffix around it — and every retained
-// credential span must map to its source offsets with its complete
-// containing URL retained. Beyond that, no known source credential
+// credential span must map to its source offsets with its containing
+// URL identical at the matched occurrence. Beyond that, no known source credential
 // value may occur more often than in the source — in a recognized span or
 // as plain text.
 func leadPayloadCredentialsProvenanced(actualN, payloadN, field string) bool {
@@ -290,9 +290,10 @@ func leadPayloadCredentialsProvenanced(actualN, payloadN, field string) bool {
 // credential span to the intact normalized source title: the payload must
 // carry the complete source title exactly once — any edit is confined to a
 // prefix or suffix around it — and its recognized spans must be exactly
-// the source spans at the title's payload offsets, so each occurrence maps
-// to its source position with its complete containing URL retained. A
-// moved, rewritten, duplicated or partially kept credential context
+// the source spans at the title's payload offsets, with the containing
+// URL of every matched occurrence identical, in presence and value, to
+// the URL at the corresponding source occurrence's offset. A moved,
+// rewritten, duplicated, rehosted or partially kept credential context
 // refuses the plan.
 func leadTitleOccurrencesProvenanced(actualN, payloadN string, payloadSpans []github.CredentialSpan) bool {
 	// The intact source title must appear in the payload exactly once;
@@ -310,10 +311,15 @@ func leadTitleOccurrencesProvenanced(actualN, payloadN string, payloadSpans []gi
 		if span.Start != source.Start+offset || span.End != source.End+offset {
 			return false
 		}
-		// The complete containing URL of every retained occurrence must be
-		// the source's own: a URL that extends past the intact title's edge
-		// (an appended port, path or host) is a destination change.
-		if unit, ok := leadContainingURL(payloadN, span.Start); ok && !strings.Contains(actualN, unit) {
+		// Occurrence-local URL identity: the containing URL of the payload
+		// occurrence must equal — in presence and value — the containing
+		// URL at the corresponding source occurrence's offset. Containment
+		// in the source alone cannot establish that identity: a URL
+		// rewritten into one that already exists elsewhere in the source
+		// would pass containment while the occurrence's own URL changed.
+		payloadUnit, payloadHas := leadContainingURL(payloadN, span.Start)
+		sourceUnit, sourceHas := leadContainingURL(actualN, source.Start)
+		if payloadHas != sourceHas || payloadUnit != sourceUnit {
 			return false
 		}
 	}

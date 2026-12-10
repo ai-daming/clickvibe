@@ -396,6 +396,23 @@ func TestExactPathTitleIntactSourceAnchorPrefixSuffixAndRemoval(t *testing.T) {
 	}
 }
 
+func TestExactPathTitleContainingURLIdentityIsOccurrenceLocal(t *testing.T) {
+	// The source carries the rewritten URL complete, and the intact title
+	// ends inside the original URL: appending the rewrite's tail extends
+	// the last occurrence's containing URL into that other URL, which
+	// substring containment in the source accepts even though the
+	// occurrence's own URL changed. Provenance must compare the containing
+	// URLs at the matched offsets and require identity of value and
+	// presence.
+	actualN := "keep http://user:secret@host:9999/extra then http://user:secret@host"
+	if spans := leadMergedCredentialSpans(actualN); len(spans) != 2 {
+		t.Fatalf("fixture spans: %v", spans)
+	}
+	if leadPayloadCredentialsProvenanced(actualN, actualN+":9999/extra", store.LeadEditPRTitle) {
+		t.Fatal("a title occurrence whose containing URL was rewritten into another source URL was accepted by containment")
+	}
+}
+
 func TestRestoreLeadDesiredTextRejectsSameLineEditsBeyondTheWindow(t *testing.T) {
 	actualN, redactedN := metadataResolveFixture()
 	// A rewrite on the marker's line beyond any clipped window still
