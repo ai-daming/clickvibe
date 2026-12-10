@@ -54,6 +54,12 @@ func (e *Engine) BeginGitQueuePublish(ctx context.Context) (context.Context, fun
 
 // CheckQueuedReviewIssue verifies the approved task against the live Issue
 // after integration checks, just before the queue records a fresh publish.
+// The queue owns the service hot-config read guard around this check and its
+// publish journal, so the effective protection rules are resolved from one
+// config snapshot that stays effective until the journal commits; this check
+// never takes the guard itself. A row that is already publishing settles
+// under its recorded admission: no new protection guard may intercept the
+// pending or landed publish receipt.
 func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQueueEntry) error {
 	task, err := e.Store.Task(ctx, entry.TaskID)
 	if err != nil {
@@ -70,14 +76,59 @@ func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQu
 	if task.EffectiveBaseBranch != "" {
 		repo.BaseBranch = task.EffectiveBaseBranch
 	}
-	proceed, err := e.validateLandingReview(ctx, &task, repo, nil, entry.Base, entry.State == store.MergePublishing)
+	publishing := entry.State == store.MergePublishing
+	proceed, err := e.validateLandingReview(ctx, &task, repo, nil, entry.Base, publishing)
 	if err != nil {
 		return err
 	}
 	if !proceed {
 		return store.ErrConflict
 	}
-	return nil
+	if publishing {
+		// The original publish receipt is still pending: reconcile it under
+		// its recorded admission. Newly tightened rules gate the next fresh
+		// publish, never this settlement.
+		return nil
+	}
+	approval, err := e.queuedProtectionApproval(ctx, &task, repo)
+	if err != nil {
+		return err
+	}
+	if approval == nil {
+		return nil
+	}
+	// Route the affected task to the same human approval flow and prompt the
+	// standalone path uses, then report the existing lane advancement
+	// conflict so the submitter retries without this entry.
+	if err := e.readyForApproval(ctx, &task, nil, approval); err != nil {
+		return err
+	}
+	return mergequeue.ErrApprovalRequired
+}
+
+// queuedProtectionApproval reevaluates the effective protected-branch and
+// protected-path rules for one queued candidate against the live repo
+// resolution. An exact approval of the reviewed HEAD already satisfies both
+// rules; otherwise it returns the approval evidence the pause must carry.
+func (e *Engine) queuedProtectionApproval(ctx context.Context, task *store.Task, repo config.Repo) (*mergeApproval, error) {
+	if task.ApprovedSHA != "" {
+		return nil, nil
+	}
+	if approval := protectedBranchApproval(repo); approval != nil {
+		return approval, nil
+	}
+	if repo.MergePolicy != "auto-if-green" || len(repo.ProtectedPaths) == 0 {
+		return nil, nil
+	}
+	err := e.checkQueueProtectedPaths(ctx, task, repo)
+	var approval *mergeApproval
+	if errors.As(err, &approval) {
+		return approval, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // gitQueueRepairEvent is the redacted mailbox payload for a queue repair or
@@ -122,17 +173,20 @@ func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue,
 func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 	q := repo.GitMergeQueue
 	return mergequeue.Request{
-		Managed:         true,
-		Lane:            mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
-		TaskID:          task.ID,
-		Remote:          q.Remote,
-		Branch:          repo.BaseBranch,
-		Ref:             "refs/heads/" + task.Branch,
-		RequireApproval: protectedBranchApproval(repo) != nil,
-		Head:            task.ReviewedSHA,
-		CheckCommand:    q.CheckCommand,
-		BatchSize:       q.BatchSize,
-		ParallelChecks:  q.ParallelChecks,
+		Managed: true,
+		Lane:    mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
+		TaskID:  task.ID,
+		Remote:  q.Remote,
+		Branch:  repo.BaseBranch,
+		Ref:     "refs/heads/" + task.Branch,
+		// No static RequireApproval: the effective path and branch protection
+		// is reevaluated live in CheckQueuedReviewIssue just before publish,
+		// so rules may loosen or tighten while the entry waits. Standalone
+		// queue users keep setting the flag themselves.
+		Head:           task.ReviewedSHA,
+		CheckCommand:   q.CheckCommand,
+		BatchSize:      q.BatchSize,
+		ParallelChecks: q.ParallelChecks,
 	}
 }
 
@@ -146,34 +200,44 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	if e.MergeQueue == nil {
 		return errors.New("runner: the repo is configured for the Git merge queue but the engine has no MergeQueue")
 	}
-	if task.ReviewedSHA == "" {
-		return fmt.Errorf("merge requires an approved review at the exact HEAD")
+	req := queueRequest(repo, task)
+	// Durable intent first: a queue row that is already publishing or merged
+	// settles and reports idempotently through Submit under its recorded
+	// admission. Stale config, policy or protection gates must never
+	// intercept that settlement — the outcome is reconciled from Git, and a
+	// settled row needs no fresh approval to be observed.
+	settling, err := e.queuedRowSettling(ctx, req)
+	if err != nil {
+		return err
 	}
-	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
-		proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
-		if err != nil || !proceed {
-			return err
+	if !settling {
+		if task.ReviewedSHA == "" {
+			return fmt.Errorf("merge requires an approved review at the exact HEAD")
 		}
-		return e.readyForApproval(ctx, task, nil, nil)
-	}
-	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
-		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
-	}
-	if approval := protectedBranchApproval(repo); approval != nil && task.ApprovedSHA == "" {
-		return e.readyForApproval(ctx, task, nil, approval)
-	}
-	if repo.MergePolicy == "auto-if-green" && task.ApprovedSHA == "" && len(repo.ProtectedPaths) > 0 {
-		err := e.checkQueueProtectedPaths(ctx, task, repo)
-		var approval *mergeApproval
-		if errors.As(err, &approval) {
+		if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
+			return fmt.Errorf("approval does not match the candidate reviewed HEAD")
+		}
+		if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+			proceed, err := e.validateReviewBeforeMergeApproval(ctx, task, repo, nil)
+			if err != nil || !proceed {
+				return err
+			}
+			return e.readyForApproval(ctx, task, nil, nil)
+		}
+		if approval := protectedBranchApproval(repo); approval != nil && task.ApprovedSHA == "" {
 			return e.readyForApproval(ctx, task, nil, approval)
 		}
-		if err != nil {
-			return err
+		if repo.MergePolicy == "auto-if-green" && task.ApprovedSHA == "" && len(repo.ProtectedPaths) > 0 {
+			err := e.checkQueueProtectedPaths(ctx, task, repo)
+			var approval *mergeApproval
+			if errors.As(err, &approval) {
+				return e.readyForApproval(ctx, task, nil, approval)
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
-
-	req := queueRequest(repo, task)
 	started := time.Now()
 	result, err := e.MergeQueue.Submit(ctx, req)
 	if err != nil {
@@ -199,12 +263,41 @@ func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.R
 	return e.finalizeQueueLanding(ctx, task, repo)
 }
 
+// queuedRowSettling reports whether this task's durable queue row on the
+// request's lane is already publishing or merged: the queue owns that
+// settlement, and only the idempotent Submit may reconcile or observe it.
+func (e *Engine) queuedRowSettling(ctx context.Context, req mergequeue.Request) (bool, error) {
+	entry, err := e.Store.MergeQueueEntry(ctx, req.Lane, req.TaskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return entry.State == store.MergePublishing || entry.State == store.MergeMerged, nil
+}
+
 // routeQueueOutcome turns typed queue failures into bounded, actionable
 // routes. No route performs a remote merge write, and no route introduces a
 // base-drift-specific manual pause: base movement is the queue's concern.
 func (e *Engine) routeQueueOutcome(ctx context.Context, task *store.Task, repo config.Repo,
 	req mergequeue.Request, cause error) error {
 	switch {
+	case errors.Is(cause, mergequeue.ErrApprovalRequired):
+		// CheckQueuedReviewIssue already routed this exact task to the human
+		// approval flow; the remaining queue outcome is a lane advancement
+		// conflict, not a daemon failure. Adopt the routed row so the Run
+		// loop stops without pausing or re-submitting, and without poisoning
+		// neighboring tasks in the lane.
+		current, err := e.Store.Task(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.ReadyToMerge {
+			return fmt.Errorf("%w: task %s is %s, not routed to ready_to_merge", cause, task.ID, current.State)
+		}
+		*task = current
+		return nil
 	case errors.Is(cause, mergequeue.ErrTargetMissing):
 		branch := summarizeExecutionError(req.Branch)
 		detail := fmt.Sprintf("Git merge queue target branch %q is missing. Restore the original branch before resuming.", branch)
