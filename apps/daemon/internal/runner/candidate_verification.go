@@ -13,6 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
 
@@ -24,8 +25,14 @@ type candidateVerificationItem struct {
 	RecordID   int64               `json:"record_id,omitempty"`
 	TestedHEAD string              `json:"tested_head,omitempty"`
 	Artifact   string              `json:"artifact_index,omitempty"`
-	Status     verification.Status `json:"status"`
-	Cause      string              `json:"cause,omitempty"`
+	// ArtifactStatus resolves the managed entry of this record at
+	// consumption: ok, missing or invalid. Legacy artifact_index values
+	// stay opaque and carry no status. A missing or invalid entry keeps
+	// the record from acting as eligible proof.
+	ArtifactStatus string              `json:"artifact_status,omitempty"`
+	ArtifactCause  string              `json:"artifact_cause,omitempty"`
+	Status         verification.Status `json:"status"`
+	Cause          string              `json:"cause,omitempty"`
 }
 
 type candidateVerification struct {
@@ -81,6 +88,7 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 	}
 	selected := make(map[executionKey]selection)
 	var local []candidateVerificationItem
+	artifactTask, artifactTaskErr := e.Store.Task(ctx, taskID)
 	for i := len(records) - 1; i >= 0; i-- {
 		record := records[i]
 		ev := &record.Evidence
@@ -96,16 +104,37 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		}
 		status := evaluateLocalBinding(ctx, dir, candidate, *ev)
 		applicable := status.Status == verification.ValidLocal
-		if seen && !applicable {
-			continue
-		}
-		if applicable && ev.Result == verification.ResultFail {
-			status = verification.Evaluation{Status: verification.Stale, Cause: "verification local: recorded execution failed"}
-		}
+		workerID, _, _ := strings.Cut(record.RequestID, ":")
 		item := candidateVerificationItem{
 			Identifier: ev.Identifier, Command: ev.Command, Source: ev.Source,
 			Scope: scope, RecordID: record.ID, TestedHEAD: ev.Binding.ObservedCommit,
 			Artifact: ev.ArtifactIndex, Status: status.Status, Cause: status.Cause,
+		}
+		// Resolve only the applicable managed entry: a binding that is
+		// already stale keeps its own cause, while otherwise-eligible proof
+		// with a missing, unreadable or identity-mismatched artifact entry
+		// degrades to MISSING with the concrete entry and binding.
+		if applicable {
+			var resolution managedArtifactResolution
+			if artifactTaskErr != nil {
+				resolution = managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
+					Cause: summarizeArtifactCause("managed artifact log scope is unavailable: " + artifactTaskErr.Error())}
+			} else {
+				resolution = resolveManagedArtifact(ctx, e.LogRoot, artifactTask, ev.ArtifactIndex, workerID)
+			}
+			if resolution.Status != "" {
+				item.ArtifactStatus, item.ArtifactCause = resolution.Status, resolution.Cause
+				if resolution.Status != runlog.ArtifactStatusOK {
+					item.Status, item.Cause = verification.Missing, resolution.Cause
+					applicable = false
+				}
+			}
+		}
+		if seen && !applicable {
+			continue
+		}
+		if applicable && ev.Result == verification.ResultFail {
+			item.Status, item.Cause = verification.Stale, "verification local: recorded execution failed"
 		}
 		if seen {
 			local[previous.index] = item

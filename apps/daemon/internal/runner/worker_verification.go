@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
@@ -27,16 +28,39 @@ type workerVerificationObservation struct {
 	Artifact      string               `json:"artifact_index,omitempty"`
 	Applicability string               `json:"applicability"`
 	Cause         string               `json:"cause,omitempty"`
+	// RunID mirrors the completion event's run_id (ActorTurn.ID); zero
+	// means the historical event predates the field.
+	RunID int64 `json:"run_id,omitempty"`
+	// ArtifactStatus resolves a managed artifact reference at wake time:
+	// ok, missing or invalid. Legacy artifact_index strings stay opaque and
+	// carry no status. A missing or invalid entry is never proof.
+	ArtifactStatus string `json:"artifact_status,omitempty"`
+	ArtifactCause  string `json:"artifact_cause,omitempty"`
 }
 
-// workerVerificationWake provides execution history for completed Workers
-// in this delivery. Read it at dispatch so a pending event still has its
-// evidence after controller adoption.
+// workerVerificationWake provides execution history for completed,
+// failed and stalled Workers in this delivery. Read it at dispatch so a
+// pending event still has its evidence after controller adoption.
 func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
 	workers := make(map[string]bool)
+	runIDs := make(map[string]int64)
 	for _, message := range messages {
-		if message.Kind == "worker_finished" && message.FromActorID != "" {
-			workers[message.FromActorID] = true
+		if message.FromActorID == "" {
+			continue
+		}
+		switch message.Kind {
+		case "worker_finished", "worker_failed", "worker_stalled":
+		default:
+			continue
+		}
+		workers[message.FromActorID] = true
+		// Lenient decode: historical payloads without run_id keep zero and
+		// the advisory stays compatible with older deliveries.
+		var payload struct {
+			RunID int64 `json:"run_id"`
+		}
+		if json.Unmarshal(message.Payload, &payload) == nil && payload.RunID > 0 {
+			runIDs[message.FromActorID] = payload.RunID
 		}
 	}
 	if len(workers) == 0 {
@@ -59,11 +83,16 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		if ev.Source != verification.SourceWorker || !ok || !workers[worker] {
 			continue
 		}
-		observations = append(observations, workerVerificationObservation{
+		observation := workerVerificationObservation{
 			RecordID: record.ID, WorkerID: worker, Identifier: ev.Identifier,
 			Command: ev.Command, Scopes: ev.Scopes, Result: ev.Result,
-			Binding: ev.Binding, Artifact: ev.ArtifactIndex,
-		})
+			Binding: ev.Binding, Artifact: ev.ArtifactIndex, RunID: runIDs[worker],
+		}
+		if resolution := resolveManagedArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
+			observation.ArtifactStatus = resolution.Status
+			observation.ArtifactCause = resolution.Cause
+		}
+		observations = append(observations, observation)
 	}
 	if len(observations) == 0 {
 		return ""
@@ -147,6 +176,14 @@ func (c *TaskController) recordWorkerVerification(call workerCall) (int64, error
 	}
 	if err := verification.ValidateSubmission(evidence, entry.ExpectedHead); err != nil {
 		return 0, err
+	}
+	// A managed artifact reference must name this task, this Worker and
+	// the exact recording turn; anything else is bound elsewhere and must
+	// not be reusable as this record's evidence entry.
+	if ref, managed := runlog.ParseArtifactRef(entry.ArtifactIndex); managed {
+		if ref.TaskID != c.task.ID || ref.WorkerID != actor.ID || rt.turn == nil || ref.TurnID != rt.turn.ID {
+			return 0, errors.New("verification artifact reference does not match this task, Worker and recording turn")
+		}
 	}
 	for _, value := range append([]string{entry.Identifier, entry.Command, entry.ArtifactIndex}, entry.Scopes...) {
 		if github.RedactDiagnostic(value) != value {

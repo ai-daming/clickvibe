@@ -8,13 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -59,6 +62,21 @@ func TestWorkerVerificationIntegrationWithRealWorktrees(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workerDir, "src", "hello.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// GB-scale sparse synthetic artifact inside the worker worktree.
+	const sparseSize = 1 << 30
+	sparseSource := filepath.Join(workerDir, "trace.bin")
+	sparse, err := os.OpenFile(sparseSource, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("trace-head\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("trace-tail\n"), sparseSize-11); err != nil {
+		t.Fatal(err)
+	}
+	sparse.Close()
+
 	gitT(t, workerDir, "add", "-A")
 	gitT(t, workerDir, "commit", "-q", "-m", "worker change")
 	tested := gitT(t, workerDir, "rev-parse", "HEAD")
@@ -413,5 +431,211 @@ func TestAdoptedWorkerVerificationRetainsIssueSnapshot(t *testing.T) {
 	}
 	if strings.Contains(wake, cfg.VerificationIssueDigest) {
 		t.Fatalf("adopted Lead delivery used an undelivered Issue snapshot: %s", wake)
+	}
+}
+
+// TestWorkerArtifactRetentionSurvivesWorktreeRemoval drives the retained
+// artifact path end to end: a Worker retains a GB-scale sparse evidence
+// file from its own worktree, records verification with the managed
+// reference, and the Lead completion wake plus candidate verification keep
+// resolving the entry after the worker worktree is removed.
+func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRoot := filepath.Join(root, "logs")
+
+	// Lead workspace: a real Git repository.
+	lead := filepath.Join(root, "lead")
+	if err := os.MkdirAll(lead, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "add", "-A")
+	gitT(t, lead, "commit", "-q", "-m", "base")
+	base := gitT(t, lead, "rev-parse", "HEAD")
+	gitT(t, lead, "switch", "-c", "clickvibe/1")
+
+	// Worker: a real detached linked worktree, like the daemon-owned factory.
+	workerDir := filepath.Join(root, "worker")
+	gitT(t, lead, "worktree", "add", "--detach", workerDir, "HEAD")
+	if err := os.WriteFile(filepath.Join(workerDir, "check.sh"), []byte("#!/bin/sh\ngrep -qx hello src/hello.txt\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workerDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "src", "hello.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// GB-scale sparse synthetic artifact inside the worker worktree.
+	const sparseSize = 1 << 30
+	sparseSource := filepath.Join(workerDir, "trace.bin")
+	sparse, err := os.OpenFile(sparseSource, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("trace-head\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("trace-tail\n"), sparseSize-11); err != nil {
+		t.Fatal(err)
+	}
+	sparse.Close()
+
+	gitT(t, workerDir, "add", "-A")
+	gitT(t, workerDir, "commit", "-q", "-m", "worker change")
+	tested := gitT(t, workerDir, "rev-parse", "HEAD")
+
+	check := exec.CommandContext(ctx, "sh", "check.sh")
+	check.Dir = workerDir
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("executed check failed: %v: %s", err, out)
+	}
+
+	issueBody := "Fix it.\n\n## Verification\n\n- Manual: unit | sh check.sh\n"
+	digest := issueReviewDigest(issueBody)
+	h := newControllerHarnessWithReview(t, time.Minute, "", 0, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: lead, BaseSHA: base}
+		h.c.config.LeadBefore = base
+		h.c.config.LogRoot = logRoot
+		h.c.config.VerificationIssueDigest = digest
+		h.c.config.CreateWorker = func(context.Context, string) (Workspace, error) {
+			return Workspace{Dir: workerDir, BaseSHA: base}, nil
+		}
+	})
+	leadSession := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, leadSession.initial)
+	worker, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "unit", Prompt: "implement unit", TargetFiles: []string{"check.sh"}})
+	if err != nil || worker.State != store.ActorRunning {
+		t.Fatalf("spawned %+v: %v", worker, err)
+	}
+	workerSession := nextValue(t, h.ctx, h.worker)
+	nextValue(t, h.ctx, workerSession.initial)
+
+	// Retain through the production store path and bind the reference to
+	// the exact producing turn.
+	turn, err := h.db.ActiveActorTurn(h.ctx, h.task.ID, worker.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceFile, err := os.Open(sparseSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := runlog.RetainArtifact(logRoot, h.task, worker.WorkerID, turn.ID, "trace.bin", sourceFile)
+	sourceFile.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.Size != sparseSize {
+		t.Fatalf("retained sparse size: %d", ref.Size)
+	}
+	info, err := os.Stat(filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", worker.WorkerID,
+		strconv.FormatInt(turn.ID, 10), "trace.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks := info.Sys().(*syscall.Stat_t).Blocks; info.Size() != sparseSize || blocks > 1024 {
+		t.Fatalf("sparse retention ballooned: size=%d blocks=%d", info.Size(), blocks)
+	}
+
+	// Production record path binds the reference to task, worker and turn.
+	recordID, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-artifact-1", WorkerVerification{
+		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
+		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: ref.String(),
+	})
+	if err != nil || recordID == 0 {
+		t.Fatalf("RecordVerification: id=%d err=%v", recordID, err)
+	}
+	// A reference bound to another turn is not reusable as this record's
+	// artifact entry.
+	foreign := ref
+	foreign.TurnID = turn.ID + 1
+	foreign.PubID = "0123456789abcdef0123456789abcdef"
+	if _, err := h.c.RecordVerification(h.ctx, worker.WorkerID, "req-artifact-2", WorkerVerification{
+		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
+		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: foreign.String(),
+	}); err == nil || !strings.Contains(err.Error(), "does not match this task, Worker and recording turn") {
+		t.Fatalf("foreign turn reference accepted: %v", err)
+	}
+
+	// The worker worktree disappears (post-close) before the Lead wakes.
+	if err := os.RemoveAll(workerDir); err != nil {
+		t.Fatal(err)
+	}
+	leadSession.finish(t, "The Worker turn is in flight.")
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	workerSession.finish(t, "Worker finished; retained trace as "+ref.String()+".")
+	wake := nextValue(t, h.ctx, leadSession.initial)
+	for _, value := range []string{"worker_finished", fmt.Sprintf(`"record_id":%d`, recordID),
+		ref.String(), `"artifact_status":"ok"`, tested, digest, `"result":"pass"`, "cherry-pick"} {
+		if !strings.Contains(wake, value) {
+			t.Fatalf("wake missing %q: %s", value, wake)
+		}
+	}
+	// The injected advisory stays bounded regardless of the artifact size.
+	if len(wake) > 8192 {
+		t.Fatalf("advisory grew with the 1 GiB artifact: %d bytes", len(wake))
+	}
+	t.Logf("wake advisory length with a 1 GiB retained artifact: %d bytes", len(wake))
+
+	// Candidate: cherry-pick onto Lead after an unrelated commit, then
+	// consume the evidence through the shared candidate-verification
+	// boundary that Engine.review composes into the reviewer prompt.
+	if err := os.WriteFile(filepath.Join(lead, "base.txt"), []byte("lead work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, lead, "commit", "-a", "-q", "-m", "unrelated lead work")
+	gitT(t, lead, "cherry-pick", tested)
+	candidate := gitT(t, lead, "rev-parse", "HEAD")
+	if candidate == tested {
+		t.Fatal("cherry-pick did not produce a distinct candidate SHA")
+	}
+	engine := &Engine{Store: h.db, Worktrees: &Worktrees{}, LogRoot: logRoot}
+	requirements := []review.Requirement{{Kind: review.Manual, Name: "unit", Command: "sh check.sh"}}
+	report := engine.observeCandidateVerification(ctx, h.task.ID, lead,
+		verification.Candidate{Commit: candidate, IssueDigest: digest}, requirements, nil)
+	if len(report.Items) != 1 {
+		t.Fatalf("candidate report: %+v", report)
+	}
+	item := report.Items[0]
+	if item.Status != verification.ValidLocal || item.ArtifactStatus != runlog.ArtifactStatusOK ||
+		item.Artifact != ref.String() || item.TestedHEAD != tested || item.RecordID != recordID {
+		t.Fatalf("candidate artifact proof: %+v", item)
+	}
+
+	// Bounded range equality on the retained artifact after the worker
+	// worktree is gone: only bounded, read-only operations run.
+	task, err := h.db.Task(h.ctx, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, more, err := runlog.ReadArtifactRange(logRoot, task, ref, sparseSize-11, runlog.MaxArtifactReadLength)
+	if err != nil || string(data) != "trace-tail\n" || more {
+		t.Fatalf("post-close tail range: %q more=%t (%v)", data, more, err)
+	}
+	data, _, err = runlog.ReadArtifactRange(logRoot, task, ref, 0, 11)
+	if err != nil || string(data) != "trace-head\n" {
+		t.Fatalf("post-close head range: %q (%v)", data, err)
+	}
+
+	// A missing managed entry shows the record as missing evidence for the
+	// candidate: never as eligible proof, with the concrete entry visible.
+	managed := filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", worker.WorkerID,
+		strconv.FormatInt(turn.ID, 10), "trace.bin")
+	if err := os.Remove(managed); err != nil {
+		t.Fatal(err)
+	}
+	item = engine.observeCandidateVerification(ctx, h.task.ID, lead,
+		verification.Candidate{Commit: candidate, IssueDigest: digest}, requirements, nil).Items[0]
+	if item.Status != verification.Missing || item.ArtifactStatus != runlog.ArtifactStatusMissing ||
+		!strings.Contains(item.Cause, ref.String()) || item.TestedHEAD != tested {
+		t.Fatalf("missing artifact degradation: %+v", item)
 	}
 }

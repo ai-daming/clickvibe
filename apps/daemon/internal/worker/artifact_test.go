@@ -1,0 +1,411 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/google/uuid"
+)
+
+// artifactFixture wires a real task endpoint with a worker actor, an active
+// turn and a registered linked worktree, so retention exercises the
+// production dispatch path (socket authentication, journal gate, store
+// binding and the managed run-log store).
+type artifactFixture struct {
+	manager    *Manager
+	db         *store.Store
+	task       store.Task
+	actor      store.Actor
+	turn       store.ActorTurn
+	worktree   string
+	lead       string
+	socket     string
+	leadToken  string
+	workerCred string
+	logRoot    string
+}
+
+func newArtifactFixture(t *testing.T, ctx context.Context) *artifactFixture {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := newTestManager(t, filepath.Join(root, "state"))
+	db := manager.opts.Store
+	now := time.Now()
+	repo := config.Repo{Repo: "test/artifacts", BaseBranch: "dev"}
+	if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo.Repo, now, []store.Task{{
+		IssueKey: repo.Repo + "#5", Repo: repo.Repo, IssueNumber: 5, State: store.Running, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repo.Repo, State: store.Running})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("task fixture: %d rows, %v", len(tasks), err)
+	}
+	task := tasks[0]
+	lead := filepath.Join(root, "issue-5")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git(root, "init", "-q", "-b", "dev", lead)
+	if err := os.WriteFile(filepath.Join(lead, "base"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(lead, "add", "-A")
+	git(lead, "commit", "-qm", "base")
+	head := git(lead, "rev-parse", "HEAD")
+	worktree := filepath.Join(root, "issue-5-worker")
+	git(lead, "worktree", "add", "-q", "--detach", worktree, head)
+
+	actor := store.Actor{ID: "w-" + uuid.NewString(), TaskID: task.ID, Role: "worker", Label: "art",
+		Backend: "pi", WorktreePath: worktree, BaseSHA: head}
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ws := runner.Workspace{Dir: lead, BaseSHA: head}
+	env, stopEndpoint, err := manager.taskEnvironment(ctx, task, ws, listControl{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stopEndpoint() })
+	tokenFile := filepath.Join(manager.stateDir, "runtime", "tasks", taskHash(task.ID), "record-signing.token")
+	raw, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := taskAuthorization{signingKey: strings.TrimSpace(string(raw))}
+	return &artifactFixture{
+		manager: manager, db: db, task: task, actor: actor, turn: turn,
+		worktree: worktree, lead: lead, socket: env[envSocket],
+		leadToken: env[envToken], workerCred: auth.workerCredential(actor.ID),
+		logRoot: manager.opts.LogRoot,
+	}
+}
+
+func postArtifactSocket(t *testing.T, ctx context.Context, socket, credential string, req Request) Response {
+	t.Helper()
+	resp, err, _ := postSocket(ctx, socket, credential, req)
+	if err != nil {
+		t.Fatalf("artifact socket round trip: %v", err)
+	}
+	return resp
+}
+
+func writeWorktreeFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWorkerArtifactPutGetIPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	content := strings.Repeat("artifact evidence line\n", 4000) // ~88 KiB, spans several bounded reads
+	writeWorktreeFile(t, f.worktree, "run-1.log", content)
+
+	put := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "run-1.log", Name: "run-1.log",
+	})
+	if put.Error != "" || put.Artifact == nil || put.Artifact.Reference == "" {
+		t.Fatalf("put: %+v", put)
+	}
+	ref, ok := runlog.ParseArtifactRef(put.Artifact.Reference)
+	if !ok || ref.Size != put.Artifact.Size || ref.Size != int64(len(content)) ||
+		ref.WorkerID != f.actor.ID || ref.TurnID != f.turn.ID || ref.TaskID != f.task.ID {
+		t.Fatalf("published reference: %+v (%+v)", ref, put.Artifact)
+	}
+	if resolved := runlog.ResolveArtifact(f.logRoot, f.task, ref); resolved.Status != runlog.ArtifactStatusOK {
+		t.Fatalf("managed entry: %+v", resolved)
+	}
+	// Bounded Lead range reads page through the retained evidence.
+	firstRead := min(int64(len(content)), runlog.MaxArtifactReadLength)
+	data, more, err := runlog.ReadArtifactRange(f.logRoot, f.task, ref, 0, runlog.MaxArtifactReadLength)
+	if err != nil || string(data) != content[:firstRead] || more != (firstRead < int64(len(content))) {
+		t.Fatalf("first managed range: %d bytes more=%t (%v)", len(data), more, err)
+	}
+	get := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference,
+		Offset: int64(len(content) - 5), Length: 64,
+	})
+	if get.Error != "" || string(get.ArtifactData) != content[len(content)-5:] || get.LogNotice != "" {
+		t.Fatalf("tail range: %q (%+v)", get.ArtifactData, get)
+	}
+	get = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference, Offset: 0, Length: 16,
+	})
+	if get.Error != "" || string(get.ArtifactData) != content[:16] || get.LogNotice == "" {
+		t.Fatalf("head range with continuation notice: %q (%+v)", get.ArtifactData, get)
+	}
+
+	// A second retention of the same name and content is an idempotent
+	// retry; a different content of another size is refused without
+	// overwriting the completed reference.
+	put2 := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "run-1.log", Name: "run-1.log",
+	})
+	if put2.Error != "" || put2.Artifact.Reference != put.Artifact.Reference {
+		t.Fatalf("idempotent retry: %+v", put2)
+	}
+	writeWorktreeFile(t, f.worktree, "run-1.log", "divergent")
+	conflict := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "run-1.log", Name: "run-1.log",
+	})
+	if conflict.Error == "" || !strings.Contains(conflict.Error, "already retained") {
+		t.Fatalf("conflicting retention: %+v", conflict)
+	}
+
+	// Retention outlives the worker worktree (post-close behavior).
+	if err := os.RemoveAll(f.worktree); err != nil {
+		t.Fatal(err)
+	}
+	get = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference,
+		Offset: runlog.MaxArtifactReadLength, Length: 32,
+	})
+	if get.Error != "" || string(get.ArtifactData) != content[runlog.MaxArtifactReadLength:runlog.MaxArtifactReadLength+32] {
+		t.Fatalf("post-close range read: %q (%+v)", get.ArtifactData, get)
+	}
+}
+
+func TestWorkerArtifactPutRejectsUnsafePathsAndIdentity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	writeWorktreeFile(t, f.worktree, "inside.txt", "ok\n")
+
+	// A Lead token must not retain Worker artifacts, and a Worker token
+	// must not read them.
+	putReq := Request{Op: artifactPutOp, RequestID: uuid.NewString(), Path: "inside.txt", Name: "inside.txt"}
+	if resp := postArtifactSocket(t, ctx, f.socket, f.leadToken, putReq); resp.Error != errUnauthorized.Error() {
+		t.Fatalf("Lead token retained a Worker artifact: %+v", resp)
+	}
+	getReq := Request{Op: artifactGetOp, RequestID: uuid.NewString(), Ref: "cv-artifact:v1:x"}
+	if resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, getReq); resp.Error != errUnauthorized.Error() {
+		t.Fatalf("Worker token read a managed artifact: %+v", resp)
+	}
+
+	for _, tc := range []struct{ name, path, want string }{
+		{"traversal", "../outside.txt", "worktree"},
+		{"absolute escape", filepath.Join(f.lead, "base"), "worktree"},
+		{"runtime root", filepath.Join(filepath.Dir(f.lead), ".cv-worker", filepath.Base(f.lead)), "worktree"},
+		{"worktree root", f.lead, "worktree"},
+		{"missing file", "nope.txt", "unavailable"},
+	} {
+		resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+			Op: artifactPutOp, RequestID: uuid.NewString(), Path: tc.path, Name: "x.txt",
+		})
+		if resp.Error == "" || !strings.Contains(resp.Error, tc.want) {
+			t.Fatalf("%s put: %+v (want %q)", tc.name, resp, tc.want)
+		}
+	}
+
+	// A symlink inside the worktree pointing at a private runtime file is
+	// refused by the confined open, not followed.
+	outside := filepath.Join(filepath.Dir(f.lead), ".cv-worker", filepath.Base(f.lead), "worker.token")
+	if err := os.Symlink(outside, filepath.Join(f.worktree, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "leak.txt", Name: "leak.txt",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "worktree") {
+		t.Fatalf("symlink escape: %+v", resp)
+	}
+	// A FIFO inside the worktree is not a regular file.
+	if err := exec.CommandContext(ctx, "mkfifo", filepath.Join(f.worktree, "pipe")).Run(); err != nil {
+		t.Fatal(err)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "pipe", Name: "pipe",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "regular file") {
+		t.Fatalf("fifo source: %+v", resp)
+	}
+	// Unsafe managed names are refused before any store access.
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "inside.txt", Name: "../evil",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "name") {
+		t.Fatalf("unsafe name: %+v", resp)
+	}
+
+	// After the turn finishes, retention stops: no new turn-scoped evidence.
+	if err := f.db.Change(ctx, func(tx *store.Tx) error {
+		actor, err := tx.Actor(f.task.ID, f.actor.ID)
+		if err != nil {
+			return err
+		}
+		actor.State = store.ActorFailed
+		actor.LastAction = "worker_failed"
+		turn, err := tx.ActiveActorTurn(f.task.ID, f.actor.ID)
+		if err != nil {
+			return err
+		}
+		turn.Status = store.TurnFailed
+		return tx.FinishActorTurn(&turn, actor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "inside.txt", Name: "late.txt",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "no active turn") {
+		t.Fatalf("post-turn retention: %+v", resp)
+	}
+}
+
+func TestWorkerArtifactGetRejectsForeignReferences(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	writeWorktreeFile(t, f.worktree, "evi.txt", "evidence\n")
+	put := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "evi.txt", Name: "evi.txt",
+	})
+	if put.Error != "" {
+		t.Fatalf("put: %+v", put)
+	}
+	ref, _ := runlog.ParseArtifactRef(put.Artifact.Reference)
+
+	cross := ref
+	cross.TaskID = "t-other-task"
+	resp := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: cross.String(), Offset: 0, Length: 8,
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "another task") {
+		t.Fatalf("cross-task reference: %+v", resp)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: "legacy-build-log.txt", Offset: 0, Length: 8,
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "not a managed artifact reference") {
+		t.Fatalf("legacy artifact index read: %+v", resp)
+	}
+	missing := ref
+	missing.TurnID = 999999
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: missing.String(), Offset: 0, Length: 8,
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "missing") {
+		t.Fatalf("missing entry read: %+v", resp)
+	}
+}
+
+func TestWorkerArtifactDispatchGateReplaysUncertainCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	writeWorktreeFile(t, f.worktree, "gated.txt", "gated evidence\n")
+	requestID := uuid.NewString()
+	authCtx := context.WithValue(ctx, workerIdentityKey{}, f.actor.ID)
+	first, err := f.manager.dispatch(authCtx, f.task.ID, requestID, f.leadToken, listControl{}, Request{
+		Op: artifactPutOp, RequestID: requestID, Path: "gated.txt", Name: "gated.txt",
+	})
+	if err != nil || first.Artifact == nil {
+		t.Fatalf("gated put: %+v (%v)", first, err)
+	}
+	// The same request ID with the same payload replays the durable
+	// response (uncertain-completion recovery), a different payload is
+	// rejected without touching the store.
+	replay, err := f.manager.dispatch(authCtx, f.task.ID, requestID, f.leadToken, listControl{}, Request{
+		Op: artifactPutOp, RequestID: requestID, Path: "gated.txt", Name: "gated.txt",
+	})
+	if err != nil || replay.Artifact.Reference != first.Artifact.Reference {
+		t.Fatalf("journal replay: %+v (%v)", replay, err)
+	}
+	if _, err := f.manager.dispatch(authCtx, f.task.ID, requestID, f.leadToken, listControl{}, Request{
+		Op: artifactPutOp, RequestID: requestID, Path: "gated.txt", Name: "other.txt",
+	}); err == nil || !strings.Contains(err.Error(), "different command") {
+		t.Fatalf("payload mismatch: %v", err)
+	}
+}
+
+func TestWorkerArtifactCLIParsing(t *testing.T) {
+	req, err := cliRequest(artifactPutOp, []string{"--path", "logs/x.log", "--name", "x.log"})
+	if err != nil || req.Path != "logs/x.log" || req.Name != "x.log" {
+		t.Fatalf("artifact-put parse: %+v (%v)", req, err)
+	}
+	if _, err := cliRequest(artifactPutOp, []string{"--path", "x.log", "--name", ".hidden"}); err == nil {
+		t.Fatal("hidden artifact name accepted")
+	}
+	if _, err := cliRequest(artifactPutOp, []string{"--path", "x.log"}); err == nil {
+		t.Fatal("artifact-put without --name accepted")
+	}
+	req, err = cliRequest(artifactGetOp, []string{"--ref", "cv-artifact:v1:a", "--offset", "8", "--length", "32"})
+	if err != nil || req.Ref != "cv-artifact:v1:a" || req.Offset != 8 || req.Length != 32 {
+		t.Fatalf("artifact-get parse: %+v (%v)", req, err)
+	}
+	if _, err := cliRequest(artifactGetOp, []string{"--ref", "r", "--length", "0"}); err == nil {
+		t.Fatal("zero length accepted")
+	}
+	if _, err := cliRequest(artifactGetOp, []string{"--ref", "r", "--length", "65537"}); err == nil {
+		t.Fatal("unbounded length accepted")
+	}
+	// The handoff log flag selects an explicit run on the existing turn
+	// reference field.
+	req, err = cliRequest("logs", []string{"w-abc", "--run-id", "77"})
+	if err != nil || req.WorkerID != "w-abc" || req.TurnID != 77 {
+		t.Fatalf("logs --run-id parse: %+v (%v)", req, err)
+	}
+	if _, err := cliRequest("logs", []string{"w-abc", "--run-id", "-1"}); err == nil {
+		t.Fatal("negative run id accepted")
+	}
+	// Strict transport decoding for the new operations.
+	var decoded Request
+	if err := json.Unmarshal([]byte(`{"op":"artifact-put","path":"p","name":"n","extra":1}`), &decoded); err == nil {
+		t.Fatal("artifact-put accepted unknown fields")
+	}
+	if err := json.Unmarshal([]byte(`{"op":"artifact-get","ref":"r","offset":0,"length":8}`), &decoded); err != nil {
+		t.Fatalf("artifact-get decode: %v", err)
+	}
+	if err := json.Unmarshal([]byte(`{"op":"artifact-put","worker_id":"w-override","verification":{"identifier":"x"}}`), &decoded); err == nil {
+		t.Fatal("artifact-put accepted record binding selectors")
+	}
+	// Worker-bound and mutation classifications drive authentication and
+	// deduplication.
+	if !workerBoundOp(artifactPutOp) || workerBoundOp(artifactGetOp) {
+		t.Fatal("artifact operation privilege classification is wrong")
+	}
+	if !isMutation(artifactPutOp) || isMutation(artifactGetOp) {
+		t.Fatal("artifact operation mutation classification is wrong")
+	}
+	// The Lead token is never forwarded as a Worker retention context, and
+	// a Worker credential never unlocks a Lead read.
+	if recordContext("lead-token", Request{Op: artifactPutOp}) != "" {
+		t.Fatal("Lead token forwarded as retention context")
+	}
+	if recordContext("w-abc.signature", Request{Op: artifactGetOp}) != "" {
+		t.Fatal("Worker credential forwarded as artifact-get context")
+	}
+}
