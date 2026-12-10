@@ -24,9 +24,9 @@ package store
 // stored body (there is none to render). Version AuditEventVersion rows may
 // parse Evidence as their documented JSON document.
 //
-// This file must not import the internal/audit package: audit.Privacy
-// imports store, and the boundary stays one-directional (audit produces
-// already-sanitized evidence; store persists and gates it).
+// This file must not import the internal/audit package: the boundary stays
+// one-directional (audit renders already-sanitized evidence; store persists
+// and gates it).
 
 import (
 	"context"
