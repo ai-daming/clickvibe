@@ -73,13 +73,142 @@ func (e *intakeUnsentError) Error() string { return e.message }
 func (e *intakeUnsentError) Unwrap() []error { return []error{ErrIntakeIssueUnsent, e.cause} }
 
 // intakeHTTPStatusError is the typed cause of a received non-2xx response.
-// The receipt body is never echoed; the status is the only dynamic fact.
+// The receipt body is never echoed, retained or formatted: when the captured
+// body is a complete, bounded, recognized GitHub JSON error envelope, reason
+// carries the useful validation or permission text as one bounded,
+// credential-redacted single line; unrecognized bodies keep the status as
+// the only dynamic fact.
 type intakeHTTPStatusError struct {
 	status int
+	reason string
 }
 
 func (e *intakeHTTPStatusError) Error() string {
-	return fmt.Sprintf("create intake issue: GitHub returned HTTP %d", e.status)
+	if e.reason == "" {
+		return fmt.Sprintf("create intake issue: GitHub returned HTTP %d", e.status)
+	}
+	return fmt.Sprintf("create intake issue: GitHub returned HTTP %d (%s)", e.status, e.reason)
+}
+
+const (
+	// intakeReasonLimit bounds the reason extracted from a recognized error
+	// envelope, so the whole cause still survives the Daemon's persisted
+	// failure line and the Bridge's notice clipping.
+	intakeReasonLimit = 160
+	// intakeReasonEntryLimit bounds how many envelope error entries render
+	// into the reason.
+	intakeReasonEntryLimit = 3
+)
+
+// intakeErrorEnvelope is the recognized GitHub REST error envelope shape:
+// only these keys are ever read. Unrecognized keys are ignored entirely and
+// never echoed, retained or formatted; a body that does not decode as this
+// object yields no reason at all.
+type intakeErrorEnvelope struct {
+	Message string          `json:"message"`
+	Errors  json.RawMessage `json:"errors"`
+}
+
+// intakeValidationError is one recognized errors entry: either a plain
+// string or an object whose message/resource/field/code keys hold plain
+// strings. Pointer fields distinguish an absent key from an empty one, so
+// nested or non-string payload can never render.
+type intakeValidationError struct {
+	Message  *string `json:"message"`
+	Resource *string `json:"resource"`
+	Field    *string `json:"field"`
+	Code     *string `json:"code"`
+}
+
+// intakeEnvelopeReason renders the useful validation or permission facts of
+// a recognized GitHub error envelope: the envelope message plus at most
+// intakeReasonEntryLimit recognized error entries, joined with "; ". An
+// errors entry renders as its plain string, its message, or the classic
+// validation triple as "resource field code"; every other shape is skipped.
+// No entry ever renders nested or non-string values.
+func intakeEnvelopeReason(env intakeErrorEnvelope) string {
+	var parts []string
+	if strings.TrimSpace(env.Message) != "" {
+		parts = append(parts, env.Message)
+	}
+	var entries []json.RawMessage
+	_ = json.Unmarshal(env.Errors, &entries) // a non-array errors field is ignored entirely
+	for _, raw := range entries {
+		if len(parts) >= intakeReasonEntryLimit {
+			break
+		}
+		var entry string
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			entry = parseIntakeValidationError(raw)
+		}
+		if strings.TrimSpace(entry) != "" {
+			parts = append(parts, entry)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// parseIntakeValidationError renders one errors entry when it is an object
+// carrying only recognized validation keys with string values: the message
+// when present, else the resource/field/code triple. Anything else renders
+// as empty, never as a partial echo of unknown data.
+func parseIntakeValidationError(raw json.RawMessage) string {
+	var v intakeValidationError
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return ""
+	}
+	if v.Message != nil {
+		return *v.Message
+	}
+	var fields []string
+	for _, s := range []*string{v.Resource, v.Field, v.Code} {
+		if s != nil {
+			fields = append(fields, *s)
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+// intakeReceiptReason extracts the useful validation or permission reason
+// from a COMPLETE GitHub error receipt under the recognized envelope shapes.
+// An oversized capture is incomplete and never parsed; unrecognized bodies
+// — HTML pages, gateway noise, malformed JSON, unknown shapes — yield no
+// reason, so the status alone identifies the failure. The exact request
+// token is screened out first: the shared redaction vocabulary cannot know
+// an opaque token, so an echoed credential could otherwise surface. The
+// result is credential-redacted, folded onto one line and only then clipped
+// under the shared redaction vocabulary; the raw envelope text never
+// outlives this local value.
+func (c *Client) intakeReceiptReason(receipt []byte, token string) string {
+	if len(receipt) > intakeReceiptLimit {
+		return ""
+	}
+	var env intakeErrorEnvelope
+	if err := json.Unmarshal(receipt, &env); err != nil {
+		return ""
+	}
+	reason := intakeEnvelopeReason(env)
+	if reason == "" {
+		return ""
+	}
+	if token != "" {
+		reason = strings.ReplaceAll(reason, token, redacted)
+	}
+	return c.redactedBoundedReason(reason)
+}
+
+// redactedBoundedReason renders an already token-screened reason under the
+// shared redaction vocabulary: proxy credentials first, then the shared CLI
+// credential spans on the intact text, control folding onto one line, and
+// only then the bounded clip — redaction always precedes clipping, so no
+// credential can be cut open by the budget.
+func (c *Client) redactedBoundedReason(reason string) string {
+	line := strings.Join(strings.Fields(mapControlsToSpace(RedactDiagnostic(c.Proxy.RedactURLCredentials(reason)))), " ")
+	runes := []rune(line)
+	if len(runes) > intakeReasonLimit {
+		return string(runes[:intakeReasonLimit]) + "..."
+	}
+	return line
 }
 
 // summarizeIntakeEvidence renders transport or receipt evidence as one
@@ -500,7 +629,10 @@ func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return CreatedIssue{}, &intakeHTTPStatusError{status: resp.StatusCode}
+		return CreatedIssue{}, &intakeHTTPStatusError{
+			status: resp.StatusCode,
+			reason: c.intakeReceiptReason(receipt, token),
+		}
 	}
 	if len(receipt) > intakeReceiptLimit {
 		return CreatedIssue{}, errors.New("create intake issue: outcome uncertain: GitHub receipt exceeded the capture limit")

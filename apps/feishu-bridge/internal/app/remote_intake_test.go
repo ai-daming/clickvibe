@@ -523,6 +523,61 @@ func TestRemoteIntakeCauseLineStaysBoundedSingleLine(t *testing.T) {
 	}
 }
 
+// TestRemoteIntakeWriteUnknownNoticeKeepsValidationReason proves the
+// write_unknown topic notice carries the Daemon's validation reason from a
+// recognized GitHub error envelope through remoteIntakeCauseLine, keeps the
+// original topic binding and offers only the administrator-verification
+// action. The session fixture composes the Daemon's persisted write_unknown
+// failure exactly as the intake package proves it persists it for an
+// adapter message the github package proves it renders for a recognized 422
+// envelope — composed boundary fixtures, not a single end-to-end run.
+func TestRemoteIntakeWriteUnknownNoticeKeepsValidationReason(t *testing.T) {
+	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	ctx := t.Context()
+	s := daemonclient.IntakeSession{
+		ID: "session", Repo: route.Repo, Status: "write_unknown", Revision: 9,
+		Error:  "创建 Issue 结果待核对，请联系管理员（create intake issue: GitHub returned HTTP 422 (Validation Failed; Issue title missing_field)）",
+		Origin: &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"},
+	}
+	if err := a.syncRemoteIntake(ctx, node, route, "root", s); err != nil {
+		t.Fatal(err)
+	}
+	item, err := a.Store.OutboxItem(ctx, remoteIntakeKey(s.ID, "status/"+s.Status+"/"+strconv.FormatInt(s.Revision, 10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"请联系管理员核对，避免重复写入。", // write_unknown offers admin verification only
+		"GitHub returned HTTP 422",
+		"Validation Failed",
+		"Issue title missing_field",
+	} {
+		if !strings.Contains(payload.Text, want) {
+			t.Fatalf("write_unknown notice lost %q: %q", want, payload.Text)
+		}
+	}
+	// The reason survived unclipped: the persisted cause ends at the Daemon's
+	// closing bracket after the adapter's own ASCII paren, so the notice must
+	// end with the same tail.
+	if !strings.HasSuffix(payload.Text, "Issue title missing_field)）") {
+		t.Fatalf("write_unknown notice clipped the envelope reason: %q", payload.Text)
+	}
+	for _, avoid := range []string{"继续处理", "稍后自动重试"} {
+		if strings.Contains(payload.Text, avoid) {
+			t.Fatalf("write_unknown notice offered an action invalid for the state %q: %q", avoid, payload.Text)
+		}
+	}
+	if item.Bot != route.Bot || item.ChatID != route.ChatID || item.RootMessageID != "root" || payload.ReplyTo != "root" {
+		t.Fatalf("write_unknown notice left the original topic binding: %+v payload=%+v", item, payload)
+	}
+}
+
 func TestRemoteIntakeReportsVerifiedReuseConflict(t *testing.T) {
 	const issueKey = "example/project#7"
 	reports := make(chan daemonclient.IntakeInput, 2)

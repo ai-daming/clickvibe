@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -340,6 +341,56 @@ func TestIntakeCreateUniqueMatchBindsAfterLostReceipt(t *testing.T) {
 	}
 	if r.CreateMarker != "" {
 		t.Fatal("bound write kept the journal")
+	}
+}
+
+// TestIntakeCreateValidationReasonSurvivesWriteUnknown proves the Daemon's
+// write_unknown persistence keeps the useful validation reason of a
+// recognized GitHub error envelope readable on the session error — the fact
+// the Feishu notice later forwards. The postErr fixture composes the exact
+// adapter message for a complete, bounded, recognized 422 envelope: the
+// github package proves the adapter renders that envelope into this shape
+// (TestCreateIntakeIssuePreservesErrorEnvelopeReasons), so this is a
+// composed boundary fixture, not a single end-to-end run against GitHub.
+func TestIntakeCreateValidationReasonSurvivesWriteUnknown(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := startDirectCreate(t, s, "chat/root")
+	g := &createGitHub{postErr: func(int) error {
+		return errors.New("create intake issue: GitHub returned HTTP 422 (Validation Failed; Issue title missing_field)")
+	}}
+	a := &createAgent{}
+	runCreateWorker(t, s, g, a)
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusWriteUnknown || r.Writing || g.posts != 1 {
+		t.Fatalf("validation refusal: status=%s writing=%t posts=%d", r.Status, r.Writing, g.posts)
+	}
+	if !strings.Contains(r.Error, "Validation Failed") || !strings.Contains(r.Error, "Issue title missing_field") {
+		t.Fatalf("persisted failure lost the envelope reason: %q", r.Error)
+	}
+	if !strings.Contains(r.Error, "请联系管理员") {
+		t.Fatalf("persisted failure lost the admin guidance: %q", r.Error)
+	}
+	// The whole persisted cause must stay within the Bridge's notice budget,
+	// so the Feishu topic keeps the reason whole instead of clipping it.
+	if utf8.RuneCountInString(r.Error) > 240 {
+		t.Fatalf("persisted failure exceeds the Bridge cause budget: %d runes: %q", utf8.RuneCountInString(r.Error), r.Error)
+	}
+	// A received HTTP error is an unknown outcome: exactly one bounded
+	// reconciliation read may follow, and the original envelope reason must
+	// stay preserved next to the lookup note.
+	marker, dispatchedAt := r.CreateMarker, r.CreateDispatchedAt
+	rewindDue(t, s, session.ID)
+	runCreateWorker(t, s, g, a)
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusWriteUnknown || !r.LookedUp || g.posts != 1 || g.lookups != 1 {
+		t.Fatalf("reconciliation: status=%s lookedUp=%t posts=%d lookups=%d", r.Status, r.LookedUp, g.posts, g.lookups)
+	}
+	if !strings.Contains(r.Error, "Validation Failed") || !strings.Contains(r.Error, "未发现匹配的 Issue") {
+		t.Fatalf("reconciliation lost the original cause or note: %q", r.Error)
+	}
+	if !g.lookupStarts[0].Equal(time.UnixMilli(dispatchedAt)) || g.lookupMarkers[0] != marker {
+		t.Fatalf("reconciliation did not use the recorded journal: %+v", g.lookupStarts)
 	}
 }
 

@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
@@ -351,38 +352,55 @@ func TestCreateIntakeIssueUnsentOnPreSendConnectionFailure(t *testing.T) {
 	}
 }
 
-// intakeLostReceiptServer accepts one TLS connection, reads the whole request
-// (so the client has completed its write) and drops the connection without a
-// response, the exact shape of a lost receipt after a completed send. The
-// accepted channel receives one value per served request.
-func intakeLostReceiptServer(t *testing.T, cert tls.Certificate) (addr string, accepted chan struct{}) {
+// intakeServedRequest records one HTTP request the lost-receipt fixture
+// served. complete is true only when the request validated as a POST whose
+// body was read to the end — the only shape counted as a complete POST.
+type intakeServedRequest struct {
+	method, path string
+	complete     bool
+}
+
+// intakeLostReceiptServer accepts TLS connections until the test ends and
+// turns every fully-read POST away without a response, the exact shape of a
+// lost receipt after a completed send. The listener keeps serving and
+// observing during the caller's bounded no-replay assertion, and every
+// served request is signalled on the returned channel, so the test counts
+// actual transport POSTs rather than adapter dispatches.
+func intakeLostReceiptServer(t *testing.T, cert tls.Certificate) (addr string, served chan intakeServedRequest) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { listener.Close() })
-	accepted = make(chan struct{}, 4)
+	served = make(chan intakeServedRequest, 8)
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			func() {
+				tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+				defer tlsConn.Close() // drops the connection without a response: lost receipt
+				if tlsConn.HandshakeContext(context.Background()) != nil {
+					return
+				}
+				_ = tlsConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				req, err := http.ReadRequest(bufio.NewReader(tlsConn))
+				if err != nil {
+					return
+				}
+				rec := intakeServedRequest{method: req.Method, path: req.URL.Path}
+				if req.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, req.Body) // full body read completes the POST
+					rec.complete = true
+				}
+				served <- rec
+			}()
 		}
-		accepted <- struct{}{}
-		tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
-		if tlsConn.HandshakeContext(context.Background()) != nil {
-			conn.Close()
-			return
-		}
-		req, err := http.ReadRequest(bufio.NewReader(tlsConn))
-		if err != nil {
-			tlsConn.Close()
-			return
-		}
-		_, _ = io.Copy(io.Discard, req.Body) // full request read: the POST is complete
-		tlsConn.Close()                      // lost receipt: no response at all
 	}()
-	return listener.Addr().String(), accepted
+	return listener.Addr().String(), served
 }
 
 func TestCreateIntakeIssueLostReceiptAfterFullSendStaysAmbiguous(t *testing.T) {
@@ -390,7 +408,7 @@ func TestCreateIntakeIssueLostReceiptAfterFullSendStaysAmbiguous(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	intakeTokenGH(t, counter)
 
-	addr, accepted := intakeLostReceiptServer(t, cert)
+	addr, served := intakeLostReceiptServer(t, cert)
 	client := intakeTestClient(t, cert, roots)
 	client.intakeAPIBaseOverride = "https://" + addr
 	repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo"}
@@ -408,16 +426,25 @@ func TestCreateIntakeIssueLostReceiptAfterFullSendStaysAmbiguous(t *testing.T) {
 	if calls := callCount(t, counter); calls != 1 {
 		t.Fatalf("gh calls = %d, want one auth token lookup", calls)
 	}
-	// The channel proves the server completed the request read before the
-	// client classified the failure; a second POST would need a second
-	// accept, which never happens because the transport never replays.
+	// The failure can only classify after the server validated the method,
+	// read the whole body and dropped the connection, so the first complete
+	// POST is already on the channel when CreateIntakeIssue returns; the
+	// bound only guards against a broken fixture.
 	select {
-	case <-accepted:
-	default:
-		t.Fatal("server never completed the request read")
+	case got := <-served:
+		if !got.complete || got.method != http.MethodPost || got.path != "/repos/example/repo/issues" {
+			t.Fatalf("first served request was not a complete POST: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never completed a POST read")
 	}
-	if len(accepted) != 0 {
-		t.Fatal("client attempted a replayed connection after the lost receipt")
+	// The transport is single-shot: a replay would be a second complete POST
+	// observed at the listener while it keeps serving. Bounded negative
+	// assertion, deterministic and scoped to actual HTTP requests.
+	select {
+	case got := <-served:
+		t.Fatalf("client attempted an extra HTTP request after the lost receipt: %+v", got)
+	case <-time.After(250 * time.Millisecond):
 	}
 }
 
@@ -592,6 +619,284 @@ func TestCreateIntakeIssueClassifiesReceipts(t *testing.T) {
 	}
 }
 
+// intakeOpaqueTokenGH serves a token with no recognizable credential shape
+// (no ghp_/github_pat_ prefix, no key nearby), so only the create adapter's
+// exact-request-token screening can mask an echo of it.
+func intakeOpaqueTokenGH(t *testing.T, counter, token string) {
+	t.Helper()
+	countingGH(t, counter, `
+[ "$# $1 $2 $3 $4" = '4 auth token --hostname github.com' ] || exit 31
+printf '%s\n' "`+token+`"
+`)
+	t.Setenv("GH_TOKEN", "ambient-fixture")
+	t.Setenv("GH_CONFIG_DIR", "/ambient/credential")
+}
+
+// TestCreateIntakeIssuePreservesErrorEnvelopeReasons is the #431 F2
+// regression: when a non-2xx receipt is a complete, bounded, recognized
+// GitHub JSON error envelope, the useful validation or permission reason
+// must ride the typed status failure — a bare "HTTP 422" hides why the
+// create was refused. Unrecognized bodies (HTML pages, gateway noise,
+// malformed or oversized captures, unknown envelope shapes) must stay
+// status-only and must never echo receipt material.
+func TestCreateIntakeIssuePreservesErrorEnvelopeReasons(t *testing.T) {
+	cert, roots := intakeLoopbackTLS(t)
+	for _, tc := range []struct {
+		name       string
+		status     string
+		body       string
+		wantReason []string // facts the failure message must keep
+		avoid      []string // material that must never surface
+	}{
+		{
+			name:       "validation envelope keeps field and code",
+			status:     "422",
+			body:       `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"},{"message":"name is too long (maximum is 120 characters)"}],"documentation_url":"https://docs.github.com/rest/issues"}`,
+			wantReason: []string{"HTTP 422", "Validation Failed", "Issue title missing_field", "name is too long (maximum is 120 characters)"},
+			avoid:      []string{"docs.github.com", "documentation_url", `"resource"`, `"code"`},
+		},
+		{
+			name:       "permission envelope keeps the access reason",
+			status:     "403",
+			body:       `{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest"}`,
+			wantReason: []string{"HTTP 403", "Resource not accessible by integration"},
+			avoid:      []string{"docs.github.com"},
+		},
+		{
+			name:       "multiline credential reason folds redacted onto one line",
+			status:     "422",
+			body:       `{"message":"Validation Failed\ntitle: token: supersecretvalue123\n\tfield required"}`,
+			wantReason: []string{"HTTP 422", "Validation Failed", "field required"},
+			avoid:      []string{"supersecretvalue123", "\n", "\t"},
+		},
+		{
+			name:       "string error entries are recognized",
+			status:     "422",
+			body:       `{"message":"Validation Failed","errors":["block is limited to 100 outcomes"]}`,
+			wantReason: []string{"Validation Failed", "block is limited to 100 outcomes"},
+		},
+		{
+			name:       "unrecognized entries are skipped, message kept",
+			status:     "422",
+			body:       `{"message":"Validation Failed","errors":[{"unknown":{"deep":{"deeper":[1,2]}}},[1,2,3],42,null,true]}`,
+			wantReason: []string{"Validation Failed"},
+			avoid:      []string{"deep", "deeper"},
+		},
+		{
+			name:       "empty envelope stays status-only",
+			status:     "422",
+			body:       `{}`,
+			wantReason: nil,
+		},
+		{
+			name:       "html failure page stays status-only",
+			status:     "502",
+			body:       "<html><body>502 Bad Gateway GATEWAY-SECRET-NOISE</body></html>",
+			wantReason: nil,
+			avoid:      []string{"<html>", "GATEWAY-SECRET-NOISE"},
+		},
+		{
+			name:       "malformed json stays status-only",
+			status:     "422",
+			body:       `{"message":"Validation Failed","errors":[{"field":"title"`,
+			wantReason: nil,
+			avoid:      []string{`"field"`},
+		},
+		{
+			name:       "oversized capture stays status-only",
+			status:     "422",
+			body:       `{"message":"` + strings.Repeat("x", (1<<20)+16) + `"}`,
+			wantReason: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			intakeTokenGH(t, counter)
+			var requests atomic.Int32
+			server := intakeTLSServer(t, cert, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(parseIntStatus(t, tc.status))
+				fmt.Fprint(w, tc.body)
+			})
+			client := intakeTestClient(t, cert, roots)
+			client.intakeAPIBaseOverride = server.String()
+			repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo"}
+			_, err := client.CreateIntakeIssue(t.Context(), repo, "Title", "Body")
+			if err == nil {
+				t.Fatal("expected failure")
+			}
+			var status *intakeHTTPStatusError
+			if !errors.As(err, &status) {
+				t.Fatalf("err = %v, want a typed HTTP status error", err)
+			}
+			for _, want := range tc.wantReason {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("failure message lost the useful reason %q: %v", want, err)
+				}
+			}
+			for _, avoid := range tc.avoid {
+				if strings.Contains(err.Error(), avoid) {
+					t.Fatalf("failure message surfaced forbidden material %q: %v", avoid, err)
+				}
+			}
+			assertBoundedRedactedLine(t, err.Error())
+			if errors.Is(err, ErrIntakeIssueUnsent) {
+				t.Fatal("a received HTTP error must never carry the unsent sentinel")
+			}
+			if requests.Load() != 1 || callCount(t, counter) != 1 {
+				t.Fatalf("requests=%d ghCalls=%d, want exactly one of each", requests.Load(), callCount(t, counter))
+			}
+		})
+	}
+}
+
+// The create's own auth token must never surface, even when the error
+// envelope echoes request material back. The shared redaction vocabulary
+// masks credential-shaped values on its own; an opaque token with no
+// recognizable shape can only be masked by screening the exact token the
+// request carried.
+func TestCreateIntakeIssueErrorEnvelopeNeverSurfacesRequestToken(t *testing.T) {
+	cert, roots := intakeLoopbackTLS(t)
+	counter := filepath.Join(t.TempDir(), "calls")
+	const opaqueToken = "7f3a9c1e5b2d8f604a1c9e7b3d5f0826a4c1e9b7d204"
+	const shapedToken = "ghp_SHAPEDECHOTOKEN1111111111111111111"
+	intakeOpaqueTokenGH(t, counter, opaqueToken)
+
+	var requests atomic.Int32
+	server := intakeTLSServer(t, cert, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if got := r.Header.Get("Authorization"); got != "Bearer "+opaqueToken {
+			t.Errorf("Authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, `{"message":"request refused: credential echo=%s and %s in body"}`, opaqueToken, shapedToken)
+	})
+	client := intakeTestClient(t, cert, roots)
+	client.intakeAPIBaseOverride = server.String()
+	repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo"}
+	_, err := client.CreateIntakeIssue(t.Context(), repo, "Title", "Body")
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	var status *intakeHTTPStatusError
+	if !errors.As(err, &status) || status.status != http.StatusForbidden {
+		t.Fatalf("err = %v, want a typed HTTP 403 status error", err)
+	}
+	if !strings.Contains(err.Error(), "request refused") {
+		t.Fatalf("useful envelope reason was lost: %v", err)
+	}
+	if strings.Contains(err.Error(), opaqueToken) {
+		t.Fatalf("the actual request token surfaced in the diagnostic: %v", err)
+	}
+	if strings.Contains(err.Error(), shapedToken) {
+		t.Fatalf("a credential-shaped echo surfaced in the diagnostic: %v", err)
+	}
+	assertBoundedRedactedLine(t, err.Error())
+	if requests.Load() != 1 || callCount(t, counter) != 1 {
+		t.Fatalf("requests=%d ghCalls=%d, want exactly one of each", requests.Load(), callCount(t, counter))
+	}
+}
+
+// TestIntakeReceiptReasonExtraction pins the extraction vocabulary itself:
+// recognized shapes render useful facts, everything else renders nothing,
+// and the result is always request-token-screened, credential-redacted,
+// single-line and bounded — with redaction applied before the clip, so no
+// budget cut can split a credential open.
+func TestIntakeReceiptReasonExtraction(t *testing.T) {
+	client := New(nil)
+	const opaque = "OPAQUE-REQUEST-TOKEN-9f8e7d6c5b4a"
+	for _, tc := range []struct {
+		name, body, token, want, avoid string
+		wantMaxRunes                   int
+	}{
+		{
+			name: "validation triple renders resource field code",
+			body: `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"}]}`,
+			want: "Validation Failed; Issue title missing_field",
+		},
+		{
+			name:  "entry message wins over the triple",
+			body:  `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"custom","message":"title may not be empty"}]}`,
+			want:  "Validation Failed; title may not be empty",
+			avoid: "custom",
+		},
+		{
+			name:  "facts past the limit are dropped",
+			body:  `{"message":"Validation Failed","errors":["one","two","three","four"]}`,
+			want:  "Validation Failed; one; two",
+			avoid: "three; four",
+		},
+		{
+			name:  "opaque request token is screened exactly",
+			body:  `{"message":"request refused: credential echo=` + opaque + ` stayed"}`,
+			token: opaque,
+			want:  "request refused: credential echo=[REDACTED] stayed",
+			avoid: opaque,
+		},
+		{
+			name:  "multiline credential material folds redacted",
+			body:  `{"message":"Validation Failed\nfield title: token: supersecretvalue123\nrequired"}`,
+			want:  "Validation Failed field title: token: [REDACTED] required",
+			avoid: "supersecretvalue123",
+		},
+		{
+			name:         "long reason clips after redaction",
+			body:         `{"message":"` + strings.Repeat("需要", 120) + `"}`,
+			want:         "",
+			wantMaxRunes: intakeReasonLimit + len("..."),
+		},
+		{
+			name:         "credential near the clip boundary is redacted before clipping",
+			body:         `{"message":"` + strings.Repeat("a", 145) + ` token: supersecretvalue123"}`,
+			want:         "",
+			avoid:        "supersec",
+			wantMaxRunes: intakeReasonLimit + len("..."),
+		},
+		{
+			name:  "html page is unrecognized",
+			body:  `<html>502 Bad Gateway</html>`,
+			want:  "",
+			avoid: "html",
+		},
+		{
+			name: "malformed json is unrecognized",
+			body: `{"message":"Validation Failed"`,
+			want: "",
+		},
+		{
+			name: "empty object is unrecognized",
+			body: `{}`,
+			want: "",
+		},
+		{
+			name: "non-object body is unrecognized",
+			body: `"Validation Failed"`,
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := client.intakeReceiptReason([]byte(tc.body), tc.token)
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("reason = %q, want %q", got, tc.want)
+			}
+			if tc.avoid != "" && strings.Contains(got, tc.avoid) {
+				t.Fatalf("reason surfaced forbidden material %q: %q", tc.avoid, got)
+			}
+			if tc.wantMaxRunes > 0 {
+				runes := utf8.RuneCountInString(got)
+				if runes > tc.wantMaxRunes || !strings.HasSuffix(got, "...") {
+					t.Fatalf("reason = %d runes %q, want clipping to %d with ellipsis", runes, got, tc.wantMaxRunes)
+				}
+			}
+			if strings.ContainsAny(got, "\r\n\t") {
+				t.Fatalf("reason kept raw line structure: %q", got)
+			}
+		})
+	}
+}
+
 func parseIntStatus(t *testing.T, raw string) int {
 	t.Helper()
 	switch raw {
@@ -601,6 +906,8 @@ func parseIntStatus(t *testing.T, raw string) int {
 		return http.StatusUnprocessableEntity
 	case "502":
 		return http.StatusBadGateway
+	case "403":
+		return http.StatusForbidden
 	}
 	t.Fatalf("unexpected status fixture %q", raw)
 	return 0
