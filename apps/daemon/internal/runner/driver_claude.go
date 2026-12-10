@@ -32,6 +32,9 @@ func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
 	if cfg.ReadOnly {
 		args = append(args, "--permission-mode", "plan", "--tools", "Read,Grep,Glob")
 	}
+	if cfg.claudeSettings != "" {
+		args = append(args, "--settings", cfg.claudeSettings)
+	}
 	if model := sessionModel(cfg); model != "" {
 		args = append(args, "--model", model)
 	}

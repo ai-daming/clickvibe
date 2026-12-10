@@ -55,7 +55,7 @@ exit 1
 	}
 	a := NewPiAgent(PiOptions{})
 	a.bin = path
-	_, err := a.runPi(t.Context(), dir, nil, "fixture", nil, nil, nil)
+	_, err := a.runPi(t.Context(), dir, nil, "fixture", nil, nil, nil, nil)
 	if !errors.Is(err, errPiRateLimit) || !Retryable(err) || strings.Contains(err.Error(), "example-private") {
 		t.Fatalf("unclassified or unsafe model error: %v", err)
 	}

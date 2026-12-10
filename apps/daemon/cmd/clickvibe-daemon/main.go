@@ -221,7 +221,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	piTurns := runner.NewPiTurns(cfg.MaxConcurrentPiTurns)
 	agent := &runner.CLI{
 		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
-		PiTurns: piTurns, PiInferenceRetry: true,
+		PiTurns: piTurns, PiInferenceRetry: true, ModelConnections: cfg.ModelConnections,
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
@@ -301,6 +301,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		intakeService.Run(ctx, intake.WorkerOptions{
 			Agent: newIntakeAgent(cfg), GitHub: client, Scan: runtime.RequestScan,
 			AttachmentDir: intakeAttachmentDir(cfg), DrainMode: runtime.DrainMode,
+			AgentBackend: cfg.IntakeAgent.Backend, AgentProvider: cfg.IntakeAgent.Provider, AgentModel: cfg.IntakeAgent.Model,
 		})
 	}()
 	go func() {

@@ -139,6 +139,9 @@ func TestParseRejectsInvalidFindingTypes(t *testing.T) {
 
 func TestDoesNotAcceptContradictoryOrMultipleVerdicts(t *testing.T) {
 	const pass = `{"decision":"APPROVE","baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`
+	const fencedPass = "```json\n" + pass + "\n```"
+	const wait = `{"decision":"WAIT","baseline":"head","summary":"Review is blocked"}`
+	const fencedWait = "```json\n" + wait + "\n```"
 	for _, raw := range []string{
 		`{"decision":"APPROVE","baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"CRITICAL","summary":"Test failed"}]}`,
 		`{"decision":"APPROVE","baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"WARNING","blocking":true}]}`,
@@ -149,15 +152,23 @@ func TestDoesNotAcceptContradictoryOrMultipleVerdicts(t *testing.T) {
 		`{"decision":"APPROVE","passed":false,"baseline":"head","summary":"Conflicting verdict","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`,
 		pass + " " + pass,
 		"```json\n" + pass,
+		"已完成独立复核。\n\n" + fencedWait + "\n\n" + fencedPass,
+		wait + "\n\n" + fencedPass,
+		"已完成独立复核。\n\n```json\n" + pass,
+		"已完成独立复核。\n\n```json\n" + pass + " " + wait + "\n```",
+		"已完成独立复核。\n\n```json\n{" + "\n```",
+		"已完成独立复核。\n\n" + fencedPass + "\n\n请再核对。",
+		"已完成独立复核。\n\n```json\n" + `{"decision":"APPROVE","baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"WARNING","blocking":true}]}` + "\n```",
 		`{"decision":"CHANGES_REQUIRED","summary":`,
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("accepted invalid review verdict %s", raw)
 		}
 	}
-	raw := "```json\n" + pass + "\n```"
-	if got, err := Parse(raw); err != nil || got.Decision != Approve {
-		t.Fatalf("parse fenced verdict: %+v %v", got, err)
+	for _, raw := range []string{pass, fencedPass, "已完成独立复核。以下是结构化结论。\n\n" + fencedPass} {
+		if got, err := Parse(raw); err != nil || got.Decision != Approve || got.Baseline != "head" {
+			t.Fatalf("parse verdict: %+v %v", got, err)
+		}
 	}
 }
 

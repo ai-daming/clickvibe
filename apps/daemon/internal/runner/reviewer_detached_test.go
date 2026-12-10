@@ -260,6 +260,9 @@ func TestDetachedReviewerHotDetachPreservesScratchAndRun(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42", sessionID: "sess-1"}
 	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	if _, err := piArgs(session.cfg); err != nil {
+		t.Fatalf("create Pi Reviewer session from the production launch configuration: %v", err)
+	}
 	if session.detaches != 1 || session.closes != 0 {
 		t.Fatalf("detaches=%d closes=%d, want detach only", session.detaches, session.closes)
 	}
@@ -935,6 +938,17 @@ func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
 	}
 	if fresh.BaseDriftRounds != 1 {
 		t.Fatalf("base drift rounds = %d, want 1", fresh.BaseDriftRounds)
+	}
+}
+
+func TestStoredFencedReviewerVerdictRejectsWrongCandidate(t *testing.T) {
+	binding := reviewContinuation{
+		CandidateHEAD: reviewCandidateHEAD,
+		Result: &reviewerTurnResult{Text: "已完成独立复核。\n\n```json\n" +
+			`{"decision":"APPROVE","baseline":"` + reviewMovedBase + `","summary":"Verified","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}` + "\n```"},
+	}
+	if verdict, err := parseStoredReviewerResult(binding); verdict != nil || err == nil || !strings.Contains(err.Error(), "does not match the frozen candidate HEAD") {
+		t.Fatalf("wrong candidate: verdict = %+v, error = %v", verdict, err)
 	}
 }
 

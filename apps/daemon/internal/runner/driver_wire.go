@@ -160,7 +160,7 @@ func (e *driverProtocolError) Unwrap() error { return e.cause }
 
 func (d *stdioDriver) protocolError(method, detail string) error {
 	state := parseState{backend: d.config.Role.Backend}
-	return &driverProtocolError{method: method, cause: state.executionError(detail)}
+	return &driverProtocolError{method: method, cause: state.executionError(d.redactSecrets(detail))}
 }
 
 func idleProtocolError(err error) error {
