@@ -232,6 +232,7 @@ Local Pi sub-execution protocol:
 	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
 	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
+	prompt += "\nBefore finishing, retain evidence that must outlive this worktree (large logs, reports, traces) with cv-worker artifact-put --path PATH --name NAME and cite the printed managed reference in your finish or failure text, or pass it as record --artifact-index. Retention binds to your exact active turn, so a file retained after finishing is not bound to this run; the Lead reads retained evidence by reference, never from your worktree path."
 	return prompt
 }
 
@@ -263,16 +264,21 @@ satisfy required CI gates, and every independent verification the Issue mandates
 stays required exactly as written. Pending checks alone do not justify duplicating
 their hosted jobs locally.`
 
-func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head string) string {
 	if !pr.ChecksGreen && pr.ChecksPending {
 		// #380: only a genuinely pending hosted-CI snapshot replaces the
 		// legacy green premise; the queue premise stays queue-specific.
-		return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, pendingReviewerChecks)
+		return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, pendingReviewerChecks)
 	}
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, legacyReviewerChecks)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, legacyReviewerChecks)
 }
 
-func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff, checksPremise string) string {
+// reviewerPromptWithChecks renders the reviewer prompt from the review gate's
+// authoritative frozen base and candidate head. No patch text is attached
+// (#425): the prompt names the exact Git range so the reviewer reads the
+// committed change on demand from its detached worktree, keeping the first
+// turn inside the provider input limit for any diff size.
+func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -296,6 +302,8 @@ and results and cite reused records by ID. Required CI and Manual evidence gates
 apply. Pending, failed, missing, or stale CI proves no coverage.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
+No patch text is attached: read the exact committed change on demand with the
+read-only Git commands at the end of this prompt.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
 explicitly check for swallowed error details, unnecessary cross-phase remote reads, unsafe
 retries on write operations, misleading recovery instructions, and missing failure-path tests.
@@ -348,10 +356,30 @@ statusCheckRollup: %s
 Daemon run records before this review: %s
 Prior review evidence (empty for first review): %s
 
-Exact committed diff:
-%s`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
-		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
-		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
+Read the exact committed change on demand with read-only Git commands only,
+always naming both explicit revisions and ending pathspecs with "--"; never
+use branch names or HEAD-relative ranges, and never fetch or discover remotes.
+Full changed-path inventory (renames list both the old and new path, deletions
+show D):
+git diff --name-status -M %s %s --
+Bounded file or module traversal while judging specific paths:
+git diff -M --stat %s %s -- <path>
+git diff -M %s %s -- <path>
+Exact candidate content: git show %s:<path>
+Range semantics: the review gate proved %s is an ancestor of %s, so the
+two-dot form above names exactly the same change as the old merge-base
+(triple-dot) range. With arbitrary endpoints triple-dot follows a different
+merge-base silently, so keep both revisions explicit.
+On re-review, first reproduce every prior finding at %s and diff the files
+of the prior delta before expanding scope.
+If a Git command fails or the evidence is missing or unreadable, report the
+exact command with a bounded, single-line, redacted cause as MISSING evidence
+plus the effective next step. Never fabricate results, never treat missing
+evidence as verified, and never bypass an approval or merge gate because of it.
+`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
+		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
+		base, head, base, head, base, head, head, base, head, head)
 }
 
 func requirements(issue issue.Issue, steering []string, reply string) string {

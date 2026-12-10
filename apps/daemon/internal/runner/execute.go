@@ -43,7 +43,6 @@ type WorktreeManager interface {
 	PrepareReview(context.Context, Workspace, string) (Workspace, error)
 	CleanupReview(context.Context, Workspace, Workspace) error
 	Head(context.Context, Workspace) (string, error)
-	Diff(context.Context, Workspace) (string, error)
 	Commit(context.Context, Workspace) (string, error)
 	LeadChangedFiles(context.Context, Workspace, string, string) ([]string, error)
 	PushSHA(context.Context, config.Repo, Workspace, string) error

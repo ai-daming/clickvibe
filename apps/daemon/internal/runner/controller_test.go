@@ -1135,8 +1135,19 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 				{"actor_turns.summary", turn.Summary},
 				{"actor.LastSummary", actor.LastSummary},
 				{"run.finished summary", eventSummary},
-				{"worker_failed mailbox summary", payload.Summary},
 			}, fixture)
+			// Issue #425: the mailbox payload names the failing phase and stays
+			// bounded while the persisted surfaces above keep the shared
+			// diagnostic. Marker, redaction and bound checks still apply to it.
+			expected := workerHandoffSummary("worker_failed", fixture.failInWorkerChanges, SessionEvent{Err: errors.New(fixture.errText)})
+			if payload.Summary != expected {
+				t.Fatalf("worker_failed mailbox summary %q disagrees with the phase-specific rendering %q",
+					scrubSummary(payload.Summary, fixture), scrubSummary(expected, fixture))
+			}
+			assertFailureSummary(t, "worker_failed mailbox summary", payload.Summary, fixture)
+			if payload.RunID != turn.ID || payload.RunID <= 0 {
+				t.Fatalf("worker_failed payload run_id = %d, want the exact failed run %d", payload.RunID, turn.ID)
+			}
 
 			h.apply(t, "cancel", "")
 			if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {
@@ -1195,7 +1206,9 @@ func TestTaskControllerLeadFailureSummariesSurfaceRedactedCause(t *testing.T) {
 
 // TestTaskControllerWorkerSuccessSummaryKeepsStreamedText pins the unchanged
 // success path: an ordinary turn keeps the streamed text as its summary across
-// the persisted turn, the run.finished event and the worker_finished payload.
+// the persisted turn, the run.finished event and the actor, while the
+// worker_finished mailbox payload hands the Lead a bounded result with the
+// exact run reference (issue #425).
 func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
@@ -1253,11 +1266,25 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 		{"actor_turns.summary", turn.Summary},
 		{"actor.LastSummary", actor.LastSummary},
 		{"run.finished summary", eventSummary},
-		{"worker_finished mailbox summary", payload.Summary},
 	} {
 		if surface.summary != text {
 			t.Fatalf("%s: %q, want the streamed text unchanged", surface.name, clampSummary(surface.summary))
 		}
+	}
+	// Issue #425: the mailbox payload hands the Lead a bounded, single-line
+	// result plus the exact run reference; the full streamed text stays on
+	// the persisted surfaces above and in the managed run log.
+	if payload.Summary != strings.Join(strings.Fields(text), " ") {
+		t.Fatalf("worker_finished mailbox summary: %q, want the folded bounded result", clampSummary(payload.Summary))
+	}
+	if runes := utf8.RuneCountInString(payload.Summary); runes > diagnosticSummaryLimit {
+		t.Fatalf("worker_finished mailbox summary exceeded the %d-rune bound with %d runes", diagnosticSummaryLimit, runes)
+	}
+	if payload.RunID != turn.ID || payload.RunID <= 0 {
+		t.Fatalf("worker_finished payload run_id = %d, want the exact finished run %d", payload.RunID, turn.ID)
+	}
+	if payload.LogPath != turn.LogPath {
+		t.Fatalf("worker_finished payload log_path = %q, want the managed run log %q", payload.LogPath, turn.LogPath)
 	}
 
 	h.apply(t, "cancel", "")

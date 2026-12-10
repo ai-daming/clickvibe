@@ -632,7 +632,7 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		if req.TurnID <= 0 || req.Prompt == "" {
 			return Response{}, errors.New("invalid reply recap")
 		}
-	case "list", "status", "logs":
+	case "list", "status", "logs", artifactGetOp, artifactsOp:
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)
 	}
@@ -894,6 +894,16 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 	case "list":
 		results, err := controller.List(ctx)
 		return Response{Results: results}, err
+	case artifactPutOp:
+		// The managed artifact store is its own reconciliation boundary:
+		// publication is create-if-absent and the gate above replays the
+		// durable response, so an uncertain completion can never overwrite
+		// a completed reference.
+		return m.artifactPut(ctx, taskID, req)
+	case artifactGetOp:
+		return m.artifactGet(ctx, taskID, req)
+	case artifactsOp:
+		return m.artifacts(ctx, taskID, req)
 	case "status":
 		result, err = controller.Status(ctx, req.WorkerID)
 	case "logs":

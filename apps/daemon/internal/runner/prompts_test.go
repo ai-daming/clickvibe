@@ -59,7 +59,7 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 	issue := discovery.Issue{Repo: "test/prompts", Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
 	// The prompt is hard-wrapped; match guidance on normalized whitespace.
-	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "diff")), " ")
+	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "base-sha", "head-sha")), " ")
 	for _, want := range []string{
 		// The frozen candidate binding and its rendered passing job stay attached.
 		"Frozen base SHA: base-sha",
@@ -81,12 +81,58 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 }
 
+// Issue #425: the reviewer prompt carries the review gate's authoritative
+// frozen base and candidate head and no patch text: the reviewer reads the
+// committed change on demand through the fixed explicit Git range.
+func TestReviewerPromptUsesGateRangeInsteadOfAttachedDiff(t *testing.T) {
+	const patchLine = "@@ -1,2 +1,900 @@ unique removed hunk content"
+	pr := merge.PullRequest{Number: 42, HeadSHA: "snapshot-head", BaseSHA: "snapshot-base",
+		ChecksGreen: true, Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}}
+	prompt := reviewerPrompt("skill", discovery.Issue{Number: 7}, pr, nil, store.Task{}, "frozen-base", "frozen-head")
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt = strings.Join(strings.Fields(prompt), " ")
+	for _, want := range []string{
+		// The gate's frozen endpoints are authoritative over the PR snapshot SHAs.
+		"Frozen base SHA: frozen-base",
+		"Frozen head SHA: frozen-head",
+		// Full inventory plus bounded traversal, explicit revisions and "--".
+		"git diff --name-status -M frozen-base frozen-head --",
+		"git diff -M --stat frozen-base frozen-head -- <path>",
+		"git diff -M frozen-base frozen-head -- <path>",
+		"git show frozen-head:<path>",
+		// Renames and deletions stay covered by the inventory command.
+		"renames list both the old and new path, deletions",
+		// Two-dot versus the old triple-dot semantics is explained.
+		"the two-dot form above names exactly the same change as the",
+		"old merge-base (triple-dot) range",
+		// Re-review starts from the prior findings.
+		"On re-review, first reproduce every prior finding at frozen-head",
+		// Missing or unreadable Git evidence stays bounded and redacted.
+		"bounded, single-line, redacted cause as MISSING evidence",
+		"never bypass an approval or merge gate",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("reviewer prompt is missing Git range guidance %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"Exact committed diff:", // the eager full-patch attachment (#425)
+		"snapshot-base",         // PR snapshot SHAs never replace the frozen gate values
+		"snapshot-head",
+		patchLine, // no raw patch text may ride along
+	} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("reviewer prompt kept stale diff attachment %q", stale)
+		}
+	}
+}
+
 func TestReviewerPromptExampleParsesAuditEvidence(t *testing.T) {
 	skill, err := review.LoadSkill("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "")
+	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "base-sha", "head-sha")
 	_, example, found := strings.Cut(prompt, "Return one JSON object, with no Markdown fences:\n")
 	if !found {
 		t.Fatal("reviewer prompt omitted the JSON verdict example")
