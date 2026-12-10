@@ -941,6 +941,17 @@ func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
 	}
 }
 
+func TestStoredFencedReviewerVerdictRejectsWrongCandidate(t *testing.T) {
+	binding := reviewContinuation{
+		CandidateHEAD: reviewCandidateHEAD,
+		Result: &reviewerTurnResult{Text: "已完成独立复核。\n\n```json\n" +
+			`{"decision":"APPROVE","baseline":"` + reviewMovedBase + `","summary":"Verified","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}` + "\n```"},
+	}
+	if verdict, err := parseStoredReviewerResult(binding); verdict != nil || err == nil || !strings.Contains(err.Error(), "does not match the frozen candidate HEAD") {
+		t.Fatalf("wrong candidate: verdict = %+v, error = %v", verdict, err)
+	}
+}
+
 func TestResumeReviewerFailsClosed(t *testing.T) {
 	t.Run("missing-binding", func(t *testing.T) {
 		engine, task, repo, _, wsDir := newReviewerFixture(t)
