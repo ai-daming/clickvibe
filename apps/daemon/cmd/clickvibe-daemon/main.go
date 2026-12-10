@@ -237,9 +237,13 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		stopPublisher()
 		<-publisherDone
 	}()
+	// Final admissions, feedback settlement and queue publish admission read
+	// the committed hot settings under the service guard, so a reload can
+	// never slip between their authorization reads and their journals.
 	engine := &runner.Engine{
 		Store: db, Publisher: publisher, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
+		LockHotSettings: repos.LockHotSettings,
 		TaskEnvironment: manager.TaskEnvironment,
 		Detached:        runner.NewDetachedSessions(*agent, shimRoot, binary),
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
@@ -250,10 +254,18 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	gitQueue.LogRoot = cfg.LogRoot
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
 	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
+	// Live hot settings: checks admit under the shared node cap and the
+	// lane's own cap from the committed baseline, and the check command,
+	// batch size and parallel checks follow the current snapshot. The
+	// publish admission serializes its final command comparison, review
+	// hook and write claim under the same service guard. The standalone
+	// git-deliver entry point keeps its static request-driven queue.
+	gitQueue.CurrentSettings = repos.MergeQueueSettings
+	gitQueue.LockHotSettings = repos.LockHotSettings
 	engine.MergeQueue = gitQueue
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, Publisher: publisher,
-		BeforeResolve: recovery.CheckTask,
+		BeforeResolve: recovery.CheckTask, LockHotSettings: repos.LockHotSettings,
 	}
 	runtime := service.NewRuntime(repos)
 	intakeService := intake.New(db, repos.Resolve)
@@ -305,7 +317,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}()
 	go func() {
 		defer close(reloadDone)
-		reloadOnSignal(ctx, hup, configPath, repos, piTurns.SetLimit, runtime.RequestWake)
+		reloadOnSignal(ctx, hup, configPath, repos, piTurns.SetLimit, gitQueue.NotifySettingsChanged, runtime.RequestWake)
 	}()
 	done := runtime.StartOwned(ctx, runCtx, adopted)
 	var serveErr error
@@ -363,11 +375,14 @@ func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
 }
 
 // reloadOnSignal validates the entire hot configuration outside the reload
-// guard, then persists node capacity and publishes the repo baseline in one
-// guarded ApplyHotSettings, moves the shared Pi turn cap, and only then
-// wakes the scheduler. Invalid settings and persistence failures leave the
-// node capacity, repo caps and Pi turn cap untouched.
-func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, setPiLimit func(int), wake func()) {
+// guard, then persists node capacity and publishes the resolved snapshot
+// (repo caps, protection lists, queue tuning and the node queue budget) in
+// one guarded ApplyHotSettings. Only after that publication does it move the
+// shared Pi turn cap, wake the queue's check waiters under the committed
+// settings, and wake the scheduler. Invalid settings and persistence
+// failures leave the prior snapshot untouched, including the node capacity,
+// repo caps, Pi turn cap and every queue/protection side effect.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, setPiLimit func(int), notifyQueue func(), wake func()) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -376,7 +391,7 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 			if !ok {
 				return
 			}
-			settings, err := config.ReloadSettings(path)
+			settings, err := config.ReloadSnapshot(path, repos.Baseline())
 			if err != nil {
 				log.Printf("config reload skipped, keeping active config: %v", err)
 				continue
@@ -390,6 +405,11 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 			}
 			setPiLimit(settings.MaxConcurrentPiTurns)
 			log.Printf("config reload applied: max_concurrent_tasks=%d max_concurrent_pi_turns=%d", settings.Capacity, settings.MaxConcurrentPiTurns)
+			// The queue gate re-reads the caps only when woken, so pending
+			// and speculative checks must see this committed publication.
+			if notifyQueue != nil {
+				notifyQueue()
+			}
 			if wake != nil {
 				wake()
 			}

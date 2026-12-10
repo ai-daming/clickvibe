@@ -14,9 +14,10 @@ import (
 )
 
 // TestReloadOnSignalValidatesBeforePersisting drives one synchronous reload
-// per closed channel, so a plain local slice records the ordered Pi cap and
-// wake effects: the cap may only move after a successful apply and before
-// the scheduler wake.
+// per closed channel, so a plain local slice records the ordered Pi cap,
+// queue notify and wake effects: the cap may only move after a successful
+// apply, the queue waiters may only wake on the committed publication, and
+// the scheduler wake comes last.
 func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -28,11 +29,14 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	defer db.Close()
 
 	repos := service.NewRepos(config.Config{Repos: []config.Repo{
-		{Repo: "Acme/Managed", MaxActiveTasks: 2},
+		{Repo: "Acme/Managed", BaseBranch: "main", MergePolicy: "manual",
+			MaxWorkersPerTask: 2, MaxReviewRounds: 2, WorkerTurnTimeoutMinutes: 120, MaxActiveTasks: 2,
+			Roles: config.Roles{Lead: config.Role{Backend: "pi"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "pi"}}},
 	}}, db)
 	reader := repos
 	var effects []string
 	setPiLimit := func(limit int) { effects = append(effects, fmt.Sprintf("pi=%d", limit)) }
+	notifyQueue := func() { effects = append(effects, "notify") }
 	wake := func() { effects = append(effects, "wake") }
 	run := func(body string, want ...string) {
 		t.Helper()
@@ -43,7 +47,7 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 		hup <- syscall.SIGHUP
 		close(hup)
 		before := len(effects)
-		reloadOnSignal(ctx, hup, path, repos, setPiLimit, wake)
+		reloadOnSignal(ctx, hup, path, repos, setPiLimit, notifyQueue, wake)
 		if got := effects[before:]; !slices.Equal(got, want) {
 			t.Fatalf("reload effects = %v, want %v", got, want)
 		}
@@ -64,7 +68,7 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	run(`{"max_concurrent_tasks":0,"repos":[{"repo":"acme/managed","max_active_tasks":4}]}`)
 	check(3, 2, "")
 	run(`{"max_concurrent_tasks":6,"max_concurrent_pi_turns":2,"repos":[{"repo":"acme/managed","max_active_tasks":4},
-		{"repo":"acme/new","max_active_tasks":7}]}`, "pi=2", "wake")
+		{"repo":"acme/new","max_active_tasks":7}]}`, "pi=2", "notify", "wake")
 	version := check(6, 4, "")
 	if version == "" {
 		t.Fatal("valid reload did not persist node settings")
@@ -97,8 +101,8 @@ func TestReloadOnSignalValidatesBeforePersisting(t *testing.T) {
 	}
 
 	// Omitting the Pi field reloads the documented default.
-	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","enabled":true}]}`, "pi=4", "wake")
+	run(`{"max_concurrent_tasks":9,"repos":[{"repo":"acme/managed","enabled":true}]}`, "pi=4", "notify", "wake")
 	check(9, 0, "")
-	run(`{"node_id":"ignored"}`, "pi=4", "wake")
+	run(`{"node_id":"ignored"}`, "pi=4", "notify", "wake")
 	check(3, 0, "")
 }
