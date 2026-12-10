@@ -282,13 +282,33 @@ satisfy required CI gates, and every independent verification the Issue mandates
 stays required exactly as written. Pending checks alone do not justify duplicating
 their hosted jobs locally.`
 
-func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head string) string {
+// legacyVerdictInstruction is the exact pre-existing bare-JSON verdict
+// instruction; it keeps direct reviewerPrompt calls and legacy prompts
+// byte-compatible with the strict review.Parse decoder path.
+const legacyVerdictInstruction = `Return one JSON object, with no Markdown fences:
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}`
+
+// claudeVerdictInstruction replaces the bare-JSON example for Claude
+// reviewers, which receive the daemon's structured-output schema at the
+// terminal result instead. Ordinary prose stays allowed; the schema fields
+// are the authoritative verdict carrier, and the normal prompt rules —
+// including the APPROVE eligibility conditions — remain in force.
+const claudeVerdictInstruction = `Deliver the verdict using the provided output schema. Keep the two-layer
+Chinese Markdown report in summary and the user-facing brief in decisionBrief.
+Use baseline for the reviewed candidate HEAD. Include breakerState and
+scopeAudit when reporting an audit; APPROVE requires breakerState NORMAL or
+RELEASED and scopeAudit NOT_REQUIRED or COMPLETE. Include any findings and
+verification evidence in their corresponding fields.`
+
+func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, verdictInstruction string) string {
+	// Only a genuinely pending hosted-CI snapshot (#380) replaces the legacy
+	// green premise. Queue repositories override the premise entirely in
+	// queueAwareReviewerPrompt; this selection never returns a queue premise.
+	checksPremise := legacyReviewerChecks
 	if !pr.ChecksGreen && pr.ChecksPending {
-		// #380: only a genuinely pending hosted-CI snapshot replaces the
-		// legacy green premise; the queue premise stays queue-specific.
-		return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, pendingReviewerChecks)
+		checksPremise = pendingReviewerChecks
 	}
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, legacyReviewerChecks)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, checksPremise, verdictInstruction)
 }
 
 // reviewerPromptWithChecks renders the reviewer prompt from the review gate's
@@ -296,7 +316,7 @@ func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs 
 // (#425): the prompt names the exact Git range so the reviewer reads the
 // committed change on demand from its detached worktree, keeping the first
 // turn inside the provider input limit for any diff size.
-func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise string) string {
+func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise, verdictInstruction string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -328,8 +348,8 @@ retries on write operations, misleading recovery instructions, and missing failu
 Use the daemon run records for execution evidence. When a criterion describes a result of
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
-Return one JSON object, with no Markdown fences:
-{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}
+%s
+
 Use APPROVE when the code, verification and acceptance criteria are all confirmed.
 Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
@@ -393,10 +413,21 @@ If a Git command fails or the evidence is missing or unreadable, report the
 exact command with a bounded, single-line, redacted cause as MISSING evidence
 plus the effective next step. Never fabricate results, never treat missing
 evidence as verified, and never bypass an approval or merge gate because of it.
-`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+`, checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
 		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
 		base, head, base, head, base, head, head, base, head, head)
+}
+
+// reviewerOutputSchema returns the daemon-owned structured-output schema
+// for the reviewer backend. Only Claude consumes the terminal
+// structured_output; every other backend gets an empty schema and keeps the
+// bare-JSON parser instruction.
+func reviewerOutputSchema(backend string) string {
+	if backend == config.BackendClaude {
+		return review.VerdictJSONSchema
+	}
+	return ""
 }
 
 func requirements(issue issue.Issue, steering []string, reply string) string {

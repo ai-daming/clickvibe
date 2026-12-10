@@ -41,6 +41,9 @@ type AgentRequest struct {
 	credentialEnv  map[string]string
 	claudeSettings string
 
+	// Optional daemon-owned schema for the Claude terminal result.
+	claudeOutputSchema string
+
 	// Set by the driver after preparing directories for a fresh launch.
 	managed managedPaths
 }

@@ -35,6 +35,9 @@ func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
 	if cfg.claudeSettings != "" {
 		args = append(args, "--settings", cfg.claudeSettings)
 	}
+	if cfg.claudeOutputSchema != "" {
+		args = append(args, "--json-schema", cfg.claudeOutputSchema)
+	}
 	if model := sessionModel(cfg); model != "" {
 		args = append(args, "--model", model)
 	}
@@ -142,10 +145,11 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 	}
 	if frame.Type == "result" {
 		var result struct {
-			Errors          []string
-			QueuedTurnCount *int     `json:"queued_turn_count"`
-			UserMessageID   string   `json:"user_message_uuid"`
-			UserMessageIDs  []string `json:"user_message_uuids"`
+			Errors           []string
+			QueuedTurnCount  *int            `json:"queued_turn_count"`
+			UserMessageID    string          `json:"user_message_uuid"`
+			UserMessageIDs   []string        `json:"user_message_uuids"`
+			StructuredOutput json.RawMessage `json:"structured_output"`
 		}
 		_ = json.Unmarshal(raw, &result)
 		p.resultSeen = true
@@ -171,6 +175,14 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 				detail = strings.Join(result.Errors, " ")
 			}
 			p.resultErr = turn.parse.executionError(detail)
+		}
+		if !ev.IsError && d.config.claudeOutputSchema != "" {
+			turn.parse.text = ""
+			if trimmed := strings.TrimSpace(string(result.StructuredOutput)); strings.HasPrefix(trimmed, "{") {
+				turn.parse.text = trimmed
+			} else {
+				p.resultErr = errors.New("Claude result is missing a structured output object")
+			}
 		}
 		if turn.abortPending && (result.QueuedTurnCount == nil || *result.QueuedTurnCount == 0) {
 			d.activity(turn, traceType, action, raw, "")
