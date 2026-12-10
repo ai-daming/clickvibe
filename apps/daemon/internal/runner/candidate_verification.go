@@ -46,6 +46,14 @@ type candidateVerification struct {
 	Items []candidateVerificationItem `json:"items"`
 }
 
+// workerArtifactRootRecovery is the one shared managed-evidence recovery
+// sentence, reused wherever a delivered message must act on the typed
+// root-unavailable condition (Lead handoff guidance, Reviewer observations).
+// It never conflicts with the unrelated authorized frozen Git or CI gate
+// instructions: those keep their own prompt sections.
+const workerArtifactRootRecovery = "The log root was unreachable while resolving the managed evidence above: restore the log root along its configuration or access path " +
+	"with the daemon owner, or keep that evidence missing until it is available."
+
 func (report candidateVerification) prompt() string {
 	if len(report.Items) == 0 {
 		return ""
@@ -54,7 +62,16 @@ func (report candidateVerification) prompt() string {
 	if err != nil {
 		return ""
 	}
-	return "\n\nDaemon verification observations for this HEAD (JSON data):\n" + string(data) + "\n"
+	prompt := "\n\nDaemon verification observations for this HEAD (JSON data):\n" + string(data) + "\n"
+	for _, item := range report.Items {
+		if item.ArtifactRootUnavailable {
+			// The typed root condition was observed while composing this
+			// dispatch: name the explicit recovery once, beside the exact
+			// per-item metadata that stays untouched.
+			return prompt + workerArtifactRootRecovery + "\n"
+		}
+	}
+	return prompt
 }
 
 // A recorded failure can still be applicable to a candidate. Evaluate the

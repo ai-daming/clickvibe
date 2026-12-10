@@ -140,22 +140,47 @@ func workerHandoffGuidance(messages []store.ActorMessage) string {
 
 // workerHandoffGuidanceFor selects the Lead instructions for a wake carrying
 // Worker result events from the one shared handoff recovery decision: while
-// the log root is reachable it keeps the normal exact-run read, paging and
-// rerun guidance; once the classified root failure was observed by any
-// applicable discovery or resolution sub-read of the same delivery, it renders
-// only the recovery for the root itself, so no prose can direct a read,
-// listing or fresh rerun against the same unreachable root.
+// the log root is reachable it keeps the executable guidance for the locators
+// the delivery actually carries — exact-run reads and paging only when some
+// event supplied a run, reference reads whenever managed records exist — and
+// once the classified root failure was observed by any applicable discovery or
+// resolution sub-read of the same delivery, it renders only the recovery for
+// the root itself, so no prose can direct a read, listing or fresh rerun
+// against the same unreachable root.
 func workerHandoffGuidanceFor(messages []store.ActorMessage, rootUnavailable bool) string {
+	hasResult := false
+	runs, _ := deliveredWorkerRuns(messages)
 	for _, message := range messages {
 		if workerResultKinds[message.Kind] {
-			if rootUnavailable {
-				return "\n\n" + workerHandoffRootUnavailableGuidance
-			}
-			return "\n\n" + workerHandoffGuidanceText
+			hasResult = true
+			break
 		}
 	}
-	return ""
+	if !hasResult {
+		return ""
+	}
+	if rootUnavailable {
+		return "\n\n" + workerHandoffRootUnavailableGuidance
+	}
+	if len(runs) == 0 {
+		return "\n\n" + workerHandoffLegacyGuidanceText
+	}
+	return "\n\n" + workerHandoffGuidanceText
 }
+
+// workerHandoffLegacyGuidanceText serves historical deliveries whose events
+// predate run_id: no exact-run log read or paging is directed, because no
+// event supplied a locator to read with. Managed references in the records
+// stay readable by their explicit reference, and the binding and reuse
+// contract is unchanged.
+const workerHandoffLegacyGuidanceText = "Worker result handoff: result summaries are bounded; this delivery carries no exact run locator, so history stays " +
+	"attributed only by its own records. Retained artifact references stay readable by their explicit reference with " +
+	"cv-worker artifact-get --ref REF --offset BYTES --length BYTES. A pass record is reusable proof only when the advisory applicability is " +
+	"matches_current_head and the entry evidence holds: a managed reference needs artifact_status ok, while a legacy or absent artifact_index keeps " +
+	"the recorded binding and pass result as proof. A missing or invalid entry stays unproven even when bound to the current HEAD, and a reference " +
+	"reported as belonging to another task or bound to another worker is never reusable for this task. " +
+	"Rerun anything stale, unbound, failed or unproven in a fresh Worker turn on the current candidate before integrating, " +
+	"or keep the evidence missing when a rerun is blocked."
 
 // workerHandoffRootUnavailableGuidance replaces the read, paging and rerun
 // handoff whenever the shared decision observed the classified root failure:

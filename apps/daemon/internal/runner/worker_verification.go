@@ -68,9 +68,11 @@ type workerVerificationAdvisory struct {
 }
 
 // workerVerificationWake is the self-contained rendering of one delivery's
-// verification advisory: collection followed by rendering.
+// verification advisory: collection followed by rendering with the root
+// decision those observations themselves carry.
 func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
-	return c.collectWorkerVerificationWake(messages, digest).render()
+	advisory := c.collectWorkerVerificationWake(messages, digest)
+	return advisory.render(advisory.rootUnavailable)
 }
 
 // collectWorkerVerificationWake provides execution history for completed,
@@ -181,9 +183,12 @@ func (c *TaskController) collectWorkerVerificationWake(messages []store.ActorMes
 
 // render turns the collected observations into the wake section: machine-
 // readable evidence and binding in one JSON payload, the binding/reuse
-// contract in one prose tail. The tail directs no reads and no reruns, so the
-// shared root decision never needs to change it.
-func (a workerVerificationAdvisory) render() string {
+// contract in one prose tail. rootUnavailable is the shared handoff decision:
+// while it stands, the reuse contract is qualified so no managed proof is
+// blessed from this wake even where an observation above resolved ok — exact
+// per-read metadata stays untouched, and the tail itself directs no reads and
+// no reruns.
+func (a workerVerificationAdvisory) render(rootUnavailable bool) string {
 	if !a.present {
 		return ""
 	}
@@ -205,11 +210,15 @@ func (a workerVerificationAdvisory) render() string {
 	if err != nil {
 		return "\n\n" + phase + ": encode verification records failed"
 	}
-	return "\n\n" + phase + " (JSON data):\n" + string(data) +
-		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution. " +
+	tail := "\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution. " +
 		"An execution is reusable proof when applicability is matches_current_head and the recorded result is a pass: " +
 		"a managed reference additionally needs artifact_status ok; a legacy or absent artifact_index keeps its recorded binding and pass result, " +
-		"while a missing, invalid or malformed managed entry stays unproven even when bound to the current HEAD.\n"
+		"while a missing, invalid or malformed managed entry stays unproven even when bound to the current HEAD."
+	if rootUnavailable {
+		tail += " While the log root is unavailable, managed references resolve to evidence only once it is back: keep their proof unproven even " +
+			"where an observation above resolved ok, and recheck after the root is restored."
+	}
+	return "\n\n" + phase + " (JSON data):\n" + string(data) + tail + "\n"
 }
 
 // WorkerVerification contains only fields the Worker may report. The Task

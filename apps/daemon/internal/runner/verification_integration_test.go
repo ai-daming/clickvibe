@@ -824,3 +824,34 @@ func TestReviewerDispatchRootUnavailableBoundPassStaysMissing(t *testing.T) {
 	}
 	t.Logf("delivered reviewer observation for the root-unavailable bound pass: %s", line)
 }
+
+// TestCandidateVerificationPromptNamesRootRecoveryOnlyWhenObserved pins the
+// delivered Reviewer message: the typed root condition renders the explicit
+// restore-with-daemon-owner / keep-missing recovery once, and a dispatch
+// whose observations resolved without it stays pure machine-readable data.
+func TestCandidateVerificationPromptNamesRootRecoveryOnlyWhenObserved(t *testing.T) {
+	ref := "cv-artifact:v1:t-fixture:w-unit:5:9:0123456789abcdef0123456789abcdef:unit.log"
+	healthy := candidateVerification{Items: []candidateVerificationItem{{
+		Identifier: "unit", Artifact: ref, ArtifactStatus: runlog.ArtifactStatusOK, Status: verification.ValidLocal,
+	}}}
+	prompt := healthy.prompt()
+	if strings.Contains(prompt, "log root") || strings.Contains(prompt, "daemon owner") {
+		t.Fatalf("healthy observations grew root recovery prose: %s", prompt)
+	}
+	if !strings.Contains(prompt, ref) {
+		t.Fatalf("healthy observations lost the reference: %s", prompt)
+	}
+	blocked := candidateVerification{Items: []candidateVerificationItem{{
+		Identifier: "unit", Artifact: ref, ArtifactStatus: runlog.ArtifactStatusMissing,
+		ArtifactRootUnavailable: true, Status: verification.Missing,
+	}}}
+	prompt = blocked.prompt()
+	if !strings.Contains(prompt, "restore the log root along its configuration or access path") ||
+		!strings.Contains(prompt, "daemon owner") || !strings.Contains(prompt, "keep that evidence missing until it is available") ||
+		strings.Count(prompt, "The log root was unreachable") != 1 {
+		t.Fatalf("root-unavailable observations lost the explicit recovery: %s", prompt)
+	}
+	if !strings.Contains(prompt, ref) {
+		t.Fatalf("root-unavailable observations lost the exact reference: %s", prompt)
+	}
+}

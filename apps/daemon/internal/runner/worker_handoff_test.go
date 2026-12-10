@@ -85,14 +85,14 @@ func TestWorkerHandoffSummaryFailurePhases(t *testing.T) {
 
 // TestWorkerHandoffGuidanceOnlyForResultEvents pins the near-dispatch guidance:
 // it appears exactly once for wakes carrying Worker result events, names the
-// exact-run read, raw paging and the verification advisory, and stays absent
-// otherwise.
+// exact-run read, raw paging and the verification advisory — for deliveries
+// whose events actually carry a run locator — and stays absent otherwise.
 func TestWorkerHandoffGuidanceOnlyForResultEvents(t *testing.T) {
-	if guidance := workerHandoffGuidance([]store.ActorMessage{{Kind: "steer"}, {Kind: "human_reply"}}); guidance != "" {
+	if guidance := workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "steer"}, {Kind: "human_reply"}}, false); guidance != "" {
 		t.Fatalf("guidance appeared without a Worker result event: %q", guidance)
 	}
 	for _, kind := range []string{"worker_finished", "worker_failed", "worker_stalled"} {
-		guidance := workerHandoffGuidance([]store.ActorMessage{{Kind: "steer"}, {Kind: kind}})
+		guidance := workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "steer"}, {Kind: kind, FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":5}`)}}, false)
 		if guidance == "" {
 			t.Fatalf("guidance missing for %s", kind)
 		}
@@ -120,32 +120,86 @@ func TestWorkerHandoffGuidanceOnlyForResultEvents(t *testing.T) {
 // evidence is never reused from the original ended turn, cross-task and
 // worker-mismatch diagnostics preclude reuse, and the offered choices stay
 // feasible — a fresh Worker turn rerun on the current candidate, or keeping
-// the evidence missing when a rerun is blocked.
+// the evidence missing when a rerun is blocked. The contract holds for both
+// the exact-run variant and the historical no-locator variant.
 func TestWorkerHandoffGuidanceKeepsBindingDistinctFromReusableStatus(t *testing.T) {
-	guidance := workerHandoffGuidance([]store.ActorMessage{{Kind: "worker_stalled"}})
-	for _, want := range []string{
-		// Positive reusable case: applicability plus entry evidence, with
-		// artifact_status scoped to managed references only.
-		"reusable proof only when the advisory applicability is matches_current_head and the entry evidence holds",
-		"a managed reference needs artifact_status ok",
-		// Legacy and absent indexes keep the recorded binding and the
-		// explicit pass result as proof; artifact_status is not demanded of
-		// records that carry no managed reference.
-		"a legacy or absent artifact_index keeps the recorded binding and pass result as proof",
-		"pass result",
-		// A current-head binding alone never proves; missing or invalid
-		// managed evidence stays unproven.
-		"missing or invalid entry stays unproven even when bound to the current HEAD",
-		// Cross-task and worker-mismatch diagnostics.
-		"belonging to another task", "bound to another worker", "never reusable for this task",
-		// Feasible choices instead of retrying the ended turn.
-		"fresh Worker turn on the current candidate", "keep the evidence missing when a rerun is blocked",
-		// Stale, unbound, failed or unproven executions rerun too.
-		"Rerun anything stale, unbound, failed or unproven",
+	for _, guidance := range [][]string{
+		{workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "worker_stalled", Payload: json.RawMessage(`{"run_id":9}`)}}, false)},
+		{workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "worker_stalled"}}, false)},
 	} {
-		if !strings.Contains(guidance, want) {
-			t.Fatalf("guidance lost %q: %s", want, guidance)
+		guidance := guidance[0]
+		for _, want := range []string{
+			// Positive reusable case: applicability plus entry evidence, with
+			// artifact_status scoped to managed references only.
+			"reusable proof only when the advisory applicability is matches_current_head and the entry evidence holds",
+			"a managed reference needs artifact_status ok",
+			// Legacy and absent indexes keep the recorded binding and the
+			// explicit pass result as proof; artifact_status is not demanded of
+			// records that carry no managed reference.
+			"a legacy or absent artifact_index keeps the recorded binding and pass result as proof",
+			"pass result",
+			// A current-head binding alone never proves; missing or invalid
+			// managed evidence stays unproven.
+			"missing or invalid entry stays unproven even when bound to the current HEAD",
+			// Cross-task and worker-mismatch diagnostics.
+			"belonging to another task", "bound to another worker", "never reusable for this task",
+			// Feasible choices instead of retrying the ended turn.
+			"fresh Worker turn on the current candidate", "keep the evidence missing when a rerun is blocked",
+			// Stale, unbound, failed or unproven executions rerun too.
+			"Rerun anything stale, unbound, failed or unproven",
+		} {
+			if !strings.Contains(guidance, want) {
+				t.Fatalf("guidance lost %q: %s", want, guidance)
+			}
 		}
+	}
+}
+
+// TestWorkerHandoffLegacyGuidanceNamesAvailableLocatorsOnly pins the locator
+// rule for historical deliveries whose events predate run_id: no exact-run
+// log read, raw paging or payload locator direction appears, while managed
+// references stay readable by their explicit reference and the rerun and
+// proof contracts hold. The variants stay keyed on actual delivered pairs, so
+// a batch with one located event keeps the full exact-run guidance.
+func TestWorkerHandoffLegacyGuidanceNamesAvailableLocatorsOnly(t *testing.T) {
+	legacy := workerHandoffGuidanceFor([]store.ActorMessage{
+		{Kind: "steer"},
+		{Kind: "worker_stalled", FromActorID: "w-3", Payload: json.RawMessage(`{"worker_id":"w-3"}`)},
+		{Kind: "worker_failed", FromActorID: "w-4", Payload: json.RawMessage(`{not json}`)},
+	}, false)
+	for _, banned := range []string{
+		"cv-worker logs", "--run-id", "--raw --offset", "run_id", "log_path",
+	} {
+		if strings.Contains(legacy, banned) {
+			t.Fatalf("legacy guidance directs to a missing locator %q: %s", banned, legacy)
+		}
+	}
+	for _, want := range []string{
+		"this delivery carries no exact run locator",
+		// A managed reference in a historical record stays readable by that
+		// explicit reference.
+		"cv-worker artifact-get --ref REF --offset BYTES --length BYTES",
+		"readable by their explicit reference",
+		"matches_current_head", "artifact_status ok",
+		"Rerun anything stale", "fresh Worker turn on the current candidate",
+		"keep the evidence missing when a rerun is blocked",
+	} {
+		if !strings.Contains(legacy, want) {
+			t.Fatalf("legacy guidance lost %q: %s", want, legacy)
+		}
+	}
+	if runes := len([]rune(legacy)); runes > 1400 {
+		t.Fatalf("legacy guidance grew to %d runes", runes)
+	}
+	// One located event in the same batch restores the exact-run guidance;
+	// the root decision still overrides it.
+	located := workerHandoffGuidanceFor([]store.ActorMessage{
+		{Kind: "worker_stalled", FromActorID: "w-3", Payload: json.RawMessage(`{"worker_id":"w-3"}`)},
+		{Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":7}`)},
+	}, false)
+	if !strings.Contains(located, "cv-worker logs WORKER_ID --run-id RUN_ID") ||
+		!strings.Contains(located, "--raw --offset") {
+		t.Fatalf("batched located event lost the exact-run guidance: %s", located)
 	}
 }
 

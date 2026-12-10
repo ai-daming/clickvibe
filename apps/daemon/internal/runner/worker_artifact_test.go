@@ -1096,24 +1096,15 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 // rerun guidance (including on ordinary per-run failures, whose discovery
 // flag stays off), while the classified root failure — a log root that is
 // not configured, or an on-disk regular file standing in for any persistent
-// open failure — replaces it with only the recovery for the root itself.
+// open failure — turns the one shared decision: the full composed wake renders
+// only the recovery for the root itself, and the artifact section stays
+// machine-readable observations without a duplicate root tail.
 func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
-	// The normal guidance keeps every read/page/rerun action; the root-only
-	// guidance renders none of them.
-	for _, banned := range []string{"cv-worker artifact-get", "cv-worker artifacts WORKER_ID", "rerun the execution"} {
-		if strings.Contains(workerArtifactWakeRootUnavailableGuidance, banned) {
-			t.Fatalf("root-only guidance still directs to %q: %s", banned, workerArtifactWakeRootUnavailableGuidance)
-		}
-	}
+	// The reachable-root section tail keeps every read/page/rerun action.
 	for _, want := range []string{"cv-worker artifact-get --ref REF", "cv-worker artifacts WORKER_ID --run-id RUN_ID", "rerun the execution"} {
-		if !strings.Contains(workerArtifactWakeGuidanceFor(false), want) {
+		if !strings.Contains(workerArtifactWakeGuidance, want) {
 			t.Fatalf("normal guidance lost %q", want)
 		}
-	}
-	if got := workerArtifactWakeGuidanceFor(true); got != workerArtifactWakeRootUnavailableGuidance ||
-		!strings.Contains(got, "Restore the log root along its configuration or access path") ||
-		!strings.Contains(got, "keep the evidence missing until it is available") {
-		t.Fatalf("root-unavailable guidance: %s", got)
 	}
 
 	root := t.TempDir()
@@ -1151,7 +1142,8 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 	}
 
 	// Unopenable root (an on-disk regular file): every per-run page degrades
-	// to the classified root cause and the wake renders only root recovery.
+	// to the classified root cause, and the composed wake renders only the
+	// one shared root recovery — the artifact section adds no duplicate tail.
 	blocked := filepath.Join(root, "log-root-file")
 	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1168,15 +1160,26 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 		strings.Contains(page.Cause, "cv-worker artifacts") {
 		t.Fatalf("root-failed page: %+v", page)
 	}
-	wake = h.c.workerArtifactWake(messages)
+	section := h.c.workerArtifactWake(messages)
+	if strings.Contains(section, "cv-worker") || strings.Contains(section, "rerun") {
+		t.Fatalf("root-failed section reintroduces instructions: %s", section)
+	}
+	if strings.Count(section, "The task log root is unreachable") != 0 {
+		t.Fatalf("root-failed section still carries its own root tail: %s", section)
+	}
+	wake = h.c.leadWorkerHandoff(messages, digest)
 	if !strings.Contains(wake, "Restore the log root along its configuration or access path") ||
-		strings.Contains(wake, "cv-worker artifact") || strings.Contains(wake, "rerun the execution") {
-		t.Fatalf("root-failed wake lost the root-only guidance: %s", wake)
+		!strings.Contains(wake, "keep the evidence missing until it is available") ||
+		strings.Contains(wake, "cv-worker") || strings.Contains(wake, "rerun the execution") {
+		t.Fatalf("root-failed wake lost the one shared root recovery: %s", wake)
 	}
 	for _, line := range strings.Split(strings.TrimPrefix(wake, "\n\n"), "\n") {
 		if line != "" && len(line) > 2048 {
 			t.Fatalf("wake line exceeded the bound: %d bytes", len(line))
 		}
+	}
+	if strings.Count(wake, "Restore the log root along its configuration or access path") != 1 {
+		t.Fatalf("composed wake duplicates the root recovery: %s", wake)
 	}
 
 	// Unconfigured root: the wake cause offers only the configuration-path
@@ -1187,7 +1190,7 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 		h.c.config.VerificationIssueDigest = digest
 	})
 	awaitControllerReady(t, h)
-	wake = h.c.workerArtifactWake(messages)
+	wake = h.c.leadWorkerHandoff(messages, digest)
 	if !strings.Contains(wake, "managed artifact discovery is unavailable: log root is not configured") ||
 		!strings.Contains(wake, "restore the log root configuration with the daemon owner") ||
 		!strings.Contains(wake, "keep the evidence missing until it is available") {
@@ -1308,7 +1311,8 @@ func TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly(t *testin
 	}
 
 	// The blocked root turns the shared decision from the record resolution
-	// alone: root-only recovery, no discovery section, no forbidden actions.
+	// alone: root-only recovery, no discovery section, no forbidden actions,
+	// and the reuse contract qualified so no managed proof is blessed.
 	if err := os.Rename(logRoot, logRoot+".saved"); err != nil {
 		t.Fatal(err)
 	}
@@ -1326,6 +1330,7 @@ func TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly(t *testin
 		"the task log root is unreachable",
 		"Restore the log root along its configuration or access path",
 		ref, `"artifact_status":"missing"`, `"run_id":5`,
+		"keep their proof unproven even",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("legacy composition lost %q: %s", want, wake)
@@ -1340,23 +1345,155 @@ func TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly(t *testin
 		}
 	}
 
-	// The reachable root keeps the normal legacy reporting: executable
-	// reads, the record resolved ok with its authoritative label, and no
-	// discovery section for the runless event.
+	// The reachable root keeps the normal legacy reporting: no exact-run
+	// direction (no event carried a locator), the record stays readable by
+	// its explicit reference and resolved ok with its authoritative label,
+	// and no discovery section for the runless event.
 	wake = h.c.leadWorkerHandoff(messages, digest)
 	for _, want := range []string{
-		"cv-worker logs WORKER_ID --run-id RUN_ID", ref, `"artifact_status":"ok"`, `"run_id":5`,
+		"cv-worker artifact-get --ref REF", ref, `"artifact_status":"ok"`, `"run_id":5`,
+		"Rerun anything stale", "keep the evidence missing when a rerun is blocked",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("healthy legacy composition lost %q: %s", want, wake)
 		}
 	}
 	for _, banned := range []string{
+		"cv-worker logs", "--run-id", "--raw --offset", "Use the run_id and log_path",
 		"Restore the log root along its configuration or access path",
 		"log root is unreachable", "Lead Worker retained artifacts",
+		"keep their proof unproven even",
 	} {
 		if strings.Contains(wake, banned) {
-			t.Fatalf("healthy legacy composition claims %q: %s", banned, wake)
+			t.Fatalf("healthy legacy composition claims or directs %q: %s", banned, wake)
+		}
+	}
+}
+
+// TestWorkerArtifactWakeRenderKeepsMixedObservationsDiagnosticOnly pins the
+// mixed-observation render with no filesystem race: one available entry, one
+// ordinary discovery failure and a root failure observed by another sub-read
+// compose one section under the shared decision. Collected causes stay
+// diagnostic-only (no embedded commands), the exact available entry keeps its
+// metadata, and no root tail duplicates the one shared recovery; on the
+// reachable decision the same observations keep the executable exact-run
+// recovery, rendered centrally in the guidance.
+func TestWorkerArtifactWakeRenderKeepsMixedObservationsDiagnosticOnly(t *testing.T) {
+	reference := runlog.ArtifactRefPrefix + "t-fixture:w-ok:7:9:0123456789abcdef0123456789abcdef:ok.log"
+	observations := workerArtifactObservations{present: true, rootUnavailable: true}
+	observations.RunArtifacts = []workerRunArtifacts{
+		{WorkerID: "w-ok", RunID: 7, Artifacts: []workerArtifactEntry{
+			{Reference: reference, Name: "ok.log", Size: 9, Status: runlog.ArtifactStatusOK},
+		}},
+		{WorkerID: "w-broken", RunID: 8, Cause: "managed artifact discovery failed: runlog: invalid artifact owner identity"},
+	}
+	section := observations.render(true)
+	for _, banned := range []string{
+		"cv-worker", "rerun", "list exactly with",
+		"Restore the log root along its configuration or access path",
+	} {
+		if strings.Contains(section, banned) {
+			t.Fatalf("mixed render reintroduces or duplicates %q: %s", banned, section)
+		}
+	}
+	for _, want := range []string{
+		reference, `"status":"ok"`,
+		"managed artifact discovery failed: runlog: invalid artifact owner identity",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("mixed render lost %q: %s", want, section)
+		}
+	}
+	section = observations.render(false)
+	for _, want := range []string{
+		reference, `"status":"ok"`,
+		"cv-worker artifact-get --ref REF", "cv-worker artifacts WORKER_ID --run-id RUN_ID",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("reachable mixed render lost %q: %s", want, section)
+		}
+	}
+	if strings.Contains(section, "list exactly with") {
+		t.Fatalf("collected cause still embeds a command: %s", section)
+	}
+}
+
+// TestLeadHandoffMixedObservationsStayDiagnostic pins the end-to-end mixed
+// batch through the real collection: one delivered run whose worker identity
+// cannot be an artifact owner (an ordinary, deterministic discovery failure
+// needing no race) and one Worker whose bound record resolves against the
+// blocked root. The whole wake follows the shared decision: no command
+// appears anywhere — including inside collected causes — the ordinary
+// diagnostic stays bounded, and the reuse contract is qualified.
+func TestLeadHandoffMixedObservationsStayDiagnostic(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	logRoot := filepath.Join(root, "logs")
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = logRoot
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	ctx := t.Context()
+	ref := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-valid", 5, "unit.log", "unit output\n")
+	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+		Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: ref}
+	var err error
+	if ev.Binding, err = verification.Capture(ctx, wsDir, digest, ev.Scopes); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, "w-valid:req-ok", ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(logRoot, logRoot+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logRoot, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wake := h.c.leadWorkerHandoff([]store.ActorMessage{
+		{ID: 61, Kind: "worker_failed", FromActorID: "w-valid", Payload: json.RawMessage(`{"run_id":9}`)},
+		{ID: 62, Kind: "worker_failed", FromActorID: "lead-of-t", Payload: json.RawMessage(`{"run_id":10}`)},
+	}, digest)
+	if err := os.Remove(logRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(logRoot+".saved", logRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		// The classified root failure rides both the page cause and the
+		// record cause, with the one shared recovery prose.
+		"cannot open the log root: not a directory",
+		"Restore the log root along its configuration or access path",
+		ref, `"artifact_status":"missing"`,
+		// The ordinary discovery failure stays a bounded diagnostic; the
+		// invalid identity is named without any command.
+		"managed artifact discovery failed: runlog: invalid artifact owner identity",
+		"keep their proof unproven even",
+	} {
+		if !strings.Contains(wake, want) {
+			t.Fatalf("mixed wake lost %q: %s", want, wake)
+		}
+	}
+	for _, banned := range []string{
+		"cv-worker", "rerun", "list exactly with",
+	} {
+		if strings.Contains(wake, banned) {
+			t.Fatalf("mixed wake reintroduces %q: %s", banned, wake)
+		}
+	}
+	for _, line := range strings.Split(strings.TrimPrefix(wake, "\n\n"), "\n") {
+		if line != "" && len(line) > 2048 {
+			t.Fatalf("mixed wake line exceeded the bound: %d bytes", len(line))
 		}
 	}
 }

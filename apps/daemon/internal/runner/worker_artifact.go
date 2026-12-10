@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strconv"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -137,26 +136,6 @@ const workerArtifactWakeGuidance = "Retained artifacts are advisory references, 
 	"A missing, unreadable or size-mismatched entry stays unproven: rerun the execution in a fresh Worker turn on the current candidate to re-retain it, " +
 	"or keep the evidence missing when a rerun is blocked."
 
-// workerArtifactWakeRootUnavailableGuidance replaces the read, paging and
-// rerun guidance whenever the classified root failure was encountered: a
-// read, listing or rerun against the same unreachable root cannot succeed,
-// so the wake renders only the recovery for the root itself — restoring it
-// along its configuration or access path — or keeping the evidence missing
-// until then.
-const workerArtifactWakeRootUnavailableGuidance = "The task log root is unreachable: no artifact read, listing or rerun against it can succeed. " +
-	"Retained references in the result payloads and verification records stay readable as text but resolve to evidence only once the root is back. " +
-	"Restore the log root along its configuration or access path with the daemon owner, or keep the evidence missing until it is available."
-
-// workerArtifactWakeGuidanceFor selects the advisory tail: the normal
-// read/page/rerun guidance while the log root is reachable, and only the
-// recovery for the root itself once the classified root failure appeared.
-func workerArtifactWakeGuidanceFor(rootUnavailable bool) string {
-	if rootUnavailable {
-		return workerArtifactWakeRootUnavailableGuidance
-	}
-	return workerArtifactWakeGuidance
-}
-
 // workerArtifactObservations is one delivery's collected retained-artifact
 // observations. Collection stays separate from rendering so the dispatch can
 // take the whole wake's recovery decision from every applicable sub-read
@@ -214,10 +193,13 @@ func (c *TaskController) collectWorkerArtifactWake(messages []store.ActorMessage
 	return observations
 }
 
-// render turns the collected observations into the wake section. The
-// guidance tail follows the shared handoff decision, so the section can never
-// reintroduce a read, listing or rerun that another sub-read already ruled
-// out.
+// render turns the collected observations into the wake section. The tail
+// follows the shared handoff decision: while the root is reachable it keeps
+// the executable read, paging and rerun guidance; once the shared decision
+// says the root is unavailable the section stays machine-readable
+// observations only — the one shared root recovery prose covers reads,
+// listings, reruns and the proof state, so no section duplicates or
+// reintroduces instructions.
 func (o workerArtifactObservations) render(rootUnavailable bool) string {
 	if !o.present {
 		return ""
@@ -226,24 +208,29 @@ func (o workerArtifactObservations) render(rootUnavailable bool) string {
 	if err != nil {
 		return "\n\nLead Worker retained artifacts: encode retained artifact references failed"
 	}
-	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidanceFor(rootUnavailable)
+	section := "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n"
+	if rootUnavailable {
+		return section
+	}
+	return section + workerArtifactWakeGuidance
 }
 
 // runArtifactPage resolves one delivered run's bounded artifact page. A
-// listing failure degrades to a bounded redacted cause for that run only:
-// the other delivered runs keep their pages.
+// listing failure degrades to a bounded redacted, diagnostic-only cause for
+// that run only — the other delivered runs keep their pages, and any exact-run
+// recovery direction is rendered centrally from the shared decision, never
+// embedded in collected data.
 func (c *TaskController) runArtifactPage(ctx context.Context, run workerRunRef) workerRunArtifacts {
 	refs, more, err := runlog.ListArtifacts(c.config.LogRoot, c.task, run.WorkerID, run.RunID, 0, workerArtifactWakePage)
 	if err != nil {
-		failure := "managed artifact discovery failed: " + err.Error() +
-			"; list exactly with cv-worker artifacts " + run.WorkerID + " --run-id " + strconv.FormatInt(run.RunID, 10)
+		failure := "managed artifact discovery failed: " + err.Error()
 		page := workerRunArtifacts{WorkerID: run.WorkerID, RunID: run.RunID}
 		var rootErr *runlog.ArtifactRootError
 		if errors.As(err, &rootErr) {
-			// The same classified root failure as the direct reads: the wake
-			// names the actual bounded redacted root cause and never directs
-			// the Lead to list the same unavailable root — only restoring
-			// access can still help, until then the evidence stays missing.
+			// The same classified root failure as the direct reads: the page
+			// carries the actual bounded redacted root cause and joins the
+			// shared decision — recovery for the root itself is rendered once
+			// for the whole wake, never a listing against the same root.
 			page.rootUnavailable = true
 			failure = "managed artifact discovery failed: " + rootErr.Detail +
 				"; restore the log root with its owner, or keep the evidence missing until it is available"

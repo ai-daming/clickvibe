@@ -1063,8 +1063,12 @@ func TestLeadWakeRecoveryFollowsObservedRootFailure(t *testing.T) {
 		lead.finish(t, "waiting for the historical worker evidence")
 		prompt := nextValue(t, h.ctx, lead.initial)
 		for _, want := range []string{
-			"cv-worker logs WORKER_ID --run-id RUN_ID", ref, `"artifact_status":"ok"`,
+			// No event carried a run locator, so the wake directs exact reads
+			// only at locators that exist: the managed reference stays
+			// readable by its explicit reference.
+			"cv-worker artifact-get --ref REF", ref, `"artifact_status":"ok"`,
 			`"run_id":5`, `"applicability":"matches_current_head"`,
+			"Rerun anything stale", "keep the evidence missing when a rerun is blocked",
 		} {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("historical healthy wake lost %q: %s", want, prompt)
@@ -1073,9 +1077,11 @@ func TestLeadWakeRecoveryFollowsObservedRootFailure(t *testing.T) {
 		for _, banned := range []string{
 			"Restore the log root along its configuration or access path",
 			"log root is unreachable", "Lead Worker retained artifacts",
+			// No direction may require the locator the historical event lacks.
+			"cv-worker logs", "--raw --offset", "Use the run_id and log_path",
 		} {
 			if strings.Contains(prompt, banned) {
-				t.Fatalf("historical healthy wake claims %q: %s", banned, prompt)
+				t.Fatalf("historical healthy wake claims or directs %q: %s", banned, prompt)
 			}
 		}
 		if events := mailboxEventsLine(t, prompt); strings.Contains(events, "run_id") {

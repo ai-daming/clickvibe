@@ -443,7 +443,7 @@ func (c *TaskController) leadWorkerHandoff(messages []store.ActorMessage, digest
 	rootUnavailable := artifacts.rootUnavailable || verification.rootUnavailable
 	return workerHandoffGuidanceFor(messages, rootUnavailable) +
 		artifacts.render(rootUnavailable) +
-		verification.render()
+		verification.render(rootUnavailable)
 }
 
 func hasHumanReply(messages []store.ActorMessage) bool {
