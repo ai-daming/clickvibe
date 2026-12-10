@@ -1,0 +1,454 @@
+package intake
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// offerConfirmation moves a freshly started Feishu session into
+// awaiting_confirmation with a displayed scope offer, mirroring the persisted
+// state that runDiscussion leaves behind after the agent restates scope.
+func offerConfirmation(t *testing.T, s *Service, session Session, offerAt int64) int64 {
+	t.Helper()
+	row, _ := loadIntakeRecord(t, s.DB, session.ID)
+	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "offer-1", offerAt
+		r.Pending, r.Error, r.Attempts = "", "", 0
+		r.Revision++
+		r.Messages = append(r.Messages, Message{ID: "offer-1", Role: "assistant",
+			Text: "范围如下……请核对以上范围，确认后回复「确认建单」。", SentAt: offerAt})
+		row.NextAt = 0
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return session.Revision + 1
+}
+
+// deliverConfirmation records the Feishu delivery receipt for the displayed
+// offer. A non-empty feishuID is the platform message ID reported by the
+// bridge on the delivered callback; a legacy bridge reports none.
+func deliverConfirmation(t *testing.T, s *Service, session Session, deliveredAt int64, feishuID string) {
+	t.Helper()
+	in := Input{ID: "delivery/receipt-" + feishuID, Kind: "delivered", Actor: session.Origin.Requester,
+		DeliveryID: "offer-1", DeliveredMessageID: feishuID, SentAt: deliveredAt}
+	if _, err := s.Add(t.Context(), "", session.ID, in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// preservedAwaitingOffer asserts a rejected confirmation left the displayed
+// scope and its delivery evidence untouched instead of silently downgrading
+// the session to a new discussion round or upgrading the stale authorization.
+func preservedAwaitingOffer(t *testing.T, db *store.Store, session Session, revision, deliveredAt int64, feishuID string) {
+	t.Helper()
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.Status != statusAwaitingConfirmation || r.Pending != "" || r.ApprovedID != "" || r.ApprovedRevision != 0 ||
+		r.Revision != revision || r.DeliveredAt != deliveredAt || r.DeliveredMessageID != feishuID ||
+		r.DeliveryID != "offer-1" || len(r.Messages) != 2 {
+		t.Fatalf("pending scope not preserved after rejected confirmation: status=%s pending=%q approved=%q rev=%d delivered_at=%d anchor=%q messages=%d",
+			r.Status, r.Pending, r.ApprovedID, r.Revision, r.DeliveredAt, r.DeliveredMessageID, len(r.Messages))
+	}
+}
+
+func TestIntakeNaturalLanguageConfirmsDeliveredScope(t *testing.T) {
+	for _, text := range []string{
+		"可以，就这么建",
+		"可以，就这么建吧",
+		"可以就这么建",
+		"可以，就按这个范围建单",
+		"好的，按以上范围创建 issue",
+		"同意，就这么办",
+		"行，那就按刚才说的建",
+		"没问题，就这么建，谢谢",
+		"可以，确认建单",
+	} {
+		t.Run(text, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+			offerAt := nowMilli() - 100
+			revision := offerConfirmation(t, s, session, offerAt)
+			deliverConfirmation(t, s, session, offerAt+50, "om_current")
+			confirm := Input{ID: "nl-confirm", Kind: "message", Actor: session.Origin.Requester,
+				Text: text, SentAt: offerAt + 60}
+			if _, err := s.Add(t.Context(), "", session.ID, confirm); err != nil {
+				t.Fatalf("natural-language confirmation %q: %v", text, err)
+			}
+			_, r := loadIntakeRecord(t, db, session.ID)
+			if r.ApprovedID != confirm.ID || r.ApprovedRevision != revision || r.Pending != pendingSummary ||
+				r.Status != statusProcessing {
+				t.Fatalf("approval not recorded for %q: approved=%s pending=%s status=%s", text, r.ApprovedID, r.Pending, r.Status)
+			}
+			last := r.Messages[len(r.Messages)-1]
+			if last.ID != confirm.ID || last.Text != text || last.Actor != session.Origin.Requester {
+				t.Fatalf("natural-language approval text rewritten: %+v", last)
+			}
+			if r.DeliveryID != "" {
+				t.Fatalf("consumed offer not cleared: delivery=%q", r.DeliveryID)
+			}
+		})
+	}
+}
+
+func TestIntakeAmbiguousAndConditionalRepliesStayDiscussion(t *testing.T) {
+	for _, text := range []string{
+		"收到",
+		"我看看",
+		"可以，但再加一项",
+		"可以，不过先等等",
+		"可以，标题改成「修复登录」",
+	} {
+		t.Run(text, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+			offerAt := nowMilli() - 100
+			revision := offerConfirmation(t, s, session, offerAt)
+			deliverConfirmation(t, s, session, offerAt+50, "om_current")
+			in := Input{ID: "reply", Kind: "message", Actor: session.Origin.Requester,
+				Text: text, SentAt: offerAt + 60}
+			if _, err := s.Add(t.Context(), "", session.ID, in); err != nil {
+				t.Fatalf("ambiguous reply must stay ordinary discussion: %v", err)
+			}
+			_, r := loadIntakeRecord(t, db, session.ID)
+			if r.ApprovedID != "" || r.Pending != pendingDiscussion || r.Status != statusProcessing || r.Revision <= revision {
+				t.Fatalf("ambiguous reply authorized creation or left no discussion: approved=%q pending=%s status=%s",
+					r.ApprovedID, r.Pending, r.Status)
+			}
+			if r.DeliveredAt != 0 || r.DeliveredMessageID != "" {
+				t.Fatalf("cleared offer evidence survived discussion: delivered_at=%d anchor=%q", r.DeliveredAt, r.DeliveredMessageID)
+			}
+		})
+	}
+}
+
+func TestIntakeConfirmationGatesRejectWithoutAuthorization(t *testing.T) {
+	const natural = "可以，就这么建"
+	cases := []struct {
+		name      string
+		id        string
+		text      string
+		delivered bool
+		stamp     func(offerAt int64) int64
+		actor     string
+	}{
+		{"natural language before delivery", "gate-undelivered-nl", natural, false, func(offerAt int64) int64 { return offerAt + 60 }, "requester"},
+		{"fixed phrase before delivery", "gate-undelivered-fixed", "确认建单", false, func(offerAt int64) int64 { return offerAt + 60 }, "requester"},
+		{"natural language with stale sent time", "gate-stale-nl", natural, true, func(offerAt int64) int64 { return offerAt + 40 }, "requester"},
+		{"fixed phrase with stale sent time", "gate-stale-fixed", "确认建单", true, func(offerAt int64) int64 { return offerAt + 40 }, "requester"},
+		{"natural language from another speaker", "gate-foreign-nl", natural, true, func(offerAt int64) int64 { return offerAt + 60 }, "other"},
+		{"fixed phrase from another speaker", "gate-foreign-fixed", "确认建单", true, func(offerAt int64) int64 { return offerAt + 60 }, "other"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+			offerAt := nowMilli() - 100
+			revision := offerConfirmation(t, s, session, offerAt)
+			deliveredAt := offerAt + 50
+			anchor := ""
+			if tc.delivered {
+				deliverConfirmation(t, s, session, deliveredAt, "om_current")
+				anchor = "om_current"
+			}
+			in := Input{ID: tc.id, Kind: "message", Actor: tc.actor,
+				Text: tc.text, SentAt: tc.stamp(offerAt)}
+			if _, err := s.Add(t.Context(), "", session.ID, in); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("rejected confirmation gate %q = %v", tc.name, err)
+			}
+			if tc.delivered {
+				preservedAwaitingOffer(t, db, session, revision, deliveredAt, anchor)
+			} else {
+				preservedAwaitingOffer(t, db, session, revision, 0, "")
+			}
+		})
+	}
+}
+
+func TestIntakeQuoteOfNoncurrentPromptCannotAuthorize(t *testing.T) {
+	for _, text := range []string{"确认建单", "可以，就这么建"} {
+		t.Run(text, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+			offerAt := nowMilli() - 100
+			revision := offerConfirmation(t, s, session, offerAt)
+			deliveredAt := offerAt + 50
+			deliverConfirmation(t, s, session, deliveredAt, "om_current")
+			// An explicit reply anchored to any other message (an older
+			// prompt, an unrelated message, or an unverifiable anchor when
+			// the current prompt has no recorded platform ID) cannot
+			// authorize the displayed scope.
+			for _, parent := range []string{"om_superseded", "om_unrelated"} {
+				in := Input{ID: "quote-" + parent, Kind: "message", Actor: session.Origin.Requester,
+					Text: text, ParentMessageID: parent, SentAt: deliveredAt + 10}
+				if _, err := s.Add(t.Context(), "", session.ID, in); !errors.Is(err, store.ErrConflict) {
+					t.Fatalf("quote of noncurrent prompt %q authorized: %v", parent, err)
+				}
+				preservedAwaitingOffer(t, db, session, revision, deliveredAt, "om_current")
+			}
+		})
+	}
+	// Legacy delivered receipt without a platform message ID: ordinary
+	// same-thread replies keep working, but an explicit anchor is unverifiable
+	// and must not authorize.
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+	offerAt := nowMilli() - 100
+	offerConfirmation(t, s, session, offerAt)
+	deliverConfirmation(t, s, session, offerAt+50, "")
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "legacy-fixed", Kind: "message",
+		Actor: session.Origin.Requester, Text: "确认建单", SentAt: offerAt + 60}); err != nil {
+		t.Fatalf("legacy fixed confirmation without parent: %v", err)
+	}
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != "legacy-fixed" || r.Pending != pendingSummary {
+		t.Fatalf("legacy fixed confirmation broke: %+v", r)
+	}
+}
+
+func TestIntakeQuoteOfCurrentPromptAuthorizes(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"fixed phrase quotes current prompt", "确认建单"},
+		{"natural language quotes current prompt", "可以，就这么建"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := openIntakeStore(t)
+			s := New(db, testResolve)
+			session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+			offerAt := nowMilli() - 100
+			revision := offerConfirmation(t, s, session, offerAt)
+			deliverConfirmation(t, s, session, offerAt+50, "om_current")
+			_, delivered := loadIntakeRecord(t, db, session.ID)
+			if delivered.DeliveredMessageID != "om_current" {
+				t.Fatalf("delivered receipt did not record the prompt anchor: %q", delivered.DeliveredMessageID)
+			}
+			in := Input{ID: "quote-current", Kind: "message", Actor: session.Origin.Requester,
+				Text: tc.text, ParentMessageID: "om_current", SentAt: offerAt + 60}
+			if _, err := s.Add(t.Context(), "", session.ID, in); err != nil {
+				t.Fatalf("explicit reply to the current prompt: %v", err)
+			}
+			_, r := loadIntakeRecord(t, db, session.ID)
+			if r.ApprovedID != in.ID || r.ApprovedRevision != revision || r.Pending != pendingSummary {
+				t.Fatalf("current-prompt quote not authorized: %+v", r)
+			}
+		})
+	}
+}
+
+func TestIntakeConfirmationIdempotencyAndRepeats(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+	offerAt := nowMilli() - 100
+	offerConfirmation(t, s, session, offerAt)
+	deliverConfirmation(t, s, session, offerAt+50, "om_current")
+	confirm := Input{ID: "nl-confirm", Kind: "message", Actor: session.Origin.Requester,
+		Text: "可以，就这么建", SentAt: offerAt + 60}
+	first, err := s.Add(t.Context(), "", session.ID, confirm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exact replay returns the recorded state without applying again.
+	replay, err := s.Add(t.Context(), "", session.ID, confirm)
+	if err != nil || replay.Revision != first.Revision || replay.IssueKey != first.IssueKey {
+		t.Fatalf("exact replay diverged: %v", err)
+	}
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != confirm.ID || len(r.Messages) != 3 {
+		t.Fatalf("replay mutated the session: approved=%s messages=%d", r.ApprovedID, len(r.Messages))
+	}
+	// A second, distinct confirmation attempt while the decision is no longer
+	// waiting cannot re-authorize.
+	if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "fixed-again", Kind: "message",
+		Actor: session.Origin.Requester, Text: "确认建单", ParentMessageID: "om_current",
+		SentAt: offerAt + 70}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("repeat confirmation while processing = %v", err)
+	}
+	preserved := r
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != preserved.ApprovedID || r.Revision != preserved.Revision {
+		t.Fatalf("rejected repeat mutated the session: %+v", r)
+	}
+}
+
+func TestIntakeWebConfirmationKeepsStructuredAction(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	started, err := s.Start(t.Context(), "web:1", "web-confirm", Create{Repo: "acme/app",
+		Input: Input{ID: "web-original", Kind: "message", Text: "给任务列表加项目筛选"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ := loadIntakeRecord(t, db, started.ID)
+	if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "assistant:2", nowMilli()-100
+		r.Revision++
+		r.Messages = append(r.Messages, Message{ID: "assistant:2", Role: "assistant",
+			Text: "请核对以上范围，确认后回复「确认建单」。", SentAt: nowMilli() - 100})
+		row.NextAt = 0
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The web console keeps using the structured confirm action, which needs
+	// no channel delivery evidence.
+	if _, err := s.Add(t.Context(), "web:1", started.ID, Input{ID: "web-confirm", Kind: "confirm",
+		Revision: started.Revision + 1}); err != nil {
+		t.Fatalf("structured web confirmation: %v", err)
+	}
+	_, r := loadIntakeRecord(t, db, started.ID)
+	if r.ApprovedID != "web-confirm" || r.Pending != pendingSummary || r.validApproval() != true {
+		t.Fatalf("structured web confirmation broken: %+v valid=%t", r, r.validApproval())
+	}
+	// A typed natural-language approval from a web session stays ordinary
+	// discussion: recognition is bound to the authenticated Feishu channel.
+	db2, _ := openIntakeStore(t)
+	s2 := New(db2, testResolve)
+	started2, err := s2.Start(t.Context(), "web:2", "web-typed", Create{Repo: "acme/app",
+		Input: Input{ID: "web-original-2", Kind: "message", Text: "给任务列表加项目筛选"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _ = loadIntakeRecord(t, db2, started2.ID)
+	if _, err := s2.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+		r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "assistant:2", nowMilli()-100
+		r.Revision++
+		r.Messages = append(r.Messages, Message{ID: "assistant:2", Role: "assistant",
+			Text: "请核对以上范围，确认后回复「确认建单」。", SentAt: nowMilli() - 100})
+		row.NextAt = 0
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Add(t.Context(), "web:2", started2.ID, Input{ID: "web-typed-confirm", Kind: "message",
+		Text: "可以，就这么建"}); err != nil {
+		t.Fatalf("typed web text must stay discussion: %v", err)
+	}
+	_, r = loadIntakeRecord(t, db2, started2.ID)
+	if r.ApprovedID != "" || r.Pending != pendingDiscussion {
+		t.Fatalf("typed web text authorized creation: approved=%q pending=%s", r.ApprovedID, r.Pending)
+	}
+}
+
+// TestApprovesDisplayedScopeGrammar pins the conservative whole-reply grammar
+// for natural-language confirmations. Only whole-reply approvals select the
+// confirm action; everything else stays ordinary discussion.
+func TestApprovesDisplayedScopeGrammar(t *testing.T) {
+	accept := []string{
+		// Required acceptance phrasing and its immediate family.
+		"可以，就这么建",
+		"可以，就这么建",
+		"可以，就这么建吧",
+		"可以就这么建",
+		"可以！就这么建",
+		"可以，就这么建，谢谢",
+		"嗯，可以，就这么建",
+		"好的，就这么建",
+		"同意，就这么办",
+		"行，那就这么建",
+		"没问题，就这么建",
+		// Scope-anchored directives, with or without an affirmative head.
+		"好的，就按这个范围建单",
+		"按这个范围建",
+		"就这么建",
+		"就按刚才说的建",
+		"行，那就按刚才说的建",
+		"好的，按以上范围创建 issue",
+		"按你说的建",
+		"好的，麻烦按这个范围建",
+		"可以，建这个",
+		"就建这个吧",
+		// Bare imperatives only count next to an affirmative head.
+		"好的，直接建",
+		"可以，帮我建一下",
+		"可以，确认建单",
+		"好的，确认",
+		// Bounded English parallels.
+		"ok, create it",
+		"Yes, create it as proposed",
+		"sure, please create the issue",
+	}
+	reject := []string{
+		// Acknowledgements and bare affirmations are ambiguous.
+		"收到",
+		"我看看",
+		"嗯",
+		"好",
+		"可以",
+		"确认",
+		"建吧",
+		"收到，谢谢",
+		"好的，我看看",
+		// Conditions, scope changes and deferrals stay in discussion.
+		"可以，但再加一项",
+		"可以，不过先等等",
+		"可以，先等等",
+		"可以，标题改成「修复登录」",
+		"可以，换个分支再建",
+		"可以，等其他负责人确认后建",
+		"可以，就这么建，另外加一条说明",
+		// Interrogatives are not approvals.
+		"可以，你说怎么建",
+		"可以，就这么建？",
+		"可以，就这么建吗",
+		// Indirect or non-creation phrasing.
+		"好的，就这样",
+		"就这么定",
+		// Decorated or padded replies are ordinary discussion.
+		"可以，就这么建666",
+		strings.Repeat("可以，", 30) + "就这么建",
+	}
+	for _, text := range accept {
+		if !approvesDisplayedScope(text) {
+			t.Errorf("approvesDisplayedScope(%q) = false, want true", text)
+		}
+	}
+	for _, text := range reject {
+		if approvesDisplayedScope(text) {
+			t.Errorf("approvesDisplayedScope(%q) = true, want false", text)
+		}
+	}
+}
+
+// TestIntakeConfirmationWireFieldsDecodeAndDigestStable verifies the wire
+// contract with the bridge through the same strict decoding the daemon HTTP
+// API uses (DisallowUnknownFields), and keeps legacy payload digests stable.
+func TestIntakeConfirmationWireFieldsDecodeAndDigestStable(t *testing.T) {
+	decode := func(payload []byte) (Input, error) {
+		var in Input
+		dec := json.NewDecoder(bytes.NewReader(payload))
+		dec.DisallowUnknownFields()
+		return in, dec.Decode(&in)
+	}
+	delivered, err := decode([]byte(`{"id":"receipt","kind":"delivered","actor":"requester","delivery_id":"offer-1","delivered_message_id":"om_current","sent_at":123}`))
+	if err != nil || delivered.DeliveredMessageID != "om_current" || delivered.DeliveryID != "offer-1" {
+		t.Fatalf("delivered callback anchor did not decode: %+v %v", delivered, err)
+	}
+	quoted, err := decode([]byte(`{"id":"m2","kind":"message","actor":"requester","text":"可以，就这么建","parent_message_id":"om_current","sent_at":456}`))
+	if err != nil || quoted.ParentMessageID != "om_current" {
+		t.Fatalf("reply anchor did not decode: %+v %v", quoted, err)
+	}
+	legacy := Input{ID: "m1", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: 42}
+	if _, err := decode([]byte(`{"id":"m1","kind":"message","actor":"requester","text":"确认建单","sent_at":42}`)); err != nil {
+		t.Fatalf("legacy payload rejected: %v", err)
+	}
+	encoded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "parent_message_id") || strings.Contains(string(encoded), "delivered_message_id") {
+		t.Fatalf("empty anchors are not omitted; legacy digests would change: %s", encoded)
+	}
+	if digest(legacy) != digest(Input{ID: "m1", Kind: "message", Actor: "requester", Text: "确认建单", SentAt: 42}) {
+		t.Fatal("digest of a legacy-shaped payload is not stable")
+	}
+}

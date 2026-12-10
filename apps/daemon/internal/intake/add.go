@@ -3,13 +3,26 @@ package intake
 import (
 	"context"
 	"strings"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// validPlatformAnchor bounds the optional Feishu message anchors carried on
+// the wire; they are opaque platform identifiers and never carry whitespace
+// or control characters.
+func validPlatformAnchor(id string) bool {
+	return len(id) <= maxIDLen && !strings.ContainsFunc(id, func(ch rune) bool {
+		return unicode.IsControl(ch) || unicode.IsSpace(ch)
+	})
+}
+
 // Add admits a client input exactly once and applies its transition atomically.
 func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session, error) {
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") || !inputKinds[in.Kind] {
+		return Session{}, ErrInvalid
+	}
+	if !validPlatformAnchor(in.ParentMessageID) || !validPlatformAnchor(in.DeliveredMessageID) {
 		return Session{}, ErrInvalid
 	}
 	if in.Kind == "message" {

@@ -38,14 +38,23 @@ type Attachment struct {
 
 // Input is an inbound message from a connector.
 type Input struct {
-	ID          string       `json:"id"`
-	Kind        string       `json:"kind"`
-	Actor       string       `json:"actor"`
-	Text        string       `json:"text"`
-	DeliveryID  string       `json:"delivery_id"`
-	Revision    int64        `json:"revision"`
-	SentAt      int64        `json:"sent_at"`
-	Attachments []Attachment `json:"attachments"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Actor      string `json:"actor"`
+	Text       string `json:"text"`
+	DeliveryID string `json:"delivery_id"`
+	Revision   int64  `json:"revision"`
+	SentAt     int64  `json:"sent_at"`
+	// ParentMessageID is the Feishu message the inbound reply explicitly
+	// quotes or answers; it stays empty for an ordinary same-thread reply.
+	// The Feishu bridge supplies it from the verified platform event.
+	ParentMessageID string `json:"parent_message_id,omitempty"`
+	// DeliveredMessageID is the platform message ID of the prompt that a
+	// delivered callback confirms, reported by the Feishu bridge from its
+	// own send receipt. Both anchor fields are optional and omitted when
+	// empty so digests of legacy bridge payloads stay stable.
+	DeliveredMessageID string       `json:"delivered_message_id,omitempty"`
+	Attachments        []Attachment `json:"attachments"`
 }
 
 // Create is the intake request envelope.
@@ -98,25 +107,30 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 type record struct {
 	Session `json:",inline"`
 
-	Seen             map[string]string `json:"seen"`
-	DeliveredAt      int64             `json:"delivered_at"`
-	ApprovedID       string            `json:"approved_id"`
-	ApprovedRevision int64             `json:"approved_revision"`
-	Branch           string            `json:"branch"`
-	ExplicitBranch   bool              `json:"explicit_branch"`
-	Attempts         int               `json:"attempts"`
-	Writing          bool              `json:"writing"`
-	WritePhase       string            `json:"write_phase,omitempty"`
-	UploadKey        string            `json:"upload_key,omitempty"`
-	Assets           map[string]string `json:"assets,omitempty"`
-	Bound            bool              `json:"bound"`
-	BindingConflict  bool              `json:"binding_conflict"`
-	DuplicateNumber  int               `json:"duplicate_number"`
-	DuplicateChoice  string            `json:"duplicate_choice"`
-	Pending          string            `json:"pending"`
-	OfferAt          int64             `json:"offer_at"`
-	Preflight        bool              `json:"preflight"`
-	PreflightAt      int64             `json:"preflight_at"`
+	Seen        map[string]string `json:"seen"`
+	DeliveredAt int64             `json:"delivered_at"`
+	// DeliveredMessageID is the platform anchor of the prompt currently
+	// offered, as reported on its delivered callback. It lets an explicit
+	// reply be tied to that prompt; superseded or unknown anchors cannot
+	// authorize.
+	DeliveredMessageID string            `json:"delivered_message_id,omitempty"`
+	ApprovedID         string            `json:"approved_id"`
+	ApprovedRevision   int64             `json:"approved_revision"`
+	Branch             string            `json:"branch"`
+	ExplicitBranch     bool              `json:"explicit_branch"`
+	Attempts           int               `json:"attempts"`
+	Writing            bool              `json:"writing"`
+	WritePhase         string            `json:"write_phase,omitempty"`
+	UploadKey          string            `json:"upload_key,omitempty"`
+	Assets             map[string]string `json:"assets,omitempty"`
+	Bound              bool              `json:"bound"`
+	BindingConflict    bool              `json:"binding_conflict"`
+	DuplicateNumber    int               `json:"duplicate_number"`
+	DuplicateChoice    string            `json:"duplicate_choice"`
+	Pending            string            `json:"pending"`
+	OfferAt            int64             `json:"offer_at"`
+	Preflight          bool              `json:"preflight"`
+	PreflightAt        int64             `json:"preflight_at"`
 }
 
 // Pending kind values.
