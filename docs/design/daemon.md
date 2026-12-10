@@ -156,11 +156,11 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 
 可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
 
-`SIGHUP` 重载采用「先整体校验，再原子应用同一份快照」的方式更新全部热字段：节点并发容量 `max_concurrent_tasks`、Pi 轮次上限 `max_concurrent_pi_turns`、节点队列检查预算 `git_merge_queue_max_checks`、各托管 Repo 的文件上限 `repos[].max_active_tasks`、三份保护列表 `protected_paths` / `protected_branches` / `authorized_responders`，以及启用队列仓库的 `git_merge_queue` 检查参数（`check_command`、`batch_size`、`parallel_checks`）。重载文件针对进程当前生效配置解析出一份完整快照后整体发布；任一适用字段非法或应用、持久化失败时整个重载失败，只报告字段、`repos[]` 条目序号和脱敏限长的单行原因（不回显原始输入），Daemon 保留上一份完整生效配置继续运行。
+`SIGHUP` 重载采用「先整体校验，再原子应用同一份快照」的方式更新全部热字段：节点并发容量 `max_concurrent_tasks`、Pi 轮次上限 `max_concurrent_pi_turns`、节点队列检查预算 `git_merge_queue_max_checks`、各托管 Repo 的文件上限 `repos[].max_active_tasks`、三份保护列表 `protected_paths` / `protected_branches` / `authorized_responders`，以及启用队列仓库的 `git_merge_queue` 检查参数（`check_command`、`batch_size`、`parallel_checks`）。重载文件针对进程当前生效配置解析出一份完整快照后整体发布；任一适用字段非法或应用、持久化失败时整个重载失败，只报告字段和脱敏限长的单行原因（涉及 `repos[]` 条目时附条目序号；节点级字段与读取、持久化错误没有序号），不回显原始输入，Daemon 保留上一份完整生效配置继续运行。
 
 三份保护列表每次成功重载都按启动期继承语义从当前文件重算：仓库显式列表（含显式 `[]`）直接替换继承值；省略或 `null` 继承重载文件 `defaults` 中的同名列表；两者都缺省时回落到空启动默认值，因此从文件移除某项即丢弃旧值，不会残留上一份配置的保护规则。重载文件 `defaults` 中显式设置的列表同样作用于文件未列出的托管仓库，托管范围保持不变。
 
-队列检查参数只对基线中已启用且已配置队列的托管仓库生效。块内的 `remote` 成员被忽略，远端与队列启停保持进程当前值，重载不能新增、移除队列或更换远端。整个 `git_merge_queue` 块省略或为 `null` 时（包括文件移除对应仓库条目），当前生效的检查参数与启停状态原样保留。块内重新给出 `check_command` 视为整块编辑：空白等非法命令会让整个重载失败，省略、`null` 或 `0` 的 `batch_size` / `parallel_checks` 回落启动默认值（4 / 2）；不带命令的稀疏编辑保留每个省略字段在当前生效值，显式 `null` 的 `check_command` 按省略处理，显式空白字符串按非法值处理。已停用、未配置队列或未知仓库上的队列配置与本进程无关，解析前即跳过，即使格式非法也不会让重载失败。
+队列检查参数只对基线中已启用且已配置队列的托管仓库生效；远端与队列启停在重载中保持进程当前值（块内的 `remote` 成员被忽略），既不能新增或移除队列，也不能更换远端。整个 `git_merge_queue` 块省略或为 `null` 时（包括文件移除对应仓库条目），当前生效的检查参数原样保留。块内重新给出 `check_command` 视为整块编辑：空白等非法命令会让整个重载失败，省略、`null` 或 `0` 的 `batch_size` / `parallel_checks` 回落启动默认值（4 / 2）；不带命令的稀疏编辑保留每个省略字段在当前生效值，显式 `null` 的 `check_command` 按省略处理，显式空白字符串按非法值处理。已停用、未配置队列或未知仓库上的队列配置与本进程无关，解析前即跳过，即使格式非法也不会让重载失败。
 
 省略的节点字段按共享启动默认值生效：`max_concurrent_tasks` 回落 `3`，`max_concurrent_pi_turns` 与 `git_merge_queue_max_checks` 回落 `4`——自定义过检查预算后，再次重载省略该字段的文件会把预算重置回默认值；显式值按启动规则校验（节点并发与 Pi 轮次须为正整数，检查预算 1–256）。托管仓库集合、各 `base_branch`、仓库启停和已保存的 Repo API 覆写行从不被重载修改：文件中出现的未知仓库只记录文件上限，不会被新增托管。既有配置文件无需修改即可继续加载。其余字段（如 `proxy`、`login_proxy`、`roles`）仍只在启动时读取；仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`，读取时依旧优先于文件值。
 
@@ -318,7 +318,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
   --task issue-123 --ref refs/heads/change-123 --head <reviewed-sha>
 ```
 
-该命令走相同的 Git 队列并输出实际发布的候选 SHA，使用独立配置与状态目录，或在对应 Daemon 已停止时使用其状态目录。重复使用相同任务与审查 SHA 可以恢复先前的交付记录。独立进程直接按配置文件中的队列检查参数与保护规则执行，不受运行中 Daemon 热重载的影响；既有调用方式与配置继续有效。
+该命令走相同的 Git 队列并输出实际发布的候选 SHA，使用独立配置与状态目录，或在对应 Daemon 已停止时使用其状态目录。重复使用相同任务与审查 SHA 可以恢复先前的交付记录。独立进程以非托管请求直接使用配置文件中的队列检查参数与目标提交队列，不附加托管合并的人工门禁，也不受运行中 Daemon 热重载的影响；既有调用方式与配置继续有效。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
@@ -371,7 +371,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
 - **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
-  - `authorized_responders` 随 `SIGHUP` 快照生效后，新处理的 GitHub 回复和控制评论在全部远端读取完成之后、受理事务之前按当前仓库快照重新校验授权名单，重载无法插在授权判定与受理落库之间；被移除作者的评论保持未消费（不写回执），其后续仍符合条件的评论在之后的轮询继续可受理。已受理并持久化的操作保留现有记录，重载本身不重复执行已完成的操作。
+  - `authorized_responders` 随 `SIGHUP` 快照生效后，新处理的 GitHub 回复和控制评论在全部远端读取完成之后、受理事务之前按当前仓库快照重新校验授权名单，重载无法插在授权判定与受理落库之间；被移除作者的评论保持未消费（不写回执），后续轮询中来自当前授权回复人的合格评论仍可受理。已受理并持久化的操作保留现有记录，重载本身不重复执行已完成的操作。
   - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
   - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
   - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
@@ -469,7 +469,7 @@ mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemo
 systemctl restart clickvibe-daemon
 ```
 
-`systemctl reload clickvibe-daemon` 通过 `SIGHUP` 应用配置文件中的热字段：节点并发值、Pi 轮次上限、节点队列检查预算 `git_merge_queue_max_checks`、各托管 Repo 的文件上限与保护列表（`protected_paths`、`protected_branches`、`authorized_responders`），以及启用队列仓库的检查命令与合批参数。Daemon 先整体校验，再原子应用同一份快照；任一适用字段非法或应用、持久化失败时保留上一份完整生效配置，日志给出字段、条目序号和脱敏限长原因。其余字段（如 `proxy`、`login_proxy`、`roles`）仍只在启动时读取。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
+`systemctl reload clickvibe-daemon` 通过 `SIGHUP` 应用配置文件中的热字段：节点并发值、Pi 轮次上限、节点队列检查预算 `git_merge_queue_max_checks`、各托管 Repo 的文件上限与保护列表（`protected_paths`、`protected_branches`、`authorized_responders`），以及启用队列仓库的检查命令与合批参数。Daemon 先整体校验，再原子应用同一份快照；任一适用字段非法或应用、持久化失败时保留上一份完整生效配置，日志给出字段和脱敏限长原因，涉及 `repos[]` 条目时附条目序号。其余字段（如 `proxy`、`login_proxy`、`roles`）仍只在启动时读取。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
 
 macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发、保护规则或队列检查参数等热配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
 
