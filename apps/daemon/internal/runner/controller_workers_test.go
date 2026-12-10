@@ -308,10 +308,12 @@ func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
 		// The retained-artifact handoff rides the same wake: references by
 		// exact run, bounded reads, and the unproven rule.
 		"Lead Worker retained artifacts", "cv-worker artifact-get --ref REF", "unproven",
-		// The reuse contract rides the terminal wake too: binding and entry
-		// status stay distinct, and infeasible ended-turn retries are
-		// replaced by fresh-turn reruns or an explicit missing outcome.
-		"reusable proof only with both applicability matches_current_head", "fresh Worker turn on the current candidate"} {
+		// The reuse contract rides the terminal wake too: applicability and
+		// entry evidence stay distinct, artifact_status is scoped to managed
+		// references, and infeasible ended-turn retries are replaced by
+		// fresh-turn reruns or an explicit missing outcome.
+		"reusable proof only when the advisory applicability is matches_current_head", "legacy or absent artifact_index",
+		"fresh Worker turn on the current candidate"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("Lead wake lost %q", want)
 		}

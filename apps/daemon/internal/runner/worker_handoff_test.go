@@ -124,8 +124,15 @@ func TestWorkerHandoffGuidanceOnlyForResultEvents(t *testing.T) {
 func TestWorkerHandoffGuidanceKeepsBindingDistinctFromReusableStatus(t *testing.T) {
 	guidance := workerHandoffGuidance([]store.ActorMessage{{Kind: "worker_stalled"}})
 	for _, want := range []string{
-		// Positive reusable case: both machine statuses together.
-		"reusable proof only with both applicability matches_current_head and artifact_status ok",
+		// Positive reusable case: applicability plus entry evidence, with
+		// artifact_status scoped to managed references only.
+		"reusable proof only when the advisory applicability is matches_current_head and the entry evidence holds",
+		"a managed reference needs artifact_status ok",
+		// Legacy and absent indexes keep the recorded binding and the
+		// explicit pass result as proof; artifact_status is not demanded of
+		// records that carry no managed reference.
+		"a legacy or absent artifact_index keeps the recorded binding and pass result as proof",
+		"pass result",
 		// A current-head binding alone never proves; missing or invalid
 		// managed evidence stays unproven.
 		"missing or invalid entry stays unproven even when bound to the current HEAD",

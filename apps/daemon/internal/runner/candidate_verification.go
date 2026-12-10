@@ -141,6 +141,7 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 			// execution regardless of its artifact availability.
 			if seen {
 				local[previous.index] = item
+				selected[key] = selection{previous.index, true}
 			} else {
 				selected[key] = selection{len(local), true}
 				local = append(local, item)

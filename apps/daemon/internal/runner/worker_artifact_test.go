@@ -322,6 +322,67 @@ func TestCandidateVerificationSupersessionIndependentOfArtifactAvailability(t *t
 	}
 }
 
+// TestCandidateVerificationBoundReplacesNewerUnboundPlaceholder pins the
+// slot-state fix: once a bound record replaces the newer unbound placeholder
+// of one execution, the slot is bound and no still-older bound record may
+// replace it again. Ordering: oldest matching bound pass, then a matching
+// bound failure whose requested artifact went missing, then a newest
+// differently-bound record of the same execution — the middle failure must
+// win and the oldest pass must stay suppressed.
+func TestCandidateVerificationBoundReplacesNewerUnboundPlaceholder(t *testing.T) {
+	engine, task, _, _, dir := newReviewerFixture(t)
+	ctx := t.Context()
+	gitT(t, dir, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(dir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "add", "--all")
+	gitT(t, dir, "commit", "-qm", "fixture")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	digest := strings.Repeat("a", 64)
+	otherDigest := strings.Repeat("b", 64)
+	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
+	logRoot := filepath.Join(t.TempDir(), "logs")
+	engine.LogRoot = logRoot
+	scopes := []string{"one"}
+	requirements := []review.Requirement{{Kind: review.Manual, Name: "unit", Command: "make unit"}}
+	record := func(request string, result verification.Result, artifact, issueDigest string) int64 {
+		t.Helper()
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+			Result: result, Scopes: scopes, ArtifactIndex: artifact}
+		var err error
+		if ev.Binding, err = verification.Capture(ctx, dir, issueDigest, scopes); err != nil {
+			t.Fatal(err)
+		}
+		added, _, err := engine.Store.AddVerification(ctx, task.ID, request, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added.ID
+	}
+	// Ledger order defines recency: the oldest bound pass, then the bound
+	// failure whose managed entry later vanishes, then the newest
+	// differently-bound record of the same execution.
+	passID := record("w-unit:req-pass", verification.ResultPass,
+		retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 20, "pass.log", "pass\n"), digest)
+	failRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 21, "fail.log", "failure\n")
+	failID := record("w-unit:req-fail", verification.ResultFail, failRef, digest)
+	record("w-unit:req-other", verification.ResultFail, "", otherDigest)
+	if err := os.Remove(filepath.Join(logRoot, "testorg__project", "issue-7", "artifacts", "w-unit", "21", "fail.log")); err != nil {
+		t.Fatal(err)
+	}
+	report := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil)
+	if len(report.Items) != 1 {
+		t.Fatalf("report: %+v", report)
+	}
+	item := report.Items[0]
+	if item.Status != verification.Stale || !strings.Contains(item.Cause, "recorded execution failed") ||
+		item.ArtifactStatus != runlog.ArtifactStatusMissing || !strings.Contains(item.ArtifactCause, failRef) ||
+		item.RecordID != failID || item.RecordID == passID || item.Status == verification.ValidLocal {
+		t.Fatalf("middle bound failure must win over the placeholder and the older pass: %+v", item)
+	}
+}
+
 func TestWorkerVerificationWakeArtifactAndRunID(t *testing.T) {
 	root := t.TempDir()
 	wsDir := filepath.Join(root, "ws")
@@ -389,8 +450,11 @@ func TestWorkerVerificationWakeArtifactAndRunID(t *testing.T) {
 	for _, want := range []string{
 		`"run_id":77`, ref, `"artifact_status":"ok"`, `"artifact_status":"missing"`,
 		"managed artifact entry is missing", `"worker_id":"w-miss"`, `"worker_id":"w-legacy"`,
-		// The advisory tail keeps binding distinct from reusable status.
-		"applicability is matches_current_head and artifact_status is ok",
+		// The advisory tail keeps binding distinct from reusable status and
+		// scopes artifact_status to managed references, so legacy and
+		// absent indexes keep the recorded binding and pass result.
+		"the recorded result is a pass", "additionally needs artifact_status ok",
+		"legacy or absent artifact_index keeps its recorded binding and pass result",
 		"stays unproven even when bound to the current HEAD",
 	} {
 		if !strings.Contains(wake, want) {

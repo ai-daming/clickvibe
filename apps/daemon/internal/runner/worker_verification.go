@@ -152,8 +152,9 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 	}
 	return "\n\n" + phase + " (JSON data):\n" + string(data) +
 		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution. " +
-		"An execution is reusable proof only when applicability is matches_current_head and artifact_status is ok; " +
-		"a missing or invalid artifact entry stays unproven even when bound to the current HEAD.\n"
+		"An execution is reusable proof when applicability is matches_current_head and the recorded result is a pass: " +
+		"a managed reference additionally needs artifact_status ok; a legacy or absent artifact_index keeps its recorded binding and pass result, " +
+		"while a missing or invalid managed entry stays unproven even when bound to the current HEAD.\n"
 }
 
 // WorkerVerification contains only fields the Worker may report. The Task
