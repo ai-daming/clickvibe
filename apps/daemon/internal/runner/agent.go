@@ -38,7 +38,8 @@ type AgentRequest struct {
 	// credentialEnv carries the explicitly selected provider connection's
 	// variables. It is computed by the driver from the validated
 	// model_connections profile at start time; callers cannot set it.
-	credentialEnv map[string]string
+	credentialEnv  map[string]string
+	claudeSettings string
 
 	// Set by the driver after preparing directories for a fresh launch.
 	managed managedPaths

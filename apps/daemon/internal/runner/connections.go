@@ -20,6 +20,8 @@ import (
 // built-in provider entry.
 func profileKey(name string) string { return "clickvibe_" + name }
 
+const claudeProviderTokenEnv = "CLICKVIBE_CLAUDE_PROVIDER_TOKEN"
+
 // Ambient variables that would route the tool to a different peer when an
 // explicit profile is selected. They are stripped from the inherited child
 // environment so the selected endpoint is the only route.
@@ -91,10 +93,27 @@ func (cli CLI) applyConnection(cfg *SessionConfig, name string, conn config.Mode
 	env := map[string]string{}
 	switch cfg.Role.Backend {
 	case config.BackendClaude:
-		// The endpoint and token are the only route: process environment,
-		// never argv or files.
+		// Flag settings override the route in user and project settings while
+		// preserving their tool permissions. The helper resolves the selected
+		// credential at runtime without putting its value in the flag.
+		settings := struct {
+			Env          map[string]string `json:"env"`
+			APIKeyHelper string            `json:"apiKeyHelper"`
+		}{
+			Env:          make(map[string]string, len(claudeRouteEnv)),
+			APIKeyHelper: `printf '%s\n' "$` + claudeProviderTokenEnv + `"`,
+		}
+		for _, key := range claudeRouteEnv {
+			settings.Env[key] = ""
+		}
+		settings.Env["ANTHROPIC_BASE_URL"] = conn.BaseURL
+		raw, err := json.Marshal(settings)
+		if err != nil {
+			return nil, fmt.Errorf("encode Claude provider settings: %w", err)
+		}
+		cfg.claudeSettings = string(raw)
 		env["ANTHROPIC_BASE_URL"] = conn.BaseURL
-		env["ANTHROPIC_AUTH_TOKEN"] = value
+		env[claudeProviderTokenEnv] = value
 	case config.BackendCodex:
 		env[conn.CredentialEnv] = value
 	case config.BackendPi:

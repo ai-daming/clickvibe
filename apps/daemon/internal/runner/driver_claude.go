@@ -32,11 +32,8 @@ func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
 	if cfg.ReadOnly {
 		args = append(args, "--permission-mode", "plan", "--tools", "Read,Grep,Glob")
 	}
-	if cfg.Role.Provider != "" {
-		// An explicit provider endpoint must win over user/project settings,
-		// which would otherwise re-route ANTHROPIC_BASE_URL and
-		// ANTHROPIC_AUTH_TOKEN to their own peer.
-		args = append(args, "--setting-sources", "")
+	if cfg.claudeSettings != "" {
+		args = append(args, "--settings", cfg.claudeSettings)
 	}
 	if model := sessionModel(cfg); model != "" {
 		args = append(args, "--model", model)

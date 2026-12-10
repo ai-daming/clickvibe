@@ -5,8 +5,10 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,24 +35,47 @@ func TestModelConnectionLaunchDistinctEndpoints(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
 	t.Setenv("ANTHROPIC_DEFAULT_SONNET_MODEL", "ambient-sonnet")
 	cli := claudeConnectionCLI()
-	zhipu, err := cli.childEnv(AgentRequest{
-		Role: config.Role{Backend: config.BackendClaude, Provider: "zhipu", Model: "glm-5.3-flash"},
-		credentialEnv: map[string]string{
-			"ANTHROPIC_BASE_URL": "https://zhipu.example/api", "ANTHROPIC_AUTH_TOKEN": "zhipu-secret-value",
-		},
-	})
-	if err != nil {
-		t.Fatalf("zhipu childEnv: %v", err)
+	launchEnv := func(provider, model, token string) []string {
+		t.Helper()
+		request := AgentRequest{Role: config.Role{Backend: config.BackendClaude, Provider: provider, Model: model}}
+		connection := cli.ModelConnections[provider]
+		var err error
+		request.credentialEnv, err = cli.applyConnection(&request, provider, connection, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args, _ := claudeArgs(request)
+		settingsIndex := slices.Index(args, "--settings")
+		if settingsIndex < 0 || settingsIndex+1 >= len(args) || slices.Contains(args, "--setting-sources") {
+			t.Fatalf("Claude should override the route without dropping normal settings: %v", args)
+		}
+		var settings struct {
+			Env          map[string]string `json:"env"`
+			APIKeyHelper string            `json:"apiKeyHelper"`
+		}
+		if err := json.Unmarshal([]byte(args[settingsIndex+1]), &settings); err != nil {
+			t.Fatal(err)
+		}
+		if settings.Env["ANTHROPIC_BASE_URL"] != connection.BaseURL || !strings.Contains(settings.APIKeyHelper, claudeProviderTokenEnv) {
+			t.Fatalf("unexpected provider settings: %+v", settings)
+		}
+		for _, key := range claudeRouteEnv {
+			value, overridden := settings.Env[key]
+			if !overridden || key != "ANTHROPIC_BASE_URL" && value != "" {
+				t.Fatalf("Claude settings did not clear competing route variable %q", key)
+			}
+		}
+		if strings.Contains(strings.Join(args, " "), token) {
+			t.Fatal("provider credential appeared in process arguments")
+		}
+		env, err := cli.childEnv(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
 	}
-	deepseek, err := cli.childEnv(AgentRequest{
-		Role: config.Role{Backend: config.BackendClaude, Provider: "deepseek", Model: "claude-sonnet"},
-		credentialEnv: map[string]string{
-			"ANTHROPIC_BASE_URL": "https://deepseek.example/api", "ANTHROPIC_AUTH_TOKEN": "deepseek-secret-value",
-		},
-	})
-	if err != nil {
-		t.Fatalf("deepseek childEnv: %v", err)
-	}
+	zhipu := launchEnv("zhipu", "glm-5.3-flash", "zhipu-secret-value")
+	deepseek := launchEnv("deepseek", "deepseek-v4-pro", "deepseek-secret-value")
 	pick := func(env []string, key string) string {
 		for _, entry := range env {
 			if value, ok := strings.CutPrefix(entry, key+"="); ok {
@@ -66,7 +91,7 @@ func TestModelConnectionLaunchDistinctEndpoints(t *testing.T) {
 	if zhipuURL == deepseekURL {
 		t.Fatal("both profiles resolved to one endpoint")
 	}
-	if pick(zhipu, "ANTHROPIC_AUTH_TOKEN") != "zhipu-secret-value" || pick(deepseek, "ANTHROPIC_AUTH_TOKEN") != "deepseek-secret-value" {
+	if pick(zhipu, claudeProviderTokenEnv) != "zhipu-secret-value" || pick(deepseek, claudeProviderTokenEnv) != "deepseek-secret-value" {
 		t.Fatal("credentials did not follow the selected profile")
 	}
 	for _, env := range [][]string{zhipu, deepseek} {
@@ -86,7 +111,7 @@ func TestModelConnectionLaunchCompetingOverrideRejected(t *testing.T) {
 	_, err := cli.childEnv(AgentRequest{
 		Role: config.Role{Backend: config.BackendClaude, Provider: "zhipu", Model: "glm-5.3-flash"},
 		credentialEnv: map[string]string{
-			"ANTHROPIC_BASE_URL": "https://zhipu.example/api", "ANTHROPIC_AUTH_TOKEN": "zhipu-secret-value",
+			"ANTHROPIC_BASE_URL": "https://zhipu.example/api", claudeProviderTokenEnv: "zhipu-secret-value",
 		},
 		Env: map[string]string{"ANTHROPIC_BASE_URL": "https://rival.example"},
 	})
