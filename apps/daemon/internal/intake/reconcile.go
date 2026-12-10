@@ -37,7 +37,10 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 	if r.Status != statusWriteUnknown || r.Writing || r.Revision != decision.Revision {
 		return Session{}, store.ErrConflict
 	}
+	// Resolve before the settling transaction so the reopen decision sees the
+	// live target identity; the update itself stays free of I/O.
 	var issue github.IntakeIssue
+	var repo config.Repo
 	if decision.IssueNumber > 0 {
 		if r.WritePhase != writeIssue || s.LookupIssue == nil {
 			return Session{}, store.ErrConflict
@@ -53,8 +56,16 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 		if issue.Number != decision.IssueNumber || issue.URL == "" {
 			return Session{}, store.ErrConflict
 		}
+	} else if r.WritePhase == writeIssue && r.CreateTitle != "" {
+		repo, err = s.Resolve(ctx, r.Repo)
+		if err != nil {
+			return Session{}, err
+		}
 	}
 	updated, err := s.mutate(ctx, row, func(next *store.IntakeRow, r *record) error {
+		if r.Status != statusWriteUnknown || r.Writing || r.Revision != decision.Revision {
+			return store.ErrConflict
+		}
 		if issue.Number > 0 {
 			finishIssue(next, r, issue.Number, issue.URL)
 			return nil
@@ -62,11 +73,43 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 		if r.WritePhase == writeAttachment {
 			// Keep the uncertain file manual, even if the new scope is approved.
 			r.setAsset(r.UploadKey, "")
+			r.WritePhase, r.UploadKey = "", ""
+			r.Status, r.Error, r.Pending = statusCollecting, "", ""
+			clearApproval(r)
+			appendAssistant(r, "管理员已核对上次写入。请补充或复述建单范围，重新核对后可以确认建单。")
+			next.NextAt = 0
+			return nil
 		}
+		if validCreateJournal(*r) && r.validApproval() && createTargetUnchanged(repo, *r) {
+			// The operator confirmed no Issue was created. Fence abandoned
+			// lookups with a fresh operation marker, keep the exact approved
+			// payload and target, and carry the unchanged approval forward
+			// atomically with the revision bump: the requester's existing
+			// resume action continues without reconfirming the scope, and the
+			// revision change lets any later failure deliver a fresh notice.
+			fresh, markerErr := newIntakeMarker()
+			if markerErr != nil {
+				return markerErr
+			}
+			r.CreateMarker = fresh
+			r.CreateAttempts, r.CreateUnsent, r.LookedUp, r.CreateDispatchedAt = 0, false, false, 0
+			r.Writing, r.WritePhase, r.UploadKey = false, "", ""
+			r.Pending = pendingSummary
+			appendAssistant(r, "管理员已核对 GitHub，确认该建单请求未创建 Issue。回复「继续处理」将继续按已确认的范围建单。")
+			r.ApprovedRevision = r.Revision
+			r.Status, r.Error = statusPaused, ""
+			next.NextAt = 0
+			return nil
+		}
+		// Legacy record without a trustworthy journal, or a scope, target or
+		// approval that no longer matches: re-collect from scratch. Nothing
+		// dispatches under the prior authorization.
+		clearCreateJournal(r)
 		r.WritePhase, r.UploadKey = "", ""
 		r.Status, r.Error, r.Pending = statusCollecting, "", ""
 		clearApproval(r)
 		appendAssistant(r, "管理员已核对上次写入。请补充或复述建单范围，重新核对后可以确认建单。")
+		next.NextAt = 0
 		return nil
 	})
 	if err != nil {

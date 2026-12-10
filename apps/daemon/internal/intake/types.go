@@ -125,12 +125,30 @@ type record struct {
 	Assets             map[string]string `json:"assets,omitempty"`
 	Bound              bool              `json:"bound"`
 	BindingConflict    bool              `json:"binding_conflict"`
-	DuplicateNumber    int               `json:"duplicate_number"`
-	DuplicateChoice    string            `json:"duplicate_choice"`
-	Pending            string            `json:"pending"`
-	OfferAt            int64             `json:"offer_at"`
-	Preflight          bool              `json:"preflight"`
-	PreflightAt        int64             `json:"preflight_at"`
+	// Pending Issue-create journal. Every field below is persisted before
+	// the create POST and kept until the outcome is durably settled, so a
+	// resume can never regenerate a changed draft and an unknown outcome can
+	// be reconciled with the exact recorded evidence.
+	CreateMarker       string `json:"create_marker,omitempty"`
+	CreateTitle        string `json:"create_title,omitempty"`
+	CreateBody         string `json:"create_body,omitempty"`
+	CreateRepo         string `json:"create_repo,omitempty"`
+	CreateBranch       string `json:"create_branch,omitempty"`
+	CreateDispatchedAt int64  `json:"create_dispatched_at,omitempty"`
+	// CreateAttempts counts automatic dispatch attempts consumed by this
+	// operation; CreateUnsent records that the last failure positively
+	// proved the POST never began. LookedUp records that the automated
+	// bounded marker reconciliation read already completed for this unknown
+	// outcome, so restarts never loop the read.
+	CreateAttempts  int    `json:"create_attempts,omitempty"`
+	CreateUnsent    bool   `json:"create_unsent,omitempty"`
+	LookedUp        bool   `json:"create_looked_up,omitempty"`
+	DuplicateNumber int    `json:"duplicate_number"`
+	DuplicateChoice string `json:"duplicate_choice"`
+	Pending         string `json:"pending"`
+	OfferAt         int64  `json:"offer_at"`
+	Preflight       bool   `json:"preflight"`
+	PreflightAt     int64  `json:"preflight_at"`
 }
 
 // Pending kind values.
