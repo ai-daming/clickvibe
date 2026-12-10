@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -28,6 +29,31 @@ var ErrAuthorizationRevoked = errors.New("task no longer authorizes the queued c
 
 // ErrApprovalRequired identifies a managed entry that has no exact human approval.
 var ErrApprovalRequired = errors.New("merge queue requires approval of the reviewed head")
+
+// errSettingsChurn reports that the hot check settings kept changing while a
+// publish admission tried to compare and admit under one committed value.
+// Nothing was written: the affected entries stay queued or pending and the
+// caller can revisit them once the configuration settles.
+var errSettingsChurn = errors.New("mergequeue: check settings kept changing during publish admission")
+
+// maxStaleAdmissions bounds the publish admission comparisons when the hot
+// check settings keep changing between a check and its publish.
+const maxStaleAdmissions = 4
+
+// advancementConflict marks an ErrApprovalRequired that the publish gate
+// raised for a batch entry after routing it to its ready-to-merge state.
+// Submit treats it as an internal queue advancement conflict: an unrelated
+// submitter retries and the affected submitter's refreshed entry state
+// decides its own outcome.
+type advancementConflict struct{ err error }
+
+func (e *advancementConflict) Error() string { return e.err.Error() }
+func (e *advancementConflict) Unwrap() error { return e.err }
+
+func isAdvancementConflict(err error) bool {
+	var conflict *advancementConflict
+	return errors.As(err, &conflict)
+}
 
 type Request struct {
 	Lane, TaskID, Remote, Branch, Ref, Head, CheckCommand string
@@ -80,6 +106,188 @@ type Queue struct {
 	LogRoot              string
 	BeginPublish         func(context.Context) (context.Context, func(), error)
 	BeforeManagedPublish func(context.Context, store.MergeQueueEntry) error
+
+	// CurrentSettings serves the live hot settings of one repository: the
+	// shared node-wide check limit and the repo's queue options (check
+	// command, batch size, parallel checks). The repo is derived from the
+	// lane's first colon segment; a repo key contains no colon. A nil
+	// callback keeps the legacy static behavior driven by each Request —
+	// the standalone git-deliver entry point never wires one.
+	CurrentSettings func(repo string) (int, *config.GitMergeQueue)
+	// LockHotSettings takes the shared service read guard that serializes
+	// the final command comparison, the BeforeManagedPublish hook, and the
+	// durable write admission against a config publication. Release it
+	// before the Git write and its readback, so a committed settings change
+	// can complete while the remote write is pending. No check and no
+	// remote operation may run while the guard is held.
+	LockHotSettings func() func()
+
+	// gate coordinates live check admission below the shared node cap and
+	// the per-lane cap; nil until first live use.
+	mu   sync.Mutex
+	gate *checkGate
+}
+
+// NotifySettingsChanged wakes every live check waiter after a committed
+// configuration change. A raised cap admits pending demand — including
+// speculative batches — immediately; a lowered cap simply stops new
+// admissions until draining falls below both caps. The service must call it
+// only after the new configuration is fully committed, so no waiter ever
+// observes a partially applied change.
+func (q *Queue) NotifySettingsChanged() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	gate := q.gate
+	q.mu.Unlock()
+	if gate != nil {
+		gate.broadcast()
+	}
+}
+
+// checkGate admits integration checks under live capacity settings: one
+// shared node-wide cap and one cap per lane. Waiters re-read the caps on
+// every wake, so a raise admits blocked demand and a lower admits only once
+// draining falls below both caps.
+type checkGate struct {
+	mu    sync.Mutex
+	total int            // running checks across the node
+	lanes map[string]int // running checks per lane
+	wake  chan struct{}  // closed on every release or settings change
+}
+
+func newCheckGate() *checkGate {
+	return &checkGate{lanes: make(map[string]int), wake: make(chan struct{})}
+}
+
+func (g *checkGate) broadcast() {
+	g.mu.Lock()
+	close(g.wake)
+	g.wake = make(chan struct{})
+	g.mu.Unlock()
+}
+
+// acquire admits one check for the lane below both caps, re-reading the
+// caps after every wake. The returned release func is idempotent.
+func (g *checkGate) acquire(ctx context.Context, lane string, caps func() (int, int)) (func(), error) {
+	for {
+		nodeCap, laneCap := caps()
+		g.mu.Lock()
+		if g.total < nodeCap && g.lanes[lane] < laneCap {
+			g.total++
+			g.lanes[lane]++
+			g.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					g.mu.Lock()
+					g.total--
+					g.lanes[lane]--
+					g.mu.Unlock()
+					g.broadcast()
+				})
+			}, nil
+		}
+		wake := g.wake
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wake:
+		}
+	}
+}
+
+// live reports whether this queue serves hot settings at all.
+func (q *Queue) live() bool { return q != nil && q.CurrentSettings != nil }
+
+func (q *Queue) liveGate() *checkGate {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.gate == nil {
+		q.gate = newCheckGate()
+	}
+	return q.gate
+}
+
+// laneSettings resolves the live settings for a request's lane repo. The
+// settings result is nil when the repo has no committed queue options, in
+// which case every per-repo value falls back to the request's own.
+func (q *Queue) laneSettings(req Request) (int, *config.GitMergeQueue) {
+	if !q.live() {
+		return 0, nil
+	}
+	repo, _, _ := strings.Cut(req.Lane, ":")
+	return q.CurrentSettings(repo)
+}
+
+// batchSize is the group size for the next formed group; groups already
+// formed keep the size they were formed with.
+func (q *Queue) batchSize(req Request) int {
+	if _, settings := q.laneSettings(req); settings != nil && settings.BatchSize >= 1 {
+		return settings.BatchSize
+	}
+	return req.BatchSize
+}
+
+// parallelChecks is the per-lane check capacity.
+func (q *Queue) parallelChecks(req Request) int {
+	if _, settings := q.laneSettings(req); settings != nil && settings.ParallelChecks >= 1 {
+		return settings.ParallelChecks
+	}
+	return req.ParallelChecks
+}
+
+// checkCommand is the command current for the next admitted check, or for a
+// publish admission comparison.
+func (q *Queue) checkCommand(req Request) string {
+	if _, settings := q.laneSettings(req); settings != nil && strings.TrimSpace(settings.CheckCommand) != "" {
+		return settings.CheckCommand
+	}
+	return req.CheckCommand
+}
+
+// lockHot returns a no-op release when no service guard is wired.
+func (q *Queue) lockHot() func() {
+	if q.LockHotSettings == nil {
+		return func() {}
+	}
+	return q.LockHotSettings()
+}
+
+// acquireCheck admits one integration check. Live mode admits below both
+// the shared node cap and the lane's own cap and wakes on every release or
+// settings change; legacy mode keeps the static node-wide semaphore.
+func (q *Queue) acquireCheck(ctx context.Context, req Request) (func(), error) {
+	if !q.live() {
+		select {
+		case q.checkSlots <- struct{}{}:
+			return func() { <-q.checkSlots }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return q.liveGate().acquire(ctx, req.Lane, func() (int, int) {
+		node, settings := q.laneSettings(req)
+		laneCap := req.ParallelChecks
+		if settings != nil && settings.ParallelChecks >= 1 {
+			laneCap = settings.ParallelChecks
+		}
+		return max(1, node), max(1, laneCap)
+	})
+}
+
+// resetCandidate restores a failed candidate's tracked state before a
+// revalidation so the newer command runs on the exact prepared content.
+// It is an optional repository capability.
+func (q *Queue) resetCandidate(ctx context.Context, c *Candidate) error {
+	if g, ok := q.git.(interface {
+		resetCandidate(context.Context, *Candidate) error
+	}); ok {
+		return g.resetCandidate(ctx, c)
+	}
+	return nil
 }
 
 func New(s *store.Store, git Git, checkLimit int) *Queue {
@@ -166,7 +374,11 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		switch {
 		case errors.Is(err, ErrPublishUnknown), errors.Is(err, ErrTargetMissing):
 			return Result{}, err
-		case errors.Is(err, ErrBaseMoved), errors.Is(err, store.ErrConflict):
+		case errors.Is(err, ErrBaseMoved), errors.Is(err, store.ErrConflict), isAdvancementConflict(err):
+			// An internal queue advancement conflict — including a publish
+			// gate that routed a batch entry to its ready-to-merge state —
+			// is not this submitter's failure: refresh on the next pass,
+			// where the lane advances past the routed entry.
 			select {
 			case <-ctx.Done():
 				return Result{}, ctx.Err()
@@ -189,7 +401,9 @@ func (q *Queue) advance(ctx context.Context, req Request) error {
 	if err := q.store.PruneMergeQueue(ctx, req.Lane); err != nil {
 		return err
 	}
-	ready, err := q.store.MergeQueueEntries(ctx, req.Lane, store.MergeQueued, req.BatchSize*req.ParallelChecks)
+	// The scheduling window uses the live hot settings; execution reads are
+	// serialized at publish admission instead.
+	ready, err := q.store.MergeQueueEntries(ctx, req.Lane, store.MergeQueued, q.batchSize(req)*q.parallelChecks(req))
 	if err != nil || len(ready) == 0 {
 		return err
 	}
@@ -252,17 +466,40 @@ func (q *Queue) reconcile(ctx context.Context, req Request, batch []store.MergeQ
 		defer outcome.candidate.Close()
 	}
 	if outcome.err != nil {
-		return fmt.Errorf("%w: rebuild previously attempted candidate: %w", ErrPublishUnknown, outcome.err)
+		// The replay re-ran the check under the command current at its
+		// admission; a committed change while it ran means the failure is
+		// stale. Revalidate the rebuilt candidate before any routing. A
+		// failed changed check after this verified non-landing then routes
+		// through the ordinary repair path with its diagnostics; anything
+		// else stays an uncertain rebuild for reconciliation.
+		outcome = q.revalidatedOutcome(ctx, req, outcome)
+		if outcome.err != nil {
+			if isRepairCause(outcome.err) {
+				if err := q.store.SetMergeQueueState(ctx, batch, store.MergePublishing, store.MergeQueued, base, head, ""); err != nil {
+					return err
+				}
+				return q.handleFailedCheck(ctx, req, base, batch, outcome.err)
+			}
+			return fmt.Errorf("%w: rebuild previously attempted candidate: %w", ErrPublishUnknown, outcome.err)
+		}
 	}
 	if outcome.candidate.Head != head {
 		return fmt.Errorf("%w: rebuilt candidate %s differs from the journaled candidate %s", ErrPublishUnknown, outcome.candidate.Head, head)
 	}
-	return q.publish(ctx, req, batch, outcome.candidate, false)
+	return q.publish(ctx, req, batch, outcome.candidate, false, outcome.command)
+}
+
+// isRepairCause reports whether a cause belongs to the permanent,
+// change-owned failures that route a batch to repair.
+func isRepairCause(err error) bool {
+	return errors.Is(err, ErrMergeConflict) || errors.Is(err, ErrChangeMoved) ||
+		errors.Is(err, ErrCheckFailed) || errors.Is(err, ErrInvalidChange)
 }
 
 type checkResult struct {
 	candidate *Candidate
 	err       error
+	command   string // check command this candidate was validated with
 }
 
 func changesOf(entries []store.MergeQueueEntry) []GitChange {
@@ -274,29 +511,37 @@ func changesOf(entries []store.MergeQueueEntry) []GitChange {
 }
 
 func (q *Queue) prepare(ctx context.Context, req Request, base string, prefix []store.MergeQueueEntry) checkResult {
-	select {
-	case q.checkSlots <- struct{}{}:
-		defer func() { <-q.checkSlots }()
-	case <-ctx.Done():
-		return checkResult{err: ctx.Err()}
+	release, err := q.acquireCheck(ctx, req)
+	if err != nil {
+		return checkResult{err: err}
 	}
+	defer release()
 
 	ctx, stop := context.WithTimeout(ctx, 20*time.Minute)
 	defer stop()
+	// The command is read at admission, so a check that waited for capacity
+	// starts under the command current when its turn comes.
+	command := q.checkCommand(req)
 	candidate, err := q.git.Prepare(ctx, req.Remote, req.Branch, base, changesOf(prefix))
 	if err == nil {
-		err = q.git.Check(ctx, candidate, req.CheckCommand)
+		err = q.git.Check(ctx, candidate, command)
 	}
-	return checkResult{candidate: candidate, err: err}
+	return checkResult{candidate: candidate, err: err, command: command}
 }
 
 // Validate ordered prefixes in parallel. A later result is eligible to
 // publish only after the checked prefix ahead of it has been published.
+// Each group takes the batch size current when it is formed; groups already
+// formed keep their size. Groups beyond the first are speculative demand:
+// their checks wait for live capacity and start when a raise or a release
+// wakes them.
 func (q *Queue) process(ctx context.Context, req Request, base string, ready []store.MergeQueueEntry) error {
 	checkCtx, stopChecks := context.WithCancel(ctx)
-	batches := make([]<-chan checkResult, 0, req.ParallelChecks)
-	for end := req.BatchSize; ; end += req.BatchSize {
-		end = min(end, len(ready))
+	batches := make([]<-chan checkResult, 0, q.parallelChecks(req))
+	sizes := make([]int, 0, cap(batches))
+	for start := 0; ; {
+		end := min(start+q.batchSize(req), len(ready))
+		sizes = append(sizes, end-start)
 		result := make(chan checkResult, 1)
 		batches = append(batches, result)
 		go func(prefix []store.MergeQueueEntry) {
@@ -305,6 +550,7 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 		if end == len(ready) {
 			break
 		}
+		start = end
 	}
 	consumed := 0
 	defer func() {
@@ -319,43 +565,55 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 
 	previous := base
 	for start, index := 0, 0; index < len(batches); index++ {
-		end := min(start+req.BatchSize, len(ready))
+		end := start + sizes[index]
 		outcome := <-batches[index]
 		consumed++
 		current := ready[start:end]
 		if outcome.err != nil {
-			if outcome.candidate != nil {
-				_ = outcome.candidate.Close()
-			}
 			stopChecks()
-			if errors.Is(outcome.err, errCheckProxy) {
-				// Proxy failures leave the current batch queued, including
-				// when an earlier prefix has already landed.
-				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
-			}
-			if start > 0 {
-				// A cumulative prefix may have failed on a source ref
-				// that has since landed. Test only these entries on the
-				// published tip before assigning responsibility.
-				outcome = q.prepare(ctx, req, previous, current)
+			// A failed check recorded under an obsolete command cannot
+			// force repair: revalidate the exact prepared candidate under
+			// the command current now before assigning responsibility.
+			outcome = q.revalidatedOutcome(ctx, req, outcome)
+			if outcome.err != nil {
 				if outcome.candidate != nil {
-					defer outcome.candidate.Close()
+					_ = outcome.candidate.Close()
 				}
-				if outcome.err == nil {
-					outcome.err = q.publish(ctx, req, current, outcome.candidate, true)
+				if errors.Is(outcome.err, errCheckProxy) {
+					// Proxy failures leave the current batch queued, including
+					// when an earlier prefix has already landed.
+					return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
+				}
+				if start > 0 {
+					// A cumulative prefix may have failed on a source ref
+					// that has since landed. Test only these entries on the
+					// published tip before assigning responsibility.
+					outcome = q.prepare(ctx, req, previous, current)
+					if outcome.candidate != nil {
+						defer outcome.candidate.Close()
+					}
 					if outcome.err == nil {
-						return nil
+						outcome.err = q.publish(ctx, req, current, outcome.candidate, true, outcome.command)
+						if outcome.err == nil {
+							return nil
+						}
 					}
 				}
+				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
 			}
-			return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
 		}
 
 		next := outcome.candidate.Head
 		outcome.candidate.Base = previous
-		err := q.publish(ctx, req, current, outcome.candidate, true)
+		err := q.publish(ctx, req, current, outcome.candidate, true, outcome.command)
 		_ = outcome.candidate.Close()
 		if errors.Is(err, ErrChangeMoved) {
+			stopChecks()
+			return q.handleFailedCheck(ctx, req, previous, current, err)
+		}
+		if errors.Is(err, ErrCheckFailed) {
+			// The stale-check revalidation inside publish failed under the
+			// command current now: route as an ordinary failed check.
 			stopChecks()
 			return q.handleFailedCheck(ctx, req, previous, current, err)
 		}
@@ -372,7 +630,7 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 		return err
 	}
 	switch {
-	case errors.Is(cause, ErrMergeConflict), errors.Is(cause, ErrChangeMoved), errors.Is(cause, ErrCheckFailed), errors.Is(cause, ErrInvalidChange):
+	case isRepairCause(cause):
 	default:
 		return cause
 	}
@@ -412,16 +670,23 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 		defer outcome.candidate.Close()
 	}
 	if outcome.err != nil {
-		return q.handleFailedCheck(ctx, req, base, left, outcome.err)
+		// A committed settings change while this check ran means the failure
+		// is stale: revalidate the exact candidate before assigning repair.
+		outcome = q.revalidatedOutcome(ctx, req, outcome)
+		if outcome.err != nil {
+			return q.handleFailedCheck(ctx, req, base, left, outcome.err)
+		}
 	}
-	err := q.publish(ctx, req, left, outcome.candidate, true)
-	if errors.Is(err, ErrChangeMoved) {
+	err := q.publish(ctx, req, left, outcome.candidate, true, outcome.command)
+	if errors.Is(err, ErrChangeMoved) || errors.Is(err, ErrCheckFailed) {
 		return q.handleFailedCheck(ctx, req, base, left, err)
 	}
 	return err
 }
 
-func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQueueEntry, candidate *Candidate, claim bool) error {
+func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQueueEntry, candidate *Candidate, claim bool, checkCommand string) error {
+	// checkCommand is the command the candidate was last validated with;
+	// admission compares it against the command current under the guard.
 	verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
 	err := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
 	stopVerify()
@@ -454,23 +719,51 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 			}
 		}
 	}
-	if q.BeforeManagedPublish != nil {
-		for _, entry := range entries {
-			if entry.Managed {
-				entry.Base = base
-				if err := q.BeforeManagedPublish(ctx, entry); err != nil {
-					if !claim {
-						return fmt.Errorf("%w: revalidate recorded publish: %v", ErrPublishUnknown, err)
-					}
-					return err
-				}
+	// Admission serializes the final command comparison, the managed review
+	// hook, and the durable write claim against a config publication. The
+	// guard is always released before the remote write and its readback, so
+	// a committed settings change can complete while the push is pending. A
+	// comparison mismatch means the recorded check is stale: the guard is
+	// dropped, the exact publish candidate is revalidated under the command
+	// current now, the source refs are re-verified because the re-run
+	// materially delays the write, and admission retries.
+	for attempt := 0; ; attempt++ {
+		release := q.lockHot()
+		live := q.checkCommand(req)
+		if live == checkCommand {
+			err := q.admitPublish(ctx, entries, candidate, claim)
+			release()
+			if err != nil {
+				return err
 			}
+			break
 		}
-	}
-	if claim {
-		if err := q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
-			return err
+		release()
+		if attempt+1 >= maxStaleAdmissions {
+			if !claim {
+				return fmt.Errorf("%w: %w", ErrPublishUnknown, errSettingsChurn)
+			}
+			return errSettingsChurn
 		}
+		checkCtx, stopCheck := context.WithTimeout(ctx, 20*time.Minute)
+		checkErr := q.git.Check(checkCtx, candidate, live)
+		stopCheck()
+		if checkErr != nil {
+			if !claim {
+				return fmt.Errorf("%w: revalidate recorded publish under the current command: %w", ErrPublishUnknown, checkErr)
+			}
+			return checkErr
+		}
+		verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
+		verr := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
+		stopVerify()
+		if verr != nil {
+			if !claim {
+				return fmt.Errorf("%w: verify source of previously attempted publish: %w", ErrPublishUnknown, verr)
+			}
+			return verr
+		}
+		checkCommand = live
 	}
 	publishCtx, stopPublish := context.WithTimeout(ctx, 2*time.Minute)
 	err = q.git.Publish(publishCtx, req.Remote, req.Branch, candidate)
@@ -515,6 +808,70 @@ func (q *Queue) inspect(ctx context.Context, req Request, candidate string) (str
 	readCtx, stop := context.WithTimeout(ctx, 45*time.Second)
 	defer stop()
 	return q.git.Inspect(readCtx, req.Remote, req.Branch, candidate)
+}
+
+// admitPublish runs the managed review hook for every entry and, on a fresh
+// claim, durably admits the write by recording the publishing intent with
+// the exact base and candidate proof. It must run under the hot settings
+// guard. A gate refusal that routed an entry to its ready-to-merge state is
+// returned as an advancement conflict: on a fresh claim nothing was written,
+// and a pending intent releases its journal first so the lane can advance
+// past the routed entry.
+func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntry, candidate *Candidate, claim bool) error {
+	if q.BeforeManagedPublish != nil {
+		for _, entry := range entries {
+			if !entry.Managed {
+				continue
+			}
+			entry.Base = candidate.Base
+			err := q.BeforeManagedPublish(ctx, entry)
+			if err == nil {
+				continue
+			}
+			if !claim {
+				if errors.Is(err, ErrApprovalRequired) {
+					// The routed entry must not keep the lane's pending
+					// journal hostage: release the recorded intent so the
+					// next advance prunes it and progresses the rest.
+					if qerr := q.store.SetMergeQueueState(ctx, entries, store.MergePublishing, store.MergeQueued, candidate.Base, candidate.Head, ""); qerr != nil {
+						return qerr
+					}
+					return &advancementConflict{err}
+				}
+				return fmt.Errorf("%w: revalidate recorded publish: %v", ErrPublishUnknown, err)
+			}
+			if errors.Is(err, ErrApprovalRequired) {
+				return &advancementConflict{err}
+			}
+			return err
+		}
+	}
+	if claim {
+		return q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, candidate.Base, candidate.Head, "")
+	}
+	return nil
+}
+
+// revalidatedOutcome resolves a failed check result against the command
+// current now. A failure recorded under an obsolete command cannot force
+// repair: the exact prepared candidate is restored and revalidated under
+// the live command. Passing leaves the outcome publishable; a fresh failure
+// or a non-check failure is returned unchanged for ordinary routing.
+func (q *Queue) revalidatedOutcome(ctx context.Context, req Request, outcome checkResult) checkResult {
+	var failure *checkFailure
+	live := q.checkCommand(req)
+	if outcome.candidate == nil || !errors.As(outcome.err, &failure) || live == outcome.command {
+		return outcome
+	}
+	if err := q.resetCandidate(ctx, outcome.candidate); err != nil {
+		return checkResult{candidate: outcome.candidate, err: err, command: outcome.command}
+	}
+	checkCtx, stop := context.WithTimeout(ctx, 20*time.Minute)
+	defer stop()
+	if err := q.git.Check(checkCtx, outcome.candidate, live); err != nil {
+		return checkResult{candidate: outcome.candidate, err: err, command: live}
+	}
+	return checkResult{candidate: outcome.candidate, command: live}
 }
 
 func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) (bool, error) {

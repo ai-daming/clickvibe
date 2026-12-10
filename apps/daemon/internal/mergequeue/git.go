@@ -656,6 +656,23 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 	return nil
 }
 
+// resetCandidate restores the candidate's tracked index and worktree to
+// its exact prepared HEAD after a failed check, so a revalidation under a
+// newer command observes the prepared content instead of the failed run's
+// leftovers. HEAD never moves and untracked output stays; Close still
+// removes only the worktree Prepare owns.
+func (g Git) resetCandidate(ctx context.Context, c *Candidate) error {
+	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
+		return errors.New("mergequeue: candidate not created by Prepare")
+	}
+	resetCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	if _, err := g.git(resetCtx, c.Dir, "reset", "--hard", "HEAD"); err != nil {
+		return fail(err, "restore candidate worktree")
+	}
+	return nil
+}
+
 // checkEarlyRecordLimit bounds the retained first stderr record.
 const checkEarlyRecordLimit = 1024
 

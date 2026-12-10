@@ -71,6 +71,8 @@ func (g *queueTestGit) Check(_ context.Context, candidate *Candidate, _ string) 
 
 func (g *queueTestGit) Verify(context.Context, string, []GitChange) error { return nil }
 
+func (g *queueTestGit) resetCandidate(context.Context, *Candidate) error { return nil }
+
 func (g *queueTestGit) Publish(_ context.Context, _, _ string, candidate *Candidate) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -570,7 +572,7 @@ func TestManagedQueueChecksIssueContractBeforeFirstPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer candidate.Close()
-	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, true)
+	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, true, req.CheckCommand)
 	if !errors.Is(err, blocked) || checked != entry.TaskID || git.publishCalls != 0 {
 		t.Fatalf("before publish: checked=%q writes=%d err=%v", checked, git.publishCalls, err)
 	}
@@ -594,7 +596,7 @@ func TestManagedQueueRechecksEvidenceBeforeReplayingPublish(t *testing.T) {
 		}
 		return errors.New("frozen contract changed")
 	}
-	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, false)
+	err = q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, false, req.CheckCommand)
 	if !errors.Is(err, ErrPublishUnknown) || calls != 1 || git.publishCalls != 0 {
 		t.Fatalf("replay calls=%d writes=%d error=%v", calls, git.publishCalls, err)
 	}
