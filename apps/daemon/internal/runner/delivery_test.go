@@ -423,6 +423,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 							remote.pr.ChecksGreen = true
 						}
 						if scenario.reviewWait && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, `"lead_coordination":true`) {
+								return Result{}, errors.New("the reviewer blocker was not delegated to the Lead")
+							}
+							return Result{Text: `{"status":"answer","summary":"The external test service still needs human intervention."}`}, nil
+						}
+						if scenario.reviewWait && leadCalls == 3 {
 							if !strings.Contains(req.Prompt, "External test service restored") {
 								return Result{}, errors.New("review WAIT reply did not reach the Lead")
 							}
@@ -568,7 +574,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					attention, err := db.OpenAttention(ctx, final.ID)
 					if err != nil || !strings.Contains(attention.Prompt, "Restore the external test service") ||
 						final.State != store.NeedsInput || final.ReviewRounds != 0 ||
-						leadCalls != 1 || reviews != 1 || remote.merged != 0 {
+						leadCalls != 2 || reviews != 1 || remote.merged != 0 {
 						t.Fatalf("WAIT did not pause for a human reply: %+v, attention: %+v (%v)", final, attention, err)
 					}
 					action, payload = "reply", []byte(`{"text":"External test service restored"}`)
@@ -759,7 +765,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			wantRounds, wantText := 2, "fixed"
 			if scenario.reviewWait {
 				wantRounds, wantText = 1, "draft"
-				if leadCalls != 2 || reviews != 2 {
+				if leadCalls != 3 || reviews != 2 {
 					t.Fatalf("WAIT did not route through the Lead before the second review: %d Lead calls, %d reviews", leadCalls, reviews)
 				}
 			}

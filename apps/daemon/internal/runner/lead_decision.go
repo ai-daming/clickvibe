@@ -65,6 +65,11 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		}
 		switch verdict.Status {
 		case "answer":
+			if plan.GitHubScope != nil && plan.GitHubScope.reviewHandoff && len(plan.GitHubScope.Fields) > 0 {
+				// Continue the automatic review handoff with the authorization
+				// recorded. The normal nudge starts the edit proposal turn.
+				break
+			}
 			if c.config.Answer == nil {
 				return errors.New("answer callback is unavailable")
 			}
@@ -103,7 +108,7 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		if verdict.Status == "answer" && settledState == store.Running && len(c.runningWorkerIDs()) == 0 {
 			message := "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete."
 			if plan.GitHubScope != nil {
-				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
+				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. For an authorized edit, cite that turn as authorization_turn_id in github_edits on done. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
 			}
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{"message": message})
 		}

@@ -360,13 +360,15 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	round := task.ReviewRounds + 1
 	var state, kind, prompt, resume string
 	var pause error
-	// A Markdown blank line with a space distinguishes synthesized prompts
-	// from the legacy exact match, which can reinsert raw verdict fields.
-	const reviewPauseSeparator = "\n \n"
 	switch {
 	case verdict.Decision == review.Wait:
-		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
+		state, resume = store.Running, store.Reviewing
+		previous, _ := review.Parse(task.ReviewReport)
+		if prior := task.ReviewerVerification; prior != nil && prior.ReviewBinding == detail.ReviewBinding &&
+			prior.PRDigest == digest && previous != nil && previous.Decision == review.Wait {
+			// The Lead has already had a chance to act on this snapshot.
+			state, kind, prompt = store.NeedsInput, store.NeedsInput, reviewWaitAttention(verdict, task)
+		}
 	case evidenceMissing:
 		reason := reviewVerificationPauseReason(reviewPhaseLabel, detail)
 		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reason, store.Reviewing
@@ -422,6 +424,20 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 			"round":       round,
 			"summary":     summarizeExecutionError(verdict.DecisionBrief),
 		}
+		if verdict.Decision == review.Wait && state == store.Running {
+			event["lead_coordination"] = true
+			inputID, _, err := tx.WorkerInputBoundary(current.ID)
+			if err != nil {
+				return false, err
+			}
+			input, err := tx.DeliveredLeadInput(current.ID, inputID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return false, err
+			}
+			if trustedLeadReply(input) {
+				event["human_input_id"] = inputID
+			}
+		}
 		if len(runID) > 0 && runID[0] > 0 {
 			event["review_run_id"] = runID[0]
 		}
@@ -448,6 +464,14 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		return e.afterReview(ctx, task, repo, ws)
 	}
 	return nil
+}
+
+// The space on the blank line distinguishes synthesized prompts from the
+// legacy exact match, which can reinsert raw verdict fields.
+const reviewPauseSeparator = "\n \n"
+
+func reviewWaitAttention(verdict *review.Verdict, task *store.Task) string {
+	return reviewwait.LeadReplyHeading + reviewPauseSeparator + reviewAttentionContent(verdict, task)
 }
 
 // enqueueReview is the best-effort legacy replay entry repairing milestones

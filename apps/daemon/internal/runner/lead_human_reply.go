@@ -76,14 +76,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		task.State, task.ResumeState = store.Reviewing, ""
 		return tx.SaveTask(&task)
 	}
-	if prompt := waitBlockerSummary(task.ReviewReport); prompt != "" {
-		// A verdict committed while a reply was pending may never have
-		// published its WAIT. This is the first Attention for that decision.
+	if prior, err := review.Parse(task.ReviewReport); err == nil && prior.Decision == review.Wait {
+		// The Lead completed a dialogue without clearing the review blocker.
 		task.State, task.ResumeState = store.NeedsInput, store.Reviewing
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		return tx.NewAttention(task, store.NeedsInput, prompt)
+		return tx.NewAttention(task, store.NeedsInput, reviewWaitAttention(prior, &task))
 	}
 	return nil
 }
@@ -141,17 +140,6 @@ func reviewPriorApproved(task store.Task) bool {
 	verdict, err := review.Parse(task.ReviewReport)
 	return err == nil && verdict != nil && verdict.Decision == review.Approve &&
 		task.ReviewedSHA != "" && verdict.Baseline == task.ReviewedSHA
-}
-
-// waitBlockerSummary derives a bounded, safe blocker text from a recorded
-// review report: the WAIT decision brief when the report parses as a WAIT
-// verdict, an empty string otherwise.
-func waitBlockerSummary(report string) string {
-	verdict, err := review.Parse(report)
-	if err != nil || verdict == nil || verdict.Decision != review.Wait {
-		return ""
-	}
-	return safeAttentionReport(verdict.DecisionBrief)
 }
 
 // enterExplicitReview hands a recorded, unchanged candidate to the review

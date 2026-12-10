@@ -5,6 +5,40 @@ import (
 	"testing"
 )
 
+func TestReviewCoordinationRoutesPendingLeadAfterReviewReadmission(t *testing.T) {
+	db := openTestStore(t, 25)
+	task := seedLeadMailboxTask(t, db, "test/review-coordination")
+	if err := db.Change(t.Context(), func(tx *Tx) error {
+		for _, tc := range []struct {
+			payload string
+			route   bool
+		}{
+			{`{"decision":"WAIT"}`, false},
+			{`{"decision":"WAIT","lead_coordination":true}`, true},
+		} {
+			if _, err := tx.EnqueueActorMessage(ActorMessage{
+				TaskID: task.ID, ToActorID: LeadActorID(task.ID),
+				Kind: MailboxReviewOutcome, Payload: json.RawMessage(tc.payload),
+			}); err != nil {
+				return err
+			}
+			routed, err := tx.RoutePendingLeadReply(&task)
+			if err != nil {
+				return err
+			}
+			if routed != tc.route {
+				t.Errorf("route for %s = %v, want %v", tc.payload, routed, tc.route)
+			}
+		}
+		if task.State != Running || task.ResumeState != Reviewing {
+			t.Errorf("review coordination routed to %s/%s", task.State, task.ResumeState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // mailboxHumanReply enqueues one typed LeadReply mailbox message to the task's
 // Lead, mirroring the HITL natural-reply path without its channel wiring.
 func mailboxHumanReply(t *testing.T, db *Store, taskID string, reply LeadReply) {
