@@ -124,6 +124,11 @@ const (
 	DefaultGitMergeQueueParallelChecks = 2
 )
 
+// DefaultGitMergeQueueMaxChecks is the startup default for the node-level
+// merge-queue check budget. A reload file that omits or nulls the member
+// resets to it instead of keeping the prior value.
+const DefaultGitMergeQueueMaxChecks = 4
+
 // Repo is the fully-resolved per-repository configuration. Defaults are
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
@@ -427,7 +432,7 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	cfg.MaxConcurrentPiTurns = limit
-	cfg.GitMergeQueueMaxChecks = 4
+	cfg.GitMergeQueueMaxChecks = DefaultGitMergeQueueMaxChecks
 	if raw.GitMergeQueueMaxChecks != nil {
 		if *raw.GitMergeQueueMaxChecks < 1 || *raw.GitMergeQueueMaxChecks > 256 {
 			return Config{}, fmt.Errorf("config: git_merge_queue_max_checks must be between 1 and 256")

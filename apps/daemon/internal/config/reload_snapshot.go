@@ -45,9 +45,13 @@ type hotLists struct {
 // runs (the startup config until the first publication). The result carries
 // a complete immutable Baseline for ApplyHotSettings:
 //
-//   - Node capacity, Pi turn limit and git_merge_queue_max_checks: an
-//     omitted value keeps the baseline value; a present value validates with
-//     the startup rules (positive capacity, positive turns, checks 1–256).
+//   - Node capacity and the Pi turn limit follow the legacy reload rules:
+//     an omitted value resolves to its shared startup default (3 and 4) and
+//     a present value validates with the startup rules. Both resolved values
+//     are carried into the snapshot baseline. git_merge_queue_max_checks
+//     follows the shared startup default DefaultGitMergeQueueMaxChecks on
+//     omission or null, so a repeated read after a custom cap resets it, and
+//     a present value validates with the startup 1–256 range.
 //   - protected_paths, protected_branches and authorized_responders are
 //     recomputed from the current file on every successful reload with the
 //     startup inheritance semantics: an explicit repo list, including the
@@ -82,8 +86,8 @@ func ReloadSnapshot(path string, baseline Config) (HotSettings, error) {
 	if err != nil {
 		return HotSettings{}, err
 	}
-	queueMax := baseline.GitMergeQueueMaxChecks
-	if len(doc.GitMergeQueueMaxChecks) != 0 {
+	queueMax := DefaultGitMergeQueueMaxChecks
+	if jsonMemberPresent(doc.GitMergeQueueMaxChecks) {
 		var requested int
 		if err := json.Unmarshal(doc.GitMergeQueueMaxChecks, &requested); err != nil || requested < 1 || requested > 256 {
 			return HotSettings{}, fmt.Errorf("config: git_merge_queue_max_checks must be between 1 and 256")
@@ -103,6 +107,7 @@ func ReloadSnapshot(path string, baseline Config) (HotSettings, error) {
 	caps := make(map[string]int, len(entries))
 	next := cloneBaseline(baseline)
 	next.MaxConcurrentTasks = capacity
+	next.MaxConcurrentPiTurns = piTurns
 	next.GitMergeQueueMaxChecks = queueMax
 	for i, data := range entries {
 		var entry reloadRepoDoc
@@ -173,16 +178,21 @@ func overlayRepoEntry(live Repo, entry reloadRepoDoc, defaults hotLists) (Repo, 
 		return Repo{}, err
 	}
 	applyHotList(&updated.AuthorizedResponders, responders, defaults.AuthorizedResponders, []string{})
-	edit, err := decodeQueueEdit(entry.GitMergeQueue)
-	if err != nil {
-		return Repo{}, err
-	}
-	if edit != nil && live.Enabled && live.GitMergeQueue != nil {
-		merged, err := resolveQueueEdit(*live.GitMergeQueue, edit)
+	// Relevance precedes decoding: queue config on a startup-disabled,
+	// queue-less or unknown repo shape is skipped entirely so a malformed
+	// value there never invalidates the other hot changes in the snapshot.
+	if live.Enabled && live.GitMergeQueue != nil {
+		edit, err := decodeQueueEdit(entry.GitMergeQueue)
 		if err != nil {
 			return Repo{}, err
 		}
-		updated.GitMergeQueue = &merged
+		if edit != nil {
+			merged, err := resolveQueueEdit(*live.GitMergeQueue, edit)
+			if err != nil {
+				return Repo{}, err
+			}
+			updated.GitMergeQueue = &merged
+		}
 	}
 	if err := validateRepo(updated); err != nil {
 		return Repo{}, err
@@ -222,13 +232,18 @@ func applyHotList(dst *[]string, explicit, inherited, fallback []string) {
 }
 
 // decodeReloadDefaults reads the explicit list members of the reload
-// defaults block. Absent, null and non-object blocks contribute nothing, so
-// managed repos keep their live values.
+// defaults block. Absent and null blocks contribute nothing; any other
+// non-object shape is malformed and rejects the snapshot, because silently
+// ignoring it would let the empty fallback remove protection that the
+// operator meant to keep. The narrow loaders keep their historical tolerance.
 func decodeReloadDefaults(raw json.RawMessage) (hotLists, error) {
 	trimmed := bytes.TrimSpace(raw)
 	var lists hotLists
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return lists, nil
+	}
+	if trimmed[0] != '{' {
+		return hotLists{}, fmt.Errorf("config: defaults must be a JSON object")
 	}
 	var doc struct {
 		ProtectedPaths       json.RawMessage `json:"protected_paths"`
@@ -271,7 +286,10 @@ func decodeHotList(raw json.RawMessage, field string) ([]string, error) {
 }
 
 // decodeQueueEdit returns nil for an absent or null git_merge_queue member,
-// which preserves the live queue tuning and enablement.
+// which preserves the live queue tuning and enablement. Callers must check
+// startup relevance first: queue config on a startup-disabled, queue-less or
+// unknown repo is skipped without decoding, so a malformed value there never
+// invalidates the reload.
 func decodeQueueEdit(raw json.RawMessage) (*reloadQueueDoc, error) {
 	if !jsonMemberPresent(raw) {
 		return nil, nil
@@ -289,8 +307,10 @@ func decodeQueueEdit(raw json.RawMessage) (*reloadQueueDoc, error) {
 // including a blank one, fails, and omitted, null or zero batch/parallel
 // follow the startup defaults rather than the live tuning. A remote-only or
 // sparse tune edit without a command preserves every field it omits at its
-// live value. Present tuning validates with the startup ranges in both
-// shapes.
+// live value; an explicitly null check_command counts as omitted, so it is a
+// sparse edit and keeps the live command, while an explicit blank string is
+// an invalid value and fails. Present tuning validates with the startup
+// ranges in both shapes.
 func resolveQueueEdit(live GitMergeQueue, edit *reloadQueueDoc) (GitMergeQueue, error) {
 	merged := live
 	fallbackBatch, fallbackParallel := live.BatchSize, live.ParallelChecks

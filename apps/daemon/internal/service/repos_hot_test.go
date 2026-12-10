@@ -87,9 +87,9 @@ func TestApplyHotSettingsPublishesAndKeepsPriorOnFailure(t *testing.T) {
 		t.Fatalf("persisted capacity = %+v, %v, want 5", settings, err)
 	}
 
-	// The second reload deletes every list member from the file: stale rules
-	// drop to the empty startup default while the queue keeps its live
-	// tuning, remote and enablement.
+	// The second reload omits the node budget: it resets to the shared
+	// startup default instead of keeping the custom 9, while the queue keeps
+	// its live tuning, remote and enablement.
 	if err := applyHot(t, repos, `{"max_concurrent_tasks":5,
 		"repos":[{"repo":"acme/queued","max_active_tasks":4}]}`); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func TestApplyHotSettingsPublishesAndKeepsPriorOnFailure(t *testing.T) {
 		t.Fatalf("second reload kept stale lists: %+v, %v", repo, err)
 	}
 	maxChecks, queue = repos.MergeQueueSettings("acme/queued")
-	if maxChecks != 9 || queue == nil || queue.CheckCommand != "make check" || queue.BatchSize != 4 {
+	if maxChecks != config.DefaultGitMergeQueueMaxChecks || queue == nil || queue.CheckCommand != "make check" || queue.BatchSize != 4 {
 		t.Fatalf("second reload queue settings = %d, %+v", maxChecks, queue)
 	}
 
@@ -115,7 +115,7 @@ func TestApplyHotSettingsPublishesAndKeepsPriorOnFailure(t *testing.T) {
 		t.Fatal("apply against a closed store must fail")
 	}
 	after := repos.Baseline()
-	if len(after.Repos) != len(prior.Repos) || after.MaxConcurrentTasks != 5 || after.GitMergeQueueMaxChecks != 9 {
+	if len(after.Repos) != len(prior.Repos) || after.MaxConcurrentTasks != 5 || after.GitMergeQueueMaxChecks != config.DefaultGitMergeQueueMaxChecks {
 		t.Fatalf("failed apply changed the baseline envelope: %+v", after)
 	}
 	rolled, ok := after.FindRepo("acme/queued")
@@ -124,7 +124,7 @@ func TestApplyHotSettingsPublishesAndKeepsPriorOnFailure(t *testing.T) {
 		t.Fatalf("failed apply changed repo state: %+v", rolled)
 	}
 	maxChecks, queue = repos.MergeQueueSettings("acme/queued")
-	if maxChecks != 9 || queue == nil || queue.CheckCommand != "make check" {
+	if maxChecks != config.DefaultGitMergeQueueMaxChecks || queue == nil || queue.CheckCommand != "make check" {
 		t.Fatalf("failed apply changed queue settings: %d, %+v", maxChecks, queue)
 	}
 }

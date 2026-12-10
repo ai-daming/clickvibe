@@ -45,18 +45,24 @@ func NewRepos(cfg config.Config, db *store.Store) Repos {
 // PublishFileCaps replaces the baseline caps of the startup-managed repos.
 // Repos constructed as literals retain their static configuration. The swap
 // builds on the current effective baseline, so an earlier hot snapshot's
-// protection lists and queue tuning survive, and claims observe the single
-// atomic swap without serializing against it.
+// protection lists and queue tuning survive.
 func (r Repos) PublishFileCaps(caps map[string]int) {
 	if r.reload == nil {
 		return
 	}
+	// Lock order matches ApplyHotSettings: hot write guard first, then the
+	// scheduler admission mutex, preserving the historical ordering in which
+	// claims never interleave with a caps publication.
 	r.reload.hotMu.Lock()
 	defer r.reload.hotMu.Unlock()
+	r.reload.admissionMu.Lock()
+	defer r.reload.admissionMu.Unlock()
 	r.publishFileCaps(caps)
 }
 
-// publishFileCaps performs the baseline swap. The caller holds admissionMu.
+// publishFileCaps performs the baseline swap. The caller holds the hot
+// write guard (hotMu); the exported entries also hold admissionMu so the
+// publication keeps its historical ordering against scheduler claims.
 // The swap builds on the current effective baseline, so protected lists and
 // queue tuning published by an earlier hot snapshot survive a later
 // caps-only publication.

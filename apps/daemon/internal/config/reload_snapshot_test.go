@@ -80,7 +80,7 @@ func TestReloadSnapshotResolvesHotFieldsAgainstBaseline(t *testing.T) {
 		t.Fatalf("node settings = %+v", settings)
 	}
 	next := *settings.Baseline
-	if len(next.Repos) != 3 || next.MaxConcurrentTasks != 5 || next.GitMergeQueueMaxChecks != 9 {
+	if len(next.Repos) != 3 || next.MaxConcurrentTasks != 5 || next.MaxConcurrentPiTurns != 2 || next.GitMergeQueueMaxChecks != 9 {
 		t.Fatalf("baseline envelope = %+v (%d repos)", next, len(next.Repos))
 	}
 
@@ -262,24 +262,97 @@ func TestReloadSnapshotValidatesResolvedReposWithStartupRules(t *testing.T) {
 	}
 }
 
-// TestReloadSnapshotRejectsNodeQueueMaxOutOfRange verifies the node-level
-// merge-queue check budget: omission keeps the baseline value, presence uses
-// the startup validation range, and an out-of-range value rejects the whole
-// snapshot.
-func TestReloadSnapshotRejectsNodeQueueMaxOutOfRange(t *testing.T) {
-	cfg := snapshotTestStartup(t) // startup max = 6
-	if settings := mustSnapshot(t, `{"max_concurrent_tasks":4}`, cfg); settings.Baseline.GitMergeQueueMaxChecks != 6 {
-		t.Fatalf("omitted queue max = %d, want baseline 6", settings.Baseline.GitMergeQueueMaxChecks)
+// TestReloadSnapshotNodeQueueMaxFollowsStartupDefault verifies the node
+// merge-queue check budget: omission and null resolve to the shared startup
+// default, so a repeated read after a custom cap resets it; a present value
+// applies and validates with the startup range.
+func TestReloadSnapshotNodeQueueMaxFollowsStartupDefault(t *testing.T) {
+	cfg := snapshotTestStartup(t) // startup config sets a custom budget of 6
+	first := mustSnapshot(t, `{"max_concurrent_tasks":4,"git_merge_queue_max_checks":9,"max_concurrent_pi_turns":2}`, cfg)
+	if first.Baseline.GitMergeQueueMaxChecks != 9 || first.Baseline.MaxConcurrentPiTurns != 2 {
+		t.Fatalf("custom budget read = %d/%d, want 9/2", first.Baseline.GitMergeQueueMaxChecks, first.Baseline.MaxConcurrentPiTurns)
+	}
+	// The repeated read omits the member: the snapshot resets to the shared
+	// startup default instead of keeping the prior custom value, and the
+	// omitted Pi turn limit resets to its shared default as well.
+	second := mustSnapshot(t, `{"max_concurrent_tasks":4}`, *first.Baseline)
+	if second.Baseline.GitMergeQueueMaxChecks != DefaultGitMergeQueueMaxChecks {
+		t.Fatalf("omitted budget = %d, want startup default %d", second.Baseline.GitMergeQueueMaxChecks, DefaultGitMergeQueueMaxChecks)
+	}
+	if second.Baseline.MaxConcurrentPiTurns != defaultMaxConcurrentPiTurns {
+		t.Fatalf("omitted Pi turns = %d, want startup default %d", second.Baseline.MaxConcurrentPiTurns, defaultMaxConcurrentPiTurns)
+	}
+	third := mustSnapshot(t, `{"max_concurrent_tasks":4,"git_merge_queue_max_checks":null}`, *second.Baseline)
+	if third.Baseline.GitMergeQueueMaxChecks != DefaultGitMergeQueueMaxChecks {
+		t.Fatalf("null budget = %d, want startup default %d", third.Baseline.GitMergeQueueMaxChecks, DefaultGitMergeQueueMaxChecks)
 	}
 	if settings := mustSnapshot(t, `{"max_concurrent_tasks":4,"git_merge_queue_max_checks":1}`, cfg); settings.Baseline.GitMergeQueueMaxChecks != 1 {
 		t.Fatal("present queue max must apply")
 	}
-	for _, value := range []string{"0", "-1", "257", `"9"`} {
+	for _, value := range []string{"0", "-1", "257", `"9"`, "1.5"} {
 		path := writeTempConfig(t, `{"max_concurrent_tasks":4,"git_merge_queue_max_checks":`+value+`}`)
 		settings, err := ReloadSnapshot(path, cfg)
 		if err == nil || settings.Baseline != nil || !strings.Contains(err.Error(), "git_merge_queue_max_checks must be between 1 and 256") {
 			t.Fatalf("queue max %s: settings = %+v, err = %v", value, settings, err)
 		}
+	}
+}
+
+// TestReloadSnapshotSkipsMalformedQueueOnIrrelevantRepos pins the relevance
+// ordering: a malformed queue value on a startup-disabled or queue-less repo
+// is skipped before decoding, so it never prevents the other hot changes in
+// the same snapshot from applying.
+func TestReloadSnapshotSkipsMalformedQueueOnIrrelevantRepos(t *testing.T) {
+	cfg := snapshotTestStartup(t)
+	settings := mustSnapshot(t, `{"max_concurrent_tasks":4,
+		"defaults":{"protected_paths":["kept/**"]},
+		"repos":[
+			{"repo":"acme/off","git_merge_queue":42},
+			{"repo":"acme/plain","git_merge_queue":[],"protected_paths":["plain/**"]}
+		]}`, cfg)
+	off := findBaseline(t, settings, "acme/off")
+	if queue := queueOf(t, *settings.Baseline, "acme/off"); queue.CheckCommand != "off-check" || queue.BatchSize != 2 {
+		t.Fatalf("disabled repo queue retuned: %+v", queue)
+	}
+	if !slices.Equal(off.ProtectedPaths, []string{"kept/**"}) {
+		t.Fatalf("disabled repo lists did not apply: %#v", off.ProtectedPaths)
+	}
+	plain := findBaseline(t, settings, "acme/plain")
+	if plain.GitMergeQueue != nil || !slices.Equal(plain.ProtectedPaths, []string{"plain/**"}) {
+		t.Fatalf("queue-less repo changed or lost its list edit: %+v", plain)
+	}
+}
+
+// TestReloadSnapshotRejectsMalformedDefaultsShape verifies the full loader
+// rejects a non-null non-object defaults block with a bounded field cause —
+// silently ignoring it would let the empty fallback remove protection —
+// while null stays tolerated and the narrow historical API keeps accepting
+// the same document.
+func TestReloadSnapshotRejectsMalformedDefaultsShape(t *testing.T) {
+	cfg := snapshotTestStartup(t)
+	for _, shape := range []string{"42", `"x"`, "[]", "true"} {
+		path := writeTempConfig(t, `{"max_concurrent_tasks":4,"defaults":`+shape+`,"repos":[]}`)
+		settings, err := ReloadSnapshot(path, cfg)
+		detail := ""
+		if err != nil {
+			detail = err.Error()
+		}
+		if err == nil || settings.Baseline != nil || detail != "config: defaults must be a JSON object" || len(detail) > 200 || strings.ContainsAny(detail, "\r\n") {
+			t.Fatalf("defaults %s: settings = %+v, err = %v", shape, settings, err)
+		}
+	}
+	// Null stays equivalent to an absent block.
+	settings := mustSnapshot(t, `{"max_concurrent_tasks":4,"defaults":null}`, cfg)
+	if settings.Baseline == nil || settings.Baseline.GitMergeQueueMaxChecks != DefaultGitMergeQueueMaxChecks {
+		t.Fatalf("null defaults rejected: %+v, %v", settings.Baseline, settings)
+	}
+	// The narrow historical API keeps its tolerance for the same documents.
+	narrow := writeTempConfig(t, `{"node_id":"n","state_dir":"/tmp/s","max_concurrent_tasks":4,"defaults":42,"repos":[]}`)
+	if capacity, err := ReloadCapacity(narrow); err != nil || capacity != 4 {
+		t.Fatalf("narrow loader tolerance changed: capacity = %d, err = %v", capacity, err)
+	}
+	if got, err := ReloadSettings(narrow); err != nil || got.Capacity != 4 {
+		t.Fatalf("ReloadSettings tolerance changed: %+v, %v", got, err)
 	}
 }
 
