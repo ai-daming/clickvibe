@@ -1291,3 +1291,121 @@ func TestExternalMergeMilestoneKeepsMarkerAndIdentifiesSource(t *testing.T) {
 		t.Fatalf("legacy milestone=%q\nexternal milestone=%q", legacy, external)
 	}
 }
+
+// TestReview406YAMLSequencePrivacy is the PR #409 round 3 F2 reviewer
+// probe, moved verbatim from the round's standalone fixture into the
+// assigned publisher suite: a quoted human reply carrying a YAML block
+// sequence under a credential key (an indented literal entry and an
+// indentless folded entry) must lose every multiline body before
+// EnqueueReview persists the evidence and the rendered PublishPRReview
+// payload leaves the daemon, while the following mapping key survives.
+func TestReview406YAMLSequencePrivacy(t *testing.T) {
+	for _, tc := range []struct{ name, key, item, body string }{
+		{"indented literal list", "credentials:", "  - |", "    "},
+		{"indentless folded list", "credentials:", "- >-", "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const fixture = "SYNTHETIC_SEQUENCE_BODY"
+			quoted := tc.key + "\n" + tc.item + "\n" + tc.body + fixture + "\nnext: safe"
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+				if err := tx.NewAttention(task, store.NeedsInput, "fixture"); err != nil {
+					return err
+				}
+				attention, err := tx.OpenAttention(task.ID)
+				if err != nil {
+					return err
+				}
+				return tx.ResolveAttention(attention, "control_api", quoted)
+			}))
+			var request github.PRReviewRequest
+			publisher := NewPublisher(db, reviewEndpoint{
+				commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+					return github.Comment{ID: 1}, nil
+				},
+				review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+					request = req
+					return github.PRReviewResult{ID: 1}, nil
+				},
+			}, nil, nil)
+			verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Read the supplied example", Summary: "Operator quoted:\n" + quoted}
+			requirePublisherOK(t, publisher.EnqueueReview(ctx, task, 51, 1, 7, publisherHead, verdict))
+			pending, err := db.AuditEvents(ctx, 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 1 || !publisher.dispatchNext(ctx) || request.Body == "" {
+				t.Fatal("no rendered review evidence")
+			}
+			if strings.Contains(pending[0].Evidence, fixture) {
+				t.Error("synthetic credential retained in SQLite review evidence")
+			}
+			if strings.Contains(request.Body, fixture) {
+				t.Error("synthetic credential retained in outgoing GitHub review payload")
+			}
+		})
+	}
+}
+
+// TestReview406YAMLSequenceMultiEntry is the round 4 F2 follow-up probe:
+// one credential key owning SEVERAL block bodies must redact every entry —
+// the previous scan proved only the first marker per key, so an indentless
+// sibling after a proven body leaked its body, and a first body bounded by
+// the key swallowed closed sibling entries instead of leaving provably
+// safe sibling text intact. Both the indented and indentless forms, and a
+// closed sibling between two entries, stay clean in the persisted evidence
+// and the outgoing payload.
+func TestReview406YAMLSequenceMultiEntry(t *testing.T) {
+	for _, tc := range []struct{ name, quoted, kept string }{
+		{"indented multi-entry", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - |\n    SYNTH_MULTI_TWO\nnext: safe", "next: safe"},
+		{"indentless multi-entry", "credentials:\n- |\n  SYNTH_MULTI_ONE\n- >-\n  SYNTH_MULTI_TWO\nnext: safe", "next: safe"},
+		{"sibling kept between entries", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - keep this sibling\n  - |\n    SYNTH_MULTI_TWO\nbenign after", "keep this sibling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+				if err := tx.NewAttention(task, store.NeedsInput, "fixture"); err != nil {
+					return err
+				}
+				attention, err := tx.OpenAttention(task.ID)
+				if err != nil {
+					return err
+				}
+				return tx.ResolveAttention(attention, "control_api", tc.quoted)
+			}))
+			var request github.PRReviewRequest
+			publisher := NewPublisher(db, reviewEndpoint{
+				commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+					return github.Comment{ID: 1}, nil
+				},
+				review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+					request = req
+					return github.PRReviewResult{ID: 1}, nil
+				},
+			}, nil, nil)
+			verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Read the supplied example", Summary: "Operator quoted:\n" + tc.quoted}
+			requirePublisherOK(t, publisher.EnqueueReview(ctx, task, 51, 1, 7, publisherHead, verdict))
+			pending, err := db.AuditEvents(ctx, 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 1 || !publisher.dispatchNext(ctx) || request.Body == "" {
+				t.Fatal("no rendered review evidence")
+			}
+			for _, fixture := range []string{"SYNTH_MULTI_ONE", "SYNTH_MULTI_TWO"} {
+				if strings.Contains(pending[0].Evidence, fixture) {
+					t.Errorf("synthetic credential %s retained in SQLite review evidence", fixture)
+				}
+				if strings.Contains(request.Body, fixture) {
+					t.Errorf("synthetic credential %s retained in outgoing GitHub review payload", fixture)
+				}
+			}
+			if !strings.Contains(request.Body, tc.kept) {
+				t.Errorf("safe neighboring text %q lost from outgoing payload: %q", tc.kept, request.Body)
+			}
+			if !strings.Contains(pending[0].Evidence, tc.kept) {
+				t.Errorf("safe neighboring text %q lost from SQLite review evidence", tc.kept)
+			}
+		})
+	}
+}

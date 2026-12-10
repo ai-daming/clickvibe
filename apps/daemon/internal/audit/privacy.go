@@ -510,7 +510,9 @@ var (
 	// modifiers, spacing or a comment follows it. An entry whose content is
 	// only dashes and node properties (and an optional comment) keeps its
 	// node on the following lines; any other entry content is a closed
-	// scalar or mapping value on the entry's own line.
+	// scalar or mapping value on the entry's own line. One credential key
+	// may own SEVERAL entries with block bodies, so the scan emits one edit
+	// per provable marker instead of stopping at the first.
 	blockEntryChain = `-` + blockHSpace + `+(?:-` + blockHSpace + `+)*`
 	// yamlSeqEntryLine matches any block sequence entry line.
 	yamlSeqEntryLine = regexp.MustCompile(`^-(?:` + blockHSpace + `+|$)`)
@@ -673,9 +675,15 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 	// entry may carry the block header itself ('- |', '- >-', '- - &a >').
 	// A marker owned by the key may therefore sit at the key's depth when an
 	// entry carries it; every other marker must be deeper than its owner.
-	// Anything else in an engaged continuation — plain words in the chain, a
-	// malformed marker, unprovable indentation, or no provable body — fails
-	// closed.
+	// Each entry-carried marker's body is the lines deeper than its own
+	// entry line, so a closed sibling entry at the entry's depth survives
+	// and the NEXT marker in the region is proven on its own; a bare
+	// marker's body stays the lines deeper than its owner. Sibling entries
+	// that follow a proven body continue the same sequence: they inherit
+	// the previous marker's owner at the same depth, while any other
+	// unrecognized successor fails closed. Anything else in an engaged
+	// continuation — plain words in the chain, a malformed marker,
+	// unprovable indentation, or no provable body — fails closed.
 	keyScan := 0
 	for _, loc := range nextKeys {
 		keyIdx := keyScan
@@ -711,68 +719,101 @@ func yamlBlockValueEdits(field string) (edits []edit, ambiguous bool) {
 		if parent.odd {
 			return nil, true // engaged continuation under an unprovable key indent
 		}
-		first := -1
-		for k, idx := range region {
-			content := field[lines[idx].content:lines[idx].end]
-			if yamlLooseMarkerLine.MatchString(content) || yamlLooseEntryHeader.MatchString(content) {
-				first = k
-				break
+		// One edit per provable marker: each entry keeps its own value and
+		// its own body boundary, and provably safe sibling text between
+		// entries stays out of every edit.
+		prevIdx := -1          // last region index covered by a proven edit
+		prevMarkerIndent := -1 // depth of the previous proven marker
+		prevOwner := parent
+		prevOwnerIsParent := true
+		for k := 0; k < len(region); k++ {
+			if k <= prevIdx {
+				continue // already covered by a proven edit's value range
 			}
-		}
-		if first < 0 {
-			continue // plain or property-only values: no block indicator
-		}
-		owner := parent
-		for k := first - 1; k >= 0; k-- {
-			content := field[lines[region[k]].content:lines[region[k]].end]
-			if yamlPropsOnlyLine.MatchString(content) {
-				continue
+			marker := lines[region[k]]
+			markerContent := field[marker.content:marker.end]
+			entry := yamlLooseEntryHeader.MatchString(markerContent)
+			if !entry && !yamlLooseMarkerLine.MatchString(markerContent) {
+				continue // plain or property-only flow before a marker
 			}
-			if yamlKeyTerminated.MatchString(content) {
-				owner = lines[region[k]]
-				break
-			}
-			if yamlSeqEntryLine.MatchString(content) {
-				if yamlSeqEntryOpen.MatchString(content) {
-					// A bare or property-only entry keeps its node on the
-					// following lines: it owns the marker.
-					owner = lines[region[k]]
+			owner := parent
+			ownerIsParent := true
+			for j := k - 1; j >= 0; j-- {
+				if j <= prevIdx {
+					// Everything between the previous proven value and this
+					// marker was consumed by it: a sibling entry at the same
+					// depth continues the same sequence and owner. Any other
+					// successor keeps the key as the owner.
+					if entry && marker.indent == prevMarkerIndent {
+						owner = prevOwner
+						ownerIsParent = prevOwnerIsParent
+					}
 					break
 				}
-				continue // a closed sibling entry: not the marker's owner
+				between := field[lines[region[j]].content:lines[region[j]].end]
+				if yamlPropsOnlyLine.MatchString(between) {
+					continue
+				}
+				if yamlKeyTerminated.MatchString(between) {
+					owner = lines[region[j]]
+					ownerIsParent = false
+					break
+				}
+				if yamlSeqEntryLine.MatchString(between) {
+					if yamlSeqEntryOpen.MatchString(between) {
+						// A bare or property-only entry keeps its node on the
+						// following lines: it owns the marker.
+						owner = lines[region[j]]
+						ownerIsParent = false
+						break
+					}
+					continue // a closed sibling entry: not the marker's owner
+				}
+				return nil, true // plain words between the owning key and its marker
 			}
-			return nil, true // plain words between the owning key and its marker
-		}
-		marker := lines[region[first]]
-		markerContent := field[marker.content:marker.end]
-		entry := yamlLooseEntryHeader.MatchString(markerContent)
-		if marker.indent <= owner.indent && !(entry && owner.start == parent.start) {
-			return nil, true
-		}
-		if entry {
-			if !yamlStrictEntryHeader.MatchString(markerContent) {
-				return nil, true // malformed entry-carried marker line
+			if marker.indent <= owner.indent && !(entry && ownerIsParent) {
+				return nil, true
 			}
-		} else if !yamlStrictMarkerLine.MatchString(markerContent) {
-			return nil, true // malformed marker line
-		}
-		sawBody := false
-		end := marker.end
-		for i := region[first] + 1; i < len(lines); i++ {
-			line := lines[i]
-			if line.blank {
-				continue
+			if entry {
+				if !yamlStrictEntryHeader.MatchString(markerContent) {
+					return nil, true // malformed entry-carried marker line
+				}
+			} else if !yamlStrictMarkerLine.MatchString(markerContent) {
+				return nil, true // malformed marker line
 			}
-			if line.indent <= owner.indent {
-				break
+			// An entry-carried marker bounds its own body: the value must be
+			// deeper than the carrying entry, so a closed sibling entry at the
+			// entry's depth ends the body and is proven (or withheld) on its
+			// own. A bare marker keeps its owner's depth as the bound.
+			bound := owner.indent
+			if entry {
+				bound = marker.indent
 			}
-			sawBody = true
-			end = line.end
+			sawBody := false
+			end := marker.end
+			for i := region[k] + 1; i < len(lines); i++ {
+				line := lines[i]
+				if line.blank {
+					continue
+				}
+				if line.indent <= bound {
+					break
+				}
+				sawBody = true
+				end = line.end
+			}
+			if !sawBody {
+				return nil, true
+			}
+			edits = append(edits, edit{start: marker.content, end: end, repl: redactedPlaceholder})
+			prevIdx = k
+			for j := k + 1; j < len(region) && lines[region[j]].start < end; j++ {
+				prevIdx = j // region lines inside the proven value are covered
+			}
+			prevMarkerIndent = marker.indent
+			prevOwner = owner
+			prevOwnerIsParent = ownerIsParent
 		}
-		if !sawBody {
-			return nil, true
-		}
-		edits = append(edits, edit{start: marker.content, end: end, repl: redactedPlaceholder})
 	}
 	return edits, false
 }

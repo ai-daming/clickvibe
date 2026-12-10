@@ -1108,6 +1108,53 @@ func TestYAMLSequenceEntryCredentialBodies(t *testing.T) {
 		}
 	})
 
+	t.Run("every entry body in one sequence removed", func(t *testing.T) {
+		for _, tc := range []struct{ name, src string }{
+			{"indented entries", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - |\n    SYNTH_MULTI_TWO\nnext: safe"},
+			{"indentless entries", "credentials:\n- |\n  SYNTH_MULTI_ONE\n- >-\n  SYNTH_MULTI_TWO\nnext: safe"},
+			{"bare marker then entry markers", "credentials:\n  - a:\n    |\n    SYNTH_MULTI_ONE\n  - |\n    SYNTH_MULTI_TWO\nnext: safe"},
+			{"safe sibling between entries", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - keep this sibling\n  - |\n    SYNTH_MULTI_TWO\nbenign after"},
+		} {
+			got := p.Text(tc.src)
+			for _, leaked := range []string{"SYNTH_MULTI_ONE", "SYNTH_MULTI_TWO"} {
+				if strings.Contains(got.String(), leaked) {
+					t.Errorf("%s leaked %s: %q", tc.name, leaked, got.String())
+				}
+			}
+			for _, want := range []string{"credentials:", "[REDACTED]"} {
+				if !strings.Contains(got.String(), want) {
+					t.Errorf("%s lost %q: %q", tc.name, want, got.String())
+				}
+			}
+			for _, want := range []string{"next: safe", "keep this sibling", "benign after"} {
+				if strings.Contains(tc.src, want) != strings.Contains(got.String(), want) {
+					t.Errorf("%s disturbed %q: %q", tc.name, want, got.String())
+				}
+			}
+			if got.Reason() != "" {
+				t.Errorf("%s withheld: reason=%q text=%q", tc.name, got.Reason(), got.String())
+			}
+		}
+	})
+
+	t.Run("fresh pause cause loses every sequence body", func(t *testing.T) {
+		detail := "hold the rotate; config\ncredentials:\n- |\n  SYNTH_MULTI_ONE\n- |\n  SYNTH_MULTI_TWO\nwork resumes after the fix"
+		got := p.Diagnostic(FreshCause{Detail: detail})
+		for _, leaked := range []string{"SYNTH_MULTI_ONE", "SYNTH_MULTI_TWO"} {
+			if strings.Contains(got.String(), leaked) {
+				t.Fatalf("FreshCause leaked %s: %q", leaked, got.String())
+			}
+		}
+		for _, want := range []string{"hold the rotate; config", "credentials: [REDACTED]", "work resumes after the fix"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("FreshCause lost %q: %q", want, got.String())
+			}
+		}
+		if got.Reason() != "" || strings.ContainsAny(got.String(), "\n\r") {
+			t.Fatalf("FreshCause = %q reason=%q, want a folded clean cause", got.String(), got.Reason())
+		}
+	})
+
 	t.Run("open entry before a bare marker line", func(t *testing.T) {
 		got := p.Text("credentials:\n  - &anchor\n    |-\n    SYNTH_SEQ_OPEN_BODY\nbenign after")
 		if strings.Contains(got.String(), "SYNTH_SEQ_OPEN_BODY") {
@@ -1141,6 +1188,8 @@ func TestYAMLSequenceEntryCredentialBodies(t *testing.T) {
 			{"plain words before the entry header", "credentials:\n  stray words\n  - |\n    SYNTH_SEQ_PLAINCHAIN\nbenign after", "SYNTH_SEQ_PLAINCHAIN"},
 			{"entry header without body", "pause credentials:\n  - |", ""},
 			{"flushed body at key depth", "credentials:\n- |\nSYNTH_SEQ_FLUSHED", "SYNTH_SEQ_FLUSHED"},
+			{"second entry header without body", "credentials:\n  - |\n    SYNTH_SEQ_TAIL_ONE\n  - |", "SYNTH_SEQ_TAIL_ONE"},
+			{"plain words after a proven body", "credentials:\n  - |\n    SYNTH_SEQ_CHAIN_ONE\n  stray words\n  - |\n    SYNTH_SEQ_CHAIN_TWO\nbenign after", "SYNTH_SEQ_CHAIN_ONE"},
 		} {
 			got := p.Text(tc.src)
 			if got.String() != labelBudget || got.Reason() != reasonAmbiguous {
