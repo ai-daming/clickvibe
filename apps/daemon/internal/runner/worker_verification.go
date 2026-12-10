@@ -28,12 +28,12 @@ type workerVerificationObservation struct {
 	Artifact      string               `json:"artifact_index,omitempty"`
 	Applicability string               `json:"applicability"`
 	Cause         string               `json:"cause,omitempty"`
-	// RunID is the exact run (ActorTurn.ID) the record belongs to: the
-	// producing turn named by a managed artifact reference when present,
-	// otherwise the only run this delivery carried for the Worker. Zero
-	// means the run is not determinable — a historical record inside a
-	// batched delivery, or an event predating the field — and is never
-	// relabeled with an arbitrary delivered run.
+	// RunID is present only when a managed artifact reference bound to
+	// this task and Worker names the record's producing run; a record
+	// naming another task's entry is likewise unlabeled. The ledger cannot
+	// attribute an unbound record to any run, so it stays unlabeled on
+	// every delivery — the advisory's delivered pairs are context, not
+	// attribution. Zero (absent) also covers events predating the field.
 	RunID int64 `json:"run_id,omitempty"`
 	// ArtifactStatus resolves a managed artifact reference at wake time:
 	// ok, missing or invalid. Legacy artifact_index strings stay opaque and
@@ -48,13 +48,11 @@ type workerVerificationObservation struct {
 func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
 	runs, runsTruncated := deliveredWorkerRuns(messages)
 	workers := make(map[string]bool, len(runs))
-	runsPerWorker := make(map[string][]int64, len(runs))
 	for _, run := range runs {
 		workers[run.WorkerID] = true
-		runsPerWorker[run.WorkerID] = append(runsPerWorker[run.WorkerID], run.RunID)
 	}
-	// A Worker result event without a run_id keeps its records surfaced
-	// under the legacy zero label instead of inheriting another turn.
+	// A Worker result event without a run_id still surfaces that Worker's
+	// records; the delivered pairs above stay the advisory's run context.
 	for _, message := range messages {
 		if message.FromActorID != "" {
 			switch message.Kind {
@@ -66,18 +64,16 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 	if len(workers) == 0 {
 		return ""
 	}
-	// runLabel resolves the exact run a record belongs to. A managed
-	// artifact reference names its producing (worker, turn) pair and is
-	// authoritative, including a turn that is not part of this delivery.
-	// Otherwise the label exists only when this delivery carried exactly
-	// one run for the Worker: a batched delivery never relabels a record
-	// with an arbitrary delivered run.
+	// runLabel resolves the exact run a record belongs to. Only a managed
+	// artifact reference bound to this task and Worker names its producing
+	// run authoritatively — including a run that is not part of this
+	// delivery. The ledger cannot attribute an unbound record to any run,
+	// so it stays unlabeled even on a single-event delivery: the delivered
+	// pairs above are advisory context, never a proof of association.
 	runLabel := func(worker string, artifactIndex string) int64 {
-		if ref, ok := runlog.ParseArtifactRef(artifactIndex); ok && ref.WorkerID == worker && ref.TurnID > 0 {
+		if ref, ok := runlog.ParseArtifactRef(artifactIndex); ok &&
+			ref.TaskID == c.task.ID && ref.WorkerID == worker && ref.TurnID > 0 {
 			return ref.TurnID
-		}
-		if delivered := runsPerWorker[worker]; len(delivered) == 1 {
-			return delivered[0]
 		}
 		return 0
 	}

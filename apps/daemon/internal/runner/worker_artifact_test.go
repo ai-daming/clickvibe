@@ -669,14 +669,119 @@ func TestWorkerVerificationWakeBatchedRunsDoNotRelabel(t *testing.T) {
 	expect := map[idKey]int64{
 		{"w-1", "pinned delivered run"}:         5, // artifact pins its exact delivered run
 		{"w-1", "pinned older undelivered run"}: 3, // history keeps its own turn
-		{"w-1", "legacy opaque index"}:          0, // batched delivery never guesses
+		{"w-1", "legacy opaque index"}:          0, // the ledger cannot attribute it
 		{"w-1", "foreign worker artifact"}:      0, // another worker's reference binds elsewhere
-		{"w-1", "no artifact"}:                  0, // batched delivery never guesses
-		{"w-2", "w-2 no artifact"}:              9, // the single delivered run stays the label
+		{"w-1", "no artifact"}:                  0, // unbound record stays unlabeled
+		{"w-2", "w-2 no artifact"}:              0, // unbound even with a single delivered run
 	}
 	for key, want := range expect {
 		if got := byRecord[fmt.Sprintf("%s:%d", key.worker, ids[key])]; got != want {
 			t.Fatalf("%s %v: run label %d, want %d (records %+v)", key.worker, key.identity, got, want, advisory.Records)
+		}
+	}
+}
+
+// TestWorkerVerificationWakeUnboundRecordStaysUnlabeled pins the focused
+// regression: an older unbound record and a brand-new single-run completion
+// ride one delivery, and neither acquires the delivered run label. Only a
+// managed reference bound to this task and Worker names a run; the delivered
+// pairs stay advisory context for exact reads.
+func TestWorkerVerificationWakeUnboundRecordStaysUnlabeled(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = filepath.Join(root, "logs")
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	logRoot := h.c.config.LogRoot
+	ctx := t.Context()
+	record := func(worker, request, identifier, artifact string) int64 {
+		t.Helper()
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: identifier, Command: "make unit",
+			Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: artifact}
+		var err error
+		if ev.Binding, err = verification.Capture(ctx, wsDir, digest, ev.Scopes); err != nil {
+			t.Fatal(err)
+		}
+		added, _, err := h.db.AddVerification(h.ctx, h.task.ID, worker+":"+request, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added.ID
+	}
+	// An older unbound record from a previous run of the same Worker.
+	oldID := record("w-1", "req-old", "older unbound", "")
+	// The new completion's record is unbound too; a sibling record cites a
+	// managed reference bound to this task, Worker and producing turn.
+	newID := record("w-1", "req-new", "newer unbound", "")
+	pinned := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-1", 12, "unit-12.log", "run twelve\n")
+	pinnedID := record("w-1", "req-pinned", "newer pinned", pinned)
+
+	// A new single-run completion for the same Worker.
+	wake := h.c.workerVerificationWake([]store.ActorMessage{
+		{ID: 41, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":12}`)},
+	}, digest)
+	_, raw, _ := strings.Cut(wake, "Lead Worker verification advisory (JSON data):\n")
+	line, _, _ := strings.Cut(raw, "\n")
+	var advisory struct {
+		Runs []struct {
+			WorkerID string `json:"worker_id"`
+			RunID    int64  `json:"run_id"`
+		} `json:"runs"`
+		Records []struct {
+			RecordID int64  `json:"record_id"`
+			WorkerID string `json:"worker_id"`
+			RunID    int64  `json:"run_id"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(line), &advisory); err != nil {
+		t.Fatalf("wake decode: %v (%s)", err, wake)
+	}
+	// The delivered pair stays advisory context.
+	if len(advisory.Runs) != 1 || advisory.Runs[0].WorkerID != "w-1" || advisory.Runs[0].RunID != 12 {
+		t.Fatalf("delivered runs: %+v", advisory.Runs)
+	}
+	labels := map[int64]int64{}
+	for _, rec := range advisory.Records {
+		labels[rec.RecordID] = rec.RunID
+	}
+	for _, tc := range []struct {
+		name string
+		id   int64
+		want int64
+	}{{"older unbound", oldID, 0}, {"newer unbound", newID, 0}, {"newer pinned", pinnedID, 12}} {
+		if got := labels[tc.id]; got != tc.want {
+			t.Fatalf("%s record: run label %d, want %d (records %+v)", tc.name, got, tc.want, advisory.Records)
+		}
+	}
+	// A cross-task managed reference must not lend this Worker its run
+	// number either.
+	crossTask := h.task
+	crossTask.ID = "t-cross"
+	crossTask.IssueNumber = 42
+	crossRef := retainFixtureArtifact(t, ctx, logRoot, crossTask, "w-1", 12, "cross.log", "other task\n")
+	crossID := record("w-1", "req-cross", "cross task pinned", crossRef)
+	wake = h.c.workerVerificationWake([]store.ActorMessage{
+		{ID: 42, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":12}`)},
+	}, digest)
+	_, raw, _ = strings.Cut(wake, "Lead Worker verification advisory (JSON data):\n")
+	line, _, _ = strings.Cut(raw, "\n")
+	advisory.Records = nil
+	if err := json.Unmarshal([]byte(line), &advisory); err != nil {
+		t.Fatalf("cross-task wake decode: %v (%s)", err, wake)
+	}
+	for _, rec := range advisory.Records {
+		if rec.RecordID == crossID && rec.RunID != 0 {
+			t.Fatalf("cross-task reference lent run %d to this task's record", rec.RunID)
 		}
 	}
 }
