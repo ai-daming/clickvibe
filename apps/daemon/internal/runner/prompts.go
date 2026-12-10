@@ -69,7 +69,13 @@ func leadReplyRecapPrompt(turnID int64, prompt string) string {
 func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
-		review = "Prior review evidence. Address actionable findings by delegating fixes and verification to workers.\n" + priorReview + "\n"
+		review = `Prior review evidence. Address actionable findings by checking the expected behavior
+and where the candidate implements it before assigning fixes. Keep isolated defects local.
+When the same requirement is handled in multiple paths, trace the shared logic and affected
+entry points before dividing the work. Delegate fixes and targeted verification to Workers.
+Check the original failure and representative affected paths on the integrated candidate
+before resubmitting it for review.
+` + priorReview + "\n"
 	}
 	scoping := `Before dispatching, identify what can make useful progress now and what
 requires a prerequisite. Run work in parallel when it helps delivery or
