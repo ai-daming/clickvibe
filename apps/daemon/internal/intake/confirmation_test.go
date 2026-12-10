@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -54,6 +55,282 @@ func preservedAwaitingOffer(t *testing.T, db *store.Store, session Session, revi
 		t.Fatalf("pending scope not preserved after rejected confirmation: status=%s pending=%q approved=%q rev=%d delivered_at=%d anchor=%q messages=%d",
 			r.Status, r.Pending, r.ApprovedID, r.Revision, r.DeliveredAt, r.DeliveredMessageID, len(r.Messages))
 	}
+}
+
+// TestIntakeLegacyDeliveryReceiptUpgradeReplay reproduces the bridge-upgrade
+// replay: the legacy bridge first records the delivered receipt without a
+// platform anchor; the upgraded bridge re-reports the same deterministic event
+// ID with an identical payload plus delivered_message_id before it forwards
+// the user's quoted reply. The upgrade replay must adopt the anchor so the
+// current prompt stays confirmable, while the receipt itself authorizes
+// nothing.
+func TestIntakeLegacyDeliveryReceiptUpgradeReplay(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+	offerAt := nowMilli() - time.Second.Milliseconds()
+	revision := offerConfirmation(t, s, session, offerAt)
+	deliveredAt := offerAt + 100
+	// Old-format receipt: same deterministic event ID the bridge derives from
+	// the session and delivery, no platform anchor recorded.
+	legacy := Input{ID: "stable-delivery-key", Kind: "delivered", Actor: session.Origin.Requester,
+		DeliveryID: "offer-1", SentAt: deliveredAt}
+	if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+		t.Fatalf("old bridge delivery: %v", err)
+	}
+	_, before := loadIntakeRecord(t, db, session.ID)
+	if before.DeliveredMessageID != "" || before.DeliveredAt != deliveredAt || len(before.Messages) != 2 {
+		t.Fatalf("legacy receipt misrecorded: anchor=%q delivered_at=%d messages=%d",
+			before.DeliveredMessageID, before.DeliveredAt, len(before.Messages))
+	}
+	// Upgraded bridge re-reports the same receipt, same event ID, anchor added.
+	upgrade := legacy
+	upgrade.DeliveredMessageID = "om_current"
+	if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+		t.Fatalf("same delivery from upgraded bridge blocks forwarding the user reply: %v", err)
+	}
+	_, enriched := loadIntakeRecord(t, db, session.ID)
+	if enriched.DeliveredMessageID != "om_current" || enriched.DeliveredAt != deliveredAt ||
+		enriched.Status != statusAwaitingConfirmation || enriched.ApprovedID != "" ||
+		enriched.ApprovedRevision != 0 || enriched.Revision != revision || len(enriched.Messages) != 2 {
+		t.Fatalf("upgrade replay mutated the session or lost the anchor: anchor=%q approved=%q rev=%d messages=%d",
+			enriched.DeliveredMessageID, enriched.ApprovedID, enriched.Revision, len(enriched.Messages))
+	}
+	// The forwarded reply quotes the delivered prompt and must authorize.
+	confirm := Input{ID: "requester-confirmation", Kind: "message", Actor: session.Origin.Requester,
+		Text: "可以，就这么建", ParentMessageID: "om_current", SentAt: deliveredAt + 100}
+	if _, err := s.Add(t.Context(), "", session.ID, confirm); err != nil {
+		t.Fatalf("confirmation quoting the delivered prompt: %v", err)
+	}
+	_, after := loadIntakeRecord(t, db, session.ID)
+	if after.Pending != pendingSummary || after.ApprovedID != confirm.ID ||
+		after.ApprovedRevision != revision || after.Status != statusProcessing {
+		t.Fatalf("confirmation failed to authorize the current offer: status=%s pending=%s approved=%s rev=%d",
+			after.Status, after.Pending, after.ApprovedID, after.ApprovedRevision)
+	}
+}
+
+// TestIntakeLegacyDeliveryUpgradeFixedQuoteAndIdempotentRepeats drives the
+// fixed-phrase authorization through the upgraded receipt and pins the
+// idempotency of repeated replays: the stored digest stays the legacy one, so
+// redelivery of either receipt shape after the upgrade stays an inert replay,
+// and an exact replay of the authorization never applies twice.
+func TestIntakeLegacyDeliveryUpgradeFixedQuoteAndIdempotentRepeats(t *testing.T) {
+	db, _ := openIntakeStore(t)
+	s := New(db, testResolve)
+	session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+	offerAt := nowMilli() - time.Second.Milliseconds()
+	revision := offerConfirmation(t, s, session, offerAt)
+	deliveredAt := offerAt + 100
+	legacy := Input{ID: "stable-delivery-key", Kind: "delivered", Actor: session.Origin.Requester,
+		DeliveryID: "offer-1", SentAt: deliveredAt}
+	if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+		t.Fatalf("old bridge delivery: %v", err)
+	}
+	upgrade := legacy
+	upgrade.DeliveredMessageID = "om_current"
+	if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+		t.Fatalf("upgrade replay: %v", err)
+	}
+	// Repeats of both receipt shapes must stay idempotent and must not
+	// produce transcript entries or authorization evidence.
+	if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+		t.Fatalf("repeat of the upgrade replay: %v", err)
+	}
+	if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+		t.Fatalf("legacy redelivery after the upgrade replay: %v", err)
+	}
+	_, r := loadIntakeRecord(t, db, session.ID)
+	if r.DeliveredMessageID != "om_current" || r.DeliveredAt != deliveredAt || len(r.Messages) != 2 ||
+		r.Status != statusAwaitingConfirmation || r.ApprovedID != "" || r.Revision != revision {
+		t.Fatalf("receipt repeats mutated the session: anchor=%q messages=%d approved=%q rev=%d",
+			r.DeliveredMessageID, len(r.Messages), r.ApprovedID, r.Revision)
+	}
+	// The fixed confirmation phrase quoting the delivered prompt authorizes.
+	fixed := Input{ID: "fixed-quote", Kind: "message", Actor: session.Origin.Requester,
+		Text: "确认建单", ParentMessageID: "om_current", SentAt: deliveredAt + 100}
+	if _, err := s.Add(t.Context(), "", session.ID, fixed); err != nil {
+		t.Fatalf("fixed confirmation quoting the delivered prompt: %v", err)
+	}
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != fixed.ID || r.ApprovedRevision != revision || r.Pending != pendingSummary ||
+		r.Status != statusProcessing || len(r.Messages) != 3 {
+		t.Fatalf("fixed quote not authorized: approved=%s rev=%d pending=%s status=%s messages=%d",
+			r.ApprovedID, r.ApprovedRevision, r.Pending, r.Status, len(r.Messages))
+	}
+	// Exact replay of the authorization stays idempotent.
+	if _, err := s.Add(t.Context(), "", session.ID, fixed); err != nil {
+		t.Fatalf("exact confirmation replay: %v", err)
+	}
+	_, r = loadIntakeRecord(t, db, session.ID)
+	if r.ApprovedID != fixed.ID || r.ApprovedRevision != revision || len(r.Messages) != 3 {
+		t.Fatalf("confirmation replay mutated the session: approved=%s messages=%d",
+			r.ApprovedID, len(r.Messages))
+	}
+}
+
+// TestIntakeLegacyDeliveryUpgradeConflictMatrix pins the narrow bounds of the
+// compatibility rule: it is bound to the delivered receipt kind only, never
+// downgrades an anchor-bearing receipt to its legacy shape, never lets a
+// repeated receipt replace recorded anchor evidence, and never lets a stale
+// receipt attach to another offer, survive cancellation with effect, or
+// re-authorize the displayed scope. The ordinary same-ID conflict stays exact
+// for every other payload change.
+func TestIntakeLegacyDeliveryUpgradeConflictMatrix(t *testing.T) {
+	t.Run("same id with changed payload conflicts", func(t *testing.T) {
+		db, _ := openIntakeStore(t)
+		s := New(db, testResolve)
+		session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+		offerAt := nowMilli() - time.Second.Milliseconds()
+		revision := offerConfirmation(t, s, session, offerAt)
+		deliverConfirmation(t, s, session, offerAt+50, "")
+		altered := Input{ID: "delivery/receipt-", Kind: "delivered", Actor: session.Origin.Requester,
+			DeliveryID: "offer-1", DeliveredMessageID: "om_current", SentAt: offerAt + 999}
+		if _, err := s.Add(t.Context(), "", session.ID, altered); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("genuine payload change under the recorded event id = %v", err)
+		}
+		preservedAwaitingOffer(t, db, session, revision, offerAt+50, "")
+	})
+	t.Run("anchor-bearing receipt does not downgrade to legacy", func(t *testing.T) {
+		db, _ := openIntakeStore(t)
+		s := New(db, testResolve)
+		session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+		offerAt := nowMilli() - time.Second.Milliseconds()
+		revision := offerConfirmation(t, s, session, offerAt)
+		deliverConfirmation(t, s, session, offerAt+50, "om_current")
+		legacy := Input{ID: "delivery/receipt-om_current", Kind: "delivered", Actor: session.Origin.Requester,
+			DeliveryID: "offer-1", SentAt: offerAt + 50}
+		if _, err := s.Add(t.Context(), "", session.ID, legacy); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("legacy redelivery of an anchor-bearing receipt = %v", err)
+		}
+		preservedAwaitingOffer(t, db, session, revision, offerAt+50, "om_current")
+	})
+	t.Run("repeat with another anchor cannot replace recorded evidence", func(t *testing.T) {
+		db, _ := openIntakeStore(t)
+		s := New(db, testResolve)
+		session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+		offerAt := nowMilli() - time.Second.Milliseconds()
+		revision := offerConfirmation(t, s, session, offerAt)
+		legacy := Input{ID: "stable-delivery-key", Kind: "delivered", Actor: session.Origin.Requester,
+			DeliveryID: "offer-1", SentAt: offerAt + 100}
+		if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		upgrade := legacy
+		upgrade.DeliveredMessageID = "om_current"
+		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+			t.Fatal(err)
+		}
+		forged := legacy
+		forged.DeliveredMessageID = "om_superseded"
+		if _, err := s.Add(t.Context(), "", session.ID, forged); err != nil {
+			t.Fatalf("repeat of a recorded receipt with another anchor: %v", err)
+		}
+		_, r := loadIntakeRecord(t, db, session.ID)
+		if r.DeliveredMessageID != "om_current" || r.Status != statusAwaitingConfirmation ||
+			r.ApprovedID != "" || r.Revision != revision {
+			t.Fatalf("recorded anchor evidence was replaced: anchor=%q status=%s approved=%q",
+				r.DeliveredMessageID, r.Status, r.ApprovedID)
+		}
+	})
+	t.Run("stale receipt cannot attach to a newer offer", func(t *testing.T) {
+		db, _ := openIntakeStore(t)
+		s := New(db, testResolve)
+		session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+		offerAt := nowMilli() - time.Second.Milliseconds()
+		firstRevision := offerConfirmation(t, s, session, offerAt)
+		legacy := Input{ID: "stable-delivery-key", Kind: "delivered", Actor: session.Origin.Requester,
+			DeliveryID: "offer-1", SentAt: offerAt + 100}
+		if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		upgrade := legacy
+		upgrade.DeliveredMessageID = "om_current"
+		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+			t.Fatal(err)
+		}
+		// The first offer is consumed by an ordinary discussion reply; a new
+		// offer is displayed afterwards.
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "scope-change", Kind: "message",
+			Actor: session.Origin.Requester, Text: "可以，标题改成「修复登录」", SentAt: offerAt + 200}); err != nil {
+			t.Fatal(err)
+		}
+		// A new offer is displayed and its own delivery receipt records the
+		// new anchor.
+		secondRevision := firstRevision + 1
+		row, _ := loadIntakeRecord(t, db, session.ID)
+		if _, err := s.mutate(t.Context(), row, func(row *store.IntakeRow, r *record) error {
+			r.Status, r.DeliveryID, r.OfferAt = statusAwaitingConfirmation, "offer-2", offerAt+300
+			r.Pending, r.Error, r.Attempts = "", "", 0
+			r.Revision++
+			secondRevision = r.Revision
+			r.Messages = append(r.Messages, Message{ID: "offer-2", Role: "assistant",
+				Text: "范围如下……请核对以上范围，确认后回复「确认建单」。", SentAt: offerAt + 300})
+			row.NextAt = 0
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "delivery/receipt-om_new", Kind: "delivered",
+			Actor: session.Origin.Requester, DeliveryID: "offer-2", DeliveredMessageID: "om_new",
+			SentAt: offerAt + 350}); err != nil {
+			t.Fatal(err)
+		}
+		// The upgraded bridge replays the stale offer-1 receipt; it must stay
+		// an inert replay that neither errors the callback nor replaces the
+		// active anchor of the newer offer.
+		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+			t.Fatalf("stale receipt replay must not error the callback: %v", err)
+		}
+		_, r := loadIntakeRecord(t, db, session.ID)
+		if r.DeliveredMessageID != "om_new" || r.DeliveryID != "offer-2" || r.Status != statusAwaitingConfirmation ||
+			r.Revision != secondRevision || r.ApprovedID != "" || len(r.Messages) != 4 {
+			t.Fatalf("stale receipt attached to or mutated the newer offer: anchor=%q delivery=%q approved=%q rev=%d messages=%d",
+				r.DeliveredMessageID, r.DeliveryID, r.ApprovedID, r.Revision, len(r.Messages))
+		}
+		// The stale anchor cannot authorize the current offer either.
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "stale-quote", Kind: "message",
+			Actor: session.Origin.Requester, Text: "确认建单", ParentMessageID: "om_current",
+			SentAt: offerAt + 400}); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale quote authorized the newer offer = %v", err)
+		}
+		_, r = loadIntakeRecord(t, db, session.ID)
+		if r.Status != statusAwaitingConfirmation || r.ApprovedID != "" || r.Revision != secondRevision ||
+			r.Pending != "" || r.DeliveredMessageID != "om_new" || len(r.Messages) != 4 {
+			t.Fatalf("rejected stale quote mutated the newer offer: status=%s approved=%q rev=%d anchor=%q messages=%d",
+				r.Status, r.ApprovedID, r.Revision, r.DeliveredMessageID, len(r.Messages))
+		}
+	})
+	t.Run("stale receipt after cancellation is inert", func(t *testing.T) {
+		db, _ := openIntakeStore(t)
+		s := New(db, testResolve)
+		session := seedFeishu(t, s, "acme/app", "chat/root", nil)
+		offerAt := nowMilli() - time.Second.Milliseconds()
+		revision := offerConfirmation(t, s, session, offerAt)
+		legacy := Input{ID: "stable-delivery-key", Kind: "delivered", Actor: session.Origin.Requester,
+			DeliveryID: "offer-1", SentAt: offerAt + 100}
+		if _, err := s.Add(t.Context(), "", session.ID, legacy); err != nil {
+			t.Fatal(err)
+		}
+		upgrade := legacy
+		upgrade.DeliveredMessageID = "om_current"
+		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(t.Context(), "", session.ID, Input{ID: "user-cancel", Kind: "message",
+			Actor: session.Origin.Requester, Text: "取消", SentAt: offerAt + 200}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(t.Context(), "", session.ID, upgrade); err != nil {
+			t.Fatalf("stale receipt replay after cancellation: %v", err)
+		}
+		_, r := loadIntakeRecord(t, db, session.ID)
+		if r.Status != statusCancelled || r.DeliveredMessageID != "" || r.ApprovedID != "" ||
+			r.Revision != revision || len(r.Messages) != 2 {
+			t.Fatalf("stale receipt resurrected the cancelled offer: status=%s anchor=%q approved=%q messages=%d",
+				r.Status, r.DeliveredMessageID, r.ApprovedID, len(r.Messages))
+		}
+	})
 }
 
 func TestIntakeNaturalLanguageConfirmsDeliveredScope(t *testing.T) {
