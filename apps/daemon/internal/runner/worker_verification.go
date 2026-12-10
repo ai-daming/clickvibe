@@ -28,8 +28,12 @@ type workerVerificationObservation struct {
 	Artifact      string               `json:"artifact_index,omitempty"`
 	Applicability string               `json:"applicability"`
 	Cause         string               `json:"cause,omitempty"`
-	// RunID mirrors the completion event's run_id (ActorTurn.ID); zero
-	// means the historical event predates the field.
+	// RunID is the exact run (ActorTurn.ID) the record belongs to: the
+	// producing turn named by a managed artifact reference when present,
+	// otherwise the only run this delivery carried for the Worker. Zero
+	// means the run is not determinable — a historical record inside a
+	// batched delivery, or an event predating the field — and is never
+	// relabeled with an arbitrary delivered run.
 	RunID int64 `json:"run_id,omitempty"`
 	// ArtifactStatus resolves a managed artifact reference at wake time:
 	// ok, missing or invalid. Legacy artifact_index strings stay opaque and
@@ -42,29 +46,40 @@ type workerVerificationObservation struct {
 // failed and stalled Workers in this delivery. Read it at dispatch so a
 // pending event still has its evidence after controller adoption.
 func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
-	workers := make(map[string]bool)
-	runIDs := make(map[string]int64)
+	runs, runsTruncated := deliveredWorkerRuns(messages)
+	workers := make(map[string]bool, len(runs))
+	runsPerWorker := make(map[string][]int64, len(runs))
+	for _, run := range runs {
+		workers[run.WorkerID] = true
+		runsPerWorker[run.WorkerID] = append(runsPerWorker[run.WorkerID], run.RunID)
+	}
+	// A Worker result event without a run_id keeps its records surfaced
+	// under the legacy zero label instead of inheriting another turn.
 	for _, message := range messages {
-		if message.FromActorID == "" {
-			continue
-		}
-		switch message.Kind {
-		case "worker_finished", "worker_failed", "worker_stalled":
-		default:
-			continue
-		}
-		workers[message.FromActorID] = true
-		// Lenient decode: historical payloads without run_id keep zero and
-		// the advisory stays compatible with older deliveries.
-		var payload struct {
-			RunID int64 `json:"run_id"`
-		}
-		if json.Unmarshal(message.Payload, &payload) == nil && payload.RunID > 0 {
-			runIDs[message.FromActorID] = payload.RunID
+		if message.FromActorID != "" {
+			switch message.Kind {
+			case "worker_finished", "worker_failed", "worker_stalled":
+				workers[message.FromActorID] = true
+			}
 		}
 	}
 	if len(workers) == 0 {
 		return ""
+	}
+	// runLabel resolves the exact run a record belongs to. A managed
+	// artifact reference names its producing (worker, turn) pair and is
+	// authoritative, including a turn that is not part of this delivery.
+	// Otherwise the label exists only when this delivery carried exactly
+	// one run for the Worker: a batched delivery never relabels a record
+	// with an arbitrary delivered run.
+	runLabel := func(worker string, artifactIndex string) int64 {
+		if ref, ok := runlog.ParseArtifactRef(artifactIndex); ok && ref.WorkerID == worker && ref.TurnID > 0 {
+			return ref.TurnID
+		}
+		if delivered := runsPerWorker[worker]; len(delivered) == 1 {
+			return delivered[0]
+		}
+		return 0
 	}
 
 	const phase = "Lead Worker verification advisory"
@@ -86,7 +101,7 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		observation := workerVerificationObservation{
 			RecordID: record.ID, WorkerID: worker, Identifier: ev.Identifier,
 			Command: ev.Command, Scopes: ev.Scopes, Result: ev.Result,
-			Binding: ev.Binding, Artifact: ev.ArtifactIndex, RunID: runIDs[worker],
+			Binding: ev.Binding, Artifact: ev.ArtifactIndex, RunID: runLabel(worker, ev.ArtifactIndex),
 		}
 		if resolution := resolveManagedArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
 			observation.ArtifactStatus = resolution.Status
@@ -126,11 +141,16 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		}
 	}
 	data, err := json.Marshal(struct {
-		LeadHEAD    string                          `json:"lead_head,omitempty"`
-		IssueDigest string                          `json:"issue_digest,omitempty"`
-		Cause       string                          `json:"cause,omitempty"`
-		Records     []workerVerificationObservation `json:"records"`
-	}{head, digest, cause, observations})
+		LeadHEAD    string `json:"lead_head,omitempty"`
+		IssueDigest string `json:"issue_digest,omitempty"`
+		Cause       string `json:"cause,omitempty"`
+		// Runs lists this delivery's exact (worker, run) pairs so a record
+		// without a per-record run label can still be paired with its run
+		// evidence by the Lead.
+		Runs          []workerRunRef                  `json:"runs,omitempty"`
+		RunsTruncated bool                            `json:"runs_truncated,omitempty"`
+		Records       []workerVerificationObservation `json:"records"`
+	}{head, digest, cause, runs, runsTruncated, observations})
 	if err != nil {
 		return "\n\n" + phase + ": encode verification records failed"
 	}

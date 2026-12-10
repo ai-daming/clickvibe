@@ -536,6 +536,28 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 	if ref.Size != sparseSize {
 		t.Fatalf("retained sparse size: %d", ref.Size)
 	}
+	// A second small retained artifact with no verification record: the
+	// completion handoff must surface it from the exact run alone (an
+	// interrupted Worker, dirty worktree or raw diagnostic scenario).
+	smallSource := filepath.Join(workerDir, "small-diagnostic.txt")
+	if err := os.WriteFile(smallSource, []byte("small retained diagnostic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	smallFile, err := os.Open(smallSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallRef, err := runlog.RetainArtifact(logRoot, h.task, worker.WorkerID, turn.ID, "small-diagnostic.txt", smallFile)
+	smallFile.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The record capture requires a clean worktree: fold the retained
+	// diagnostic into the single worker commit and report from the exact
+	// amended HEAD so the candidate carries every declared scope.
+	gitT(t, workerDir, "add", "-A")
+	gitT(t, workerDir, "commit", "-q", "--amend", "-m", "worker change")
+	tested = gitT(t, workerDir, "rev-parse", "HEAD")
 	info, err := os.Stat(filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", worker.WorkerID,
 		strconv.FormatInt(turn.ID, 10), "trace.bin"))
 	if err != nil {
@@ -574,11 +596,21 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 	workerSession.finish(t, "Worker finished; retained trace as "+ref.String()+".")
 	wake := nextValue(t, h.ctx, leadSession.initial)
 	for _, value := range []string{"worker_finished", fmt.Sprintf(`"record_id":%d`, recordID),
-		ref.String(), `"artifact_status":"ok"`, tested, digest, `"result":"pass"`, "cherry-pick"} {
+		ref.String(), `"artifact_status":"ok"`, tested, digest, `"result":"pass"`, "cherry-pick",
+		// The retained-artifact handoff lists both entries of the exact
+		// run — the recorded trace and the unrecorded diagnostic — even
+		// though the worker worktree is already gone.
+		"run_artifacts", smallRef.String(), `"name":"small-diagnostic.txt"`} {
 		if !strings.Contains(wake, value) {
 			t.Fatalf("wake missing %q: %s", value, wake)
 		}
 	}
+	// The assembled wake stays bounded and its size is independent of the
+	// retained contents: 1 GiB sparse plus small text add only references.
+	if len(wake) > 16384 {
+		t.Fatalf("production wake grew with the retained contents: %d bytes", len(wake))
+	}
+	t.Logf("production Lead wake length with a 1 GiB sparse and one small retained artifact: %d bytes", len(wake))
 	// The injected advisory stays bounded regardless of the artifact size.
 	if len(wake) > 8192 {
 		t.Fatalf("advisory grew with the 1 GiB artifact: %d bytes", len(wake))

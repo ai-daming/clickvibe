@@ -2,6 +2,9 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -57,4 +60,107 @@ func resolveManagedArtifact(ctx context.Context, logRoot string, task store.Task
 // line for Lead-visible advisories and reviewer prompts.
 func summarizeArtifactCause(cause string) string {
 	return github.SummarizeDiagnostic(cause)
+}
+
+// The wake enumerates retained artifacts per delivered exact run so a
+// successfully retained artifact with no verification record — an
+// interrupted Worker, a dirty worktree, a raw diagnostic — stays discoverable
+// from the completion/failure handoff. Discovery is directory metadata only:
+// never content, never other turns than the delivered (worker, run) pairs,
+// and never a path supplied by a model. Entries beyond the bounded first
+// page stay reachable through the exact-run, task-authenticated listing.
+const (
+	// maxWorkerArtifactWakeRuns bounds how many delivered runs get an
+	// artifact page in one wake.
+	maxWorkerArtifactWakeRuns = 8
+	// workerArtifactWakePage bounds each run's first artifact page.
+	workerArtifactWakePage = 4
+)
+
+type workerArtifactEntry struct {
+	Reference string `json:"reference"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	// Status is ok, missing or invalid. A missing, unreadable or
+	// size-mismatched entry is unproven evidence, never proof.
+	Status string `json:"status,omitempty"`
+	Cause  string `json:"cause,omitempty"`
+}
+
+type workerRunArtifacts struct {
+	WorkerID  string                `json:"worker_id"`
+	RunID     int64                 `json:"run_id"`
+	Artifacts []workerArtifactEntry `json:"artifacts,omitempty"`
+	// Truncated reports entries beyond the bounded first page; list them
+	// exactly with cv-worker artifacts WORKER_ID --run-id RUN_ID.
+	Truncated bool   `json:"truncated,omitempty"`
+	Cause     string `json:"cause,omitempty"`
+}
+
+type workerArtifactWakeData struct {
+	// Cause names a discovery failure once, bounded and redacted; the
+	// exact references from the result payloads and verification records
+	// stay readable without discovery.
+	Cause         string               `json:"cause,omitempty"`
+	RunsTruncated bool                 `json:"runs_truncated,omitempty"`
+	RunArtifacts  []workerRunArtifacts `json:"run_artifacts,omitempty"`
+}
+
+const workerArtifactWakeGuidance = "Retained artifacts are advisory references, not verification results: an artifact never proves an execution by itself. " +
+	"Read evidence by exact reference with cv-worker artifact-get --ref REF --offset BYTES --length BYTES (bounded reads, at most 64 KiB per request). " +
+	"List entries beyond a truncated page with cv-worker artifacts WORKER_ID --run-id RUN_ID. " +
+	"A missing, unreadable or size-mismatched entry stays unproven; ask the Worker to re-retain it before finishing."
+
+// workerArtifactWake lists, for each delivered exact run of this batch, the
+// bounded first page of its retained managed artifacts together with their
+// consumption-time status.
+func (c *TaskController) workerArtifactWake(messages []store.ActorMessage) string {
+	runs, truncated := deliveredWorkerRuns(messages)
+	if len(runs) == 0 {
+		return ""
+	}
+	if len(runs) > maxWorkerArtifactWakeRuns {
+		runs, truncated = runs[:maxWorkerArtifactWakeRuns], true
+	}
+	var wake workerArtifactWakeData
+	wake.RunsTruncated = truncated
+	if c.config.LogRoot == "" {
+		wake.Cause = summarizeArtifactCause("managed artifact discovery is unavailable: log root is unavailable; " +
+			"read evidence by the exact references in the result payloads and verification records")
+	} else {
+		ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+		defer cancel()
+		for _, run := range runs {
+			wake.RunArtifacts = append(wake.RunArtifacts, c.runArtifactPage(ctx, run))
+		}
+	}
+	data, err := json.Marshal(wake)
+	if err != nil {
+		return "\n\nLead Worker retained artifacts: encode retained artifact references failed"
+	}
+	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidance
+}
+
+// runArtifactPage resolves one delivered run's bounded artifact page. A
+// listing failure degrades to a bounded redacted cause for that run only:
+// the other delivered runs keep their pages.
+func (c *TaskController) runArtifactPage(ctx context.Context, run workerRunRef) workerRunArtifacts {
+	refs, more, err := runlog.ListArtifacts(c.config.LogRoot, c.task, run.WorkerID, run.RunID, 0, workerArtifactWakePage)
+	if err != nil {
+		return workerRunArtifacts{
+			WorkerID: run.WorkerID, RunID: run.RunID,
+			Cause: summarizeArtifactCause("managed artifact discovery failed: " + err.Error() +
+				"; list exactly with cv-worker artifacts " + run.WorkerID + " --run-id " + strconv.FormatInt(run.RunID, 10)),
+		}
+	}
+	page := workerRunArtifacts{WorkerID: run.WorkerID, RunID: run.RunID, Truncated: more}
+	for _, ref := range refs {
+		reference := ref.String()
+		status := resolveManagedArtifact(ctx, c.config.LogRoot, c.task, reference, run.WorkerID)
+		page.Artifacts = append(page.Artifacts, workerArtifactEntry{
+			Reference: reference, Name: ref.Name, Size: ref.Size,
+			Status: status.Status, Cause: status.Cause,
+		})
+	}
+	return page
 }

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -79,6 +80,55 @@ var workerResultKinds = map[string]bool{
 	"worker_stalled":  true,
 }
 
+// maxDeliveredWorkerRuns bounds one wake's exact-run list. Every pair beyond
+// the bound stays readable through its own result payload; the wake reports
+// the truncation instead of growing with the batch.
+const maxDeliveredWorkerRuns = 64
+
+// workerRunRef is one exact (worker, run) pair. The pair is the sole
+// authority for associating a wake's advisory metadata with a managed run:
+// metadata that cannot name the pair stays unlabeled.
+type workerRunRef struct {
+	WorkerID string `json:"worker_id"`
+	RunID    int64  `json:"run_id"`
+}
+
+// deliveredWorkerRuns returns the deduplicated exact (worker, run) pairs
+// carried by this delivery's terminal Worker events, in delivery order.
+// Lenient decode keeps historical payloads without run_id compatible: they
+// contribute no pair, so legacy execution history is never relabeled as
+// belonging to a newer turn.
+func deliveredWorkerRuns(messages []store.ActorMessage) ([]workerRunRef, bool) {
+	runs := make([]workerRunRef, 0, len(messages))
+	seen := make(map[workerRunRef]bool, len(messages))
+	truncated := false
+	for _, message := range messages {
+		if message.FromActorID == "" || !workerResultKinds[message.Kind] {
+			continue
+		}
+		var payload struct {
+			RunID int64 `json:"run_id"`
+		}
+		if json.Unmarshal(message.Payload, &payload) != nil || payload.RunID <= 0 {
+			continue
+		}
+		run := workerRunRef{WorkerID: message.FromActorID, RunID: payload.RunID}
+		if seen[run] {
+			continue
+		}
+		seen[run] = true
+		if len(runs) == maxDeliveredWorkerRuns {
+			truncated = true
+			break
+		}
+		runs = append(runs, run)
+	}
+	if len(runs) == 0 {
+		return nil, truncated
+	}
+	return runs, truncated
+}
+
 // workerHandoffGuidance renders the Lead instructions for bounded completion
 // results and exact managed log reads. It is appended near dispatch, once per
 // wake that carries Worker result events, and explains how to read the full
@@ -95,5 +145,7 @@ func workerHandoffGuidance(messages []store.ActorMessage) string {
 const workerHandoffGuidanceText = "Worker result handoff: result summaries are bounded; read the full evidence of one run exactly with " +
 	"cv-worker logs WORKER_ID --run-id RUN_ID (add --raw --offset BYTES to page the original NDJSON in bounded chunks). " +
 	"Use the run_id and log_path from the result payload; a run stays readable after the Worker closes or newer runs finish. " +
+	"Retained artifacts surface as advisory references only: read them by exact reference with cv-worker artifact-get --ref REF --offset BYTES --length BYTES, " +
+	"and treat a missing, unreadable or size-mismatched entry as unproven. " +
 	"When a Worker verification advisory lists records for a finished Worker, reuse pass records bound to the current HEAD, " +
 	"and rerun anything stale, unbound or failed before integrating."

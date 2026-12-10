@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -57,6 +58,11 @@ const (
 	maxArtifactName           = 128
 	maxArtifactSegment        = 128
 )
+
+// MaxArtifactListEntries bounds one exact-run artifact listing page so a
+// discovery read stays proportional to the page, never to a turn's whole
+// artifact set; consumers continue with repeated bounded pages.
+const MaxArtifactListEntries = 16
 
 const (
 	seekData = 3 // lseek whence: next data extent
@@ -349,6 +355,70 @@ func syncArtifactDir(scope *os.Root, relDir string) error {
 		return err
 	}
 	return errors.Join(dir.Sync(), dir.Close())
+}
+
+// ListArtifacts returns one bounded page of the managed artifact references
+// retained by one worker turn, ordered by name. It reads directory entries
+// and file sizes only — never content — and skips anything that is not a
+// publishable regular artifact entry, including in-flight retention temps.
+// offset selects the first entry of the page and more reports entries beyond
+// it, so consumers page with repeated bounded reads instead of one
+// unbounded listing. A turn without retained artifacts is an empty page,
+// not an error.
+func ListArtifacts(root string, task store.Task, workerID string, turnID int64, offset, limit int) ([]ArtifactRef, bool, error) {
+	if offset < 0 || limit <= 0 {
+		return nil, false, errors.New("runlog: artifact listing needs a non-negative offset and a positive page size")
+	}
+	relDir, err := artifactRelDir(task, workerID, turnID)
+	if err != nil {
+		return nil, false, err
+	}
+	scope, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, false, fmt.Errorf("runlog: open artifact scope: %w", err)
+	}
+	defer scope.Close()
+	entries, err := func() ([]os.DirEntry, error) {
+		dir, err := scope.Open(relDir)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		return dir.ReadDir(-1)
+	}()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("runlog: list artifact entries: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !ValidArtifactName(entry.Name()) {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	if offset >= len(names) {
+		return nil, false, nil
+	}
+	end := min(offset+limit, len(names))
+	refs := make([]ArtifactRef, 0, end-offset)
+	for _, name := range names[offset:end] {
+		info, err := scope.Lstat(filepath.Join(relDir, name))
+		if err != nil {
+			return nil, false, fmt.Errorf("runlog: inspect artifact entry: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		refs = append(refs, ArtifactRef{
+			TaskID: task.ID, WorkerID: workerID, TurnID: turnID,
+			Size: info.Size(), PubID: artifactPubID(task.ID, workerID, turnID, info.Size()), Name: name,
+		})
+	}
+	return refs, end < len(names), nil
 }
 
 // ArtifactResolution is the consumption-time check of one managed entry.

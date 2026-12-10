@@ -1,7 +1,10 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -104,5 +107,44 @@ func TestWorkerHandoffGuidanceOnlyForResultEvents(t *testing.T) {
 		if runes := len([]rune(guidance)); runes > 1024 {
 			t.Fatalf("guidance grew to %d runes", runes)
 		}
+	}
+}
+
+// TestDeliveredWorkerRunsKeepsExactPairs pins the exact-run collection of one
+// delivery: deduplicated (worker, run) pairs in delivery order, lenient
+// decode of legacy payloads without run_id, and a bounded truncation marker.
+func TestDeliveredWorkerRunsKeepsExactPairs(t *testing.T) {
+	runs, truncated := deliveredWorkerRuns([]store.ActorMessage{
+		{ID: 1, Kind: "steer", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":99}`)},
+		{ID: 2, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":5}`)},
+		{ID: 3, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":7}`)},
+		{ID: 4, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":7}`)},
+		{ID: 5, Kind: "worker_failed", FromActorID: "w-2", Payload: json.RawMessage(`{"run_id":9}`)},
+		// Legacy payload without run_id: contributes no pair, never a
+		// relabel of history to a newer turn.
+		{ID: 6, Kind: "worker_stalled", FromActorID: "w-3", Payload: json.RawMessage(`{"worker_id":"w-3"}`)},
+		{ID: 7, Kind: "worker_failed", FromActorID: "w-4", Payload: json.RawMessage(`{not json}`)},
+	})
+	if truncated {
+		t.Fatalf("small batch reported truncation")
+	}
+	want := []workerRunRef{{"w-1", 5}, {"w-1", 7}, {"w-2", 9}}
+	if !slices.Equal(runs, want) {
+		t.Fatalf("delivered runs: %+v, want %+v", runs, want)
+	}
+	// An empty or result-free delivery has no runs.
+	if runs, _ := deliveredWorkerRuns(nil); runs != nil {
+		t.Fatalf("empty delivery: %+v", runs)
+	}
+	// The list is bounded; the marker reports the remainder instead of
+	// growing the wake with the batch.
+	var many []store.ActorMessage
+	for i := 0; i < maxDeliveredWorkerRuns+1; i++ {
+		many = append(many, store.ActorMessage{ID: int64(100 + i), Kind: "worker_finished",
+			FromActorID: "w-1", Payload: json.RawMessage(fmt.Sprintf(`{"run_id":%d}`, i+1))})
+	}
+	runs, truncated = deliveredWorkerRuns(many)
+	if !truncated || len(runs) != maxDeliveredWorkerRuns {
+		t.Fatalf("bounded list: %d runs truncated=%t", len(runs), truncated)
 	}
 }

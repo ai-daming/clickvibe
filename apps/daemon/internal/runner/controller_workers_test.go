@@ -304,7 +304,10 @@ func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
 	lead.finish(t, "waiting for the guided worker result")
 	driver.finish(t, "guided result")
 	prompt := nextValue(t, h.ctx, lead.initial)
-	for _, want := range []string{"worker_finished", worker.WorkerID, "Worker result handoff", "--run-id", "--raw --offset", "verification advisory"} {
+	for _, want := range []string{"worker_finished", worker.WorkerID, "Worker result handoff", "--run-id", "--raw --offset", "verification advisory",
+		// The retained-artifact handoff rides the same wake: references by
+		// exact run, bounded reads, and the unproven rule.
+		"Lead Worker retained artifacts", "cv-worker artifact-get --ref REF", "unproven"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("Lead wake lost %q", want)
 		}
@@ -314,6 +317,26 @@ func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
 	exit := nextValue(t, h.ctx, h.exit)
 	if exit.err != nil || exit.outcome.Verdict.Status != "done" {
 		t.Fatalf("completion: %+v", exit)
+	}
+}
+
+// TestWorkerAssignmentPromptDocumentsArtifactRetention pins the Worker-side
+// guidance: large evidence is retained through the managed artifact path
+// before finishing, because retention binds to the exact active turn.
+func TestWorkerAssignmentPromptDocumentsArtifactRetention(t *testing.T) {
+	spec := WorkerSpec{Label: "retain", Prompt: "Implement the assignment."}
+	prompt := workerAssignmentPrompt(spec, config.Role{Backend: config.BackendPi, Model: "test"})
+	for _, want := range []string{
+		"Before finishing, retain evidence that must outlive this worktree",
+		"cv-worker artifact-put --path PATH --name NAME",
+		"cite the printed managed reference in your finish or failure text",
+		"record --artifact-index",
+		"Retention binds to your exact active turn, so a file retained after finishing is not bound to this run",
+		"the Lead reads retained evidence by reference, never from your worktree path",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("worker prompt is missing artifact retention guidance %q", want)
+		}
 	}
 }
 

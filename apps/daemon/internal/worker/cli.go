@@ -70,6 +70,12 @@ const helpText = `Usage: cv-worker <command> [arguments]
     (at most 64 KiB per request). Page through large evidence with
     repeated --offset reads; a missing, unreadable or size-mismatched
     entry is reported as missing evidence, never as proof.
+  artifacts WORKER_ID --run-id RUN_ID [--offset N]
+
+    Lead-authorized bounded page (at most 16 entries) of the managed
+    artifacts retained by one exact run of this task. Continue a
+    truncated page with repeated --offset entry indexes; listing is
+    metadata only and never reads artifact content.
 `
 
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
@@ -143,6 +149,26 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 			return artifactDiagnostic("read", resp.Error)
 		default:
 			if _, err := stdout.Write(resp.ArtifactData); err != nil {
+				return err
+			}
+			if resp.LogNotice != "" {
+				_, err := fmt.Fprintln(stdout, resp.LogNotice)
+				return err
+			}
+			return nil
+		}
+	}
+	if req.Op == artifactsOp {
+		switch {
+		case err != nil:
+			return artifactDiagnostic("listing", err.Error())
+		case resp.Error != "":
+			return artifactDiagnostic("listing", resp.Error)
+		default:
+			if _, err := stdout.Write(resp.ArtifactData); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(stdout); err != nil {
 				return err
 			}
 			if resp.LogNotice != "" {
@@ -342,6 +368,21 @@ func cliRequest(op string, args []string) (Request, error) {
 			return req, fmt.Errorf("worker: artifact-get requires --ref, a non-negative --offset and --length between 1 and %d", runlog.MaxArtifactReadLength)
 		}
 		req.Ref, req.Length = *ref, *length
+		return req, nil
+	case artifactsOp:
+		flags.Int64Var(&req.TurnID, "run-id", 0, "exact completed run ID from the completion event")
+		flags.Int64Var(&req.Offset, "offset", 0, "entry index where the listing page starts")
+		if err := flags.Parse(flagsFirst(args)); err != nil {
+			return req, err
+		}
+		id, err := cliWorkerID(flags.Args())
+		if err != nil {
+			return req, err
+		}
+		if req.TurnID <= 0 || req.Offset < 0 {
+			return req, fmt.Errorf("worker: artifacts requires --run-id with a positive run ID and a non-negative --offset")
+		}
+		req.WorkerID = id
 		return req, nil
 	case ciDiagnoseOp:
 		flags.StringVar(&req.Head, "head", "", "full candidate HEAD SHA")

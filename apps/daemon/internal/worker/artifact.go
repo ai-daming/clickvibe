@@ -2,12 +2,14 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -136,4 +138,72 @@ func (m *Manager) artifactGet(ctx context.Context, taskID string, req Request) (
 			req.Offset+int64(len(data)), runlog.MaxArtifactReadLength)
 	}
 	return resp, nil
+}
+
+// artifacts lists the bounded page of managed artifacts retained by one
+// exact run of this task: the continuation for a truncated wake page. It is
+// Lead-authorized and task-authenticated like the exact log read: the run
+// must exist in this task and belong to the named Worker, and the listing is
+// scoped to this task's managed artifact directory, so entries of another
+// task are never discoverable or readable through it.
+func (m *Manager) artifacts(ctx context.Context, taskID string, req Request) (Response, error) {
+	if req.TurnID <= 0 {
+		return Response{}, errors.New("Worker artifact listing: --run-id with the exact run_id from the result payload is required")
+	}
+	if req.Offset < 0 {
+		return Response{}, errors.New("Worker artifact listing: --offset must not be negative")
+	}
+	task, err := m.opts.Store.Task(ctx, taskID)
+	if err != nil {
+		return Response{}, fmt.Errorf("Worker artifact listing: load task: %w", err)
+	}
+	run, err := m.opts.Store.Run(ctx, taskID, req.TurnID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID,
+				errors.New("run is not part of this task"),
+				"use the run_id from the Worker result payload; cv-worker status "+req.WorkerID+" shows the current run")
+		}
+		return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID, err,
+			"retry the bounded read once, or continue without this evidence")
+	}
+	if run.ActorID != req.WorkerID {
+		return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID,
+			fmt.Errorf("run belongs to worker %s in this task", run.ActorID),
+			"list only this task's runs with the owning worker id")
+	}
+	refs, more, err := runlog.ListArtifacts(m.opts.LogRoot, task, req.WorkerID, req.TurnID, int(req.Offset), runlog.MaxArtifactListEntries)
+	if err != nil {
+		return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID, err,
+			"retry the bounded read once, or continue without this evidence")
+	}
+	list := make([]listedArtifact, 0, len(refs))
+	for _, ref := range refs {
+		list = append(list, listedArtifact{Reference: ref.String(), Name: ref.Name, Size: ref.Size})
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		return Response{}, errors.New("Worker artifact listing: encode listing failed")
+	}
+	resp := Response{ArtifactData: data}
+	if more {
+		resp.LogNotice = fmt.Sprintf("Managed artifacts continue at --offset %d (bounded pages: at most %d entries per request).",
+			int(req.Offset)+len(refs), runlog.MaxArtifactListEntries)
+	}
+	return resp, nil
+}
+
+// listedArtifact is one entry of the Lead-facing exact-run listing.
+type listedArtifact struct {
+	Reference string `json:"reference"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+}
+
+// artifactsDiagnostic renders a failed exact-run artifact listing as one
+// bounded, secret-redacted line naming the phase, the exact run reference,
+// the concrete cause and only a recovery action that can still help.
+func artifactsDiagnostic(workerID string, runID int64, cause error, recovery string) error {
+	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
+		"Worker artifact listing failed (worker %s run %d): %v. Recovery: %s", workerID, runID, cause, recovery)))
 }

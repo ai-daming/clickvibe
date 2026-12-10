@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -407,5 +408,147 @@ func TestWorkerArtifactCLIParsing(t *testing.T) {
 	}
 	if recordContext("w-abc.signature", Request{Op: artifactGetOp}) != "" {
 		t.Fatal("Worker credential forwarded as artifact-get context")
+	}
+}
+
+// TestWorkerArtifactsExactRunListingIPC drives the Lead-authorized exact-run
+// artifact listing end to end: bounded pages with an entry-offset
+// continuation, run ownership scoped to this task, Lead-only
+// authentication, and listing that keeps working after the worker worktree
+// is removed.
+func TestWorkerArtifactsExactRunListingIPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+
+	// One production retention plus sixteen direct ones: twenty total
+	// bounded page slots are filled, so the first page carries exactly
+	// MaxArtifactListEntries entries and reports the continuation.
+	writeWorktreeFile(t, f.worktree, "prod-evidence.txt", "retained through the IPC\n")
+	put := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "prod-evidence.txt", Name: "prod-evidence.txt",
+	})
+	if put.Error != "" || put.Artifact == nil {
+		t.Fatalf("put: %+v", put)
+	}
+	// Sixteen direct entries plus the production one fill the first page
+	// exactly and leave one entry for the continuation page.
+	source := writeWorktreeFile(t, f.worktree, "page.txt", "page entry\n")
+	for i := 1; i <= runlog.MaxArtifactListEntries; i++ {
+		opened, err := os.Open(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runlog.RetainArtifact(f.logRoot, f.task, f.actor.ID, f.turn.ID,
+			fmt.Sprintf("entry-%02d.txt", i), opened)
+		opened.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list := func(workerID string, turnID, offset int64) (Response, error, bool) {
+		t.Helper()
+		resp, err, _ := postSocket(ctx, f.socket, f.leadToken, Request{
+			Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: workerID, TurnID: turnID, Offset: offset,
+		})
+		return resp, err, err == nil && resp.Error == ""
+	}
+	resp, err, ok := list(f.actor.ID, f.turn.ID, 0)
+	if !ok {
+		t.Fatalf("first page: %+v (%v)", resp, err)
+	}
+	var entries []listedArtifact
+	if err := json.Unmarshal(resp.ArtifactData, &entries); err != nil || len(entries) != runlog.MaxArtifactListEntries {
+		t.Fatalf("first page: %d entries (%v)", len(entries), err)
+	}
+	for i, entry := range entries[:runlog.MaxArtifactListEntries-1] {
+		want := fmt.Sprintf("entry-%02d.txt", i+1)
+		if entry.Name != want || entry.Size != int64(len("page entry\n")) {
+			t.Fatalf("entry %d: %+v", i, entry)
+		}
+		if ref, ok := runlog.ParseArtifactRef(entry.Reference); !ok || ref.TurnID != f.turn.ID ||
+			ref.WorkerID != f.actor.ID || ref.TaskID != f.task.ID {
+			t.Fatalf("entry %d reference: %+v", i, entry)
+		}
+	}
+	if !strings.Contains(resp.LogNotice, "--offset 16") {
+		t.Fatalf("continuation notice: %q", resp.LogNotice)
+	}
+	resp, err, ok = list(f.actor.ID, f.turn.ID, runlog.MaxArtifactListEntries)
+	if !ok {
+		t.Fatalf("continuation page: %+v (%v)", resp, err)
+	}
+	if err := json.Unmarshal(resp.ArtifactData, &entries); err != nil || len(entries) != 1 ||
+		entries[0].Name != "prod-evidence.txt" || entries[0].Size != int64(len("retained through the IPC\n")) ||
+		entries[0].Reference != put.Artifact.Reference || resp.LogNotice != "" {
+		t.Fatalf("continuation page: %+v (%v)", entries, err)
+	}
+	resp, err, ok = list(f.actor.ID, f.turn.ID, 99)
+	if !ok || err != nil {
+		t.Fatalf("offset beyond the page: %+v (%v)", resp, err)
+	}
+	if err := json.Unmarshal(resp.ArtifactData, &entries); err != nil || len(entries) != 0 {
+		t.Fatalf("offset beyond the page must be an empty page: %+v (%v)", entries, err)
+	}
+
+	// Only the Lead token lists; the Worker credential is refused.
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: f.actor.ID, TurnID: f.turn.ID,
+	})
+	if resp.Error != errUnauthorized.Error() {
+		t.Fatalf("worker credential listed: %+v", resp)
+	}
+	// The run must belong to this task and to the named Worker.
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: "w-someone-else", TurnID: f.turn.ID,
+	})
+	if !strings.Contains(resp.Error, "belongs to worker") || !strings.Contains(resp.Error, "Recovery:") {
+		t.Fatalf("foreign worker listing: %+v", resp)
+	}
+	if strings.ContainsAny(resp.Error, "\n\r") {
+		t.Fatalf("diagnostic is not single-line: %q", resp.Error)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: f.actor.ID, TurnID: 999999,
+	})
+	if !strings.Contains(resp.Error, "not part of this task") {
+		t.Fatalf("foreign run listing: %+v", resp)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: f.actor.ID,
+	})
+	if !strings.Contains(resp.Error, "--run-id") {
+		t.Fatalf("missing run id: %+v", resp)
+	}
+
+	// The listing survives the worktree removal.
+	if err := os.RemoveAll(f.worktree); err != nil {
+		t.Fatal(err)
+	}
+	resp, err, ok = list(f.actor.ID, f.turn.ID, 0)
+	if !ok {
+		t.Fatalf("post-close listing: %+v (%v)", resp, err)
+	}
+	if err := json.Unmarshal(resp.ArtifactData, &entries); err != nil || len(entries) != runlog.MaxArtifactListEntries {
+		t.Fatalf("post-close listing: %d entries (%v)", len(entries), err)
+	}
+}
+
+func TestWorkerArtifactsCLIParsing(t *testing.T) {
+	req, err := cliRequest(artifactsOp, []string{"w-123", "--run-id", "77", "--offset", "16"})
+	if err != nil || req.Op != artifactsOp || req.WorkerID != "w-123" || req.TurnID != 77 || req.Offset != 16 {
+		t.Fatalf("parse: %+v (%v)", req, err)
+	}
+	for _, args := range [][]string{
+		{"w-123"},                   // missing --run-id
+		{"w-123", "--run-id", "0"},  // zero run
+		{"w-123", "--run-id", "-5"}, // negative run
+		{"w-123", "--run-id", "5", "--offset", "-1"},
+		{"not-a-worker", "--run-id", "5"},
+	} {
+		if _, err := cliRequest(artifactsOp, args); err == nil {
+			t.Fatalf("artifacts %v accepted", args)
+		}
 	}
 }

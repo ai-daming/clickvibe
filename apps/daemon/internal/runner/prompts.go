@@ -232,6 +232,7 @@ Local Pi sub-execution protocol:
 	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
 	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
+	prompt += "\nBefore finishing, retain evidence that must outlive this worktree (large logs, reports, traces) with cv-worker artifact-put --path PATH --name NAME and cite the printed managed reference in your finish or failure text, or pass it as record --artifact-index. Retention binds to your exact active turn, so a file retained after finishing is not bound to this run; the Lead reads retained evidence by reference, never from your worktree path."
 	return prompt
 }
 

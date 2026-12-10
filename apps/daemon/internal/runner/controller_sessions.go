@@ -370,9 +370,13 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if refreshedDigest != nil {
 			digest = *refreshedDigest
 		}
-		// The generic handoff guidance precedes the per-worker verification
-		// advisory so a failure diagnostic stays the wake's final line.
+		// The generic handoff guidance precedes the per-worker advisories so
+		// a failure diagnostic stays the wake's final line. Retained
+		// artifacts surface before the verification advisory: references
+		// stay metadata, and the advisory's own applicability note remains
+		// the wake's closing line.
 		prompt += workerHandoffGuidance(messages)
+		prompt += c.workerArtifactWake(messages)
 		prompt += c.workerVerificationWake(messages, digest)
 	}
 	if rt.turn == nil {

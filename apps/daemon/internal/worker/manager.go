@@ -632,7 +632,7 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		if req.TurnID <= 0 || req.Prompt == "" {
 			return Response{}, errors.New("invalid reply recap")
 		}
-	case "list", "status", "logs", artifactGetOp:
+	case "list", "status", "logs", artifactGetOp, artifactsOp:
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)
 	}
@@ -902,6 +902,8 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 		return m.artifactPut(ctx, taskID, req)
 	case artifactGetOp:
 		return m.artifactGet(ctx, taskID, req)
+	case artifactsOp:
+		return m.artifacts(ctx, taskID, req)
 	case "status":
 		result, err = controller.Status(ctx, req.WorkerID)
 	case "logs":

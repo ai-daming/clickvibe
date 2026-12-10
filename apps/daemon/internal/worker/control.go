@@ -16,6 +16,7 @@ const (
 	teamOp        = "team"
 	artifactPutOp = "artifact-put"
 	artifactGetOp = "artifact-get"
+	artifactsOp   = "artifacts"
 )
 
 // workerBoundOp reports the commands a Worker may authenticate with its
@@ -84,6 +85,23 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&get); err != nil {
 			return errors.New("invalid artifact-get request")
+		}
+		return nil
+	}
+	if r.Op == artifactsOp {
+		// The exact-run listing accepts only its own bounded fields; the
+		// entry offset doubles as the page cursor.
+		var list struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			WorkerID  string `json:"worker_id"`
+			TurnID    int64  `json:"turn_id"`
+			Offset    int64  `json:"offset"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&list); err != nil {
+			return errors.New("invalid artifacts request")
 		}
 		return nil
 	}

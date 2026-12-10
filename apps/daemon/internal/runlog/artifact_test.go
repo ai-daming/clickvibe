@@ -296,3 +296,98 @@ func TestRetainArtifactRejectsUnsafeIdentity(t *testing.T) {
 		t.Fatal("invalid task identity accepted")
 	}
 }
+
+// TestListArtifactsPagesExactRuns pins the discovery primitive of the
+// completion/failure handoff: a bounded, sorted, metadata-only page of one
+// worker turn's retained artifacts, with an exact offset continuation, that
+// skips unpublishable entries and never touches other turns or tasks.
+func TestListArtifactsPagesExactRuns(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	dir := t.TempDir()
+	for _, name := range []string{"c-report.txt", "a-log.txt", "b-trace.bin"} {
+		source := filepath.Join(dir, name)
+		if err := os.WriteFile(source, []byte("content of "+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RetainArtifact(root, task, "w-abc", 42, name, openArtifactSource(t, source)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Unpublishable entries are skipped: an in-flight retention temp, a
+	// directory and a symlink never appear as references.
+	turn := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "42")
+	if err := os.WriteFile(filepath.Join(turn, ".retain-temp.tmp"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(turn, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(turn, "leak")); err != nil {
+		t.Fatal(err)
+	}
+
+	refs, more, err := ListArtifacts(root, task, "w-abc", 42, 0, MaxArtifactListEntries)
+	if err != nil || more {
+		t.Fatalf("full page: more=%t (%v)", more, err)
+	}
+	if len(refs) != 3 {
+		t.Fatalf("page skipped publishable entries: %+v (%v)", refs, err)
+	}
+	for i, want := range []string{"a-log.txt", "b-trace.bin", "c-report.txt"} {
+		if refs[i].Name != want || refs[i].Size != int64(len("content of "+want)) ||
+			refs[i].TurnID != 42 || refs[i].WorkerID != "w-abc" {
+			t.Fatalf("entry %d: %+v", i, refs[i])
+		}
+		if resolved := ResolveArtifact(root, task, refs[i]); resolved.Status != ArtifactStatusOK {
+			t.Fatalf("listed entry does not resolve: %+v (%+v)", refs[i], resolved)
+		}
+	}
+
+	// Paging is deterministic: a bounded first page with a continuation
+	// marker, and the exact offset resumes the sorted order.
+	refs, more, err = ListArtifacts(root, task, "w-abc", 42, 0, 2)
+	if err != nil || !more || len(refs) != 2 || refs[0].Name != "a-log.txt" || refs[1].Name != "b-trace.bin" {
+		t.Fatalf("first bounded page: %+v more=%t (%v)", refs, more, err)
+	}
+	refs, more, err = ListArtifacts(root, task, "w-abc", 42, 2, 2)
+	if err != nil || more || len(refs) != 1 || refs[0].Name != "c-report.txt" {
+		t.Fatalf("continuation page: %+v more=%t (%v)", refs, more, err)
+	}
+	refs, more, err = ListArtifacts(root, task, "w-abc", 42, 3, 2)
+	if err != nil || more || len(refs) != 0 {
+		t.Fatalf("exhausted page: %+v more=%t (%v)", refs, more, err)
+	}
+
+	// A turn without retained artifacts is an empty page, not an error.
+	refs, more, err = ListArtifacts(root, task, "w-abc", 43, 0, MaxArtifactListEntries)
+	if err != nil || more || len(refs) != 0 {
+		t.Fatalf("empty turn: %+v more=%t (%v)", refs, more, err)
+	}
+
+	// Unbounded or negatively offset pages are refused.
+	if _, _, err := ListArtifacts(root, task, "w-abc", 42, -1, 4); err == nil {
+		t.Fatal("negative offset accepted")
+	}
+	if _, _, err := ListArtifacts(root, task, "w-abc", 42, 0, 0); err == nil {
+		t.Fatal("zero page size accepted")
+	}
+	// Identity outside this turn's managed slot is refused before any read.
+	for _, worker := range []string{"", "abc", "w-"} {
+		if _, _, err := ListArtifacts(root, task, worker, 42, 0, 4); err == nil {
+			t.Fatalf("unsafe worker identity accepted: %q", worker)
+		}
+	}
+	if _, _, err := ListArtifacts(root, task, "w-abc", 0, 0, 4); err == nil {
+		t.Fatal("zero turn accepted")
+	}
+
+	// Cross-task isolation: the same (worker, turn) pair under another
+	// task's issue directory is never visible through this task's scope.
+	other := task
+	other.IssueNumber = 999
+	refs, more, err = ListArtifacts(root, other, "w-abc", 42, 0, MaxArtifactListEntries)
+	if err != nil || more || len(refs) != 0 {
+		t.Fatalf("cross-task listing leaked entries: %+v more=%t (%v)", refs, more, err)
+	}
+}

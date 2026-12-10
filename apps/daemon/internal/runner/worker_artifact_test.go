@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,19 @@ func retainFixtureArtifact(t *testing.T, ctx context.Context, logRoot string, ta
 		t.Fatal(err)
 	}
 	return ref.String()
+}
+
+// awaitControllerReady blocks until the harness Run loop installed its
+// context, so a direct wake call never races the goroutine startup.
+func awaitControllerReady(t *testing.T, h *controllerHarness) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for h.c.ctx == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("controller Run never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestManagedArtifactResolutionBinding(t *testing.T) {
@@ -183,6 +197,7 @@ func TestWorkerVerificationWakeArtifactAndRunID(t *testing.T) {
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
+	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 
 	ref := retainFixtureArtifact(t, t.Context(), logRoot, h.task, "w-unit", 77, "unit.log", "unit output\n")
@@ -293,6 +308,7 @@ func TestWorkerVerificationWakeStaysBoundedForGBArtifacts(t *testing.T) {
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
+	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 
 	// One gigabyte of logical evidence must not grow the injected advisory:
@@ -341,4 +357,397 @@ func TestWorkerVerificationWakeStaysBoundedForGBArtifacts(t *testing.T) {
 		t.Fatalf("advisory grew with the artifact size: %d bytes for a 1 GiB artifact", len(wake))
 	}
 	t.Logf("wake advisory length for a 1 GiB artifact: %d bytes", len(wake))
+}
+
+// TestWorkerArtifactWakeListsRetainedRefsByExactRun pins the discovery path
+// of the completion/failure handoff: one bounded artifact page per delivered
+// exact (worker, run) pair — including several runs of the same Worker in one
+// delivered batch — with cross-task isolation, a missing entry reported
+// unproven with a bounded cause, a truncated page with an exact-run
+// continuation, and a size independent of the retained contents.
+func TestWorkerArtifactWakeListsRetainedRefsByExactRun(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = filepath.Join(root, "logs")
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	logRoot := h.c.config.LogRoot
+	ctx := t.Context()
+
+	// Run 77 of w-a retains six entries: the bounded first page carries
+	// four and reports the continuation.
+	for i := 1; i <= 6; i++ {
+		retainFixtureArtifact(t, ctx, logRoot, h.task, "w-a", 77, fmt.Sprintf("file-%02d.txt", i), "small\n")
+	}
+	// Run 78 of w-b retains one sparse 1 GiB artifact: the wake size must
+	// stay independent of the retained contents.
+	const size = 1 << 30
+	sparse := filepath.Join(t.TempDir(), "sparse.bin")
+	file, err := os.OpenFile(sparse, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte("head\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte("tail\n"), size-5); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	sparseRef, err := runlog.RetainArtifact(logRoot, h.task, "w-b", 78, "sparse.bin", func() *os.File {
+		opened, err := os.Open(sparse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { opened.Close() })
+		return opened
+	}())
+	if err != nil || sparseRef.Size != size {
+		t.Fatalf("sparse retention: %+v (%v)", sparseRef, err)
+	}
+	// Run 79 of w-c retained an entry that became unreadable: it lists,
+	// but resolves unproven with a bounded cause. Run 80 of w-d retained
+	// an entry that later vanished: a vanished entry lists as absent and
+	// is never proof.
+	brokenRef := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-c", 79, "diag.log", "diagnostics\n")
+	managed := filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", "w-c", "79", "diag.log")
+	if err := os.Chmod(managed, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(managed, 0o600) })
+	retainFixtureArtifact(t, ctx, logRoot, h.task, "w-d", 80, "gone.log", "gone\n")
+	gone := filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", "w-d", "80", "gone.log")
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	// Another task retains an artifact under the same (worker, run) pair;
+	// discovery for this task must never surface it.
+	otherTask := h.task
+	otherTask.ID = "t-cross-task"
+	otherTask.IssueNumber = 999
+	crossRef := retainFixtureArtifact(t, ctx, logRoot, otherTask, "w-a", 77, "cross.txt", "other task\n")
+
+	wake := h.c.workerArtifactWake([]store.ActorMessage{
+		{ID: 11, Kind: "worker_finished", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
+		{ID: 12, Kind: "worker_finished", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
+		{ID: 13, Kind: "worker_finished", FromActorID: "w-b", Payload: json.RawMessage(`{"run_id":78}`)},
+		{ID: 14, Kind: "worker_failed", FromActorID: "w-c", Payload: json.RawMessage(`{"run_id":79}`)},
+		{ID: 15, Kind: "worker_stalled", FromActorID: "w-d", Payload: json.RawMessage(`{"run_id":80}`)},
+	})
+	if !strings.HasPrefix(wake, "\n\nLead Worker retained artifacts (JSON data):\n") {
+		t.Fatalf("wake shape: %q", wake)
+	}
+	_, raw, _ := strings.Cut(wake, "Lead Worker retained artifacts (JSON data):\n")
+	line, guidance, _ := strings.Cut(raw, "\n")
+	var payload struct {
+		RunsTruncated bool `json:"runs_truncated"`
+		RunArtifacts  []struct {
+			WorkerID  string `json:"worker_id"`
+			RunID     int64  `json:"run_id"`
+			Truncated bool   `json:"truncated"`
+			Cause     string `json:"cause"`
+			Artifacts []struct {
+				Reference string `json:"reference"`
+				Name      string `json:"name"`
+				Size      int64  `json:"size"`
+				Status    string `json:"status"`
+				Cause     string `json:"cause"`
+			} `json:"artifacts"`
+		} `json:"run_artifacts"`
+	}
+	if err := json.Unmarshal([]byte(line), &payload); err != nil {
+		t.Fatalf("wake decode: %v (%s)", err, wake)
+	}
+	if payload.RunsTruncated || len(payload.RunArtifacts) != 4 {
+		t.Fatalf("wake payload: %+v", payload)
+	}
+	for _, run := range payload.RunArtifacts {
+		if strings.ContainsAny(run.Cause, "\n\r") || len(run.Cause) > 512 {
+			t.Fatalf("run cause is not a bounded single line: %q", run.Cause)
+		}
+		for _, entry := range run.Artifacts {
+			if strings.ContainsAny(entry.Cause, "\n\r") || len(entry.Cause) > 512 {
+				t.Fatalf("entry cause is not a bounded single line: %q", entry.Cause)
+			}
+		}
+	}
+	page := func(worker string, runID int64) struct {
+		Truncated bool
+		Names     []string
+		Statuses  []string
+	} {
+		for _, run := range payload.RunArtifacts {
+			if run.WorkerID == worker && run.RunID == runID {
+				names := make([]string, 0, len(run.Artifacts))
+				statuses := make([]string, 0, len(run.Artifacts))
+				for _, entry := range run.Artifacts {
+					names = append(names, entry.Name)
+					statuses = append(statuses, entry.Status)
+				}
+				return struct {
+					Truncated bool
+					Names     []string
+					Statuses  []string
+				}{run.Truncated, names, statuses}
+			}
+		}
+		return struct {
+			Truncated bool
+			Names     []string
+			Statuses  []string
+		}{}
+	}
+	// The duplicated event for run 77 deduplicates into one page, bounded
+	// to the first four entries with the continuation reported.
+	a := page("w-a", 77)
+	if !a.Truncated || len(a.Names) != workerArtifactWakePage {
+		t.Fatalf("w-a page: truncated=%t names=%v", a.Truncated, a.Names)
+	}
+	for i, want := range []string{"file-01.txt", "file-02.txt", "file-03.txt", "file-04.txt"} {
+		if a.Names[i] != want || a.Statuses[i] != runlog.ArtifactStatusOK {
+			t.Fatalf("w-a entry %d: %v %v", i, a.Names[i], a.Statuses[i])
+		}
+	}
+	if !strings.Contains(guidance, "cv-worker artifacts WORKER_ID --run-id RUN_ID") ||
+		!strings.Contains(guidance, "cv-worker artifact-get --ref REF") {
+		t.Fatalf("guidance lost the exact-run continuation and reference read: %q", guidance)
+	}
+	// The sparse 1 GiB entry resolves ok: discovery is metadata only.
+	b := page("w-b", 78)
+	if b.Truncated || len(b.Names) != 1 || b.Names[0] != "sparse.bin" ||
+		b.Statuses[0] != runlog.ArtifactStatusOK {
+		t.Fatalf("w-b page: %+v", b)
+	}
+	if ref, _ := runlog.ParseArtifactRef(payload.RunArtifacts[1].Artifacts[0].Reference); ref != sparseRef {
+		t.Fatalf("sparse reference mismatch: %+v vs %+v", payload.RunArtifacts[1].Artifacts[0].Reference, sparseRef)
+	}
+	// The unreadable entry stays unproven with its bounded cause naming
+	// the exact reference.
+	c := page("w-c", 79)
+	if c.Truncated || len(c.Names) != 1 || c.Statuses[0] != runlog.ArtifactStatusInvalid ||
+		!strings.Contains(payload.RunArtifacts[2].Artifacts[0].Cause, brokenRef) {
+		t.Fatalf("w-c page: %+v", payload.RunArtifacts[2])
+	}
+	// The vanished entry is absent from discovery and therefore never
+	// proof; its exact reference stays readable from the retention receipt.
+	d := page("w-d", 80)
+	if d.Truncated || len(d.Names) != 0 {
+		t.Fatalf("w-d page: %+v", payload.RunArtifacts[3])
+	}
+	// Cross-task entries are never discoverable from this task's wake.
+	if strings.Contains(wake, crossRef) {
+		t.Fatalf("wake leaked another task's artifact: %s", wake)
+	}
+	// The wake size is independent of the retained contents: a 1 GiB
+	// sparse artifact adds only its reference text.
+	if len(wake) > 8192 {
+		t.Fatalf("artifact wake grew with the retained contents: %d bytes", len(wake))
+	}
+	t.Logf("artifact wake length with six small entries and a 1 GiB sparse artifact: %d bytes", len(wake))
+}
+
+// TestWorkerVerificationWakeBatchedRunsDoNotRelabel pins the exact-run
+// labeling fix: a managed artifact reference is the authoritative (worker,
+// run) pair of its record; a record without one stays unlabeled when several
+// runs of the same Worker were batched, and legacy history is never
+// relabeled as belonging to a newer turn.
+func TestWorkerVerificationWakeBatchedRunsDoNotRelabel(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = filepath.Join(root, "logs")
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	logRoot := h.c.config.LogRoot
+	ctx := t.Context()
+
+	record := func(worker, request, identifier, artifact string) string {
+		t.Helper()
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: identifier, Command: "make unit",
+			Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: artifact}
+		var err error
+		if ev.Binding, err = verification.Capture(ctx, wsDir, digest, ev.Scopes); err != nil {
+			t.Fatal(err)
+		}
+		added, _, err := h.db.AddVerification(h.ctx, h.task.ID, worker+":"+request, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"record_id":%d,"worker_id":%q}`, added.ID, worker)
+	}
+	pinnedDelivered := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-1", 5, "unit-5.log", "run five\n")
+	pinnedOlder := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-1", 3, "unit-3.log", "run three\n")
+	foreignWorker := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-2", 5, "unit-w2.log", "run w2 five\n")
+	for _, tc := range []struct{ name, worker, request, artifact string }{
+		{"pinned delivered run", "w-1", "req-a", pinnedDelivered},
+		{"pinned older undelivered run", "w-1", "req-b", pinnedOlder},
+		{"legacy opaque index", "w-1", "req-c", "build-log.txt"},
+		{"foreign worker artifact", "w-1", "req-d", foreignWorker},
+		{"no artifact", "w-1", "req-e", ""},
+		{"w-2 no artifact", "w-2", "req-f", ""},
+	} {
+		record(tc.worker, tc.request, tc.name, tc.artifact)
+	}
+	wake := h.c.workerVerificationWake([]store.ActorMessage{
+		{ID: 21, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":5}`)},
+		{ID: 22, Kind: "worker_finished", FromActorID: "w-1", Payload: json.RawMessage(`{"run_id":7}`)},
+		{ID: 23, Kind: "worker_failed", FromActorID: "w-2", Payload: json.RawMessage(`{"run_id":9}`)},
+	}, digest)
+	_, raw, _ := strings.Cut(wake, "Lead Worker verification advisory (JSON data):\n")
+	line, _, _ := strings.Cut(raw, "\n")
+	var advisory struct {
+		Runs []struct {
+			WorkerID string `json:"worker_id"`
+			RunID    int64  `json:"run_id"`
+		} `json:"runs"`
+		Records []struct {
+			RecordID int64  `json:"record_id"`
+			WorkerID string `json:"worker_id"`
+			RunID    int64  `json:"run_id"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(line), &advisory); err != nil {
+		t.Fatalf("wake decode: %v (%s)", err, wake)
+	}
+	if len(advisory.Runs) != 3 {
+		t.Fatalf("delivered runs: %+v", advisory.Runs)
+	}
+	delivered := []struct {
+		WorkerID string
+		RunID    int64
+	}{{"w-1", 5}, {"w-1", 7}, {"w-2", 9}}
+	for _, want := range delivered {
+		found := false
+		for _, run := range advisory.Runs {
+			if run.WorkerID == want.WorkerID && run.RunID == want.RunID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("delivered runs lost %v: %+v", want, advisory.Runs)
+		}
+	}
+	byRecord := map[string]int64{}
+	for _, rec := range advisory.Records {
+		byRecord[fmt.Sprintf("%s:%d", rec.WorkerID, rec.RecordID)] = rec.RunID
+	}
+	if len(byRecord) != 6 {
+		t.Fatalf("records: %+v", advisory.Records)
+	}
+	records, err := h.db.ListVerification(h.ctx, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type idKey struct {
+		worker   string
+		identity string
+	}
+	ids := map[idKey]int64{}
+	for _, rec := range records {
+		worker, _, _ := strings.Cut(rec.RequestID, ":")
+		ids[idKey{worker, rec.Evidence.Identifier}] = rec.ID
+	}
+	expect := map[idKey]int64{
+		{"w-1", "pinned delivered run"}:         5, // artifact pins its exact delivered run
+		{"w-1", "pinned older undelivered run"}: 3, // history keeps its own turn
+		{"w-1", "legacy opaque index"}:          0, // batched delivery never guesses
+		{"w-1", "foreign worker artifact"}:      0, // another worker's reference binds elsewhere
+		{"w-1", "no artifact"}:                  0, // batched delivery never guesses
+		{"w-2", "w-2 no artifact"}:              9, // the single delivered run stays the label
+	}
+	for key, want := range expect {
+		if got := byRecord[fmt.Sprintf("%s:%d", key.worker, ids[key])]; got != want {
+			t.Fatalf("%s %v: run label %d, want %d (records %+v)", key.worker, key.identity, got, want, advisory.Records)
+		}
+	}
+}
+
+// TestWorkerArtifactWakeDiscoveryFailureStaysBounded pins the failure paths:
+// an unavailable log root degrades discovery to one bounded redacted cause
+// with a usable next action instead of failing the wake or inventing refs.
+func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	unavailable := filepath.Join(root, "log-root-file")
+	if err := os.WriteFile(unavailable, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		logRoot   string
+		wantCause string
+	}{{"log root is a file", unavailable, "managed artifact discovery failed"},
+		{"log root is empty", "", "managed artifact discovery is unavailable"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+				h.c.config.Workspace = Workspace{Dir: wsDir}
+				h.c.config.LogRoot = tc.logRoot
+				h.c.config.VerificationIssueDigest = digest
+			})
+			awaitControllerReady(t, h)
+			wake := h.c.workerArtifactWake([]store.ActorMessage{
+				{ID: 31, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
+				{ID: 32, Kind: "worker_failed", FromActorID: "w-b", Payload: json.RawMessage(`{"run_id":78}`)},
+			})
+			if !strings.Contains(wake, tc.wantCause) || !strings.Contains(wake, "cv-worker artifacts") {
+				t.Fatalf("%s wake lost the bounded cause and next action: %s", tc.name, wake)
+			}
+			if strings.Contains(wake, `"reference"`) {
+				t.Fatalf("%s wake invented references: %s", tc.name, wake)
+			}
+			for _, line := range strings.Split(strings.TrimPrefix(wake, "\n\n"), "\n") {
+				if line != "" && len(line) > 2048 {
+					t.Fatalf("%s wake line exceeded the bound: %d bytes", tc.name, len(line))
+				}
+			}
+		})
+	}
+	// A log root path carrying a credential must not leak it through the
+	// discovery failure cause: the advisory keeps one redacted line.
+	secret := "ghp_fixtureSecretToken123456789"
+	leaky := filepath.Join(root, secret)
+	if err := os.WriteFile(leaky, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = leaky
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	wake := h.c.workerArtifactWake([]store.ActorMessage{
+		{ID: 33, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
+	})
+	if strings.Contains(wake, secret) {
+		t.Fatalf("wake leaked the credential: %s", wake)
+	}
+	if !strings.Contains(wake, "managed artifact discovery failed") || !strings.Contains(wake, "cv-worker artifacts") {
+		t.Fatalf("redacted wake lost the cause and next action: %s", wake)
+	}
 }
