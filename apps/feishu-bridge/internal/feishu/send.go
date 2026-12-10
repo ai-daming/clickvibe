@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -538,18 +539,22 @@ func textAck(c *Client, op, token string, resp *larkcore.ApiResp, code int, mess
 // response payload (create and reply carry the same field shapes) and
 // validates the acknowledgement via textAck.
 func textAckData(c *Client, op, token string, resp *larkcore.ApiResp, code int, data any) (SentMessage, error) {
-	var messageID, rootID, threadID *string
+	var messageID, rootID, threadID, sentAt *string
 	switch d := data.(type) {
 	case *larkim.CreateMessageRespData:
 		if d != nil {
-			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+			messageID, rootID, threadID, sentAt = d.MessageId, d.RootId, d.ThreadId, d.CreateTime
 		}
 	case *larkim.ReplyMessageRespData:
 		if d != nil {
-			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+			messageID, rootID, threadID, sentAt = d.MessageId, d.RootId, d.ThreadId, d.CreateTime
 		}
 	}
-	return textAck(c, op, token, resp, code, messageID, rootID, threadID)
+	result, err := textAck(c, op, token, resp, code, messageID, rootID, threadID)
+	if ms, parseErr := strconv.ParseInt(strings.TrimSpace(ptrStr(sentAt)), 10, 64); err == nil && parseErr == nil && ms > 0 {
+		result.SentAtMS = ms
+	}
+	return result, err
 }
 
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.

@@ -1009,7 +1009,7 @@ func TestEngineRunKeepsCancellationWhenCleanupFails(t *testing.T) {
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return lead }}
 	var logs bytes.Buffer
 	oldLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(oldLogger) })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

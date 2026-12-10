@@ -67,6 +67,10 @@ export function byRecentUpdate(a: TaskRecord, b: TaskRecord): number {
 }
 
 function TaskListItem({ task, attention }: { task: TaskRecord; attention: AttentionRecord | undefined }) {
+  // Precedence: persisted bound target, valid explicit declaration, then the
+  // repository default projected onto the snapshot. Only a valid declaration
+  // badges; a default alone stays plain text.
+  const target = task.effective_base_branch || task.base_branch || task.default_base_branch
   return (
     <li>
       <Link
@@ -81,6 +85,18 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
         <p className="mt-1 truncate text-xs text-muted-foreground">
           {task.repo} · #{task.issue_number} · updated {shortTimestamp(task.updated_at)}
         </p>
+        {task.base_branch && target ? (
+          <span
+            className={cn(
+              'mt-1 inline-flex max-w-full wrap-anywhere rounded-full border px-1.5 py-px text-xs',
+              ATTENTION_BADGE_CLASS,
+            )}
+          >
+            Explicit target {target}
+          </span>
+        ) : (
+          target && <p className="mt-1 wrap-anywhere font-mono text-xs text-muted-foreground">{target}</p>
+        )}
         {attention?.status === 'open' && (
           <p
             className="mt-1 truncate text-xs text-amber-800 dark:text-amber-300"

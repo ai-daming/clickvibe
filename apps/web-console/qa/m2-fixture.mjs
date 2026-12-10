@@ -16,16 +16,21 @@ export const repoPath = '/api/v1/repos/' + repo + '/config'
 export const managedErrorHeader = 'X-QA-Managed-Status'
 const timestamp = '2026-12-05T03:00:00Z'
 
+// Issue #421 multi-repo coverage: the attention-state tasks keep the
+// primary repo (the cockpit's detail visit pins the primary issue key)
+// while build/done carry a second project. Task count and endpoints stay
+// unchanged; the project-filter option contract derives from this snapshot.
+const secondaryRepo = 'ai-daming/clickvibe-site'
 const tasks = [
-  ['input', 'needs_input', 'Review build options'],
-  ['merge', 'ready_to_merge', 'Ship cockpit'],
-  ['reconcile', 'reconcile', 'Resolve branch state'],
-  ['build', 'queued', 'Compile console'],
-  ['done', 'merged', 'Publish notes'],
-].map(([id, state, title], index) => ({
+  ['input', 'needs_input', 'Review build options', repo],
+  ['merge', 'ready_to_merge', 'Ship cockpit', repo],
+  ['reconcile', 'reconcile', 'Resolve branch state', repo],
+  ['build', 'queued', 'Compile console', secondaryRepo],
+  ['done', 'merged', 'Publish notes', secondaryRepo],
+].map(([id, state, title, taskRepo], index) => ({
   id,
-  issue_key: repo + '#' + (index + 269),
-  repo,
+  issue_key: taskRepo + '#' + (index + 269),
+  repo: taskRepo,
   issue_number: index + 269,
   title,
   state,
@@ -40,6 +45,12 @@ const tasks = [
   created_at: timestamp,
   updated_at: timestamp,
 }))
+
+/**
+ * Distinct nonempty task repos in snapshot order — the exact project-filter
+ * option contract the M2 harness asserts (issue #421).
+ */
+export const taskRepos = Object.freeze([...new Set(tasks.map((task) => task.repo).filter((value) => value !== ''))])
 
 export function statsSnapshot(range) {
   return {
@@ -98,6 +109,7 @@ export function createM2Fixture(snapshot, authMetadata, sendJSON) {
   let holdNodeWrite = false
   let detail503Left = 0
   let detail503Task = ''
+  let tasks503Left = 0
   let retention = null
   const pendingNodeReads = []
   const pendingTasksReads = []
@@ -224,6 +236,14 @@ export function createM2Fixture(snapshot, authMetadata, sendJSON) {
       detail503Task = controlBody?.task ?? ''
       detail503Left = Number(controlBody?.count ?? 0)
       sendJSON(res, 200, { task: detail503Task, left: detail503Left })
+      return true
+    }
+    if (path === '/qa/m2/tasks503' && method === 'POST') {
+      // Opt-in transient list-read failures with the same managed-status
+      // contract as detail503 above: browser diagnostics stay empty and the
+      // ledger records every real failed read.
+      tasks503Left = Number(controlBody?.count ?? 0)
+      sendJSON(res, 200, { left: tasks503Left })
       return true
     }
     if (path === '/qa/m2/drain' && method === 'POST') {
@@ -452,6 +472,16 @@ export function createM2Fixture(snapshot, authMetadata, sendJSON) {
         // recorded on the request's ledger entry.
         const ledgerIndex = requests.length - 1
         const reply = () => {
+          if (tasks503Left > 0) {
+            tasks503Left -= 1
+            managedError(
+              res,
+              503,
+              'unavailable',
+              'fixture tasks read temporarily unavailable\n' + 'secret=' + REDACTION_PROBE,
+            )
+            return
+          }
           const cursor = String(eventId)
           requests[ledgerIndex].streamCursor = cursor
           sendJSON(res, 200, { tasks, stream_cursor: cursor })

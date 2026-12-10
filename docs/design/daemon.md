@@ -14,9 +14,9 @@
 - **省强模型额度的异构动态执行**：强模型（Codex / Gemini 4 Neon）担任 **Lead Agent** 与独立 **Reviewer**；脏活累活通过内置 **`cv-worker`** 动态并行派发给便宜管够的模型（如 `pi` + `glm-5.3-flash`）。
 - **端到端可观测性**：所有 Lead / Worker / Reviewer 形成带 `parent_run_id` 的 **Run Tree**，双层日志同时服务于 **未来看板（人）** 与 **Lead Agent（动态诊断纠偏）**。
 - **按需人工介入（HITL）**。Control API 提供 SSE 和 HTTP，仓库可以独立启用 GitHub 评论反馈。关键歧义、手动合并审批或异常对账时需要人工处理。
+- **多入口需求收集。** 仓库所属 Daemon 托管 [Intake](intake.md)，供飞书和 Web Console 提交需求、澄清范围并确认建单。只读故障恢复使用已持久化的授权。建单成功后交给现有 Issue 发现和执行链路。
 
 ### 非目标（Out of Scope）
-- 不托管需求前期对话（Intake）或私有草稿队列；
 - 不支持优先级插队与「现在开始」；
 - 不内置飞书 SDK（飞书由独立可选的 `apps/feishu-bridge` 通过 SSE + HTTP 接入）。
 
@@ -74,7 +74,7 @@ apps/daemon/
   "skills_dir": "",
   "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
-  "max_concurrent_pi_turns": 2,
+  "max_concurrent_pi_turns": 4,
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",
     "base_branch": "main",
@@ -130,11 +130,13 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
 
-配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
+配置后，Daemon 为 Intake、Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `2`，重启 daemon 后生效。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，已有轮次仍可完成。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+
+`SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
 纯 Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
 
@@ -154,7 +156,7 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 
 可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
 
-部署后修改文件中的路径规则需重启 Daemon 生效。SIGHUP 也校验路径规则，成功时仅更新节点并发容量。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
+部署后修改文件中的路径规则需重启 Daemon 生效。`SIGHUP` 也校验路径规则，成功时应用配置文件中的全部热字段，包括节点并发容量 `max_concurrent_tasks`、各托管 Repo 的文件上限 `repos[].max_active_tasks` 和 Pi 轮次上限 `max_concurrent_pi_turns`。其余字段（如路径规则、`proxy`、`login_proxy`、`roles`）仍只在启动时读取。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -242,6 +244,7 @@ stateDiagram-v2
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
 | `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
+| `lead_public_replies` | `turn_id (PK)`, `task_id`, `status`, `text`, `accepted_at` | 与 Lead 决策同事务接受的公开答复，独立于 SSE 保留窗口 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
 
 ---
@@ -254,17 +257,19 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
-| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker` 委派给 Worker。Lead 可自由使用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
+| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要；可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通或答复。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行
 
 [Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
 
+团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；`cv-worker team` 可按需读取实时名册 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 每项含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`，并随 Worker 加入、结束或关闭更新。`cv-worker send` 只承载正式派单或纠偏；`cv-worker talk` 允许 Worker 使用 `lead` 或同任务 Worker ID、Lead 使用 Worker ID 进行任意话题的自由沟通（含问候和简短答复），回复可选。`talk` 可唤醒空闲 Lead；运行中 Worker 在当前 turn 内收到，空闲 Worker 保留到下一次执行。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
+
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
-- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
 - **验证指引与机器门禁**。Issue `Verification` 区块中的普通自由文本是给独立 Reviewer 的指引，Reviewer 实际执行的检查与结果写进审查判定的 `verification` 字段，自由文本不产生机器证据门禁。只有显式 `- CI:` 与 `- Manual:` 声明随审查摘要和候选 HEAD 冻结并进入机器核验，`- Manual:` 按契约的 `manual_evidence` 结构提交（详见 [Issue 契约](../issue-contract.md#验收证据)）。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
@@ -312,6 +317,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮仅在最近一次成功完成的 Lead turn 的持久化会话 ID 与 Lead actor 将恢复的会话一致时读取该 turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。会话 ID 缺失或不匹配，或日志缺失、不可读或缺少有效记录时沿用当前会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
 - **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
+- **直接 Pi Worker** 等待 Daemon 槽位时记录排队时长，允许随时取消。拿到槽位后，从准入时刻开始计算执行预算和无活动时长。运行中的实际活动只刷新无活动计时。取消仍在排队的轮次后，释放槽位也不会派发该轮 prompt。热重启接管已执行的轮次时沿用原执行截止时间，已发出的 prompt 继续由原会话处理。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
@@ -366,6 +372,12 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - `needs_input` 答复和 `ready_to_merge` 返工意见在同一事务的 `task.updated` 中附带可选的 `human_reply`。摘要先遮蔽凭据（包括显式私钥赋值和 PEM 私钥块），再折叠为单行，最长 120 个 Unicode 码点（含省略号）。Attention 和执行上下文保留原始答复。来源为 `web_console`、`github_comment` 或 `feishu`。受鉴权的 Control API 请求可用 `reply_source: feishu` 指定飞书展示来源，Attention 仍记录 `control_api`。普通任务查询和动作响应使用原任务形状。Bridge 遇到历史事件或缺少来源、摘要时显示通用的已收到答复提示。
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 - 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
+
+#### Lead 决策与公开答复
+
+自然语言回复按任务进入 Lead 邮箱。提交决策时，同一事务记录本轮消费边界、决策、已脱敏的用户答复及接受时间，并发布 `task.lead_reply`。后续动作通过具有相同 task、turn 和 decision ID 的 `task.lead_action` 报告进度。普通答疑保留既有 Attention 和审批版本。显式审批、取消、恢复继续走原授权校验。
+
+任务详情从持久化的公开答复投影读取该任务最近 250 条，按时间顺序返回。终态任务也可以读回。SSE 保持原有窗口和消息形状。迁移只回填仍存在且与决策匹配的旧公开事件，已淘汰且未持久化的答复无法恢复。
 
 #### Lead 协调已授权的 GitHub 更新
 
@@ -447,9 +459,9 @@ mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemo
 systemctl restart clickvibe-daemon
 ```
 
-`systemctl reload clickvibe-daemon` 应用配置文件中的节点并发值。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
+`systemctl reload clickvibe-daemon` 通过 `SIGHUP` 应用配置文件中的热字段，包括节点并发值、Repo 文件上限和 Pi 轮次上限，非法值保留当前生效配置。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
 
-macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
+macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发或 Pi 轮次等热配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
 
 宿主机维护前用 `POST /api/v1/node/drain` 排空，轮询 `GET /api/v1/node/info` 直到 `active_runners=0`。排空跨重启保留，恢复服务后调用 `POST /api/v1/node/undrain`。需要终止执行进程时，使用经过 Bearer 鉴权的 `POST /api/v1/node/shutdown?kill_runners=true`。
 
@@ -473,7 +485,7 @@ Reviewer 的 CI handoff 已提交、但本地清理尚未完成时，Store 暂�
 1. **执行内核切换（`Lead Agent + cv-worker`）**：
    - 将 `roles.orchestrator` 收敛为 `roles.lead`，移除/替换静态 Wave JSON 编排路径；
    - 在 `cmd/clickvibe-daemon` 接通 `cv-worker` 的任务级端点。命令和运行中 Worker 的并发规则见 [Actor 编排规格](./actor-orchestration.md)；
-   - Lead 提示词明确「省强模型原则」：除极小改动外优先用 `cv-worker` 派给便宜 Worker 并行干活，逆风时按需查 `cv-worker logs` 纠偏。
+   - Lead 提示词明确「省强模型原则」：所有源码/测试修复（含极小冲突）都通过 `cv-worker` 委派给便宜 Worker，Lead 只做协调、决策、集成与验证；Lead 可自由用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker，逆风时按需查 `cv-worker logs` 纠偏。
 2. **双层日志与 Run Tree 可观测性**：
    - `task_runs` 增加 `parent_run_id`、`label`、`prompt_path`、`target_files_json`、`changed_files_json`、`log_path`；
    - Lead / Worker / Reviewer 过程流落盘为规范 NDJSON 文件，并实时发布 `run.started` / `run.progress` / `run.finished` / `run.resumed` SSE 事件；

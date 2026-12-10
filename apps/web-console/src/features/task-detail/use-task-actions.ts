@@ -70,7 +70,7 @@ export function useTaskActions(taskId: string) {
     renderedAction: PlannedAction,
     rawText: string,
     renderedDetail: TaskDetailData,
-  ): Promise<void> => {
+  ): Promise<boolean | undefined> => {
     if (busy.current) return
     const session = useSessionStore.getState()
     if (session.phase !== 'ready') return
@@ -166,6 +166,7 @@ export function useTaskActions(taskId: string) {
       }
       busy.current = false
     }
+    return isCurrentSession() && failure === null
   }
 
   const dismissFailure = () => setWrite((current) => ({ ...current, failure: null }))

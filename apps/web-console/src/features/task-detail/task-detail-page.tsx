@@ -33,12 +33,13 @@ import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ExternalLink } from 'lucide-react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { ExternalMergeEvidence } from './external-merge-evidence'
 import { ProtectedPathsEvidence } from './protected-paths'
 import { ReviewEvidence } from './review-evidence'
 import { parseReviewReport } from './review-report'
@@ -58,6 +59,7 @@ import {
   matchTaskEvent,
   planTaskActions,
   resolveAttempt,
+  reviewReportBaseline,
   runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
@@ -65,6 +67,7 @@ import {
   type TaskDetailData,
   type TaskRun,
   type TaskState,
+  taskLeadReplies,
   taskStateTone,
   toControlSnapshot,
   validateActionText,
@@ -162,7 +165,8 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   // The context client keeps every read/write/refresh inside the provider tree.
   const queryClient = useQueryClient()
   const isDesktop = useIsDesktop()
-  const [tab, setTab] = useState<TabId>('controls')
+  const [searchParams] = useSearchParams()
+  const [tab, setTab] = useState<TabId>(() => (searchParams.get('tab') === 'logs' ? 'logs' : 'controls'))
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [drafts, setDrafts] = useState<ActionDrafts>({})
   const [reviewDraft, setReviewDraft] = useState<{ scope: string; value: string } | null>(null)
@@ -203,6 +207,25 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
 
   const snapshotFresh = detailQuery.isSuccess && detailQuery.fetchStatus === 'idle'
   const refreshFailed = detail !== null && detailQuery.isError
+  // Precedence mirrors the cockpit row: persisted bound target, valid
+  // explicit declaration, then the projected repository default. The badge
+  // and 'Explicit target' warning stay tied to a declaration; the default
+  // alone renders as plain text. Approval guards keep reading the
+  // authoritative effective_base_branch only (see toControlSnapshot).
+  const target = detail?.effective_base_branch || detail?.base_branch || detail?.default_base_branch
+  const approval = detail?.attention
+  // The attention can precede the task revision, but cannot belong to a
+  // future revision or a different task. This only gates branch display.
+  const freshApproval =
+    snapshotFresh &&
+    detail?.id === taskId &&
+    detail.state === 'ready_to_merge' &&
+    approval?.kind === 'ready_to_merge' &&
+    approval.status === 'open' &&
+    approval.task_id === taskId &&
+    Number.isSafeInteger(approval.revision) &&
+    approval.revision > 0 &&
+    approval.revision <= detail.revision
   // Held ambiguous-attempt resolution per action, mirroring the submit policy
   // exactly (plan enabled-ness, guarded revision/attention/effect, byte-exact
   // body). Only computed on a FRESH snapshot: while the refresh is pending or
@@ -437,6 +460,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
         >
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             <ActorPanel
+              taskId={taskId}
               actors={actorsQuery.data?.actors ?? []}
               mailbox={actorsQuery.data?.mailbox ?? []}
               isLoading={actorsQuery.isPending}
@@ -526,6 +550,8 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
             ) : (
               <TaskOverview
                 detail={detail}
+                target={target}
+                freshApproval={freshApproval}
                 protectedPaths={
                   detail.id === taskId && <ProtectedPathsEvidence detail={detail} snapshotFresh={snapshotFresh} />
                 }
@@ -543,13 +569,22 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                       failure={failureView}
                       heldResolutions={heldResolutions}
                       snapshotFresh={snapshotFresh}
+                      approvalTarget={freshApproval ? target : undefined}
                       drafts={actionDrafts}
                       reviewTakeover={takeover}
                       onDraftChange={(actionId, value) => {
                         if (actionId === 'review_takeover') setReviewDraft({ scope: reviewScope, value })
                         else setDrafts((previous) => updateDraft(previous, actionId, value))
                       }}
-                      onSubmit={(action, text) => void submit(action, text, detail)}
+                      onSubmit={(action, text) => {
+                        void submit(action, text, detail).then((accepted) => {
+                          if (accepted && action.requiresText && action.id !== 'review_takeover') {
+                            setDrafts((previous) =>
+                              previous[action.id] === text ? updateDraft(previous, action.id, '') : previous,
+                            )
+                          }
+                        })
+                      }}
                       onDismissFailure={dismissFailure}
                     />
                   )
@@ -586,6 +621,8 @@ function TaskReadError({ failure, onRetry }: { failure: ApiFailure; onRetry: () 
 
 function TaskOverview({
   detail,
+  target,
+  freshApproval,
   protectedPaths,
   runs,
   selected,
@@ -594,6 +631,8 @@ function TaskOverview({
   controls,
 }: {
   detail: TaskDetailData
+  target: string | undefined
+  freshApproval: boolean
   protectedPaths: ReactNode
   runs: TaskRun[]
   selected: TaskRun | null
@@ -601,7 +640,12 @@ function TaskOverview({
   Markdown: ComponentType<{ children: string }>
   controls: ReactNode | null
 }) {
+  const replies = taskLeadReplies(detail.lead_replies, detail.id)
   const prLink = httpsReviewLink(detail.pr_url)
+  const externalMerge =
+    detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
+  const report = detail.review_report
+  const reportCandidate = externalMerge && report ? reviewReportBaseline(report) : null
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <section className="flex min-w-0 flex-col gap-2" aria-label="Task summary" data-testid="task-summary">
@@ -609,9 +653,17 @@ function TaskOverview({
           <span className="font-medium text-foreground" data-testid="task-issue-key">
             {detail.repo}#{detail.issue_number}
           </span>
-          {detail.branch !== undefined && detail.branch !== '' && (
-            <span className="truncate font-mono" title={detail.branch}>
+          {(detail.branch || target) && (
+            <span className="min-w-0 wrap-anywhere font-mono">
               {detail.branch}
+              {detail.branch && target && ' → '}
+              {target && detail.base_branch ? (
+                <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
+                  {target}
+                </span>
+              ) : (
+                target
+              )}
             </span>
           )}
           {prLink !== undefined && (
@@ -643,6 +695,7 @@ function TaskOverview({
             {stripLegacyDiagnostic(detail.reconcile_reason)}
           </p>
         )}
+        {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
@@ -661,18 +714,37 @@ function TaskOverview({
                 ? stripLegacyDiagnostic(detail.attention.prompt_text)
                 : detail.attention.prompt_text}
             </p>
+            {freshApproval && detail.attention.external_refs?.protected_branch && (
+              <p className="mt-1 wrap-anywhere text-xs font-medium text-amber-900 dark:text-amber-200">
+                Protected branch approval required for {target || detail.attention.external_refs.protected_branch}
+              </p>
+            )}
+            {freshApproval && detail.base_branch && (
+              <p className="mt-1 wrap-anywhere text-xs font-medium text-amber-900 dark:text-amber-200">
+                Explicit target {target}
+              </p>
+            )}
             {protectedPaths}
           </div>
         )}
         <ReviewEvidence detail={detail} onSelectRun={onSelectRun} />
-        {detail.review_report !== undefined && detail.review_report !== '' && (
+        {report && (
           <section
             aria-label="Review report"
             data-testid="review-report"
             className="rounded-lg border bg-background p-3"
           >
             <h3 className="mb-2 text-sm font-semibold">Review report</h3>
-            <ReviewReportMarkdown report={detail.review_report} Markdown={Markdown} />
+            {externalMerge && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                Report candidate ·{' '}
+                {reportCandidate ? <code className="wrap-anywhere">{reportCandidate}</code> : 'Unknown'}
+                {reportCandidate &&
+                  reportCandidate !== externalMerge.candidate_sha &&
+                  ' · differs from the merged candidate'}
+              </p>
+            )}
+            <ReviewReportMarkdown report={report} Markdown={Markdown} />
           </section>
         )}
       </section>
@@ -680,6 +752,20 @@ function TaskOverview({
       {/* Controls sit above the (unbounded) run history so actions stay
           reachable without scrolling past every run. */}
       {controls}
+      {replies.length > 0 && (
+        <section aria-label="Lead replies" aria-live="polite" className="flex min-w-0 flex-col gap-2">
+          <h2 className="text-sm font-semibold">Lead replies</h2>
+          {replies.map((reply) => (
+            <p
+              key={reply.decision_id}
+              className="wrap-anywhere rounded-lg border bg-background p-2 text-sm"
+              data-testid="lead-reply"
+            >
+              {reply.text}
+            </p>
+          ))}
+        </section>
+      )}
 
       <section className="flex min-w-0 flex-col gap-1.5" aria-label="Runs" data-testid="runs-section">
         <h2 className="text-sm font-semibold">

@@ -265,6 +265,30 @@ function RepoEditor({ repo, session }: { repo: string; session: ControlSession }
         </p>
       )}
       {draft && (
+        <dl className="grid gap-2 text-sm sm:grid-cols-2" aria-label="Effective branch configuration">
+          <div className="min-w-0">
+            <dt className="font-medium">Default branch</dt>
+            <dd className="wrap-anywhere font-mono text-muted-foreground">{draft.defaultBranch ?? 'Unavailable'}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="font-medium">Protected branch rules</dt>
+            <dd className="mt-1 text-muted-foreground">
+              {draft.protectedBranches?.length ? (
+                <ul className="space-y-1">
+                  {draft.protectedBranches.map((rule, index) => (
+                    <li key={`${index}:${rule}`} className="wrap-anywhere whitespace-pre-wrap font-mono">
+                      {rule}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                'No rules reported'
+              )}
+            </dd>
+          </div>
+        </dl>
+      )}
+      {draft && (
         <label className="block space-y-1 text-sm font-medium">
           <span className="block">Hot overrides (JSON)</span>
           <span id="repo-config-help" className="block text-muted-foreground font-normal">

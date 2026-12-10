@@ -43,6 +43,56 @@ func seedClaimTask(t *testing.T, db *Store, repo string, number int, position ti
 	return Task{}
 }
 
+func TestLeadWaitSavesInvalidateChangedOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Task)
+	}{
+		{"pending effect", func(task *Task) { task.PendingEffect = "push:fixture" }},
+		{"recovery action", func(task *Task) { task.ReconcileAction = "resume" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openSchedulerFixture(t)
+			task := seedClaimTask(t, db, "org/wait", 1, time.Now())
+			claim, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+			if err != nil || !ok {
+				t.Fatalf("claim: %t (%v)", ok, err)
+			}
+			if err := db.Change(ctx, func(tx *Tx) error {
+				waiting := claim
+				waiting.State, waiting.ResumeState = NeedsInput, Running
+				tc.change(&waiting)
+				if err := tx.SaveLeadWait(&waiting); err != nil {
+					return err
+				}
+				if waiting.ExecutionGeneration != claim.ExecutionGeneration+1 {
+					t.Fatalf("operation change during wait reused generation %d", waiting.ExecutionGeneration)
+				}
+				worker := Actor{ID: task.ID + ":worker:fixture", TaskID: task.ID, Role: "worker"}
+				if err := tx.CreateActor(&worker); err != nil {
+					return err
+				}
+				if err := tx.StartActorTurn(&ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}, nil); err != nil {
+					return err
+				}
+				resumed := waiting
+				resumed.State, resumed.ResumeState = Running, ""
+				resumed.PendingEffect, resumed.ReconcileAction = "", ""
+				if err := tx.SaveRetainedWorkerReply(&resumed, HumanReply{}); err != nil {
+					return err
+				}
+				if resumed.ExecutionGeneration != waiting.ExecutionGeneration+1 {
+					t.Fatalf("operation change during reply reused generation %d", resumed.ExecutionGeneration)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // queueCorrelatedReply replays the committed needs_input Reviewer CI handoff
 // state on a queued task: a revision bump, the correlated attention, its
 // resolution and the queued reply successor with resume_state running.
@@ -490,5 +540,69 @@ func TestGitMergeQueueWaitingDoesNotConsumeDevelopmentSlot(t *testing.T) {
 	claimed, ok, err := db.Claim(ctx, 1, []string{repo})
 	if err != nil || !ok || claimed.ID != coding.ID {
 		t.Fatalf("native merge queue still blocks development: task=%+v ok=%t err=%v", claimed, ok, err)
+	}
+}
+
+func TestFailedFinalizationHoldRequiresExactGenerationAndNoLiveRun(t *testing.T) {
+	ctx := t.Context()
+	db := openSchedulerFixture(t)
+	const repo = "org/hold"
+	now := time.Now()
+	first := seedClaimTask(t, db, repo, 1, now)
+	second := seedClaimTask(t, db, repo, 2, now.Add(time.Second))
+	claimed, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok || claimed.ID != first.ID {
+		t.Fatalf("first claim: %+v, %t (%v)", claimed, ok, err)
+	}
+	run, err := db.StartRun(ctx, Run{TaskID: first.ID, Role: "reviewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
+	assertSlotHeld := func() {
+		t.Helper()
+		if count, err := db.ActiveCount(ctx); err != nil || count != 1 {
+			t.Fatalf("expected active slot, got %d (%v)", count, err)
+		}
+		if _, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || ok {
+			t.Fatalf("second claim while first holds its slot: %t (%v)", ok, err)
+		}
+	}
+	assertSlotHeld()
+	run.Status = "interrupted"
+	if err := db.FinishRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Metadata can still be saved after a failed pause. It belongs to the
+	// same dead execution and must leave capacity available.
+	current, err := db.UpdateTask(ctx, first.ID, Running, func(task *Task) error {
+		task.Steering = append(task.Steering, "new revision")
+		return nil
+	})
+	if err != nil || current.ExecutionGeneration != claimed.ExecutionGeneration {
+		t.Fatalf("same-execution write: %+v (%v)", current, err)
+	}
+	if count, err := db.ActiveCount(ctx); err != nil || count != 0 {
+		t.Fatalf("expected dead execution to release slot, got %d (%v)", count, err)
+	}
+	// A park and successor claim restore ordinary accounting even when
+	// they return to the original phase and a stale finalizer repeats its hold.
+	if _, err := db.UpdateTask(ctx, first.ID, Running, func(task *Task) error {
+		task.State, task.ResumeState = Queued, Running
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	successor, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok || successor.ID != first.ID || successor.ExecutionGeneration <= claimed.ExecutionGeneration {
+		t.Fatalf("successor claim: %+v, %t (%v)", successor, ok, err)
+	}
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
+	assertSlotHeld()
+	db.HoldFailedFinalization(successor.ID, successor.ExecutionGeneration)
+	db.HoldFailedFinalization(claimed.ID, claimed.ExecutionGeneration)
+	if next, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok || next.ID != second.ID {
+		t.Fatalf("second claim: %+v, %t (%v)", next, ok, err)
 	}
 }

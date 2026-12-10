@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -569,5 +570,88 @@ func TestEventWindowResyncAndMonotonicity(t *testing.T) {
 	events, latest, resync, err := db.Events(ctx, 1)
 	if err != nil || resync || latest != 3 || len(events) != 2 || events[0].ID != 2 || events[1].ID != 3 {
 		t.Fatalf("retained events: %+v latest=%d resync=%t err=%v", events, latest, resync, err)
+	}
+}
+
+func TestExecutionGenerationMigrationPreservesOpenAttention(t *testing.T) {
+	for _, version := range []int{17, 19, 21} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "state.sqlite")
+			db, err := Open(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			const repo = "fixture/generation"
+			seedTasks(t, db, repo, Running)
+			tasks, _, err := db.Tasks(ctx, Filter{State: Running})
+			if err != nil || len(tasks) != 1 {
+				t.Fatalf("running fixture: %+v (%v)", tasks, err)
+			}
+			id := tasks[0].ID
+			if err := db.SetAttention(ctx, id, Running, NeedsInput, NeedsInput, "Which route?"); err != nil {
+				t.Fatal(err)
+			}
+			original, err := db.OpenAttention(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Change(ctx, func(tx *Tx) error {
+				if _, err := tx.Exec("ALTER TABLE tasks DROP COLUMN execution_generation"); err != nil {
+					return err
+				}
+				if version == 17 {
+					if _, err := tx.Exec(`ALTER TABLE tasks DROP COLUMN external_merge_json;
+						ALTER TABLE tasks DROP COLUMN reviewer_verification_json`); err != nil {
+						return err
+					}
+				}
+				_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", version))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			migrated, err := Open(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db = migrated
+			var schema int
+			if err := db.db.QueryRow("PRAGMA user_version").Scan(&schema); err != nil || schema != schemaVersion {
+				t.Fatalf("schema version = %d (%v)", schema, err)
+			}
+			open, err := db.OpenAttention(ctx, id)
+			if err != nil || !reflect.DeepEqual(open, original) {
+				t.Fatalf("stored attention changed: before=%+v after=%+v (%v)", original, open, err)
+			}
+			task, err := db.Task(ctx, id)
+			if err != nil || task.State != NeedsInput || task.Revision != original.Revision || task.ExecutionGeneration != 0 {
+				t.Fatalf("legacy task and generation: %+v (%v)", task, err)
+			}
+			err = db.Change(ctx, func(tx *Tx) error {
+				_, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at)
+					VALUES (?,?,?,?,?)`, id, NeedsInput, task.Revision+1, "duplicate", ns(time.Now()))
+				return err
+			})
+			var constraint *sqlite.Error
+			if !errors.As(err, &constraint) || constraint.Code() != sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+				t.Fatalf("single-open index accepted a duplicate: %v", err)
+			}
+			queued, err := db.UpdateTask(ctx, id, NeedsInput, func(task *Task) error {
+				task.State, task.ResumeState = Queued, Running
+				return nil
+			})
+			if err != nil || queued.ExecutionGeneration != 1 {
+				t.Fatalf("first post-migration boundary: %+v (%v)", queued, err)
+			}
+			claimed, ok, err := db.Claim(ctx, 1, []string{repo})
+			if err != nil || !ok || claimed.ID != id || claimed.ExecutionGeneration != 2 {
+				t.Fatalf("first post-migration claim: %+v, %t (%v)", claimed, ok, err)
+			}
+		})
 	}
 }

@@ -329,10 +329,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	state := filepath.Join(root, "state")
 	database := filepath.Join(state, "daemon.sqlite")
 
-	build := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(root, "clickvibe-daemon"), ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build daemon: %v\n%s", err, out)
-	}
+	prepareDaemonFixture(t, ctx, filepath.Join(root, "clickvibe-daemon"))
 
 	// Seeded local bare origin with two files on main.
 	git := func(dir string, args ...string) {
@@ -408,9 +405,9 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	}
 
 	configData := fmt.Sprintf(`{
-  "node_id": %q, "state_dir": %q, "max_concurrent_tasks": 1, "listen": "127.0.0.1:%d",
+  "node_id": %q, "state_dir": %q, "max_concurrent_tasks": 1, "max_concurrent_pi_turns": 2, "listen": "127.0.0.1:%d",
   "repos": [{"repo": %q, "enabled": true, "base_branch": "main", "merge_policy": "manual",
-    "max_workers_per_task": 2, "max_review_rounds": 2,
+    "max_workers_per_task": 2, "max_review_rounds": 2, "worker_turn_timeout_minutes": 120,
     "roles": {"lead": {"backend": "pi", "model": "fixture-lead"},
       "worker": {"backend": "pi", "model": "fixture-worker"},
       "reviewer": {"backend": "pi", "model": "fixture-reviewer"}}}]
@@ -486,6 +483,30 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		return err == nil && strings.Contains(string(commands), "prompt id=")
 	})
 	actorHotAssertAlive(t, metas)
+
+	// The original worker turn must be anchored to the configured budget
+	// before the restart.
+	workerLog := filepath.Join(root, "pi-"+strconv.Itoa(metas["worker"].ChildPID)+".log")
+	actorHotWait(t, actorHotGap, "initial prompt in the original worker log", func() bool {
+		commands, err := os.ReadFile(workerLog)
+		return err == nil && strings.Contains(string(commands), "prompt id=") &&
+			strings.Contains(string(commands), "implement a.txt")
+	})
+	roBefore, err := store.OpenReadOnly(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalTurn, err := roBefore.ActiveActorTurn(ctx, first.ID, impl.WorkerID)
+	roBefore.Close()
+	if err != nil {
+		t.Fatalf("original active worker turn: %v", err)
+	}
+	if originalTurn.ExecutionStartedAt.IsZero() || originalTurn.ExecutionDeadline.IsZero() {
+		t.Fatalf("original turn lacks execution window: %+v", originalTurn)
+	}
+	if window := originalTurn.ExecutionDeadline.Sub(originalTurn.ExecutionStartedAt); window != 120*time.Minute {
+		t.Fatalf("original turn execution window %s, want 120m: %+v", window, originalTurn)
+	}
 
 	// Hot detach: SIGTERM the old daemon; the detached shims must survive.
 	if err := daemon.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -566,7 +587,7 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 	}
 
 	// The new daemon re-attaches the live sessions and drains the gap.
-	actorHotStartDaemon(t, daemonBinary, cfg, root)
+	daemon = actorHotStartDaemon(t, daemonBinary, cfg, root)
 	if err := <-statusDone; err != nil {
 		t.Fatalf("gap status: %v: %s", err, statusCmd.Stderr)
 	}
@@ -606,9 +627,19 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	actors, err := ro.Actors(ctx, first.ID)
+	if err != nil {
+		ro.Close()
+		t.Fatal(err)
+	}
+	reloadedTurn, err := ro.ActiveActorTurn(ctx, first.ID, impl.WorkerID)
 	ro.Close()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("re-attached active worker turn: %v", err)
+	}
+	if reloadedTurn.ID != originalTurn.ID ||
+		!reloadedTurn.ExecutionStartedAt.Equal(originalTurn.ExecutionStartedAt) ||
+		!reloadedTurn.ExecutionDeadline.Equal(originalTurn.ExecutionDeadline) {
+		t.Fatalf("re-attached turn %+v differs from original %+v", reloadedTurn, originalTurn)
 	}
 	durable := 0
 	for _, actor := range actors {
@@ -629,8 +660,8 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		t.Fatalf("re-attached controller lost the slot: issue 2 state %q", got.State)
 	}
 
-	// The adopted Lead and first Worker fill the default cap. Spawning the
-	// second Worker across the restart must return while its turn waits.
+	// The adopted Lead and first Worker fill the pinned cap of 2. Spawning
+	// the second Worker across the restart must return while its turn waits.
 	actorHotWait(t, actorHotGap, "second worker waiting for a Pi slot", func() bool {
 		db, err := store.OpenReadOnly(database)
 		if err != nil {
@@ -641,16 +672,62 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		return err == nil && actor.LastAction == "waiting for daemon Pi turn slot"
 	})
 
+	// Removing the Pi field from the pinned fixture and signaling the same
+	// restarted daemon must wake the queued turn: explicit 2 grows to the
+	// omitted default of 4 by SIGHUP alone, before any active turn is
+	// released.
+	updated, err := os.ReadFile(cfg.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(updated, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc, "max_concurrent_pi_turns")
+	updated, err = json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := cfg.path + ".new"
+	if err := os.WriteFile(next, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, cfg.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	actorHotWait(t, actorHotGap, "second worker admitted by the SIGHUP wake", func() bool {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "pi-") || !strings.HasSuffix(entry.Name(), ".log") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(root, entry.Name()))
+			if err == nil && strings.Contains(string(data), "prompt id=") && strings.Contains(string(data), "implement b.txt") {
+				return true
+			}
+		}
+		return false
+	})
+
 	// Steer reaches the fake backend; abort settles the open turn while the
 	// fake process keeps serving.
 	_, cmd = actorHotCLI(ctx, alias, env, "send", impl.WorkerID, "--message", "steer: focus a.txt")
 	actorHotRunCLI(t, cmd)
 	_, cmd = actorHotCLI(ctx, alias, env, "abort", impl.WorkerID)
 	actorHotRunCLI(t, cmd)
-	workerLog := filepath.Join(root, "pi-"+strconv.Itoa(metas["worker"].ChildPID)+".log")
 	commands, err := os.ReadFile(workerLog)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := strings.Count(string(commands), "\nprompt id="); got != 1 {
+		t.Fatalf("original worker received %d prompts, want 1: %s", got, commands)
 	}
 	if !strings.Contains(string(commands), "steer id=") || !strings.Contains(string(commands), "msg=steer: focus a.txt") ||
 		!strings.Contains(string(commands), "\nabort id=") || !strings.Contains(string(commands), "\nsettled\n") {
@@ -666,22 +743,6 @@ func TestActorHotUpgradeAcrossDaemonRestart(t *testing.T) {
 		}
 		var status runner.WorkerStatus
 		return json.Unmarshal(stdout.Bytes(), &status) == nil && status.State == store.ActorFailed
-	})
-	actorHotWait(t, actorHotGap, "second worker admitted after abort", func() bool {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return false
-		}
-		for _, entry := range entries {
-			if !strings.HasPrefix(entry.Name(), "pi-") || !strings.HasSuffix(entry.Name(), ".log") {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join(root, entry.Name()))
-			if err == nil && strings.Contains(string(data), "prompt id=") && strings.Contains(string(data), "implement b.txt") {
-				return true
-			}
-		}
-		return false
 	})
 	actorHotAssertAlive(t, metas)
 }

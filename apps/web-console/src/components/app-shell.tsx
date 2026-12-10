@@ -1,4 +1,13 @@
-import { BarChart3, BellRing, BookOpen, CheckCircle2, ListTodo, Settings2, TriangleAlert } from 'lucide-react'
+import {
+  BarChart3,
+  BellRing,
+  BookOpen,
+  CheckCircle2,
+  ListTodo,
+  MessageSquarePlus,
+  Settings2,
+  TriangleAlert,
+} from 'lucide-react'
 import { type ComponentType, useState } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import type { NodeInfo } from '@/api/node'
@@ -24,6 +33,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { to: '/tasks', label: 'Tasks', icon: ListTodo },
+  { to: '/intakes', label: '提需求', icon: MessageSquarePlus },
   { to: '/attention', label: 'Attention', icon: BellRing },
   { to: '/settings', label: 'Settings', icon: Settings2 },
   { to: '/stats', label: 'Stats', icon: BarChart3 },
@@ -36,7 +46,7 @@ const MAINTENANCE: NavItem = { to: '/maintenance', label: 'Maintenance Playbooks
  *
  * Desktop (>= 640px): fixed left sidebar with primary navigation plus a top
  * node-status bar. Mobile (< 640px): a single-line header and a fixed bottom
- * four-tab bar; the header never wraps and nothing overflows horizontally at
+ * five-tab bar; the header never wraps and nothing overflows horizontally at
  * 360–390px.
  *
  * On a task detail route (`/tasks/:id`) the mobile layout goes fullscreen:
@@ -174,7 +184,7 @@ export function AppShell() {
           <nav
             aria-label="Primary"
             data-testid="bottom-tabs"
-            className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-4 border-t bg-card pb-[env(safe-area-inset-bottom)] sm:hidden"
+            className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-5 border-t bg-card pb-[env(safe-area-inset-bottom)] sm:hidden"
           >
             {NAV_ITEMS.map((item) => (
               <NavLink

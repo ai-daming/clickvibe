@@ -23,8 +23,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
@@ -218,9 +218,10 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
 	}
+	piTurns := runner.NewPiTurns(cfg.MaxConcurrentPiTurns)
 	agent := &runner.CLI{
 		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
-		PiTurns: runner.NewPiTurns(cfg.MaxConcurrentPiTurns), PiInferenceRetry: true,
+		PiTurns: piTurns, PiInferenceRetry: true,
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
@@ -245,7 +246,8 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
-	gitQueue := mergequeue.New(db, mergequeue.Git{Root: filepath.Join(cfg.StateDir, "git-integrations")}, cfg.GitMergeQueueMaxChecks)
+	gitQueue := newGitMergeQueue(db, cfg)
+	gitQueue.LogRoot = cfg.LogRoot
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
 	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
 	engine.MergeQueue = gitQueue
@@ -254,8 +256,11 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		BeforeResolve: recovery.CheckTask,
 	}
 	runtime := service.NewRuntime(repos)
+	intakeService := intake.New(db, repos.Resolve)
+	intakeService.LookupIssue, intakeService.Scan = client.ReadIntakeIssueForReconciliation, runtime.RequestScan
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
 	runtime.CheckReviewTakeover = engine.CheckReviewTakeover
+	runtime.ObserveExternalMerge = engine.ObserveExternalMerge
 	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
 	engine.DrainMode = runtime.DrainMode
 
@@ -277,7 +282,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		RefreshSlots: func(ctx context.Context) { unattached.refresh(ctx, db) },
 	}).Run
 	hardStop := make(chan struct{}, 1)
-	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, func() {
+	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, intakeService, func() {
 		select {
 		case hardStop <- struct{}{}:
 		default:
@@ -290,9 +295,17 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		}
 		return err
 	}
+	intakeDone := make(chan struct{})
+	go func() {
+		defer close(intakeDone)
+		intakeService.Run(ctx, intake.WorkerOptions{
+			Agent: newIntakeAgent(cfg), GitHub: client, Scan: runtime.RequestScan,
+			AttachmentDir: intakeAttachmentDir(cfg), DrainMode: runtime.DrainMode,
+		})
+	}()
 	go func() {
 		defer close(reloadDone)
-		reloadOnSignal(ctx, hup, configPath, repos, runtime.RequestWake)
+		reloadOnSignal(ctx, hup, configPath, repos, piTurns.SetLimit, runtime.RequestWake)
 	}()
 	done := runtime.StartOwned(ctx, runCtx, adopted)
 	var serveErr error
@@ -319,6 +332,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	<-done
 	<-reloadDone
+	<-intakeDone
 	return errors.Join(serveErr, stopErr)
 }
 
@@ -350,8 +364,10 @@ func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
 
 // reloadOnSignal validates the entire hot configuration outside the reload
 // guard, then persists node capacity and publishes the repo baseline in one
-// guarded ApplyHotSettings before waking the scheduler.
-func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, wake func()) {
+// guarded ApplyHotSettings, moves the shared Pi turn cap, and only then
+// wakes the scheduler. Invalid settings and persistence failures leave the
+// node capacity, repo caps and Pi turn cap untouched.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, setPiLimit func(int), wake func()) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -372,7 +388,8 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %s", github.SummarizeDiagnostic(err.Error()))
 				continue
 			}
-			log.Printf("config reload applied: max_concurrent_tasks=%d", settings.Capacity)
+			setPiLimit(settings.MaxConcurrentPiTurns)
+			log.Printf("config reload applied: max_concurrent_tasks=%d max_concurrent_pi_turns=%d", settings.Capacity, settings.MaxConcurrentPiTurns)
 			if wake != nil {
 				wake()
 			}
@@ -380,7 +397,7 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 	}
 }
 
-func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) (*controlHTTP, <-chan error, error) {
+func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
@@ -398,7 +415,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	}
 	server := &controlHTTP{Server: &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           newControlHandler(cfg, repos, runtime, requestShutdown),
+		Handler:           newControlHandler(cfg, repos, runtime, intakeService, requestShutdown),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -422,7 +439,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	return server, listening, nil
 }
 
-func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) http.Handler {
+func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) http.Handler {
 	client := github.New(repos.Resolve)
 	client.Proxy = cfg.Proxy
 	handler := api.New(api.Options{
@@ -432,6 +449,7 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		RequestShutdown: requestShutdown,
 		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		CreateIssue:         client.CreateIssue,
+		Intake:              intakeService,
 		CheckReviewTakeover: runtime.CheckReviewTakeover,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)

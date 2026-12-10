@@ -182,11 +182,27 @@ func buildReviewDaemon(t *testing.T) string {
 	binary := filepath.Join(t.TempDir(), "clickvibe-daemon")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	prepareDaemonFixture(t, ctx, binary)
+	return binary
+}
+
+func prepareDaemonFixture(t *testing.T, ctx context.Context, binary string) {
+	t.Helper()
+	if built := os.Getenv("CLICKVIBE_TEST_DAEMON"); built != "" {
+		// Each test retains its own executable path for process and upgrade checks.
+		contents, err := os.ReadFile(built)
+		if err != nil {
+			t.Fatalf("read daemon fixture: %v", err)
+		}
+		if err := os.WriteFile(binary, contents, 0o755); err != nil {
+			t.Fatalf("copy daemon fixture: %v", err)
+		}
+		return
+	}
 	build := exec.CommandContext(ctx, "go", "build", "-o", binary, ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build daemon: %v\n%s", err, output)
 	}
-	return binary
 }
 
 func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {

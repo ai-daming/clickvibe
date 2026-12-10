@@ -32,7 +32,12 @@ import (
 // migration step.
 //
 // Version 2 (issue #242) adds the digest_claims table backing the scheduled
-// attention digest.
+// attention digest. Issue #417's topic_messages table rides on baseSchema
+// (fresh and migrated databases) and is re-applied idempotently by
+// ensureTopicTimelineSchema on writable opens of databases already stamped
+// at version 2 by an earlier binary — the same pattern as dashboard_cards
+// and the Intake outbox indexes — so no snapshot-bearing migration is
+// needed for this additive table.
 const schemaVersion = 2
 
 // Intake lifecycle states. Transitions are explicit and restricted; see
@@ -145,6 +150,17 @@ func Open(path string) (*Store, error) {
 			_ = s.Close()
 			return nil, err
 		}
+	} else if err := s.Change(context.Background(), func(tx *Tx) error {
+		if err := installIntakeOutboxIndexes(tx); err != nil {
+			return fmt.Errorf("install Intake outbox indexes: %s", RootReactionPersistenceCause(err))
+		}
+		if err := ensureTopicTimelineSchema(tx); err != nil {
+			return fmt.Errorf("install topic timeline schema: %s", RootReactionPersistenceCause(err))
+		}
+		return nil
+	}); err != nil {
+		_ = s.Close()
+		return nil, err
 	}
 	var mode string
 	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {

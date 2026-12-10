@@ -32,6 +32,15 @@ CREATE TABLE IF NOT EXISTS dashboard_cards (
 );
 `
 
+// The topic_messages table (issue #417) backs the monotonic topic timeline:
+// the local observation order of messages the Bridge delivered or admitted
+// for one topic. Rows exist only for actually posted messages — PATCH
+// receipts, silent coalesced rows, parked sends and reactions never appear —
+// so a card's position never moves after its creation and visible
+// non-progress messages can be compared against it by insertion id. Root
+// and thread aliases are stored on every row so either locator identifies
+// the topic; other topics in the same chat never match.
+
 // baseSchema is created inside a single transaction. Every statement is
 // idempotent so reopening an existing database preserves all records. The
 // dashboard DDL rides along so brand-new and migrated databases always gain
@@ -208,7 +217,71 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (bot, chat_id, repo, window_start_ms)
 );
-` + dashboardSchema
+` + dashboardSchema + topicMessagesSchema
+
+// topicMessagesSchema backs the monotonic execution-card topic timeline
+// (issue #417): one row per delivered (posted, never PATCHed) topic message
+// the Bridge itself observed. It rides on baseSchema so brand-new and
+// ascending-migrated databases gain it with the version stamp; databases
+// already stamped at version 2 by an earlier binary are upgraded
+// idempotently by ensureTopicTimelineSchema on writable Open — the same
+// additive pattern as dashboard_cards and the Intake outbox indexes.
+const topicMessagesSchema = `
+CREATE TABLE IF NOT EXISTS topic_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	root_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	message_id TEXT NOT NULL,
+	card INTEGER NOT NULL DEFAULT 0,
+	source TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	remote_created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS topic_message_id
+	ON topic_messages (bot, message_id);
+CREATE INDEX IF NOT EXISTS topic_message_root
+	ON topic_messages (bot, chat_id, root_id, id);
+CREATE INDEX IF NOT EXISTS topic_message_thread
+	ON topic_messages (bot, chat_id, thread_id, id);
+`
+
+// ensureTopicTimelineSchema re-applies the topic_messages DDL inside an
+// existing writable open so pre-#417 databases gain the table without a
+// snapshot-bearing version bump, and already-created tables gain the
+// remote_created_at column additively (duplicate-column errors are the
+// already-migrated case). Every statement is idempotent.
+func ensureTopicTimelineSchema(tx *Tx) error {
+	if _, err := tx.Exec(topicMessagesSchema); err != nil {
+		return err
+	}
+	_, err := tx.Exec("ALTER TABLE topic_messages ADD COLUMN remote_created_at INTEGER NOT NULL DEFAULT 0")
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		err = nil
+	}
+	return err
+}
+
+// TopicMessagesSchemaRecovery re-creates the topic_messages table after a
+// dropped table in tests; production opens always run ensure.
+func TopicMessagesSchemaRecovery() string { return topicMessagesSchema }
+
+// These indexes are compatible with older v2 binaries. Writable Open installs
+// them even when no versioned migration is needed.
+const intakeOutboxIndexes = `
+CREATE INDEX IF NOT EXISTS outbox_intake_card_anchor
+	ON outbox (` + intakeCardAnchorExpr + `, bot, chat_id, ` + intakeReplyToExpr + `)
+	WHERE ` + intakeCardAnchorExpr + ` IS NOT NULL;
+CREATE INDEX IF NOT EXISTS outbox_intake_final_anchor
+	ON outbox (` + intakeFinalAnchorExpr + `, bot, chat_id, ` + intakeReplyToExpr + `)
+	WHERE ` + intakeFinalAnchorExpr + ` IS NOT NULL;
+`
+
+func installIntakeOutboxIndexes(tx *Tx) error {
+	_, err := tx.Exec(intakeOutboxIndexes)
+	return err
+}
 
 // migrate applies the schema transactionally; existing data is untouched.
 // Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
@@ -247,6 +320,13 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 // upgraded idempotently by EnsureDashboardSchema when the enabled dashboard
 // worker starts.
 //
+// The topic_messages table (issue #417) rides on baseSchema and is
+// re-applied idempotently by ensureTopicTimelineSchema on writable opens of
+// databases already stamped at the current version by an earlier binary
+// (see topicMessagesSchema). Its remote_created_at column rides additively
+// the same way (issue #417 review): pre-existing rows keep the default 0,
+// which marks created_at as a local observation instant, so no evidence is
+// backfilled or repainted.
 // On success the authoritative schemaVersion is stamped; the surrounding
 // transaction rolls both the DDL and the stamp back on any failure, so a
 // failed migration never advances the version.
@@ -299,6 +379,9 @@ func (s *Store) migrate() error {
 		// same prior issue, so the historical unique partial index is dropped.
 		if _, err := tx.Exec("DROP INDEX IF EXISTS intake_dup_issue"); err != nil {
 			return err
+		}
+		if err := installIntakeOutboxIndexes(tx); err != nil {
+			return fmt.Errorf("install Intake outbox indexes: %s", RootReactionPersistenceCause(err))
 		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 			return err

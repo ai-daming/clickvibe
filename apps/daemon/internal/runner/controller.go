@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -39,9 +38,10 @@ type ControllerConfig struct {
 	Repo       config.Repo
 	Workspace  Workspace
 	LeadPrompt string
+	LeadBefore string
 	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
 	LeadIssueUnavailable bool
-	LeadReplyContext     func(context.Context) string
+	LeadReplyContext     func(context.Context) (string, *string)
 	LeadSessionDir       string
 	LeadEnv              map[string]string
 	LogRoot              string
@@ -72,6 +72,10 @@ type ControllerConfig struct {
 	// Ready is fired exactly once after controller initialization and
 	// adoption attach completed (or failed with the original error).
 	Ready func(error)
+
+	// VerificationIssueDigest belongs to LeadPrompt. A resumed controller
+	// without a delivered Issue snapshot leaves new Worker bindings empty.
+	VerificationIssueDigest string
 }
 
 type ControllerResult struct {
@@ -110,6 +114,9 @@ type TaskController struct {
 	handoffAck       chan struct{}
 	handoffAckClosed bool
 	quiescing        bool
+
+	workerEnv         func(store.Actor) map[string]string
+	workerIssueDigest string
 }
 
 type controllerActor struct {
@@ -137,6 +144,17 @@ type controllerActor struct {
 	// durable session identity inside the turn-start transaction.
 	resetSession bool
 	replyRecap   replyRecapState
+	// timing accumulates controller hot-path timings for the active turn.
+	// It is nil for adopted turns started before this build and reset by
+	// beginTurn; all methods are nil-safe.
+	timing *turnTiming
+	// lastTimedWorkerResultID is the highest worker_finished/worker_failed
+	// mailbox message ID already correlated into a Lead wake measurement;
+	// it prevents the same durable item from being timed twice.
+	lastTimedWorkerResultID int64
+	// traceCtx is c.ctx wrapped once per turn with the runlog trace timing
+	// observer; used for all runlog writes of the active turn.
+	traceCtx context.Context
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -150,6 +168,11 @@ func NewTaskController(cfg ControllerConfig) *TaskController {
 // SetLeadEnv installs the task IPC environment before Run starts.
 func (c *TaskController) SetLeadEnv(env map[string]string) {
 	c.config.LeadEnv = env
+}
+
+// SetWorkerEnv installs the Worker-only IPC credentials before Run starts.
+func (c *TaskController) SetWorkerEnv(env func(store.Actor) map[string]string) {
+	c.workerEnv = env
 }
 
 // notifyReady fires the optional Ready callback exactly once.
@@ -406,15 +429,23 @@ func (c *TaskController) initialize() error {
 					return c.initFailure(fmt.Errorf("adopted actor %s is running without an active persisted turn", actor.ID))
 				}
 				if c.config.CheckPendingDelivery {
-					// Unclean replay: an active actor with undelivered mailbox
-					// input means the previous daemon crashed before settling
-					// delivery; refuse before adopting or redelivering anything.
+					// Current Worker pending rows are durably unissued.
+					// Lead and legacy rows can still reflect a crash before
+					// acknowledgement, so refuse to adopt those sessions.
 					messages, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, actor.ID)
 					if err != nil {
 						return c.initFailure(err)
 					}
-					if len(messages) > 0 {
-						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, len(messages)))
+					uncertain := 0
+					for _, msg := range messages {
+						// Durable pending talk is queued, never pre-sent, so it is
+						// safe to leave for the next turn.
+						if actor.Role != "worker" || (msg.Kind != store.MailboxWorkerCommand && msg.Kind != store.MailboxTalk) {
+							uncertain++
+						}
+					}
+					if uncertain > 0 {
+						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, uncertain))
 					}
 				}
 				log, err := runlog.ResumeActorLog(c.config.LogRoot, c.task, actor, rt.latest)
@@ -453,6 +484,28 @@ func (c *TaskController) initialize() error {
 		}
 		lead = &controllerActor{actor: actor, mailDirty: true}
 		c.actors[actor.ID] = lead
+	}
+	decision, err := c.config.Store.UnsettledLeadDecision(c.ctx, c.task.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return c.initFailure(err)
+	}
+	if err == nil && decision.Status != store.LeadDecisionPending {
+		return c.initFailure(errors.New("Lead action is awaiting recovery"))
+	}
+	if err == nil && decision.Status == store.LeadDecisionPending && c.task.State == store.Running {
+		if lead.latest == nil || lead.latest.ID != decision.TurnID || lead.actor.State != store.ActorIdle {
+			return c.initFailure(errors.New("accepted Lead decision has no matching settled turn"))
+		}
+		plan, err := decodeLeadDecision(decision)
+		if err != nil {
+			return c.initFailure(err)
+		}
+		if err := c.attachAdopted(); err != nil {
+			c.adoptionFailed = true
+			return c.initFailure(err)
+		}
+		c.result = &ControllerResult{Verdict: plan.Verdict, LeadTurnID: decision.TurnID}
+		return nil
 	}
 	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone || lead.actor.LastAction == "lead_failed" || lead.actor.LastAction == leadAdmissionHandoff
 	if err := c.attachAdopted(); err != nil {
@@ -506,6 +559,7 @@ func (c *TaskController) dispatch() error {
 			continue
 		}
 		rt.mailDirty = false
+		dispatchAt := time.Now()
 		pending, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, id)
 		if err != nil {
 			return err
@@ -520,6 +574,12 @@ func (c *TaskController) dispatch() error {
 			}
 		}
 		if err := c.deliver(rt, pending, initial, nil); err != nil {
+			if errors.Is(err, errUndeliveredLeadInput) || errors.Is(err, errWorkerDispatchSuperseded) {
+				// Recheck mail that raced admission. Superseded rows are dropped
+				// at the next scan, while current rows wait for Lead receipt.
+				rt.mailDirty = true
+				continue
+			}
 			if errors.Is(err, errStageDrain) {
 				// A committed stage drain is a safe paused condition: restore
 				// the mailbox flag so the input is retried after undrain.
@@ -527,6 +587,15 @@ func (c *TaskController) dispatch() error {
 				return nil
 			}
 			return err
+		}
+		if id == c.leadID && rt.timing != nil {
+			// Observable lead wake: correlated once per actual
+			// worker_finished/worker_failed mailbox dispatch, measured only
+			// after the delivery succeeded so an idle Lead wake is captured.
+			if msg, ok := newestWorkerResultAfter(pending, rt.lastTimedWorkerResultID); ok {
+				rt.timing.markLeadWake(dispatchAt, msg.CreatedAt, msg.ID)
+				rt.lastTimedWorkerResultID = msg.ID
+			}
 		}
 	}
 	return nil
@@ -538,7 +607,7 @@ func (c *TaskController) markMailDirty() {
 	}
 }
 
-func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *string, create, recap bool) error {
+func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *string, create, recap bool, worker *workerTurnDispatch) error {
 	if err := c.ctx.Err(); err != nil {
 		// No new turn is accepted once the controller context is cancelled;
 		// during a hot detach the running processes stay owned by the shim.
@@ -576,10 +645,37 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		if settings.Draining && settings.DrainMode == store.DrainStage {
 			return errStageDrain
 		}
+		if worker != nil {
+			firstID := worker.spawnAfter + 1
+			if !create {
+				// Admission orders against the first formal command, not a
+				// leading talk row that carries no issue step.
+				firstID = worker.firstCommandID
+			}
+			if _, err := checkWorkerDispatch(tx, task.ID, firstID); err != nil {
+				return workerDispatchError{phase: "Worker turn admission", cause: err}
+			}
+			if task.State != store.Running && task.State != store.NeedsInput {
+				return store.ErrConflict
+			}
+		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {
 				return err
 			}
+			payload, err := json.Marshal(map[string]string{"message": *prompt})
+			if err != nil {
+				return err
+			}
+			msg, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID: task.ID, ToActorID: rt.actor.ID, FromActorID: c.leadID, Kind: store.MailboxWorkerCommand, Payload: payload,
+			})
+			if err != nil {
+				return err
+			}
+			worker.ids = []int64{msg.ID}
+			worker.firstCommandID = msg.ID
+			worker.commandIDs = worker.ids
 		}
 		if resetSession {
 			// Fresh Lead control round: drop the previous backend session
@@ -615,6 +711,12 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 		c.task = *clearedTask
 	}
 	rt.turn, rt.latest, rt.log, rt.replyRecap = &turn, &turn, log, replyRecapNone
+	rt.timing = newTurnTiming(c.task.ID, rt.actor.ID, turn.ID, rt.actor.Backend, rt.actor.Role, trigger)
+	// Turn-start windows are anchored on the durable ActorTurn.StartedAt.
+	rt.timing.TurnStartedAt = turn.StartedAt
+	// The wrapped context is cached per active turn so per-event trace
+	// writes reuse one observer attachment instead of allocating per event.
+	rt.traceCtx = runlog.WithTraceObserver(c.ctx, rt.timing.observeTrace)
 	if recap {
 		rt.replyRecap = replyRecapPending
 	}
@@ -628,8 +730,10 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 }
 
 type mailboxInput struct {
-	Kind    string          `json:"kind"`
-	Payload json.RawMessage `json:"payload"`
+	ID          int64           `json:"id"`
+	Kind        string          `json:"kind"`
+	FromActorID string          `json:"from_actor_id,omitempty"`
+	Payload     json.RawMessage `json:"payload"`
 }
 
 func mailboxPrompt(messages []store.ActorMessage, initial string) (string, string, []int64, bool) {
@@ -638,7 +742,14 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 	interrupt, ciWake, queueWake := false, false, false
 	trigger := "steer"
 	for _, msg := range messages {
-		inputs = append(inputs, mailboxInput{Kind: msg.Kind, Payload: msg.Payload})
+		if msg.Kind == store.MailboxWorkerCommand {
+			msg.Kind = store.MailboxSteer
+		}
+		input := mailboxInput{ID: msg.ID, Kind: msg.Kind, Payload: msg.Payload}
+		if msg.Kind == store.MailboxTalk {
+			input.FromActorID = msg.FromActorID
+		}
+		inputs = append(inputs, input)
 		ids = append(ids, msg.ID)
 		interrupt = interrupt || msg.Interrupt
 		switch msg.Kind {
@@ -693,7 +804,8 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
 		if queueWake {
 			prompt += "\n\nFetch the target branch named in the Git queue event, merge it into the task branch if needed, " +
-				"then reproduce and fix the reported integration failure. Preserve existing commits and verify the affected behavior before reporting done."
+				"then delegate the reproduction and fix to a cv-worker dispatch, and integrate the verified change " +
+				"before reporting done. Preserve existing commits and verify the affected behavior."
 		} else if ciWake && initial == "" {
 			prompt += "\n\n" + ciRepairBrief
 		}
@@ -728,125 +840,26 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 		}
 		return errors.Join(event.Err, c.finishTurn(c.ctx, rt, event, store.ActorFailed, "lead_failed", nil))
 	}
-	verdict, _ := parseLeadResult(event.Text)
+	verdict, err := parseLeadResult(event.Text)
+	if err != nil {
+		// Unstructured output can contain private scratchpad or plan data.
+		event.Text = ""
+	}
 	running := c.runningWorkerIDs()
 	switch {
-	case verdict.Status == "done" && len(running) == 0:
-		return c.acceptLeadDone(rt, event, verdict)
-	case verdict.Status == "no_changes" && len(running) == 0:
-		return c.acceptLeadNoChanges(rt, event, verdict)
-	case verdict.Status == "done":
+	case verdict.Status == "answer" || verdict.Status == "needs_input":
+		return c.acceptLeadDecision(rt, event, verdict)
+	case verdict.Status == "done" || verdict.Status == "review" || verdict.Status == "no_changes":
+		if len(running) == 0 {
+			return c.acceptLeadDecision(rt, event, verdict)
+		}
+		event.Text = "Lead decision deferred while Workers were running"
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
-				"message":         "Completion was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before reporting done.",
+				"message":         "The " + verdict.Status + " decision was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before proposing it again.",
 				"running_workers": running,
 			})
 		})
-	case verdict.Status == "no_changes":
-		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
-				"message":         "The no_changes verdict was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before reporting no_changes.",
-				"running_workers": running,
-			})
-		})
-	case verdict.Status == "review" && len(running) == 0:
-		event.Text = shortActorSummary(verdict.Summary)
-		id := rt.turn.ID
-		err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
-			task, err := tx.Task(c.task.ID)
-			if err != nil {
-				return err
-			}
-			c.task = task
-			if task.State != store.Running {
-				return store.ErrConflict
-			}
-			pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
-			if err != nil {
-				return err
-			}
-			if len(pending) > 0 {
-				return errUndeliveredLeadInput
-			}
-			// The task row stays untouched: PRBody, review report and all
-			// phase evidence are owned by the engine's explicit-review path.
-			return nil
-		})
-		if errors.Is(err, errUndeliveredLeadInput) {
-			return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
-		}
-		if err != nil {
-			return err
-		}
-		c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
-		return nil
-	case verdict.Status == "review":
-		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
-				"message":         "The review request was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before requesting review.",
-				"running_workers": running,
-			})
-		})
-	case verdict.Status == "answer":
-		event.Text = shortActorSummary(verdict.Summary)
-		if c.config.Answer == nil {
-			return errors.New("answer callback is unavailable")
-		}
-		if err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			err := c.config.Answer(tx, verdict)
-			if errors.Is(err, store.ErrConflict) {
-				if task, readErr := tx.Task(c.task.ID); readErr == nil {
-					c.task = task
-				}
-			}
-			return err
-		}); err != nil {
-			return err
-		}
-		if err := c.reloadTask(); err != nil {
-			return err
-		}
-		if c.task.State == store.NeedsInput {
-			// Preserve any Worker worktree that this controller still owns
-			// while the task waits for a further decision.
-			for _, actor := range c.actors {
-				if actor.actor.Role == "worker" && actor.actor.State != store.ActorClosed {
-					return nil
-				}
-			}
-		}
-		if c.task.State != store.Running {
-			// The answer restored a paused, reviewing or merge-approval phase:
-			// end this control round so the engine hands the task to that
-			// phase driver instead of reporting Done.
-			c.result = &ControllerResult{Verdict: verdict, LeadTurnID: rt.latest.ID}
-			return nil
-		}
-		if len(c.runningWorkerIDs()) == 0 {
-			if err := c.enqueue(c.ctx, c.leadID, "", "system_nudge", false, map[string]string{
-				"message": "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete.",
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	case verdict.Status == "needs_input":
-		event.Text = github.RedactDiagnostic(verdict.Question)
-		if c.config.NeedsInput == nil {
-			return errors.New("needs_input callback is unavailable")
-		}
-		if err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			err := c.config.NeedsInput(tx, verdict)
-			if errors.Is(err, store.ErrConflict) {
-				if task, readErr := tx.Task(c.task.ID); readErr == nil {
-					c.task = task
-				}
-			}
-			return err
-		}); err != nil {
-			return err
-		}
-		return c.reloadTask()
 	case len(running) > 0:
 		c.noProgress = 0
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
@@ -874,132 +887,6 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 }
 
 var errUndeliveredLeadInput = errors.New("Lead has undelivered mailbox input")
-
-// errUnauthorizedNoChanges is the private sentinel returned by the
-// acceptLeadNoChanges transaction when no persisted human answer backs the
-// Lead's explicit no-code closure. It rolls the turn settlement back so the
-// verdict is rejected through the normal nudge flow instead of ending the
-// task on an untrusted result.
-var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an authorized human reply")
-
-func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent, verdict leadResult) error {
-	id := rt.turn.ID
-	event.Text = verdict.Summary
-	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
-		task, err := tx.Task(c.task.ID)
-		if err != nil {
-			return err
-		}
-		c.task = task
-		if task.State != store.Running {
-			return store.ErrConflict
-		}
-		pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
-		if err != nil {
-			return err
-		}
-		if len(pending) > 0 {
-			return errUndeliveredLeadInput
-		}
-		if err := persistLeadGitHubEdits(tx, task, verdict.GitHubEdits); err != nil {
-			return err
-		}
-		// A title-only delivery can retain the same approval if the
-		// reviewed commit and Issue acceptance still match. Other delivery
-		// outcomes supersede prior approval and its PR evidence.
-		titleOnly := verdict.GitHubEdits != nil && verdict.GitHubEdits.IssueBody == nil &&
-			task.ReviewedSHA != "" && strings.TrimSpace(verdict.PRBody) == ""
-		if !titleOnly {
-			task.ReviewedSHA, task.ApprovedSHA = "", ""
-			task.PRBody = verdict.PRBody
-			if strings.TrimSpace(task.PRBody) == "" {
-				task.PRBody = strings.TrimSpace(verdict.Summary)
-			}
-		}
-		return tx.SaveTask(&task)
-	})
-	if errors.Is(err, errUndeliveredLeadInput) {
-		// The remaining Worker results or human input can race the Lead's
-		// verdict. Preserve artifacts until the Lead gets that information.
-		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
-	}
-	if errors.Is(err, errInvalidLeadGitHubEdits) {
-		c.noProgress++
-		if c.noProgress >= 3 {
-			return err
-		}
-		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
-				"message": "GitHub metadata delivery was rejected. " + summarizeExecutionError(err.Error()) +
-					" Adjust the proposal to the confirmed scope or explain the specific decision needed.",
-			})
-		})
-	}
-	if err != nil {
-		return err
-	}
-	c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
-	return nil
-}
-
-// acceptLeadNoChanges checks that the completed turn received a fresh
-// confirmation. The engine repeats the check when committing the terminal state.
-func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionEvent, verdict leadResult) error {
-	id := rt.turn.ID
-	event.Text = verdict.Summary
-	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
-		task, err := tx.Task(c.task.ID)
-		if err != nil {
-			return err
-		}
-		c.task = task
-		if task.State != store.Running {
-			return store.ErrConflict
-		}
-		pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
-		if err != nil {
-			return err
-		}
-		if len(pending) > 0 {
-			return errUndeliveredLeadInput
-		}
-		return authorizeNoChanges(tx, task, id)
-	})
-	if errors.Is(err, errUndeliveredLeadInput) {
-		// The remaining Worker results or human input can race the Lead's
-		// verdict. Preserve artifacts until the Lead gets that information.
-		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
-	}
-	if errors.Is(err, errUnauthorizedNoChanges) {
-		// An unauthorized no_changes is an invalid verdict, not a ground for
-		// cancellation: reject it through the normal nudge flow, counting the
-		// turn as progress-free so a looping Lead still escalates.
-		exhausted := false
-		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
-			messages, err := tx.PendingActorMessages(c.task.ID, c.leadID)
-			if err != nil || len(messages) > 0 {
-				return err
-			}
-			c.noProgress++
-			if c.noProgress >= 3 {
-				exhausted = true
-				return nil
-			}
-			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
-				"message": "The no_changes verdict was rejected: this turn needs a fresh needs_input reply of exactly 无需继续改动，结单 or 暂不修复. Continue the work and report done, or report needs_input if a human decision is required.",
-			})
-		})
-		if err == nil && exhausted {
-			return errors.New("Lead reported unauthorized no_changes three times")
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
-	return nil
-}
 
 func (c *TaskController) workerSessionDir(id string) string {
 	if c.config.LogRoot != "" {

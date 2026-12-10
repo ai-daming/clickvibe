@@ -7,10 +7,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -46,6 +50,26 @@ type repository interface {
 	Verify(context.Context, string, []GitChange) error
 	Publish(context.Context, string, string, *Candidate) error
 	Inspect(context.Context, string, string, string) (string, bool, error)
+	validateBranchContext(context.Context, string) (string, error)
+	validateChange(context.Context, GitChange, int) error
+}
+
+type repairError struct {
+	reason       string
+	diagnosticID string
+}
+
+func (e *repairError) Error() string { return ErrNeedsRepair.Error() + ": " + e.reason }
+func (e *repairError) Unwrap() error { return ErrNeedsRepair }
+
+// RepairDiagnosticID returns the index committed with the exact repair row
+// matched by Submit. A missing index means the summary is the available evidence.
+func RepairDiagnosticID(err error) string {
+	var repair *repairError
+	if errors.As(err, &repair) {
+		return repair.diagnosticID
+	}
+	return ""
 }
 
 type Queue struct {
@@ -53,6 +77,7 @@ type Queue struct {
 	git                  repository
 	lanes                sync.Map // lane to channel semaphore
 	checkSlots           chan struct{}
+	LogRoot              string
 	BeginPublish         func(context.Context) (context.Context, func(), error)
 	BeforeManagedPublish func(context.Context, store.MergeQueueEntry) error
 }
@@ -71,10 +96,10 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		req.Ref == "" || req.Head == "" || strings.TrimSpace(req.CheckCommand) == "" {
 		return Result{}, errors.New("Git merge queue requires a target, change, reviewed head and check command")
 	}
-	if _, err := (Git{}).validateBranch(req.Branch); err != nil {
+	if _, err := q.git.validateBranchContext(ctx, req.Branch); err != nil {
 		return Result{}, err
 	}
-	if err := validateChange(GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
+	if err := q.git.validateChange(ctx, GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
 		return Result{}, err
 	}
 	if req.BatchSize < 1 || req.BatchSize > 128 || req.ParallelChecks < 1 || req.ParallelChecks > 32 {
@@ -128,7 +153,7 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 			if message, ok := strings.CutPrefix(current.Reason, "head moved: "); ok {
 				return Result{}, fmt.Errorf("%w: %s", ErrChangeMoved, message)
 			}
-			return Result{}, fmt.Errorf("%w: %s", ErrNeedsRepair, current.Reason)
+			return Result{}, &repairError{reason: current.Reason, diagnosticID: current.DiagnosticID}
 		}
 
 		select {
@@ -303,6 +328,11 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 				_ = outcome.candidate.Close()
 			}
 			stopChecks()
+			if errors.Is(outcome.err, errCheckProxy) {
+				// Proxy failures leave the current batch queued, including
+				// when an earlier prefix has already landed.
+				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
+			}
 			if start > 0 {
 				// A cumulative prefix may have failed on a source ref
 				// that has since landed. Test only these entries on the
@@ -350,6 +380,25 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 		reason := cause.Error()
 		if errors.Is(cause, ErrChangeMoved) {
 			reason = "head moved: " + reason
+		}
+		entry := batch[0]
+		var check *checkFailure
+		if q.LogRoot != "" && entry.Managed && errors.As(cause, &check) && check.tail != "" {
+			var id string
+			err := q.store.RecordMergeQueueCheckFailure(ctx, entry, reason, func() string {
+				var err error
+				id, err = runlog.WriteMergeCheckDiagnostic(q.LogRoot, entry.TaskID, check.tail)
+				if err != nil {
+					logCheckDiagnosticError("persist", err)
+				}
+				return id
+			})
+			if err != nil && id != "" {
+				if removeErr := runlog.DiscardMergeCheckDiagnostic(q.LogRoot, entry.TaskID, id); removeErr != nil {
+					logCheckDiagnosticError("discard uncommitted", removeErr)
+				}
+			}
+			return err
 		}
 		return q.store.SetMergeQueueState(ctx, batch, store.MergeQueued, store.MergeRepair, "", "", reason)
 	}
@@ -477,4 +526,14 @@ func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) 
 		return false, err
 	}
 	return task.ApprovedSHA == entry.Head && task.ReviewedSHA == entry.Head, nil
+}
+
+func logCheckDiagnosticError(phase string, err error) {
+	// Local paths are unnecessary to explain a write failure and may carry
+	// operator data. The operations here use fixed names and OS error causes.
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	log.Printf("mergequeue: %s check diagnostic: %s", phase, github.SummarizeDiagnostic(err.Error()))
 }

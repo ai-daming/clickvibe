@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
 )
@@ -56,6 +57,8 @@ type Options struct {
 	CheckReviewTakeover func(context.Context, store.Task, store.ReviewBinding) (store.ReviewObservation, error)
 	ApplyAction         func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
 	Stats               func(context.Context, time.Duration) (any, error)
+	// Intake serves the conversation intake domain; nil disables intake.
+	Intake *intake.Service
 }
 
 type server struct {
@@ -97,6 +100,7 @@ func New(opts Options) http.Handler {
 	registerControl("GET /api/v1/tasks/{id}", s.handleGetTask)
 	registerControl("GET /api/v1/tasks/{id}/approval-paths/{revision}", s.handleApprovalPaths)
 	registerControl("GET /api/v1/tasks/{id}/actors", s.handleTaskActors)
+	registerControl("GET /api/v1/tasks/{id}/talk-log", s.handleTaskTalkLog)
 	registerControl("GET /api/v1/tasks/{id}/runs", s.handleGetTaskRuns)
 	registerControl("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.handleRunLogs)
 	registerControl("POST /api/v1/tasks/{id}/reply", s.taskAction("reply"))
@@ -104,6 +108,12 @@ func New(opts Options) http.Handler {
 	registerControl("POST /api/v1/tasks/{id}/actions/{action}", s.handleTaskAction)
 	registerControl("GET /api/v1/events/stream", s.handleEventsStream)
 	registerControl("GET /api/v1/stats", s.handleStats)
+	registerControl("POST /api/v1/intakes", s.handleCreateIntake)
+	registerControl("GET /api/v1/intakes", s.handleListIntakes)
+	registerControl("GET /api/v1/intakes/{id}", s.handleGetIntake)
+	registerControl("POST /api/v1/intakes/{id}/inputs", s.handleAddIntakeInput)
+	registerControl("POST /api/v1/intakes/{id}/reconcile", s.handleReconcileIntake)
+	registerControl("GET /api/v1/intakes/pending", s.handleIntakePending)
 
 	register("GET /api/v1/auth/status", s.handleAuthStatus)
 	register("POST /api/v1/auth/setup", s.handleAuthSetup)
@@ -202,6 +212,8 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "review_stale", "Refresh task details and verify the live PR, target base and Issue before resubmitting.")
 	case errors.Is(err, store.ErrReviewPayload):
 		writeError(w, http.StatusBadRequest, "invalid_review", "Provide the current attention ID, revision, candidate binding and a supported verdict.")
+	case errors.Is(err, store.ErrReviewChecksNotGreen):
+		writeError(w, http.StatusConflict, "review_checks_not_green", "Wait for the required hosted CI checks on this candidate to pass before submitting approval. You can submit change requests while checks are still running.")
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):

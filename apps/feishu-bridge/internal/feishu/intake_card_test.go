@@ -767,9 +767,11 @@ func TestPatchExecutionCardWire(t *testing.T) {
 
 func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 	// Success is exactly HTTP 200 plus an explicitly parsed code=0. Definite
-	// 400/403/404 refusals and known 200 semantic codes wrap
-	// ErrIntakeCardRejected; 5xx stays ambiguous regardless of body code;
-	// malformed/oversized acks are never confirmed. One request per call.
+	// 400/403/404 refusals, known 200 semantic codes and the documented
+	// rate-limit signature (429 + well-formed 99991400) wrap
+	// ErrIntakeCardRejected; 5xx and bare/malformed/unknown-code 429 stay
+	// ambiguous regardless of body code; malformed/oversized acks are never
+	// confirmed. One request per call.
 	cases := []struct {
 		name     string
 		status   int
@@ -784,6 +786,11 @@ func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 		{"code-230001", 200, `{"code":230001,"msg":"card rejected"}`, true, []string{"status=200", "code=230001"}},
 		{"code-230099", 200, `{"code":230099}`, true, []string{"status=200", "code=230099"}},
 		{"code-99991672", 200, `{"code":99991672}`, true, []string{"status=200", "code=99991672"}},
+		{"http-429-throttle-code", 429, `{"code":99991400}`, true, []string{"status=429", "code=99991400"}},
+		{"ordinary-http-429-throttle-code", 429, `{"code":99991400}`, false, []string{"not confirmed", "status=429", "code=99991400"}},
+		{"http-429-bare", 429, `"busy"`, false, []string{"not confirmed", "status=429", "code=unknown"}},
+		{"http-429-malformed-code", 429, `{"code":"99991400"}`, false, []string{"not confirmed", "status=429", "code=unknown"}},
+		{"http-429-other-code", 429, `{"code":99991668}`, false, []string{"not confirmed", "status=429", "code=99991668"}},
 		{"http-500-rejected-code", 500, `{"code":99991672}`, false, []string{"not confirmed", "status=500", "code=99991672"}},
 		{"http-502-html", 502, "<html>bad gateway</html>", false, []string{"not confirmed", "status=502", "code=unknown"}},
 		{"http-200-html", 200, "<html>busy</html>", false, []string{"not confirmed", "status=200", "code=unknown"}},
@@ -800,7 +807,9 @@ func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 				respondJSON(w, tc.status, tc.payload)
 			})
 			c := newTestClient(m.srv.URL, m.srv.Client())
-			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), nil)
+			card := executionSampleCard()
+			card.Heartbeat = strings.HasPrefix(tc.name, "http-429")
+			err := c.PatchExecutionCard(context.Background(), "om_1", card, nil)
 			if tc.name == "success" {
 				if err != nil {
 					t.Fatalf("success ack failed: %v", err)
@@ -1892,5 +1901,46 @@ func TestIntakeCardJSONWithoutGroupsKeepsLegacyLayout(t *testing.T) {
 	lines := divLines(t, elements[0])
 	if len(lines) != 2 || lines[0] != "步骤一" || lines[1] != "步骤二" {
 		t.Fatalf("legacy timeline div = %q", lines)
+	}
+}
+
+// TestReplyIntakeCardCreateReceiptTimestamp pins the server creation fact
+// on the create boundary (issue #417 review): a well-formed create_time in
+// the response data becomes SentMessage.SentAtMS — the comparable
+// authoritative creation fact the topic timeline orders cards by — while
+// any other JSON shape, missing value or malformed timestamp leaves the
+// receipt timestampless (SentAtMS 0) WITHOUT rejecting the otherwise
+// successful message id, so an unexpected type can never turn a confirmed
+// create into a pending row and a delivery replay.
+func TestReplyIntakeCardCreateReceiptTimestamp(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		wantMS        int64
+	}{
+		{"string create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"1776000000123"}}`, 1776000000123},
+		{"padded create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":" 1776000000456 "}}`, 1776000000456},
+		{"numeric create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":1776000000789}}`, 1776000000789},
+		{"missing create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`, 0},
+		{"null create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":null}}`, 0},
+		{"object create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":{"ms":1}}}`, 0},
+		{"array create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":[1776000000123]}}`, 0},
+		{"bool create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":true}}`, 0},
+		{"malformed create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"later"}}`, 0},
+		{"negative create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":"-5"}}`, 0},
+		{"fractional create_time", `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt","create_time":1776000000123.5}}`, 0},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newCreateRoutes(t, func(w http.ResponseWriter, r *http.Request) {
+				respondJSON(w, http.StatusOK, tc.payload)
+			})
+			sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:stamp", executionSampleCard())
+			if err != nil {
+				t.Fatalf("create ack failed: %v", err)
+			}
+			if sent.MessageID != "om_card_receipt" || sent.SentAtMS != tc.wantMS {
+				t.Fatalf("create receipt = %+v, want message_id om_card_receipt SentAtMS %d", sent, tc.wantMS)
+			}
+		})
 	}
 }

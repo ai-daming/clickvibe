@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -309,7 +311,7 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 	if canonical, err := filepath.EvalSymlinks(root); err != nil || canonical != root {
 		return nil, nil, m.failTask(task.ID, server, errors.New("worker: the task worker root must be a canonical directory"))
 	}
-	var token string
+	var token, signingKey string
 	var socketPath string
 	var listener *net.UnixListener
 	if m.stateDir != "" {
@@ -325,6 +327,10 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		if token, err = loadOrCreateToken(taskDir); err != nil {
 			return nil, nil, m.failTask(task.ID, server, err)
 		}
+		signingKey, err = loadOrCreateTokenFile(taskDir, "record-signing.token")
+		if err != nil {
+			slog.Warn("Worker verification registration: " + github.SummarizeDiagnostic(err.Error()))
+		}
 		runtimeDir := filepath.Join(m.stateDir, "runtime")
 		if socketPath, err = sysproc.SocketPath(runtimeDir, "w", task.ID); err != nil {
 			return nil, nil, m.failTask(task.ID, server, err)
@@ -339,7 +345,13 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 			return nil, nil, m.failTask(task.ID, server, err)
 		}
 		token = hex.EncodeToString(raw[:])
+		if _, err := rand.Read(raw[:]); err != nil {
+			slog.Warn("Worker verification registration: could not generate signing key")
+		} else {
+			signingKey = hex.EncodeToString(raw[:])
+		}
 	}
+	auth := taskAuthorization{lead: token, signingKey: signingKey}
 	// There is one controller per task and the database lock excludes older
 	// daemon instances. Remove randomized stale endpoint directories left
 	// by a crash, but never the exact stable mailbox of this task.
@@ -356,6 +368,9 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 			continue
 		}
 		suffix, owned := strings.CutPrefix(entry.Name(), "task-ipc-")
+		if !owned {
+			suffix, owned = strings.CutPrefix(entry.Name(), "record-ipc-")
+		}
 		if !owned {
 			continue
 		}
@@ -377,13 +392,23 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		if err := os.MkdirAll(endpoint, 0700); err != nil {
 			return nil, nil, m.failTask(task.ID, server, err)
 		}
-		if err := reclaimMailbox(endpoint, token); err != nil {
+		if err := reclaimMailbox(endpoint, taskAuthorization{lead: token}); err != nil {
 			return nil, nil, m.failTask(task.ID, server, err)
 		}
 		server.stable = true
 	} else {
 		if endpoint, err = os.MkdirTemp(root, "task-ipc-"); err != nil {
 			return nil, nil, m.failTask(task.ID, server, err)
+		}
+	}
+	// Recording has a separate mailbox in the same task registration.
+	// Workers can write there without gaining write access to Lead traffic.
+	recordAuth := taskAuthorization{signingKey: signingKey}
+	recordEndpoint := ""
+	if signingKey != "" {
+		recordEndpoint, err = prepareRecordMailbox(root, task.ID, recordAuth, server.stable)
+		if err != nil {
+			slog.Warn("Worker verification mailbox registration: " + github.SummarizeDiagnostic(err.Error()))
 		}
 	}
 	ipcCtx, cancel := context.WithCancel(ctx)
@@ -397,7 +422,11 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		// Redact at the external transport boundary before anything is
 		// serialized back to the Lead.
 		if err != nil {
-			resp = Response{Error: redactToken(err.Error(), token)}
+			message := redactToken(err.Error(), token)
+			if req.Op == recordOp || req.Op == talkOp || req.Op == teamOp {
+				message = github.SummarizeDiagnostic(message)
+			}
+			resp = Response{Error: message}
 		}
 		return resp
 	}
@@ -407,6 +436,23 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		defer close(server.done)
 		defer stop()
 		var serveErr error
+		if recordEndpoint != "" {
+			recordCtx, stopRecording := context.WithCancel(ipcCtx)
+			recordDone := make(chan struct{})
+			go func() {
+				defer close(recordDone)
+				if err := serveMailboxDurable(recordCtx, recordEndpoint, recordAuth, adaptHandler(handler)); err != nil {
+					slog.Warn("Worker verification mailbox: " + github.SummarizeDiagnostic(err.Error()))
+				}
+			}()
+			defer func() {
+				stopRecording()
+				<-recordDone
+				if !server.stable {
+					_ = removeIfPresent(recordEndpoint)
+				}
+			}()
+		}
 		if listener != nil {
 			// One combined task context: whichever serve loop exits first
 			// cancels its companion, so a failed socket or mailbox loop can
@@ -421,16 +467,16 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 				defer close(mailDone)
 				// A failed mailbox loop must also wake the socket serve loop.
 				defer taskCancel()
-				mailErr = serveMailboxDurable(taskCtx, endpoint, token, adaptHandler(handler))
+				mailErr = serveMailboxDurable(taskCtx, endpoint, taskAuthorization{lead: token}, adaptHandler(handler))
 			}()
-			serveErr = serveSocket(taskCtx, listener, token, handler)
+			serveErr = serveSocket(taskCtx, listener, auth, handler)
 			taskCancel()
 			<-mailDone
 			// The Unix listener unlinks its node on Close; nothing to
 			// remove afterwards.
 			serveErr = errors.Join(serveErr, mailErr)
 		} else {
-			serveErr = serveMailbox(ipcCtx, endpoint, token, adaptHandler(handler))
+			serveErr = serveMailbox(ipcCtx, endpoint, taskAuthorization{lead: token}, adaptHandler(handler))
 			serveErr = errors.Join(serveErr, removeIfPresent(endpoint))
 		}
 		server.serveErr = serveErr
@@ -451,6 +497,17 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 	if path := os.Getenv("PATH"); path != "" {
 		env["PATH"] += string(os.PathListSeparator) + path
 	}
+	if ctrl, ok := controller.(interface {
+		SetWorkerEnv(func(store.Actor) map[string]string)
+	}); ok && signingKey != "" {
+		ctrl.SetWorkerEnv(func(actor store.Actor) map[string]string {
+			return map[string]string{
+				envEndpoint: recordEndpoint, envSocket: socketPath, envToken: auth.workerCredential(actor.ID),
+				"CLICKVIBE_WORKER_ROOT": root, "CLICKVIBE_WORKTREE": actor.WorktreePath,
+				"CLICKVIBE_TASK_ID": task.ID, "CLICKVIBE_REPO": task.Repo, "PATH": env["PATH"],
+			}
+		})
+	}
 	return env, func() error {
 		err := server.shutdown()
 		m.mu.Lock()
@@ -460,6 +517,20 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		m.mu.Unlock()
 		return err
 	}, nil
+}
+
+func prepareRecordMailbox(root, taskID string, auth taskAuthorization, stable bool) (string, error) {
+	if !stable {
+		return os.MkdirTemp(root, "record-ipc-")
+	}
+	endpoint := filepath.Join(root, "record-ipc-"+taskHash(taskID))
+	if err := os.MkdirAll(endpoint, 0700); err != nil {
+		return "", err
+	}
+	if err := reclaimMailbox(endpoint, auth); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 // failTask aborts a failed registration: it closes any bound listener,
@@ -479,6 +550,78 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		return Response{}, errors.New("worker: request id must be a UUID")
 	}
 	switch req.Op {
+	case recordOp:
+		// The ledger reconciles a replay before capturing Git again. Its
+		// SQLite transaction is the only durable write for this operation.
+		actorID, ok := ctx.Value(workerIdentityKey{}).(string)
+		if !ok || req.Verification == nil {
+			return Response{}, errors.New("Worker verification IPC: invalid authenticated request")
+		}
+		recorder, ok := controller.(interface {
+			RecordVerification(context.Context, string, string, runner.WorkerVerification) (int64, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker verification IPC: recording is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker verification IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		recordID, err := recorder.RecordVerification(ctx, actorID, id, *req.Verification)
+		return Response{VerificationID: recordID}, err
+	case talkOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		recipient := req.WorkerID
+		if recipient != "lead" && !strings.HasPrefix(recipient, "w-") {
+			return Response{}, errors.New("talk recipient must be lead or a w-* worker")
+		}
+		if err := validMessage(req.Prompt); err != nil {
+			return Response{}, err
+		}
+		talker, ok := controller.(interface {
+			Talk(context.Context, string, string, string, string) (runner.TalkReceipt, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker talk IPC: talk is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker talk IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		receipt, err := talker.Talk(ctx, actorID, recipient, id, req.Prompt)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Talk: &receipt}, nil
+	case teamOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		team, ok := controller.(interface {
+			Team(context.Context, string) (runner.TeamSnapshot, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker team IPC: team is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker team IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		snapshot, err := team.Team(ctx, actorID)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Team: &snapshot}, nil
 	case ciDiagnoseOp:
 		return m.ciDiagnose(ctx, taskID, token, req)
 	case replyRecapOp:
@@ -656,7 +799,11 @@ func pendingOutcome(j taskJournal, id, payload string) error {
 // a valid 64-hex token (or not mode 0600) fails closed: it is never
 // replaced and no token is returned.
 func loadOrCreateToken(taskDir string) (string, error) {
-	path := filepath.Join(taskDir, "worker.token")
+	return loadOrCreateTokenFile(taskDir, "worker.token")
+}
+
+func loadOrCreateTokenFile(taskDir, name string) (string, error) {
+	path := filepath.Join(taskDir, name)
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 			return "", fmt.Errorf("worker token file %s must be a private regular file with mode 0600", path)

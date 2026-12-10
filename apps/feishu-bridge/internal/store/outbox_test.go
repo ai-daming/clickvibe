@@ -2,14 +2,17 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 )
 
 const (
@@ -1522,7 +1525,7 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
 	}
 	const fallback = "评审完成，可合并。\n🛠️ 组件接入\n23:46:14 · 已完成 · 交付"
-	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); err != nil {
+	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); err != nil {
 		t.Fatal(err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1547,6 +1550,88 @@ func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
 	}
 }
 
+func TestPrepareCardPatchTextFallbackMergedUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*OutboundPayload)
+		superseded  bool
+		noRendering bool
+	}{
+		{name: "claimed merged execution"},
+		{name: "superseded before dispatch", superseded: true},
+		{name: "live progress", change: func(p *OutboundPayload) {
+			p.IntakeCard.Finished, p.IntakeCard.Phase = false, "running"
+		}},
+		{name: "other final", change: func(p *OutboundPayload) { p.IntakeCard.Phase = "cancelled" }},
+		{name: "missing task", change: func(p *OutboundPayload) { p.ExecutionTaskID = "" }},
+		{name: "missing usage", change: func(p *OutboundPayload) { p.IntakeCard.RunUsage = nil }},
+		{name: "missing rendering", noRendering: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openTestStore(t)
+			const key = executionTestAnchor + "/update/state/merged/3"
+			p := OutboundPayload{
+				ExecutionTaskID: "t1", ReplyTo: "om_topic_root", Text: "已合并交付",
+				IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: "merged", CardOnly: true, Finished: true,
+					RunUsage: map[int64]RunUsage{7: {Role: "worker", ActorID: "a", Model: "known", TokensIn: new(int64(1200))}}},
+			}
+			if tc.change != nil {
+				tc.change(&p)
+			}
+			payload, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedOutboxRow(t, db, key, payload)
+			const rendered = "已合并交付\n🛠️ 组件接入（known，入 1.2K）"
+			fallback := CardPatchFallback{Text: rendered, History: p.IntakeCard}
+			if tc.noRendering {
+				fallback = CardPatchFallback{}
+			}
+			if tc.superseded {
+				newer := executionTestAnchor + "/update/900"
+				outboxEvidenceRow(t, db, newer, executionTestAnchor, "main-bot", "oc_group", true)
+				if err := db.CompleteOutbox(ctx, newer, executionTestCardMsg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			claimed, err := db.BeginExecutionCardPatch(ctx, key, executionTestCardMsg, fallback)
+			if tc.superseded {
+				if claimed || !errors.Is(err, ErrOutboxSuperseded) {
+					t.Fatalf("superseded row unexpectedly claimed: %v, %v", claimed, err)
+				}
+			} else if err != nil || !claimed {
+				t.Fatalf("claim: %v, %v", claimed, err)
+			}
+			err = db.PrepareCardPatchTextFallback(ctx, key, executionTestCardMsg, fallback)
+			wantConversion := tc.change == nil && !tc.superseded && !tc.noRendering
+			if wantConversion && err != nil || !wantConversion && !errors.Is(err, ErrConflict) {
+				t.Fatalf("conversion=%v, got %v", wantConversion, err)
+			}
+			item, err := db.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var saved OutboundPayload
+			if err := json.Unmarshal(item.Payload, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if wantConversion {
+				if saved.IntakeCard != nil || saved.ExecutionCardPatchMessageID != "" || saved.Text != rendered ||
+					saved.ArchivedExecutionCard == nil || saved.ArchivedExecutionCard.RunUsage[7].Model != "known" ||
+					saved.ReplyTo != p.ReplyTo || item.Bot != "main-bot" || item.ChatID != "oc_group" ||
+					item.Status != OutboxPending || item.MessageID != "" {
+					t.Fatalf("conversion lost text, history or routing: %+v payload=%s", item, item.Payload)
+				}
+			} else if saved.IntakeCard == nil || saved.Text != p.Text || saved.ArchivedExecutionCard != nil ||
+				(tc.superseded && saved.ExecutionCardPatchMessageID != "") {
+				t.Fatalf("refusal unexpectedly converted the row: %s", item.Payload)
+			}
+		})
+	}
+}
+
 // TestBeginExecutionCardPatchSupersededPersistsFallbackText pins the stale
 // conversion leg: the refusing first claim converts the text-bearing final
 // inside its transaction to the exact rendered fallback, not the original
@@ -1561,7 +1646,7 @@ func TestBeginExecutionCardPatchSupersededPersistsFallbackText(t *testing.T) {
 		t.Fatal(err)
 	}
 	const fallback = "评审完成，可合并。\n🧑‍✈️ Lead\n23:46:13 · 已开始"
-	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); !errors.Is(err, ErrOutboxSuperseded) {
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, CardPatchFallback{Text: fallback}); !errors.Is(err, ErrOutboxSuperseded) {
 		t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
 	}
 	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
@@ -1743,5 +1828,1266 @@ func TestIntakeRetryClaimWaitsForSameTargetReconciliation(t *testing.T) {
 	}
 	if claimed, err := db.BeginExecutionCardPatch(ctx, nextBeat, target); !claimed || err != nil {
 		t.Fatalf("claim after reconciliation: %v %v", claimed, err)
+	}
+}
+
+func TestExecutionHeartbeatCannotSupersedeQueuedLifecycle(t *testing.T) {
+	for _, phase := range []string{"needs_input", "reconcile", "merged", "cancelled"} {
+		t.Run(phase, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx := t.Context()
+			if _, err := db.ReserveExternalBinding(ctx, Binding{
+				IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+				Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+			}, Outbox{Key: "root:heartbeat-fixture"}); err != nil {
+				t.Fatal(err)
+			}
+			payload := func(phase string, event int64, heartbeat, finished bool) []byte {
+				t.Helper()
+				encoded, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+					IntakeCard: &IntakeCard{Anchor: executionTestAnchor, Phase: phase, LastExecutionEvent: event,
+						Heartbeat: heartbeat, Finished: finished, CardOnly: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return encoded
+			}
+			seedOutboxRow(t, db, executionTestAnchor, payload("running", 500, false, false))
+			base, err := db.OutboxItem(ctx, executionTestAnchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := base
+			pending.Key = executionTestUpdateKey
+			pending.Payload = payload("running", 501, true, false)
+			id, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, base.ID, pending)
+			if err != nil || id <= base.ID {
+				t.Fatalf("heartbeat append ID %d from %d: %v", id, base.ID, err)
+			}
+			terminal := executionTestAnchor + "/update/state/" + phase + "/2"
+			seedOutboxRow(t, db, terminal, payload(phase, 501, false, true))
+			pending.Key = executionTestAnchor + "/update/502"
+			pending.Payload = payload("running", 502, true, false)
+			if next, err := db.EnqueueExecutionHeartbeat(ctx, executionTestAnchor, id, pending); next != 0 || err != nil {
+				t.Fatalf("stale heartbeat appended after phase change: %d, %v", next, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); claimed ||
+				!errors.Is(err, ErrOutboxSuperseded) || claimedMarker(t, db, executionTestUpdateKey) != "" {
+				t.Fatalf("heartbeat escaped dispatch gate: claimed=%v, err=%v", claimed, err)
+			}
+			if claimed, err := db.BeginExecutionCardPatch(ctx, terminal, executionTestCardMsg); !claimed || err != nil {
+				t.Fatalf("lifecycle could not advance: claimed=%v, err=%v", claimed, err)
+			}
+		})
+	}
+}
+
+func TestExecutionHeartbeatCooldownAcrossRestartAndResume(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "heartbeat.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.UnixMilli(1700000000000).UTC()
+	db.now = func() time.Time { return now }
+	if _, err := db.ReserveExternalBinding(ctx, Binding{
+		IssueKey: "1b-coach/mr-1b#23", DaemonNodeID: "node", TaskID: "t1",
+		Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_topic_root",
+	}, Outbox{Key: "root:heartbeat-cooldown"}); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(anchor, key string, heartbeat bool) {
+		t.Helper()
+		data, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+			IntakeCard: &IntakeCard{Anchor: anchor, Phase: "running", CardOnly: true, Heartbeat: heartbeat}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedOutboxRow(t, db, key, data)
+	}
+	claim := func(key, target string, want error) {
+		t.Helper()
+		first, err := db.BeginExecutionCardPatch(ctx, key, target)
+		if !errors.Is(err, want) || first != (want == nil) {
+			t.Fatalf("claim %s: first=%v err=%v, want %v", key, first, err, want)
+		}
+		if want != nil && claimedMarker(t, db, key) != "" {
+			t.Fatalf("deferred or stale heartbeat %s was journaled", key)
+		}
+	}
+	queue(executionTestAnchor, executionTestAnchor, false)
+	first := executionTestAnchor + "/update/501"
+	queue(executionTestAnchor, first, true)
+	now = now.Add(time.Minute) // enqueue age has no bearing on PATCH cadence.
+	claim(first, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, first, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = reopened
+	db.now = func() time.Time { return now }
+	now = now.Add(ExecutionHeartbeatInterval - time.Millisecond)
+	second := executionTestAnchor + "/update/502"
+	queue(executionTestAnchor, second, true)
+	claim(second, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	items, err := db.PendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Key == second {
+			t.Fatal("deferred heartbeat still occupies the polling batch")
+		}
+	}
+
+	third := executionTestAnchor + "/update/503"
+	queue(executionTestAnchor, third, true)
+	claim(third, executionTestCardMsg, ErrExecutionHeartbeatDeferred)
+	now = now.Add(time.Millisecond)
+	claim(second, executionTestCardMsg, ErrOutboxSuperseded)
+	claim(third, executionTestCardMsg, nil)
+	if err := db.CompleteOutbox(ctx, third, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed := executionTestAnchor + "/resume/2"
+	queue(resumed, resumed, false)
+	resumeHeartbeat := resumed + "/update/504"
+	queue(resumed, resumeHeartbeat, true)
+	claim(resumeHeartbeat, "om_resumed", ErrExecutionHeartbeatDeferred)
+	now = now.Add(ExecutionHeartbeatInterval)
+	claim(resumeHeartbeat, "om_resumed", nil)
+}
+
+func TestExecutionUsageCheckpointStaysLocalAndDeduplicated(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t)
+	const key = "execution-usage:1b-coach/mr-1b#23/t1"
+	first := Outbox{Key: key + "/10", Payload: []byte(`{"execution_task_id":"t1"}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, first); !inserted || err != nil {
+		t.Fatalf("checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second := Outbox{Key: key + "/11", Payload: []byte(`{"execution_task_id":"t1","intake_card":{"anchor":"","last_execution_event":11}}`)}
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); !inserted || err != nil {
+		t.Fatalf("second checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	second.Payload = []byte(`{"discard":"replay"}`)
+	if inserted, err := db.EnqueueExecutionUsageCheckpoint(ctx, second); inserted || err != nil {
+		t.Fatalf("replay checkpoint enqueue: inserted=%v err=%v", inserted, err)
+	}
+	latest, err := db.LatestExecutionUsageCheckpoint(ctx, key)
+	if err != nil || latest.Key != second.Key || latest.Status != OutboxSent || latest.MessageID != "" ||
+		!strings.Contains(string(latest.Payload), `"last_execution_event":11`) {
+		t.Fatalf("checkpoint snapshot %+v: %v", latest, err)
+	}
+	if items, err := db.PendingOutbox(ctx, 10); err != nil || len(items) != 0 {
+		t.Fatalf("checkpoint entered outbound delivery: %+v %v", items, err)
+	}
+}
+
+// TestPrepareExecutionCreateTextFallbackConversion covers the F1 store
+// contract (issue #417 review): one transaction completes the refused
+// execution anchor create without a receipt and stages the derived
+// <key>/text row with the exact fallback text, the archived card snapshot
+// and the row's recipient scope; replays and non-qualifying rows are
+// refused without any state change.
+func TestPrepareExecutionCreateTextFallbackConversion(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	fallbackText := "已收到你的答复，任务已重新排队，继续处理。\n收到回复（飞书）：用方案A"
+	newReplyCreate := func() {
+		t.Helper()
+		payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root", ExecutionTaskID: "t1",
+			IntakeCard: &IntakeCard{Anchor: executionTestAnchor, CardOnly: true, ReplyCard: true, Phase: "queued",
+				ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor, Bot: "bot", ChatID: "oc_chat",
+			RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newReplyCreate()
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", ""); err == nil {
+		t.Fatal("empty fallback text accepted")
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", fallbackText); err != nil {
+		t.Fatalf("qualifying reply-card create refused: %v", err)
+	}
+	refused, err := db.OutboxItem(ctx, executionTestAnchor)
+	if err != nil || refused.Status != OutboxSent || refused.MessageID != "" {
+		t.Fatalf("refused create row = %+v, %v; want sent without a receipt", refused, err)
+	}
+	derived, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor)
+	if err != nil || derived.Status != OutboxPending {
+		t.Fatalf("derived text row = %+v, %v; want pending", derived, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(derived.Payload, &p); err != nil || p.Text != fallbackText ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.ReplyCard ||
+		p.ReplyTo != "om_root" || p.ExecutionTaskID != "t1" {
+		t.Fatalf("derived payload = %+v (%v)", p, err)
+	}
+	// The refused row can never be converted twice, and a replayed refusal
+	// on the completed row is refused without touching the derived row.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second conversion = %v, want ErrConflict", err)
+	}
+	again, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor)
+	if err != nil || again.Status != OutboxPending || again.ID != derived.ID {
+		t.Fatalf("replay changed the derived row: %+v %v", again, err)
+	}
+
+	// Plain progress creates and non-anchor card rows keep the create-retry
+	// contract and are refused.
+	progress := executionTestAnchor + "/resume/3"
+	progressPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root",
+		IntakeCard: &IntakeCard{Anchor: progress, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: progress, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, progress, "", fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain progress create converted: %v", err)
+	}
+	update := executionTestAnchor + "/update/9"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: update, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, update, "", fallbackText); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update row converted: %v", err)
+	}
+
+	// A qualifying finished create converts with its carried final text.
+	finished := executionTestAnchor + "/resume/4"
+	finishedPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root", Text: "已合并交付",
+		IntakeCard: &IntakeCard{Anchor: finished, CardOnly: true, Phase: "merged", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: finished, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", IssueKey: "o/r#1", Payload: finishedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, finished, "", "已合并交付"); err != nil {
+		t.Fatalf("finished create refused: %v", err)
+	}
+	finalRow, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+finished)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(finalRow.Payload, &p); err != nil || p.Text != "已合并交付" ||
+		p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.Finished {
+		t.Fatalf("finished fallback payload = %+v", p)
+	}
+}
+
+// TestExecutionCreateFallbackRowDeliversThroughCompletion proves the
+// derived text row is an ordinary posted message: its completion records a
+// visible timeline row (card=0) scoped to the bound topic, and the refused
+// anchor row itself never records one.
+func TestExecutionCreateFallbackRowDeliversThroughCompletion(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_root",
+		IntakeCard: &IntakeCard{Anchor: executionTestAnchor, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, executionTestAnchor, "", "已收到你的答复，任务已重新排队，继续处理。"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, ExecutionFallbackKeyPrefix+executionTestAnchor, "om_fallback_text", "ot_thread"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.db.Query("SELECT message_id, card, source FROM topic_messages ORDER BY id") // golangci: db is *Store
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []struct {
+		messageID string
+		card      int
+		source    string
+	}
+	for rows.Next() {
+		var row struct {
+			messageID string
+			card      int
+			source    string
+		}
+		if err := rows.Scan(&row.messageID, &row.card, &row.source); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].messageID != "om_fallback_text" || got[0].card != 0 || got[0].source != "outbox" {
+		t.Fatalf("timeline rows after the fallback delivery = %+v, want one visible text row", got)
+	}
+}
+
+// TestExecutionCardOutboxKeyPlans pins the outbox key probes the
+// execution-card create/receipt path relies on (the issue #417 review
+// plan checks): every lookup stays an index point lookup or a bounded
+// key-span range — no table scan, no per-row extraction.
+func TestExecutionCardOutboxKeyPlans(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1"
+	for _, tc := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"latest progress / resume CAS", latestExecutionCardQuery, []any{anchor, anchor + "/", anchor + "0"}},
+		{"latest ID in claim", "SELECT id FROM outbox WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1", []any{anchor, anchor + "/", anchor + "0"}},
+		{"anchor point lookup", "SELECT " + outboxColumns + " FROM outbox WHERE key=?", []any{anchor}},
+	} {
+		plan, err := explain(t, db, tc.sql, tc.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		details := strings.Join(plan, " | ")
+		if strings.Contains(details, "SCAN") || !strings.Contains(details, "SEARCH outbox USING") {
+			t.Fatalf("%s: %s", tc.name, details)
+		}
+		t.Logf("%s: %s", tc.name, details)
+	}
+}
+
+// TestExecutionFallbackStaysOutsideProjectionNamespace pins the namespace
+// boundary of the refusal fallback (issue #417 review): the derived
+// execution-fallback: row is idempotent, delivers its refused phase's
+// status, and never enters the execution-card key span — a queued backlog
+// with a later running/final projection keeps its lifecycle order, so
+// LatestExecutionCardProgress and latestExecutionRowIDTx keep returning the
+// newest card projection instead of the older archived snapshot.
+func TestExecutionFallbackStaysOutsideProjectionNamespace(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	firstAnchor := executionTestAnchor
+	// A queued reply-card anchor create, then a NEWER running projection and
+	// a newest final projection — the backlog at refusal time.
+	replyKey := firstAnchor + "/resume/2"
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningKey := replyKey + "/update/state/running/3"
+	runningPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalKey := replyKey + "/update/state/needs_input/4"
+	finalPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "等待补充信息",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []Outbox{
+		{Key: replyKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload},
+		{Key: runningKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: runningPayload},
+		{Key: finalKey, Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: finalPayload},
+	} {
+		if _, err := db.EnqueueOutbox(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The app renders from the newest applicable lifecycle snapshot (the
+	// final row) and names its key; the conversion verifies it in-tx.
+	latest, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t1", 0)
+	if err != nil || latest.Key != finalKey {
+		t.Fatalf("newest lifecycle row = %s (%v), want %s", latest.Key, err, finalKey)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, latest.Key,
+		"已收到你的答复。\n等待补充信息\n收到回复（飞书）：用方案A"); err != nil {
+		t.Fatal(err)
+	}
+	fallbackKey := ExecutionFallbackKeyPrefix + replyKey
+	fallback, err := db.OutboxItem(ctx, fallbackKey)
+	if err != nil || fallback.Status != OutboxPending {
+		t.Fatalf("derived fallback row = %+v, %v", fallback, err)
+	}
+
+	// The fallback carries exactly the refused row's phase claim: the queued
+	// acknowledgement with the reply step, no newer lifecycle text.
+	var p OutboundPayload
+	if err := json.Unmarshal(fallback.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Text, "已收到你的答复") || !strings.Contains(p.Text, "收到回复（飞书）：用方案A") ||
+		!strings.Contains(p.Text, "等待补充信息") || strings.Contains(p.Text, "已重新排队") {
+		t.Fatalf("fallback text does not carry the newest final status with the retained reply: %q", p.Text)
+	}
+
+	// The newest card projection is still the final row, both for the
+	// coordinator's latest-progress read and the claim-time newest-row
+	// classification; the fallback never overrides it by ID.
+	projection, err := db.LatestExecutionCardProgress(ctx, firstAnchor)
+	if err != nil || projection.Key != finalKey {
+		t.Fatalf("latest execution projection = %s (%v), want the newest lifecycle row %s", projection.Key, err, finalKey)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		id, err := latestExecutionRowIDTx(tx, firstAnchor)
+		if err != nil {
+			return err
+		}
+		if id != latest.ID {
+			return fmt.Errorf("newest namespace row id = %d, want the projection %d", id, latest.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// And the delivered fallback is one idempotent visible message.
+	if err := db.CompleteOutbox(ctx, fallbackKey, "om_fallback_vis", "ot_thread"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, fallbackKey, "om_fallback_vis"); !errors.Is(err, nil) {
+		t.Fatalf("fallback replay completion refused: %v", err)
+	}
+	var one int
+	if err := db.db.QueryRow("SELECT count(*) FROM topic_messages WHERE message_id='om_fallback_vis'").Scan(&one); err != nil { // golangci: db is *Store
+		t.Fatal(err)
+	}
+	if one != 1 {
+		t.Fatalf("fallback delivery recorded %d timeline rows, want one visible message", one)
+	}
+}
+
+// TestExecutionCreateFallbackFoldsNewestLifecycleRow pins the fold contract
+// (issue #417 review): the fallback text is rendered from the newest
+// lifecycle snapshot queued for the same anchor/task, and the conversion
+// aborts when a newer update row appeared since that read — the refused row
+// stays pending so the next poll re-renders with the newer state and a
+// stale claim never persists over an existing backlog.
+func TestExecutionCreateFallbackFoldsNewestLifecycleRow(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	replyKey := executionTestAnchor + "/resume/2"
+	seedRow := func(key string, phase string, finished, waiting bool, text string) {
+		t.Helper()
+		card := &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: phase, Finished: finished, WaitingForInput: waiting}
+		payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: text, IntakeCard: card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: "bot", ChatID: "oc_chat",
+			RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The refused reply-card create, then a newer running update.
+	replyCard := &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "queued", ReplyCard: true,
+		ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", IntakeCard: replyCard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: replyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	runningKey := replyKey + "/update/state/running/3"
+	seedRow(runningKey, "running", false, false, "")
+
+	// The caller reads the newest applicable lifecycle row for the fold.
+	latest, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t1", 0)
+	if err != nil || latest.Key != runningKey {
+		t.Fatalf("newest lifecycle row = %s (%v), want %s", latest.Key, err, runningKey)
+	}
+	// Rendering from a stale read (no row named) aborts inside the
+	// transaction and leaves the refused row pending for a re-render.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale fold accepted: %v", err)
+	}
+	if row, err := db.OutboxItem(ctx, replyKey); err != nil || row.Status != OutboxPending {
+		t.Fatalf("stale fold changed the refused row: %+v %v", row, err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+replyKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale fold staged a fallback row: %v", err)
+	}
+	// A task-scoped lookup never folds another task's rows in the same
+	// anchor namespace.
+	if _, err := db.NewestExecutionAnchorUpdate(ctx, replyKey, "t2", 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task row folded: %v", err)
+	}
+	// Rendering from the current newest row converts.
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, latest.Key,
+		"已收到你的答复，任务继续执行中。\n收到回复（飞书）：用方案A"); err != nil {
+		t.Fatalf("current fold refused: %v", err)
+	}
+	if row, err := db.OutboxItem(ctx, replyKey); err != nil || row.Status != OutboxSent || row.MessageID != "" {
+		t.Fatalf("converted refused row = %+v %v", row, err)
+	}
+}
+
+// TestRefreshExecutionFallbackText pins the first-dispatch fold guards
+// (issue #417 review): the staged text is only re-rendered while the row is
+// pending and never attempted, only on a refusal-fallback payload shape,
+// and only when the named newest lifecycle row still matches — a dispatch
+// that already began keeps the text immutable, and a lost race aborts so
+// the staged text sends unchanged.
+func TestRefreshExecutionFallbackText(t *testing.T) {
+	ctx := t.Context()
+	db := openTopicTimelineStore(t)
+	replyKey := executionTestAnchor + "/resume/2"
+	replyPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: replyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: replyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(ctx, replyKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); err != nil {
+		t.Fatal(err)
+	}
+	fallbackKey := ExecutionFallbackKeyPrefix + replyKey
+
+	// A lifecycle update enqueued after staging is folded at the refresh
+	// when the caller names it as the newest row.
+	runningKey := replyKey + "/update/state/running/3"
+	runningPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: replyKey, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: runningKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: runningPayload}); err != nil {
+		t.Fatal(err)
+	}
+	// A stale newest-row key aborts so the caller re-renders.
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, "",
+		"已收到你的答复，任务已重新排队，继续处理。"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale refresh accepted: %v", err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, runningKey,
+		"已收到你的答复，任务继续执行中。"); err != nil {
+		t.Fatalf("refresh refused: %v", err)
+	}
+	row, err := db.OutboxItem(ctx, fallbackKey)
+	if err != nil || row.Status != OutboxPending {
+		t.Fatalf("refreshed fallback row = %+v %v", row, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(row.Payload, &p); err != nil || p.Text != "已收到你的答复，任务继续执行中。" ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || p.ExecutionTaskID != "t1" {
+		t.Fatalf("refreshed payload = %+v (%v)", p, err)
+	}
+
+	// Once the first attempt began, the text is immutable.
+	if _, err := db.BeginOutbox(ctx, fallbackKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, fallbackKey, runningKey,
+		"已收到你的答复，任务继续执行中。（已改）"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("refresh after first attempt accepted: %v", err)
+	}
+	row, err = db.OutboxItem(ctx, fallbackKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(row.Payload, &p); err != nil || p.Text != "已收到你的答复，任务继续执行中。" {
+		t.Fatalf("attempted fallback text mutated: %+v", p)
+	}
+
+	// Ordinary text rows (no archived snapshot) stay out of scope.
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: "hint:plain", Bot: "bot", ChatID: "oc_chat",
+		Payload: []byte(`{"text":"plain"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RefreshExecutionFallbackText(ctx, "hint:plain", "", "x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain text row refreshed: %v", err)
+	}
+}
+
+// TestExecutionFallbackFoldPlanIsIndexBound pins the fold-selection query
+// plan (issue #417 review): the newest-lifecycle lookup walks the bounded
+// anchor update key span with no table scan.
+func TestExecutionFallbackFoldPlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1/resume/2"
+	query := "SELECT " + outboxColumns + " FROM outbox" +
+		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC"
+	plan, err := explain(t, db, query, anchor+"/update/", anchor+"/update0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+		t.Fatalf("fold selection plan is not index-bound: %s", joined)
+	}
+	t.Logf("fold selection plan: %s", joined)
+}
+
+// seedRefusedAnchorChain stages one definitively-refused execution anchor
+// through the real conversion (issue #417 review): the anchor create row
+// converts into the sent-without-receipt refusal plus the pending derived
+// fallback row that later closure rows use as durable proof.
+func seedRefusedAnchorChain(t *testing.T, db *Store, anchor, taskID, fallbackText string) {
+	t.Helper()
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: taskID,
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued",
+			ExecutionSteps: []ExecutionStep{{Text: "收到回复（飞书）：用方案A"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(context.Background(), Outbox{Key: anchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionCreateTextFallback(context.Background(), anchor, "", fallbackText); err != nil {
+		t.Fatalf("refused anchor chain staging failed: %v", err)
+	}
+}
+
+func seedExecutionClosureRow(t *testing.T, db *Store, anchor, taskID, phase, text string, finished, waiting bool) string {
+	t.Helper()
+	key := anchor + ExecutionCardUpdateInfix + "state/" + phase + "/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: taskID, Text: text,
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: phase, Finished: finished, WaitingForInput: waiting}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(context.Background(), Outbox{Key: key, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", ThreadID: "ot_thread", IssueKey: "o/r#1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// TestPrepareExecutionClosureTextFallbackConversion covers the F3 store
+// contract (issue #417 review): one transaction completes the stranded
+// closure row without a receipt and stages the derived per-closure text row
+// (distinct stable identity, insert-or-hit), while the closure row's own
+// payload stays untouched for inspection; non-eligible rows, rows without
+// refusal proof and foreign-task rows are refused without state change.
+func TestPrepareExecutionClosureTextFallbackConversion(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/2"
+	seedRefusedAnchorChain(t, db, anchor, "t1", "已收到你的答复，任务已重新排队，继续处理。")
+
+	closureKey := seedExecutionClosureRow(t, db, anchor, "t1", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, closureKey, "任务已取消"); err != nil {
+		t.Fatalf("eligible closure refused: %v", err)
+	}
+	closure, err := db.OutboxItem(ctx, closureKey)
+	if err != nil || closure.Status != OutboxSent || closure.MessageID != "" {
+		t.Fatalf("closure row = %+v, %v; want sent without a receipt", closure, err)
+	}
+	var closurePayload OutboundPayload
+	if err := json.Unmarshal(closure.Payload, &closurePayload); err != nil ||
+		closurePayload.IntakeCard == nil || closurePayload.Text != "任务已取消" {
+		t.Fatalf("closure payload must stay untouched for inspection: %+v (%v)", closurePayload, err)
+	}
+	derived, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+closureKey)
+	if err != nil || derived.Status != OutboxPending {
+		t.Fatalf("derived closure text row = %+v, %v; want pending", derived, err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(derived.Payload, &p); err != nil || p.Text != "任务已取消" ||
+		p.IntakeCard != nil || p.ArchivedExecutionCard == nil || !p.ArchivedExecutionCard.Finished ||
+		p.ArchivedExecutionCard.Phase != "cancelled" || p.ReplyTo != "om_topic_root" || p.ExecutionTaskID != "t1" {
+		t.Fatalf("derived payload = %+v (%v)", p, err)
+	}
+	if derived.Bot != "bot" || derived.ChatID != "oc_chat" || derived.RootMessageID != "om_topic_root" || derived.IssueKey != "o/r#1" {
+		t.Fatalf("derived row left the bound topic: %+v", derived)
+	}
+	// The initial refusal fallback row and its text are untouched.
+	initial, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+anchor)
+	if err != nil || initial.Status != OutboxPending || initial.ID == derived.ID {
+		t.Fatalf("initial fallback row changed: %+v %v", initial, err)
+	}
+
+	// A replayed conversion is refused without touching the derived row.
+	if err := db.PrepareExecutionClosureTextFallback(ctx, closureKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replayed closure conversion = %v, want ErrConflict", err)
+	}
+	again, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+closureKey)
+	if err != nil || again.ID != derived.ID || again.Status != OutboxPending {
+		t.Fatalf("replay changed the derived row: %+v %v", again, err)
+	}
+
+	// A wait state (needs_input) qualifies too.
+	waitKey := anchor + ExecutionCardUpdateInfix + "state/needs_input/14"
+	waitPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "等待补充信息",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "needs_input", Finished: true, WaitingForInput: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: waitKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: waitPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, waitKey, "等待补充信息"); err != nil {
+		t.Fatalf("wait-state closure refused: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+waitKey); err != nil {
+		t.Fatalf("wait-state derived row missing: %v", err)
+	}
+
+	// Plain progress rows keep the silent-completion contract.
+	activeKey := seedExecutionClosureRow(t, db, anchor, "t1", "running", "", false, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, activeKey, ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("plain progress row converted: %v", err)
+	}
+
+	// A closure naming a foreign task never converts against the proof row.
+	foreignKey := seedExecutionClosureRow(t, db, anchor, "other-task", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-task closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task closure staged a row: %v", err)
+	}
+
+	// A closure pointing at another effective topic never converts: the
+	// derived text only lands on the refused chain's own topic.
+	foreignTopicKey := anchor + ExecutionCardUpdateInfix + "state/cancelled/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	foreignTopicPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_other_root", ExecutionTaskID: "t1", Text: "任务已取消",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignTopicKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_other_root", ThreadID: "ot_other", Payload: foreignTopicPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignTopicKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-topic closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignTopicKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-topic closure staged a row: %v", err)
+	}
+	foreignRow, err := db.OutboxItem(ctx, foreignTopicKey)
+	if err != nil || foreignRow.Status != OutboxPending {
+		t.Fatalf("foreign-topic closure row changed: %+v %v", foreignRow, err)
+	}
+
+	// A closure resolving to another effective recipient never converts.
+	foreignChatKey := anchor + ExecutionCardUpdateInfix + "state/cancelled/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	foreignChatPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "任务已取消",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "cancelled", Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignChatKey, Bot: "bot", ChatID: "oc_elsewhere",
+		RootMessageID: "om_topic_root", Payload: foreignChatPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareExecutionClosureTextFallback(ctx, foreignChatKey, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign-recipient closure converted: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, ExecutionFallbackKeyPrefix+foreignChatKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-recipient closure staged a row: %v", err)
+	}
+
+	// An anchor without refusal proof (plain sent row, no fallback) is never
+	// enough: a missing message id alone proves nothing.
+	bareAnchor := executionTestAnchor + "/resume/9"
+	barePayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root",
+		IntakeCard: &IntakeCard{Anchor: bareAnchor, CardOnly: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: bareAnchor, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: barePayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, bareAnchor, ""); err != nil {
+		t.Fatal(err)
+	}
+	bareClosure := seedExecutionClosureRow(t, db, bareAnchor, "t1", "cancelled", "任务已取消", true, false)
+	if err := db.PrepareExecutionClosureTextFallback(ctx, bareClosure, "任务已取消"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("closure without refusal proof converted: %v", err)
+	}
+}
+
+// TestNewerExecutionClosureExistsScopesAndOrders pins the supersession
+// probe (issue #417 review F3): a newer eligible closure of the same
+// anchor/task supersedes an older stranded one, plain progress rows and
+// foreign-task closures never supersede, and the newest closure sees none.
+func TestNewerExecutionClosureExistsScopesAndOrders(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/3"
+	seedRefusedAnchorChain(t, db, anchor, "t1", "已收到你的答复，任务已重新排队，继续处理。")
+
+	cancelled := seedExecutionClosureRow(t, db, anchor, "t1", "cancelled", "任务已取消", true, false)
+	cancelledRow, err := db.OutboxItem(ctx, cancelled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No newer closure yet.
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("newer closure without one = %t, %v; want false", newer, err)
+	}
+	merged := seedExecutionClosureRow(t, db, anchor, "t1", "merged", "已合并交付", true, false)
+	mergedRow, err := db.OutboxItem(ctx, merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The older cancellation defers to the newer merged closure.
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || !newer {
+		t.Fatalf("older closure missed the newer one = %t, %v; want true", newer, err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, mergedRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("newest closure found a newer one = %t, %v; want false", newer, err)
+	}
+
+	// A plain progress row after a closure never supersedes it.
+	seedExecutionClosureRow(t, db, anchor, "t1", "running", "", false, false)
+	if newer, err := db.NewerExecutionClosureExists(ctx, cancelledRow, anchor, "t1"); err != nil || !newer {
+		t.Fatalf("merged closure lost as superseder = %t, %v; want true", newer, err)
+	}
+
+	// A newer closure of a foreign task never supersedes a same-task closure.
+	foreign := seedExecutionClosureRow(t, db, anchor, "other-task", "cancelled", "任务已取消", true, false)
+	foreignRow, err := db.OutboxItem(ctx, foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, mergedRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("foreign-task closure superseded a same-task closure = %t, %v; want false", newer, err)
+	}
+
+	// A named task never sees another task's closure: the other-task closure
+	// is invisible to t1, and it is the newest of its own task.
+	if newer, err := db.NewerExecutionClosureExists(ctx, foreignRow, anchor, "t1"); err != nil || newer {
+		t.Fatalf("task scope leaked across tasks = %t, %v; want false", newer, err)
+	}
+	if newer, err := db.NewerExecutionClosureExists(ctx, foreignRow, anchor, "other-task"); err != nil || newer {
+		t.Fatalf("newest same-task closure found a newer one = %t, %v; want false", newer, err)
+	}
+}
+
+// TestExecutionClosureFallbackPlanIsIndexBound pins the supersession probe
+// plan (issue #417 review F3): the newer-closure walk stays inside the
+// bounded anchor update key span — no table scan.
+func TestExecutionClosureFallbackPlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	anchor := "execution-card:o/r#1/resume/2"
+	query := "SELECT " + outboxColumns + " FROM outbox" +
+		" WHERE key >= ? AND key < ? AND id > ? ORDER BY id ASC"
+	plan, err := explain(t, db, query, anchor+"/update/", anchor+"/update0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN") || !strings.Contains(joined, "SEARCH outbox USING") {
+		t.Fatalf("closure supersession plan is not index-bound: %s", joined)
+	}
+	t.Logf("closure supersession plan: %s", joined)
+}
+
+// seedExecutionRoundCreate stages one resumed-round create row of anchor
+// (key shape <anchor>/resume/<n>, payload Anchor == Key) with the given
+// task and recipient scope.
+func seedExecutionRoundCreate(t *testing.T, db *Store, anchor string, round int, taskID, bot, chat, root string, sent bool) Outbox {
+	t.Helper()
+	key := fmt.Sprintf("%s/resume/%d", anchor, round)
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: root, ExecutionTaskID: taskID,
+		IntakeCard: &IntakeCard{Anchor: key, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := Outbox{Key: key, Bot: bot, ChatID: chat, RootMessageID: root, ThreadID: "ot_thread",
+		IssueKey: "o/r#1", Payload: payload}
+	if _, err := db.EnqueueOutbox(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	if sent {
+		if err := db.CompleteOutbox(context.Background(), key, "om_round_card"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	item, err := db.OutboxItem(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item
+}
+
+// TestNewerExecutionRoundEvidenceScope pins the cross-round fence
+// selection (issue #417 review F5): only resumed-round create rows of the
+// same conversation with QUALIFYING superseding evidence fence — a
+// confirmed card receipt, or a refused create whose matched durable
+// refusal fallback took responsibility for the newer state. A merely
+// pending round never masks an older confirmed one, a sent row without a
+// receipt and without a replacement (plain progress refused into the
+// silent contract) is not evidence, newer update or heartbeat rows in the
+// span never do, a foreign task or recipient round is not ordering
+// evidence, legacy rows with blank task/recipient fields stay compatible,
+// and the newest qualifying row wins.
+func TestNewerExecutionRoundEvidenceScope(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	anchor := executionTestAnchor + "/resume/2"
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+
+	// No round rows yet.
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty namespace = %v, want ErrNotFound", err)
+	}
+
+	// A heartbeat-shaped update row of a newer round is never a round.
+	heartbeat := anchor + "/update/" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	heartbeatPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: true, Phase: "running", Heartbeat: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: heartbeat, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: heartbeatPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("heartbeat row fenced: %v", err)
+	}
+
+	// A foreign-task round never fences.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 9, "other-task", "bot", "oc_chat", "om_topic_root", false)
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-task round fenced: %v", err)
+	}
+
+	// A round on another chat never fences this conversation.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 11, "t1", "bot", "oc_elsewhere", "om_topic_root", false)
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-chat round fenced: %v", err)
+	}
+
+	// A round on another root never fences this conversation.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 12, "t1", "bot", "oc_chat", "om_other_root", false)
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign-root round fenced: %v", err)
+	}
+
+	// A merely pending round carries no superseding evidence.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 13, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pending round fenced: %v", err)
+	}
+
+	// A sent row without a receipt and without a replacement — a plain
+	// progress create resolved into the silent refusal contract — is not
+	// evidence either.
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 14, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, fmt.Sprintf("%s/resume/14", executionTestAnchor), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("sent-empty round without replacement fenced: %v", err)
+	}
+
+	// A sent row whose only proof is an UNMATCHED replacement (archived
+	// snapshot anchored on another round) is not evidence.
+	mismatched := seedExecutionRoundCreate(t, db, executionTestAnchor, 15, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, mismatched.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	otherPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "x",
+		ArchivedExecutionCard: &IntakeCard{Anchor: executionTestAnchor + "/resume/other", CardOnly: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + mismatched.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: otherPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mismatched replacement fenced: %v", err)
+	}
+
+	// A raw row with blank bot/chat and no binding has no routing at all:
+	// its card could never reach this topic, so it is not ordering
+	// evidence even when sent.
+	unroutableKey := fmt.Sprintf("%s/resume/16", executionTestAnchor)
+	unroutablePayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: unroutableKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: unroutableKey, Payload: unroutablePayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, unroutableKey, "om_unroutable_card"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unroutable blank round fenced: %v", err)
+	}
+
+	// Legacy rows with a blank task but explicit routing stay compatible
+	// and fence once they carry qualifying evidence.
+	legacyKey := fmt.Sprintf("%s/resume/17", executionTestAnchor)
+	legacyPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: legacyKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: legacyKey, Bot: "bot", ChatID: "oc_chat",
+		RootMessageID: "om_topic_root", Payload: legacyPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy pending round fenced: %v", err)
+	}
+	if err := db.CompleteOutbox(ctx, legacyKey, "om_legacy_card"); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || legacy.Key != legacyKey {
+		t.Fatalf("legacy blank-task round did not fence: %+v %v", legacy, err)
+	}
+
+	// A refused create with a MATCHED durable replacement qualifies even
+	// without a receipt.
+	refused := seedExecutionRoundCreate(t, db, executionTestAnchor, 18, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, refused.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	refusedPayload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: "x",
+		ArchivedExecutionCard: &IntakeCard{Anchor: refused.Key, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + refused.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: refusedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != refused.Key {
+		t.Fatalf("refused round with matched replacement did not fence: %+v %v", round, err)
+	}
+
+	// Any qualifying round counts: a newer still-pending round never masks
+	// an older confirmed one.
+	older := seedExecutionRoundCreate(t, db, executionTestAnchor, 20, "t1", "bot", "oc_chat", "om_topic_root", true)
+	seedExecutionRoundCreate(t, db, executionTestAnchor, 21, "t1", "bot", "oc_chat", "om_topic_root", false)
+	round, err = db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", legacy.ID, scope, "om_topic_root")
+	if err != nil || round.Key != older.Key {
+		t.Fatalf("pending newer round masked the confirmed older round: %+v %v, want %s", round, err, older.Key)
+	}
+
+	// The newest qualifying round wins, and the afterID cursor holds.
+	newest := seedExecutionRoundCreate(t, db, executionTestAnchor, 22, "t1", "bot", "oc_chat", "om_topic_root", true)
+	round, err = db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != newest.Key || round.Status != OutboxSent || round.MessageID == "" {
+		t.Fatalf("newest same-scope round = %+v %v, want %s sent with receipt", round, err, newest.Key)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", newest.ID, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("afterID cursor ignored: %v", err)
+	}
+}
+
+// TestNewerExecutionRoundEvidenceBindingScope pins the effective-recipient
+// resolution (issue #417 review F5): raw round rows with blank bot/chat
+// inherit the thread binding exactly like the delivery pending query, so a
+// binding-routed round fences while a row explicitly bound to another
+// topic does not.
+func TestNewerExecutionRoundEvidenceBindingScope(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	if _, err := db.ReserveExternalBinding(ctx, Binding{
+		IssueKey: "o/r#1", Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root",
+	}, Outbox{Key: "test:binding:round-fence:root"}); err != nil {
+		t.Fatal(err)
+	}
+	// A raw legacy row with blank bot/chat/root inherits the binding's
+	// routing; once confirmed it fences the binding-scoped deciding row.
+	blankKey := fmt.Sprintf("%s/resume/5", executionTestAnchor)
+	blankPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: blankKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: blankKey, IssueKey: "o/r#1", Payload: blankPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, blankKey, "om_blank_card"); err != nil {
+		t.Fatal(err)
+	}
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != blankKey {
+		t.Fatalf("binding-routed blank round did not fence: %+v %v", round, err)
+	}
+
+	// An explicitly foreign topic is not ordering evidence even though the
+	// binding would fill blank roots on this issue.
+	foreignKey := fmt.Sprintf("%s/resume/7", executionTestAnchor)
+	foreignPayload, err := json.Marshal(OutboundPayload{
+		IntakeCard: &IntakeCard{Anchor: foreignKey, CardOnly: true, ReplyCard: true, Phase: "queued"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: foreignKey, IssueKey: "o/r#1",
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_explicit_other_root", Payload: foreignPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, foreignKey, "om_foreign_card"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", blankKeyLast(round), scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("explicit foreign-root round fenced: %v", err)
+	}
+	// The deciding row's root resolved through the binding must also
+	// compare equal for the binding-routed round above (blank root row
+	// inherits om_topic_root, scopeRoot om_topic_root → match) — and the
+	// explicit mismatch above is skipped regardless of the binding.
+}
+
+func blankKeyLast(round Outbox) int { return round.ID }
+
+// TestExecutionRoundFencePlanIsIndexBound pins the cross-round fence plan
+// (issue #417 review F5): the walk stays inside the bounded
+// <firstAnchor>/resume/ key range with the binding-aware effective
+// recipient filter — no full outbox scan.
+func TestExecutionRoundFencePlanIsIndexBound(t *testing.T) {
+	db := openTopicTimelineStore(t)
+	firstAnchor := "execution-card:o/r#1"
+	plan, err := explain(t, db, newerRoundEvidenceQuery, 0, "bot", "oc_chat", firstAnchor+"/resume/", firstAnchor+"/resume0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, " | ")
+	if strings.Contains(joined, "SCAN o") || !strings.Contains(joined, "SEARCH o USING") {
+		t.Fatalf("round fence plan is not index-bound: %s", joined)
+	}
+	t.Logf("round fence plan: %s", joined)
+}
+
+// TestNewerExecutionRoundEvidenceProofBranches pins the replacement-proof
+// decision of the cross-round fence (issue #417 review F5) through the
+// walk's function seams: a real missing replacement proves nothing, a
+// replacement that fails shape checks proves nothing, and any SQLite or
+// context read failure propagates instead of collapsing into "no
+// evidence" — an undecided fence must never release the guarded stale
+// text as if the topic above were empty.
+func TestNewerExecutionRoundEvidenceProofBranches(t *testing.T) {
+	ctx := context.Background()
+	db := openTopicTimelineStore(t)
+	candidate := seedExecutionRoundCreate(t, db, executionTestAnchor, 30, "t1", "bot", "oc_chat", "om_topic_root", false)
+	if err := db.CompleteOutbox(ctx, candidate.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	scope := Outbox{Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root"}
+	realQuery := func(query string, args ...any) (*sql.Rows, error) {
+		return db.db.QueryContext(ctx, query, args...)
+	}
+	fallbackPayload := func(text, anchor string, liveCard bool) []byte {
+		t.Helper()
+		p := OutboundPayload{ReplyTo: "om_topic_root", ExecutionTaskID: "t1", Text: text}
+		if liveCard {
+			p.IntakeCard = &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued"}
+		} else {
+			p.ArchivedExecutionCard = &IntakeCard{Anchor: anchor, CardOnly: true, ReplyCard: true, Phase: "queued"}
+		}
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+
+	// A real missing replacement proves the round shows nothing.
+	if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) { return nil, ErrNotFound },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing replacement = %v, want ErrNotFound", err)
+	}
+
+	// A SQLite or context read failure propagates — it is never collapsed
+	// into "no evidence".
+	proofErr := errors.New("sqlite: disk I/O error")
+	if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) { return nil, proofErr },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, proofErr) {
+		t.Fatalf("replacement read failure = %v, want propagated", err)
+	}
+
+	// Walk failures propagate the same way.
+	walkErr := errors.New("sqlite: interrupted")
+	if _, err := newerExecutionRoundEvidence(ctx,
+		func(string, ...any) (*sql.Rows, error) { return nil, walkErr },
+		func(context.Context, string) ([]byte, error) { return nil, ErrNotFound },
+		executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, walkErr) {
+		t.Fatalf("walk failure = %v, want propagated", err)
+	}
+
+	// Shape negatives: undecodable payload, a live card, a wrong archived
+	// anchor and a blank status text each prove nothing.
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"undecodable", []byte("{not json")},
+		{"live card", fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, true)},
+		{"foreign anchor", fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", executionTestAnchor+"/resume/other", false)},
+		{"blank text", fallbackPayload("   ", candidate.Key, false)},
+	} {
+		if _, err := newerExecutionRoundEvidence(ctx, realQuery,
+			func(context.Context, string) ([]byte, error) { return tc.payload, nil },
+			executionTestAnchor, "t1", 0, scope, "om_topic_root"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s replacement fenced: %v", tc.name, err)
+		}
+	}
+
+	// A matched replacement with the expected text-fallback shape qualifies
+	// regardless of its delivery state — pending or parked recovery keeps
+	// its responsibility, and only the durable payload is inspected.
+	delivered, err := newerExecutionRoundEvidence(ctx, realQuery,
+		func(context.Context, string) ([]byte, error) {
+			return fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, false), nil
+		},
+		executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || delivered.Key != candidate.Key {
+		t.Fatalf("matched replacement did not fence: %+v %v", delivered, err)
+	}
+
+	// The production wrapper walks the real store with the real lookup and
+	// reaches the same verdict for a genuinely stored replacement.
+	storedPayload := fallbackPayload("已收到你的答复，任务已重新排队，继续处理。", candidate.Key, false)
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ExecutionFallbackKeyPrefix + candidate.Key,
+		Bot: "bot", ChatID: "oc_chat", RootMessageID: "om_topic_root", Payload: storedPayload}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := db.NewerExecutionRoundEvidence(ctx, executionTestAnchor, "t1", 0, scope, "om_topic_root")
+	if err != nil || round.Key != candidate.Key {
+		t.Fatalf("stored replacement did not fence: %+v %v", round, err)
 	}
 }

@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +34,7 @@ const (
 // needs request-ID deduplication and unknown-outcome reporting.
 func isMutation(op string) bool {
 	switch op {
-	case "spawn", "send", "abort", "close":
+	case "spawn", "send", "abort", "close", recordOp, talkOp:
 		return true
 	}
 	return false
@@ -174,7 +173,7 @@ func postOnce(ctx context.Context, req Request) (Response, error, bool) {
 		}
 		return Response{}, err, sent
 	}
-	if req.Op == ciDiagnoseOp || req.Op == replyRecapOp {
+	if req.Op == ciDiagnoseOp || req.Op == replyRecapOp || req.Op == recordOp || req.Op == talkOp || req.Op == teamOp {
 		return postToAttempt(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
 	}
 	resp, err := postTo(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
@@ -215,7 +214,7 @@ func postSocketOnce(ctx context.Context, path, token string, req Request) (resp 
 		stop()
 		_ = conn.Close()
 	}()
-	data, err := json.Marshal(requestEnvelope{Context: token, Request: req})
+	data, err := json.Marshal(requestEnvelope{Context: recordContext(token, req), Request: req})
 	if err != nil {
 		return Response{}, err, false
 	}
@@ -301,7 +300,7 @@ var (
 // serveSocket accepts bounded one-request connections until ctx ends.
 // Cancellation closes the listener and waits for every connection
 // goroutine, so blocked reads never outlive the endpoint.
-func serveSocket(ctx context.Context, listener *net.UnixListener, token string, dispatch func(context.Context, string, Request) Response) error {
+func serveSocket(ctx context.Context, listener *net.UnixListener, auth taskAuthorization, dispatch func(context.Context, string, Request) Response) error {
 	var wg sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer func() {
@@ -324,12 +323,12 @@ func serveSocket(ctx context.Context, listener *net.UnixListener, token string, 
 		go func() {
 			defer wg.Done()
 			defer cancel()
-			handleSocketConn(connCtx, conn, token, dispatch)
+			handleSocketConn(connCtx, conn, auth, dispatch)
 		}()
 	}
 }
 
-func handleSocketConn(ctx context.Context, conn *net.UnixConn, token string, dispatch func(context.Context, string, Request) Response) {
+func handleSocketConn(ctx context.Context, conn *net.UnixConn, auth taskAuthorization, dispatch func(context.Context, string, Request) Response) {
 	// Cancellation (including server shutdown) closes a blocked read.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
@@ -352,7 +351,8 @@ func handleSocketConn(ctx context.Context, conn *net.UnixConn, token string, dis
 		return
 	}
 	// Authentication precedes any journal inspection or dispatch.
-	if subtle.ConstantTimeCompare([]byte(env.Context), []byte(token)) != 1 {
+	ctx, authorized := auth.authenticate(ctx, env, env.Request.RequestID)
+	if !authorized {
 		respondSocket(conn, Response{Error: errUnauthorized.Error()})
 		return
 	}

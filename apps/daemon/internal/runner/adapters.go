@@ -404,7 +404,7 @@ func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
 		}
 		return s.executionError(detail)
 	case ev.Method == "session/update" && ev.Params.Update.SessionUpdate == "agent_message_chunk":
-		if s.acpText.Len()+len(ev.Params.Update.Content.Text) > maxLineBytes {
+		if s.acpText.Len()+len(ev.Params.Update.Content.Text) > maxACPTextBytes {
 			return fmt.Errorf("agent result exceeds size limit")
 		}
 		s.acpText.WriteString(ev.Params.Update.Content.Text)

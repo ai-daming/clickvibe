@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest'
 import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
 import { useSessionStore } from '@/session/store'
 import { type CapacityState, capacityEditorOptions } from './capacity-state'
+import { loadRepoDraft } from './repo-draft'
+import { repoEditorOptions } from './repo-editor-state'
 import { SettingsPage } from './settings-page'
 
 const node: NodeInfo = {
@@ -30,10 +32,19 @@ const WRITE_NOTICE = {
 // the session-scoped entries seeded under that id.
 const staticSessionId = useSessionStore.getInitialState().sessionId
 
-function renderWith(state: CapacityState | undefined, info: NodeInfo = node): string {
+function renderWith(
+  state: CapacityState | undefined,
+  info: NodeInfo = node,
+  repoConfig?: Parameters<typeof loadRepoDraft>[0],
+): string {
   const cache = new QueryClient()
   cache.setQueryData(NODE_INFO_KEY, info)
   if (state) cache.setQueryData<CapacityState>(capacityEditorOptions(staticSessionId).queryKey, state)
+  if (repoConfig) {
+    cache.setQueryData(repoEditorOptions(staticSessionId, info.repos[0]!).queryKey, {
+      draft: loadRepoDraft(repoConfig),
+    })
+  }
   return renderToStaticMarkup(
     <QueryClientProvider client={cache}>
       <MemoryRouter initialEntries={['/settings']}>
@@ -138,5 +149,31 @@ describe('SettingsPage capacity form state', () => {
     })
     expect(draining).toContain('data-testid="capacity-drain-hint"')
     expect(draining).toContain('Effective capacity is 0 while draining.')
+  })
+})
+
+describe('Settings branch configuration', () => {
+  it('renders the default and rules as literal read-only text outside the override editor', () => {
+    const html = renderWith(undefined, node, {
+      etag: '"loaded"',
+      config: { base_branch: 'integration', protected_branches: ['release/**', 'release/<stable>'], enabled: true },
+    })
+    const branchConfig = /<dl[^>]*aria-label="Effective branch configuration"[^>]*>(.*?)<\/dl>/s.exec(html)?.[1]
+    expect(branchConfig).toContain('Default branch')
+    expect(branchConfig).toContain('integration')
+    expect(branchConfig).toContain('Protected branch rules')
+    expect(branchConfig).toContain('release/**')
+    expect(branchConfig).toContain('release/&lt;stable&gt;')
+    expect(branchConfig).not.toMatch(/<input|<textarea/)
+    const editor = /<textarea[^>]*>(.*?)<\/textarea>/s.exec(html)?.[1]
+    expect(editor).toContain('&quot;enabled&quot;: true')
+    expect(editor).not.toMatch(/protected_branches|base_branch|integration/)
+  })
+
+  it('keeps the editor available for a legacy config without branch metadata', () => {
+    const html = renderWith(undefined, node, { etag: '"legacy"', config: { required_label: 'qa' } })
+    expect(html).toContain('No rules reported')
+    expect(tag(html, 'repo-config-editor')).not.toContain('readonly=""')
+    expect(html).toContain('&quot;required_label&quot;: &quot;qa&quot;')
   })
 })

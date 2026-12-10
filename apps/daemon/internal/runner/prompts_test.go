@@ -68,8 +68,9 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 		// CI evidence policy: reuse covered checks, verify remaining gaps in scope,
 		// and keep required CI gates authoritative over local runs.
 		"instead of rerunning it",
-		"run targeted checks only for",
-		"never satisfy required CI gates",
+		"Run targeted checks when scope or assertions are questionable",
+		"Reuse VALID_LOCAL only for an equivalent command",
+		"Required CI and Manual evidence gates still apply.",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("reviewer prompt is missing CI evidence guidance %q", want)
@@ -149,7 +150,7 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"git diff --check",
 		"scope summary",
 		"quick compile or smoke check",
-		"independent Reviewer owns comprehensive code review, full regressions, and the UI acceptance gate",
+		"independent Reviewer owns comprehensive code review and change-appropriate independent verification",
 		"out_of_scope_files",
 		"Cherry-pick the appropriate verified commits into the Lead worktree before closing the worker",
 		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
@@ -173,7 +174,8 @@ func TestLeadPromptDelegatesChangesAndChecksWorkerEvidence(t *testing.T) {
 		"Review the complete candidate", // obsolete Lead-side full-candidate review
 		"Review the worker changes",     // obsolete direct order; Lead checks worker evidence instead
 		"rerun the relevant checks",     // replaced by targeted integration checks after baseline sync
-		`run "$CLICKVIBE_BROWSER_QA"`,   // obsolete direct Browser QA order; the worker records the evidence
+		"CLICKVIBE_BROWSER_QA",
+		"Playwright",
 	} {
 		if strings.Contains(prompt, stale) {
 			t.Fatalf("lead prompt kept obsolete guidance %q", stale)
@@ -193,8 +195,9 @@ func TestLeadPromptBaselineSyncAnchors(t *testing.T) {
 		"base_branch_stale mailbox event, confirm no worker is running",
 		"fetch origin/release/326",
 		"merge it into the task branch in the Lead worktree",
-		"targeted conflict or interface fixes",
-		"Resolve conflicts, run targeted integration checks on the merged result against the refreshed base, and report done again",
+		"Delegate any conflict fixes to a Worker",
+		"run targeted integration checks on the merged result against the refreshed base",
+		"report done again",
 		"Sync rounds do not consume review rounds",
 		fmt.Sprintf("after %d consecutive drifts", maxBaseDriftRounds),
 		"Never rewrite published history",
@@ -224,5 +227,169 @@ func TestLeadPromptDesignResetDelegatesRepro(t *testing.T) {
 	}
 	if strings.Contains(prompt, "Verify the original repro") {
 		t.Fatal("design reset prompt still tells Lead to verify the original repro directly")
+	}
+}
+
+// Issue #413: Lead delegates all edits and uses talk for free-form peer
+// conversation distinct from formal send dispatch.
+func TestLeadPromptDocumentsTalkAndDelegatedEdits(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 413, Title: "Fixture", Body: "Fix it.", State: "open"}
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"Delegate all code and test edits, including small interface fixes and baseline or cherry-pick conflict fixes, to Workers",
+		"integrate verified Worker commits and check the integrated result",
+		"send is Lead-only",
+		"cv-worker talk WORKER_ID --message TEXT (or --message-file PATH)",
+		"free-form conversation with a worker on any topic",
+		"Talk proactively or reply when useful",
+		"Proactively notify a Worker when its scope, interfaces, or dependencies change materially",
+		"does not limit ordinary communication",
+		"talk does not replace formal dispatch",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing talk guidance %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Make only targeted conflict or interface fixes") {
+		t.Fatal("lead prompt kept the Lead-side code edit exception")
+	}
+}
+
+// Issue #413: Workers see the controller roster, can query it on demand, and
+// can talk to the Lead or a same-task peer mid-turn without suspending work.
+func TestWorkerAssignmentPromptDocumentsTeamAndTalk(t *testing.T) {
+	spec := WorkerSpec{Label: "talk", Prompt: "Implement the assignment."}
+	prompt := workerAssignmentPrompt(spec, config.Role{Backend: config.BackendPi, Model: "test"})
+	for _, want := range []string{
+		"The controller sends your initial team roster with this assignment",
+		"cv-worker team on demand",
+		"cv-worker talk lead --message TEXT (or --message-file PATH)",
+		"or cv-worker talk WORKER_ID for a same-task peer",
+		"free-form message on any topic (greetings, questions, notes)",
+		"Replies are optional",
+		"Keep working while awaiting a reply",
+		"do not suspend your turn",
+		"talk is ordinary conversation, not formal dispatch",
+		"formal send is Lead-only",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("worker prompt is missing team or talk guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: an ordinary material decision speaks plain Chinese to the
+// decision-maker, leads with progress/blocker/why-human, explains technical
+// identifiers only when they change the decision, and states each option's
+// outcome and trade-off with one explicit recommendation. Recoverable work
+// stays with the Lead instead of being escalated.
+func TestLeadPromptNeedsInputPlainChineseDecisionContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// The existing wire shape stays documented unchanged.
+		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
+		// Plain-language, decision-oriented question contract.
+		"Write the question and every option in concise plain Chinese",
+		"start with the progress, the concrete blocker, and why you cannot decide or fix it alone",
+		"Avoid low-level jargon",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Options carry outcomes, trade-offs, and one explicit recommendation.
+		"state each option's outcome and concrete trade-off",
+		"recommend one with a one-sentence reason so the human can confirm by reply",
+		// Recoverable work stays with the Lead instead of the human.
+		"Steer or redispatch recoverable work yourself; escalate only when a human must decide or act",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing plain-Chinese needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: needs_input triggered by a human-owned blocker (cherry-pick or
+// baseline merge conflict, failed worker) still names the phase, keeps one
+// bounded redacted cause without credentials or private log content, gives an
+// actionable human request, and offers only options valid for the current
+// state and pending effect.
+func TestLeadPromptNeedsInputHumanOwnedFailureContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
+		"Name the phase",
+		"a bounded specific single-line redacted cause",
+		"specific single-line redacted cause",
+		"an actionable human request",
+		"omit credentials and private log content",
+		"offer only options valid for the current state and pending effect",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing human-owned failure needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: a confirmed external CI blocker escalates immediately with the
+// existing options:[] JSON compatibility and no invented options; the question
+// is concise plain Chinese naming the failed check and the human recovery
+// step, with one bounded redacted cause and the remote-write safeguard kept.
+func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
+	// The brief is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(ciRepairBrief), " ")
+	for _, want := range []string{
+		// Immediate escalation keeps the existing JSON compatibility: confirmed
+		// external blockers go out with empty options.
+		"immediately return",
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+		// The escalation names the CI repair phase and speaks without
+		// low-level jargon so a non-expert can act on it.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
+		// The question is plain Chinese naming the check, the human recovery
+		// step, and why only a person can perform it.
+		"concise plain Chinese",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"name the failed check and the actionable recovery step in the question",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Redaction and remote-write safeguards stay intact.
+		"single-line redacted cause",
+		"omit credential values and private log content",
+		"The daemon owns all remote writes",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("ci repair brief is missing external blocker needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: for the usual repo config (no Git merge queue) the rendered
+// Lead prompt itself carries the ciRepairBrief escalation wording, so the
+// production inclusion path is covered, not just the standalone constant.
+func TestLeadPromptIncludesCiRepairExternalBlockerWording(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// Phase naming and plain-Chinese structure survive rendering.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"name the failed check and the actionable recovery step in the question",
+		// The escalation JSON keeps empty options for confirmed blockers.
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("rendered lead prompt is missing ci repair needs_input guidance %q", want)
+		}
 	}
 }

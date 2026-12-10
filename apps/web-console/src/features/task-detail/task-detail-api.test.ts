@@ -14,7 +14,7 @@ import {
   taskActorsKey,
   taskDetailKey,
 } from './task-detail-api'
-import type { TaskDetailData } from './task-detail-model'
+import { planTaskActions, type TaskDetailData, toControlSnapshot } from './task-detail-model'
 
 const TOKEN = 'secret-token-value'
 
@@ -108,6 +108,161 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('fetchTaskDetail', () => {
+  it.each([
+    {
+      branch: 'work/270',
+      base_branch: 'release/requested',
+      effective_base_branch: 'release/v2',
+      marker: 'release/[REDACTED]',
+    },
+    { branch: null, base_branch: { name: 'release/requested' }, effective_base_branch: 'release/v2', marker: false },
+    { branch: undefined, base_branch: undefined, effective_base_branch: undefined, marker: undefined },
+  ])('retains approval actions and preserves valid branch evidence for %j', async ({ marker, ...branches }) => {
+    const paths = { paths: ['deploy/config.yaml'], total: 1 }
+    const { fetchImpl, calls } = fetchOnce(
+      jsonResponse(200, {
+        ...DETAIL,
+        ...branches,
+        state: 'ready_to_merge',
+        reviewed_sha: 'reviewed-commit',
+        attention: {
+          ...DETAIL.attention,
+          kind: 'ready_to_merge',
+          prompt_text: 'Persisted approval reason',
+          external_refs: { protected_branch: marker },
+          protected_paths: paths,
+        },
+      }),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+
+    expect(detail.branch).toBe(branches.branch ?? undefined)
+    expect(detail.base_branch).toBe(typeof branches.base_branch === 'string' ? branches.base_branch : undefined)
+    expect(detail.effective_base_branch).toBe(branches.effective_base_branch)
+    expect(detail.attention?.external_refs).toEqual(marker ? { protected_branch: marker } : {})
+    expect(detail.attention?.prompt_text).toBe('Persisted approval reason')
+    expect(detail.attention?.protected_paths).toEqual(paths)
+    expect(planTaskActions(toControlSnapshot(detail)).map(({ id, enabled }) => [id, enabled])).toEqual([
+      ['reply', true],
+      ['approve_merge', true],
+      ['cancel', true],
+    ])
+    expect(calls).toHaveLength(1)
+  })
+
+  it('blanks self-targeting declarations while preserving approval eligibility (F6)', async () => {
+    const approvalBody = (branches: Record<string, unknown>) => ({
+      ...DETAIL,
+      ...branches,
+      state: 'ready_to_merge',
+      reviewed_sha: 'reviewed-commit',
+      default_base_branch: 'release/v2',
+      attention: {
+        ...DETAIL.attention,
+        kind: 'ready_to_merge',
+        prompt_text: 'Persisted approval reason',
+        external_refs: { protected_branch: 'release/v2' },
+      },
+    })
+    for (const branches of [
+      { branch: 'clickvibe/issue-270', base_branch: 'clickvibe/issue-270' },
+      { branch: 'work/270', base_branch: 'work/270' },
+    ]) {
+      const { fetchImpl } = fetchOnce(jsonResponse(200, approvalBody(branches)))
+      const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+      // The false declaration renders as none; the plain default survives.
+      expect(detail.base_branch).toBe('')
+      expect(detail.branch).toBe(branches.branch)
+      expect(detail.default_base_branch).toBe('release/v2')
+      // Merge eligibility never depends on the blanked declaration.
+      expect(planTaskActions(toControlSnapshot(detail)).map(({ id, enabled }) => [id, enabled])).toEqual([
+        ['reply', true],
+        ['approve_merge', true],
+        ['cancel', true],
+      ])
+    }
+    // A different task's branch stays a valid explicit declaration.
+    const { fetchImpl } = fetchOnce(
+      jsonResponse(200, approvalBody({ branch: 'work/270', base_branch: 'clickvibe/issue-271' })),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+    expect(detail.base_branch).toBe('clickvibe/issue-271')
+  })
+
+  it('carries the snapshot default and keeps glob evidence out of the parsed refs', async () => {
+    const { fetchImpl } = fetchOnce(
+      jsonResponse(200, {
+        ...DETAIL,
+        state: 'ready_to_merge',
+        reviewed_sha: 'reviewed-commit',
+        default_base_branch: 'release/v2',
+        attention: {
+          ...DETAIL.attention,
+          kind: 'ready_to_merge',
+          prompt_text: 'Persisted approval reason',
+          external_refs: { protected_branch: 'release/*', pause_cause_v2: 'kept' },
+        },
+      }),
+    )
+    const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+    expect(detail.default_base_branch).toBe('release/v2')
+    expect(detail.attention?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+  })
+
+  it('binds review takeover to the authoritative bound target even when the default matches', async () => {
+    // The display fallback must not feed the takeover guard: an unmatched
+    // effective binding stays forbidden while the projected default equals
+    // the reviewed base branch; a matched binding stays offered.
+    const takeover = {
+      id: 7,
+      task_id: DETAIL.id,
+      kind: 'review_takeover',
+      revision: DETAIL.revision,
+      prompt_text: 'Independent review requested.',
+      status: 'open',
+      external_refs: {},
+      created_at: '2026-02-10T09:00:00Z',
+      review_takeover: {
+        pr_number: 354,
+        candidate_sha: 'candidate',
+        base_sha: 'baseline',
+        base_branch: 'release/v2',
+        issue_digest: 'digest',
+        run_id: 9,
+        reason: 'Review interrupted',
+        requirements: null,
+      },
+    }
+    const base = {
+      ...DETAIL,
+      state: 'needs_input',
+      pr_number: 354,
+      reviewed_sha: undefined,
+      reviewed_base_sha: 'baseline',
+      pending_effect: '',
+      runs: [],
+    }
+    for (const [effective_base_branch, offered] of [
+      ['release/other', false],
+      ['release/v2', true],
+      [undefined, true],
+    ] as const) {
+      const { fetchImpl } = fetchOnce(
+        jsonResponse(200, {
+          ...base,
+          effective_base_branch,
+          default_base_branch: 'release/v2',
+          attention: takeover,
+        }),
+      )
+      const detail = await fetchTaskDetail(DETAIL.id, fetchImpl)
+      expect(detail.default_base_branch).toBe('release/v2')
+      expect(planTaskActions(toControlSnapshot(detail, true)).some((action) => action.id === 'review_takeover')).toBe(
+        offered,
+      )
+    }
+  })
+
   it('GETs the absolute task path over the same-origin cookie transport', async () => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
     const detail = await fetchTaskDetail('t-abc', fetchImpl)
@@ -121,7 +276,7 @@ describe('fetchTaskDetail', () => {
   })
 
   it('URL-encodes the task id', async () => {
-    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, DETAIL))
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { ...DETAIL, id: 't/1' }))
     await fetchTaskDetail('t/1', fetchImpl)
     expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1')
   })

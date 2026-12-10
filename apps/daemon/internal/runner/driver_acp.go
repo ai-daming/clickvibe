@@ -191,7 +191,7 @@ func (*acpProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame,
 	typ, action := "turn", ev.Update.SessionUpdate
 	switch ev.Update.SessionUpdate {
 	case "agent_message_chunk":
-		if ev.Update.Content.Type == "text" && turn.chunks.Len()+len(ev.Update.Content.Text) <= maxLineBytes {
+		if ev.Update.Content.Type == "text" && turn.chunks.Len()+len(ev.Update.Content.Text) <= maxACPTextBytes {
 			turn.chunks.WriteString(ev.Update.Content.Text)
 		}
 		typ = "message"

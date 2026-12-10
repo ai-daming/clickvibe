@@ -11,10 +11,10 @@ import (
 )
 
 func TestReloadSettingsParsesHotFields(t *testing.T) {
-	path := writeTempConfig(t, `{"node_id":[],"listen":false,"defaults":{"roles":12},"max_concurrent_tasks":6,
+	path := writeTempConfig(t, `{"node_id":[],"listen":false,"defaults":{"roles":12},"max_concurrent_tasks":6,"max_concurrent_pi_turns":2,
 		"repos":[{"repo":" Acme/First ","base_branch":{},"max_active_tasks":2},{"repo":"acme/second"}]}`)
 	got, err := ReloadSettings(path)
-	if err != nil || got.Capacity != 6 || len(got.RepoCaps) != 2 ||
+	if err != nil || got.Capacity != 6 || len(got.RepoCaps) != 2 || got.MaxConcurrentPiTurns != 2 ||
 		got.RepoCaps["acme/first"] != 2 || got.RepoCaps["acme/second"] != 0 {
 		t.Fatalf("ReloadSettings = %+v, err = %v", got, err)
 	}
@@ -22,7 +22,7 @@ func TestReloadSettingsParsesHotFields(t *testing.T) {
 		t.Fatal("omitted cap should resolve to an unlimited file baseline")
 	}
 	got, err = ReloadSettings(writeTempConfig(t, `{"max_concurrent_tasks":4}`))
-	if err != nil || got.Capacity != 4 || len(got.RepoCaps) != 0 {
+	if err != nil || got.Capacity != 4 || len(got.RepoCaps) != 0 || got.MaxConcurrentPiTurns != 4 {
 		t.Fatalf("node-only ReloadSettings = %+v, err = %v", got, err)
 	}
 }
@@ -69,6 +69,18 @@ func TestReloadSettingsRejectsNonObjectDocument(t *testing.T) {
 				t.Fatalf("ReloadSettings = %+v, err = %v, want empty settings and %q", got, err, want)
 			}
 		})
+	}
+}
+
+// TestReloadCapacityStaysNarrow pins the historical contract: the capacity
+// reader validates only the node capacity (plus protected globs) and ignores
+// hot fields it does not return, including max_concurrent_pi_turns, which
+// ReloadSettings owns.
+func TestReloadCapacityStaysNarrow(t *testing.T) {
+	path := writeTempConfig(t, `{"max_concurrent_tasks":6,"max_concurrent_pi_turns":"bogus","repos":[]}`)
+	capacity, err := ReloadCapacity(path)
+	if err != nil || capacity != 6 {
+		t.Fatalf("capacity = %d, err = %v, want narrow 6, nil", capacity, err)
 	}
 }
 

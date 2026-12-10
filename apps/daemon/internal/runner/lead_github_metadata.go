@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,14 +19,13 @@ type githubTextEdit struct {
 	Desired  string `json:"desired"`
 }
 
-// leadGitHubEdits is the narrow GitHub metadata plan a Lead outcome may
-// carry. It references the resolved human attention whose reply the Lead
-// interpreted; the daemon validates that reference before anything is
-// journaled. nil fields mean no edit for that target.
+// leadGitHubEdits cites either a previously accepted scope or the linked
+// human Attention for immediate delivery. Only the named fields can change.
 type leadGitHubEdits struct {
-	AttentionID int64           `json:"attention_id"`
-	IssueBody   *githubTextEdit `json:"issue_body,omitempty"`
-	PRTitle     *githubTextEdit `json:"pr_title,omitempty"`
+	AttentionID         int64           `json:"attention_id,omitempty"`
+	AuthorizationTurnID int64           `json:"authorization_turn_id,omitempty"`
+	IssueBody           *githubTextEdit `json:"issue_body,omitempty"`
+	PRTitle             *githubTextEdit `json:"pr_title,omitempty"`
 }
 
 // errInvalidLeadGitHubEdits marks a malformed or unauthorized Lead metadata
@@ -65,16 +65,13 @@ func validateLeadGitHubAuthorization(tx *store.Tx, attention store.Attention, ta
 	return rejected
 }
 
-// persistLeadGitHubEdits journals the accepted Lead GitHub metadata edits
-// inside the caller's transaction, atomically with the outcome acceptance.
-// A nil plan is a no-op. Every edit must cite the task's actual latest
-// resolved human attention and bind to the task's own remote
-// identities (the exact candidate is pinned later at execution); a PR title edit additionally
-// requires a recorded PR number. Re-accepting the same accepted plan is
-// idempotent; retargeting or conflicting duplicates fail with
-// store.ErrLeadEditConflict and journal nothing. This function performs no
-// remote I/O: execution happens in the ordinary delivery path.
+// persistLeadGitHubEdits is the v14 journal entry point for an already
+// resolved reply. Current decisions supply their accepting turn.
 func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits) error {
+	return checkLeadGitHubEdits(tx, task, edits, 0, true)
+}
+
+func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits, turnID int64, persist bool) error {
 	if edits == nil {
 		return nil
 	}
@@ -95,24 +92,36 @@ func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdit
 	if edits.IssueBody != nil && (task.IssueNumber <= 0 || strings.TrimSpace(task.Repo) == "") {
 		return fmt.Errorf("%w: an issue body edit requires the task's source issue identity", errInvalidLeadGitHubEdits)
 	}
-	attention, err := tx.LatestLeadGitHubAttention(task.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("%w: the cited human authorization does not exist", errInvalidLeadGitHubEdits)
+	if edits.AuthorizationTurnID != 0 {
+		if edits.AuthorizationTurnID >= turnID || edits.AttentionID != 0 || edits.AuthorizationTurnID < 1 {
+			return fmt.Errorf("%w: cite one earlier accepted authorization turn", errInvalidLeadGitHubEdits)
+		}
+		if edits.IssueBody != nil {
+			if err := carriedGitHubScope(tx, task, edits.AuthorizationTurnID, store.LeadEditIssueBody); err != nil {
+				return err
+			}
+		}
+		if edits.PRTitle != nil {
+			if err := carriedGitHubScope(tx, task, edits.AuthorizationTurnID, store.LeadEditPRTitle); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err := tx.LatestGitHubScopeDecision(task.ID); err == nil {
+			return fmt.Errorf("%w: cite the accepted GitHub scope or record new authorization", errInvalidLeadGitHubEdits)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err := checkImmediateGitHubReply(tx, task, edits.AttentionID, turnID); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
+	if !persist {
+		return nil
 	}
-	if err := validateLeadGitHubAuthorization(tx, attention, task, edits.AttentionID); err != nil {
-		return err
-	}
-	// The candidate is bound at execution time inside afterPush, never from
-	// a prior ReviewedSHA: only the exact proven candidate head authorizes a
-	// metadata write.
 	plan := store.LeadGitHubPlan{
-		TaskID:      task.ID,
-		AttentionID: attention.ID,
-		PRNumber:    task.PRNumber,
-		IssueNumber: task.IssueNumber,
+		TaskID: task.ID, Repo: task.Repo, AttentionID: edits.AttentionID,
+		AuthorizationTurnID: edits.AuthorizationTurnID, PRNumber: task.PRNumber, IssueNumber: task.IssueNumber,
 	}
 	if edits.IssueBody != nil {
 		plan.Edits = append(plan.Edits, store.LeadGitHubEdit{
@@ -125,4 +134,67 @@ func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdit
 		})
 	}
 	return tx.PutLeadGitHubEdits(plan)
+}
+
+func checkImmediateGitHubReply(tx *store.Tx, task store.Task, attentionID, turnID int64) error {
+	attention, err := tx.LatestLeadGitHubAttention(task.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: the cited human authorization does not exist", errInvalidLeadGitHubEdits)
+	}
+	if err != nil {
+		return err
+	}
+	if turnID != 0 {
+		reply, err := consumedMetadataReply(tx, task.ID, turnID)
+		if err != nil {
+			return err
+		}
+		if reply.Message == "" && attention.Status == "resolved" {
+			reply, err = tx.LegacyLeadReplyForTurn(task.ID, turnID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if attention.ID != attentionID || !matchesLeadReplyAttention(attention, task, reply) {
+			return fmt.Errorf("%w: the cited attention is not the task's latest resolved human reply or a live reply consumed by this turn", errInvalidLeadGitHubEdits)
+		}
+		if attention.Status == "open" {
+			return nil
+		}
+	}
+	return validateLeadGitHubAuthorization(tx, attention, task, attentionID)
+}
+
+// A linked reply supplies the same scoped evidence as the v14 resolved
+// reply. The blocker itself has no authority to grant writes.
+func matchesLeadReplyAttention(attention store.Attention, task store.Task, reply store.LeadReply) bool {
+	if reply.AttentionID == nil || attention.ID != *reply.AttentionID ||
+		strings.TrimSpace(reply.Message) == "" || reply.Message != task.ReplyText ||
+		(reply.Channel != hitl.ChannelControlAPI && reply.Channel != hitl.ChannelGitHubComment) {
+		return false
+	}
+	switch attention.Kind {
+	case hitl.KindNeedsInput, hitl.KindReadyToMerge:
+		return reply.Phase == attention.Kind
+	case store.AttentionReviewTakeover:
+		detail := attention.ReviewTakeover()
+		return reply.Phase == store.NeedsInput && detail != nil && detail.PRNumber > 0 && detail.PRNumber == task.PRNumber
+	default:
+		return false
+	}
+}
+
+func consumedMetadataReply(tx *store.Tx, taskID string, turnID int64) (store.LeadReply, error) {
+	inputs, err := tx.LeadTurnInputs(taskID, turnID)
+	if err != nil {
+		return store.LeadReply{}, err
+	}
+	for i := len(inputs) - 1; i >= 0; i-- {
+		if inputs[i].Kind == store.MailboxHumanReply {
+			var reply store.LeadReply
+			err := json.Unmarshal(inputs[i].Payload, &reply)
+			return reply, err
+		}
+	}
+	return store.LeadReply{}, nil
 }

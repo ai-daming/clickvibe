@@ -10,6 +10,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -90,46 +91,60 @@ func (e *Engine) finishReviewerTakeover(ctx context.Context, task *store.Task, r
 func (e *Engine) CheckReviewTakeover(ctx context.Context, task store.Task, b store.ReviewBinding) (store.ReviewObservation, error) {
 	repo, err := e.ResolveRepo(ctx, task.Repo)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: resolve repository: %w", err)
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: resolve repository: %w", err))
 	}
 	if task.EffectiveBaseBranch != "" {
 		repo.BaseBranch = task.EffectiveBaseBranch
 	}
-	if repo.BaseBranch != b.BaseBranch || b.PRNumber != task.PRNumber {
+	if repo.BaseBranch != b.BaseBranch || b.PRNumber != task.PRNumber || b.BaseSHA == "" {
 		return store.ReviewObservation{}, store.ErrConflict
+	}
+	_, err = merge.CheckBase(ctx, b.BaseSHA, func(ctx context.Context) (string, error) {
+		if worktrees, ok := e.Worktrees.(*Worktrees); ok {
+			return worktrees.fetchTarget(ctx, repo)
+		}
+		ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+		if err != nil {
+			return "", err
+		}
+		return e.Worktrees.FetchBase(ctx, repo, ws)
+	})
+	if err != nil {
+		var drift *merge.BaseBranchStaleError
+		if errors.As(err, &drift) && !errors.Is(err, merge.ErrFetchBase) {
+			return store.ReviewObservation{}, store.ErrConflict
+		}
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: read target base: %w", err))
 	}
 	pr, err := e.GitHub.GetPR(ctx, repo, b.PRNumber)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: read PR: %w", err)
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: read PR: %w", err))
 	}
-	if !matchesTaskPR(&task, repo, pr, b.CandidateSHA) || pr.State != "open" || pr.BaseSHA != b.BaseSHA {
-		return store.ReviewObservation{}, store.ErrConflict
-	}
-	var base string
-	if worktrees, ok := e.Worktrees.(*Worktrees); ok {
-		base, err = worktrees.fetchTarget(ctx, repo)
-	} else {
-		var ws Workspace
-		ws, err = e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
-		if err == nil {
-			base, err = e.Worktrees.FetchBase(ctx, repo, ws)
-		}
-	}
+	pr, err = e.convergeOpenPR(ctx, &task, repo, pr, b.CandidateSHA, false, e.GitHub.GetPR)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: read target base: %w", err)
+		var identity candidateIdentityError
+		if errors.As(err, &identity) {
+			return store.ReviewObservation{}, fmt.Errorf("%w: %w", store.ErrConflict, err)
+		}
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: converge PR snapshot: %w", err))
 	}
-	if base != b.BaseSHA {
+	if pr.BaseSHA != b.BaseSHA {
 		return store.ReviewObservation{}, store.ErrConflict
 	}
 	live, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
-		return store.ReviewObservation{}, fmt.Errorf("review takeover: read Issue contract: %w", err)
+		return store.ReviewObservation{}, boundedPhaseCause(fmt.Errorf("review takeover: read Issue contract: %w", err))
 	}
 	if validateReviewIssue(live, &task, repo) != nil || issueReviewDigest(live.Body) != b.IssueDigest {
 		return store.ReviewObservation{}, store.ErrConflict
 	}
+	// #380: HITL rejects a takeover pass while the required hosted checks on
+	// the live candidate are pending or failing; changes_requested stays
+	// accepted so code feedback remains early. Queue repos never carry this
+	// flag: their combined CheckCommand replaces the hosted-CI baseline gate.
 	return store.ReviewObservation{TaskID: task.ID, Binding: b, Head: pr.HeadSHA, Jobs: pr.SuccessfulJobs(),
-		Requirements: redactReviewRequirements(review.Requirements(live.Body))}, nil
+		Requirements:         redactReviewRequirements(review.Requirements(live.Body)),
+		HostedChecksNotGreen: repo.GitMergeQueue == nil && (!pr.ChecksGreen || pr.ChecksPending)}, nil
 }
 
 func (e *Engine) restoreReviewerTakeover(ctx context.Context, task *store.Task, detail store.ReviewTakeover) error {

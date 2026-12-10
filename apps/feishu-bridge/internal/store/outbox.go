@@ -29,19 +29,36 @@ type Outbox struct {
 	Root           bool      `json:"root"`
 	FirstAttemptAt time.Time `json:"first_attempt_at"`
 	Status         string    `json:"status"`
+	// CreatedAt is the row's enqueue instant. The topic-timeline probe uses
+	// the row's FirstAttemptAt (the dispatch instant) as the safe below-card
+	// baseline for anchors whose Feishu message predates the timeline table
+	// or completed after an admission (issue #417); CreatedAt rides along
+	// for diagnostics.
+	CreatedAt time.Time `json:"-"`
 }
+
+// ExecutionHeartbeatInterval applies to both enqueue and PATCH admission.
+const ExecutionHeartbeatInterval = 45 * time.Second
+
+// ErrExecutionHeartbeatDeferred leaves a current heartbeat unclaimed until
+// the previous attempt's cooldown expires.
+var ErrExecutionHeartbeatDeferred = errors.New("execution heartbeat cooldown")
 
 // OutboundPayload is the JSON body carried by an outbox row. The Feishu
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
+const RemoteIntakeReplyPrefix = "remote-intake:"
+
 type OutboundPayload struct {
-	Text              string            `json:"text,omitempty"`
-	MentionOpenIDs    []string          `json:"mention_open_ids,omitempty"`
-	Reaction          string            `json:"reaction,omitempty"`
-	ReplyTo           string            `json:"reply_to,omitempty"`
-	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
-	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
-	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
+	RemoteIntakeSentAt int64             `json:"remote_intake_sent_at,omitempty"`
+	LeadReply          *LeadReplyTarget  `json:"lead_reply,omitempty"`
+	Text               string            `json:"text,omitempty"`
+	MentionOpenIDs     []string          `json:"mention_open_ids,omitempty"`
+	Reaction           string            `json:"reaction,omitempty"`
+	ReplyTo            string            `json:"reply_to,omitempty"`
+	IntakeCard         *IntakeCard       `json:"intake_card,omitempty"`
+	AttentionCard      *AttentionCard    `json:"attention_card,omitempty"`
+	AttentionDelivery  AttentionDelivery `json:"attention_delivery,omitempty"`
 	// IntakeCreateSkipped records local suppression before any card POST attempt.
 	IntakeCreateSkipped bool `json:"intake_create_skipped,omitempty"`
 	// AttentionNotBeforeMS also identifies the attempt that follows a confirmed throttle.
@@ -55,6 +72,38 @@ type OutboundPayload struct {
 	// the same method. The JSON key stays fixed for journaled rows and
 	// archived repros.
 	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
+	// ExecutionTaskID carries the daemon task id a progress-card update row
+	// belongs to, so usage checkpoints can validate their binding without
+	// decoding the card body. Optional: legacy rows omit it.
+	ExecutionTaskID string `json:"execution_task_id,omitempty"`
+	// ArchivedExecutionCard is the card snapshot archived by the durable
+	// text-fallback conversion: the row becomes ordinary text while the
+	// hydrated history (the app-provided fallback snapshot, else the
+	// original execution card) survives for later inspection. It is inert —
+	// card dispatch keys off IntakeCard and the patch marker, and the
+	// conversion removes both.
+	ArchivedExecutionCard *IntakeCard `json:"archived_execution_card,omitempty"`
+}
+
+// CardPatchFallback is the optional durable fallback carried into a
+// progress-card patch conversion. Text is the exact rendered fallback text
+// (final text plus sanitized sections) the ordinary send delivers now and
+// on every retry; History is the hydrated card snapshot to archive — nil
+// keeps the payload's original IntakeCard for execution anchors.
+type CardPatchFallback struct {
+	Text    string
+	History *IntakeCard
+}
+
+// archivedExecutionCardMarker is the OutboundPayload JSON key of
+// ArchivedExecutionCard; keep it in sync with the struct tag.
+const archivedExecutionCardMarker = "archived_execution_card"
+
+// LeadReplyTarget pins the original task binding for send-time validation.
+type LeadReplyTarget struct {
+	IssueKey string `json:"issue_key"`
+	NodeID   string `json:"node_id"`
+	TaskID   string `json:"task_id"`
 }
 
 // ErrOutboxSuperseded reports that a newer snapshot of the same anchored
@@ -123,7 +172,14 @@ func CardPatchRootEligible(anchor Outbox, root string, execution bool, issueKey 
 // and their update rows key as <anchor>/update/<event id>.
 const (
 	executionCardAnchorPrefix = "execution-card:"
-	executionCardUpdateInfix  = "/update/"
+
+	// ExecutionCardUpdateInfix separates an execution card's own anchor row
+	// from its update rows (<anchor>/update/<event id>). Exported so the
+	// app-side dispatch can recognize the same key spans the store's bounded
+	// scoped reads use; the store remains authoritative for span rules.
+	ExecutionCardUpdateInfix = "/update/"
+
+	executionCardUpdateInfix = ExecutionCardUpdateInfix
 
 	// executionCardPatchMarker is the OutboundPayload JSON key of
 	// ExecutionCardPatchMessageID; keep it in sync with the struct tag.
@@ -156,6 +212,7 @@ type IntakeCard struct {
 	WaitingForInput    bool              `json:"waiting_for_input,omitempty"`
 	Finished           bool              `json:"finished,omitempty"`
 	CardOnly           bool              `json:"card_only,omitempty"`
+	Heartbeat          bool              `json:"execution_heartbeat,omitempty"`
 	// Merged compact-summary inputs (issue #240). Both stay optional so
 	// legacy persisted payloads decode unchanged. PRURL is the delivered
 	// PR's web URL, empty when the merge landed without one; MergedTitle is
@@ -173,6 +230,46 @@ type IntakeCard struct {
 	// Optional with omitempty so legacy persisted payloads (only Workers /
 	// ExecutionSteps) decode unchanged and keep rendering their history.
 	Groups []ExecutionGroup `json:"activity_groups,omitempty"`
+	// ActiveRuns is the bounded per-run observation ledger of issue #397:
+	// one ExecutionRun per lead, worker and reviewer run observed through
+	// lifecycle and progress frames. A liveness-only refresh advances its
+	// timing without rewriting the last action. Legacy snapshots omit it.
+	ActiveRuns []ExecutionRun `json:"active_runs,omitempty"`
+	// RetiredRunID bounds missing-start recovery after old run evidence is dropped.
+	RetiredRunID int64 `json:"retired_run_id,omitempty"`
+	// LastUsageEvent orders usage checkpoints independently of real activity.
+	LastUsageEvent int64 `json:"last_usage_event,omitempty"`
+	// RunUsage carries the durable per-run token accounting of issue #395:
+	// one record per exact daemon run id, independent of the display windows.
+	RunUsage map[int64]RunUsage `json:"run_usage,omitempty"`
+	// ReplyCard marks a card opened by an accepted human reply (issue #417):
+	// running and reviewing transitions update that card in place instead of
+	// opening yet another card, until the card closes or a queued pause patch
+	// clears the marker. Optional with omitempty so legacy persisted payloads
+	// decode unchanged and never count as reply cards.
+	ReplyCard bool `json:"execution_reply_card,omitempty"`
+}
+
+// ExecutionRunLimit bounds the active projection and its rendered summary.
+const ExecutionRunLimit = 32
+
+// ExecutionRun is one entry of an execution card's active-run ledger
+// (issue #397): the latest observation of one lead, worker or reviewer
+// run. StartedAt/LastObservedAt carry only real frame timestamps — never
+// fabricated receipt times — and ElapsedMS prefers the runtime computed
+// from that pair, falling back to the frame's own elapsed budget. Every
+// field is optional so legacy persisted payloads decode unchanged.
+type ExecutionRun struct {
+	Role           string    `json:"role,omitempty"` // lead | worker | reviewer
+	ActorID        string    `json:"actor_id,omitempty"`
+	Title          string    `json:"title,omitempty"`
+	Activity       string    `json:"activity,omitempty"`
+	RunID          int64     `json:"run_id,omitempty"`
+	Turn           int       `json:"turn,omitempty"`
+	StartedAt      time.Time `json:"started_at,omitzero"`
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	ElapsedMS      int64     `json:"elapsed_ms,omitempty"`
+	Finished       bool      `json:"finished,omitempty"`
 }
 
 type ExecutionStep struct {
@@ -262,6 +359,21 @@ type ExecutionWorker struct {
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
+// RunUsage records model and counter evidence for an exact run. Each counter
+// can become authoritative independently when a terminal snapshot carries it.
+type RunUsage struct {
+	Role        string `json:"role,omitempty"`
+	ActorID     string `json:"actor_id,omitempty"`
+	Model       string `json:"model,omitempty"`
+	ModelKey    string `json:"model_key,omitempty"`
+	ModelSource uint8  `json:"model_source,omitempty"`
+	TokensIn    *int64 `json:"tokens_in,omitempty"`
+	TokensOut   *int64 `json:"tokens_out,omitempty"`
+	TerminalIn  bool   `json:"terminal_in,omitempty"`
+	TerminalOut bool   `json:"terminal_out,omitempty"`
+	Finished    bool   `json:"finished,omitempty"`
+}
+
 const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +
 	"first_attempt_at,status,created_at"
 
@@ -290,6 +402,7 @@ func scanOutboxExtra(row rowScanner, extra ...any) (Outbox, error) {
 	}
 	o.Root = root != 0
 	o.FirstAttemptAt = fromMS(firstAttempt)
+	o.CreatedAt = fromMS(created)
 	return o, nil
 }
 
@@ -310,9 +423,166 @@ func (s *Store) LatestIntakeCardProgress(ctx context.Context, anchor string, bef
 // LatestExecutionCardProgress finds the current snapshot across the first
 // card and any cards opened when the task resumed.
 func (s *Store) LatestExecutionCardProgress(ctx context.Context, firstAnchor string) (Outbox, error) {
-	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
-		"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
+	return scanOutbox(s.db.QueryRowContext(ctx, latestExecutionCardQuery,
 		firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+}
+
+const latestExecutionCardQuery = "SELECT " + outboxColumns + " FROM outbox " +
+	"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1"
+
+// EnqueueExecutionHeartbeat only appends to the card projection used by the
+// coordinator. A concurrently queued lifecycle snapshot invalidates it.
+func (s *Store) EnqueueExecutionHeartbeat(ctx context.Context, firstAnchor string, baseID int, item Outbox) (int, error) {
+	var nextID int
+	err := s.Change(ctx, func(tx *Tx) error {
+		nextID = 0
+		latest, err := scanOutbox(tx.QueryRow(latestExecutionCardQuery, firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+		if errors.Is(err, ErrNotFound) || (err == nil && latest.ID != baseID) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var previous OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return err
+		}
+		next, err := decodeCardPatchUpdate(item, item.Key)
+		if err != nil {
+			return err
+		}
+		old, card := previous.IntakeCard, next.IntakeCard
+		if old == nil || old.Finished || old.WaitingForInput || card.Anchor != old.Anchor ||
+			(old.Phase != "" && old.Phase != card.Phase) ||
+			card.LastExecutionEvent < old.LastExecutionEvent || card.LastUsageEvent < old.LastUsageEvent ||
+			(card.LastExecutionEvent == old.LastExecutionEvent && card.LastUsageEvent == old.LastUsageEvent) ||
+			card.Finished || card.WaitingForInput || !card.CardOnly || !card.Heartbeat || next.Text != "" ||
+			next.ExecutionTaskID == "" || previous.ExecutionTaskID != "" && previous.ExecutionTaskID != next.ExecutionTaskID {
+			return nil
+		}
+		switch card.Phase {
+		case "running", "reviewing", "merging":
+		default:
+			return nil
+		}
+		anchor, err := readOutboxTx(tx, card.Anchor)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !CardPatchRootEligible(anchor, EffectiveCardPatchRoot(next, item.RootMessageID, ""), true, item.IssueKey) {
+			return nil
+		}
+		current, err := executionTaskStillBound(tx, item, next.ExecutionTaskID)
+		if err != nil || !current {
+			return err
+		}
+		added, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil || !added {
+			return err
+		}
+		row, err := readOutboxTx(tx, item.Key)
+		nextID = row.ID
+		return err
+	})
+	return nextID, err
+}
+
+func executionTaskStillBound(tx *Tx, item Outbox, taskID string) (bool, error) {
+	binding, err := readBindingTx(tx, item.IssueKey)
+	if errors.Is(err, ErrNotFound) {
+		return true, nil // legacy anchors can predate the task link
+	}
+	if err != nil {
+		return false, err
+	}
+	return (binding.TaskID == "" || binding.TaskID == taskID) &&
+		(binding.Bot == "" || item.Bot == "" || binding.Bot == item.Bot) &&
+		(binding.ChatID == "" || item.ChatID == "" || binding.ChatID == item.ChatID) &&
+		(binding.ThreadID == "" || item.ThreadID == "" || binding.ThreadID == item.ThreadID) &&
+		(binding.RootMessageID == "" || item.RootMessageID == "" || binding.RootMessageID == item.RootMessageID), nil
+}
+
+// EnqueueExecutionResume atomically opens the coalesced heartbeat burst's
+// fresh anchor (issue #417): the same stale-window and binding guards as
+// EnqueueExecutionHeartbeat apply — a concurrently queued lifecycle snapshot
+// invalidates the resume, a changed task binding refuses it — and the row is
+// only inserted when the window was still current. It returns the new row id
+// for the caller's baseID continuity, or 0 when the window went stale. The
+// item must already carry the full snapshot with Anchor == Key, Heartbeat
+// cleared and the phase still active: the app ignores anchor creates marked
+// as heartbeats.
+func (s *Store) EnqueueExecutionResume(ctx context.Context, firstAnchor string, baseID int, item Outbox) (int, error) {
+	var nextID int
+	err := s.Change(ctx, func(tx *Tx) error {
+		nextID = 0
+		latest, err := scanOutbox(tx.QueryRow(latestExecutionCardQuery, firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+		if errors.Is(err, ErrNotFound) || (err == nil && latest.ID != baseID) {
+			return nil // stale window: a newer snapshot already exists
+		}
+		if err != nil {
+			return err
+		}
+		// The item is an anchor creation (Key == Anchor), not an update row,
+		// so the shape is validated directly instead of through the PATCH
+		// row decoder.
+		var next OutboundPayload
+		if err := json.Unmarshal(item.Payload, &next); err != nil {
+			return err
+		}
+		var previous OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return err
+		}
+		card := next.IntakeCard
+		old := previous.IntakeCard
+		if old == nil || card == nil || card.Anchor != item.Key ||
+			old.Finished || old.WaitingForInput || card.Finished || card.WaitingForInput ||
+			!card.CardOnly || card.Heartbeat || card.LastExecutionEvent < old.LastExecutionEvent ||
+			card.LastUsageEvent < old.LastUsageEvent || next.ExecutionTaskID == "" ||
+			(previous.ExecutionTaskID != "" && previous.ExecutionTaskID != next.ExecutionTaskID) {
+			return nil
+		}
+		switch card.Phase {
+		case "running", "reviewing", "merging":
+		default:
+			return nil
+		}
+		current, err := executionTaskStillBound(tx, item, next.ExecutionTaskID)
+		if err != nil {
+			return err
+		}
+		if !current {
+			return nil // the task moved bindings; the window retries instead
+		}
+		added, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil {
+			return err
+		}
+		if !added {
+			return nil // the resume anchor already exists; drop the window
+		}
+		row, err := readOutboxTx(tx, item.Key)
+		if err != nil {
+			return err
+		}
+		nextID = row.ID
+		return nil
+	})
+	return nextID, err
+}
+
+// LatestExecutionUsageCheckpoint finds the newest usage checkpoint row
+// (issue #395) in the caller's dedicated namespace: the latest inserted
+// key from baseKey+"/" through baseKey+"0" — the same bounded key ordering
+// the execution card progress uses. A namespace without checkpoints is
+// ErrNotFound.
+func (s *Store) LatestExecutionUsageCheckpoint(ctx context.Context, baseKey string) (Outbox, error) {
+	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
+		"WHERE key >= ? AND key < ? ORDER BY id DESC LIMIT 1",
+		baseKey+"/", baseKey+"0"))
 }
 
 // effectiveOutboxScopeTx resolves a row's effective recipient and binding
@@ -352,7 +622,13 @@ const pendingOutboxSelectable = "(o.root = 1 OR o.issue_key = ''" +
 // while pending, and satisfy the anchor row's root eligibility and the
 // current row's effective topic root.
 func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, anchor Outbox, currentRoot string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT o.key, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
+	return hasNewerExecutionCardUpdate(func(query string, args ...any) (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, query, args...)
+	}, item, anchor, currentRoot)
+}
+
+func hasNewerExecutionCardUpdate(query func(string, ...any) (*sql.Rows, error), item Outbox, anchor Outbox, currentRoot string) (bool, error) {
+	rows, err := query("SELECT o.key, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
 		" AND o.key >= ? AND o.key < ?"+
 		" AND (o.status != ? OR "+pendingOutboxSelectable+")",
 		item.ID, item.Bot, item.ChatID, anchor.Key+executionCardUpdateInfix, anchor.Key+"/update0", OutboxPending)
@@ -378,6 +654,83 @@ func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, an
 		return true, nil
 	}
 	return false, rows.Err()
+}
+
+// executionPatchCoveredTx reports whether an execution progress-card row's
+// anchored card no longer sits at the topic bottom: a newer visible
+// non-progress message was observed after the anchor's dispatch baseline.
+// It decides nothing else — the caller classifies the row (bottom
+// replacement for finals and accepted replies, wait for plain progress).
+// Ordinary Intake rows and already-claimed or parked rows are out of
+// scope.
+func executionPatchCoveredTx(tx *Tx, item Outbox, p OutboundPayload) (bool, error) {
+	card := p.IntakeCard
+	if card == nil || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
+		return false, nil
+	}
+	anchor, err := readOutboxTx(tx, card.Anchor)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	bot, chat, bindRoot, err := effectiveOutboxScopeTx(tx, item)
+	if err != nil {
+		return false, err
+	}
+	root := EffectiveCardPatchRoot(p, item.RootMessageID, bindRoot)
+	return topicVisibleBelow(tx.ctx, tx, bot, chat, root, item.ThreadID, anchor.MessageID, anchor)
+}
+
+// latestExecutionRowIDTx returns the outbox id of the newest row in the
+// execution-card namespace of firstAnchor (the anchor itself, its resume
+// cards and their updates), or 0 when the namespace is empty. The range is
+// the same bounded key span LatestExecutionCardProgress uses.
+func latestExecutionRowIDTx(tx *Tx, firstAnchor string) (int, error) {
+	var id int
+	err := tx.QueryRow("SELECT id FROM outbox"+
+		" WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
+		firstAnchor, firstAnchor+"/", firstAnchor+"0").Scan(&id)
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// replaceCoveredCardPatchTx converts a covered final or accepted-reply
+// patch row into an idempotent bottom-card create (issue #417 review): the
+// row's exact snapshot — final state, queued phase and reply step, reply
+// marker for same-card continuation — is re-anchored to
+// <firstAnchor>/resume/<row id>, a key derived from the covered row's own
+// identity so delivery retries insert-or-hit the same row and can never
+// duplicate. It reports whether the replacement was inserted; when the
+// resume row already exists the caller's supersession completes the covered
+// row unchanged and the earlier replacement still delivers the state.
+func replaceCoveredCardPatchTx(tx *Tx, item Outbox, p OutboundPayload, now time.Time) (bool, error) {
+	firstAnchor, _, _ := strings.Cut(p.IntakeCard.Anchor, "/resume/")
+	newKey := fmt.Sprintf("%s/resume/%d", firstAnchor, item.ID)
+	card := *p.IntakeCard
+	card.Anchor = newKey
+	card.Heartbeat = false
+	encoded, err := setPayloadField(item.Payload, intakeCardMarker, card)
+	if err != nil {
+		return false, fmt.Errorf("%w: covered card patch %s replacement refused: %v", ErrConflict, item.Key, err)
+	}
+	replacement := Outbox{
+		Key: newKey, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+		RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+	}
+	// Insert-or-hit: a retried delivery finds the earlier replacement and
+	// never creates a second bottom card.
+	added, err := enqueueOutboxTx(tx, replacement, now)
+	if err != nil {
+		return false, err
+	}
+	return added, nil
 }
 
 // supersedingCardEvidence is the supersession probe the PATCH checkpoint
@@ -501,6 +854,39 @@ func (s *Store) EnqueueOutbox(ctx context.Context, item Outbox) (bool, error) {
 	return enqueued, err
 }
 
+// EnqueueExecutionUsageCheckpoint durably records one usage checkpoint
+// (issue #395) in the caller's dedicated key namespace. The row inserts
+// through the shared stable-key dedupe and is marked sent in the same
+// transaction, so the checkpoint never becomes an eligible Feishu send and
+// never re-delivers: it is durable fold state for the execution card, not
+// an outbox notification. Re-enqueueing the same key returns false and
+// leaves the committed row untouched.
+func (s *Store) EnqueueExecutionUsageCheckpoint(ctx context.Context, item Outbox) (bool, error) {
+	inserted := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		ok, err := enqueueOutboxTx(tx, item, s.now())
+		if err != nil || !ok {
+			inserted = ok
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, item.Key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return fmt.Errorf("%w: usage checkpoint %s vanished concurrently", ErrConflict, item.Key)
+		}
+		inserted = true
+		return nil
+	})
+	return inserted, err
+}
+
 // EnqueueMessageReceipt acknowledges an admitted human message. The key is
 // independent of intake or task state, so both routing paths deduplicate.
 func (s *Store) EnqueueMessageReceipt(ctx context.Context, bot, chatID, messageID string) error {
@@ -537,8 +923,9 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 			" WHERE o.status = ?"+
 			" AND "+pendingOutboxSelectable+
 			" AND "+pendingOutboxAttentionReady+
+			" AND "+pendingExecutionHeartbeatReady+
 			" ORDER BY o.id LIMIT ?",
-		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), limit)
+		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), ms(now), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +953,10 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 	}
 	return out, rows.Err()
 }
+
+const pendingExecutionHeartbeatReady = `CASE WHEN o.key GLOB 'execution-card:*' AND json_valid(CAST(o.payload AS TEXT)) THEN
+	COALESCE(json_extract(CAST(o.payload AS TEXT), '$.execution_heartbeat_not_before_ms'), 0) <= ?
+	ELSE true END`
 
 // BeginOutbox durably marks the start of a Feishu send attempt for the
 // item's first attempt and reports eligibility. It returns false when the
@@ -632,20 +1023,37 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 // payload's top-level JSON object. Nested values stay json.RawMessage, so
 // unknown keys and number literals from older producers survive byte-exact.
 func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
-	return stampPayloadMarkerValue(payload, executionCardPatchMarker, marker)
+	return setPayloadField(payload, executionCardPatchMarker, marker)
 }
 
-func stampPayloadMarkerValue(payload []byte, key, marker string) ([]byte, error) {
+// setPayloadField keeps the other top-level JSON values byte-exact.
+func setPayloadField(payload []byte, key string, value any) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, err
 	}
-	quoted, err := json.Marshal(marker)
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	fields[key] = quoted
+	fields[key] = encoded
 	return json.Marshal(fields)
+}
+
+// heartbeatCooldown looks across the task's resumed anchors. Every claim
+// counts, including a definite refusal and an uncertain dispatch.
+func heartbeatCooldown(tx *Tx, p OutboundPayload) (int64, error) {
+	firstAnchor, _, _ := strings.Cut(p.IntakeCard.Anchor, "/resume/")
+	var last int64
+	err := tx.QueryRow(`SELECT COALESCE(MAX(CASE WHEN json_valid(CAST(payload AS TEXT)) THEN
+		CASE WHEN json_extract(CAST(payload AS TEXT), '$.execution_task_id') = ?
+		THEN json_extract(CAST(payload AS TEXT), '$.execution_heartbeat_dispatch_ms') END END), 0)
+		FROM outbox WHERE key >= ? AND key < ?`,
+		p.ExecutionTaskID, firstAnchor+"/", firstAnchor+"0").Scan(&last)
+	if last == 0 || err != nil {
+		return 0, err
+	}
+	return last + ExecutionHeartbeatInterval.Milliseconds(), nil
 }
 
 // removePayloadKeys removes the named top-level keys from the payload's
@@ -666,20 +1074,29 @@ func removePayloadKeys(payload []byte, keys ...string) ([]byte, error) {
 // other key byte-exact: nested values stay json.RawMessage, so unknown keys
 // and number literals from older producers survive.
 func replacePayloadText(payload []byte, text string) ([]byte, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return nil, err
-	}
-	quoted, err := json.Marshal(text)
-	if err != nil {
-		return nil, err
-	}
-	fields[textMarker] = quoted
-	return json.Marshal(fields)
+	return setPayloadField(payload, textMarker, text)
 }
 
 const intakeCardKeyPrefix = "notice:intake:"
 const intakeCardClosurePhase = "intake:close"
+
+// mergedExecutionCardPhase is the terminal daemon state whose execution
+// card renders the compact merged layout. It is the only CardOnly snapshot
+// the definite-rejection text fallback may convert (issue #395).
+const mergedExecutionCardPhase = "merged"
+
+// MergedExecutionCardFallback checks the stored payload shape for the
+// definite-rejection fallback. Hydrated history can enrich the rendering
+// after eligibility has been established.
+func (p OutboundPayload) MergedExecutionCardFallback() bool {
+	card := p.IntakeCard
+	if card == nil || p.Text == "" || p.ExecutionTaskID == "" || len(card.RunUsage) == 0 {
+		return false
+	}
+	return card.Finished && card.CardOnly && !card.WaitingForInput &&
+		card.Phase == mergedExecutionCardPhase &&
+		strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
+}
 
 // The dedicated recovery key permits one closure opportunity per anchor.
 const (
@@ -693,8 +1110,25 @@ func intakeProgress(p OutboundPayload) bool {
 		!card.Finished && !card.WaitingForInput
 }
 
-const intakeCardTopic = `f.key<>a.key AND f.bot=a.bot AND f.chat_id=a.chat_id AND
-	CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.reply_to')=a.root_message_id END`
+// Keep these guarded expressions identical in the queries and indexes. TEXT
+// matches the affinity of the anchor key and root message ID columns, so
+// SQLite can seek on the indexed expressions when comparing to those columns.
+const (
+	intakeCardAnchorExpr  = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.intake_card.anchor') END AS TEXT)`
+	intakeFinalAnchorExpr = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.intake_final_anchor') END AS TEXT)`
+	intakeReplyToExpr     = `CAST(CASE WHEN json_valid(payload) THEN json_extract(payload,'$.reply_to') END AS TEXT)`
+)
+
+const intakeEvidenceScope = ` AND bot=a.bot AND chat_id=a.chat_id AND ` + intakeReplyToExpr + `=a.root_message_id`
+
+// Probe both anchors independently. Legacy mixed payloads can carry
+// different values for the card anchor and the plain-text final marker.
+// NOT INDEXED keeps SQLite on the matching row IDs even when the evidence
+// predicates include status.
+const intakeEvidenceCandidates = `SELECT 1 FROM outbox f NOT INDEXED WHERE f.key<>a.key AND f.id IN (
+	SELECT id FROM outbox WHERE ` + intakeCardAnchorExpr + `=a.key` + intakeEvidenceScope + `
+	UNION ALL
+	SELECT id FROM outbox WHERE ` + intakeFinalAnchorExpr + `=a.key` + intakeEvidenceScope + `)`
 
 const intakeFinishedCard = `CASE WHEN json_valid(f.payload) THEN
 	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
@@ -778,6 +1212,11 @@ const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
 	json_extract(a.payload,'$.reply_to')=a.root_message_id
 	END`
 
+var closeIntakeCardsSQL = "SELECT " + outboxPrefix("a.", outboxColumns) +
+	" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND " + intakeProgressAnchor +
+	" AND NOT EXISTS (" + intakeEvidenceCandidates +
+	" AND ((" + intakeFinalDelivery + " AND NOT " + intakeReopenedAfterFinal + ") OR (" + intakeRecoveryCloseRow + "))) ORDER BY a.id"
+
 // CloseIntakeCards stages an outbox final for each abandoned progress anchor.
 // An empty intakeID is the startup sweep across all sessions, even terminal
 // sessions and collecting sessions without unhandled messages. An ambiguous
@@ -790,11 +1229,7 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 	}
 	keep := prefix + keepThrough
 	return s.Change(ctx, func(tx *Tx) error {
-		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
-			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
-			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+
-			" AND (("+intakeFinalDelivery+" AND NOT "+intakeReopenedAfterFinal+") OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
-			prefix, prefix[:len(prefix)-1]+";", keep)
+		rows, err := tx.Query(closeIntakeCardsSQL, prefix, prefix[:len(prefix)-1]+";", keep)
 		if err != nil {
 			return err
 		}
@@ -841,14 +1276,25 @@ func intakeAnchorFinalExists(tx *Tx, item Outbox, p OutboundPayload, condition s
 	return intakeAnchorEvidenceExists(tx, item, p, intakeFinalForAnchor+condition, args...)
 }
 
+func intakeAnchorEvidenceSQL(evidence string) string {
+	return "SELECT EXISTS (SELECT 1 FROM outbox a WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=?" +
+		" AND EXISTS (" + intakeEvidenceCandidates + " AND " + evidence + "))"
+}
+
 func intakeAnchorEvidenceExists(tx *Tx, item Outbox, p OutboundPayload, evidence string, args ...any) (bool, error) {
-	query := "SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON " + intakeCardTopic +
-		" WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " + evidence
 	scope := []any{p.IntakeCard.Anchor, item.Bot, item.ChatID, p.ReplyTo}
 	var exists bool
-	err := tx.QueryRow(query+")", append(scope, args...)...).Scan(&exists)
+	err := tx.QueryRow(intakeAnchorEvidenceSQL(evidence), append(scope, args...)...).Scan(&exists)
 	return exists, err
 }
+
+// The unary + keeps SQLite on the anchor key range for the older rows.
+const olderIntakeClosurePendingSQL = "SELECT EXISTS (SELECT 1 FROM outbox a" +
+	" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " +
+	intakeProgressAnchor + " AND +a.status=? AND trim(a.message_id)<>''" +
+	" AND EXISTS (" + intakeEvidenceCandidates + " AND " + intakeFinalForAnchor +
+	" AND f.status=? AND CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND" +
+	" coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END))"
 
 // A newer card can wait behind the older card's first closure dispatch.
 // The analysis and its substantive final remain independent of this gate.
@@ -856,11 +1302,7 @@ func olderIntakeClosurePending(tx *Tx, item Outbox) (bool, error) {
 	id, _, _ := strings.Cut(item.Key, ":card:")
 	prefix := id + ":card:"
 	var exists bool
-	err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON "+intakeCardTopic+" AND "+intakeFinalForAnchor+
-		" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND "+
-		intakeProgressAnchor+" AND a.status=? AND trim(a.message_id)<>'' AND f.status=? AND"+
-		" CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND"+
-		" coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END)",
+	err := tx.QueryRow(olderIntakeClosurePendingSQL,
 		prefix, id+":card;", item.ID, item.Bot, item.ChatID, item.RootMessageID, OutboxSent, OutboxPending).Scan(&exists)
 	return exists, err
 }
@@ -1005,17 +1447,20 @@ func decodeCardPatchUpdate(item Outbox, key string) (OutboundPayload, error) {
 // target re-verifies read-only false; a mismatched target or any missing,
 // undecodable, non-card or non-pending row errors out. Status and receipts
 // stay untouched; callers must not touch Feishu before this commit. An
-// optional non-empty fallback text replaces the payload text inside the
-// same conversion transaction, so the exact rendered fallback (final text
-// plus sanitized sections) is what a later ordinary send delivers.
-func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string, fallbackText ...string) (bool, error) {
+// optional fallback replaces the payload text with CardPatchFallback.Text
+// inside the same conversion transaction, so the exact rendered fallback
+// (final text plus sanitized sections) is what a later ordinary send
+// delivers; its History snapshot, or the original IntakeCard of an
+// execution anchor, is archived on the converted text row.
+func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string, fallback ...CardPatchFallback) (bool, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return false, errors.New("execution card patch requires the target feishu message id")
 	}
 	first := false
 	var superseded error
+	var deferred bool
 	err := s.Change(ctx, func(tx *Tx) error {
-		first, superseded = false, nil
+		first, superseded, deferred = false, nil, false
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
@@ -1038,10 +1483,76 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 				return err
 			}
 			card := p.IntakeCard
+			if !hit && card.Heartbeat {
+				current, err := executionTaskStillBound(tx, item, p.ExecutionTaskID)
+				if err != nil {
+					return err
+				}
+				hit, evidence = !current, "execution task binding changed"
+			}
+			if !hit && card.Heartbeat {
+				anchor, err := readOutboxTx(tx, card.Anchor)
+				if err != nil {
+					return err
+				}
+				bot, chat, root, err := effectiveOutboxScopeTx(tx, item)
+				if err != nil {
+					return err
+				}
+				item.Bot, item.ChatID = bot, chat
+				hit, err = hasNewerExecutionCardUpdate(tx.Query, item, anchor, EffectiveCardPatchRoot(p, item.RootMessageID, root))
+				if err != nil {
+					return err
+				}
+				evidence = "newer queued execution snapshot"
+			}
 			if !hit {
 				evidence, hit, err = intakePatchSuperseded(tx, item, p)
 				if err != nil {
 					return err
+				}
+			}
+			// Issue #417: the definitive below-card check runs inside this
+			// first-claim transaction, after the effective recipient scope
+			// is resolved — a visible topic message admitted while the auth
+			// or gate work ran still stops the PATCH here, before any
+			// dispatch. Already-claimed or parked rows never reach this
+			// branch. Disposition by row class: only the newest execution
+			// projection is replaced, and only when it is a final or an
+			// accepted reply — its bottom-card create keeps the status and
+			// the reply visible below the newer conversation even when no
+			// later event arrives, and never regresses a newer queued phase
+			// (an older queued ReplyCard row with a running/reviewing/final
+			// successor waits; the successor's snapshot already carries the
+			// reply step). A covered plain progress or heartbeat checkpoint
+			// waits for eligible progress, whose fresh card inherits the
+			// persisted snapshot; a replacement key that already exists
+			// means an earlier delivery pass created the bottom card, which
+			// still carries the state.
+			if !hit {
+				covered, err := executionPatchCoveredTx(tx, item, p)
+				if err != nil {
+					return err
+				}
+				if covered {
+					card := p.IntakeCard
+					replaceable := card.Finished || card.ReplyCard
+					firstAnchor, _, _ := strings.Cut(card.Anchor, "/resume/")
+					latestID, err := latestExecutionRowIDTx(tx, firstAnchor)
+					if err != nil {
+						return err
+					}
+					switch {
+					case replaceable && latestID == item.ID:
+						if _, err := replaceCoveredCardPatchTx(tx, item, p, s.now()); err != nil {
+							return err
+						}
+						evidence, hit = "newer visible topic message below the card; replaced with a bottom card create", true
+					case replaceable:
+						evidence, hit = "newer visible topic message below the card; a newer execution snapshot already carries the state", true
+					default:
+						evidence, hit = "newer visible topic message below the card; progress waits for eligible progress", true
+					}
 				}
 			}
 			if hit {
@@ -1051,7 +1562,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 					// re-enter this PATCH/claim path. A failed conversion
 					// aborts the transaction and surfaces as a storage
 					// failure — never the sentinel.
-					if err := convertCardPatchToTextTx(tx, item, fallbackText...); err != nil {
+					if err := convertCardPatchToTextTx(tx, item, p, fallback...); err != nil {
 						return err
 					}
 				}
@@ -1060,9 +1571,29 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 				// Commit the (possibly converted) state, then report.
 				return nil
 			}
+			payload := item.Payload
+			if card.Heartbeat {
+				due, err := heartbeatCooldown(tx, p)
+				if err != nil {
+					return err
+				}
+				now := s.now()
+				if due > ms(now) {
+					_, err = tx.Exec(`UPDATE outbox SET payload=json_set(CAST(payload AS TEXT),
+						'$.execution_heartbeat_not_before_ms', ?) WHERE key=? AND status=?`,
+						due, key, OutboxPending)
+					deferred = true
+					return err
+				}
+				// Round up so millisecond storage cannot shorten the interval.
+				payload, err = setPayloadField(payload, "execution_heartbeat_dispatch_ms", ms(now.Add(time.Millisecond-time.Nanosecond)))
+				if err != nil {
+					return err
+				}
+			}
 			// Journal the target on the durable snapshot that will be
 			// patched, without touching status or receipt fields.
-			encoded, err := stampPayloadMarker(item.Payload, messageID)
+			encoded, err := stampPayloadMarker(payload, messageID)
 			if err != nil {
 				return fmt.Errorf("%w: execution card patch %s refused: %v", ErrConflict, key, err)
 			}
@@ -1094,16 +1625,36 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		// text-bearing conversion — committed successfully.
 		return false, superseded
 	}
+	if deferred {
+		return false, ErrExecutionHeartbeatDeferred
+	}
 	return first, nil
 }
 
 // convertCardPatchToTextTx leaves the row key and text delivery data intact
 // so subsequent polls use the existing UUID reconciliation. An optional
-// non-empty text replaces the payload text byte-exactly first.
-func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
+// fallback replaces the payload text byte-exactly first and archives its
+// hydrated History snapshot — or, without one, the original IntakeCard of
+// an execution anchor — under archived_execution_card. The archive is
+// display-only history: the conversion still removes intake_card and the
+// journaled patch marker, so archival can never re-activate card dispatch.
+func convertCardPatchToTextTx(tx *Tx, item Outbox, p OutboundPayload, fallback ...CardPatchFallback) error {
 	payload := item.Payload
-	if len(text) > 0 && strings.TrimSpace(text[0]) != "" {
-		encoded, err := replacePayloadText(payload, text[0])
+	if len(fallback) > 0 && strings.TrimSpace(fallback[0].Text) != "" {
+		encoded, err := replacePayloadText(payload, fallback[0].Text)
+		if err != nil {
+			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
+		}
+		payload = encoded
+	}
+	var archive *IntakeCard
+	if len(fallback) > 0 && fallback[0].History != nil {
+		archive = fallback[0].History
+	} else if p.IntakeCard != nil && strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) {
+		archive = p.IntakeCard
+	}
+	if archive != nil {
+		encoded, err := setPayloadField(payload, archivedExecutionCardMarker, archive)
 		if err != nil {
 			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
 		}
@@ -1115,9 +1666,8 @@ func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
 	}
 	// The text fallback keeps the batch's local finalization evidence even
 	// after the card snapshot and its rejected or superseded claim are removed.
-	var p OutboundPayload
-	if json.Unmarshal(item.Payload, &p) == nil && p.IntakeCard != nil && recognizedIntakeAnchor(p.IntakeCard.Anchor) {
-		encoded, err = stampPayloadMarkerValue(encoded, "intake_final_anchor", p.IntakeCard.Anchor)
+	if p.IntakeCard != nil && recognizedIntakeAnchor(p.IntakeCard.Anchor) {
+		encoded, err = setPayloadField(encoded, "intake_final_anchor", p.IntakeCard.Anchor)
 		if err != nil {
 			return err
 		}
@@ -1373,22 +1923,16 @@ func (o Outbox) CanStagePreflightRecovery() bool {
 // verifies the row is a progress-card update (decodeCardPatchUpdate shapes)
 // that is still pending, whose durable ExecutionCardPatchMessageID equals
 // messageID exactly (the same target BeginExecutionCardPatch journaled),
-// and whose card is finished, not CardOnly and carries nonempty text — the
-// app's exact fallback precondition — then removes ONLY the intake_card and
-// execution_card_patch_message_id keys from the payload. An optional
-// non-empty fallback text replaces the payload text in that same
-// transaction: the app passes the exact rendered fallback (final text plus
-// sanitized sections) so the send now and on every retry delivers that
-// identical text. Text, routing, reaction and unknown fields otherwise
-// survive byte-exact and the row key (the Feishu client UUID) is untouched,
-// so the next poll delivers an ordinary retryable text send with the
-// existing outbox semantics: no second card PATCH can be attempted and the
-// durable final text cannot be lost. Status transitions and receipts are
-// never touched. A missing row is ErrNotFound; any other row — unfinished,
-// CardOnly, text-less, unclaimed, different-target, non-update,
-// anchor-keyed, already parked or sent — is ErrConflict and is left
-// untouched.
-func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallbackText ...string) error {
+// and whose payload is a finished text-bearing card or an eligible
+// merged CardOnly execution reply. For that merged reply the caller must
+// supply the rendered text and matching card history.
+//
+// Conversion removes the card and dispatch marker. Supplied text replaces
+// the original result, and the execution history is archived for display.
+// The row retains its routing, idempotency key, status, receipt and other
+// payload fields. Missing rows return ErrNotFound. Ineligible rows return
+// ErrConflict without changing the payload.
+func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallback ...CardPatchFallback) error {
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("card patch text fallback requires the claimed feishu message id")
 	}
@@ -1412,9 +1956,628 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 			return fmt.Errorf("%w: card patch text fallback %s claimed for %s, not %s",
 				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
 		case !card.Finished || card.CardOnly || p.Text == "":
-			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			if item.Root || !p.MergedExecutionCardFallback() {
+				return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+			}
+			if len(fallback) == 0 || strings.TrimSpace(fallback[0].Text) == "" ||
+				fallback[0].History == nil || fallback[0].History.Anchor != card.Anchor {
+				return fmt.Errorf("%w: card patch text fallback %s refused: merged card-only row requires rendered text and archived history", ErrConflict, key)
+			}
 		}
-		return convertCardPatchToTextTx(tx, item, fallbackText...)
+		return convertCardPatchToTextTx(tx, item, p, fallback...)
+	})
+}
+
+// ExecutionFallbackKeyPrefix namespaces the derived text rows of refused
+// execution-card creates OUTSIDE the execution-card projection namespace:
+// the key never enters the <firstAnchor>/ key span, so the fallback can
+// never become LatestExecutionCardProgress's newest projection or shift
+// latestExecutionRowIDTx's newest-row classification — a backlog of newer
+// running/reviewing/final rows keeps its lifecycle order at refusal time.
+const ExecutionFallbackKeyPrefix = "execution-fallback:"
+
+// PrepareExecutionCreateTextFallback converts one definitively-refused
+// execution-card anchor create into a durable, idempotent plain-text
+// fallback row (issue #417 review): Feishu processed and refused the card
+// create (a wrapped ErrIntakeCardRejected), so the carried status — an
+// accepted reply whose ordinary acknowledgement the Bridge suppressed
+// because this card owns it, or a lifecycle final — must survive as text.
+// In one transaction the refused row completes without a fabricated
+// receipt — keeping its key, payload and archived snapshot untouched for
+// later inspection; the row can never be re-dispatched because its status
+// is sent — and a derived text row under executionFallbackKeyPrefix+key —
+// a distinct deterministic delivery identity, so the refused create's
+// Feishu UUID is never reused for the send — carries the pre-rendered
+// fallback (status line plus the card's sanitized sections, archived under
+// archived_execution_card) on the row's actual bound topic. Insert-or-hit
+// keeps any replay from duplicating the fallback; a persistence failure
+// leaves the refused row pending, so the next poll re-observes the
+// deterministic refusal and retries the conversion (the ordinary retry
+// deadline parks it as the local recovery record if the store keeps
+// failing). The caller renders text from the newest lifecycle snapshot
+// queued for the same anchor/task (NewestExecutionAnchorUpdate) — or from
+// the refused row alone when none exists — and names that row's key in
+// latestUpdateKey: a newer update row that appeared meanwhile aborts the
+// conversion, keeping the refused row pending so the next poll renders the
+// newer state and a stale claim never persists over an existing backlog.
+// Only reply-card and finished anchor creates qualify: a refused plain
+// progress create keeps the established create-retry/park contract
+// (complete without a receipt on refusal, pending under uncertainty).
+// NewestExecutionAnchorUpdate returns the newest lifecycle snapshot queued
+// for one refused execution anchor after the given row id — the update row
+// whose card state (queued / active / final) the refusal fallback must
+// carry so the visible status never regresses behind an already-queued
+// backlog. The lookup walks the bounded <anchor>/update/ key span (the
+// same index range the coalescing probes use), decodes each candidate and
+// enforces the anchor and — when the refused row names a task — the task
+// scope, so another round's or another task's rows are never folded.
+func (s *Store) NewestExecutionAnchorUpdate(ctx context.Context, anchor, taskID string, afterID int) (Outbox, error) {
+	var found Outbox
+	err := s.Change(ctx, func(tx *Tx) error {
+		row, err := newestExecutionAnchorUpdateTx(tx, anchor, taskID, int64(afterID))
+		if err != nil {
+			return err
+		}
+		found = row
+		return nil
+	})
+	if err != nil {
+		return Outbox{}, err
+	}
+	return found, nil
+}
+
+// executionClosureEligible reports whether one decoded execution update row
+// carries a closure/wait state the refused chain must keep visible: a final
+// (cancelled, merged) or a wait-for-human state (needs_input,
+// ready_to_merge, reconcile). Plain active and queued progress rows keep
+// their silent-completion contract.
+func executionClosureEligible(card *IntakeCard) bool {
+	return card != nil && (card.Finished || card.WaitingForInput)
+}
+
+// executionRoundCreateSegment reports whether key is a resumed-round create
+// row of firstAnchor: exactly one further segment <n> after the
+// <firstAnchor>/resume/ prefix. Rows with a further segment (update rows,
+// heartbeats) are same-card progress, never a newer round, and must not
+// fence a still-current wait (issue #417 review F5).
+func executionRoundCreateSegment(firstAnchor, key string) bool {
+	rest, ok := strings.CutPrefix(key, firstAnchor+"/resume/")
+	if !ok || rest == "" || strings.Contains(rest, "/") {
+		return false
+	}
+	if _, err := strconv.Atoi(rest); err != nil {
+		return false
+	}
+	return true
+}
+
+// NewestExecutionRoundAfter returns the newest resumed-round create row of
+// firstAnchor enqueued after afterID (issue #417 review F5): the durable
+// cross-round fence for stranded refusal fallbacks. A newer round of the
+// same conversation — its accepted reply or resumed work supersedes the
+// older round's wait/closure — orders above the stranded row's derived
+// text, so the caller never stages or sends that text below it. The walk
+// is the bounded <firstAnchor>/resume/ key range (same index the projection
+// spans use, per-row JSON decoded in Go — no per-row SQL JSON extraction);
+// non-create rows in the span (updates, heartbeats) never qualify, so
+// checkpoint or heartbeat activity cannot coalesce a still-current wait.
+// Scope is blank-compatible on task, bot, chat and effective root — legacy
+// rows with missing fields fence and are fenced exactly as before, while a
+// foreign task or another topic's round is not ordering evidence for this
+// conversation. ErrNotFound when no qualifying round exists; iteration
+// errors outrank the negative answer.
+// newerRoundEvidenceQuery walks one conversation's resumed-round span with
+// the same binding-aware effective-recipient filter the delivery pending
+// query applies (PendingOutbox): raw rows with blank bot/chat inherit the
+// thread binding, so routing-equivalent rounds fence and explicitly
+// mismatched recipients do not. The last column is the binding-resolved
+// raw root for the effective-topic comparison.
+var newerRoundEvidenceQuery = "SELECT " + outboxPrefix("o.", outboxColumns) +
+	", CASE WHEN b.bot != '' THEN COALESCE(b.root_message_id,'') ELSE '' END" +
+	newerOutboxInRecipient +
+	" AND o.key >= ? AND o.key < ?" +
+	" ORDER BY o.id DESC"
+
+// executionRoundReplacementPayload reads one candidate round's matched
+// durable refusal fallback payload (execution-fallback:<row key>); a
+// missing row reports ErrNotFound like every other store read.
+func (s *Store) executionRoundReplacementPayload(ctx context.Context, key string) ([]byte, error) {
+	var payload []byte
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT payload FROM outbox WHERE key = ?", key,
+	).Scan(&payload); err != nil {
+		return nil, ifMissing(err)
+	}
+	return payload, nil
+}
+
+// executionRoundReplacementTookResponsibility reports whether one durable
+// refusal-fallback payload actually took responsibility for the candidate
+// round's newer state (issue #417 review F5): a pure text fallback with no
+// live card, a nonblank status text, and an archived snapshot anchored on
+// exactly this round. Delivery state never matters — pending or parked
+// replacements keep their genuine recovery responsibility; only durable
+// existence with the expected shape does.
+func executionRoundReplacementTookResponsibility(candidate Outbox, payload []byte) bool {
+	var p OutboundPayload
+	if json.Unmarshal(payload, &p) != nil || p.IntakeCard != nil ||
+		p.ArchivedExecutionCard == nil || p.ArchivedExecutionCard.Anchor != candidate.Key ||
+		strings.TrimSpace(p.Text) == "" {
+		return false
+	}
+	return true
+}
+
+// NewerExecutionRoundEvidence returns the newest same-scope resumed-round
+// create row of firstAnchor enqueued after afterID that carries qualifying
+// superseding evidence (issue #417 review F5): the durable cross-round
+// fence for stranded refusal fallbacks. A newer round of the same
+// conversation — its accepted reply or resumed work supersedes the older
+// round's wait/closure — orders above the stranded row's derived text, so
+// the caller never stages or sends that text below it. The walk is the
+// bounded <firstAnchor>/resume/ key range joined to the thread binding
+// (same index range and effective-recipient rules the pending delivery
+// query applies; per-row JSON decoded in Go — no per-row SQL JSON
+// extraction); non-create rows in the span (updates, heartbeats) never
+// qualify, so checkpoint or heartbeat activity cannot coalesce a
+// still-current wait. ANY qualifying round in the span counts — a newer
+// still-pending round never masks an older one's confirmed delivery. Task
+// scope is blank-compatible, and the topic comparison resolves blank raw
+// roots through the binding; legacy rows with missing fields fence and are
+// fenced exactly as before, while a foreign task or another topic's round
+// is not ordering evidence for this conversation. ErrNotFound when no
+// qualifying round exists; iteration errors outrank the negative answer.
+func (s *Store) NewerExecutionRoundEvidence(ctx context.Context, firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string) (Outbox, error) {
+	return newerExecutionRoundEvidence(ctx,
+		func(query string, args ...any) (*sql.Rows, error) {
+			return s.db.QueryContext(ctx, query, args...)
+		},
+		s.executionRoundReplacementPayload,
+		firstAnchor, taskID, afterID, scope, scopeRoot)
+}
+
+// newerExecutionRoundEvidence carries the seams of the evidence walk (the
+// same function-typed style as hasNewerExecutionCardUpdate): the bounded
+// key-range walk and the per-candidate replacement point read are plain
+// function values, so tests can exercise every proof branch — a real
+// missing replacement, a replacement that fails shape checks, and SQLite
+// or context read failures, which must propagate instead of collapsing
+// into "no evidence".
+func newerExecutionRoundEvidence(ctx context.Context,
+	query func(string, ...any) (*sql.Rows, error),
+	replacementPayload func(context.Context, string) ([]byte, error),
+	firstAnchor, taskID string, afterID int, scope Outbox, scopeRoot string,
+) (Outbox, error) {
+	rows, err := query(newerRoundEvidenceQuery,
+		afterID, scope.Bot, scope.ChatID, firstAnchor+"/resume/", firstAnchor+"/resume0")
+	if err != nil {
+		return Outbox{}, err
+	}
+	// The single-connection pool forbids nested queries while rows are
+	// open, so the scope-filtered candidates are collected first; the
+	// deferred close guarantees release on every exit and the explicit
+	// close below hands the connection back before the point reads.
+	defer rows.Close()
+	var candidates []Outbox
+	for rows.Next() {
+		var bindRoot string
+		candidate, err := scanOutboxExtra(rows, &bindRoot)
+		if err != nil {
+			return Outbox{}, err
+		}
+		if !executionRoundCreateSegment(firstAnchor, candidate.Key) {
+			continue
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(candidate.Payload, &p); err != nil || p.IntakeCard == nil ||
+			p.IntakeCard.Anchor != candidate.Key {
+			continue // not a round create row
+		}
+		// Task scope: a named task never fences against a newer round of
+		// another task; blank legacy task ids stay compatible.
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		// Topic scope: effective bot and chat are already filtered in SQL;
+		// the root resolves payload reply, raw root, then the binding — a
+		// round on another root never orders above this conversation's text.
+		candRoot := p.ReplyTo
+		if candRoot == "" {
+			candRoot = candidate.RootMessageID
+			if candRoot == "" {
+				candRoot = bindRoot
+			}
+		}
+		if scopeRoot != "" && candRoot != "" && scopeRoot != candRoot {
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		return Outbox{}, err
+	}
+	rows.Close()
+	// Newest first: the walk order already holds, and ANY qualifying round
+	// in the span counts — a newer still-pending round never masks an older
+	// one's confirmed delivery. Qualifying evidence is a confirmed Feishu
+	// card receipt, or a definitively refused create (sent without a
+	// receipt) whose matched durable replacement took responsibility for
+	// the newer state; anything not sent is unproven and proves nothing. A
+	// real missing replacement (ErrNotFound) proves the round shows
+	// nothing; every other read failure propagates — an undecided fence
+	// never collapses into "no evidence".
+	for _, candidate := range candidates {
+		switch {
+		case candidate.Status != OutboxSent:
+			continue
+		case candidate.MessageID != "":
+			return candidate, nil
+		}
+		payload, err := replacementPayload(ctx, ExecutionFallbackKeyPrefix+candidate.Key)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return Outbox{}, err
+		}
+		if executionRoundReplacementTookResponsibility(candidate, payload) {
+			return candidate, nil
+		}
+	}
+	return Outbox{}, ErrNotFound
+}
+
+// NewerExecutionClosureExists reports whether a newer eligible closure/wait
+// row of the same refused anchor and task exists after item's id (issue
+// #417 review F3). A stranded older closure defers to it instead of staging
+// its own bottom text, so an outdated status never lands below the later
+// one. The walk is the same bounded update-span range the newest-row
+// selection uses (key-range hit, per-row JSON decoded in Go — no per-row
+// SQL JSON extraction), and iteration errors outrank the negative answer.
+func (s *Store) NewerExecutionClosureExists(ctx context.Context, item Outbox, anchor, taskID string) (bool, error) {
+	rows, err := s.db.Query(
+		"SELECT "+outboxColumns+" FROM outbox"+
+			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id ASC",
+		anchor+executionCardUpdateInfix, anchor+"/update0", item.ID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		candidate, err := scanOutbox(rows)
+		if err != nil {
+			return false, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || p.IntakeCard.Anchor != anchor {
+			continue
+		}
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		if executionClosureEligible(p.IntakeCard) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// RefreshExecutionFallbackText re-renders one staged refusal fallback's
+// text at its FIRST dispatch boundary (issue #417 review): the initial
+// send picks up the newest eligible lifecycle state queued for the same
+// anchor/task since the conversion, so a lifecycle update that arrived
+// only after staging still reaches the topic instead of leaving a stale
+// "requeued" claim. The re-render is durable BEFORE the send and strictly
+// bounded to rows that were never attempted (pending with a zero
+// first_attempt_at): once a dispatch has begun the text is immutable — the
+// payload and its Feishu UUID never change, retries keep the exact same
+// send, and uncertain outcomes are never replayed into a rewrite. The
+// newest-row consistency check matches the conversion: latestUpdateKey
+// must still be the newest applicable update row, otherwise the refresh
+// aborts and the staged text sends unchanged. shape guards (no live card,
+// archived snapshot present) keep ordinary text rows out of scope.
+func (s *Store) RefreshExecutionFallbackText(ctx context.Context, key, latestUpdateKey, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution fallback refresh %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		if !item.FirstAttemptAt.IsZero() {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: dispatch already began; the text is immutable", ErrConflict, key)
+		}
+		var p OutboundPayload
+		if len(item.Payload) > 0 {
+			if err := json.Unmarshal(item.Payload, &p); err != nil {
+				return fmt.Errorf("%w: execution fallback refresh %s refused: undecodable payload", ErrConflict, key)
+			}
+		}
+		if p.IntakeCard != nil || p.ArchivedExecutionCard == nil {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: not a refusal fallback row", ErrConflict, key)
+		}
+		anchor := p.ArchivedExecutionCard.Anchor
+		if !strings.HasPrefix(anchor, executionCardAnchorPrefix) {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: archived snapshot has no execution anchor", ErrConflict, key)
+		}
+		latest, err := newestExecutionAnchorUpdateTx(tx, anchor, p.ExecutionTaskID, 0)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if latest.Key != latestUpdateKey {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: newest lifecycle row %q does not match the rendered %q",
+				ErrConflict, key, latest.Key, latestUpdateKey)
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution fallback refresh %s refused: %v", ErrConflict, key, err)
+		}
+		result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+			encoded, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution fallback refresh %s changed concurrently", ErrConflict, key)
+		}
+		return nil
+	})
+}
+
+// newestExecutionAnchorUpdateTx is the in-transaction selection the
+// fallback conversion verifies against: newest-by-id card update of the
+// anchor's own update span passing the anchor and task scope checks.
+func newestExecutionAnchorUpdateTx(tx *Tx, anchor, taskID string, afterID int64) (Outbox, error) {
+	rows, err := tx.Query(
+		"SELECT "+outboxColumns+" FROM outbox"+
+			" WHERE key >= ? AND key < ? AND id > ? ORDER BY id DESC",
+		anchor+executionCardUpdateInfix, anchor+"/update0", afterID)
+	if err != nil {
+		return Outbox{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		candidate, err := scanOutbox(rows)
+		if err != nil {
+			return Outbox{}, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || p.IntakeCard.Anchor != anchor {
+			continue
+		}
+		// Task scope: a named task on the refused row never folds a newer
+		// snapshot naming a different task; blank legacy task ids stay
+		// compatible within the same anchor.
+		if taskID != "" && p.ExecutionTaskID != "" && p.ExecutionTaskID != taskID {
+			continue
+		}
+		return candidate, nil
+	}
+	// Iteration errors must outrank the not-found sentinel: an exhausted
+	// scan with a driver error is never "no applicable row".
+	if err := rows.Err(); err != nil {
+		return Outbox{}, err
+	}
+	return Outbox{}, ErrNotFound
+}
+
+func (s *Store) PrepareExecutionCreateTextFallback(ctx context.Context, key, latestUpdateKey, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution create text fallback %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution create text fallback %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		var p OutboundPayload
+		if len(item.Payload) > 0 {
+			if err := json.Unmarshal(item.Payload, &p); err != nil {
+				return fmt.Errorf("%w: execution create text fallback %s refused: undecodable payload", ErrConflict, key)
+			}
+		}
+		if p.IntakeCard == nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: not a card create row", ErrConflict, key)
+		}
+		card := p.IntakeCard
+		if item.Key != card.Anchor || !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) {
+			return fmt.Errorf("%w: execution create text fallback %s refused: not an execution anchor create", ErrConflict, key)
+		}
+		if !card.ReplyCard && !card.Finished {
+			return fmt.Errorf("%w: execution create text fallback %s refused: plain progress create keeps the create-retry contract", ErrConflict, key)
+		}
+		// Consistency: the rendered text folded the newest lifecycle status
+		// as of the caller's read. If a newer update row appeared since (the
+		// SSE loop keeps enqueueing), refuse so the refused row stays pending
+		// and the next poll re-renders with the newer state — a stale claim
+		// never persists over an existing newer backlog.
+		latest, err := newestExecutionAnchorUpdateTx(tx, card.Anchor, p.ExecutionTaskID, int64(item.ID))
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if latest.Key != latestUpdateKey {
+			return fmt.Errorf("%w: execution create text fallback %s refused: newest lifecycle row %q does not match the rendered %q",
+				ErrConflict, key, latest.Key, latestUpdateKey)
+		}
+		replyTo := p.ReplyTo
+		if replyTo == "" {
+			replyTo = item.RootMessageID
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, "reply_to", replyTo); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, archivedExecutionCardMarker, card); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = removePayloadKeys(encoded, intakeCardMarker); err != nil {
+			return fmt.Errorf("%w: execution create text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		derived := Outbox{
+			Key: ExecutionFallbackKeyPrefix + key, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+			RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+		}
+		// Insert-or-hit: a replayed conversion finds the earlier fallback row
+		// and can never create a second send identity.
+		if _, err := enqueueOutboxTx(tx, derived, s.now()); err != nil {
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution create text fallback %s changed concurrently", ErrConflict, key)
+		}
+		return nil
+	})
+}
+
+// PrepareExecutionClosureTextFallback converts one definitively-stranded
+// execution closure/wait update row into a durable, idempotent bottom text
+// row (issue #417 review F3): the row's anchor create was definitively
+// refused (proof: the anchor's own refusal fallback row exists and carries
+// the archived snapshot of the same anchor), so a later cancelled/merged
+// final or wait state can never PATCH a card — the old silent completion
+// made the state invisible. In one transaction the closure row completes
+// without a fabricated receipt (payload kept untouched for inspection;
+// sent status alone stops re-dispatch) and a derived text row under
+// executionFallbackKeyPrefix+key — a distinct stable delivery identity per
+// later final state, so the closure's Feishu UUID is never reused and a
+// re-poll or restart insert-or-hits the same row instead of duplicating the
+// send — carries the pre-rendered closure text (status line plus the
+// closure card's sanitized sections, archived under archived_execution_card)
+// on the row's actual bound topic. The initial refusal fallback row and its
+// sent text are never touched. Only update rows of the refused anchor's own
+// update span with a closure/wait state qualify; a row naming a different
+// task, or pointing at another effective recipient/topic than the proof
+// row, is refused (never fold or stage a foreign task, and the derived text
+// only lands on the refused chain's own topic). A persistence failure leaves
+// the closure row pending, so the next poll
+// re-observes the stranded state and retries the conversion deterministically.
+func (s *Store) PrepareExecutionClosureTextFallback(ctx context.Context, key, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%w: execution closure text fallback %s refused: empty text", ErrConflict, key)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		p, err := decodeCardPatchUpdate(item, key)
+		if err != nil {
+			return err
+		}
+		card := p.IntakeCard
+		if !strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) || !executionClosureEligible(card) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: not an eligible closure row", ErrConflict, key)
+		}
+		// Proof: the anchor's refusal fallback row exists and carries the
+		// archived snapshot of exactly this anchor. A plain sent-without-receipt
+		// anchor row is never proof on its own.
+		proof, err := readOutboxTx(tx, ExecutionFallbackKeyPrefix+card.Anchor)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: no refusal fallback proof for %s", ErrConflict, key, card.Anchor)
+		}
+		if err != nil {
+			return err
+		}
+		var proofPayload OutboundPayload
+		if json.Unmarshal(proof.Payload, &proofPayload) != nil || proofPayload.ArchivedExecutionCard == nil ||
+			proofPayload.ArchivedExecutionCard.Anchor != card.Anchor {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: refusal fallback row does not prove the refused chain of %s", ErrConflict, key, card.Anchor)
+		}
+		// Task scope: a named task on the closure row never converts against a
+		// proof row naming a different task; blank legacy task ids stay
+		// compatible within the same anchor.
+		if p.ExecutionTaskID != "" && proofPayload.ExecutionTaskID != "" && p.ExecutionTaskID != proofPayload.ExecutionTaskID {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: foreign task %s on refused anchor %s", ErrConflict, key, p.ExecutionTaskID, card.Anchor)
+		}
+		// Effective recipient/topic scope: the derived bottom text must land
+		// on the topic the refused chain lived on (the no-anchor-eligibility
+		// dispatch branch also runs on wrong-topic anchors). The sender's
+		// topic rule applies to both rows and recipients resolve against the
+		// binding; blank legacy bot/chat columns stay compatible.
+		closureRoot := p.ReplyTo
+		if closureRoot == "" {
+			closureRoot = item.RootMessageID
+		}
+		proofRoot := proofPayload.ReplyTo
+		if proofRoot == "" {
+			proofRoot = proof.RootMessageID
+		}
+		closureBot, closureChat, _, err := effectiveOutboxScopeTx(tx, item)
+		if err != nil {
+			return err
+		}
+		proofBot, proofChat, _, err := effectiveOutboxScopeTx(tx, proof)
+		if err != nil {
+			return err
+		}
+		if closureRoot == "" || closureRoot != proofRoot ||
+			(closureBot != "" && proofBot != "" && closureBot != proofBot) ||
+			(closureChat != "" && proofChat != "" && closureChat != proofChat) {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: foreign topic or recipient on refused anchor %s", ErrConflict, key, card.Anchor)
+		}
+		replyTo := p.ReplyTo
+		if replyTo == "" {
+			replyTo = item.RootMessageID
+		}
+		encoded, err := replacePayloadText(item.Payload, text)
+		if err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, "reply_to", replyTo); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = setPayloadField(encoded, archivedExecutionCardMarker, card); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		if encoded, err = removePayloadKeys(encoded, intakeCardMarker); err != nil {
+			return fmt.Errorf("%w: execution closure text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		derived := Outbox{
+			Key: ExecutionFallbackKeyPrefix + key, Bot: item.Bot, ChatID: item.ChatID, ThreadID: item.ThreadID,
+			RootMessageID: item.RootMessageID, IssueKey: item.IssueKey, Payload: encoded,
+		}
+		// Insert-or-hit: a replayed conversion finds the earlier fallback row
+		// and can never create a second send identity.
+		if _, err := enqueueOutboxTx(tx, derived, s.now()); err != nil {
+			return err
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution closure text fallback %s changed concurrently", ErrConflict, key)
+		}
+		return nil
 	})
 }
 
@@ -1460,6 +2623,30 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // refused without ever being marked sent, and a sent-empty recovery state
 // can never exist or be upgraded.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
+	return s.completeOutbox(ctx, key, messageID, false, 0, 0, threadID...)
+}
+
+// CompleteOutboxCreate records one confirmed message creation together with
+// the response's server creation timestamp, so the topic timeline row for
+// a delivered card carries the comparable authoritative creation fact
+// (issue #417 review) instead of the local completion instant. The row's
+// created_at keeps its local observation semantics; only the
+// remote_created_at column receives the server fact, and only when the
+// receipt carried a usable timestamp.
+func (s *Store) CompleteOutboxCreate(ctx context.Context, key, messageID, threadID string, sentAtMS int64) error {
+	return s.completeOutbox(ctx, key, messageID, false, 0, sentAtMS, threadID)
+}
+
+// CompleteRemoteIntakeReply durably records a Feishu acknowledgement and
+// its timestamp together so a restarted Bridge can prove prompt delivery.
+func (s *Store) CompleteRemoteIntakeReply(ctx context.Context, key, messageID, threadID string, sentAtMS int64) error {
+	if !strings.HasPrefix(key, RemoteIntakeReplyPrefix) || strings.TrimSpace(messageID) == "" {
+		return ErrConflict
+	}
+	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, 0, threadID)
+}
+
+func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS, createdSentAtMS int64, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
@@ -1475,6 +2662,15 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
+		}
+		if remote {
+			var p OutboundPayload
+			if item.Root || json.Unmarshal(item.Payload, &p) != nil || p.ReplyTo == "" || p.ReplyTo != item.RootMessageID || p.IntakeCard != nil || p.AttentionCard != nil || p.ScanRepo != "" || p.Reaction != "" {
+				return ErrConflict
+			}
+			if item.Status == OutboxSent && (item.MessageID == "" || p.RemoteIntakeSentAt <= 0) {
+				return ErrConflict
+			}
 		}
 		if item.PreflightProofOversized() {
 			// Fail closed on oversized proof: such text can never reach the
@@ -1567,6 +2763,14 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 				return err
 			}
 		}
+		if remote {
+			if sentAtMS <= 0 {
+				sentAtMS = ms(s.now())
+			}
+			if _, err := tx.Exec("UPDATE outbox SET payload=json_set(CAST(payload AS TEXT), '$.remote_intake_sent_at', ?), thread_id=CASE WHEN ? != '' THEN ? ELSE thread_id END WHERE key=?", sentAtMS, thread, thread, key); err != nil {
+				return err
+			}
+		}
 		// Confirmed delivery of a specific preflight notice or recovery: the
 		// atomic handled internal receipt. A receipt write failure fails the
 		// whole completion, so "sent" and "provably delivered" stay one durable
@@ -1574,16 +2778,74 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 		// the eventual retry from double-sending.
 		if confirmedID != "" {
 			if isPreflightDeliveryKey(item.Key) {
-				return insertPreflightReceiptTx(tx, item.Key, s.now())
+				if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
+					return err
+				}
+				return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now(), createdSentAtMS)
 			}
-			return recordIntakeScopeDelivery(tx, item, s.now())
+			if err := recordIntakeScopeDelivery(tx, item, s.now()); err != nil {
+				return err
+			}
+			return recordTopicTimelineDeliveryTx(tx, item, confirmedID, thread, s.now(), createdSentAtMS)
 		}
 		return nil
 	})
 }
 
-// Scope confirmations use plain thread replies. Card checkpoints and locally
-// resolved rows cannot produce this receipt. Legacy sent rows stay unproven.
+// recordTopicTimelineDeliveryTx records one delivered message in the topic
+// timeline (issue #417) inside the completion transaction, so "sent" and
+// "observed" stay one durable fact. A patch of a card message never records
+// a row — patching does not move the message's timeline position — while
+// every posted message (a card-anchor creation or visible text) does. The
+// effective recipient scope follows the PendingOutbox rule: a binding for
+// the row's issue wins over blank legacy columns, so evidence stays scoped
+// to the actual bot/chat. Undecodable payloads record nothing and never
+// fail the completion.
+func recordTopicTimelineDeliveryTx(tx *Tx, item Outbox, messageID, thread string, now time.Time, createdSentAtMS int64) error {
+	var p OutboundPayload
+	if len(item.Payload) > 0 && json.Unmarshal(item.Payload, &p) != nil {
+		return nil
+	}
+	bot, chat, bindRoot, err := effectiveOutboxScopeTx(tx, item)
+	if err != nil {
+		return err
+	}
+	root := item.RootMessageID
+	if root == "" {
+		root = bindRoot
+	}
+	if item.Root {
+		root = messageID // the topic root message defines the root alias
+	}
+	topic := item.ThreadID
+	if topic == "" {
+		topic = thread
+	}
+	card := 0
+	if p.IntakeCard != nil {
+		if item.Key != p.IntakeCard.Anchor {
+			return nil // PATCH receipt: the anchor message keeps its position
+		}
+		if strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) {
+			// Only execution-card anchor creations hold a timeline position.
+			card = 1
+		}
+		// Ordinary Intake card creates (progress cards, preflight notices)
+		// are visible conversation like any posted message, so they record
+		// card=0 below.
+	} else if p.Text == "" {
+		return nil // reactions, scans and other non-post completions
+	}
+	remoteAt := int64(0)
+	if createdSentAtMS > 0 {
+		remoteAt = createdSentAtMS
+	}
+	return insertTopicMessageTx(tx, bot, chat, root, topic, messageID, card, "outbox", ms(now), remoteAt)
+}
+
+// recordIntakeScopeDelivery scopes a confirmed plain-text reply to its
+// Intake conversation. Card checkpoints and locally resolved rows cannot
+// produce this receipt. Legacy sent rows stay unproven.
 func recordIntakeScopeDelivery(tx *Tx, item Outbox, now time.Time) error {
 	intakeID, _, ok := prefixedIntakeKey(item.Key, "scope:")
 	if !ok || item.Root {
@@ -1660,4 +2922,36 @@ func validatePreflightRecoveryCompletionTx(tx *Tx, recovery Outbox, key, remoteI
 // outboxPrefix prefixes each column of a comma-separated column list.
 func outboxPrefix(prefix, columns string) string {
 	return intakePrefix(prefix, columns)
+}
+
+// RemoteIntakeLocator recovers the opposite side of a known Feishu locator
+// from a confirmed remote Intake reply, even after restarting the bridge.
+func (s *Store) RemoteIntakeLocator(ctx context.Context, bot, chat, locator string, byThread bool) (string, error) {
+	if bot == "" || chat == "" || locator == "" {
+		return "", ErrNotFound
+	}
+	selected, condition := "thread_id", "root_message_id"
+	if byThread {
+		selected, condition = condition, selected
+	}
+	q := "SELECT DISTINCT " + selected + " FROM outbox WHERE bot=? AND chat_id=? AND " + condition + "=? AND " + selected + "!='' AND status=? AND key LIKE ? LIMIT 2"
+	rows, err := s.db.QueryContext(ctx, q, bot, chat, locator, OutboxSent, RemoteIntakeReplyPrefix+"%")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", ErrNotFound
+	}
+	var found string
+	if err := rows.Scan(&found); err != nil {
+		return "", err
+	}
+	if rows.Next() {
+		return "", ErrConflict
+	}
+	return found, rows.Err()
 }

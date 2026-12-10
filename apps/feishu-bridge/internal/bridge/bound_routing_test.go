@@ -498,3 +498,183 @@ func TestSteerAcknowledgementDoesNotReadQueue(t *testing.T) {
 		t.Fatalf("unexpected acknowledgement %q", got)
 	}
 }
+
+// TestAcceptedReplyAckSuppressedWhenCardOwnsStatus is the issue #417 ack
+// suppression: with an execution card present in a compact route, an
+// accepted needs_input answer that requeues the task records its durable
+// outcome WITHOUT the duplicate success text and without the scheduling-only
+// queue reads, while replaying the same message stays a no-op. A binding
+// without a card keeps the plain acknowledgement.
+func TestAcceptedReplyAckSuppressedWhenCardOwnsStatus(t *testing.T) {
+	t.Run("card owns the status", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		daemon.setMutationResult(map[string]any{
+			"id": "t1", "issue_key": testIssue, "repo": testRepo,
+			"issue_number": 7, "state": "queued", "revision": 4,
+		})
+		daemon.setNodeInfo(&daemonclient.NodeInfo{NodeID: testNode, Healthy: true}, 0)
+		anchor := executionCardKey(testIssue)
+		card := store.IntakeCard{Anchor: anchor, Phase: stateNeedsInput, Finished: true, WaitingForInput: true, CardOnly: true}
+		payload, err := json.Marshal(store.OutboundPayload{ExecutionTaskID: "t1", IntakeCard: &card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{
+			Key: anchor, IssueKey: testIssue, Bot: testBot, ChatID: testChat,
+			RootMessageID: "omroot_7", ThreadID: "ot_thread_7", Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteOutbox(t.Context(), anchor, "om_card"); err != nil {
+			t.Fatal(err)
+		}
+
+		deliver(t, svc, testOther, "蓝色")
+
+		if _, err := st.OutboxItem(t.Context(), testActKey); !isNotFound(err) {
+			t.Fatalf("duplicate success text must be suppressed when the card owns the ack: %v", err)
+		}
+		recorded, err := st.ActionOutcomeRecorded(t.Context(), store.ActionKey(testBot, testMsgID))
+		if err != nil || !recorded {
+			t.Fatalf("durable outcome missing: %v %v", recorded, err)
+		}
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/reply") {
+			t.Fatalf("queue reads or extra daemon writes on the suppressed path: %+v", calls)
+		}
+
+		// The redelivered message replays the recorded plan: no second write.
+		deliver(t, svc, testOther, "蓝色")
+		calls = daemon.recorded()
+		if len(calls) != 1 {
+			t.Fatalf("replay re-dispatched the accepted action: %+v", calls)
+		}
+	})
+
+	t.Run("cardless binding keeps the plain ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		daemon.setMutationResult(map[string]any{
+			"id": "t1", "issue_key": testIssue, "repo": testRepo,
+			"issue_number": 7, "state": "queued", "revision": 4,
+		})
+		// A failed snapshot probe degrades silently, exactly as the plain
+		// cardless acknowledgement path always has.
+		daemon.setSnapshotFailure(http.StatusServiceUnavailable)
+		deliver(t, svc, testOther, "蓝色")
+		if got := outboxText(t, st, testActKey); got != "已收到你的答复，任务已重新排队，继续处理。" {
+			t.Fatalf("cardless ack changed: %q", got)
+		}
+	})
+}
+
+// TestCardOnlySuppressesRepliesNotOtherActions is the issue #417 narrowing:
+// the daemon emits human_reply only for action "reply", so approve_merge,
+// resume and resolve_unmerged keep their queued text as the only
+// acknowledgement even when a card exists, waiting_deps replies keep the
+// text fallback (the SSE reply gate covers queued/running only), and quiet
+// routes keep everything. A successful needs_input reply with a card stays
+// suppressed with its durable outcome.
+func TestCardOnlySuppressesRepliesNotOtherActions(t *testing.T) {
+	seedCard := func(t *testing.T, st *store.Store) {
+		t.Helper()
+		anchor := executionCardKey(testIssue)
+		card := store.IntakeCard{Anchor: anchor, Phase: stateNeedsInput, Finished: true, WaitingForInput: true, CardOnly: true}
+		payload, err := json.Marshal(store.OutboundPayload{ExecutionTaskID: "t1", IntakeCard: &card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{
+			Key: anchor, IssueKey: testIssue, Bot: testBot, ChatID: testChat,
+			RootMessageID: "omroot_7", ThreadID: "ot_thread_7", Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteOutbox(t.Context(), anchor, "om_card"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queuedResult := func(t *testing.T, daemon *mockDaemon, state string) {
+		t.Helper()
+		daemon.setMutationResult(map[string]any{
+			"id": "t1", "issue_key": testIssue, "repo": testRepo,
+			"issue_number": 7, "state": state, "revision": 4,
+		})
+		daemon.setSnapshotFailure(http.StatusServiceUnavailable)
+	}
+
+	t.Run("approve_merge keeps its ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "ready_to_merge", testAttention("ready_to_merge", 7, 3))
+		seedCard(t, st)
+		queuedResult(t, daemon, stateQueued)
+		deliver(t, svc, testApprover, "批准")
+		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已接受合并确认") {
+			t.Fatalf("approve ack lost: %q", got)
+		}
+	})
+
+	t.Run("resume keeps its ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		seedCard(t, st)
+		queuedResult(t, daemon, stateQueued)
+		daemon.setSnapshotFailure(http.StatusServiceUnavailable)
+		deliver(t, svc, testApprover, "/resume")
+		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已接受恢复指令") {
+			t.Fatalf("resume ack lost: %q", got)
+		}
+	})
+
+	t.Run("resolve_unmerged keeps its ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		seedCard(t, st)
+		// /resolve-unmerged is only valid against a journaled merge effect.
+		pending := testTask("reconcile")
+		pending.PendingEffect = "merge:jrn-1"
+		daemon.setTask(pending, testAttention("reconcile_required", 11, 8))
+		queuedResult(t, daemon, stateQueued)
+		deliver(t, svc, testApprover, "/resolve-unmerged")
+		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已接受重试合并指令") {
+			t.Fatalf("resolve ack lost: %q", got)
+		}
+	})
+
+	t.Run("waiting_deps reply keeps its ack", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		seedCard(t, st)
+		queuedResult(t, daemon, stateWaitingDeps)
+		deliver(t, svc, testOther, "蓝色")
+		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已收到你的答复") {
+			t.Fatalf("waiting_deps ack lost: %q", got)
+		}
+	})
+
+	t.Run("quiet route keeps the reply ack", func(t *testing.T) {
+		svc, st := newTestService(t, testRoute("quiet"))
+		daemon := newMockDaemon()
+		t.Cleanup(daemon.close)
+		svc.Owners[testRepo] = daemon.roundTripperClient()
+		seedTaskBinding(t, st)
+		seedCard(t, st)
+		task := testTask("needs_input")
+		daemon.setTask(task, testAttention("needs_input", 7, 3))
+		queuedResult(t, daemon, stateQueued)
+		deliver(t, svc, testOther, "蓝色")
+		if got := outboxText(t, st, testActKey); !strings.Contains(got, "已收到你的答复") {
+			t.Fatalf("quiet ack lost: %q", got)
+		}
+	})
+
+	t.Run("successful queued reply with card stays suppressed", func(t *testing.T) {
+		svc, st, daemon := boundRoutingHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		seedCard(t, st)
+		queuedResult(t, daemon, stateQueued)
+		daemon.setNodeInfo(&daemonclient.NodeInfo{NodeID: testNode, Healthy: true}, 0)
+		deliver(t, svc, testOther, "蓝色")
+		if _, err := st.OutboxItem(t.Context(), testActKey); !isNotFound(err) {
+			t.Fatalf("reply ack must stay suppressed: %v", err)
+		}
+		recorded, err := st.ActionOutcomeRecorded(t.Context(), store.ActionKey(testBot, testMsgID))
+		if err != nil || !recorded {
+			t.Fatalf("durable outcome missing: %v %v", recorded, err)
+		}
+	})
+}

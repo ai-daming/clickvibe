@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,6 +67,9 @@ type SessionEvent struct {
 	// derived from (hot-upgrade.md §5.5). It is zero for direct pipes
 	// and lets the database dedup events re-emitted by a replay.
 	SourceSeq uint64
+	// EmittedAt is stamped when this driver queues the event. During journal
+	// replay it describes the new emission, independent of the original frame.
+	EmittedAt time.Time
 	// SourceIndex is the stable zero-based ordinal of the parsed line
 	// inside that raw frame, paired with SourceSeq. It is computed as
 	// lineOrdinal*4 plus an event-category code (activity=0,
@@ -402,6 +404,7 @@ func (d *stdioDriver) emit(ev SessionEvent) {
 
 // emitLocal queues an event with no source journal frame.
 func (d *stdioDriver) emitLocal(ev SessionEvent) {
+	ev.EmittedAt = time.Now()
 	d.queueMu.Lock()
 	d.queue = append(d.queue, ev)
 	d.queueMu.Unlock()
@@ -493,6 +496,9 @@ func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, r
 				return err
 			}
 		} else {
+			if err := issueWorkerPrompt(requestCtx); err != nil {
+				return err
+			}
 			err := d.proto.steer(requestCtx, d, turn, content, mode)
 			if mode == SendQueue && errors.Is(err, ErrSteerUnsupported) {
 				if d.queueAfter(turn, content) {
@@ -785,8 +791,8 @@ func (d *stdioDriver) Close() error {
 
 func (d *stdioDriver) readProcess() {
 	outputDone := make(chan error, 2)
-	go func() { outputDone <- d.scan(d.output, d.onLine) }()
-	go func() { outputDone <- d.scan(d.stderr, d.onStderr) }()
+	go func() { outputDone <- d.scan("stdout", d.output, d.onLine) }()
+	go func() { outputDone <- d.scan("stderr", d.stderr, d.onStderr) }()
 	wait := make(chan error, 1)
 	go func() { wait <- d.cmd.Wait() }()
 	var readErr, exitErr error
@@ -840,9 +846,8 @@ func (d *stdioDriver) readProcess() {
 	close(d.done)
 }
 
-func (d *stdioDriver) scan(file *os.File, consume func([]byte)) error {
-	scan := bufio.NewScanner(file)
-	scan.Buffer(make([]byte, 4096), maxLineBytes)
+func (d *stdioDriver) scan(stream string, file *os.File, consume func([]byte)) error {
+	scan := newAgentLineScanner(file, stream)
 	for scan.Scan() {
 		consume(scan.Bytes())
 	}

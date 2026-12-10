@@ -14,6 +14,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 	"modernc.org/sqlite"
 )
 
@@ -205,7 +206,14 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 		return err
 	}
 	if task.PendingEffect != "" {
-		return e.recoverEffect(ctx, task, repo)
+		err := e.recoverEffect(ctx, task, repo)
+		if err != nil || task.PendingEffect != "" {
+			return err
+		}
+		return e.reconcileLeadAction(ctx, task, true)
+	}
+	if err := e.reconcileLeadAction(ctx, task, false); err != nil {
+		return err
 	}
 	switch task.State {
 	case store.Running:
@@ -279,14 +287,31 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	// boundaries (the GitHub CLI sanitizer, the agent execution-error
 	// summarizer); this final pass folds any remaining multi-line cause into
 	// the single persisted diagnostic line with the shared placeholder.
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
-	err := e.setAttentionWithCause(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
+	detail, storageFailure := store.StorageDiagnostic(cause)
+	if storageFailure {
+		cause = audit.FreshCause{Detail: detail}
+	} else {
+		detail = summarizeExecutionError(cause.Error())
+	}
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), detail)
+	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
+	}, nil, nil, func(tx *store.Tx, task *store.Task) (bool, error) {
+		var metadataErr leadMetadataDeliveryError
+		if !errors.As(cause, &metadataErr) {
+			return false, nil
+		}
+		return false, enqueueLeadMetadataFact(tx, task.ID, publicLeadReply(ctx, tx, *task, metadataErr.Error()), metadataErr.field,
+			reconcile.Parse(task.PendingEffect).Identity)
 	})
 	if err != nil {
-		return errors.Join(cause, err)
+		if errors.Is(err, store.ErrConflict) {
+			return fmt.Errorf("%s: %w", detail, store.ErrConflict)
+		}
+		return store.PausePersistenceError{ExecutionGeneration: task.ExecutionGeneration,
+			Diagnostic: prompt + ". Persist reconcile pause: " + store.FinalizationDiagnostic(err)}
 	}
 	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
 		e.enqueueAudit(ctx, task, "reconcile", func(ctx context.Context) error {
@@ -387,6 +412,9 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		}
 		if current.State != task.State || (kind != "" && (current.PendingEffect != task.PendingEffect ||
 			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction))) {
+			return store.ErrConflict
+		}
+		if kind == store.AttentionReconcile && current.ExecutionGeneration != task.ExecutionGeneration {
 			return store.ErrConflict
 		}
 		// A same-state merging task whose operation identity changed (re-based
