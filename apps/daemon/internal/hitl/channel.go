@@ -16,6 +16,10 @@ type HumanResponse struct {
 	Action      string
 	Text        string
 	commentID   int64
+	// reauth re-derives the accepted response against the current
+	// repository authorization during the settlement phase. The GitHub
+	// comment poller attaches it; nil keeps the response exactly as polled.
+	reauth *pendingReauth
 }
 
 type FeedbackChannel interface {
@@ -87,10 +91,59 @@ func ReconcileCauseEvidence(cause error) func(context.Context, *store.Tx, store.
 
 func (ControlAPI) PollResponses(context.Context) ([]HumanResponse, error) { return nil, nil }
 
+// responseGate lets a channel re-check each polled response against the
+// current configuration snapshot during the settlement phase, before any
+// acceptance transaction. The GitHub comment poller implements it so a hot
+// settings reload can never leave an operation accepted under a stale
+// authorized_responders list.
+type responseGate interface {
+	// lockHotSettings acquires the service-owned hot settings guard so the
+	// fresh authorization and the acceptance transactions serialize with
+	// the snapshot swap. The implementation must never hold the guard
+	// across remote I/O; a nil result keeps the unlocked legacy settlement.
+	lockHotSettings() func()
+	// reauthorize re-derives the response to accept under the current
+	// repository settings. ok=false skips the response without consuming
+	// its comment; the caller keeps later eligible comments reachable.
+	reauthorize(ctx context.Context, response HumanResponse) (HumanResponse, bool, error)
+}
+
 func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChannel, beforeResolve func(context.Context, *store.Tx, string) error) error {
 	responses, pollErr := channel.PollResponses(ctx)
 	errs := []error{pollErr}
+	var gate responseGate
+	if g, ok := channel.(responseGate); ok {
+		gate = g
+	}
+	// Fresh authorization and every acceptance transaction run while the
+	// service snapshot swap is excluded, so a concurrent reload cannot slip
+	// between the authorization check and the persisted acceptance. Only
+	// local work happens below: the comments were read during polling, so
+	// the guard is never held across remote I/O.
+	if gate != nil && len(responses) > 0 {
+		if unlock := gate.lockHotSettings(); unlock != nil {
+			defer unlock()
+		}
+	}
+	accepted := make([]HumanResponse, 0, len(responses))
 	for _, response := range responses {
+		if gate != nil {
+			fresh, ok, err := gate.reauthorize(ctx, response)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if !ok {
+				// The polled author lost authorization before acceptance:
+				// the comment stays unconsumed and a later eligible comment
+				// remains reachable on a following pass.
+				continue
+			}
+			response = fresh
+		}
+		accepted = append(accepted, response)
+	}
+	for _, response := range accepted {
 		input := payload{Text: response.Text}
 		if response.AttentionID != 0 {
 			input.AttentionID, input.Revision = &response.AttentionID, &response.Revision

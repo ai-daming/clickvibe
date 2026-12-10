@@ -44,6 +44,14 @@ type Poller struct {
 	Publisher     *audit.Publisher
 	Resolve       func(context.Context, string) (config.Repo, error)
 	BeforeResolve func(context.Context, *store.Tx, string) error
+	// LockHotSettings optionally acquires the service-owned guard that
+	// excludes hot settings reloads. While set, the settlement phase holds
+	// it across the fresh repository authorization and the acceptance
+	// transactions, so a concurrent authorized_responders snapshot swap
+	// cannot slip between the two. The guard is owned by the service
+	// layer, is never held across remote I/O, and a nil field keeps the
+	// unlocked legacy settlement.
+	LockHotSettings func() func()
 }
 
 func (p *Poller) Name() string { return ChannelGitHubComment }
@@ -108,32 +116,17 @@ func (p *Poller) pollActiveTask(ctx context.Context, task store.Task) (*HumanRes
 	if err != nil {
 		return nil, err
 	}
-	for _, comment := range comments {
-		if _, seen := receipts[comment.ID]; seen || comment.ID <= 0 || !comment.CreatedAt.After(task.CreatedAt) ||
-			!authorized(comment.Author, bot, repo.AuthorizedResponders) {
-			continue
+	candidates := feedbackCandidates(task, receipts, comments)
+	if response := activeTaskResponse(task, bot, repo, candidates); response != nil {
+		// Authorization is re-derived from the current settings during the
+		// settlement phase; the comment list itself stays the polled one.
+		response.reauth = &pendingReauth{
+			repo: task.Repo, task: task, gated: true, comments: candidates,
+			selectResponse: func(fresh config.Repo, comments []github.Comment) *HumanResponse {
+				return activeTaskResponse(task, bot, fresh, comments)
+			},
 		}
-		text := strings.TrimSpace(comment.Body)
-		if strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix) {
-			continue
-		}
-		action := "reply"
-		switch {
-		case text == "/cancel":
-			if task.State != store.Running || task.PendingEffect != "" {
-				continue
-			}
-			action = reconcile.Cancel
-		case strings.HasPrefix(text, "/steer "):
-			text = strings.TrimSpace(strings.TrimPrefix(text, "/steer "))
-		case strings.HasPrefix(text, "/reply "):
-			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
-		case strings.HasPrefix(text, "/"):
-			continue
-		}
-		if text != "" {
-			return &HumanResponse{TaskID: task.ID, Action: action, Text: text, commentID: comment.ID}, nil
-		}
+		return response, nil
 	}
 	return nil, nil
 }
@@ -201,14 +194,23 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		if err != nil {
 			return nil, p.feedbackError(ctx, task, "recover GitHub attention comment receipts", err)
 		}
-		remaining := comments[i+1:]
-		for j := 0; j < len(remaining); j++ {
-			if _, seen := receipts[remaining[j].ID]; seen {
-				continue
+		var candidates []github.Comment
+		for _, comment := range comments[i+1:] {
+			if _, seen := receipts[comment.ID]; !seen {
+				candidates = append(candidates, comment)
 			}
-			if response := firstResponse(attention, repo, bot, marker, remaining[j:j+1], task.PendingEffect); response != nil {
-				return response, nil
+		}
+		if response := firstResponse(attention, repo, bot, marker, candidates, task.PendingEffect); response != nil {
+			// A reply is accepted only under the current settings: the
+			// settlement phase re-derives the authorization before any
+			// receipt or apply transaction.
+			response.reauth = &pendingReauth{
+				repo: task.Repo, task: task, comments: candidates,
+				selectResponse: func(fresh config.Repo, comments []github.Comment) *HumanResponse {
+					return firstResponse(attention, fresh, bot, marker, comments, task.PendingEffect)
+				},
 			}
+			return response, nil
 		}
 		return nil, nil
 	}
@@ -216,6 +218,112 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		return nil, nil
 	}
 	return nil, p.ask(ctx, attention, repo, task)
+}
+
+// pendingReauth carries the polled candidate comments and their binding
+// context so the settlement phase can re-derive the first response accepted
+// under the current authorized_responders without any new remote read.
+type pendingReauth struct {
+	repo string
+	task store.Task
+	// gated mirrors the active-task poll gate: when set, a repository that
+	// became disabled, closed comment feedback, or was renamed before
+	// settlement drops the response exactly as the poll would.
+	gated bool
+	// comments lists the polled candidates in poll order after the
+	// snapshot-independent filters (receipts, comment identity, task
+	// creation cutoff, reserved markers). Authorization is the only
+	// snapshot-dependent predicate and is re-applied at settlement.
+	comments []github.Comment
+	// selectResponse maps the first response accepted under the given
+	// repository snapshot, or nil when nothing is currently eligible.
+	selectResponse func(repo config.Repo, comments []github.Comment) *HumanResponse
+}
+
+// lockHotSettings returns the service-owned hot settings guard, or nil
+// when the poller settles without one.
+func (p *Poller) lockHotSettings() func() {
+	if p.LockHotSettings == nil {
+		return nil
+	}
+	return p.LockHotSettings()
+}
+
+// reauthorize re-resolves the current repository settings and re-derives
+// the response to accept. It runs in the settlement phase — after every
+// remote read, before the acceptance transaction, and never inside one —
+// so a reload during the Actor or Comments reads or between polling and
+// settlement cannot accept an operation under a stale responders list.
+// A removed author is skipped without consuming the comment: no receipt
+// is written, and a later still-eligible comment settles in the same pass.
+func (p *Poller) reauthorize(ctx context.Context, response HumanResponse) (HumanResponse, bool, error) {
+	reauth := response.reauth
+	if reauth == nil {
+		return response, true, nil
+	}
+	repo, err := p.Resolve(ctx, reauth.repo)
+	if err != nil {
+		return HumanResponse{}, false, p.feedbackError(ctx, reauth.task, "re-check repository authorization", err)
+	}
+	if reauth.gated && (!repo.Enabled || !repo.GitHubCommentFeedback || !strings.EqualFold(repo.Repo, reauth.repo)) {
+		return HumanResponse{}, false, nil
+	}
+	fresh := reauth.selectResponse(repo, reauth.comments)
+	if fresh == nil {
+		return HumanResponse{}, false, nil
+	}
+	return *fresh, true, nil
+}
+
+// feedbackCandidates filters polled comments by the snapshot-independent
+// predicates: not consumed yet, a real GitHub comment, created after the
+// task, and free of reserved attention or audit markers.
+func feedbackCandidates(task store.Task, receipts map[int64]struct{}, comments []github.Comment) []github.Comment {
+	var candidates []github.Comment
+	for _, comment := range comments {
+		if _, seen := receipts[comment.ID]; seen || comment.ID <= 0 || !comment.CreatedAt.After(task.CreatedAt) ||
+			embedsFeedbackMarker(comment.Body) {
+			continue
+		}
+		candidates = append(candidates, comment)
+	}
+	return candidates
+}
+
+// embedsFeedbackMarker reports whether the body carries a reserved anchor
+// anywhere, so it is never treated as source-Issue reply prose.
+func embedsFeedbackMarker(body string) bool {
+	text := strings.TrimSpace(body)
+	return strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix)
+}
+
+// activeTaskResponse maps the first currently authorized source-Issue
+// control comment into a response under the given repository snapshot.
+func activeTaskResponse(task store.Task, bot string, repo config.Repo, candidates []github.Comment) *HumanResponse {
+	for _, comment := range candidates {
+		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
+			continue
+		}
+		text := strings.TrimSpace(comment.Body)
+		action := "reply"
+		switch {
+		case text == "/cancel":
+			if task.State != store.Running || task.PendingEffect != "" {
+				continue
+			}
+			action = reconcile.Cancel
+		case strings.HasPrefix(text, "/steer "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/steer "))
+		case strings.HasPrefix(text, "/reply "):
+			text = strings.TrimSpace(strings.TrimPrefix(text, "/reply "))
+		case strings.HasPrefix(text, "/"):
+			continue
+		}
+		if text != "" {
+			return &HumanResponse{TaskID: task.ID, Action: action, Text: text, commentID: comment.ID}
+		}
+	}
+	return nil
 }
 
 // commentReceipts recovers one consumed comment per legacy resolution before
