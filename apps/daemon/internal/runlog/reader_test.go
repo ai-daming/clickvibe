@@ -2,6 +2,7 @@ package runlog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -164,6 +165,175 @@ func TestMissingLogLegacy(t *testing.T) {
 	if _, err := Prompt(root, store.Run{}); err != ErrNoLog {
 		t.Fatalf("prompt err = %v", err)
 	}
+}
+
+// TestWorkerReadersClassifyRootFailures pins the issue #425 root-read
+// classification at the shared confined open: a failure to open the log
+// root — including ENOENT — is a root failure with a bounded, path-free,
+// concrete cause and never an ordinary missing log, while a missing entry
+// under an accessible root (or an absent persisted reference) stays
+// ErrNoLog. Both Worker readers pass the classification through so the
+// failure rendering can offer root recovery.
+func TestWorkerReadersClassifyRootFailures(t *testing.T) {
+	root := t.TempDir()
+	run := writeRun(t, root, `{"type":"stderr","detail":"rooted evidence"}`+"\n")
+	// Prompt reads PromptPath, so give the run a real persisted prompt
+	// under the same root to exercise the root-open classification there.
+	prompt := filepath.Join(filepath.Dir(run.LogPath), "run-7-prompt.md")
+	if err := os.WriteFile(prompt, []byte("fixture prompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run.PromptPath = prompt
+	if _, err := WorkerEvidence(t.Context(), root, run, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("missing entry under accessible root stays ordinary", func(t *testing.T) {
+		removed := run.LogPath
+		if err := os.Remove(removed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openWithin(root, removed); !errors.Is(err, ErrNoLog) || errors.Is(err, ErrLogRootUnavailable) {
+			t.Fatalf("missing entry err = %v", err)
+		}
+		if _, _, err := WorkerRawChunk(root, run, 0); !errors.Is(err, ErrNoLog) || errors.Is(err, ErrLogRootUnavailable) {
+			t.Fatalf("raw missing entry err = %v", err)
+		}
+		if _, err := WorkerEvidence(t.Context(), root, run, 5, nil); !errors.Is(err, ErrNoLog) {
+			t.Fatalf("summary missing entry err = %v", err)
+		}
+		if _, err := Prompt(root, store.Run{}); err != ErrNoLog {
+			t.Fatalf("absent reference err = %v", err)
+		}
+		// Later subtests read this run again: recreate the removed entry.
+		writeRun(t, root, `{"type":"stderr","detail":"rooted evidence"}`+"\n")
+	})
+
+	for _, tc := range []struct {
+		name      string
+		breakRoot func(t *testing.T, root string) func(t *testing.T)
+		cause     string
+	}{
+		{name: "root moved away", cause: "no such file or directory",
+			breakRoot: func(t *testing.T, root string) func(t *testing.T) {
+				if err := os.Rename(root, root+".saved"); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T) {
+					// Idempotent: the test restores once explicitly and the
+					// cleanup repeats the call.
+					if err := os.Rename(root+".saved", root); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+				}
+			}},
+		{name: "root replaced by regular file", cause: "not a directory",
+			breakRoot: func(t *testing.T, root string) func(t *testing.T) {
+				if err := os.Rename(root, root+".saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(root, []byte("regular file"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T) {
+					// Only remove root while it is still the replacement
+					// regular file; after a prior restore it is the saved
+					// directory again (idempotent cleanup).
+					if info, err := os.Lstat(root); err == nil && info.Mode().IsRegular() {
+						if err := os.Remove(root); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.Rename(root+".saved", root); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := tc.breakRoot(t, root)
+			t.Cleanup(func() { restore(t) })
+
+			_, err := openWithin(root, run.LogPath)
+			if !errors.Is(err, ErrLogRootUnavailable) || errors.Is(err, ErrNoLog) {
+				t.Fatalf("root failure err = %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("root failure lost the concrete cause %q: %v", tc.cause, err)
+			}
+			if strings.Contains(err.Error(), root) || strings.ContainsAny(err.Error(), "\n\r") {
+				t.Fatalf("root cause is not path-free and single-line: %v", err)
+			}
+			// Both Worker readers surface the classification with zero
+			// evidence so the failure rendering can offer root recovery.
+			page, err := WorkerEvidence(t.Context(), root, run, 5, nil)
+			if !errors.Is(err, ErrLogRootUnavailable) || len(page.Lines) != 0 || page.Notice != "" {
+				t.Fatalf("summary root failure = %+v (%v)", page, err)
+			}
+			chunk, notice, err := WorkerRawChunk(root, run, 0)
+			if !errors.Is(err, ErrLogRootUnavailable) || chunk != "" || notice != "" {
+				t.Fatalf("raw root failure = %q/%q (%v)", chunk, notice, err)
+			}
+			// Generic readers preserve their prior caller contract exactly:
+			// an absent root reads as ErrNoLog (HTTP 404, runner reconcile),
+			// while every other root-open failure keeps its concrete cause
+			// for mapError. The fault table names which class broke.
+			genericWantNoLog := tc.cause == "no such file or directory"
+			for _, generic := range []struct {
+				name string
+				read func() error
+			}{
+				{"Read", func() error { _, err := Read(root, run, 0, 1); return err }},
+				{"Tail", func() error { _, err := Tail(root, run, 1); return err }},
+				{"Prompt", func() error { _, err := Prompt(root, run); return err }},
+			} {
+				gerr := generic.read()
+				if genericWantNoLog {
+					if gerr != ErrNoLog {
+						t.Fatalf("generic %s err = %v, want ErrNoLog", generic.name, gerr)
+					}
+					continue
+				}
+				if !errors.Is(gerr, ErrLogRootUnavailable) || errors.Is(gerr, ErrNoLog) ||
+					!strings.Contains(gerr.Error(), tc.cause) || strings.Contains(gerr.Error(), root) {
+					t.Fatalf("generic %s kept neither the prior concrete-error path nor a bounded cause: %v", generic.name, gerr)
+				}
+			}
+
+			// Restoration makes the same run readable again in both modes.
+			restore(t)
+			page, err = WorkerEvidence(t.Context(), root, run, 5, nil)
+			if err != nil || !containsAllLines(page.Lines, "rooted evidence") {
+				t.Fatalf("summary read after restoration = %+v (%v)", page.Lines, err)
+			}
+			chunk, _, err = WorkerRawChunk(root, run, 0)
+			if err != nil || !strings.Contains(chunk, "rooted evidence") {
+				t.Fatalf("raw read after restoration = %q (%v)", chunk, err)
+			}
+		})
+	}
+
+	t.Run("unconfigured root", func(t *testing.T) {
+		_, err := openWithin("", run.LogPath)
+		if !errors.Is(err, ErrLogRootUnavailable) || !strings.Contains(err.Error(), "log root is not configured") {
+			t.Fatalf("unconfigured root err = %v", err)
+		}
+		// The generic readers previously read an unconfigured root as an
+		// ordinary missing log; that caller contract stays.
+		if _, err := Read("", run, 0, 1); err != ErrNoLog {
+			t.Fatalf("generic Read on unconfigured root err = %v", err)
+		}
+		if _, err := Tail("", run, 1); err != ErrNoLog {
+			t.Fatalf("generic Tail on unconfigured root err = %v", err)
+		}
+		if _, err := Prompt("", run); err != ErrNoLog {
+			t.Fatalf("generic Prompt on unconfigured root err = %v", err)
+		}
+		// The Worker readers keep the root classification for recovery.
+		if _, _, err := WorkerRawChunk("", run, 0); !errors.Is(err, ErrLogRootUnavailable) || errors.Is(err, ErrNoLog) {
+			t.Fatalf("raw unconfigured root err = %v", err)
+		}
+	})
 }
 
 func TestPrompt(t *testing.T) {

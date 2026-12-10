@@ -60,9 +60,24 @@ func (m *Manager) logs(ctx context.Context, taskID string, controller workerCont
 	return Response{Logs: page.Lines, LogNotice: page.Notice}, nil
 }
 
-// logReadFailure distinguishes a missing managed log from other read failures
-// before rendering the bounded diagnostic.
+// logReadFailure distinguishes an unavailable log root and a missing
+// managed log from other read failures before rendering the bounded
+// diagnostic. A root-open failure is a root failure even for ENOENT: the
+// concrete, path-free errno cause stays in the message and the only
+// recovery offered is restoring the directory with its owner or keeping
+// the evidence missing until it is available — never a retry and never the
+// ordinary missing-log status advisory. The rendered cause stays compact
+// so the whole recovery text survives the bounded summary with real-length
+// worker and run references.
 func logReadFailure(workerID string, runID int64, cause error) error {
+	if errors.Is(cause, runlog.ErrLogRootUnavailable) {
+		var root *runlog.LogRootUnavailableError
+		if errors.As(cause, &root) && root.Detail != "" {
+			cause = errors.New(root.Detail)
+		}
+		return logReadDiagnostic(workerID, runID, cause,
+			"restore the log root with its owner, or keep this run's log evidence missing until it is available")
+	}
 	if errors.Is(cause, runlog.ErrNoLog) {
 		return logReadDiagnostic(workerID, runID,
 			errors.New("no managed log file exists for this run"),
