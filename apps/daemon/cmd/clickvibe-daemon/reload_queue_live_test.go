@@ -12,6 +12,16 @@ package main
 // current command and then lands on the remote, after which the daemon
 // closes the source issue.
 //
+// The protection tightening scenario reuses the same real wiring for the
+// other half of the hot contract: a previously reviewed candidate enters the
+// managed queue with no merge approval under the auto-if-green startup
+// snapshot, a SIGHUP publishes a tightened protected-branch rule while the
+// candidate's integration check blocks on the sentinel, and the publish
+// admission must then block that candidate before any write, route the exact
+// same candidate into the existing ready_to_merge approval flow with the
+// protected-branch evidence, and land it exactly once only after one exact
+// approval settles under the tightened snapshot.
+//
 // The in-package suites (mergequeue queue_live_test, runner
 // publication_protection_test, hitl github_reload_test) exhaustively cover
 // the boundary variants — cap directions across lanes, batch boundaries,
@@ -23,6 +33,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,6 +48,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -74,7 +86,7 @@ func TestFakeGitHubAPI(t *testing.T) {
 		case "api", "--paginate", "--slurp":
 		case "--hostname":
 			i++
-		case "--method":
+		case "--method", "-X":
 			i++
 			method = args[i]
 		case "-f", "-F":
@@ -232,7 +244,11 @@ type liveQueueFixture struct {
 	origin, baseSHA, headSHA        string
 }
 
-func newLiveQueueFixture(t *testing.T) liveQueueFixture {
+// newLiveQueueRoot prepares the shared fixture directories, the temporary
+// bare remote with the base branch and the reviewed change, and the fake gh
+// backend state. The caller seeds its task, writes the startup config and
+// installs the fake gh on PATH.
+func newLiveQueueRoot(t *testing.T) liveQueueFixture {
 	t.Helper()
 	root := t.TempDir()
 	fixture := liveQueueFixture{
@@ -274,8 +290,28 @@ func newLiveQueueFixture(t *testing.T) liveQueueFixture {
 	runTestGit(t, source, "commit", "-m", "reviewed change")
 	runTestGit(t, source, "push", fixture.origin, "reviewed")
 	fixture.headSHA = runTestGit(t, source, "rev-parse", "HEAD")
+	return fixture
+}
+
+func newLiveQueueFixture(t *testing.T) liveQueueFixture {
+	t.Helper()
+	fixture := newLiveQueueRoot(t)
 	fixture.seedTask(t)
 	fixture.writeConfig(t)
+	fixture.installFakeGH(t)
+	return fixture
+}
+
+// newLiveProtectionFixture seeds the same reviewed change without any merge
+// approval and parks it for the daemon-owned merge phase: under the startup
+// auto-if-green snapshot with empty protection lists the exact reviewed HEAD
+// alone carries the queue submit, so the test can tighten the branch rule
+// while the candidate sits in the managed queue before its publish admission.
+func newLiveProtectionFixture(t *testing.T) liveQueueFixture {
+	t.Helper()
+	fixture := newLiveQueueRoot(t)
+	fixture.seedUnapprovedQueueTask(t)
+	fixture.writeConfigPolicy(t, "auto-if-green", "maintainer")
 	fixture.installFakeGH(t)
 	return fixture
 }
@@ -350,6 +386,46 @@ func (f liveQueueFixture) seedTask(t *testing.T) {
 	f.writeComment(t, 1003, "approver", "/approve", promptAt.Add(2*time.Second))
 }
 
+// seedUnapprovedQueueTask parks the same reviewed change for the merge phase
+// with no approval evidence and no attention: the daemon claims the queued
+// merge hand-off, submits the exact reviewed HEAD into the managed queue and
+// holds it on the sentinel check before any publish admission.
+func (f liveQueueFixture) seedUnapprovedQueueTask(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), smokeTimeout)
+	defer cancel()
+	if err := os.MkdirAll(filepath.Dir(f.database), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(f.database, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC().Truncate(time.Second).Add(-time.Second)
+	if _, err := db.GetOrStartCursor(ctx, liveQueueRepo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, liveQueueRepo, now, []store.Task{{
+		IssueKey: liveQueueRepo + "#1", Repo: liveQueueRepo, IssueNumber: 1,
+		Title: "First queue change", State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	err = db.Change(ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(liveQueueTaskID())
+		if err != nil {
+			return err
+		}
+		task.State, task.ResumeState = store.Queued, store.Merging
+		task.Branch, task.ReviewedSHA, task.ReviewedBaseSHA = "reviewed", f.headSHA, f.baseSHA
+		return tx.SaveTask(&task)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f liveQueueFixture) writeComment(t *testing.T, id int64, author, body string, at time.Time) {
 	t.Helper()
 	comment := map[string]any{
@@ -377,6 +453,14 @@ printf 'v2-ok\n' >> %s`, f.callLog, f.callLog)
 
 func (f *liveQueueFixture) writeConfig(t *testing.T) {
 	t.Helper()
+	f.writeConfigPolicy(t, "manual", "maintainer")
+}
+
+// writeConfigPolicy persists the shared fixture config with the given merge
+// policy and startup responder; every queue member stays identical so the
+// tightening reload below can change only the protection list.
+func (f *liveQueueFixture) writeConfigPolicy(t *testing.T, policy, responder string) {
+	t.Helper()
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -392,8 +476,8 @@ func (f *liveQueueFixture) writeConfig(t *testing.T) {
 		"listen": fmt.Sprintf("127.0.0.1:%d", port),
 		"repos": []any{map[string]any{
 			"repo": liveQueueRepo, "enabled": true, "base_branch": "main",
-			"merge_policy": "manual", "github_comment_feedback": true,
-			"authorized_responders": []string{"maintainer"},
+			"merge_policy": policy, "github_comment_feedback": true,
+			"authorized_responders": []string{responder},
 			"git_merge_queue": map[string]any{
 				"remote": f.origin, "check_command": f.checkV1(),
 				"batch_size": 4, "parallel_checks": 2,
@@ -558,6 +642,20 @@ func liveQueueInt(t *testing.T, queue map[string]json.RawMessage, field string) 
 	return value
 }
 
+// liveJSONList decodes a served string list leniently, reporting nil while
+// the member is absent, so polling can wait for a tightened protection list
+// to publish.
+func liveJSONList(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var value []string
+	if json.Unmarshal(raw, &value) != nil {
+		return nil
+	}
+	return value
+}
+
 func liveJSONStrings(t *testing.T, raw json.RawMessage) []string {
 	t.Helper()
 	var value []string
@@ -567,22 +665,98 @@ func liveJSONStrings(t *testing.T, raw json.RawMessage) []string {
 	return value
 }
 
-// liveTaskState reads the seeded task's state from the store while the
+// liveQueueTaskID derives the seeded fixture task's stable identity.
+func liveQueueTaskID() string {
+	sum := sha256.Sum256([]byte(strings.ToLower(liveQueueRepo + "#1")))
+	return fmt.Sprintf("t-%x", sum[:16])
+}
+
+// liveTaskRow reads the seeded task's full row from the store while the
 // daemon serves it.
-func liveTaskState(t *testing.T, ctx context.Context, database string) string {
+func liveTaskRow(t *testing.T, ctx context.Context, database string) store.Task {
 	t.Helper()
 	db, err := store.OpenReadOnly(database)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sum := sha256.Sum256([]byte(strings.ToLower(liveQueueRepo + "#1")))
-	id := fmt.Sprintf("t-%x", sum[:16])
-	task, err := db.Task(ctx, id)
+	task, err := db.Task(ctx, liveQueueTaskID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return task.State
+	return task
+}
+
+// liveOpenAttention reads the seeded task's open attention, reporting false
+// while no approval flow is engaged for it.
+func liveOpenAttention(t *testing.T, ctx context.Context, database string) (store.Attention, bool) {
+	t.Helper()
+	db, err := store.OpenReadOnly(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	attention, err := db.OpenAttention(ctx, liveQueueTaskID())
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Attention{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return attention, true
+}
+
+// liveQueueEntry reads the seeded task's managed queue row on the fixture
+// lane, reporting false while the task has not been enqueued yet.
+func liveQueueEntry(t *testing.T, ctx context.Context, database, lane string) (store.MergeQueueEntry, bool) {
+	t.Helper()
+	db, err := store.OpenReadOnly(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	entry, err := db.MergeQueueEntry(ctx, lane, liveQueueTaskID())
+	if errors.Is(err, store.ErrNotFound) {
+		return store.MergeQueueEntry{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry, true
+}
+
+// liveLatestCommentAt returns the newest fake-gh comment's creation time, so
+// a test-written reply sorts strictly after every daemon-posted prompt.
+func liveLatestCommentAt(t *testing.T, ghHome string) time.Time {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(ghHome, "comments"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest time.Time
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(ghHome, "comments", entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var comment struct {
+			CreatedAt time.Time `json:"created_at"`
+		}
+		if err := json.Unmarshal(data, &comment); err != nil {
+			t.Fatal(err)
+		}
+		if comment.CreatedAt.After(latest) {
+			latest = comment.CreatedAt
+		}
+	}
+	return latest
+}
+
+// liveTaskState reads the seeded task's state from the store while the
+// daemon serves it.
+func liveTaskState(t *testing.T, ctx context.Context, database string) string {
+	t.Helper()
+	return liveTaskRow(t, ctx, database).State
 }
 
 // runTestGitQuiet reports "" instead of failing, for polling git state.
@@ -728,6 +902,169 @@ func TestDaemonSIGHUPReachesQueuePublishAndAuthorization(t *testing.T) {
 	}
 	if !liveLogHas(t, child, "queue_landing_observed") {
 		t.Fatal("daemon log lacks the queue landing observation")
+	}
+
+	if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	child.wait(t)
+	if child.err != nil {
+		t.Fatalf("daemon exit: %v", child.err)
+	}
+}
+
+// TestDaemonSIGHUPTightensQueueProtectionBeforePublish proves on one real
+// daemon PID that a SIGHUP-published protected-branch rule blocks a
+// previously reviewed candidate after its integration check but before the
+// managed queue's publish admission. The exact same candidate then waits in
+// the existing ready_to_merge approval flow with the protected-branch
+// evidence and an unchanged target tip, and exactly one exact approval of
+// the reviewed HEAD settles under the tightened snapshot and lands the
+// identical candidate exactly once, after which the daemon closes the source
+// issue. Unlike the reload scenarios above, the reload here never touches
+// responders, tuning or the check command: the protection list is the only
+// changed input.
+func TestDaemonSIGHUPTightensQueueProtectionBeforePublish(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fixture := newLiveProtectionFixture(t)
+	child := startSmokeChild(t, "daemon", "--config", fixture.path)
+	pid := child.cmd.Process.Pid
+	child.await(t, func(context.Context) bool {
+		return smokeNodeReady(ctx, fixture.baseURL, liveQueueNode)
+	})
+	alive := func() bool {
+		return !child.exited() && syscall.Kill(pid, 0) == nil
+	}
+	targetTip := func() string {
+		return runTestGitQuiet(fixture.origin, "rev-parse", "refs/heads/main")
+	}
+	lane := mergequeue.Lane(liveQueueRepo, "main", fixture.origin)
+
+	// The startup snapshot carries no branch protection, so the reviewed
+	// candidate runs unguarded: the served config exposes no
+	// protected_branches member and keeps the sole authorized responder.
+	startConfig := liveRepoConfig(t, ctx, fixture.baseURL)
+	if _, present := startConfig["protected_branches"]; present {
+		t.Fatalf("startup snapshot already protects branches: %s", string(startConfig["protected_branches"]))
+	}
+	if responders := liveJSONStrings(t, startConfig["authorized_responders"]); len(responders) != 1 || responders[0] != "maintainer" {
+		t.Fatalf("startup responders = %v, want [maintainer]", responders)
+	}
+
+	// The parked merge hand-off enters the managed queue on its own and the
+	// integration check blocks on the sentinel before any publish admission;
+	// the target still carries only the base commit.
+	liveAwait(t, child, "the queued check starts under the startup snapshot", liveSettleLimit, func() bool {
+		data, err := os.ReadFile(fixture.callLog)
+		return alive() && err == nil && bytes.Contains(data, []byte("v1-start"))
+	})
+	if tip := targetTip(); tip != fixture.baseSHA {
+		t.Fatalf("target moved before the tighten reload: tip %s, base %s", tip, fixture.baseSHA)
+	}
+
+	// A SIGHUP reload tightens the branch protection around the already
+	// queued candidate and nothing else; the served config proves the
+	// tightened rule is live while the responders stay authorized.
+	liveReload(t, child, fixture.path, fmt.Sprintf(`{"max_concurrent_tasks":1,"git_merge_queue_max_checks":2,
+		"repos":[{"repo":%q,"protected_branches":["main"]}],
+		"defaults":{"authorized_responders":["maintainer"]}}`, liveQueueRepo))
+	liveAwait(t, child, "the tighten reload applies", liveFastLimit, func() bool {
+		config := liveRepoConfig(t, ctx, fixture.baseURL)
+		branches, responders := liveJSONList(config["protected_branches"]), liveJSONList(config["authorized_responders"])
+		return alive() && liveLogHas(t, child, "config reload applied") &&
+			len(branches) == 1 && branches[0] == "main" &&
+			len(responders) == 1 && responders[0] == "maintainer"
+	})
+
+	// Releasing the sentinel finishes the check under the unchanged command;
+	// the publish admission must now reevaluate the tightened rule, block the
+	// previously reviewed candidate before any write, and route the exact
+	// candidate into the existing ready_to_merge approval flow instead.
+	if err := os.WriteFile(fixture.sentinel, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	landed := false
+	liveAwait(t, child, "the tightened rule blocks the candidate before publication", liveSettleLimit, func() bool {
+		if liveTaskRow(t, ctx, fixture.database).State == store.ReadyToMerge {
+			return alive()
+		}
+		if tip := targetTip(); tip != fixture.baseSHA {
+			landed = true
+			return true
+		}
+		return false
+	})
+	if landed {
+		t.Fatalf("the tightened branch rule failed to block the reviewed candidate: target tip %s landed instead of routing the task to approval", targetTip())
+	}
+	task := liveTaskRow(t, ctx, fixture.database)
+	if task.State != store.ReadyToMerge || task.ApprovedSHA != "" || task.ReviewedSHA != fixture.headSHA {
+		t.Fatalf("blocked task row drifted: state %s, approved %q, reviewed %q", task.State, task.ApprovedSHA, task.ReviewedSHA)
+	}
+	if tip := targetTip(); tip != fixture.baseSHA {
+		t.Fatalf("the target moved while the approval was pending: tip %s, base %s", tip, fixture.baseSHA)
+	}
+	attention, open := liveOpenAttention(t, ctx, fixture.database)
+	if !open || attention.Kind != store.AttentionReadyToMerge || attention.ExternalRefs["protected_branch"] != "main" {
+		t.Fatalf("the blocked candidate lacks the approval flow evidence: open=%v attention=%+v", open, attention)
+	}
+	if entry, queued := liveQueueEntry(t, ctx, fixture.database, lane); !queued || entry.Head != fixture.headSHA || entry.State != store.MergeQueued {
+		t.Fatalf("the blocked candidate's queue row is not parked on the reviewed head: queued=%v entry=%+v", queued, entry)
+	}
+
+	// The daemon prompts the existing approval flow on the source issue;
+	// one exact /approve from the still-authorized responder settles it.
+	liveAwait(t, child, "the approval prompt is posted", liveSettleLimit, func() bool {
+		data, err := os.ReadFile(filepath.Join(fixture.ghHome, "calls.log"))
+		return alive() && err == nil && bytes.Contains(data, []byte("POST repos/"+liveQueueRepo+"/issues/1/comments"))
+	})
+	fixture.writeComment(t, 3000, "maintainer", "/approve", liveLatestCommentAt(t, fixture.ghHome).Add(time.Second))
+
+	// The exact approval re-dispatches the identical candidate; the queue
+	// re-checks it under the unchanged command (the released sentinel lets
+	// the re-run pass) and the publish admission now sees the exact approval
+	// of the current reviewed HEAD.
+	liveAwait(t, child, "the exact approval settles and re-dispatches the same candidate", liveSettleLimit, func() bool {
+		task := liveTaskRow(t, ctx, fixture.database)
+		return alive() && task.ApprovedSHA == fixture.headSHA &&
+			(task.State == store.Merging || (task.State == store.Queued && task.ResumeState == store.Merging))
+	})
+	liveAwait(t, child, "the unchanged check re-run completes", liveSettleLimit, func() bool {
+		data, err := os.ReadFile(fixture.callLog)
+		return alive() && err == nil && bytes.Count(data, []byte("v1-ok")) >= 2
+	})
+
+	// The landing: the same candidate lands exactly once on the temporary
+	// bare remote, the task merges and the daemon closes the source issue.
+	liveAwait(t, child, "the queue lands the approved candidate", liveSettleLimit, func() bool {
+		return alive() && targetTip() != fixture.baseSHA
+	})
+	tip := targetTip()
+	firstParent := runTestGit(t, fixture.origin, "rev-parse", tip+"^1")
+	secondParent := runTestGit(t, fixture.origin, "rev-parse", tip+"^2")
+	commits := runTestGit(t, fixture.origin, "rev-list", "--count", fixture.baseSHA+".."+tip)
+	content := runTestGit(t, fixture.origin, "show", tip+":verified.txt")
+	if firstParent != fixture.baseSHA || secondParent != fixture.headSHA || commits != "2" || content != "approved change" {
+		t.Fatalf("the landing is not the single reviewed candidate: tip %s parents %s/%s commits %s content %q",
+			tip, firstParent, secondParent, commits, content)
+	}
+	if landings := liveLogCount(t, child, "queue_landing_observed"); landings != 1 {
+		t.Fatalf("the daemon observed %d queue landings, want exactly one", landings)
+	}
+	entry, queued := liveQueueEntry(t, ctx, fixture.database, lane)
+	if !queued || entry.State != store.MergeMerged || entry.Head != fixture.headSHA || entry.Candidate != tip || !entry.Managed {
+		t.Fatalf("the landed queue row lost the candidate identity: queued=%v entry=%+v tip=%s", queued, entry, tip)
+	}
+	liveAwait(t, child, "the task merges", liveSettleLimit, func() bool {
+		return alive() && liveTaskRow(t, ctx, fixture.database).State == store.Merged
+	})
+	liveAwait(t, child, "the source issue closes", liveFastLimit, func() bool {
+		state, err := os.ReadFile(filepath.Join(fixture.ghHome, "issue_state"))
+		return alive() && err == nil && strings.TrimSpace(string(state)) == "closed"
+	})
+	if syscall.Kill(pid, 0) != nil {
+		t.Fatalf("daemon %d did not serve the whole scenario on one PID", pid)
 	}
 
 	if err := child.cmd.Process.Signal(syscall.SIGTERM); err != nil {
