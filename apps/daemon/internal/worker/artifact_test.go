@@ -710,3 +710,92 @@ func TestWorkerArtifactsCLIParsing(t *testing.T) {
 		}
 	}
 }
+
+// TestWorkerArtifactGetLogRootFailureRecoveryIPC pins finding F6 through the
+// authenticated IPC: when the task log root cannot be opened — an on-disk
+// regular file standing in for any persistent open failure without
+// permission assumptions — or is not configured at all, artifact-get keeps
+// the evidence missing but names the actual bounded redacted cause with the
+// entry identity and offers only recovery for the root itself: never a
+// listing of the same unavailable root, never a generic retry. The exact-run
+// listing of the same run classifies the same root failure the same way,
+// while an ordinary missing entry behind an intact root keeps its valid
+// exact-run listing recovery.
+func TestWorkerArtifactGetLogRootFailureRecoveryIPC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	writeWorktreeFile(t, f.worktree, "evidence.log", "evidence\n")
+	put := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "evidence.log", Name: "evidence.log",
+	})
+	if put.Error != "" || put.Artifact == nil {
+		t.Fatalf("put: %+v", put)
+	}
+	blocked := filepath.Join(filepath.Dir(f.logRoot), "blocked-root-file")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := f.manager.opts.LogRoot
+	t.Cleanup(func() { f.manager.opts.LogRoot = previous })
+
+	for _, tc := range []struct{ name, root, cause string }{
+		{"log root is a regular file", blocked, "cannot open the log root: not a directory"},
+		{"log root is not configured", "", "log root is not configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.manager.opts.LogRoot = tc.root
+			get := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+				Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference, Offset: 0, Length: 4,
+			})
+			if get.Error == "" {
+				t.Fatal("artifact-get succeeded without an openable log root")
+			}
+			for _, want := range []string{
+				"Worker artifact read failed", f.actor.ID, fmt.Sprintf("run %d", f.turn.ID), "entry evidence.log",
+				tc.cause, "Recovery:", "restore the log root",
+			} {
+				if !strings.Contains(get.Error, want) {
+					t.Fatalf("diagnostic lost %q: %s", want, get.Error)
+				}
+			}
+			for _, banned := range []string{
+				"cv-worker artifacts", "lists surviving entries", "retry the bounded read",
+				f.logRoot, blocked,
+			} {
+				if strings.Contains(get.Error, banned) {
+					t.Fatalf("diagnostic suggests %q for an unavailable root: %s", banned, get.Error)
+				}
+			}
+			if strings.ContainsAny(get.Error, "\n\r") || len(get.Error) > 2048 {
+				t.Fatalf("diagnostic is not a bounded single line: %q", get.Error)
+			}
+			// The exact-run listing of the same run hits the same classified
+			// root failure and offers the same root recovery, never a retry.
+			list := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+				Op: artifactsOp, RequestID: uuid.NewString(), WorkerID: f.actor.ID, TurnID: f.turn.ID,
+			})
+			if list.Error == "" || !strings.Contains(list.Error, tc.cause) ||
+				!strings.Contains(list.Error, "Recovery:") || !strings.Contains(list.Error, "restore the log root") ||
+				strings.Contains(list.Error, "retry the bounded read once") || strings.Contains(list.Error, blocked) {
+				t.Fatalf("exact-run listing misclassified the root failure: %+v", list)
+			}
+		})
+	}
+
+	// The neighboring ordinary missing entry behind an intact root keeps
+	// its valid exact-run listing recovery.
+	f.manager.opts.LogRoot = previous
+	managed := filepath.Join(f.logRoot, "test__artifacts", fmt.Sprintf("issue-%d", f.task.IssueNumber),
+		"artifacts", f.actor.ID, strconv.FormatInt(f.turn.ID, 10), "evidence.log")
+	if err := os.Remove(managed); err != nil {
+		t.Fatal(err)
+	}
+	get := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference, Offset: 0, Length: 4,
+	})
+	if get.Error == "" || !strings.Contains(get.Error, "entry is missing") ||
+		!strings.Contains(get.Error, "cv-worker artifacts "+f.actor.ID+" --run-id "+strconv.FormatInt(f.turn.ID, 10)) {
+		t.Fatalf("ordinary missing entry lost its listing recovery: %q", get.Error)
+	}
+}

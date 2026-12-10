@@ -221,8 +221,16 @@ func (m *Manager) artifacts(ctx context.Context, taskID string, req Request) (Re
 	}
 	refs, more, err := runlog.ListArtifacts(m.opts.LogRoot, task, req.WorkerID, req.TurnID, int(req.Offset), runlog.MaxArtifactListEntries)
 	if err != nil {
-		return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID, err,
-			"retry the bounded read once, or continue without this evidence")
+		cause, recovery := err, "retry the bounded read once, or continue without this evidence"
+		var rootErr *runlog.ArtifactRootError
+		if errors.As(err, &rootErr) {
+			// The classified root-unavailable condition: the listing itself
+			// cannot succeed until access is restored, so only the root
+			// recovery is valid — never a retry against the same root.
+			cause, recovery = errors.New(rootErr.Detail),
+				"restore the log root with its owner, or continue without this evidence"
+		}
+		return Response{}, artifactsDiagnostic(req.WorkerID, req.TurnID, cause, recovery)
 	}
 	list := make([]listedArtifact, 0, len(refs))
 	for _, ref := range refs {
@@ -251,7 +259,9 @@ type listedArtifact struct {
 // bounded, secret-redacted single line naming the phase, the entry identity
 // (worker, run and name — the distinguishing segments of the reference
 // inside this authenticated task) and the concrete cause. Recovery is valid
-// only for the detected class: a missing entry gets the runnable exact-run
+// only for the detected class: an unavailable log root gets the restore-or-
+// leave-missing recovery of the root itself — never a listing of the same
+// closed root and never a retry — a missing entry gets the runnable exact-run
 // listing command with ref.WorkerID, an invalid offset gets the corrected
 // range guidance, a permanently unusable entry is left as missing evidence,
 // and only a wrapped concrete I/O failure — the one known-transient class —
@@ -265,14 +275,24 @@ func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
 	line = strings.TrimPrefix(line, ref.String()+": ")
 	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactOffsetInvalid.Error())
 	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactEntryUnusable.Error())
-	switch {
-	case errors.Is(cause, runlog.ErrArtifactEntryMissing):
-		recovery = "cv-worker artifacts " + ref.WorkerID + " --run-id " +
-			strconv.FormatInt(ref.TurnID, 10) + " lists surviving entries"
-	case errors.Is(cause, runlog.ErrArtifactOffsetInvalid):
-		recovery = "read a range with a non-negative offset below the retained size"
-	case errors.Is(cause, runlog.ErrArtifactEntryUnusable):
-		recovery = "treat the entry as missing evidence"
+	var rootErr *runlog.ArtifactRootError
+	if errors.As(cause, &rootErr) {
+		// The classified root-unavailable condition: the evidence stays
+		// missing, and the bounded path-free root detail replaces the
+		// wrapped text because no listing of the same root can help and no
+		// retry succeeds while the root stays closed.
+		line, recovery = rootErr.Detail,
+			"restore the log root with its owner, or leave the evidence missing until it is available"
+	} else {
+		switch {
+		case errors.Is(cause, runlog.ErrArtifactEntryMissing):
+			recovery = "cv-worker artifacts " + ref.WorkerID + " --run-id " +
+				strconv.FormatInt(ref.TurnID, 10) + " lists surviving entries"
+		case errors.Is(cause, runlog.ErrArtifactOffsetInvalid):
+			recovery = "read a range with a non-negative offset below the retained size"
+		case errors.Is(cause, runlog.ErrArtifactEntryUnusable):
+			recovery = "treat the entry as missing evidence"
+		}
 	}
 	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
 		"Worker artifact read failed (worker %s run %d entry %s): %s. Recovery: %s",

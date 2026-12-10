@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 
@@ -48,6 +49,15 @@ func resolveManagedArtifact(ctx context.Context, logRoot string, task store.Task
 	case runlog.ArtifactStatusOK:
 		return managedArtifactResolution{Status: runlog.ArtifactStatusOK}
 	case runlog.ArtifactStatusMissing:
+		if resolution.RootUnavailable {
+			// A root that is not configured or cannot be opened keeps the
+			// evidence missing but stays distinguishable from an ordinary
+			// missing entry: the advisory carries the actual bounded redacted
+			// root cause with the exact reference so no consumer is sent to
+			// list or retry against the same unavailable root.
+			return managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
+				Cause: summarizeArtifactCause(resolution.Cause + "; evidence stays missing until the log root is available: " + reference)}
+		}
 		return managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
 			Cause: summarizeArtifactCause("managed artifact entry is missing: " + reference)}
 	default:
@@ -148,10 +158,20 @@ func (c *TaskController) workerArtifactWake(messages []store.ActorMessage) strin
 func (c *TaskController) runArtifactPage(ctx context.Context, run workerRunRef) workerRunArtifacts {
 	refs, more, err := runlog.ListArtifacts(c.config.LogRoot, c.task, run.WorkerID, run.RunID, 0, workerArtifactWakePage)
 	if err != nil {
+		failure := "managed artifact discovery failed: " + err.Error() +
+			"; list exactly with cv-worker artifacts " + run.WorkerID + " --run-id " + strconv.FormatInt(run.RunID, 10)
+		var rootErr *runlog.ArtifactRootError
+		if errors.As(err, &rootErr) {
+			// The same classified root failure as the direct reads: the wake
+			// names the actual bounded redacted root cause and never directs
+			// the Lead to list the same unavailable root — only restoring
+			// access can still help, until then the evidence stays missing.
+			failure = "managed artifact discovery failed: " + rootErr.Detail +
+				"; evidence stays missing until the log root is available"
+		}
 		return workerRunArtifacts{
 			WorkerID: run.WorkerID, RunID: run.RunID,
-			Cause: summarizeArtifactCause("managed artifact discovery failed: " + err.Error() +
-				"; list exactly with cv-worker artifacts " + run.WorkerID + " --run-id " + strconv.FormatInt(run.RunID, 10)),
+			Cause: summarizeArtifactCause(failure),
 		}
 	}
 	page := workerRunArtifacts{WorkerID: run.WorkerID, RunID: run.RunID, Truncated: more}

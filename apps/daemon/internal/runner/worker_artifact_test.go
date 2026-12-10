@@ -1030,6 +1030,18 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 			if !strings.Contains(wake, tc.wantCause) || !strings.Contains(wake, "cv-worker artifacts") {
 				t.Fatalf("%s wake lost the bounded cause and next action: %s", tc.name, wake)
 			}
+			// F6: the same classified root failure must not leak the raw log
+			// root path, must carry the concrete root-open cause, and must
+			// not direct the Lead to list the same unavailable root.
+			if strings.Contains(wake, unavailable) {
+				t.Fatalf("%s wake leaked the unavailable log root path: %s", tc.name, wake)
+			}
+			if tc.logRoot != "" && !strings.Contains(wake, "cannot open the log root") {
+				t.Fatalf("%s wake lost the root-open cause: %s", tc.name, wake)
+			}
+			if strings.Contains(wake, "list exactly with cv-worker artifacts w-a --run-id 77") {
+				t.Fatalf("%s wake directs to listing the unavailable root: %s", tc.name, wake)
+			}
 			if strings.Contains(wake, `"reference"`) {
 				t.Fatalf("%s wake invented references: %s", tc.name, wake)
 			}
@@ -1061,5 +1073,40 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 	}
 	if !strings.Contains(wake, "managed artifact discovery failed") || !strings.Contains(wake, "cv-worker artifacts") {
 		t.Fatalf("redacted wake lost the cause and next action: %s", wake)
+	}
+	// The classified root failure keeps the concrete errno cause and never
+	// points at listing the same closed root.
+	if !strings.Contains(wake, "cannot open the log root") {
+		t.Fatalf("redacted wake lost the root-open cause: %s", wake)
+	}
+	if strings.Contains(wake, "list exactly with cv-worker artifacts w-a --run-id 77") {
+		t.Fatalf("redacted wake directs to listing the unavailable root: %s", wake)
+	}
+}
+
+// TestReviewArtifactLogRootFailureCause remaps the reviewer's F6 regression
+// to this checkout: a log root that cannot be opened — an on-disk regular
+// file standing in for any persistent open failure — must surface the
+// concrete bounded errno cause through both the Lead/Reviewer metadata
+// resolution and the direct bounded read, instead of flattening into one
+// ordinary missing entry that would send consumers to list the same
+// unavailable root.
+func TestReviewArtifactLogRootFailureCause(t *testing.T) {
+	task := store.Task{ID: "t-fixture", Repo: "test/fixture", IssueNumber: 425}
+	root := filepath.Join(t.TempDir(), "logs")
+	reference := retainFixtureArtifact(t, t.Context(), root, task, "w-unit", 5, "report.log", "evidence")
+	unavailable := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(unavailable, []byte("regular file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := runlog.ParseArtifactRef(reference)
+	resolution := resolveManagedArtifact(t.Context(), unavailable, task, reference, "w-unit")
+	_, _, readErr := runlog.ReadArtifactRange(unavailable, task, ref, 0, 1)
+	t.Logf("metadata=%+v direct=%v", resolution, readErr)
+	if resolution.Status != runlog.ArtifactStatusMissing ||
+		!strings.Contains(resolution.Cause, "not a directory") || !strings.Contains(resolution.Cause, reference) ||
+		strings.Contains(resolution.Cause, unavailable) || strings.ContainsAny(resolution.Cause, "\n\r") ||
+		readErr == nil || !strings.Contains(readErr.Error(), "not a directory") {
+		t.Fatal("log root open failure loses the concrete cause")
 	}
 }

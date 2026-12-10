@@ -437,6 +437,87 @@ func TestArtifactLogRootUnavailableFailsClosed(t *testing.T) {
 	}
 }
 
+// TestArtifactLogRootOpenFailureStaysDistinguishable pins review finding F6:
+// a log root that cannot be opened — an on-disk regular file standing in for
+// any persistent open failure without permission assumptions, or a root that
+// is not configured at all — keeps evidence missing but stays distinguishable
+// from an ordinary missing entry. The metadata resolution and the bounded
+// range read carry the concrete, path-free errno cause with the exact
+// reference, and the exact-run listing classifies the same root failure, so
+// no consumer is sent to list or retry against the same unavailable root.
+func TestArtifactLogRootOpenFailureStaysDistinguishable(t *testing.T) {
+	task := artifactTask()
+	root := filepath.Join(t.TempDir(), "logs")
+	source := filepath.Join(t.TempDir(), "x.txt")
+	if err := os.WriteFile(source, []byte("evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := RetainArtifact(root, task, "w-abc", 7, "x.txt", openArtifactSource(t, source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(t.TempDir(), "log-root-file")
+	if err := os.WriteFile(blocked, []byte("regular file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, root, cause string }{
+		{"root is a regular file", blocked, "cannot open the log root: not a directory"},
+		{"root is not configured", "", "log root is not configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := ResolveArtifact(tc.root, task, ref)
+			if resolved.Status != ArtifactStatusMissing || !resolved.RootUnavailable ||
+				!strings.Contains(resolved.Cause, tc.cause) || strings.ContainsAny(resolved.Cause, "\n\r") {
+				t.Fatalf("root-unavailable resolution flattened: %+v", resolved)
+			}
+			if tc.root != "" && strings.Contains(resolved.Cause, tc.root) {
+				t.Fatalf("resolution leaked the log root path: %+v", resolved)
+			}
+			_, _, readErr := ReadArtifactRange(tc.root, task, ref, 0, 4)
+			if readErr == nil || !strings.Contains(readErr.Error(), ref.String()) ||
+				!strings.Contains(readErr.Error(), tc.cause) || strings.ContainsAny(readErr.Error(), "\n\r") ||
+				strings.Contains(readErr.Error(), "entry is missing") {
+				t.Fatalf("root-unavailable range read lost the concrete cause: %v", readErr)
+			}
+			if !errors.Is(readErr, ErrArtifactRootUnavailable) || errors.Is(readErr, ErrArtifactEntryMissing) {
+				t.Fatalf("root-unavailable range read misclassified: %v", readErr)
+			}
+			if tc.root != "" && strings.Contains(readErr.Error(), tc.root) {
+				t.Fatalf("range read leaked the log root path: %v", readErr)
+			}
+			_, _, listErr := ListArtifacts(tc.root, task, "w-abc", 7, 0, MaxArtifactListEntries)
+			if listErr == nil || !strings.Contains(listErr.Error(), tc.cause) ||
+				!errors.Is(listErr, ErrArtifactRootUnavailable) ||
+				strings.ContainsAny(listErr.Error(), "\n\r") {
+				t.Fatalf("listing must carry the same root cause: %v", listErr)
+			}
+			if tc.root != "" && strings.Contains(listErr.Error(), tc.root) {
+				t.Fatalf("listing leaked the log root path: %v", listErr)
+			}
+		})
+	}
+	// The neighboring ordinary missing entry keeps its own class: with an
+	// intact root, the absent entry is a plain missing resolution whose
+	// listing is a valid empty page, not a root failure.
+	if err := os.Remove(filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7", "x.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusMissing || resolved.RootUnavailable ||
+		!strings.Contains(resolved.Cause, "entry is missing") || strings.Contains(resolved.Cause, "log root") {
+		t.Fatalf("ordinary missing entry misclassified: %+v", resolved)
+	}
+	_, _, readErr := ReadArtifactRange(root, task, ref, 0, 4)
+	if readErr == nil || !strings.Contains(readErr.Error(), "entry is missing") ||
+		strings.Contains(readErr.Error(), "log root") ||
+		!errors.Is(readErr, ErrArtifactEntryMissing) || errors.Is(readErr, ErrArtifactRootUnavailable) {
+		t.Fatalf("ordinary missing entry range read: %v", readErr)
+	}
+	refs, more, listErr := ListArtifacts(root, task, "w-abc", 7, 0, MaxArtifactListEntries)
+	if listErr != nil || more || len(refs) != 0 {
+		t.Fatalf("listing an emptied turn must stay an empty page: %+v more=%t (%v)", refs, more, listErr)
+	}
+}
+
 func TestRetainArtifactRejectsUnsafeIdentity(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "logs")
 	task := artifactTask()

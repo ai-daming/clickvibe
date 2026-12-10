@@ -86,6 +86,13 @@ var (
 	// lies outside the retained content. A caller input error, never
 	// retryable: only a corrected range can make progress.
 	ErrArtifactOffsetInvalid = errors.New("managed artifact offset is outside the retained content")
+	// ErrArtifactRootUnavailable marks a consumption-time read whose task
+	// log root is not configured or cannot be opened at all. Evidence stays
+	// missing, but the condition stays distinguishable from an ordinary
+	// missing entry: no listing of the same root can help until access is
+	// restored, so callers render recovery for the root itself instead of
+	// an entry listing or a retry against the same closed root.
+	ErrArtifactRootUnavailable = errors.New("log root is unavailable")
 )
 
 const (
@@ -522,7 +529,11 @@ func ListArtifacts(root string, task store.Task, workerID string, turnID int64, 
 	}
 	scope, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, false, fmt.Errorf("runlog: open artifact scope: %w", err)
+		detail := "cannot open the log root: " + artifactErrnoDetail(err)
+		if root == "" {
+			detail = "log root is not configured"
+		}
+		return nil, false, fmt.Errorf("runlog: list artifact entries: %w", &ArtifactRootError{Detail: detail})
 	}
 	defer scope.Close()
 	entries, err := func() ([]os.DirEntry, error) {
@@ -578,6 +589,12 @@ type ArtifactResolution struct {
 	Status string
 	Size   int64
 	Cause  string
+	// RootUnavailable reports that resolution could not reach the log scope
+	// at all: the root is not configured or cannot be opened. The status
+	// stays Missing — an unavailable root never proves or disproves an
+	// entry — while the flag lets callers offer recovery for the root
+	// instead of an entry listing that would hit the same closed root.
+	RootUnavailable bool
 }
 
 const (
@@ -586,15 +603,33 @@ const (
 	ArtifactStatusInvalid = "invalid"
 )
 
+// ArtifactRootError carries the bounded, path-free detail of one
+// root-unavailable read: the concrete errno text of the actual open
+// failure, or the notice that the root is not configured at all. It always
+// unwraps to ErrArtifactRootUnavailable, so callers classify the condition
+// with errors.Is while errors.As yields the concrete detail for
+// task-authenticated diagnostics.
+type ArtifactRootError struct {
+	// Detail is the bounded, single-line, path-free root failure cause.
+	Detail string
+}
+
+func (e *ArtifactRootError) Error() string {
+	return ErrArtifactRootUnavailable.Error() + ": " + e.Detail
+}
+
+func (e *ArtifactRootError) Unwrap() error { return ErrArtifactRootUnavailable }
+
 // ResolveArtifact resolves the exact managed entry of ref under the task's
 // log scope. It is metadata-only and never reads content. The cause names
 // the resolution phase and the actual distinguishable failure — a missing
-// entry is ArtifactStatusMissing, any other inspection or open failure is
-// ArtifactStatusInvalid with the bounded concrete cause — while the exact
-// reference is supplied by the caller's rendering (runlog range-read errors
-// and worker diagnostics carry it once). A missing or unreadable entry is
-// a resolution result, not a proof: callers must treat it as missing
-// evidence.
+// entry is ArtifactStatusMissing, a root that is not configured or cannot
+// be opened is ArtifactStatusMissing with RootUnavailable set, and any
+// other inspection or open failure is ArtifactStatusInvalid with the
+// bounded concrete cause — while the exact reference is supplied by the
+// caller's rendering (runlog range-read errors and worker diagnostics carry
+// it once). A missing, unreachable or unreadable entry is a resolution
+// result, not a proof: callers must treat it as missing evidence.
 func ResolveArtifact(root string, task store.Task, ref ArtifactRef) ArtifactResolution {
 	resolution, _ := resolveArtifactEntry(root, task, ref)
 	return resolution
@@ -606,7 +641,7 @@ func ResolveArtifact(root string, task store.Task, ref ArtifactRef) ArtifactReso
 // other I/O failure without naming paths or repeating the reference.
 func resolveArtifactEntry(root string, task store.Task, ref ArtifactRef) (ArtifactResolution, string) {
 	if root == "" {
-		return ArtifactResolution{Status: ArtifactStatusMissing,
+		return ArtifactResolution{Status: ArtifactStatusMissing, RootUnavailable: true,
 			Cause: "managed artifact resolution is unavailable: log root is not configured"}, "log root is not configured"
 	}
 	relDir, err := artifactRelDir(task, ref.WorkerID, ref.TurnID)
@@ -617,7 +652,7 @@ func resolveArtifactEntry(root string, task store.Task, ref ArtifactRef) (Artifa
 	scope, err := os.OpenRoot(root)
 	if err != nil {
 		detail := "cannot open the log root: " + artifactErrnoDetail(err)
-		return ArtifactResolution{Status: ArtifactStatusMissing,
+		return ArtifactResolution{Status: ArtifactStatusMissing, RootUnavailable: true,
 			Cause: "managed artifact resolution " + detail}, detail
 	}
 	defer scope.Close()
@@ -654,12 +689,17 @@ func resolveArtifactEntry(root string, task store.Task, ref ArtifactRef) (Artifa
 
 // artifactErrnoDetail reduces an I/O failure to its concrete, bounded,
 // path-free cause: the errno text when one is available, otherwise the
-// folded single-line error. Not-found therefore stays distinguishable from
-// every other I/O failure without leaking local paths into shared evidence.
+// folded single-line error of the innermost cause. Not-found therefore
+// stays distinguishable from every other I/O failure without leaking local
+// paths into shared evidence — including open-root failures whose concrete
+// errno text rides plain wrappers instead of an exposed errno value.
 func artifactErrnoDetail(err error) string {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		return errno.Error()
+	}
+	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(inner) {
+		err = inner
 	}
 	return artifactCauseLine(err.Error())
 }
@@ -682,6 +722,14 @@ func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, le
 	length = min(length, MaxArtifactReadLength)
 	resolved, detail := resolveArtifactEntry(root, task, ref)
 	if resolved.Status != ArtifactStatusOK {
+		if resolved.RootUnavailable {
+			// An unavailable root keeps the evidence missing but stays
+			// distinguishable from an ordinary missing entry: the bounded
+			// path-free cause rides a classified error so no caller can
+			// mistake a closed root for an entry a listing could still find.
+			return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w",
+				reference, &ArtifactRootError{Detail: detail})
+		}
 		if resolved.Status == ArtifactStatusMissing {
 			return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w", reference, ErrArtifactEntryMissing)
 		}
@@ -697,7 +745,11 @@ func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, le
 	}
 	scope, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, false, fmt.Errorf("runlog: managed artifact read of %s cannot open the log root: %w", reference, err)
+		// The root closed between resolution and the range open: the same
+		// classified root-unavailable condition as the resolution phase,
+		// with the same bounded path-free errno cause.
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w",
+			reference, &ArtifactRootError{Detail: "cannot open the log root: " + artifactErrnoDetail(err)})
 	}
 	defer scope.Close()
 	file, err := scope.OpenFile(filepath.Join(relDir, ref.Name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
