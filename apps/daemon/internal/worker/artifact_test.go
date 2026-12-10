@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +200,89 @@ func TestWorkerArtifactPutGetIPC(t *testing.T) {
 	}
 }
 
+// TestWorkerArtifactPutRejectsChangedSameSizeContent reproduces finding F3
+// end to end through the normal Worker IPC: an independently submitted
+// request (different request id) publishing a different content of exactly
+// the retained length must conflict instead of reporting success with the
+// old reference, the completed entry keeps its exact bytes, the durable
+// same-request-id journal replay still reconciles, and the Lead keeps
+// reading the completed evidence after the worker worktree is closed.
+func TestWorkerArtifactPutRejectsChangedSameSizeContent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	put := func(requestID, content string) Response {
+		writeWorktreeFile(t, f.worktree, "fixed.log", content)
+		return postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+			Op: artifactPutOp, RequestID: requestID, Path: "fixed.log", Name: "fixed.log",
+		})
+	}
+	firstID, conflictingID, retryID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	first := put(firstID, "case PASS")
+	if first.Error != "" || first.Artifact == nil {
+		t.Fatalf("initial retention failed: %s", first.Error)
+	}
+	ref, ok := runlog.ParseArtifactRef(first.Artifact.Reference)
+	if !ok || ref.Size != int64(len("case PASS")) {
+		t.Fatalf("published reference: %+v (%+v)", ref, first.Artifact)
+	}
+
+	// F3: same name, same length, changed bytes, independent request id.
+	second := put(conflictingID, "case FAIL")
+	if second.Error == "" || second.Artifact != nil {
+		t.Fatalf("equal-length changed content must conflict: %+v", second)
+	}
+	if !strings.Contains(second.Error, "fixed.log") || !strings.Contains(second.Error, "different completed entry") ||
+		!strings.Contains(second.Error, "Recovery:") || !strings.Contains(second.Error, "choose a new --name") {
+		t.Fatalf("conflict must name the collision and a valid recovery: %q", second.Error)
+	}
+	if strings.ContainsAny(second.Error, "\n\r") || len(second.Error) > 2048 {
+		t.Fatalf("conflict diagnostic is not a bounded single line: %q", second.Error)
+	}
+
+	// The completed reference keeps its exact bytes and stays Lead-readable.
+	get := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: first.Artifact.Reference, Offset: 0, Length: 9,
+	})
+	if get.Error != "" || string(get.ArtifactData) != "case PASS" {
+		t.Fatalf("Lead read of the completed reference: %q (%+v)", get.ArtifactData, get)
+	}
+	stored, err := os.ReadFile(filepath.Join(f.logRoot, "test__artifacts", "issue-5", "artifacts", f.actor.ID,
+		strconv.FormatInt(f.turn.ID, 10), "fixed.log"))
+	if err != nil || string(stored) != "case PASS" {
+		t.Fatalf("managed entry bytes: %q (%v)", stored, err)
+	}
+
+	// The original content under a new request id still reconciles
+	// idempotently to the completed reference (an independent retry of the
+	// same publication, decided by bytes, not by length).
+	again := put(retryID, "case PASS")
+	if again.Error != "" || again.Artifact == nil || again.Artifact.Reference != first.Artifact.Reference {
+		t.Fatalf("idempotent independent retry: %+v", again)
+	}
+
+	// The durable same-request-id journal replay is untouched by the fix:
+	// the first request replays its completed response verbatim.
+	replay := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: firstID, Path: "fixed.log", Name: "fixed.log",
+	})
+	if replay.Error != "" || replay.Artifact == nil || replay.Artifact.Reference != first.Artifact.Reference {
+		t.Fatalf("same-request-id journal replay: %+v", replay)
+	}
+
+	// Retention evidence outlives the worker worktree: after close the
+	// Lead still reads the completed reference with its exact bytes.
+	if err := os.RemoveAll(f.worktree); err != nil {
+		t.Fatal(err)
+	}
+	get = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: first.Artifact.Reference, Offset: 5, Length: 4,
+	})
+	if get.Error != "" || string(get.ArtifactData) != "PASS" {
+		t.Fatalf("post-close Lead read: %q (%+v)", get.ArtifactData, get)
+	}
+}
+
 func TestWorkerArtifactPutRejectsUnsafePathsAndIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -221,7 +305,7 @@ func TestWorkerArtifactPutRejectsUnsafePathsAndIdentity(t *testing.T) {
 		{"absolute escape", filepath.Join(f.lead, "base"), "worktree"},
 		{"runtime root", filepath.Join(filepath.Dir(f.lead), ".cv-worker", filepath.Base(f.lead)), "worktree"},
 		{"worktree root", f.lead, "worktree"},
-		{"missing file", "nope.txt", "unavailable"},
+		{"missing file", "nope.txt", "does not exist"},
 	} {
 		resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
 			Op: artifactPutOp, RequestID: uuid.NewString(), Path: tc.path, Name: "x.txt",
@@ -230,6 +314,35 @@ func TestWorkerArtifactPutRejectsUnsafePathsAndIdentity(t *testing.T) {
 			t.Fatalf("%s put: %+v (want %q)", tc.name, resp, tc.want)
 		}
 	}
+	// The actual open failure names its phase; the confinement refusals of
+	// artifactWorktreeRel happen before any open and keep their wording.
+	resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "nope.txt", Name: "x.txt",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "source open") {
+		t.Fatalf("missing-file put lost the phase: %+v", resp)
+	}
+
+	// A not-found source is distinguishable from any other open failure:
+	// a permission-denied source keeps the concrete errno cause, and every
+	// diagnostic stays one bounded single line with a recovery action.
+	if err := os.Chmod(filepath.Join(f.worktree, "inside.txt"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(f.worktree, "inside.txt"), 0o600) })
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "inside.txt", Name: "denied.txt",
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "permission denied") ||
+		strings.Contains(resp.Error, "does not exist") {
+		t.Fatalf("denied source put lost the concrete cause: %+v", resp)
+	}
+	if strings.ContainsAny(resp.Error, "\n\r") || len(resp.Error) > 2048 || !strings.Contains(resp.Error, "Recovery:") {
+		t.Fatalf("source-open diagnostic is not a bounded single line with recovery: %q", resp.Error)
+	}
+	if err := os.Chmod(filepath.Join(f.worktree, "inside.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// A symlink inside the worktree pointing at a private runtime file is
 	// refused by the confined open, not followed.
@@ -237,7 +350,7 @@ func TestWorkerArtifactPutRejectsUnsafePathsAndIdentity(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(f.worktree, "leak.txt")); err != nil {
 		t.Fatal(err)
 	}
-	resp := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+	resp = postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
 		Op: artifactPutOp, RequestID: uuid.NewString(), Path: "leak.txt", Name: "leak.txt",
 	})
 	if resp.Error == "" || !strings.Contains(resp.Error, "worktree") {
@@ -320,6 +433,30 @@ func TestWorkerArtifactGetRejectsForeignReferences(t *testing.T) {
 	})
 	if resp.Error == "" || !strings.Contains(resp.Error, "missing") {
 		t.Fatalf("missing entry read: %+v", resp)
+	}
+	// The direct read failure keeps the concrete reference and phase in one
+	// bounded redacted line, distinguishes not-found from other I/O, and
+	// offers only a recovery valid for the Lead's read-only position.
+	if !strings.Contains(resp.Error, missing.String()) || !strings.Contains(resp.Error, "Recovery:") ||
+		strings.ContainsAny(resp.Error, "\n\r") || len(resp.Error) > 2048 ||
+		!strings.Contains(resp.Error, "--run-id 999999") {
+		t.Fatalf("missing-entry diagnostic: %q", resp.Error)
+	}
+	// A size-mismatched entry reads as invalid evidence with its own cause,
+	// clearly distinct from a missing entry.
+	replaced := ref
+	managed := filepath.Join(f.logRoot, "test__artifacts", "issue-5", "artifacts", f.actor.ID, strconv.FormatInt(f.turn.ID, 10), "evi.txt")
+	if err := os.WriteFile(managed, []byte("replaced"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: replaced.String(), Offset: 0, Length: 8,
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "size") || strings.Contains(resp.Error, "is missing") {
+		t.Fatalf("replaced entry read: %+v", resp)
+	}
+	if strings.ContainsAny(resp.Error, "\n\r") || !strings.Contains(resp.Error, "retry once") {
+		t.Fatalf("invalid-entry diagnostic: %q", resp.Error)
 	}
 }
 

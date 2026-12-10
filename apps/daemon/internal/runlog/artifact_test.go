@@ -1,9 +1,11 @@
 package runlog
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -89,8 +91,9 @@ func TestRetainArtifactPublishesAndReadsBoundedRanges(t *testing.T) {
 		t.Fatalf("end offset: %d bytes more=%t (%v)", len(data), more, err)
 	}
 	// Reads clamp to the recorded size and to the bounded per-request length.
-	if _, _, err := ReadArtifactRange(root, task, ref, ref.Size+1, DefaultArtifactReadLength); err == nil {
-		t.Fatal("offset past the retained content must fail")
+	if _, _, err := ReadArtifactRange(root, task, ref, ref.Size+1, DefaultArtifactReadLength); err == nil ||
+		!strings.Contains(err.Error(), ref.String()) || !strings.Contains(err.Error(), "past the retained content") {
+		t.Fatalf("offset past the retained content must fail naming the reference: %v", err)
 	}
 	data, more, err = ReadArtifactRange(root, task, ref, 0, 1<<20)
 	if err != nil || len(data) != MaxArtifactReadLength || !more {
@@ -105,6 +108,8 @@ func TestRetainArtifactImmutablePublication(t *testing.T) {
 	dir := t.TempDir()
 	first := filepath.Join(dir, "a")
 	second := filepath.Join(dir, "b")
+	equalLength := filepath.Join(dir, "c")
+	firstPass := filepath.Join(dir, "d")
 	if err := os.WriteFile(first, []byte("original evidence\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +117,8 @@ func TestRetainArtifactImmutablePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Same name and size is an idempotent retry of the same slot.
+	// Same name and size is an idempotent retry of the same slot: equal
+	// size never stands for equal content, so the decision compares bytes.
 	if again, err := RetainArtifact(root, task, "w-abc", 7, "report.txt", openArtifactSource(t, first)); err != nil || again != ref {
 		t.Fatalf("idempotent retry: %+v (%v)", again, err)
 	}
@@ -120,12 +126,141 @@ func TestRetainArtifactImmutablePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := RetainArtifact(root, task, "w-abc", 7, "report.txt", openArtifactSource(t, second)); err == nil ||
-		!strings.Contains(err.Error(), "already retained") || !strings.Contains(err.Error(), ref.String()) {
+		!errors.Is(err, ErrArtifactNameRetained) || !strings.Contains(err.Error(), ref.String()) {
 		t.Fatalf("conflicting publication must refuse and name the existing entry: %v", err)
 	}
-	stored, err := os.ReadFile(filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7", "report.txt"))
+	// F3: a different content of exactly the retained length is an
+	// independent publish, not a retry of the same publication — it must
+	// conflict instead of reporting success with the old reference.
+	if err := os.WriteFile(firstPass, []byte("case PASS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(equalLength, []byte("case FAIL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root2 := filepath.Join(t.TempDir(), "logs2")
+	firstRef, err := RetainArtifact(root2, task, "w-abc", 7, "report.txt", openArtifactSource(t, firstPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RetainArtifact(root2, task, "w-abc", 7, "report.txt", openArtifactSource(t, equalLength)); err == nil ||
+		!errors.Is(err, ErrArtifactNameRetained) {
+		t.Fatalf("equal-length different content must conflict: %v", err)
+	} else if !strings.Contains(err.Error(), "different content") ||
+		!strings.Contains(err.Error(), "already holds this name") ||
+		!strings.Contains(err.Error(), firstRef.String()) {
+		t.Fatalf("conflict must name the collision and the existing entry: %v", err)
+	}
+	stored, err := os.ReadFile(filepath.Join(root2, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7", "report.txt"))
+	if err != nil || string(stored) != "case PASS" {
+		t.Fatalf("completed reference was overwritten: %q (%v)", stored, err)
+	}
+	// The original content still reconciles idempotently after the refused
+	// independent publish (durable same-publication recovery), and the
+	// refused content stays refused.
+	if again, err := RetainArtifact(root2, task, "w-abc", 7, "report.txt", openArtifactSource(t, firstPass)); err != nil || again != firstRef {
+		t.Fatalf("idempotent retry after conflict: %+v (%v)", again, err)
+	}
+	if _, err := RetainArtifact(root2, task, "w-abc", 7, "report.txt", openArtifactSource(t, equalLength)); !errors.Is(err, ErrArtifactNameRetained) {
+		t.Fatalf("conflicting content must stay refused: %v", err)
+	}
+	stored, err = os.ReadFile(filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7", "report.txt"))
 	if err != nil || string(stored) != "original evidence\n" {
 		t.Fatalf("completed reference was overwritten: %q (%v)", stored, err)
+	}
+}
+
+// TestRetainArtifactConcurrentPublication pins the concurrent-publication
+// invariant behind the F3 fix: publishers racing on one name resolve their
+// collisions by actual content, the winning entry is never overwritten,
+// identical-content publishers reconcile to one reference, and every other
+// publisher is refused with a conflict that names the completed entry.
+func TestRetainArtifactConcurrentPublication(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	dir := t.TempDir()
+	sources := map[string]string{
+		"winner": "winner evidence 000\n", "twin-a": "twin-x evidence 000\n",
+		"twin-b": "twin-x evidence 000\n", "loser": "loser evidence 0000\n",
+	}
+	open := func(name string) *os.File {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(sources[name]), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return openArtifactSource(t, path)
+	}
+	type outcome struct {
+		label string
+		ref   ArtifactRef
+		err   error
+	}
+	barrier := make(chan struct{})
+	results := make(chan outcome, len(sources))
+	var wg sync.WaitGroup
+	for label := range sources {
+		wg.Add(1)
+		go func(label string, src *os.File) {
+			defer wg.Done()
+			<-barrier
+			ref, err := RetainArtifact(root, task, "w-race", 3, "shared.bin", src)
+			results <- outcome{label: label, ref: ref, err: err}
+		}(label, open(label))
+	}
+	close(barrier)
+	wg.Wait()
+	close(results)
+	// Whoever completed the link wins; the stored bytes say whose content
+	// won and therefore which publishers must reconcile idempotently.
+	managed := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-race", "3", "shared.bin")
+	stored, err := os.ReadFile(managed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winningContent := string(stored)
+	var completed ArtifactRef
+	conflicts, reconciled := 0, 0
+	for o := range results {
+		if sources[o.label] == winningContent {
+			if o.err != nil {
+				t.Fatalf("identical publisher %s: %v", o.label, o.err)
+			}
+			if completed.Size != 0 && completed != o.ref {
+				t.Fatalf("identical publishers diverge: %+v vs %+v", completed, o.ref)
+			}
+			completed = o.ref
+			reconciled++
+			continue
+		}
+		if o.err == nil || !errors.Is(o.err, ErrArtifactNameRetained) ||
+			!strings.Contains(o.err.Error(), "different content") {
+			t.Fatalf("publisher %s must conflict: %+v (%v)", o.label, o.ref, o.err)
+		}
+		conflicts++
+	}
+	if completed.Size != int64(len(winningContent)) || reconciled+conflicts != len(sources) ||
+		reconciled != 1 && reconciled != 2 {
+		t.Fatalf("race outcomes: completed=%+v reconciled=%d conflicts=%d", completed, reconciled, conflicts)
+	}
+	if resolved := ResolveArtifact(root, task, completed); resolved.Status != ArtifactStatusOK {
+		t.Fatalf("completed entry must resolve: %+v", resolved)
+	}
+	// Identical content reconciles idempotently after the race; different
+	// content stays refused without touching the completed entry.
+	againPath := filepath.Join(dir, "again-source")
+	if err := os.WriteFile(againPath, []byte(winningContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := RetainArtifact(root, task, "w-race", 3, "shared.bin", openArtifactSource(t, againPath)); err != nil || again != completed {
+		t.Fatalf("post-race idempotent retry: %+v (%v)", again, err)
+	}
+	if _, err := RetainArtifact(root, task, "w-race", 3, "shared.bin", open("post-race-loser")); !errors.Is(err, ErrArtifactNameRetained) {
+		t.Fatalf("post-race conflicting content: %v", err)
+	}
+	stored, err = os.ReadFile(managed)
+	if err != nil || string(stored) != winningContent {
+		t.Fatalf("conflicting retry overwrote the completed entry: %q (%v)", stored, err)
 	}
 }
 
@@ -176,6 +311,11 @@ func TestRetainArtifactSparseGBScale(t *testing.T) {
 	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusOK {
 		t.Fatalf("sparse resolution: %+v", resolved)
 	}
+	// The collision comparison also works at GB scale: an identical
+	// re-retain reconciles idempotently without a dense rewrite.
+	if again, err := RetainArtifact(root, task, "w-abc", 9, "sparse.bin", openArtifactSource(t, source)); err != nil || again != ref {
+		t.Fatalf("GB-scale idempotent retry: %+v (%v)", again, err)
+	}
 }
 
 // allocatedBlocks reports the on-disk block count of path, or -1 when the
@@ -205,24 +345,36 @@ func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	managed := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "3", "evidence.txt")
-	// Missing: the entry is gone (old post-close behavior, now explicit).
+	// Missing: the entry is gone (old post-close behavior, now explicit);
+	// the cause names the resolution phase and stays a bounded single line
+	// distinguishable from every other I/O failure.
 	if err := os.Remove(managed); err != nil {
 		t.Fatal(err)
 	}
-	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusMissing {
+	resolved := ResolveArtifact(root, task, ref)
+	if resolved.Status != ArtifactStatusMissing ||
+		!strings.Contains(resolved.Cause, "resolution") || !strings.Contains(resolved.Cause, "missing") ||
+		strings.ContainsAny(resolved.Cause, "\n\r") {
 		t.Fatalf("removed entry: %+v", resolved)
 	}
-	if _, _, err := ReadArtifactRange(root, task, ref, 0, 16); err == nil || !strings.Contains(err.Error(), "missing") {
+	if _, _, err := ReadArtifactRange(root, task, ref, 0, 16); err == nil ||
+		!strings.Contains(err.Error(), "missing") || !strings.Contains(err.Error(), ref.String()) ||
+		!errors.Is(err, ErrArtifactEntryMissing) {
 		t.Fatalf("range read of a missing entry: %v", err)
 	}
 	// Replaced: same name, different size must not validate against the
-	// recorded reference.
+	// recorded reference; the read error carries the entry detail.
 	if err := os.WriteFile(managed, []byte("replaced"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusInvalid ||
 		!strings.Contains(resolved.Cause, "size") {
 		t.Fatalf("replaced entry: %+v", resolved)
+	}
+	if _, _, err := ReadArtifactRange(root, task, ref, 0, 16); err == nil ||
+		!strings.Contains(err.Error(), "size") || !strings.Contains(err.Error(), ref.String()) ||
+		errors.Is(err, ErrArtifactEntryMissing) {
+		t.Fatalf("range read of a replaced entry: %v", err)
 	}
 	// Symlinked or non-regular entries are refused outright.
 	if err := os.Remove(managed); err != nil {
@@ -231,17 +383,20 @@ func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
 	if err := os.Symlink(source, managed); err != nil {
 		t.Fatal(err)
 	}
-	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusInvalid {
+	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusInvalid ||
+		!strings.Contains(resolved.Cause, "regular file") {
 		t.Fatalf("symlinked entry: %+v", resolved)
 	}
-	// Unreadable entries are invalid, never proof.
+	// Unreadable entries are invalid, never proof, with the concrete errno
+	// cause that distinguishes them from a missing entry.
 	if err := os.Remove(managed); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(managed, []byte("evidence\n"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusInvalid {
+	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusInvalid ||
+		!strings.Contains(resolved.Cause, "permission denied") || strings.ContainsAny(resolved.Cause, "\n\r") {
 		t.Fatalf("unreadable entry: %+v", resolved)
 	}
 	if err := os.Chmod(managed, 0o600); err != nil {
@@ -259,8 +414,13 @@ func TestArtifactLogRootUnavailableFailsClosed(t *testing.T) {
 	task := artifactTask()
 	ref := ArtifactRef{TaskID: task.ID, WorkerID: "w-abc", TurnID: 1, Size: 4,
 		PubID: artifactPubID(task.ID, "w-abc", 1, 4), Name: "x.txt"}
-	if resolved := ResolveArtifact("", task, ref); resolved.Status != ArtifactStatusMissing {
+	if resolved := ResolveArtifact("", task, ref); resolved.Status != ArtifactStatusMissing ||
+		!strings.Contains(resolved.Cause, "log root") {
 		t.Fatalf("empty log root: %+v", resolved)
+	}
+	if _, _, err := ReadArtifactRange("", task, ref, 0, 4); err == nil ||
+		!strings.Contains(err.Error(), ref.String()) {
+		t.Fatalf("range read without a log root must name the reference: %v", err)
 	}
 	source := filepath.Join(t.TempDir(), "x.txt")
 	if err := os.WriteFile(source, []byte("data"), 0o600); err != nil {

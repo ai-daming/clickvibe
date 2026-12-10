@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -73,7 +75,7 @@ func (m *Manager) artifactPut(ctx context.Context, taskID string, req Request) (
 	// writer appears; the regular-file check below rejects it instead.
 	src, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return Response{}, fmt.Errorf("Worker artifact retention: artifact source is unavailable inside this Worker's worktree")
+		return Response{}, artifactSourceOpenDiagnostic(rel, err)
 	}
 	defer src.Close()
 	info, err := src.Stat()
@@ -88,9 +90,54 @@ func (m *Manager) artifactPut(ctx context.Context, taskID string, req Request) (
 	}
 	ref, err := runlog.RetainArtifact(m.opts.LogRoot, task, actorID, turn.ID, req.Name, src)
 	if err != nil {
-		return Response{}, err
+		return Response{}, artifactPublicationDiagnostic(req.Name, turn.ID, err)
 	}
 	return Response{Artifact: &ArtifactResult{Reference: ref.String(), Size: ref.Size}}, nil
+}
+
+// artifactSourceOpenDiagnostic renders a failed source open as one bounded,
+// secret-redacted single line naming the phase, the requested path and the
+// actual distinguishable cause: a not-found source is separate from any
+// other open failure, and both keep the worktree boundary in the message so
+// the recovery action can only ever point inside the Worker's own worktree.
+func artifactSourceOpenDiagnostic(rel string, err error) error {
+	cause, recovery := "cannot be opened inside this Worker's worktree",
+		"restore the file inside this Worker's worktree, then retry with a new request id"
+	if errors.Is(err, os.ErrNotExist) {
+		cause = "does not exist inside this Worker's worktree"
+		recovery = "check --path against the worktree root, then retry with a new request id"
+	}
+	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
+		"Worker artifact retention failed (phase source open, path %s): source %s: %v. Recovery: %s",
+		rel, cause, err, recovery)))
+}
+
+// artifactPublicationDiagnostic renders a refused or failed managed
+// publication as one bounded, secret-redacted single line naming the phase
+// and the managed name. Only a recovery action valid for the detected
+// condition is offered: a conflict against a completed entry gets the
+// rename-or-cite recovery (the collision lives in the Worker's own turn
+// slot, so the name is the actionable identity and the runlog error keeps
+// the full reference for bounded rendering), an unpublishable entry gets
+// the cannot-replace recovery, and every other publication failure gets the
+// fresh-request-id recovery of a durable failure — the journal replays the
+// same request id verbatim, so only a new id can make progress.
+func artifactPublicationDiagnostic(name string, turnID int64, err error) error {
+	recovery := "check worker status, then retry with a new request id"
+	line := err.Error()
+	line = strings.TrimPrefix(line, "runlog: ")
+	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactNameRetained.Error())
+	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactEntryNotPublishable.Error())
+	switch {
+	case errors.Is(err, runlog.ErrArtifactNameRetained):
+		recovery = "choose a new --name, or keep citing the existing reference from the first retention"
+		line = fmt.Sprintf("name %q is already retained in run %d with a different completed entry", name, turnID)
+	case errors.Is(err, runlog.ErrArtifactEntryNotPublishable):
+		recovery = "choose a different --name; the existing entry cannot be replaced"
+		line = fmt.Sprintf("name %q cannot be retained over the existing non-regular entry in run %d", name, turnID)
+	}
+	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
+		"Worker artifact retention failed (phase managed publication): %s. Recovery: %s", line, recovery)))
 }
 
 // artifactWorktreeRel resolves the requested path to a worktree-relative
@@ -130,7 +177,7 @@ func (m *Manager) artifactGet(ctx context.Context, taskID string, req Request) (
 	}
 	data, more, err := runlog.ReadArtifactRange(m.opts.LogRoot, task, ref, req.Offset, req.Length)
 	if err != nil {
-		return Response{}, err
+		return Response{}, artifactReadDiagnostic(ref, err)
 	}
 	resp := Response{ArtifactData: data}
 	if more {
@@ -198,6 +245,28 @@ type listedArtifact struct {
 	Reference string `json:"reference"`
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
+}
+
+// artifactReadDiagnostic renders a failed direct artifact-get as one
+// bounded, secret-redacted single line naming the phase, the exact
+// reference and the concrete cause. A missing entry is distinguished from
+// any other I/O failure and only gets a recovery action that is valid for
+// the Lead's read-only position in the current state. The reference rides
+// exactly once — stripped from the runlog cause and prepended here — so
+// the bounded line keeps the cause and recovery for realistic references.
+func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
+	recovery := "retry once"
+	if errors.Is(cause, runlog.ErrArtifactEntryMissing) {
+		recovery = "cv-worker artifacts --run-id " + strconv.FormatInt(ref.TurnID, 10) +
+			" lists surviving entries"
+	}
+	line := cause.Error()
+	line = strings.TrimPrefix(line, "runlog: ")
+	line = strings.TrimPrefix(line, "managed artifact read of ")
+	line = strings.TrimPrefix(line, ref.String()+" ")
+	line = strings.TrimPrefix(line, ref.String()+": ")
+	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
+		"Worker artifact read failed: %s: %s. Recovery: %s", ref.String(), line, recovery)))
 }
 
 // artifactsDiagnostic renders a failed exact-run artifact listing as one

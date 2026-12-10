@@ -1,6 +1,7 @@
 package runlog
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -63,6 +65,29 @@ const (
 // discovery read stays proportional to the page, never to a turn's whole
 // artifact set; consumers continue with repeated bounded pages.
 const MaxArtifactListEntries = 16
+
+var (
+	// ErrArtifactNameRetained marks a refused publication: the managed name
+	// already holds a different, completed entry. The worker layer renders
+	// the rename-or-reuse recovery for this exact condition.
+	ErrArtifactNameRetained = errors.New("managed artifact name is already retained")
+	// ErrArtifactEntryNotPublishable marks a refused publication over an
+	// entry that exists but cannot be a retained artifact.
+	ErrArtifactEntryNotPublishable = errors.New("artifact entry is not publishable")
+	// ErrArtifactEntryMissing marks a consumption-time read whose managed
+	// entry no longer exists under its recorded reference. Its text is the
+	// compact read-phase cause for the bounded diagnostic.
+	ErrArtifactEntryMissing = errors.New("entry is missing")
+)
+
+const (
+	// maxArtifactCauseRunes bounds one resolution cause line at the source
+	// so every downstream diagnostic stays inside its own budget.
+	maxArtifactCauseRunes = 512
+	// artifactCompareChunk bounds one comparison step of an equal-size
+	// collision; a collision never reads more than one retained artifact.
+	artifactCompareChunk = 64 << 10
+)
 
 const (
 	seekData = 3 // lseek whence: next data extent
@@ -178,14 +203,35 @@ func artifactRelDir(task store.Task, workerID string, turnID int64) (string, err
 	return filepath.Join(dir, "artifacts", workerID, strconv.FormatInt(turnID, 10)), nil
 }
 
+// artifactCauseLine collapses one underlying failure to a bounded single
+// line so runlog causes stay safe to embed in any downstream diagnostic.
+// Secret redaction stays at the boundary that knows its token vocabulary
+// (worker and runner render causes through their own redacting summaries).
+func artifactCauseLine(detail string) string {
+	line := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)), " ")
+	runes := []rune(line)
+	if len(runes) > maxArtifactCauseRunes {
+		return string(runes[:maxArtifactCauseRunes]) + "..."
+	}
+	return line
+}
+
 // RetainArtifact copies the open regular source file into the managed
 // artifact store of one worker turn and returns its reference. Publication
-// is create-if-absent: a completed reference is never overwritten. A retry
-// of the same content (same name and size) is an idempotent success, and a
-// different content under a retained name fails while naming the existing
-// entry so the caller can reuse or rename it. The copy preserves sparseness
-// where the filesystem offers extent discovery and never reads the source
-// twice.
+// is create-if-absent: a completed reference is never overwritten. Equal
+// size never stands for equal content, so a collision against an existing
+// entry is resolved by comparing the actual bytes: a byte-identical retry
+// (the uncertain-completion recovery of the same publication) succeeds
+// idempotently with the completed reference, and different content fails
+// with ErrArtifactNameRetained while naming the existing entry so the
+// caller can rename or keep citing it. The copy preserves sparseness where
+// the filesystem offers extent discovery and never reads the source twice
+// beyond one collision comparison.
 func RetainArtifact(root string, task store.Task, workerID string, turnID int64, name string, src *os.File) (ArtifactRef, error) {
 	if root == "" {
 		return ArtifactRef{}, errors.New("runlog: artifact log root is unavailable")
@@ -224,21 +270,13 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 		return ArtifactRef{}, fmt.Errorf("runlog: create artifact directory: %w", err)
 	}
 	finalRel := filepath.Join(relDir, name)
-	if existing, err := scope.Lstat(finalRel); err == nil {
-		if !existing.Mode().IsRegular() {
-			return ArtifactRef{}, fmt.Errorf("runlog: artifact entry %q is not a regular file; publication refused", name)
-		}
-		if existing.Size() == size {
-			// Idempotent retry of the same content slot.
-			return ref, nil
-		}
-		existingSize := existing.Size()
-		existingRef := ArtifactRef{TaskID: task.ID, WorkerID: workerID, TurnID: turnID,
-			Size: existingSize, PubID: artifactPubID(task.ID, workerID, turnID, existingSize), Name: name}
-		return ArtifactRef{}, fmt.Errorf("runlog: artifact name %q is already retained with size %d; choose a new name or reuse %s",
-			name, existingSize, existingRef.String())
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return ArtifactRef{}, fmt.Errorf("runlog: inspect artifact entry: %w", err)
+	switch same, conflict, err := checkRetainedEntry(scope, finalRel, ref, name, src); {
+	case err != nil:
+		return ArtifactRef{}, err
+	case conflict != nil:
+		return ArtifactRef{}, conflict
+	case same:
+		return ref, nil
 	}
 	tmpRel := filepath.Join(relDir, ".retain-"+uuid.NewString()+".tmp")
 	dst, err := scope.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -257,11 +295,23 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 	}
 	// Create-if-absent publication: link(2) fails with EEXIST when another
 	// publisher completed this slot first, so no path ever overwrites a
-	// completed reference.
+	// completed reference. The collision is resolved by comparing bytes
+	// against the winning entry: identical content is the same publication
+	// (idempotent success), different content is a refused independent
+	// publish that never touches the completed entry.
 	if err := scope.Link(tmpRel, finalRel); err != nil {
 		_ = scope.Remove(tmpRel)
 		if errors.Is(err, syscall.EEXIST) {
-			return ArtifactRef{}, fmt.Errorf("runlog: artifact name %q was retained concurrently; retry to resolve the entry", name)
+			switch same, conflict, err := checkRetainedEntry(scope, finalRel, ref, name, src); {
+			case err != nil:
+				return ArtifactRef{}, fmt.Errorf("runlog: artifact name %q was retained concurrently and its entry cannot be resolved; retry to resolve the entry: %w", name, err)
+			case conflict != nil:
+				return ArtifactRef{}, conflict
+			case same:
+				return ref, nil
+			default:
+				return ArtifactRef{}, fmt.Errorf("runlog: artifact name %q was retained concurrently and its entry disappeared; retry to resolve the entry", name)
+			}
 		}
 		return ArtifactRef{}, fmt.Errorf("runlog: publish artifact: %w", err)
 	}
@@ -272,6 +322,95 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 		return ArtifactRef{}, fmt.Errorf("runlog: sync artifact directory: %w", err)
 	}
 	return ref, nil
+}
+
+// checkRetainedEntry resolves an existing managed entry against an incoming
+// publication of the same name. It returns same=true when the entry already
+// holds exactly the incoming bytes (the idempotent completion of this very
+// publication), conflict when a different completed entry is retained — the
+// error carries the existing reference and wraps ErrArtifactNameRetained —
+// and a nil pair when the name is free again after the existence check, so
+// the caller can proceed with its own create-if-absent publication. Size is
+// never treated as content: equal-size collisions are decided by comparing
+// the actual bytes.
+func checkRetainedEntry(scope *os.Root, finalRel string, incoming ArtifactRef, name string, src *os.File) (same bool, conflict error, err error) {
+	existing, err := scope.Lstat(finalRel)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("runlog: inspect artifact entry %s: %s", incoming.String(), artifactCauseLine(err.Error()))
+	}
+	if !existing.Mode().IsRegular() {
+		return false, fmt.Errorf("runlog: artifact entry %q is not a regular file; publication refused: %w",
+			name, ErrArtifactEntryNotPublishable), nil
+	}
+	if existing.Size() != incoming.Size {
+		existingRef := ArtifactRef{TaskID: incoming.TaskID, WorkerID: incoming.WorkerID, TurnID: incoming.TurnID,
+			Size: existing.Size(), PubID: artifactPubID(incoming.TaskID, incoming.WorkerID, incoming.TurnID, existing.Size()), Name: name}
+		return false, fmt.Errorf("runlog: retained artifact %s already holds this name with size %d: %w",
+			existingRef.String(), existing.Size(), ErrArtifactNameRetained), nil
+	}
+	matches, err := artifactContentMatches(scope, finalRel, src, incoming.Size)
+	if errors.Is(err, os.ErrNotExist) {
+		// The entry vanished after the existence check: the slot is free
+		// again and the caller proceeds with its own publication.
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	if matches {
+		return true, nil, nil
+	}
+	return false, fmt.Errorf("runlog: retained artifact %s already holds this name with different content: %w",
+		incoming.String(), ErrArtifactNameRetained), nil
+}
+
+// artifactContentMatches reports whether the retained entry holds exactly
+// the first size bytes of src. The comparison streams both sides in bounded
+// chunks and ends only when both sides end at size together; a source that
+// changed during the comparison is an error, never a silent match.
+func artifactContentMatches(scope *os.Root, finalRel string, src *os.File, size int64) (bool, error) {
+	retained, err := scope.OpenFile(finalRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		// A raced-away entry surfaces as ErrNotExist so the caller can
+		// treat the slot as free again instead of a content conflict.
+		return false, fmt.Errorf("runlog: open retained artifact for comparison: %w", err)
+	}
+	defer retained.Close()
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return false, fmt.Errorf("runlog: rewind artifact source: %w", err)
+	}
+	incoming := make([]byte, artifactCompareChunk)
+	stored := make([]byte, artifactCompareChunk)
+	var compared int64
+	for compared < size {
+		want := int(min(int64(len(incoming)), size-compared))
+		nIn, errIn := io.ReadFull(src, incoming[:want])
+		nStored, errStored := io.ReadFull(retained, stored[:want])
+		if errIn != nil || errStored != nil {
+			// A short side means the entry no longer holds the recorded
+			// size of this publication.
+			return false, nil
+		}
+		if !bytes.Equal(incoming[:nIn], stored[:nStored]) {
+			return false, nil
+		}
+		compared += int64(nIn)
+	}
+	// The retained entry must end exactly at size; a longer tail is a
+	// different entry.
+	var tail [1]byte
+	if n, err := retained.Read(tail[:]); n > 0 {
+		return false, nil
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		return false, fmt.Errorf("runlog: compare retained artifact tail: %w", err)
+	}
+	if info, err := src.Stat(); err != nil || info.Size() != size {
+		return false, errors.New("runlog: artifact source changed during retention")
+	}
+	return true, nil
 }
 
 // copyArtifactContent produces exactly size bytes at the destination,
@@ -440,64 +579,108 @@ const (
 )
 
 // ResolveArtifact resolves the exact managed entry of ref under the task's
-// log scope. A missing or unreadable entry is a resolution result, not a
-// proof: callers must treat it as missing evidence.
+// log scope. It is metadata-only and never reads content. The cause names
+// the resolution phase and the actual distinguishable failure — a missing
+// entry is ArtifactStatusMissing, any other inspection or open failure is
+// ArtifactStatusInvalid with the bounded concrete cause — while the exact
+// reference is supplied by the caller's rendering (runlog range-read errors
+// and worker diagnostics carry it once). A missing or unreadable entry is
+// a resolution result, not a proof: callers must treat it as missing
+// evidence.
 func ResolveArtifact(root string, task store.Task, ref ArtifactRef) ArtifactResolution {
+	resolution, _ := resolveArtifactEntry(root, task, ref)
+	return resolution
+}
+
+// resolveArtifactEntry performs the metadata-only entry check and returns
+// the caller-facing resolution plus the compact entry detail used by the
+// bounded range-read errors: one line that distinguishes not-found from any
+// other I/O failure without naming paths or repeating the reference.
+func resolveArtifactEntry(root string, task store.Task, ref ArtifactRef) (ArtifactResolution, string) {
 	if root == "" {
 		return ArtifactResolution{Status: ArtifactStatusMissing,
-			Cause: "managed artifact log root is unavailable"}
+			Cause: "managed artifact resolution is unavailable: log root is not configured"}, "log root is not configured"
 	}
 	relDir, err := artifactRelDir(task, ref.WorkerID, ref.TurnID)
 	if err != nil {
-		return ArtifactResolution{Status: ArtifactStatusInvalid, Cause: "managed artifact identity is invalid"}
+		return ArtifactResolution{Status: ArtifactStatusInvalid,
+			Cause: "managed artifact resolution identity is invalid"}, "reference identity is invalid"
 	}
 	scope, err := os.OpenRoot(root)
 	if err != nil {
-		return ArtifactResolution{Status: ArtifactStatusMissing, Cause: "managed artifact log root is unavailable"}
+		detail := "cannot open the log root: " + artifactErrnoDetail(err)
+		return ArtifactResolution{Status: ArtifactStatusMissing,
+			Cause: "managed artifact resolution " + detail}, detail
 	}
 	defer scope.Close()
 	finalRel := filepath.Join(relDir, ref.Name)
 	info, err := scope.Lstat(finalRel)
 	if errors.Is(err, os.ErrNotExist) {
-		return ArtifactResolution{Status: ArtifactStatusMissing, Cause: "managed artifact entry is missing"}
+		return ArtifactResolution{Status: ArtifactStatusMissing,
+			Cause: "managed artifact resolution: entry is missing"}, "entry is missing"
 	}
 	if err != nil {
-		return ArtifactResolution{Status: ArtifactStatusInvalid, Cause: "managed artifact entry cannot be inspected"}
+		detail := "cannot inspect the entry: " + artifactErrnoDetail(err)
+		return ArtifactResolution{Status: ArtifactStatusInvalid,
+			Cause: "managed artifact resolution " + detail}, detail
 	}
 	if !info.Mode().IsRegular() {
-		return ArtifactResolution{Status: ArtifactStatusInvalid, Cause: "managed artifact entry is not a regular file"}
+		return ArtifactResolution{Status: ArtifactStatusInvalid,
+			Cause: "managed artifact resolution: entry is not a regular file"}, "entry is not a regular file"
 	}
 	if info.Size() != ref.Size {
+		detail := fmt.Sprintf("entry size %d does not match the recorded size %d", info.Size(), ref.Size)
 		return ArtifactResolution{Status: ArtifactStatusInvalid,
-			Cause: fmt.Sprintf("managed artifact entry size %d does not match the recorded size %d", info.Size(), ref.Size)}
+			Cause: "managed artifact resolution: " + detail}, detail
 	}
 	// Openability is the last check; no content is read.
 	file, err := scope.OpenFile(finalRel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return ArtifactResolution{Status: ArtifactStatusInvalid, Cause: "managed artifact entry is unreadable"}
+		detail := "cannot open the entry: " + artifactErrnoDetail(err)
+		return ArtifactResolution{Status: ArtifactStatusInvalid,
+			Cause: "managed artifact resolution " + detail}, detail
 	}
 	_ = file.Close()
-	return ArtifactResolution{Status: ArtifactStatusOK, Size: ref.Size}
+	return ArtifactResolution{Status: ArtifactStatusOK, Size: ref.Size}, ""
+}
+
+// artifactErrnoDetail reduces an I/O failure to its concrete, bounded,
+// path-free cause: the errno text when one is available, otherwise the
+// folded single-line error. Not-found therefore stays distinguishable from
+// every other I/O failure without leaking local paths into shared evidence.
+func artifactErrnoDetail(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return artifactCauseLine(err.Error())
 }
 
 // ReadArtifactRange reads one bounded range of the managed entry, offset
 // and length clamped to the recorded size. It reports whether content
 // remains after the returned chunk so consumers page through large
-// evidence with repeated bounded reads.
+// evidence with repeated bounded reads. Errors name the phase, the exact
+// reference and the concrete cause; a missing entry wraps
+// ErrArtifactEntryMissing so callers can distinguish not-found from any
+// other I/O failure.
 func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, length int64) ([]byte, bool, error) {
+	reference := ref.String()
 	if offset < 0 {
-		return nil, false, errors.New("runlog: artifact offset must not be negative")
+		return nil, false, errors.New("runlog: artifact offset must not be negative: " + reference)
 	}
 	if length <= 0 {
 		length = DefaultArtifactReadLength
 	}
 	length = min(length, MaxArtifactReadLength)
-	resolved := ResolveArtifact(root, task, ref)
+	resolved, detail := resolveArtifactEntry(root, task, ref)
 	if resolved.Status != ArtifactStatusOK {
-		return nil, false, errors.New("runlog: " + resolved.Cause)
+		if resolved.Status == ArtifactStatusMissing {
+			return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w", reference, ErrArtifactEntryMissing)
+		}
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %s", reference, detail)
 	}
 	if offset > ref.Size {
-		return nil, false, errors.New("runlog: artifact offset is past the retained content")
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: offset is past the retained content", reference)
 	}
 	relDir, err := artifactRelDir(task, ref.WorkerID, ref.TurnID)
 	if err != nil {
@@ -505,21 +688,21 @@ func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, le
 	}
 	scope, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, false, err
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s cannot open the log root: %w", reference, err)
 	}
 	defer scope.Close()
 	file, err := scope.OpenFile(filepath.Join(relDir, ref.Name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, false, fmt.Errorf("runlog: open managed artifact: %w", err)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s cannot open the entry: %w", reference, err)
 	}
 	defer file.Close()
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return nil, false, fmt.Errorf("runlog: seek managed artifact: %w", err)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s cannot seek: %w", reference, err)
 	}
 	read := min(length, ref.Size-offset)
 	data, err := io.ReadAll(io.LimitReader(file, read))
 	if err != nil {
-		return nil, false, fmt.Errorf("runlog: read managed artifact: %w", err)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s failed: %w", reference, err)
 	}
 	return data, offset+int64(len(data)) < ref.Size, nil
 }
