@@ -130,17 +130,48 @@ func deliveredWorkerRuns(messages []store.ActorMessage) ([]workerRunRef, bool) {
 }
 
 // workerHandoffGuidance renders the Lead instructions for bounded completion
-// results and exact managed log reads. It is appended near dispatch, once per
-// wake that carries Worker result events, and explains how to read the full
-// evidence by exact run and how to use a verification advisory when present.
+// results and exact managed log reads while the log root is reachable. It is
+// appended near dispatch, once per wake that carries Worker result events, and
+// explains how to read the full evidence by exact run and how to use a
+// verification advisory when present.
 func workerHandoffGuidance(messages []store.ActorMessage) string {
+	return workerHandoffGuidanceFor(messages, false)
+}
+
+// workerHandoffGuidanceFor selects the Lead instructions for a wake carrying
+// Worker result events from the one shared handoff recovery decision: while
+// the log root is reachable it keeps the normal exact-run read, paging and
+// rerun guidance; once the classified root failure was observed by any
+// applicable discovery or resolution sub-read of the same delivery, it renders
+// only the recovery for the root itself, so no prose can direct a read,
+// listing or fresh rerun against the same unreachable root.
+func workerHandoffGuidanceFor(messages []store.ActorMessage, rootUnavailable bool) string {
 	for _, message := range messages {
 		if workerResultKinds[message.Kind] {
+			if rootUnavailable {
+				return "\n\n" + workerHandoffRootUnavailableGuidance
+			}
 			return "\n\n" + workerHandoffGuidanceText
 		}
 	}
 	return ""
 }
+
+// workerHandoffRootUnavailableGuidance replaces the read, paging and rerun
+// handoff whenever the shared decision observed the classified root failure:
+// an exact-run log read, a retained-artifact read or listing, and a fresh
+// evidence rerun all resolve through the same unreachable root, so the wake
+// offers only the recovery for the root itself — restoring it along its
+// configuration or access path — or keeping the evidence missing until then.
+// Exact identifiers stay metadata: the wake never invents a locator for an
+// event that carries none, and a managed reference stays unproven until the
+// root is back while a legacy or absent artifact_index keeps its recorded
+// binding and pass result.
+const workerHandoffRootUnavailableGuidance = "Worker result handoff: result summaries are bounded; the full evidence stays in the managed run log, " +
+	"but the task log root is unreachable, so no exact-run log read, retained-artifact read or listing against it can succeed right now. " +
+	"The run_id and log_path in each result payload and every retained or recorded reference stay readable as text and resolve to evidence only once the log root is back. " +
+	"Restore the log root along its configuration or access path with the daemon owner, or keep the evidence missing until it is available. " +
+	"A managed reference stays unproven until then even when bound to the current HEAD, while a legacy or absent artifact_index keeps its recorded binding and pass result."
 
 const workerHandoffGuidanceText = "Worker result handoff: result summaries are bounded; read the full evidence of one run exactly with " +
 	"cv-worker logs WORKER_ID --run-id RUN_ID (add --raw --offset BYTES to page the original NDJSON in bounded chunks). " +

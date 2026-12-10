@@ -25,6 +25,14 @@ type managedArtifactResolution struct {
 	// record keeps its historical semantics.
 	Status string `json:"artifact_status,omitempty"`
 	Cause  string `json:"artifact_cause,omitempty"`
+
+	// rootUnavailable mirrors runlog's classified root failure
+	// (runlog.ErrArtifactRootUnavailable) for this resolution: the log root
+	// was not configured or could not be opened at all, so the entry stays
+	// missing and no listing of the same root can help. It never serializes;
+	// it feeds the shared handoff recovery decision so no wake section can
+	// direct a read, listing or rerun against the same unreachable root.
+	rootUnavailable bool
 }
 
 // resolveManagedArtifact checks the managed entry of one evidence record.
@@ -54,8 +62,9 @@ func resolveManagedArtifact(ctx context.Context, logRoot string, task store.Task
 			// evidence missing but stays distinguishable from an ordinary
 			// missing entry: the advisory carries the actual bounded redacted
 			// root cause with the exact reference so no consumer is sent to
-			// list or retry against the same unavailable root.
-			return managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
+			// list or retry against the same unavailable root. The typed
+			// classification rides along for the shared handoff decision.
+			return managedArtifactResolution{Status: runlog.ArtifactStatusMissing, rootUnavailable: true,
 				Cause: summarizeArtifactCause(resolution.Cause + "; evidence stays missing until the log root is available: " + reference)}
 		}
 		return managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
@@ -106,9 +115,10 @@ type workerRunArtifacts struct {
 	Truncated bool   `json:"truncated,omitempty"`
 	Cause     string `json:"cause,omitempty"`
 
-	// rootUnavailable reports that this run's discovery failed with the
-	// classified unavailable-root condition; it never serializes and only
-	// steers the wake guidance toward the recovery for the root itself.
+	// rootUnavailable reports that this run's discovery or one of its entry
+	// resolutions failed with the classified unavailable-root condition; it
+	// never serializes and only steers the wake guidance toward the recovery
+	// for the root itself.
 	rootUnavailable bool
 }
 
@@ -147,40 +157,76 @@ func workerArtifactWakeGuidanceFor(rootUnavailable bool) string {
 	return workerArtifactWakeGuidance
 }
 
-// workerArtifactWake lists, for each delivered exact run of this batch, the
-// bounded first page of its retained managed artifacts together with their
-// consumption-time status.
+// workerArtifactObservations is one delivery's collected retained-artifact
+// observations. Collection stays separate from rendering so the dispatch can
+// take the whole wake's recovery decision from every applicable sub-read
+// before any prose is chosen.
+type workerArtifactObservations struct {
+	workerArtifactWakeData
+	// present reports whether this delivery carries exact (worker, run)
+	// pairs at all: without them no discovery runs and no section renders.
+	present bool
+	// rootUnavailable reports that this delivery's applicable discovery or
+	// entry resolution observed the classified root failure.
+	rootUnavailable bool
+}
+
+// workerArtifactWake is the self-contained rendering of one delivery's
+// retained-artifact observations: collection followed by rendering with the
+// root decision those observations themselves carry.
 func (c *TaskController) workerArtifactWake(messages []store.ActorMessage) string {
+	observations := c.collectWorkerArtifactWake(messages)
+	return observations.render(observations.rootUnavailable)
+}
+
+// collectWorkerArtifactWake lists, for each delivered exact run of this
+// batch, the bounded first page of its retained managed artifacts together
+// with their consumption-time status. Collection only: the classification
+// rides the typed page and resolution results, and the caller renders once
+// the whole wake's recovery decision is taken.
+func (c *TaskController) collectWorkerArtifactWake(messages []store.ActorMessage) workerArtifactObservations {
+	observations := workerArtifactObservations{}
 	runs, truncated := deliveredWorkerRuns(messages)
 	if len(runs) == 0 {
-		return ""
+		return observations
 	}
+	observations.present = true
 	if len(runs) > maxWorkerArtifactWakeRuns {
 		runs, truncated = runs[:maxWorkerArtifactWakeRuns], true
 	}
-	var wake workerArtifactWakeData
-	wake.RunsTruncated = truncated
-	unavailable := c.config.LogRoot == ""
-	if unavailable {
+	observations.RunsTruncated = truncated
+	if c.config.LogRoot == "" {
 		// A log root that is not configured cannot serve any read: the wake
 		// offers only the recovery along its configuration path and keeping
 		// the evidence missing, never a read of the same missing root.
-		wake.Cause = summarizeArtifactCause("managed artifact discovery is unavailable: log root is not configured; " +
+		observations.rootUnavailable = true
+		observations.Cause = summarizeArtifactCause("managed artifact discovery is unavailable: log root is not configured; " +
 			"restore the log root configuration with the daemon owner, or keep the evidence missing until it is available")
-	} else {
-		ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
-		defer cancel()
-		for _, run := range runs {
-			page := c.runArtifactPage(ctx, run)
-			unavailable = unavailable || page.rootUnavailable
-			wake.RunArtifacts = append(wake.RunArtifacts, page)
-		}
+		return observations
 	}
-	data, err := json.Marshal(wake)
+	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
+	defer cancel()
+	for _, run := range runs {
+		page := c.runArtifactPage(ctx, run)
+		observations.rootUnavailable = observations.rootUnavailable || page.rootUnavailable
+		observations.RunArtifacts = append(observations.RunArtifacts, page)
+	}
+	return observations
+}
+
+// render turns the collected observations into the wake section. The
+// guidance tail follows the shared handoff decision, so the section can never
+// reintroduce a read, listing or rerun that another sub-read already ruled
+// out.
+func (o workerArtifactObservations) render(rootUnavailable bool) string {
+	if !o.present {
+		return ""
+	}
+	data, err := json.Marshal(o.workerArtifactWakeData)
 	if err != nil {
 		return "\n\nLead Worker retained artifacts: encode retained artifact references failed"
 	}
-	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidanceFor(unavailable)
+	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidanceFor(rootUnavailable)
 }
 
 // runArtifactPage resolves one delivered run's bounded artifact page. A
@@ -209,6 +255,10 @@ func (c *TaskController) runArtifactPage(ctx context.Context, run workerRunRef) 
 	for _, ref := range refs {
 		reference := ref.String()
 		status := resolveManagedArtifact(ctx, c.config.LogRoot, c.task, reference, run.WorkerID)
+		// A root that closed between listing and an entry resolution carries
+		// the same classified root failure as the listing itself: the page
+		// stays part of the shared wake decision either way.
+		page.rootUnavailable = page.rootUnavailable || status.rootUnavailable
 		page.Artifacts = append(page.Artifacts, workerArtifactEntry{
 			Reference: reference, Name: ref.Name, Size: ref.Size,
 			Status: status.Status, Cause: status.Cause,

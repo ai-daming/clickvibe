@@ -187,3 +187,50 @@ func TestDeliveredWorkerRunsKeepsExactPairs(t *testing.T) {
 		t.Fatalf("bounded list: %d runs truncated=%t", len(runs), truncated)
 	}
 }
+
+// TestWorkerHandoffGuidanceTracksRootDecision pins the shared guidance
+// selection: the root-unavailable variant renders only for wakes carrying
+// Worker result events, offers the recovery for the root itself, never names
+// an action that resolves through the unreachable root, keeps exact
+// identifiers as metadata and scopes the proof state to managed references.
+func TestWorkerHandoffGuidanceTracksRootDecision(t *testing.T) {
+	if guidance := workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "steer"}, {Kind: "human_reply"}}, true); guidance != "" {
+		t.Fatalf("root guidance appeared without a Worker result event: %q", guidance)
+	}
+	guidance := workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "worker_failed"}}, true)
+	for _, want := range []string{
+		"result summaries are bounded",
+		"the task log root is unreachable",
+		"no exact-run log read, retained-artifact read or listing against it can succeed",
+		// Exact identifiers stay metadata without inventing a locator.
+		"run_id", "log_path", "stay readable as text",
+		"resolve to evidence only once the log root is back",
+		// The recovery for the root itself, or keeping evidence missing.
+		"Restore the log root along its configuration or access path",
+		"keep the evidence missing until it is available",
+		// Proof state stays scoped to managed references.
+		"A managed reference stays unproven until then even when bound to the current HEAD",
+		"a legacy or absent artifact_index keeps its recorded binding and pass result",
+	} {
+		if !strings.Contains(guidance, want) {
+			t.Fatalf("root guidance lost %q: %s", want, guidance)
+		}
+	}
+	for _, banned := range []string{
+		"cv-worker", "Rerun anything stale", "rerun the execution", "fresh Worker turn",
+	} {
+		if strings.Contains(guidance, banned) {
+			t.Fatalf("root guidance directs to %q: %s", banned, guidance)
+		}
+	}
+	if body := strings.TrimPrefix(guidance, "\n\n"); strings.ContainsAny(body, "\n\r\t") || !strings.HasPrefix(guidance, "\n\n") {
+		t.Fatalf("root guidance is not single-line prose: %q", guidance)
+	}
+	if runes := len([]rune(guidance)); runes > 1400 {
+		t.Fatalf("root guidance grew to %d runes", runes)
+	}
+	// The reachable-root decision keeps the normal guidance untouched.
+	if workerHandoffGuidanceFor([]store.ActorMessage{{Kind: "worker_failed"}}, false) != workerHandoffGuidance([]store.ActorMessage{{Kind: "worker_failed"}}) {
+		t.Fatal("reachable-root selection changed the normal guidance")
+	}
+}

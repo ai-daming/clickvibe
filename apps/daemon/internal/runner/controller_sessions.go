@@ -370,14 +370,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if refreshedDigest != nil {
 			digest = *refreshedDigest
 		}
-		// The generic handoff guidance precedes the per-worker advisories so
-		// a failure diagnostic stays the wake's final line. Retained
-		// artifacts surface before the verification advisory: references
-		// stay metadata, and the advisory's own applicability note remains
-		// the wake's closing line.
-		prompt += workerHandoffGuidance(messages)
-		prompt += c.workerArtifactWake(messages)
-		prompt += c.workerVerificationWake(messages, digest)
+		prompt += c.leadWorkerHandoff(messages, digest)
 	}
 	if rt.turn == nil {
 		var recap bool
@@ -429,6 +422,28 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 
 func hasWorkerCommand(messages []store.ActorMessage) bool {
 	return firstWorkerCommandID(messages) > 0
+}
+
+// leadWorkerHandoff is the one Lead handoff composition and recovery
+// decision, taken at actual dispatch and shared by starts and steers. It
+// first collects every applicable observation — exact-run retained-artifact
+// discovery and each verification record's artifact resolution, including the
+// records of legacy events without a run_id — then takes one recovery
+// decision for the whole wake from the typed root failures those observations
+// already carry, and renders prose once from that decision. No section can
+// reintroduce a log read, artifact listing or fresh evidence rerun once the
+// root is known unavailable, machine-readable evidence and binding stay
+// separate from the recovery prose, and a wake whose events name neither a
+// run nor a managed record keeps the legacy reporting without inventing an
+// exact-run locator. The guidance precedes the per-worker advisories so a
+// failure diagnostic stays the wake's final line.
+func (c *TaskController) leadWorkerHandoff(messages []store.ActorMessage, digest string) string {
+	artifacts := c.collectWorkerArtifactWake(messages)
+	verification := c.collectWorkerVerificationWake(messages, digest)
+	rootUnavailable := artifacts.rootUnavailable || verification.rootUnavailable
+	return workerHandoffGuidanceFor(messages, rootUnavailable) +
+		artifacts.render(rootUnavailable) +
+		verification.render()
 }
 
 func hasHumanReply(messages []store.ActorMessage) bool {

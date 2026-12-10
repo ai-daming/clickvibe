@@ -1225,3 +1225,138 @@ func TestReviewArtifactLogRootFailureCause(t *testing.T) {
 		t.Fatal("log root open failure loses the concrete cause")
 	}
 }
+
+// TestResolveManagedArtifactCarriesRootClassification pins the typed root
+// classification plumbing: a resolution that cannot reach the log scope at
+// all — a regular file standing in for any persistent open failure, or an
+// unconfigured root — keeps the evidence missing, carries the bounded redacted
+// root cause with the exact reference, and exposes the classification flag for
+// the shared handoff decision, while an ordinary missing entry on a reachable
+// root stays flag-free.
+func TestResolveManagedArtifactCarriesRootClassification(t *testing.T) {
+	task := store.Task{ID: "t-fixture", Repo: "test/fixture", IssueNumber: 425}
+	root := filepath.Join(t.TempDir(), "logs")
+	reference := retainFixtureArtifact(t, t.Context(), root, task, "w-unit", 5, "report.log", "evidence")
+	ctx := t.Context()
+
+	if got := resolveManagedArtifact(ctx, root, task, reference, "w-unit"); got.Status != runlog.ArtifactStatusOK || got.rootUnavailable {
+		t.Fatalf("reachable healthy entry: %+v", got)
+	}
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("regular file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := resolveManagedArtifact(ctx, blocked, task, reference, "w-unit")
+	if got.Status != runlog.ArtifactStatusMissing || !got.rootUnavailable ||
+		!strings.Contains(got.Cause, "cannot open the log root: not a directory") ||
+		!strings.Contains(got.Cause, reference) || !strings.Contains(got.Cause, "evidence stays missing until the log root is available") ||
+		strings.Contains(got.Cause, blocked) || strings.ContainsAny(got.Cause, "\n\r") {
+		t.Fatalf("blocked root resolution: %+v", got)
+	}
+	if got := resolveManagedArtifact(ctx, "", task, reference, "w-unit"); got.Status != runlog.ArtifactStatusMissing || !got.rootUnavailable ||
+		!strings.Contains(got.Cause, "log root is not configured") || !strings.Contains(got.Cause, reference) {
+		t.Fatalf("unconfigured root resolution: %+v", got)
+	}
+	// An ordinary missing entry on the reachable root stays flag-free: the
+	// exact-run listing and reference reads remain executable.
+	if err := os.Remove(filepath.Join(root, "test__fixture", "issue-425", "artifacts", "w-unit", "5", "report.log")); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveManagedArtifact(ctx, root, task, reference, "w-unit"); got.Status != runlog.ArtifactStatusMissing || got.rootUnavailable ||
+		!strings.Contains(got.Cause, "managed artifact entry is missing") {
+		t.Fatalf("ordinary missing entry: %+v", got)
+	}
+}
+
+// TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly pins the
+// discovery-skip property of the shared handoff composition: a legacy Worker
+// result event without a run_id contributes no discovery read and no
+// retained-artifact section, yet its bound record's resolution still observes
+// the classified root failure and turns the one shared decision — so the
+// guidance offers only root recovery and no section reintroduces reads,
+// listings or reruns. On the reachable root the same legacy wake keeps the
+// normal reporting without inventing an exact-run locator.
+func TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	logRoot := filepath.Join(root, "logs")
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = logRoot
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	ref := retainFixtureArtifact(t, t.Context(), logRoot, h.task, "w-unit", 5, "unit.log", "unit output\n")
+	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+		Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: ref}
+	var err error
+	if ev.Binding, err = verification.Capture(t.Context(), wsDir, digest, ev.Scopes); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, "w-unit:req-ok", ev); err != nil {
+		t.Fatal(err)
+	}
+	messages := []store.ActorMessage{
+		{ID: 9, Kind: "worker_stalled", FromActorID: "w-unit", Payload: json.RawMessage(`{"worker_id":"w-unit"}`)},
+	}
+
+	// The blocked root turns the shared decision from the record resolution
+	// alone: root-only recovery, no discovery section, no forbidden actions.
+	if err := os.Rename(logRoot, logRoot+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logRoot, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wake := h.c.leadWorkerHandoff(messages, digest)
+	if err := os.Remove(logRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(logRoot+".saved", logRoot); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"the task log root is unreachable",
+		"Restore the log root along its configuration or access path",
+		ref, `"artifact_status":"missing"`, `"run_id":5`,
+	} {
+		if !strings.Contains(wake, want) {
+			t.Fatalf("legacy composition lost %q: %s", want, wake)
+		}
+	}
+	for _, banned := range []string{
+		"cv-worker", "Rerun anything stale", "rerun the execution", "fresh Worker turn",
+		"Lead Worker retained artifacts",
+	} {
+		if strings.Contains(wake, banned) {
+			t.Fatalf("legacy composition reintroduces %q: %s", banned, wake)
+		}
+	}
+
+	// The reachable root keeps the normal legacy reporting: executable
+	// reads, the record resolved ok with its authoritative label, and no
+	// discovery section for the runless event.
+	wake = h.c.leadWorkerHandoff(messages, digest)
+	for _, want := range []string{
+		"cv-worker logs WORKER_ID --run-id RUN_ID", ref, `"artifact_status":"ok"`, `"run_id":5`,
+	} {
+		if !strings.Contains(wake, want) {
+			t.Fatalf("healthy legacy composition lost %q: %s", want, wake)
+		}
+	}
+	for _, banned := range []string{
+		"Restore the log root along its configuration or access path",
+		"log root is unreachable", "Lead Worker retained artifacts",
+	} {
+		if strings.Contains(wake, banned) {
+			t.Fatalf("healthy legacy composition claims %q: %s", banned, wake)
+		}
+	}
+}

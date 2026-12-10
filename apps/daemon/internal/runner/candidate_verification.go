@@ -29,10 +29,16 @@ type candidateVerificationItem struct {
 	// consumption: ok, missing or invalid. Legacy artifact_index values
 	// stay opaque and carry no status. A missing or invalid entry keeps
 	// the record from acting as eligible proof.
-	ArtifactStatus string              `json:"artifact_status,omitempty"`
-	ArtifactCause  string              `json:"artifact_cause,omitempty"`
-	Status         verification.Status `json:"status"`
-	Cause          string              `json:"cause,omitempty"`
+	ArtifactStatus string `json:"artifact_status,omitempty"`
+	ArtifactCause  string `json:"artifact_cause,omitempty"`
+	// ArtifactRootUnavailable mirrors runlog's classified root failure for
+	// this record's managed entry: the resolution could not reach the log
+	// scope at all, so the entry stays missing until the root is restored
+	// and no listing of the same root can help. Absent for ordinary entry
+	// failures, which stay recoverable by exact-run listing.
+	ArtifactRootUnavailable bool                `json:"artifact_root_unavailable,omitempty"`
+	Status                  verification.Status `json:"status"`
+	Cause                   string              `json:"cause,omitempty"`
 }
 
 type candidateVerification struct {
@@ -133,6 +139,7 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 			}
 			if resolution.Status != "" {
 				item.ArtifactStatus, item.ArtifactCause = resolution.Status, resolution.Cause
+				item.ArtifactRootUnavailable = resolution.rootUnavailable
 				if resolution.Status != runlog.ArtifactStatusOK {
 					item.Status, item.Cause = verification.Missing, resolution.Cause
 				}

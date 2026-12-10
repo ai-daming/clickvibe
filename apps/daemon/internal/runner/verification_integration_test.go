@@ -690,3 +690,137 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 		t.Fatalf("missing artifact degradation: %+v", item)
 	}
 }
+
+// reviewerRootRestoreWorktrees drives the real review dispatch against the
+// actual workspace while restoring a healthy log root exactly between the
+// prompt composition (whose candidate observation must see the unavailable
+// root) and the reviewer run-log open (which needs it writable).
+type reviewerRootRestoreWorktrees struct {
+	fakeReviewWorktrees
+	ws       Workspace
+	restore  func()
+	restored bool
+}
+
+func (w *reviewerRootRestoreWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+	return w.ws, nil
+}
+
+func (w *reviewerRootRestoreWorktrees) FetchBase(context.Context, config.Repo, Workspace) (string, error) {
+	return w.ws.BaseSHA, nil
+}
+
+func (w *reviewerRootRestoreWorktrees) PrepareReview(ctx context.Context, ws Workspace, head string) (Workspace, error) {
+	if !w.restored {
+		w.restored = true
+		w.restore()
+	}
+	return w.fakeReviewWorktrees.PrepareReview(ctx, ws, head)
+}
+
+// TestReviewerDispatchRootUnavailableBoundPassStaysMissing drives the actual
+// Engine.review dispatch with one candidate-bound pass whose managed entry
+// resolves against an unavailable log root: the delivered reviewer prompt must
+// keep the observation MISSING with the precise reference, the bounded redacted
+// root cause and the classified root flag — usable recovery — while every
+// gate-observable field keeps its established semantics.
+func TestReviewerDispatchRootUnavailableBoundPassStaysMissing(t *testing.T) {
+	engine, task, _, fworktrees, dir := newReviewerFixture(t)
+	ctx := t.Context()
+	gitT(t, dir, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(dir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "add", "--all")
+	gitT(t, dir, "commit", "-qm", "fixture")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	fworktrees.head[dir] = head
+	issueBody := "Fix it.\n\n## Verification\n\n- Manual: unit | make unit\n"
+	digest := issueReviewDigest(issueBody)
+	logRoot := engine.LogRoot
+	ref := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 5, "unit.log", "unit output\n")
+	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+		Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: ref}
+	var err error
+	if ev.Binding, err = verification.Capture(ctx, dir, digest, ev.Scopes); err != nil {
+		t.Fatal(err)
+	}
+	record, _, err := engine.Store.AddVerification(ctx, task.ID, "w-unit:req-ok", ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The log root becomes a regular file for the observation; the worktree
+	// seam restores it before the reviewer's own run log opens.
+	if err := os.Rename(logRoot, logRoot+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logRoot, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore := func() {
+		if err := os.Remove(logRoot); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(logRoot+".saved", logRoot); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, statErr := os.Stat(logRoot + ".saved"); statErr == nil {
+			restore()
+		}
+	})
+
+	ws := Workspace{Dir: dir, BaseSHA: head, Branch: task.Branch}
+	remote := &verificationReviewRemote{
+		fakeReviewGitHub: fakeReviewGitHub{pr: merge.PullRequest{Number: task.PRNumber, URL: task.PRURL,
+			State: "open", Title: "fixture title", Body: "fixture body", HeadSHA: head, HeadBranch: task.Branch,
+			BaseBranch: "dev", BaseSHA: head, SameRepositoryHead: true, ChecksGreen: true}},
+		issue: issue.Issue{Repo: task.Repo, Number: task.IssueNumber, State: "open", Body: issueBody},
+	}
+	repo := config.Repo{Repo: task.Repo, BaseBranch: "dev", GitMergeQueue: &config.GitMergeQueue{},
+		Roles: config.Roles{Reviewer: config.Role{Backend: "pi", Model: "test-reviewer"}}}
+	engine.GitHub = remote
+	engine.Worktrees = &reviewerRootRestoreWorktrees{fakeReviewWorktrees: *fworktrees, ws: ws, restore: restore}
+
+	stop := errors.New("fixture captured reviewer prompt")
+	var prompt string
+	engine.Agent = fakeRole(func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+		prompt = req.Prompt
+		return Result{}, stop
+	})
+	if err := engine.review(ctx, &task, repo); !errors.Is(err, stop) {
+		t.Fatalf("review dispatch did not reach the reviewer: %v", err)
+	}
+	_, raw, found := strings.Cut(prompt, "Daemon verification observations for this HEAD (JSON data):\n")
+	if !found {
+		t.Fatalf("reviewer prompt lost the verification observations: %s", prompt)
+	}
+	line, _, _ := strings.Cut(raw, "\n")
+	var report candidateVerification
+	if err := json.Unmarshal([]byte(line), &report); err != nil {
+		t.Fatalf("observations decode: %v (%s)", err, line)
+	}
+	if report.Head != head || len(report.Items) != 1 {
+		t.Fatalf("verification observations: %+v", report)
+	}
+	item := report.Items[0]
+	if item.Identifier != "unit" || item.Status != verification.Missing ||
+		item.ArtifactStatus != runlog.ArtifactStatusMissing || !item.ArtifactRootUnavailable ||
+		item.Artifact != ref || item.RecordID != record.ID || item.TestedHEAD != head {
+		t.Fatalf("root-unavailable bound pass degraded wrong: %+v", item)
+	}
+	if !strings.Contains(item.Cause, "cannot open the log root: not a directory") ||
+		!strings.Contains(item.ArtifactCause, ref) ||
+		!strings.Contains(item.ArtifactCause, "evidence stays missing until the log root is available") ||
+		strings.ContainsAny(item.ArtifactCause, "\n\r") || strings.Contains(item.ArtifactCause, logRoot) {
+		t.Fatalf("root-unavailable cause lost the concrete entry and recovery: %+v", item)
+	}
+	// The delivered observations stay pure machine-readable evidence: no
+	// unavailable read or listing action rides the root failure.
+	if strings.Contains(line, "cv-worker") {
+		t.Fatalf("observations direct the reviewer to reads against the unavailable root: %s", line)
+	}
+	t.Logf("delivered reviewer observation for the root-unavailable bound pass: %s", line)
+}

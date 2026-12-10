@@ -42,10 +42,42 @@ type workerVerificationObservation struct {
 	ArtifactCause  string `json:"artifact_cause,omitempty"`
 }
 
-// workerVerificationWake provides execution history for completed,
+// workerVerificationAdvisory is one delivery's collected verification
+// observations. Collection stays separate from rendering so the dispatch can
+// take the whole wake's recovery decision — including a classified root
+// failure first encountered resolving a legacy event's bound record — before
+// any prose is chosen.
+type workerVerificationAdvisory struct {
+	records       []workerVerificationObservation
+	runs          []workerRunRef
+	runsTruncated bool
+	head          string
+	digest        string
+	cause         string
+	// present reports whether this delivery carries Worker result events at
+	// all: without them no records are read and no section renders.
+	present bool
+	// failure carries the bounded single-line ledger read cause when the
+	// verification ledger itself could not be read; the wake renders it
+	// instead of the observations.
+	failure string
+	// rootUnavailable reports that one of this delivery's applicable record
+	// resolutions observed the classified root failure — including legacy
+	// events without a run_id, whose records are the only evidence read.
+	rootUnavailable bool
+}
+
+// workerVerificationWake is the self-contained rendering of one delivery's
+// verification advisory: collection followed by rendering.
+func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
+	return c.collectWorkerVerificationWake(messages, digest).render()
+}
+
+// collectWorkerVerificationWake provides execution history for completed,
 // failed and stalled Workers in this delivery. Read it at dispatch so a
 // pending event still has its evidence after controller adoption.
-func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, digest string) string {
+func (c *TaskController) collectWorkerVerificationWake(messages []store.ActorMessage, digest string) workerVerificationAdvisory {
+	advisory := workerVerificationAdvisory{}
 	runs, runsTruncated := deliveredWorkerRuns(messages)
 	workers := make(map[string]bool, len(runs))
 	for _, run := range runs {
@@ -62,8 +94,10 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		}
 	}
 	if len(workers) == 0 {
-		return ""
+		return advisory
 	}
+	advisory.present = true
+	advisory.runs, advisory.runsTruncated = runs, runsTruncated
 	// runLabel resolves the exact run a record belongs to. Only a managed
 	// artifact reference bound to this task and Worker names its producing
 	// run authoritatively — including a run that is not part of this
@@ -84,10 +118,10 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 	ctx = verification.WithGitDiagnostic(ctx, github.SummarizeDiagnostic)
 	records, err := c.config.Store.ListVerification(ctx, c.task.ID)
 	if err != nil {
-		return "\n\n" + github.SummarizeDiagnostic(phase+": "+err.Error())
+		advisory.failure = github.SummarizeDiagnostic(phase + ": " + err.Error())
+		return advisory
 	}
 
-	var observations []workerVerificationObservation
 	for _, record := range records {
 		worker, _, ok := strings.Cut(record.RequestID, ":")
 		ev := record.Evidence
@@ -102,11 +136,16 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		if resolution := resolveVerificationArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
 			observation.ArtifactStatus = resolution.Status
 			observation.ArtifactCause = resolution.Cause
+			// A root failure encountered while resolving any applicable
+			// record — including one delivered by a legacy event without a
+			// run_id — joins the shared handoff decision.
+			advisory.rootUnavailable = advisory.rootUnavailable || resolution.rootUnavailable
 		}
-		observations = append(observations, observation)
+		advisory.records = append(advisory.records, observation)
 	}
-	if len(observations) == 0 {
-		return ""
+	if len(advisory.records) == 0 {
+		advisory.present = false
+		return advisory
 	}
 
 	ws := c.config.Workspace
@@ -118,9 +157,10 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 	case digest == "":
 		cause = phase + ": Lead Issue snapshot unavailable"
 	}
+	advisory.head, advisory.digest, advisory.cause = head, digest, cause
 	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
-	for i := range observations {
-		item := &observations[i]
+	for i := range advisory.records {
+		item := &advisory.records[i]
 		if cause != "" {
 			item.Applicability = "unknown"
 			continue
@@ -136,6 +176,21 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 			item.Cause = github.SummarizeDiagnostic(binding.Cause)
 		}
 	}
+	return advisory
+}
+
+// render turns the collected observations into the wake section: machine-
+// readable evidence and binding in one JSON payload, the binding/reuse
+// contract in one prose tail. The tail directs no reads and no reruns, so the
+// shared root decision never needs to change it.
+func (a workerVerificationAdvisory) render() string {
+	if !a.present {
+		return ""
+	}
+	if a.failure != "" {
+		return "\n\n" + a.failure
+	}
+	const phase = "Lead Worker verification advisory"
 	data, err := json.Marshal(struct {
 		LeadHEAD    string `json:"lead_head,omitempty"`
 		IssueDigest string `json:"issue_digest,omitempty"`
@@ -146,7 +201,7 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		Runs          []workerRunRef                  `json:"runs,omitempty"`
 		RunsTruncated bool                            `json:"runs_truncated,omitempty"`
 		Records       []workerVerificationObservation `json:"records"`
-	}{head, digest, cause, runs, runsTruncated, observations})
+	}{a.head, a.digest, a.cause, a.runs, a.runsTruncated, a.records})
 	if err != nil {
 		return "\n\n" + phase + ": encode verification records failed"
 	}

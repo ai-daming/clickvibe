@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -17,6 +19,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
 
 func TestWorkerSpawnRechecksLeadInputAfterPreparingWorktree(t *testing.T) {
@@ -295,9 +298,13 @@ func TestWorkerStalledPayloadNamesPhaseAndExactRun(t *testing.T) {
 
 // TestLeadWakeCarriesHandoffGuidance pins the near-dispatch guidance: a Lead
 // wake carrying a Worker result event explains the exact-run log read, raw
-// paging and the verification advisory usage.
+// paging and the verification advisory usage — while the log root is
+// reachable, so every advised action is executable.
 func TestLeadWakeCarriesHandoffGuidance(t *testing.T) {
-	h := newControllerHarness(t, 0)
+	root := filepath.Join(t.TempDir(), "logs")
+	h := newControllerHarness(t, 0, func(h *controllerHarness) {
+		h.c.config.LogRoot = root
+	})
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "guided", "guided.txt")
@@ -743,4 +750,362 @@ func TestWorkerAdoptedWithPendingCommandChecksRecoveredMailbox(t *testing.T) {
 		t.Fatalf("unexpected extra adoption work: turns=%d extra prompts=%d err=%v", len(turns), len(worker.initial)+len(worker.steers), err)
 	}
 	t.Log("adopted Worker preserved original turn, recovered command prompts=0 aborts=0, explicit prompts=1, total turns=2")
+}
+
+// TestLeadWakeRecoveryFollowsObservedRootFailure pins the one shared Lead
+// handoff composition at actual dispatch, across starts and steers: the whole
+// delivered wake — mailbox events, result guidance, retained-artifact advisory
+// and verification advisory — follows a single recovery decision taken from
+// the typed root failures the applicable discovery and resolution sub-reads
+// observed, including one first encountered while resolving a legacy event's
+// bound record. Machine-readable evidence and binding stay separate from the
+// recovery prose, and every forbidden-action assertion runs against the
+// complete daemon-authored message, not a helper substring.
+func TestLeadWakeRecoveryFollowsObservedRootFailure(t *testing.T) {
+	// Actions that can never succeed while the classified root failure
+	// stands; a root-unavailable wake must not reintroduce any of them in
+	// any section of the complete message.
+	rootForbiddenActions := []string{
+		"cv-worker logs", "cv-worker artifact", "Rerun anything stale",
+		"rerun the execution", "fresh Worker turn",
+	}
+	rootRequiredGuidance := []string{
+		"cannot open the log root: not a directory",
+		"Restore the log root along its configuration or access path",
+		"keep the evidence missing",
+	}
+
+	// rootWakeFixture builds one task with a real Git workspace, a log root
+	// and a matching Issue snapshot, and consumes the seeded Lead turn.
+	rootWakeFixture := func(t *testing.T, logRoot string) (*controllerHarness, *mockSession, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		wsDir := filepath.Join(root, "ws")
+		gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+		if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, wsDir, "add", "-A")
+		gitT(t, wsDir, "commit", "-qm", "fixture")
+		digest := issueReviewDigest("Fix it.\n\n## Verification\n\n- Manual: unit | make unit\n")
+		h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+			h.c.config.Workspace = Workspace{Dir: wsDir}
+			h.c.config.LogRoot = logRoot
+			h.c.config.VerificationIssueDigest = digest
+		})
+		lead := nextValue(t, h.ctx, h.lead)
+		nextValue(t, h.ctx, lead.initial)
+		return h, lead, wsDir, digest
+	}
+
+	// seedBoundPass retains one managed artifact and records a pass bound to
+	// it, like a Worker whose evidence must stay readable after its turn.
+	seedBoundPass := func(t *testing.T, h *controllerHarness, wsDir, digest, logRoot, workerID string, turnID int64, name string) string {
+		t.Helper()
+		ref := retainFixtureArtifact(t, t.Context(), logRoot, h.task, workerID, turnID, name, "unit output\n")
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
+			Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: ref}
+		var err error
+		if ev.Binding, err = verification.Capture(t.Context(), wsDir, digest, ev.Scopes); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := h.db.AddVerification(h.ctx, h.task.ID, workerID+":req-pass", ev); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+
+	// seedLegacyRecord records one unbound legacy-index pass of the same
+	// Worker: opaque metadata that must never gain a run label.
+	seedLegacyRecord := func(t *testing.T, h *controllerHarness, wsDir, digest, workerID string) int64 {
+		t.Helper()
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "docs", Command: "make docs",
+			Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: "build-log.txt"}
+		var err error
+		if ev.Binding, err = verification.Capture(t.Context(), wsDir, digest, ev.Scopes); err != nil {
+			t.Fatal(err)
+		}
+		added, _, err := h.db.AddVerification(h.ctx, h.task.ID, workerID+":req-legacy", ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added.ID
+	}
+
+	// enqueueLegacyResult queues one historical Worker result event without
+	// a run_id, like mail persisted by an older daemon.
+	enqueueLegacyResult := func(t *testing.T, h *controllerHarness, workerID string) {
+		t.Helper()
+		if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+			_, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID: h.task.ID, ToActorID: store.LeadActorID(h.task.ID), FromActorID: workerID,
+				Kind: "worker_stalled", Payload: []byte(`{"worker_id":"` + workerID + `"}`),
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// blockRoot replaces the log root with a regular file and returns its
+	// idempotent restore, also wired as cleanup.
+	blockRoot := func(t *testing.T, logRoot string) func() {
+		t.Helper()
+		if err := os.Rename(logRoot, logRoot+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(logRoot, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var once sync.Once
+		restore := func() {
+			once.Do(func() {
+				if err := os.Remove(logRoot); err != nil {
+					t.Error(err)
+				}
+				if err := os.Rename(logRoot+".saved", logRoot); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		t.Cleanup(restore)
+		return restore
+	}
+
+	// mailboxEventsLine extracts the delivered mailbox events line so the
+	// historical payload itself can be checked for a missing run locator.
+	mailboxEventsLine := func(t *testing.T, prompt string) string {
+		t.Helper()
+		_, raw, found := strings.Cut(prompt, "Daemon mailbox events in delivery order:\n")
+		if !found {
+			t.Fatalf("wake lost the mailbox events section: %s", prompt)
+		}
+		line, _, _ := strings.Cut(raw, "\n")
+		return line
+	}
+
+	// finishDone completes the wake and asserts a clean done outcome.
+	finishDone := func(t *testing.T, h *controllerHarness, lead *mockSession) {
+		t.Helper()
+		h.awaitLeadMailboxEmpty(t)
+		lead.finish(t, `{"status":"done","summary":"integrated the guided result"}`)
+		exit := nextValue(t, h.ctx, h.exit)
+		if exit.err != nil || exit.outcome.Verdict.Status != "done" {
+			t.Fatalf("completion: %+v", exit)
+		}
+	}
+
+	t.Run("healthy root keeps executable recovery on a steer", func(t *testing.T) {
+		logRoot := filepath.Join(t.TempDir(), "logs")
+		h, lead, _, _ := rootWakeFixture(t, logRoot)
+		worker, driver := h.startWorker(t, "guided", "guided.txt")
+		turn := h.lastTurn(t, worker.WorkerID)
+		retainFixtureArtifact(t, t.Context(), logRoot, h.task, worker.WorkerID, turn.ID, "evidence.log", "evidence")
+		driver.finish(t, "guided result")
+		prompt := nextValue(t, h.ctx, lead.steers)
+		for _, want := range []string{
+			"cv-worker logs WORKER_ID --run-id RUN_ID", "cv-worker artifact-get --ref REF",
+			"cv-worker artifacts WORKER_ID --run-id RUN_ID", "Rerun anything stale",
+			"Lead Worker retained artifacts (JSON data):", `"evidence.log"`, `"status":"ok"`,
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("healthy wake lost %q: %s", want, prompt)
+			}
+		}
+		for _, banned := range []string{
+			"Restore the log root along its configuration or access path",
+			"log root is unreachable", "managed artifact discovery failed",
+		} {
+			if strings.Contains(prompt, banned) {
+				t.Fatalf("healthy wake claims a root failure: %s", banned)
+			}
+		}
+		finishDone(t, h, lead)
+	})
+
+	t.Run("ordinary missing entry stays recoverable on the reachable root", func(t *testing.T) {
+		logRoot := filepath.Join(t.TempDir(), "logs")
+		h, lead, _, _ := rootWakeFixture(t, logRoot)
+		worker, driver := h.startWorker(t, "guided", "guided.txt")
+		seedBoundPass(t, h, h.c.config.Workspace.Dir, h.c.config.VerificationIssueDigest, logRoot, worker.WorkerID, 5, "unit.log")
+		managed := filepath.Join(logRoot, "test__actors", "issue-1", "artifacts", worker.WorkerID, "5", "unit.log")
+		if err := os.Remove(managed); err != nil {
+			t.Fatal(err)
+		}
+		driver.finish(t, "guided result")
+		prompt := nextValue(t, h.ctx, lead.steers)
+		for _, want := range []string{
+			"cv-worker logs WORKER_ID --run-id RUN_ID", "cv-worker artifact-get --ref REF",
+			"Rerun anything stale", `"artifact_status":"missing"`, "managed artifact entry is missing",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("ordinary-missing wake lost %q: %s", want, prompt)
+			}
+		}
+		for _, banned := range []string{
+			"Restore the log root along its configuration or access path",
+			"log root is unreachable", "cannot open the log root",
+		} {
+			if strings.Contains(prompt, banned) {
+				t.Fatalf("ordinary-missing wake claims a root failure: %s", banned)
+			}
+		}
+		finishDone(t, h, lead)
+	})
+
+	t.Run("root failure with an exact run keeps only root recovery on a steer", func(t *testing.T) {
+		logRoot := filepath.Join(t.TempDir(), "logs")
+		h, lead, _, _ := rootWakeFixture(t, logRoot)
+		worker, driver := h.startWorker(t, "guided", "guided.txt")
+		turn := h.lastTurn(t, worker.WorkerID)
+		retainFixtureArtifact(t, t.Context(), logRoot, h.task, worker.WorkerID, turn.ID, "evidence.log", "evidence")
+		restore := blockRoot(t, logRoot)
+		driver.finish(t, "guided result")
+		prompt := nextValue(t, h.ctx, lead.steers)
+		restore()
+		for _, want := range append(rootRequiredGuidance,
+			// The exact delivered run stays named metadata even though the
+			// blocked root let no entry surface.
+			`"worker_id":"`+worker.WorkerID+`","run_id":`+strconv.FormatInt(turn.ID, 10),
+			`"managed artifact discovery failed: cannot open the log root: not a directory`) {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("root-failed wake lost %q: %s", want, prompt)
+			}
+		}
+		for _, banned := range rootForbiddenActions {
+			if strings.Contains(prompt, banned) {
+				t.Fatalf("root-failed wake advises an unavailable action %q: %s", banned, prompt)
+			}
+		}
+		finishDone(t, h, lead)
+	})
+
+	t.Run("root failure first observed on a legacy bound pass keeps only root recovery", func(t *testing.T) {
+		logRoot := filepath.Join(t.TempDir(), "logs")
+		h, lead, wsDir, digest := rootWakeFixture(t, logRoot)
+		worker, driver := h.startWorker(t, "legacy", "legacy.txt")
+		ref := seedBoundPass(t, h, wsDir, digest, logRoot, worker.WorkerID, 5, "unit.log")
+		unboundID := seedLegacyRecord(t, h, wsDir, digest, worker.WorkerID)
+		enqueueLegacyResult(t, h, worker.WorkerID)
+		restore := blockRoot(t, logRoot)
+		// The Worker's completion batches the historical event (no run_id)
+		// and the fresh exact run into one steered wake; the blocked root
+		// fails both the delivered run's discovery and the legacy bound
+		// record's resolution, and the whole wake follows one decision.
+		driver.finish(t, "legacy result")
+		prompt := nextValue(t, h.ctx, lead.steers)
+		restore()
+		for _, want := range append(rootRequiredGuidance, ref, `"artifact_status":"missing"`, `"run_id":5`, `"applicability":"matches_current_head"`) {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("legacy root-failed wake lost %q: %s", want, prompt)
+			}
+		}
+		for _, banned := range rootForbiddenActions {
+			if strings.Contains(prompt, banned) {
+				t.Fatalf("legacy root-failed wake reintroduces %q: %s", banned, prompt)
+			}
+		}
+		// The historical event itself carries no run locator, and the wake
+		// invents none: the stalled event's payload stays without run_id
+		// while the fresh completion names its exact run.
+		_, raw, found := strings.Cut(prompt, "Daemon mailbox events in delivery order:\n")
+		if !found {
+			t.Fatalf("wake lost the mailbox events section: %s", prompt)
+		}
+		line, _, _ := strings.Cut(raw, "\n")
+		var events []struct {
+			Kind    string          `json:"kind"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(line), &events); err != nil {
+			t.Fatalf("events decode: %v (%s)", err, line)
+		}
+		for _, event := range events {
+			hasRunID := strings.Contains(string(event.Payload), "run_id")
+			if event.Kind == "worker_stalled" && hasRunID {
+				t.Fatalf("historical event gained a run locator: %s", event.Payload)
+			}
+			if event.Kind == "worker_finished" && !hasRunID {
+				t.Fatalf("fresh completion lost its exact run: %s", event.Payload)
+			}
+		}
+		// The unbound legacy record stays opaque and unlabeled; the bound
+		// pass keeps its own authoritative run label from its reference.
+		_, advisory, found := strings.Cut(prompt, "Lead Worker verification advisory (JSON data):\n")
+		if !found {
+			t.Fatalf("wake lost the verification advisory: %s", prompt)
+		}
+		line, _, _ = strings.Cut(advisory, "\n")
+		var records struct {
+			Records []workerVerificationObservation `json:"records"`
+		}
+		if err := json.Unmarshal([]byte(line), &records); err != nil {
+			t.Fatalf("advisory decode: %v (%s)", err, line)
+		}
+		for _, record := range records.Records {
+			if record.RecordID == unboundID && (record.RunID != 0 || record.ArtifactStatus != "" || record.Artifact != "build-log.txt") {
+				t.Fatalf("unbound legacy record was relabeled or given status: %+v", record)
+			}
+			if record.Artifact == ref && (record.RunID != 5 || record.ArtifactStatus != "missing") {
+				t.Fatalf("bound pass lost its own label or status: %+v", record)
+			}
+		}
+		finishDone(t, h, lead)
+	})
+
+	t.Run("historical event without run_id keeps binding without attribution", func(t *testing.T) {
+		logRoot := filepath.Join(t.TempDir(), "logs")
+		h, lead, wsDir, digest := rootWakeFixture(t, logRoot)
+		worker, driver := h.startWorker(t, "historical", "history.txt")
+		ref := seedBoundPass(t, h, wsDir, digest, logRoot, worker.WorkerID, 5, "unit.log")
+		unboundID := seedLegacyRecord(t, h, wsDir, digest, worker.WorkerID)
+		enqueueLegacyResult(t, h, worker.WorkerID)
+		lead.finish(t, "waiting for the historical worker evidence")
+		prompt := nextValue(t, h.ctx, lead.initial)
+		for _, want := range []string{
+			"cv-worker logs WORKER_ID --run-id RUN_ID", ref, `"artifact_status":"ok"`,
+			`"run_id":5`, `"applicability":"matches_current_head"`,
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("historical healthy wake lost %q: %s", want, prompt)
+			}
+		}
+		for _, banned := range []string{
+			"Restore the log root along its configuration or access path",
+			"log root is unreachable", "Lead Worker retained artifacts",
+		} {
+			if strings.Contains(prompt, banned) {
+				t.Fatalf("historical healthy wake claims %q: %s", banned, prompt)
+			}
+		}
+		if events := mailboxEventsLine(t, prompt); strings.Contains(events, "run_id") {
+			t.Fatalf("historical event gained a run locator: %s", events)
+		}
+		_, raw, found := strings.Cut(prompt, "Lead Worker verification advisory (JSON data):\n")
+		if !found {
+			t.Fatalf("wake lost the verification advisory: %s", prompt)
+		}
+		line, _, _ := strings.Cut(raw, "\n")
+		var advisory struct {
+			Records []workerVerificationObservation `json:"records"`
+		}
+		if err := json.Unmarshal([]byte(line), &advisory); err != nil {
+			t.Fatalf("advisory decode: %v (%s)", err, line)
+		}
+		for _, record := range advisory.Records {
+			if record.RecordID == unboundID && (record.RunID != 0 || record.ArtifactStatus != "" || record.Artifact != "build-log.txt") {
+				t.Fatalf("unbound legacy record was relabeled or given status: %+v", record)
+			}
+			if record.Artifact == ref && (record.RunID != 5 || record.ArtifactStatus != "ok") {
+				t.Fatalf("bound pass lost its own label or status: %+v", record)
+			}
+		}
+		driver.finish(t, "historical result")
+		recovered := nextValue(t, h.ctx, lead.steers)
+		if !strings.Contains(recovered, "Rerun anything stale") ||
+			strings.Contains(recovered, "log root is unreachable") {
+			t.Fatalf("recovered wake kept the root-only guidance: %s", recovered)
+		}
+		finishDone(t, h, lead)
+	})
 }
