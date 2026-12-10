@@ -105,6 +105,11 @@ type workerRunArtifacts struct {
 	// exactly with cv-worker artifacts WORKER_ID --run-id RUN_ID.
 	Truncated bool   `json:"truncated,omitempty"`
 	Cause     string `json:"cause,omitempty"`
+
+	// rootUnavailable reports that this run's discovery failed with the
+	// classified unavailable-root condition; it never serializes and only
+	// steers the wake guidance toward the recovery for the root itself.
+	rootUnavailable bool
 }
 
 type workerArtifactWakeData struct {
@@ -122,6 +127,26 @@ const workerArtifactWakeGuidance = "Retained artifacts are advisory references, 
 	"A missing, unreadable or size-mismatched entry stays unproven: rerun the execution in a fresh Worker turn on the current candidate to re-retain it, " +
 	"or keep the evidence missing when a rerun is blocked."
 
+// workerArtifactWakeRootUnavailableGuidance replaces the read, paging and
+// rerun guidance whenever the classified root failure was encountered: a
+// read, listing or rerun against the same unreachable root cannot succeed,
+// so the wake renders only the recovery for the root itself — restoring it
+// along its configuration or access path — or keeping the evidence missing
+// until then.
+const workerArtifactWakeRootUnavailableGuidance = "The task log root is unreachable: no artifact read, listing or rerun against it can succeed. " +
+	"Retained references in the result payloads and verification records stay readable as text but resolve to evidence only once the root is back. " +
+	"Restore the log root along its configuration or access path with the daemon owner, or keep the evidence missing until it is available."
+
+// workerArtifactWakeGuidanceFor selects the advisory tail: the normal
+// read/page/rerun guidance while the log root is reachable, and only the
+// recovery for the root itself once the classified root failure appeared.
+func workerArtifactWakeGuidanceFor(rootUnavailable bool) string {
+	if rootUnavailable {
+		return workerArtifactWakeRootUnavailableGuidance
+	}
+	return workerArtifactWakeGuidance
+}
+
 // workerArtifactWake lists, for each delivered exact run of this batch, the
 // bounded first page of its retained managed artifacts together with their
 // consumption-time status.
@@ -135,21 +160,27 @@ func (c *TaskController) workerArtifactWake(messages []store.ActorMessage) strin
 	}
 	var wake workerArtifactWakeData
 	wake.RunsTruncated = truncated
-	if c.config.LogRoot == "" {
-		wake.Cause = summarizeArtifactCause("managed artifact discovery is unavailable: log root is unavailable; " +
-			"read evidence by the exact references in the result payloads and verification records")
+	unavailable := c.config.LogRoot == ""
+	if unavailable {
+		// A log root that is not configured cannot serve any read: the wake
+		// offers only the recovery along its configuration path and keeping
+		// the evidence missing, never a read of the same missing root.
+		wake.Cause = summarizeArtifactCause("managed artifact discovery is unavailable: log root is not configured; " +
+			"restore the log root configuration with the daemon owner, or keep the evidence missing until it is available")
 	} else {
 		ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
 		defer cancel()
 		for _, run := range runs {
-			wake.RunArtifacts = append(wake.RunArtifacts, c.runArtifactPage(ctx, run))
+			page := c.runArtifactPage(ctx, run)
+			unavailable = unavailable || page.rootUnavailable
+			wake.RunArtifacts = append(wake.RunArtifacts, page)
 		}
 	}
 	data, err := json.Marshal(wake)
 	if err != nil {
 		return "\n\nLead Worker retained artifacts: encode retained artifact references failed"
 	}
-	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidance
+	return "\n\nLead Worker retained artifacts (JSON data):\n" + string(data) + "\n" + workerArtifactWakeGuidanceFor(unavailable)
 }
 
 // runArtifactPage resolves one delivered run's bounded artifact page. A
@@ -160,19 +191,19 @@ func (c *TaskController) runArtifactPage(ctx context.Context, run workerRunRef) 
 	if err != nil {
 		failure := "managed artifact discovery failed: " + err.Error() +
 			"; list exactly with cv-worker artifacts " + run.WorkerID + " --run-id " + strconv.FormatInt(run.RunID, 10)
+		page := workerRunArtifacts{WorkerID: run.WorkerID, RunID: run.RunID}
 		var rootErr *runlog.ArtifactRootError
 		if errors.As(err, &rootErr) {
 			// The same classified root failure as the direct reads: the wake
 			// names the actual bounded redacted root cause and never directs
 			// the Lead to list the same unavailable root — only restoring
 			// access can still help, until then the evidence stays missing.
+			page.rootUnavailable = true
 			failure = "managed artifact discovery failed: " + rootErr.Detail +
-				"; evidence stays missing until the log root is available"
+				"; restore the log root with its owner, or keep the evidence missing until it is available"
 		}
-		return workerRunArtifacts{
-			WorkerID: run.WorkerID, RunID: run.RunID,
-			Cause: summarizeArtifactCause(failure),
-		}
+		page.Cause = summarizeArtifactCause(failure)
+		return page
 	}
 	page := workerRunArtifacts{WorkerID: run.WorkerID, RunID: run.RunID, Truncated: more}
 	for _, ref := range refs {

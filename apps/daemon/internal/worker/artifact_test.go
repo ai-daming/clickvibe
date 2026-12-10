@@ -799,3 +799,51 @@ func TestWorkerArtifactGetLogRootFailureRecoveryIPC(t *testing.T) {
 		t.Fatalf("ordinary missing entry lost its listing recovery: %q", get.Error)
 	}
 }
+
+// TestWorkerArtifactGetRootDiagnosticKeepsRecoveryForLargeIdentity pins the
+// bounded-identity rendering of the direct root diagnostic: a large but
+// valid entry name must not crowd the recovery action out of the bounded
+// summary — the identity is cut deterministically instead, and the full
+// phase, cause and recovery stay visible inside the bound.
+func TestWorkerArtifactGetRootDiagnosticKeepsRecoveryForLargeIdentity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	f := newArtifactFixture(t, ctx)
+	name := strings.Repeat("longname", 12) + ".log" // 100 runes, a valid artifact name
+	writeWorktreeFile(t, f.worktree, name, "evidence\n")
+	put := postArtifactSocket(t, ctx, f.socket, f.workerCred, Request{
+		Op: artifactPutOp, RequestID: uuid.NewString(), Path: name, Name: name,
+	})
+	if put.Error != "" || put.Artifact == nil {
+		t.Fatalf("put: %+v", put)
+	}
+	blocked := filepath.Join(filepath.Dir(f.logRoot), "blocked-root-file")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := f.manager.opts.LogRoot
+	f.manager.opts.LogRoot = blocked
+	t.Cleanup(func() { f.manager.opts.LogRoot = previous })
+	get := postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: put.Artifact.Reference, Offset: 0, Length: 4,
+	})
+	if get.Error == "" {
+		t.Fatal("artifact-get succeeded without an openable log root")
+	}
+	if !strings.Contains(get.Error, "Recovery: restore the log root with its owner, or keep the evidence missing") {
+		t.Fatalf("large identity crowded the recovery out: %q", get.Error)
+	}
+	if !strings.Contains(get.Error, "cannot open the log root: not a directory") ||
+		!strings.Contains(get.Error, f.actor.ID) || !strings.Contains(get.Error, fmt.Sprintf("run %d", f.turn.ID)) {
+		t.Fatalf("diagnostic lost the phase, cause or run identity: %q", get.Error)
+	}
+	if strings.Contains(get.Error, name) {
+		t.Fatalf("entry identity rendered unbounded: %q", get.Error)
+	}
+	if !strings.Contains(get.Error, name[:20]) {
+		t.Fatalf("diagnostic lost the usable identity prefix: %q", get.Error)
+	}
+	if strings.ContainsAny(get.Error, "\n\r") || len([]rune(get.Error)) > 240 {
+		t.Fatalf("diagnostic exceeded the summary bound: %d runes %q", len([]rune(get.Error)), get.Error)
+	}
+}

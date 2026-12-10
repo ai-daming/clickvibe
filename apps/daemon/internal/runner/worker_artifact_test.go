@@ -1027,12 +1027,18 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 				{ID: 31, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
 				{ID: 32, Kind: "worker_failed", FromActorID: "w-b", Payload: json.RawMessage(`{"run_id":78}`)},
 			})
-			if !strings.Contains(wake, tc.wantCause) || !strings.Contains(wake, "cv-worker artifacts") {
-				t.Fatalf("%s wake lost the bounded cause and next action: %s", tc.name, wake)
+			if !strings.Contains(wake, tc.wantCause) {
+				t.Fatalf("%s wake lost the bounded cause: %s", tc.name, wake)
 			}
-			// F6: the same classified root failure must not leak the raw log
-			// root path, must carry the concrete root-open cause, and must
-			// not direct the Lead to list the same unavailable root.
+			// F6: an unavailable root renders only recovery for the root
+			// itself — no read, listing or rerun guidance against the same
+			// closed root, no raw log-root path leak.
+			if !strings.Contains(wake, "restore the log root") || !strings.Contains(wake, "keep the evidence missing") {
+				t.Fatalf("%s wake lost the root recovery: %s", tc.name, wake)
+			}
+			if strings.Contains(wake, "cv-worker artifact") || strings.Contains(wake, "rerun the execution") {
+				t.Fatalf("%s wake directs to reads or reruns against the unavailable root: %s", tc.name, wake)
+			}
 			if strings.Contains(wake, unavailable) {
 				t.Fatalf("%s wake leaked the unavailable log root path: %s", tc.name, wake)
 			}
@@ -1071,16 +1077,125 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 	if strings.Contains(wake, secret) {
 		t.Fatalf("wake leaked the credential: %s", wake)
 	}
-	if !strings.Contains(wake, "managed artifact discovery failed") || !strings.Contains(wake, "cv-worker artifacts") {
-		t.Fatalf("redacted wake lost the cause and next action: %s", wake)
+	if !strings.Contains(wake, "managed artifact discovery failed") {
+		t.Fatalf("redacted wake lost the cause: %s", wake)
 	}
-	// The classified root failure keeps the concrete errno cause and never
-	// points at listing the same closed root.
-	if !strings.Contains(wake, "cannot open the log root") {
-		t.Fatalf("redacted wake lost the root-open cause: %s", wake)
+	// The classified root failure keeps the concrete errno cause and renders
+	// only recovery for the root itself: never reads or listings against the
+	// same closed root.
+	if !strings.Contains(wake, "cannot open the log root") || !strings.Contains(wake, "restore the log root") {
+		t.Fatalf("redacted wake lost the root-open cause and recovery: %s", wake)
 	}
-	if strings.Contains(wake, "list exactly with cv-worker artifacts w-a --run-id 77") {
-		t.Fatalf("redacted wake directs to listing the unavailable root: %s", wake)
+	if strings.Contains(wake, "cv-worker artifact") || strings.Contains(wake, "list exactly with cv-worker artifacts w-a --run-id 77") {
+		t.Fatalf("redacted wake directs to reads against the unavailable root: %s", wake)
+	}
+}
+
+// TestWorkerArtifactWakeGuidanceTracksRootAvailability pins the guidance
+// selection: a reachable root keeps the normal read, exact-run paging and
+// rerun guidance (including on ordinary per-run failures, whose discovery
+// flag stays off), while the classified root failure — a log root that is
+// not configured, or an on-disk regular file standing in for any persistent
+// open failure — replaces it with only the recovery for the root itself.
+func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
+	// The normal guidance keeps every read/page/rerun action; the root-only
+	// guidance renders none of them.
+	for _, banned := range []string{"cv-worker artifact-get", "cv-worker artifacts WORKER_ID", "rerun the execution"} {
+		if strings.Contains(workerArtifactWakeRootUnavailableGuidance, banned) {
+			t.Fatalf("root-only guidance still directs to %q: %s", banned, workerArtifactWakeRootUnavailableGuidance)
+		}
+	}
+	for _, want := range []string{"cv-worker artifact-get --ref REF", "cv-worker artifacts WORKER_ID --run-id RUN_ID", "rerun the execution"} {
+		if !strings.Contains(workerArtifactWakeGuidanceFor(false), want) {
+			t.Fatalf("normal guidance lost %q", want)
+		}
+	}
+	if got := workerArtifactWakeGuidanceFor(true); got != workerArtifactWakeRootUnavailableGuidance ||
+		!strings.Contains(got, "Restore the log root along its configuration or access path") ||
+		!strings.Contains(got, "keep the evidence missing until it is available") {
+		t.Fatalf("root-unavailable guidance: %s", got)
+	}
+
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	gitT(t, root, "init", "-q", "-b", "dev", wsDir)
+	if err := os.WriteFile(filepath.Join(wsDir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, wsDir, "add", "-A")
+	gitT(t, wsDir, "commit", "-qm", "fixture")
+	digest := issueReviewDigest("Fix it.")
+	messages := []store.ActorMessage{
+		{ID: 51, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
+		{ID: 52, Kind: "worker_failed", FromActorID: "w-b", Payload: json.RawMessage(`{"run_id":78}`)},
+	}
+
+	// Reachable root: the wake keeps the normal guidance, and per-run
+	// discovery (intact or ordinarily degraded) never raises the root flag.
+	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = filepath.Join(root, "logs")
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	ctx := t.Context()
+	retainFixtureArtifact(t, ctx, h.c.config.LogRoot, h.task, "w-a", 77, "a.log", "a\n")
+	if page := h.c.runArtifactPage(ctx, workerRunRef{WorkerID: "w-a", RunID: 77}); page.rootUnavailable {
+		t.Fatalf("reachable root raised the root flag: %+v", page)
+	}
+	wake := h.c.workerArtifactWake(messages)
+	for _, want := range []string{"cv-worker artifact-get --ref REF", "cv-worker artifacts WORKER_ID --run-id RUN_ID", "rerun the execution"} {
+		if !strings.Contains(wake, want) {
+			t.Fatalf("reachable wake lost %q: %s", want, wake)
+		}
+	}
+
+	// Unopenable root (an on-disk regular file): every per-run page degrades
+	// to the classified root cause and the wake renders only root recovery.
+	blocked := filepath.Join(root, "log-root-file")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h = newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = blocked
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	if page := h.c.runArtifactPage(ctx, workerRunRef{WorkerID: "w-a", RunID: 77}); !page.rootUnavailable ||
+		!strings.Contains(page.Cause, "cannot open the log root: not a directory") ||
+		!strings.Contains(page.Cause, "restore the log root with its owner") ||
+		strings.Contains(page.Cause, "cv-worker artifacts") {
+		t.Fatalf("root-failed page: %+v", page)
+	}
+	wake = h.c.workerArtifactWake(messages)
+	if !strings.Contains(wake, "Restore the log root along its configuration or access path") ||
+		strings.Contains(wake, "cv-worker artifact") || strings.Contains(wake, "rerun the execution") {
+		t.Fatalf("root-failed wake lost the root-only guidance: %s", wake)
+	}
+	for _, line := range strings.Split(strings.TrimPrefix(wake, "\n\n"), "\n") {
+		if line != "" && len(line) > 2048 {
+			t.Fatalf("wake line exceeded the bound: %d bytes", len(line))
+		}
+	}
+
+	// Unconfigured root: the wake cause offers only the configuration-path
+	// recovery, never a read of the same missing root.
+	h = newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+		h.c.config.Workspace = Workspace{Dir: wsDir}
+		h.c.config.LogRoot = ""
+		h.c.config.VerificationIssueDigest = digest
+	})
+	awaitControllerReady(t, h)
+	wake = h.c.workerArtifactWake(messages)
+	if !strings.Contains(wake, "managed artifact discovery is unavailable: log root is not configured") ||
+		!strings.Contains(wake, "restore the log root configuration with the daemon owner") ||
+		!strings.Contains(wake, "keep the evidence missing until it is available") {
+		t.Fatalf("unconfigured wake lost the root recovery: %s", wake)
+	}
+	if strings.Contains(wake, "cv-worker artifact") || strings.Contains(wake, "read evidence by the exact references") ||
+		strings.Contains(wake, `"reference"`) {
+		t.Fatalf("unconfigured wake directs to reads against the missing root: %s", wake)
 	}
 }
 

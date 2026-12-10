@@ -269,6 +269,7 @@ type listedArtifact struct {
 func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
 	recovery := "retry the bounded read once" // wrapped concrete I/O failure
 	line := cause.Error()
+	entry := ref.Name
 	line = strings.TrimPrefix(line, "runlog: ")
 	line = strings.TrimPrefix(line, "managed artifact read of ")
 	line = strings.TrimPrefix(line, ref.String()+" ")
@@ -282,7 +283,11 @@ func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
 		// wrapped text because no listing of the same root can help and no
 		// retry succeeds while the root stays closed.
 		line, recovery = rootErr.Detail,
-			"restore the log root with its owner, or leave the evidence missing until it is available"
+			"restore the log root with its owner, or keep the evidence missing"
+		// A large but valid entry identity must not crowd the recovery out
+		// of the bounded summary: the name renders within the budget the
+		// other segments leave, so the recovery always stays visible.
+		entry = boundedArtifactIdentity(ref, line, recovery)
 	} else {
 		switch {
 		case errors.Is(cause, runlog.ErrArtifactEntryMissing):
@@ -296,7 +301,27 @@ func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
 	}
 	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
 		"Worker artifact read failed (worker %s run %d entry %s): %s. Recovery: %s",
-		ref.WorkerID, ref.TurnID, ref.Name, line, recovery)))
+		ref.WorkerID, ref.TurnID, entry, line, recovery)))
+}
+
+// artifactDiagnosticRunes mirrors the bounded summary limit of
+// github.SummarizeDiagnostic so a large valid entry identity is cut here,
+// deterministically, instead of pushing the recovery action past the bound.
+const artifactDiagnosticRunes = 240
+
+// boundedArtifactIdentity renders the entry name within the budget the
+// other diagnostic segments leave, with an ellipsis marker when cut, so
+// phase, cause and recovery always stay inside the summary bound. Identities
+// too degenerate for any budget fall through to the summary's own bound.
+func boundedArtifactIdentity(ref runlog.ArtifactRef, line, recovery string) string {
+	prefix := fmt.Sprintf("Worker artifact read failed (worker %s run %d entry ", ref.WorkerID, ref.TurnID)
+	suffix := "): " + line + ". Recovery: " + recovery
+	budget := artifactDiagnosticRunes - len([]rune(prefix)) - len([]rune(suffix)) - 1 // the marker
+	name := []rune(ref.Name)
+	if budget <= 0 || len(name) <= budget {
+		return ref.Name
+	}
+	return string(name[:budget]) + "…"
 }
 
 // artifactsDiagnostic renders a failed exact-run artifact listing as one
