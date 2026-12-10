@@ -116,6 +116,14 @@ type GitMergeQueue struct {
 	ParallelChecks int    `json:"parallel_checks,omitempty"`
 }
 
+// Startup defaults that a git_merge_queue block applies to zero or omitted
+// tuning members. Hot reloads reuse them for a full queue block that
+// re-specifies the check command.
+const (
+	DefaultGitMergeQueueBatch          = 4
+	DefaultGitMergeQueueParallelChecks = 2
+)
+
 // Repo is the fully-resolved per-repository configuration. Defaults are
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
@@ -258,10 +266,11 @@ type rawDoc struct {
 }
 
 type reloadDoc struct {
-	Defaults             json.RawMessage `json:"defaults"`
-	MaxConcurrentTasks   json.RawMessage `json:"max_concurrent_tasks"`
-	MaxConcurrentPiTurns json.RawMessage `json:"max_concurrent_pi_turns"`
-	Repos                json.RawMessage `json:"repos"`
+	Defaults               json.RawMessage `json:"defaults"`
+	MaxConcurrentTasks     json.RawMessage `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns   json.RawMessage `json:"max_concurrent_pi_turns"`
+	Repos                  json.RawMessage `json:"repos"`
+	GitMergeQueueMaxChecks json.RawMessage `json:"git_merge_queue_max_checks,omitempty"`
 }
 
 func readReloadDoc(path string) (reloadDoc, int, error) {
@@ -304,6 +313,12 @@ type HotSettings struct {
 	Capacity             int
 	RepoCaps             map[string]int
 	MaxConcurrentPiTurns int
+	// Baseline carries the fully-resolved immutable configuration that
+	// ReloadSnapshot produced against a startup baseline. ApplyHotSettings
+	// publishes it atomically; a nil Baseline keeps the narrow file-caps-only
+	// publication. Ownership transfers with the value: the published state
+	// must never be mutated after the call.
+	Baseline *Config
 }
 
 // parseMaxConcurrentPiTurns is the single validation rule for
@@ -840,10 +855,10 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 		if ov.GitMergeQueue != nil {
 			queue := *ov.GitMergeQueue
 			if queue.BatchSize == 0 {
-				queue.BatchSize = 4
+				queue.BatchSize = DefaultGitMergeQueueBatch
 			}
 			if queue.ParallelChecks == 0 {
-				queue.ParallelChecks = 2
+				queue.ParallelChecks = DefaultGitMergeQueueParallelChecks
 			}
 			repo.GitMergeQueue = &queue
 		}
