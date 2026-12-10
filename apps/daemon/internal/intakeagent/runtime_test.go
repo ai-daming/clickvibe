@@ -1,14 +1,35 @@
 package intakeagent
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
+
+func TestIntakeFetchUsesSeparateBudgetAndHonorsCallerDeadline(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	agent := NewPiAgent(PiOptions{Timeout: time.Nanosecond})
+	const ref = "+refs/heads/dev:refs/heads/dev"
+	if err := agent.fetch(t.Context(), dir, dir, ref); err != nil {
+		t.Fatalf("agent timeout cut off Git fetch: %v", err)
+	}
+
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := agent.fetch(expired, dir, dir, ref); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fetch with expired caller deadline = %v, want deadline exceeded", err)
+	}
+}
 
 func TestIntakeProxyReachesGitAndModelWithoutGitHubCredentials(t *testing.T) {
 	dir := t.TempDir()
