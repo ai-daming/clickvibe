@@ -92,8 +92,13 @@ func TestRetainArtifactPublishesAndReadsBoundedRanges(t *testing.T) {
 	}
 	// Reads clamp to the recorded size and to the bounded per-request length.
 	if _, _, err := ReadArtifactRange(root, task, ref, ref.Size+1, DefaultArtifactReadLength); err == nil ||
-		!strings.Contains(err.Error(), ref.String()) || !strings.Contains(err.Error(), "past the retained content") {
+		!strings.Contains(err.Error(), ref.String()) || !strings.Contains(err.Error(), "past the retained size") ||
+		!errors.Is(err, ErrArtifactOffsetInvalid) {
 		t.Fatalf("offset past the retained content must fail naming the reference: %v", err)
+	}
+	if _, _, err := ReadArtifactRange(root, task, ref, -1, DefaultArtifactReadLength); err == nil ||
+		!errors.Is(err, ErrArtifactOffsetInvalid) {
+		t.Fatalf("negative offset must fail with the offset sentinel: %v", err)
 	}
 	data, more, err = ReadArtifactRange(root, task, ref, 0, 1<<20)
 	if err != nil || len(data) != MaxArtifactReadLength || !more {
@@ -363,7 +368,8 @@ func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
 		t.Fatalf("range read of a missing entry: %v", err)
 	}
 	// Replaced: same name, different size must not validate against the
-	// recorded reference; the read error carries the entry detail.
+	// recorded reference; the read error carries the entry detail and the
+	// permanent-unusable sentinel, clearly distinct from missing.
 	if err := os.WriteFile(managed, []byte("replaced"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +379,7 @@ func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
 	}
 	if _, _, err := ReadArtifactRange(root, task, ref, 0, 16); err == nil ||
 		!strings.Contains(err.Error(), "size") || !strings.Contains(err.Error(), ref.String()) ||
-		errors.Is(err, ErrArtifactEntryMissing) {
+		!errors.Is(err, ErrArtifactEntryUnusable) || errors.Is(err, ErrArtifactEntryMissing) {
 		t.Fatalf("range read of a replaced entry: %v", err)
 	}
 	// Symlinked or non-regular entries are refused outright.

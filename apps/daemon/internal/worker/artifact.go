@@ -248,25 +248,35 @@ type listedArtifact struct {
 }
 
 // artifactReadDiagnostic renders a failed direct artifact-get as one
-// bounded, secret-redacted single line naming the phase, the exact
-// reference and the concrete cause. A missing entry is distinguished from
-// any other I/O failure and only gets a recovery action that is valid for
-// the Lead's read-only position in the current state. The reference rides
-// exactly once — stripped from the runlog cause and prepended here — so
-// the bounded line keeps the cause and recovery for realistic references.
+// bounded, secret-redacted single line naming the phase, the entry identity
+// (worker, run and name — the distinguishing segments of the reference
+// inside this authenticated task) and the concrete cause. Recovery is valid
+// only for the detected class: a missing entry gets the runnable exact-run
+// listing command with ref.WorkerID, an invalid offset gets the corrected
+// range guidance, a permanently unusable entry is left as missing evidence,
+// and only a wrapped concrete I/O failure — the one known-transient class —
+// suggests a retry.
 func artifactReadDiagnostic(ref runlog.ArtifactRef, cause error) error {
-	recovery := "retry once"
-	if errors.Is(cause, runlog.ErrArtifactEntryMissing) {
-		recovery = "cv-worker artifacts --run-id " + strconv.FormatInt(ref.TurnID, 10) +
-			" lists surviving entries"
-	}
+	recovery := "retry the bounded read once" // wrapped concrete I/O failure
 	line := cause.Error()
 	line = strings.TrimPrefix(line, "runlog: ")
 	line = strings.TrimPrefix(line, "managed artifact read of ")
 	line = strings.TrimPrefix(line, ref.String()+" ")
 	line = strings.TrimPrefix(line, ref.String()+": ")
+	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactOffsetInvalid.Error())
+	line = strings.TrimSuffix(line, ": "+runlog.ErrArtifactEntryUnusable.Error())
+	switch {
+	case errors.Is(cause, runlog.ErrArtifactEntryMissing):
+		recovery = "cv-worker artifacts " + ref.WorkerID + " --run-id " +
+			strconv.FormatInt(ref.TurnID, 10) + " lists surviving entries"
+	case errors.Is(cause, runlog.ErrArtifactOffsetInvalid):
+		recovery = "read a range with a non-negative offset below the retained size"
+	case errors.Is(cause, runlog.ErrArtifactEntryUnusable):
+		recovery = "treat the entry as missing evidence"
+	}
 	return errors.New(github.SummarizeDiagnostic(fmt.Sprintf(
-		"Worker artifact read failed: %s: %s. Recovery: %s", ref.String(), line, recovery)))
+		"Worker artifact read failed (worker %s run %d entry %s): %s. Recovery: %s",
+		ref.WorkerID, ref.TurnID, ref.Name, line, recovery)))
 }
 
 // artifactsDiagnostic renders a failed exact-run artifact listing as one

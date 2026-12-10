@@ -434,15 +434,35 @@ func TestWorkerArtifactGetRejectsForeignReferences(t *testing.T) {
 	if resp.Error == "" || !strings.Contains(resp.Error, "missing") {
 		t.Fatalf("missing entry read: %+v", resp)
 	}
-	// The direct read failure keeps the concrete reference and phase in one
-	// bounded redacted line, distinguishes not-found from other I/O, and
-	// offers only a recovery valid for the Lead's read-only position.
-	if !strings.Contains(resp.Error, missing.String()) || !strings.Contains(resp.Error, "Recovery:") ||
-		strings.ContainsAny(resp.Error, "\n\r") || len(resp.Error) > 2048 ||
-		!strings.Contains(resp.Error, "--run-id 999999") {
+	// The direct read failure names the phase, the entry identity and the
+	// concrete cause in one bounded redacted line, and the missing-entry
+	// recovery is a runnable exact-run listing that includes the required
+	// WORKER_ID from the reference.
+	runAction := "cv-worker artifacts " + f.actor.ID + " --run-id 999999 lists surviving entries"
+	if !strings.Contains(resp.Error, "Worker artifact read failed") ||
+		!strings.Contains(resp.Error, f.actor.ID) || !strings.Contains(resp.Error, "run 999999") ||
+		!strings.Contains(resp.Error, "entry evi.txt") || !strings.Contains(resp.Error, "entry is missing") ||
+		!strings.Contains(resp.Error, runAction) || !strings.Contains(resp.Error, "Recovery:") ||
+		strings.Contains(resp.Error, "retry") || strings.ContainsAny(resp.Error, "\n\r") ||
+		len(resp.Error) > 256 {
 		t.Fatalf("missing-entry diagnostic: %q", resp.Error)
 	}
-	// A size-mismatched entry reads as invalid evidence with its own cause,
+	// A past-end offset is a caller input error, not a transient failure:
+	// the diagnostic keeps the concrete numbers and guides the corrected
+	// range instead of a retry. The entry is still intact here.
+	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
+		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: ref.String(), Offset: int64(len("evidence\n")) + 5, Length: 8,
+	})
+	if resp.Error == "" || !strings.Contains(resp.Error, "past the retained size") ||
+		!strings.Contains(resp.Error, "non-negative offset") || strings.Contains(resp.Error, "retry") {
+		t.Fatalf("past-end offset read: %+v", resp)
+	}
+	if strings.ContainsAny(resp.Error, "\n\r") || len(resp.Error) > 256 ||
+		!strings.Contains(resp.Error, "run "+strconv.FormatInt(f.turn.ID, 10)) {
+		t.Fatalf("past-end offset diagnostic: %q", resp.Error)
+	}
+	// A size-mismatched entry reads as permanently unusable evidence with
+	// its own cause: left as missing evidence, never suggested for retry,
 	// clearly distinct from a missing entry.
 	replaced := ref
 	managed := filepath.Join(f.logRoot, "test__artifacts", "issue-5", "artifacts", f.actor.ID, strconv.FormatInt(f.turn.ID, 10), "evi.txt")
@@ -452,10 +472,11 @@ func TestWorkerArtifactGetRejectsForeignReferences(t *testing.T) {
 	resp = postArtifactSocket(t, ctx, f.socket, f.leadToken, Request{
 		Op: artifactGetOp, RequestID: uuid.NewString(), Ref: replaced.String(), Offset: 0, Length: 8,
 	})
-	if resp.Error == "" || !strings.Contains(resp.Error, "size") || strings.Contains(resp.Error, "is missing") {
+	if resp.Error == "" || !strings.Contains(resp.Error, "size") || strings.Contains(resp.Error, "entry is missing") {
 		t.Fatalf("replaced entry read: %+v", resp)
 	}
-	if strings.ContainsAny(resp.Error, "\n\r") || !strings.Contains(resp.Error, "retry once") {
+	if !strings.Contains(resp.Error, "treat the entry as missing evidence") ||
+		strings.Contains(resp.Error, "retry") || strings.ContainsAny(resp.Error, "\n\r") || len(resp.Error) > 256 {
 		t.Fatalf("invalid-entry diagnostic: %q", resp.Error)
 	}
 }

@@ -78,6 +78,14 @@ var (
 	// entry no longer exists under its recorded reference. Its text is the
 	// compact read-phase cause for the bounded diagnostic.
 	ErrArtifactEntryMissing = errors.New("entry is missing")
+	// ErrArtifactEntryUnusable marks a consumption-time read whose managed
+	// entry exists but cannot serve as the recorded evidence (identity,
+	// file type or size mismatch). Permanent, never retryable.
+	ErrArtifactEntryUnusable = errors.New("managed artifact entry is unusable")
+	// ErrArtifactOffsetInvalid marks a consumption-time read whose offset
+	// lies outside the retained content. A caller input error, never
+	// retryable: only a corrected range can make progress.
+	ErrArtifactOffsetInvalid = errors.New("managed artifact offset is outside the retained content")
 )
 
 const (
@@ -666,7 +674,7 @@ func artifactErrnoDetail(err error) string {
 func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, length int64) ([]byte, bool, error) {
 	reference := ref.String()
 	if offset < 0 {
-		return nil, false, errors.New("runlog: artifact offset must not be negative: " + reference)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w", reference, ErrArtifactOffsetInvalid)
 	}
 	if length <= 0 {
 		length = DefaultArtifactReadLength
@@ -677,10 +685,11 @@ func ReadArtifactRange(root string, task store.Task, ref ArtifactRef, offset, le
 		if resolved.Status == ArtifactStatusMissing {
 			return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %w", reference, ErrArtifactEntryMissing)
 		}
-		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %s", reference, detail)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: %s: %w", reference, detail, ErrArtifactEntryUnusable)
 	}
 	if offset > ref.Size {
-		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: offset is past the retained content", reference)
+		return nil, false, fmt.Errorf("runlog: managed artifact read of %s: offset %d is past the retained size %d: %w",
+			reference, offset, ref.Size, ErrArtifactOffsetInvalid)
 	}
 	relDir, err := artifactRelDir(task, ref.WorkerID, ref.TurnID)
 	if err != nil {
