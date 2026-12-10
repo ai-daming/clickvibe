@@ -336,7 +336,7 @@ func (w *reviewedPathsWorktrees) ReviewedPaths(context.Context, config.Repo, int
 func queueLaneEntry(f *queueFixture, task store.Task, state string) store.MergeQueueEntry {
 	req := queueRequest(f.repo, &task)
 	return store.MergeQueueEntry{Seq: 1, Lane: req.Lane, TaskID: task.ID, Ref: req.Ref,
-		Head: landingHead, State: state, Managed: true}
+		Head: task.ReviewedSHA, State: state, Managed: true}
 }
 
 func approveQueuedTask(t *testing.T, f *queueFixture) {
@@ -460,6 +460,105 @@ func TestQueueCheckRoutesParkedNeighborAndPathsEvidence(t *testing.T) {
 				worktrees.calls, f.load())
 		}
 	})
+}
+
+func TestQueueCheckPublishingRetryAppliesCurrentRules(t *testing.T) {
+	// A publishing row reaches this hook only after the queue's readback on
+	// the original target proved the journaled candidate absent, and only
+	// for the new attempted write; the observed-landed settlement never
+	// calls the hook (pinned by TestQueueLandedAttemptSettlesWithoutHook).
+	// Current protection rules must therefore gate this retry too.
+	f := newQueueFixture(t, "auto-if-green")
+	f.engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return f.repo, nil }
+	task := f.seedMergingTask(false)
+	f.repo.ProtectedBranches = []string{"main"}
+	if err := f.engine.CheckQueuedReviewIssue(f.ctx, queueLaneEntry(f, task, store.MergePublishing)); !errors.Is(err, mergequeue.ErrApprovalRequired) {
+		t.Fatalf("proven-absent publishing retry must apply current rules, got %v", err)
+	}
+	final := f.load()
+	if final.State != store.ReadyToMerge || final.ApprovedSHA != "" || final.ReviewedSHA != landingHead {
+		t.Fatalf("publishing retry did not route the affected task: %+v", final)
+	}
+}
+
+func TestQueueCheckRejectsStaleApprovalAtExactBoundary(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	f.engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return f.repo, nil }
+	f.seedMergingTask(true)
+	// The reviewed head moved to a re-reviewed candidate while the old
+	// approval remained recorded: a stale nonempty ApprovedSHA differs from
+	// the exact current ReviewedSHA and must not bypass the tightened gate.
+	const moved = "9999999999999999999999999999999999999999"
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		row, err := tx.Task(f.taskID)
+		if err != nil {
+			return err
+		}
+		row.ReviewedSHA = moved
+		return tx.SaveTask(&row)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.repo.ProtectedBranches = []string{"main"}
+	current := f.load()
+	entry := queueLaneEntry(f, current, store.MergeQueued)
+	if entry.Head != moved {
+		t.Fatalf("entry must carry the exact current reviewed head: %+v", entry)
+	}
+	if err := f.engine.CheckQueuedReviewIssue(f.ctx, entry); !errors.Is(err, mergequeue.ErrApprovalRequired) {
+		t.Fatalf("stale nonempty approval must not bypass the tightened gate, got %v", err)
+	}
+	if final := f.load(); final.State != store.ReadyToMerge {
+		t.Fatalf("stale approval did not route the task to the approval flow: %+v", final)
+	}
+}
+
+func TestQueueLandedAttemptSettlesWithoutHook(t *testing.T) {
+	// Control: the queue settles an attempt whose candidate is already
+	// contained in the target by itself; the hook must never run for that
+	// outcome, whatever the current rules say.
+	f := newQueueEndToEndFixture(t, "test -f readme.txt")
+	hookCalls := 0
+	queue := f.engine.MergeQueue.(*mergequeue.Queue)
+	queue.BeforeManagedPublish = func(ctx context.Context, entry store.MergeQueueEntry) error {
+		hookCalls++
+		return f.engine.CheckQueuedReviewIssue(ctx, entry)
+	}
+	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
+	base := f.originBase()
+	head := f.commitCandidate("landed attempt control")
+	f.seedPR17()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.ResumeState = strictIssueBranch, 17, store.Merging
+		task.ReviewedSHA, task.ReviewedBaseSHA = head, base
+	})
+	task, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := queueRequest(f.repo, &task)
+	entry, err := f.db.EnqueueMerge(f.ctx, store.MergeQueueEntry{
+		Lane: req.Lane, TaskID: task.ID, Ref: req.Ref, Head: req.Head, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetMergeQueueState(f.ctx, []store.MergeQueueEntry{entry},
+		store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The unknown-outcome write did land: the target contains the candidate.
+	f.git(f.origin, "update-ref", "refs/heads/"+f.repo.BaseBranch, head)
+	result, err := f.engine.MergeQueue.Submit(f.ctx, req)
+	if err != nil || result.Candidate != head {
+		t.Fatalf("contained attempt must settle by itself: %+v, %v", result, err)
+	}
+	if hookCalls != 0 {
+		t.Fatalf("observed-landed settlement must never call the hook: %d", hookCalls)
+	}
+	row, err := f.db.MergeQueueEntry(f.ctx, req.Lane, task.ID)
+	if err != nil || row.State != store.MergeMerged || row.Candidate != head {
+		t.Fatalf("landed attempt did not settle: %+v, %v", row, err)
+	}
 }
 
 func TestQueueManagedRequestDropsStaticRequireApproval(t *testing.T) {

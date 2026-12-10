@@ -57,9 +57,12 @@ func (e *Engine) BeginGitQueuePublish(ctx context.Context) (context.Context, fun
 // The queue owns the service hot-config read guard around this check and its
 // publish journal, so the effective protection rules are resolved from one
 // config snapshot that stays effective until the journal commits; this check
-// never takes the guard itself. A row that is already publishing settles
-// under its recorded admission: no new protection guard may intercept the
-// pending or landed publish receipt.
+// never takes the guard itself. A publishing entry reaches this hook only
+// after the queue's readback on the original target proved the journaled
+// candidate absent — that is, for the new attempted write — so the current
+// protection rules gate it too, while the observed-landed settlement never
+// calls the hook. queueReplay stays publishing-specific: a contract change
+// under a pending intent fails the retry instead of redirecting.
 func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQueueEntry) error {
 	task, err := e.Store.Task(ctx, entry.TaskID)
 	if err != nil {
@@ -84,12 +87,6 @@ func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQu
 	if !proceed {
 		return store.ErrConflict
 	}
-	if publishing {
-		// The original publish receipt is still pending: reconcile it under
-		// its recorded admission. Newly tightened rules gate the next fresh
-		// publish, never this settlement.
-		return nil
-	}
 	approval, err := e.queuedProtectionApproval(ctx, &task, repo)
 	if err != nil {
 		return err
@@ -108,10 +105,14 @@ func (e *Engine) CheckQueuedReviewIssue(ctx context.Context, entry store.MergeQu
 
 // queuedProtectionApproval reevaluates the effective protected-branch and
 // protected-path rules for one queued candidate against the live repo
-// resolution. An exact approval of the reviewed HEAD already satisfies both
-// rules; otherwise it returns the approval evidence the pause must carry.
+// resolution. Only an exact approval of the current reviewed HEAD satisfies
+// the gate — a stale nonempty ApprovedSHA counts as unapproved — and
+// MergePolicy manual stays enforced at phase entry: the hot reload contract
+// covers the protection lists, not the merge policy, so the final gate
+// observes the same policy the phase entry enforced. Otherwise it returns
+// the approval evidence the pause must carry.
 func (e *Engine) queuedProtectionApproval(ctx context.Context, task *store.Task, repo config.Repo) (*mergeApproval, error) {
-	if task.ApprovedSHA != "" {
+	if task.ApprovedSHA != "" && task.ApprovedSHA == task.ReviewedSHA {
 		return nil, nil
 	}
 	if approval := protectedBranchApproval(repo); approval != nil {
