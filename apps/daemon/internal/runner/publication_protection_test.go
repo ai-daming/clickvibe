@@ -706,4 +706,9 @@ func TestQueuePublishReevaluatesTightenedBranchAndSettlesAfterApproval(t *testin
 		f.host.issueCloseCalls != 1 || f.host.mergeCalls != 0 {
 		t.Fatalf("approval did not settle the pending publish: %+v", final)
 	}
+	landed, err := f.db.MergeQueueEntry(f.ctx, req.Lane, final.ID)
+	if err != nil || landed.State != store.MergeMerged || landed.Seq != entry.Seq ||
+		landed.Head != head || landed.Candidate == "" {
+		t.Fatalf("approval must settle the same parked row in place: %+v vs %+v, %v", landed, entry, err)
+	}
 }

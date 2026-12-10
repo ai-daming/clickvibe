@@ -433,8 +433,20 @@ func TestMergeQueueStageDrainAuthorization(t *testing.T) {
 	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{drain}, MergePublishing, MergeQueued, "db", "dc", ""); err != nil {
 		t.Fatal(err)
 	}
-	// plain queued, a foreign resume_state, and a moved reviewed_sha all
-	// refuse the claim
+	// a task parked at ready_to_merge holds its queued row while the human
+	// approval decision is pending, but it never authorizes a publish claim
+	seedTaskForMerge(t, db, "task-parked", ReadyToMerge, "", "m-parked")
+	parked, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-parked", Ref: "refs/heads/feature", Head: "m-parked", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{parked}, MergeQueued, MergePublishing, "pb", "pc", ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("parked approval attention must not authorize the claim = %v, want ErrConflict", err)
+	}
+	// plain queued, a foreign resume_state, a moved reviewed_sha, and a
+	// parked non-exact head all refuse the claim
 	for _, bad := range []struct{ id, resume, seedHead, entryHead string }{
 		{"task-plain", "", "m-plain", "m-plain"},
 		{"task-resume", Running, "m-resume", "m-resume"},
@@ -452,7 +464,8 @@ func TestMergeQueueStageDrainAuthorization(t *testing.T) {
 		}
 	}
 	// prune repairs only the unauthorized queued entries; the drained but
-	// authorized entry stays queued without a reason
+	// authorized entry and the parked exact-head attention entry stay queued
+	// without a reason
 	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
@@ -466,6 +479,10 @@ func TestMergeQueueStageDrainAuthorization(t *testing.T) {
 	if err != nil || got.State != MergeQueued || got.Reason != "" {
 		t.Fatalf("authorized drained entry must survive prune: %+v, %v", got, err)
 	}
+	held, err := db.MergeQueueEntry(ctx, "lane-a", "task-parked")
+	if err != nil || held.State != MergeQueued || held.Seq != parked.Seq || held.Reason != "" {
+		t.Fatalf("parked attention entry must hold its row through prune: %+v, %v", held, err)
+	}
 }
 
 func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
@@ -474,6 +491,10 @@ func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
 	seedTaskForMerge(t, db, "task-ok", Merging, "", "m-ok")
 	seedTaskForMerge(t, db, "task-moved", Merging, "", "m-new")
 	seedTaskForMerge(t, db, "task-wrong", Reviewing, "", "m-wrong")
+	// parked attention on the exact head holds its row; parked attention on
+	// a different reviewed head is a stale row and prunes
+	seedTaskForMerge(t, db, "task-held", ReadyToMerge, "", "m-held")
+	seedTaskForMerge(t, db, "task-stale", ReadyToMerge, "", "m-later")
 
 	enqueueManaged := func(lane, id, head string) MergeQueueEntry {
 		t.Helper()
@@ -490,20 +511,26 @@ func TestPruneMergeQueueOnlyRepairsUnauthorizedManagedQueued(t *testing.T) {
 	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{publishing}, MergeQueued, MergePublishing, "pb", "pc", ""); err != nil {
 		t.Fatalf("claim authorized entry: %v", err)
 	}
+	held := enqueueManaged("lane-a", "task-held", "m-held")
 	enqueueManaged("lane-a", "task-moved", "m-moved")
 	enqueueManaged("lane-a", "task-wrong", "m-wrong")
+	enqueueManaged("lane-a", "task-stale", "m-stale")
 	enqueueMerge(t, db, "lane-a", "task-free", "refs/heads/feature", "m-free")
 	enqueueManaged("lane-b", "task-other", "m-other")
 
 	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
-	for _, id := range []string{"task-moved", "task-wrong"} {
+	for _, id := range []string{"task-moved", "task-wrong", "task-stale"} {
 		got, err := db.MergeQueueEntry(ctx, "lane-a", id)
 		if err != nil || got.State != MergeRepair || got.Reason != mergeQueuePruneReason ||
 			got.Base != "" || got.Candidate != "" {
 			t.Fatalf("pruned %s: %+v, %v", id, got, err)
 		}
+	}
+	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-held"); err != nil ||
+		got.State != MergeQueued || got.Seq != held.Seq || got.Reason != "" || got.Base != "" || got.Candidate != "" {
+		t.Fatalf("parked exact-head attention entry must hold its row: %+v vs %+v, %v", got, held, err)
 	}
 	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-ok"); err != nil || got.State != MergePublishing || !got.Managed {
 		t.Fatalf("publishing entry must survive prune: %+v, %v", got, err)
@@ -676,5 +703,76 @@ func TestMergeQueueCheckDiagnosticMigrationRestartAndNewHead(t *testing.T) {
 		return ""
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMergeQueueEligibleEntriesSkipParkedWithoutBlockingWindow(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	// lane order: parked exact-head attention, an authorized merging task,
+	// an unmanaged row, another authorized merging task, a stale parked
+	// head, and a plain queued task with a foreign resume state
+	seedTaskForMerge(t, db, "task-held", ReadyToMerge, "", "m-held")
+	seedTaskForMerge(t, db, "task-go1", Merging, "", "m-go1")
+	seedTaskForMerge(t, db, "task-go2", Merging, "", "m-go2")
+	seedTaskForMerge(t, db, "task-stale", ReadyToMerge, "", "m-later")
+	seedTaskForMerge(t, db, "task-idle", Queued, Running, "m-idle")
+	enqueue := func(id, head string, managed bool) {
+		t.Helper()
+		entry := MergeQueueEntry{
+			Lane: "lane-a", TaskID: id, Ref: "refs/heads/feature", Head: head, Managed: managed,
+		}
+		if _, err := db.EnqueueMerge(ctx, entry); err != nil {
+			t.Fatalf("enqueue %s: %v", id, err)
+		}
+	}
+	enqueue("task-held", "m-held", true)
+	enqueue("task-go1", "m-go1", true)
+	enqueue("task-free", "m-free", false)
+	enqueue("task-go2", "m-go2", true)
+	enqueue("task-stale", "m-stale", true)
+	enqueue("task-idle", "m-idle", true)
+
+	eligible, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"task-go1", "task-free", "task-go2"}
+	if len(eligible) != len(want) {
+		t.Fatalf("eligible entries = %d, want %d: %+v", len(eligible), len(want), eligible)
+	}
+	for i, id := range want {
+		if eligible[i].TaskID != id || eligible[i].State != MergeQueued {
+			t.Fatalf("eligible[%d] = %+v, want %s", i, eligible[i], id)
+		}
+	}
+	// the parked head cannot consume window capacity: a limit of one still
+	// returns the first eligible candidate behind it
+	one, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 1)
+	if err != nil || len(one) != 1 || one[0].TaskID != "task-go1" {
+		t.Fatalf("window of one must reach past the parked head: %+v, %v", one, err)
+	}
+	if _, err := db.MergeQueueEligibleEntries(ctx, "lane-a", -1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("negative eligible limit = %v, want ErrConflict", err)
+	}
+	if _, err := db.MergeQueueEligibleEntries(ctx, "", 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("lane-less eligible listing = %v, want ErrConflict", err)
+	}
+	// the held row itself is untouched by eligibility and still queued
+	all, err := db.MergeQueueEntries(ctx, "lane-a", MergeQueued, 0)
+	if err != nil || len(all) != 6 || all[0].TaskID != "task-held" || !all[0].Managed {
+		t.Fatalf("held row must stay queued in the lane: %+v, %v", all, err)
+	}
+	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	for _, id := range []string{"task-stale", "task-idle"} {
+		got, err := db.MergeQueueEntry(ctx, "lane-a", id)
+		if err != nil || got.State != MergeRepair {
+			t.Fatalf("prune must repair %s: %+v, %v", id, got, err)
+		}
+	}
+	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-held"); err != nil || got.State != MergeQueued {
+		t.Fatalf("held row must survive prune: %+v, %v", got, err)
 	}
 }

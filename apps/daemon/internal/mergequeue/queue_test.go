@@ -1168,3 +1168,163 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		t.Fatalf("ordinary candidate failure modified the target or skipped repair: %+v, %v", failed, err)
 	}
 }
+
+// seedParkedQueueTask commits one discovery row and moves it through the
+// durable states the queue contract observes. readyFor marks the task
+// parked at ready_to_merge on the exact reviewed head: it holds its lane
+// row while an approval decision is pending, without authorizing work.
+func seedParkedQueueTask(t *testing.T, q *Queue, i int) (Request, store.Task) {
+	t.Helper()
+	repo := "local/project"
+	req := testRequest(i)
+	now := time.Now()
+	if _, err := q.store.GetOrStartCursor(t.Context(), repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.store.CommitDiscovery(t.Context(), repo, now, []store.Task{{
+		Repo: repo, IssueKey: repo + "#" + strconv.Itoa(i+1), IssueNumber: i + 1,
+		State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := q.store.Claim(t.Context(), 1, []string{repo})
+	if err != nil || !ok {
+		t.Fatalf("claim task %d: %t, %v", i, ok, err)
+	}
+	req.TaskID, req.Managed = task.ID, true
+	if _, err := q.store.UpdateTask(t.Context(), task.ID, store.Running, func(task *store.Task) error {
+		task.State, task.ReviewedSHA = store.Merging, req.Head
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return req, task
+}
+
+func setQueueTaskState(t *testing.T, q *Queue, id, from string, apply func(*store.Task)) {
+	t.Helper()
+	if _, err := q.store.UpdateTask(t.Context(), id, from, func(task *store.Task) error {
+		apply(task)
+		return nil
+	}); err != nil {
+		t.Fatalf("update task %s: %v", id, err)
+	}
+}
+
+func TestSubmitHoldsParkedApprovalEntryAndResumesAfterApproval(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req, task := seedParkedQueueTask(t, q, 0)
+	entry, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The publish gate routes the task to its ready-to-merge attention on
+	// the exact reviewed head before any claim: the row stays parked.
+	setQueueTaskState(t, q, task.ID, store.Merging, func(task *store.Task) {
+		task.State = store.ReadyToMerge
+	})
+
+	// A bounded context proves the parked submitter stops cleanly instead
+	// of spinning on an ineligible entry.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := q.Submit(ctx, req); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("parked submitter must stop with the approval requirement: %v", err)
+	}
+	if git.publishCalls != 0 || git.tip != hexHead("base") {
+		t.Fatalf("parked entry must not publish: calls=%d tip=%s", git.publishCalls, git.tip)
+	}
+	held, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || held.State != store.MergeQueued || held.Seq != entry.Seq ||
+		held.Head != req.Head || held.Reason != "" || !held.Managed {
+		t.Fatalf("parked row must keep its identity untouched: %+v vs %+v, %v", held, entry, err)
+	}
+
+	// The human approval re-arms the same reviewed head (approve_merge:
+	// queued with resume_state merging and the exact approval), and the
+	// parked row resumes delivery in place, landing exactly once.
+	setQueueTaskState(t, q, task.ID, store.ReadyToMerge, func(task *store.Task) {
+		task.State, task.ResumeState = store.Queued, store.Merging
+		task.ApprovedSHA = task.ReviewedSHA
+	})
+	result, err := q.Submit(t.Context(), req)
+	if err != nil || result.Candidate != git.tip {
+		t.Fatalf("approval must resume the held row: %+v, %v", result, err)
+	}
+	merged, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || merged.State != store.MergeMerged || merged.Seq != entry.Seq ||
+		merged.Head != req.Head || merged.Candidate == "" {
+		t.Fatalf("settled row must keep the original sequence and proof: %+v vs %+v, %v", merged, entry, err)
+	}
+	if git.publishCalls != 1 {
+		t.Fatalf("the same reviewed head must land exactly once: %d", git.publishCalls)
+	}
+}
+
+func TestSubmitParkedEntryDoesNotBlockEligibleLaneWork(t *testing.T) {
+	q, git, _ := testQueue(t)
+	// A window of one proves a parked head cannot consume the lane's
+	// eligible capacity: the followers still advance in seq order.
+	windowOfOne := func(req Request) Request {
+		req.BatchSize, req.ParallelChecks = 1, 1
+		return req
+	}
+	// Parked entry first in the lane; an eligible managed candidate and an
+	// unmanaged candidate queue behind it.
+	parked, parkedTask := seedParkedQueueTask(t, q, 0)
+	parked = windowOfOne(parked)
+	parkedEntry, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: parked.Lane, TaskID: parked.TaskID, Ref: parked.Ref, Head: parked.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setQueueTaskState(t, q, parkedTask.ID, store.Merging, func(task *store.Task) {
+		task.State = store.ReadyToMerge
+	})
+
+	eligible, _ := seedParkedQueueTask(t, q, 1)
+	eligible = windowOfOne(eligible)
+	if _, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: eligible.Lane, TaskID: eligible.TaskID, Ref: eligible.Ref, Head: eligible.Head, Managed: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	free := windowOfOne(testRequest(2))
+	free.Managed = false
+	if _, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: free.Lane, TaskID: free.TaskID, Ref: free.Ref, Head: free.Head,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both followers advance past the parked head of the lane.
+	result, err := q.Submit(t.Context(), eligible)
+	if err != nil || result.Candidate != git.tip {
+		t.Fatalf("eligible managed candidate must land: %+v, %v", result, err)
+	}
+	if result, err = q.Submit(t.Context(), free); err != nil || result.Candidate != git.tip {
+		t.Fatalf("unmanaged candidate must land behind the parked entry: %+v, %v", result, err)
+	}
+	if git.publishCalls != 2 {
+		t.Fatalf("each follower must publish exactly once: %d", git.publishCalls)
+	}
+
+	// The parked entry held its row and sequence without authorizing work.
+	held, err := q.store.MergeQueueEntry(t.Context(), parked.Lane, parked.TaskID)
+	if err != nil || held.State != store.MergeQueued || held.Seq != parkedEntry.Seq ||
+		held.Head != parked.Head || held.Reason != "" || !held.Managed {
+		t.Fatalf("parked row must survive unrelated deliveries: %+v vs %+v, %v", held, parkedEntry, err)
+	}
+	heldTask, err := q.store.Task(t.Context(), parked.TaskID)
+	if err != nil || heldTask.State != store.ReadyToMerge || heldTask.ReviewedSHA != parked.Head {
+		t.Fatalf("parked task must stay on its exact reviewed head: %+v, %v", heldTask, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := q.Submit(ctx, parked); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("parked submitter must still stop with the approval requirement: %v", err)
+	}
+}

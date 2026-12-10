@@ -363,6 +363,21 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 			}
 			return Result{}, &repairError{reason: current.Reason, diagnosticID: current.DiagnosticID}
 		}
+		if current.Managed {
+			parked, err := q.entryParked(ctx, current)
+			if err != nil {
+				return Result{}, err
+			}
+			if parked {
+				// The task is parked on this exact head awaiting a human
+				// approval decision: its row stays queued at the original
+				// sequence and is skipped as eligible work. Report the
+				// approval requirement so the submitter stops cleanly —
+				// only the approval resumes delivery, and a genuine
+				// revocation still surfaces as repair through pruning.
+				return Result{}, ErrApprovalRequired
+			}
+		}
 
 		select {
 		case lane <- struct{}{}:
@@ -402,8 +417,10 @@ func (q *Queue) advance(ctx context.Context, req Request) error {
 		return err
 	}
 	// The scheduling window uses the live hot settings; execution reads are
-	// serialized at publish admission instead.
-	ready, err := q.store.MergeQueueEntries(ctx, req.Lane, store.MergeQueued, q.batchSize(req)*q.parallelChecks(req))
+	// serialized at publish admission instead. Only eligible entries join the
+	// batch: a managed entry parked on its exact-head ready_to_merge task
+	// holds its row without authorizing work and cannot block the window.
+	ready, err := q.store.MergeQueueEligibleEntries(ctx, req.Lane, q.batchSize(req)*q.parallelChecks(req))
 	if err != nil || len(ready) == 0 {
 		return err
 	}
@@ -832,7 +849,8 @@ func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntr
 				if errors.Is(err, ErrApprovalRequired) {
 					// The routed entry must not keep the lane's pending
 					// journal hostage: release the recorded intent so the
-					// next advance prunes it and progresses the rest.
+					// next advance holds the parked row and progresses the
+					// rest of the lane.
 					if qerr := q.store.SetMergeQueueState(ctx, entries, store.MergePublishing, store.MergeQueued, candidate.Base, candidate.Head, ""); qerr != nil {
 						return qerr
 					}
@@ -883,6 +901,21 @@ func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) 
 		return false, err
 	}
 	return task.ApprovedSHA == entry.Head && task.ReviewedSHA == entry.Head, nil
+}
+
+// entryParked reports whether the entry's managed task is parked on the
+// entry's exact head awaiting a human approval decision. Such a task holds
+// its queued row but never authorizes publishing; a missing task row is not
+// parked — pruning decides that outcome.
+func (q *Queue) entryParked(ctx context.Context, entry store.MergeQueueEntry) (bool, error) {
+	task, err := q.store.Task(ctx, entry.TaskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return task.State == store.ReadyToMerge && task.ReviewedSHA == entry.Head, nil
 }
 
 func logCheckDiagnosticError(phase string, err error) {
