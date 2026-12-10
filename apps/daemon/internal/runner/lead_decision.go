@@ -117,6 +117,10 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 	switch {
 	case errors.Is(err, errUndeliveredLeadInput):
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	case errors.Is(err, errLeadTakeOverGate):
+		return c.rejectLeadDecision(rt, event, errors.New("take_over cannot clear a formal human gate"),
+			"The take_over verdict was rejected: this ask is a merge approval or an independent review submission "+
+				"that only a human can resolve. Use answer without take_over for dialogue, or wait for the formal human decision.")
 	case errors.Is(err, errInvalidLeadGitHubEdits):
 		return c.rejectLeadDecision(rt, event, err, "GitHub metadata delivery was rejected. "+
 			summarizeExecutionError(err.Error())+" Adjust the proposal to the confirmed scope or explain the specific decision needed.")

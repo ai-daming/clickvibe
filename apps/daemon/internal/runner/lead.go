@@ -34,6 +34,7 @@ type leadResult struct {
 	PRBody              string           `json:"pr_body"`
 	Question            string           `json:"question"`
 	Options             []string         `json:"options"`
+	TakeOver            bool             `json:"take_over,omitempty"`
 	GitHubEdits         *leadGitHubEdits `json:"github_edits,omitempty"`
 	GitHubAuthorization *[]string        `json:"github_authorization,omitempty"`
 	turnID              int64
@@ -762,6 +763,9 @@ func parseLeadResult(text string) (leadResult, error) {
 	}
 	if res.GitHubEdits != nil && res.Status != "done" {
 		return leadResult{}, errors.New("GitHub edits require a done verdict")
+	}
+	if res.TakeOver && res.Status != "answer" {
+		return leadResult{}, errors.New("take_over requires an answer verdict")
 	}
 	switch res.Status {
 	case "done":
