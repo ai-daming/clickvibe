@@ -100,20 +100,20 @@ type gitQueueRepairEvent struct {
 
 // queueAwareReviewerPrompt replaces the false green-CI premise for queue
 // repos with the honest queue premise, naming the actual pinned merge-base
-// frozen at Done. Legacy prompts stay byte-identical.
+// frozen at Done. The frozen base and head come from the review gate, not
+// the platform PR snapshot (#425); legacy prompts keep their premise.
 func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue, pr merge.PullRequest,
-	runs []reviewRunEvidence, task store.Task, diff, frozen string) string {
+	runs []reviewRunEvidence, task store.Task, head, frozen string) string {
 	if repo.GitMergeQueue == nil {
-		return reviewerPrompt(skill, issue, pr, runs, task, diff)
+		return reviewerPrompt(skill, issue, pr, runs, task, frozen, head)
 	}
-	pr.BaseSHA = frozen
 	queuePremise := fmt.Sprintf("This repository uses the native Git merge queue: the final integration\n"+
 		"(merging the candidate into the latest base and running the check command) has NOT run\n"+
 		"yet at review time. The daemon pinned this review at merge-base %s; treat the frozen\n"+
 		"base and head SHAs as the review record and do not wait for platform baseline snapshots\n"+
 		"or required-check rollups. Every other independent review requirement (diff, test\n"+
 		"assertions, acceptance evidence) is unchanged.", shortSHA(frozen))
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, queuePremise)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, frozen, head, queuePremise)
 }
 
 // queueRequest builds the exact landing intent from the frozen review state

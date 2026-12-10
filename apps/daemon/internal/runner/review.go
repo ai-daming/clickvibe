@@ -146,17 +146,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return e.restoreReviewerTakeover(ctx, task, *previous)
 	}
 
-	if repo.GitMergeQueue != nil {
-		// The frozen review baseline is the pinned merge-base, not the
-		// platform-reported PR base.
-		ws.BaseSHA = frozen
-	} else {
-		ws.BaseSHA = pr.BaseSHA
-	}
-	diff, err := e.Worktrees.Diff(ctx, ws)
-	if err != nil {
-		return err
-	}
+	// No eager diff read here (#425): the prompt carries only the review
+	// gate's authoritative frozen base and candidate head, and the Reviewer
+	// reads the committed change on demand from its detached worktree.
 	skill, err := review.LoadSkill(e.SkillsDir)
 	if err != nil {
 		return err
@@ -177,7 +169,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
-	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, diff, frozen)
+	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, head, frozen)
 	candidate := verification.Candidate{Commit: head}
 	if validateReviewIssue(liveIssue, task, repo) == nil {
 		candidate.IssueDigest = issueDigest
