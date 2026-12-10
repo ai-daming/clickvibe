@@ -53,6 +53,24 @@ Determine the mode explicitly:
 
 Prepare detached worktree or exact current HEAD (never mutate/stash/reset user working tree). Use `references/checklist.md` and `references/invariant-audit.md` for stateful/concurrency/recovery changes.
 
+### 4.0 Read the committed change on demand (ClickVibe daemon mode)
+
+The daemon prompt attaches NO patch text; it names the frozen base and head. Read the change yourself with read-only Git commands only, always naming both explicit revisions and ending pathspecs with `--`; never use branch names or HEAD-relative ranges, and never fetch or discover remotes:
+
+```bash
+# Full changed-path inventory (covers renames: R lines list old and new path; deletions: D)
+git diff --name-status -M <frozen-base> <frozen-head> --
+# Bounded file or module traversal while judging specific paths
+git diff -M --stat <frozen-base> <frozen-head> -- <path>
+git diff -M <frozen-base> <frozen-head> -- <path>
+# Exact candidate content
+git show <frozen-head>:<path>
+```
+
+- Range semantics: the review gate proved the frozen base is an ancestor of the frozen head, so the two-dot form equals the old merge-base (triple-dot) range; with arbitrary endpoints triple-dot silently follows a different merge-base, so keep both revisions explicit.
+- Re-review: first reproduce every prior finding at the frozen head and diff the prior delta's files before expanding scope.
+- If a Git command fails or evidence is missing/unreadable, record the exact command with a bounded, single-line, redacted cause as MISSING evidence plus the effective next step. Never fabricate results, never treat missing evidence as verified, and never bypass an approval or merge gate because of it.
+
 Perform all 5 passes:
 1. Data-flow and roundtrip tracing
 2. Correctness, safety, state, and concurrency invariants

@@ -652,6 +652,18 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 	default:
 		return nil
 	}
+	// Issue #417: only an actual successful non-discussion reply is
+	// acknowledged by the execution card itself — the daemon emits
+	// human_reply (and therefore the reply card with the accepted answer
+	// and the queued phase) exclusively for action "reply", so an approved
+	// merge, resume or resolve_unmerged keeps its original queued text as
+	// the only acknowledgement. waiting_deps results produce no reply card
+	// either (the SSE reply gate covers queued/running only), so they keep
+	// the text fallback too. The durable outcome stays recorded either way.
+	if plan.Kind == actReply && plan.ReplyKind != replyDiscussion && task.State == stateQueued &&
+		s.cardOwnsReplyAcknowledgement(ctx, binding, plan) {
+		return s.Store.RecordActionOutcomeQuiet(ctx, plan.Key)
+	}
 	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
@@ -662,6 +674,23 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		}
 	}
 	return s.recordActionOutcome(ctx, binding, msg, plan, text)
+}
+
+// cardOwnsReplyAcknowledgement reports whether an execution card will carry
+// the accepted reply's status for this binding: the same task, the bound
+// topic and a compact/verbose route with a card anchor in the local store.
+// Quiet routes have no execution cards, and cardless bindings fall back to
+// the plain success text.
+func (s *Service) cardOwnsReplyAcknowledgement(ctx context.Context, binding *store.Binding, plan *actionPlan) bool {
+	if plan.TaskID != binding.TaskID {
+		return false
+	}
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok || route.NotifyMode == config.NotifyQuiet {
+		return false
+	}
+	_, err := s.Store.LatestExecutionCardProgress(ctx, executionCardKey(binding.IssueKey))
+	return !isNotFound(err) && err == nil
 }
 
 // uncertainActionHint renders the phase-specific uncertain-write notice:

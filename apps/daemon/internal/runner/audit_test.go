@@ -1019,8 +1019,8 @@ func TestExecutionAuditReviewVerdictBoundariesCommitMilestones(t *testing.T) {
 		promptPart  string
 	}{
 		{"wait", fmt.Sprintf(`{"decision":"WAIT","baseline":%q,"summary":"blocked","decisionBrief":"needs input"}`,
-			reviewCandidateHEAD), "manual", 3, 0, store.NeedsInput, store.Reviewing, 0, store.AuditWait,
-			"needs_input", "审查暂停。请回复情况，Lead 会核对后决定是否复审。"},
+			reviewCandidateHEAD), "manual", 3, 0, store.Running, store.Reviewing, 0, store.AuditWait,
+			"", ""},
 		{"changes-escalated", changesVerdictText("over the limit"),
 			"manual", 1, 0, store.NeedsInput, store.Running, 1, store.AuditChangesRequired,
 			"needs_input", "达到配置的审查轮次上限。请确认如何处理以下审查发现。"},
@@ -1150,14 +1150,18 @@ func TestExecutionAuditReviewMilestoneIdentifiesExactRun(t *testing.T) {
 		return run
 	}
 	run1 := runReview()
-	// The human reply resolves the open attention and re-enters the same
-	// logical round without incrementing it.
+	// Lead consumes the handoff and re-enters the same logical round once
+	// the blocker is handled, without incrementing it.
 	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
-		attention, err := tx.OpenAttention(task.ID)
+		leadID := store.LeadActorID(task.ID)
+		messages, err := tx.PendingActorMessages(task.ID, leadID)
 		if err != nil {
 			return err
 		}
-		if err := tx.ResolveAttention(attention, "control_api", "fixture reply"); err != nil {
+		if len(messages) != 1 || messages[0].Kind != store.MailboxReviewOutcome {
+			return fmt.Errorf("missing review handoff: %v", messages)
+		}
+		if err := tx.MarkActorMessagesDelivered(task.ID, leadID, []int64{messages[0].ID}); err != nil {
 			return err
 		}
 		current, err := tx.Task(task.ID)

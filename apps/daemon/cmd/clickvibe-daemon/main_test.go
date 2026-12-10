@@ -105,45 +105,43 @@ func newSmokeConfig(t *testing.T) smokeConfig {
 	dir := t.TempDir()
 	fixture := smokeConfig{
 		path: filepath.Join(dir, "config.json"), database: filepath.Join(dir, "daemon.sqlite"),
-		nodeID: newSmokeNodeID(t),
+		nodeID: newFixtureNodeID(t, smokeNode),
 	}
 	writeSmokeConfig(t, &fixture)
 	return fixture
 }
 
-// newSmokeNodeID returns an identity shared by no other fixture. Every
-// fixture once announced the same node ID, so the startup readiness
-// observation could accept a foreign fixture daemon that won the race to
-// bind the probe port while the daemon under test exited with a listener
-// conflict (CI run 48349202823): the probe then reported ready before the
-// daemon under test ever settled the store.
-func newSmokeNodeID(t *testing.T) string {
+// newFixtureNodeID lets a readiness probe identify the daemon under test
+// if a different fixture binds the probe port first.
+func newFixtureNodeID(t *testing.T, prefix string) string {
 	t.Helper()
 	var random [4]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("%s-%x", smokeNode, random)
+	return fmt.Sprintf("%s-%x", prefix, random)
 }
 
-// writeSmokeConfig allocates a fresh probe port, records its URL, and
-// persists the fixture config. Spawning a daemon right after the allocation
-// keeps the port free for the shortest possible window; a lost bind race
-// surfaces as the daemon's bounded listener-conflict startup exit.
-func writeSmokeConfig(t *testing.T, fixture *smokeConfig) {
+func newFixtureListenAddress(t *testing.T) string {
 	t.Helper()
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := probe.Addr().(*net.TCPAddr).Port
+	address := probe.Addr().String()
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
 	}
-	fixture.baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	return address
+}
+
+func writeSmokeConfig(t *testing.T, fixture *smokeConfig) {
+	t.Helper()
+	address := newFixtureListenAddress(t)
+	fixture.baseURL = "http://" + address
 	data, err := json.Marshal(map[string]any{
 		"node_id": fixture.nodeID, "state_dir": filepath.Dir(fixture.path),
-		"max_concurrent_tasks": 1, "listen": net.JoinHostPort("127.0.0.1", fmt.Sprint(port)),
+		"max_concurrent_tasks": 1, "listen": address,
 		"repos": []map[string]any{{"repo": smokeRepo, "enabled": false}},
 	})
 	if err != nil {
@@ -247,15 +245,15 @@ func startSmokeDaemon(t *testing.T, fixture smokeConfig) *smokeChild {
 	t.Helper()
 	child := startSmokeChild(t, "daemon", "--config", fixture.path)
 	child.await(t, func(ctx context.Context) bool {
-		return smokeNodeReady(ctx, fixture.baseURL, fixture.nodeID)
+		return fixtureNodeReady(ctx, fixture.baseURL, smokeToken, fixture.nodeID)
 	})
 	return child
 }
 
-// smokeNodeReady reports whether the daemon serving the fixture config
+// fixtureNodeReady reports whether the daemon serving the fixture config
 // answers the readiness endpoint with the fixture's own node identity.
-func smokeNodeReady(ctx context.Context, baseURL, nodeID string) bool {
-	response, err := smokeGET(ctx, baseURL+"/api/v1/node/info", smokeToken)
+func fixtureNodeReady(ctx context.Context, baseURL, token, nodeID string) bool {
+	response, err := smokeGET(ctx, baseURL+"/api/v1/node/info", token)
 	if err != nil {
 		return false
 	}
@@ -266,8 +264,8 @@ func smokeNodeReady(ctx context.Context, baseURL, nodeID string) bool {
 	return response.StatusCode == http.StatusOK && json.NewDecoder(response.Body).Decode(&node) == nil && node.ID == nodeID
 }
 
-// smokeStartupAttempts bounds the recovery from a lost probe-port bind race.
-const smokeStartupAttempts = 3
+// fixtureStartupAttempts bounds the recovery from a lost probe-port bind race.
+const fixtureStartupAttempts = 3
 
 // startRecoveringSmokeDaemon starts the daemon and returns it once its own
 // listener serves the fixture identity. Only a bounded listener-conflict
@@ -285,20 +283,20 @@ func startRecoveringSmokeDaemon(t *testing.T, fixture *smokeConfig) *smokeChild 
 		child := startSmokeChild(t, "daemon", "--config", fixture.path)
 		var ready bool
 		ready, cause = child.awaitCause(t, func(ctx context.Context) bool {
-			return smokeNodeReady(ctx, fixture.baseURL, fixture.nodeID)
+			return fixtureNodeReady(ctx, fixture.baseURL, smokeToken, fixture.nodeID)
 		})
 		if ready {
 			return child
 		}
-		if attempt == smokeStartupAttempts || !smokeListenerConflict(cause) {
-			t.Fatalf("daemon startup failed on attempt %d of %d: %s", attempt, smokeStartupAttempts, cause)
+		if attempt == fixtureStartupAttempts || !fixtureListenerConflict(cause) {
+			t.Fatalf("daemon startup failed on attempt %d of %d: %s", attempt, fixtureStartupAttempts, cause)
 		}
 	}
 }
 
-// smokeListenerConflict recognizes the daemon's bounded single-line cause
+// fixtureListenerConflict recognizes the daemon's bounded single-line cause
 // for a lost bind race; no other startup failure is recoverable.
-func smokeListenerConflict(cause string) bool {
+func fixtureListenerConflict(cause string) bool {
 	return strings.Contains(cause, "control API TCP listener") && strings.Contains(cause, "address already in use")
 }
 
@@ -451,19 +449,19 @@ func TestDaemonRestartReconcilesPendingEffectAfterSIGKILL(t *testing.T) {
 // identity. Readiness must stay bound to the daemon under test, which
 // recovers by binding a fresh port, and the restart scenario must still
 // observe the settled state afterwards.
-func blockFixturePortWithForeignListener(t *testing.T, fixture smokeConfig) {
+func blockFixturePortWithForeignListener(t *testing.T, baseURL, token, nodeID string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", strings.TrimPrefix(fixture.baseURL, "http://"))
+	listener, err := net.Listen("tcp", strings.TrimPrefix(baseURL, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("Authorization") != "Bearer "+smokeToken {
+		if request.Header.Get("Authorization") != "Bearer "+token {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, "{\"node_id\":%q}\n", smokeNode)
+		fmt.Fprintf(w, "{\"node_id\":%q}\n", nodeID)
 	})}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
@@ -475,7 +473,7 @@ func blockFixturePortWithForeignListener(t *testing.T, fixture smokeConfig) {
 // surfaced immediately with its own bounded cause instead of being retried.
 func TestSmokeListenerConflictClassification(t *testing.T) {
 	bind := "clickvibe-daemon: control API TCP listener: listen tcp 127.0.0.1:41000: bind: address already in use"
-	if !smokeListenerConflict(bind) {
+	if !fixtureListenerConflict(bind) {
 		t.Fatalf("lost probe-port bind race must stay recoverable: %q", bind)
 	}
 	for _, cause := range []string{
@@ -484,7 +482,7 @@ func TestSmokeListenerConflictClassification(t *testing.T) {
 		"child did not become ready: context deadline exceeded",
 		"clickvibe-daemon: control API TCP listener: listen tcp 127.0.0.1:1: permission denied",
 	} {
-		if smokeListenerConflict(cause) {
+		if fixtureListenerConflict(cause) {
 			t.Fatalf("unrelated startup failure must not be retried: %q", cause)
 		}
 	}
@@ -492,7 +490,7 @@ func TestSmokeListenerConflictClassification(t *testing.T) {
 
 func TestDaemonRestartIgnoresForeignListenerOnProbePort(t *testing.T) {
 	fixture := newSmokeConfig(t)
-	blockFixturePortWithForeignListener(t, fixture)
+	blockFixturePortWithForeignListener(t, fixture.baseURL, smokeToken, smokeNode)
 	taskID := seedInterruptedTask(t, fixture)
 	daemon := startRecoveringSmokeDaemon(t, &fixture)
 	assertReconciledInterruptedTask(t, fixture, daemon, taskID)

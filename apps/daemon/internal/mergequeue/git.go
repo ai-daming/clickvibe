@@ -604,7 +604,15 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		safe := redactor.redact(out.completeLines())
 		if cause == "" {
 			exit := redactor.redact(checkProcessCause(runErr))
-			cause = selectCheckSummary(safe, out.full, redactor.redact(early.kept), exit)
+			var streamTails string
+			if out.full && stdout.tail.size > 0 && stderr.tail.size > 0 {
+				// The pipe readers can drain out of order or split a
+				// record. Rank their complete records independently of
+				// which bytes survived in the shared tail.
+				streamTails = redactor.redact(stdout.tail.terminatedLines()) + "\n" +
+					redactor.redact(stderr.tail.terminatedLines())
+			}
+			cause = selectCheckSummary(safe, out.full, redactor.redact(early.kept), exit, streamTails)
 			if cause == "" {
 				cause = redactor.redact(checkProcessCause(runErr) + " (no usable output)")
 			}
@@ -730,6 +738,7 @@ type checkCapture struct {
 type checkOutputStream struct {
 	capture *checkCapture
 	scan    proxyScan
+	tail    checkOutput
 	early   *checkEarlyRecord // stderr only: bounded first-record recovery
 }
 
@@ -743,10 +752,8 @@ func (s *checkOutputStream) Write(p []byte) (int, error) {
 	if s.early != nil && s.early.kept == "" {
 		s.early.scan(p)
 	}
-	if _, err := s.capture.out.Write(p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	_, _ = s.tail.Write(p)
+	return s.capture.out.Write(p)
 }
 
 // proxyDiagMatcher extracts a network failure cause when a proxy is configured.

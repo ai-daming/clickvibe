@@ -93,6 +93,24 @@ func codexSandbox(cfg SessionConfig) string {
 
 func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
 	args := []string{"app-server", "--listen", "stdio://"}
+	if name := strings.TrimSpace(cfg.Role.Provider); name != "" {
+		conn, ok := cli.ModelConnections[name]
+		if !ok {
+			return nil, fmt.Errorf("worker provider %q does not match any configured model connection", name)
+		}
+		// Codex's native per-process configuration: the endpoint and
+		// credential variable name travel as config overrides, the key
+		// itself only through the environment.
+		key := profileKey(name)
+		args = append(args,
+			"-c", fmt.Sprintf("model_provider=%q", key),
+			"-c", fmt.Sprintf("model_providers.%s={name=%q,base_url=%q,env_key=%q,wire_api=%q}",
+				key, "ClickVibe "+name, conn.BaseURL, conn.CredentialEnv, "responses"),
+		)
+		if model := sessionModel(cfg); model != "" {
+			args = append(args, "-c", "model="+strconv.Quote(model))
+		}
+	}
 	if codexSandbox(cfg) != config.SandboxWorkspaceWrite {
 		return args, nil
 	}

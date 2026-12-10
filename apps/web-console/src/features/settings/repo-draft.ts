@@ -1,3 +1,5 @@
+import type { RepoConfig } from '@/api/repos'
+
 const hotFields = {
   enabled: true,
   merge_policy: true,
@@ -77,19 +79,20 @@ export function parseRepoDraft(draft: string): Record<string, unknown> {
 
 export interface RepoDraft {
   etag: string
+  defaultBranch?: string | undefined
+  protectedBranches?: string[] | undefined
   latest: string
   text: string
   previous: string | undefined
   conflict: string | undefined
 }
 
-export function loadRepoDraft(
-  result: { etag: string; config: Record<string, unknown> },
-  previous?: RepoDraft,
-): RepoDraft {
+export function loadRepoDraft(result: RepoConfig, previous?: RepoDraft): RepoDraft {
   const latest = formatRepoDraft(result.config)
   return {
     etag: result.etag,
+    defaultBranch: result.config.base_branch,
+    protectedBranches: result.config.protected_branches,
     latest,
     text: latest,
     previous: previous && previous.text !== previous.latest ? previous.text : previous?.previous,

@@ -99,35 +99,36 @@ func testDaemonReviewerTakeover(t *testing.T, freeText bool) {
 	path := "/api/v1/tasks/" + seed.ID + "/actions/review_takeover"
 	submission := store.ReviewSubmission{ReviewBinding: detail.Attention.Takeover.ReviewBinding,
 		AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision, Verdict: "pass", Summary: "./measure passed"}
-	first, err := json.Marshal(submission)
-	if err != nil {
-		t.Fatal(err)
-	}
-	post(path, "incomplete", first, http.StatusOK)
-	detail, err = getTaskOverHTTP(fx, seed.ID)
-	if err != nil || detail.State != store.NeedsInput || detail.Attention == nil || detail.Attention.Takeover == nil ||
-		len(detail.Attention.Takeover.Requirements) != 1 || detail.Attention.Takeover.Requirements[0].Complete {
-		t.Fatalf("missing evidence disposition = %+v (%v)", detail, err)
-	}
-	requirement := detail.Attention.Takeover.Requirements[0]
 	if freeText {
-		if !requirement.CommandFromEvidence || requirement.Command != "" ||
-			requirement.Description != "- 运行 ./measure 并保留报告" || requirement.Deficit == "" {
-			t.Fatalf("free-text evidence requirement = %+v", requirement)
+		if len(detail.Attention.Takeover.Requirements) != 0 {
+			t.Fatalf("free text generated a takeover requirement: %+v", detail.Attention.Takeover.Requirements)
 		}
-	} else if requirement.CommandFromEvidence || requirement.Command != "./measure" {
-		t.Fatalf("declared evidence requirement = %+v", requirement)
+	} else {
+		first, err := json.Marshal(submission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		post(path, "incomplete", first, http.StatusOK)
+		detail, err = getTaskOverHTTP(fx, seed.ID)
+		if err != nil || detail.State != store.NeedsInput || detail.Attention == nil || detail.Attention.Takeover == nil ||
+			len(detail.Attention.Takeover.Requirements) != 1 || detail.Attention.Takeover.Requirements[0].Complete {
+			t.Fatalf("missing evidence disposition = %+v (%v)", detail, err)
+		}
+		requirement := detail.Attention.Takeover.Requirements[0]
+		if requirement.CommandFromEvidence || requirement.Command != "./measure" {
+			t.Fatalf("declared evidence requirement = %+v", requirement)
+		}
+		submission.AttentionID, submission.Revision = detail.Attention.ID, detail.Attention.Revision
+		submission.Evidence = []review.ManualEvidence{{Name: requirement.Name, Command: "./measure", CandidateSHA: fx.candidate,
+			Result: "pass", EvidenceURL: "https://example.org/fixture/measurement"}}
 	}
-	submission.AttentionID, submission.Revision = detail.Attention.ID, detail.Attention.Revision
-	submission.Evidence = []review.ManualEvidence{{Name: requirement.Name, Command: "./measure", CandidateSHA: fx.candidate,
-		Result: "pass", EvidenceURL: "https://example.org/fixture/measurement"}}
-	second, err := json.Marshal(submission)
+	complete, err := json.Marshal(submission)
 	if err != nil {
 		t.Fatal(err)
 	}
-	post(path, "complete", second, http.StatusOK)
+	post(path, "complete", complete, http.StatusOK)
 	awaitTaskState(t, fx, seed.ID, store.ReadyToMerge)
-	if replay := post(path, "complete", second, http.StatusOK).Get("Idempotent-Replay"); replay != "true" {
+	if replay := post(path, "complete", complete, http.StatusOK).Get("Idempotent-Replay"); replay != "true" {
 		t.Fatalf("missing replay header: %q", replay)
 	}
 	detail, err = getTaskOverHTTP(fx, seed.ID)

@@ -65,6 +65,25 @@ type Message struct {
 	Attachments []Attachment `json:"attachments"`
 }
 
+// Run is one persisted backend attempt of a lifecycle phase. Configured
+// identity (backend/provider/model) is recorded at start; the actually used
+// model and terminal token counts are filled only when the backend reports
+// them, staying nil/empty when unknown. Cause is a bounded, secret-redacted
+// diagnostic; raw provider output is never persisted.
+type Run struct {
+	Phase       string `json:"phase"`
+	Status      string `json:"status"`
+	StartedAt   int64  `json:"started_at"`
+	FinishedAt  int64  `json:"finished_at,omitempty"`
+	Backend     string `json:"backend,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	ActualModel string `json:"actual_model,omitempty"`
+	TokensIn    *int   `json:"tokens_in,omitempty"`
+	TokensOut   *int   `json:"tokens_out,omitempty"`
+	Cause       string `json:"cause,omitempty"`
+}
+
 // Session is the public view of an intake conversation.
 type Session struct {
 	ID          string    `json:"id"`
@@ -79,6 +98,9 @@ type Session struct {
 	Revision    int64     `json:"revision"`
 	Messages    []Message `json:"messages"`
 	Actions     []string  `json:"actions"`
+	// Runs records per-attempt backend telemetry, newest last. Sessions
+	// persisted before this field decode with a nil value.
+	Runs []Run `json:"runs,omitempty"`
 }
 
 // Service wires intake handling to persistent storage and repo resolution.
@@ -132,6 +154,7 @@ func (r *record) snapshot() *record {
 	out := *r
 	out.Origin = deepCopyOrigin(r.Origin)
 	out.Actions = viewActions(*r)
+	out.Runs = viewRuns(*r)
 	if r.DeliveredAt > 0 {
 		out.DeliveryID = ""
 	}
@@ -149,6 +172,18 @@ func deepCopyOrigin(o *Origin) *Origin {
 	}
 	c := *o
 	return &c
+}
+
+// viewRuns returns an owned copy of the attempt history for external
+// projection. Interruption is persisted exactly once by the state machine
+// (pack and superseding inputs), never fabricated in the view.
+func viewRuns(r record) []Run {
+	if len(r.Runs) == 0 {
+		return nil
+	}
+	out := make([]Run, len(r.Runs))
+	copy(out, r.Runs)
+	return out
 }
 
 func sanitizeAttachments(in []Attachment) []Attachment {

@@ -7,7 +7,7 @@ import (
 )
 
 // routeLeadReplyBeforeReview checks, inside one store transaction, whether a
-// pending natural lead reply should route a Reviewing task back to Running
+// pending human reply or review handoff should route Reviewing back to Running
 // before a fresh review round starts. It returns true only when the routing
 // committed; the caller task pointer is refreshed after the change lands.
 // No state is written when there is no unread natural reply.

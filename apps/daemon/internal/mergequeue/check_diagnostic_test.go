@@ -3,6 +3,7 @@ package mergequeue
 import (
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"unicode"
@@ -129,25 +130,26 @@ func TestSelectCheckSummary(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name                 string
-		safe                 string
+		safe, streamTails    string
 		overflowed, hasEarly bool
 		want                 string
 	}{
-		{"ranked late cause retains precedence", "\n" + ranked + "\n" + chatter, true, true, ranked},
-		{"ranked cause even without overflow", "\n" + ranked, false, true, ranked},
-		{"early record recovered from chatter tail", "\n" + chatter + "\n" + chatter, true, true, early},
-		{"early record still visible keeps tail selection", "\n" + early + "\n" + chatter, true, true, chatter + " (" + exitText + ")"},
-		{"early record ignored without overflow", "\n" + chatter, false, true, chatter + " (" + exitText + ")"},
-		{"withheld tail keeps phase-and-exit phrase", "", true, true, ""},
-		{"without early record unranked keeps exit context", "\n" + chatter, true, false, chatter + " (" + exitText + ")"},
-		{"nothing usable stays empty", "", false, false, ""},
+		{"ranked late cause retains precedence", "\n" + ranked + "\n" + chatter, "", true, true, ranked},
+		{"ranked cause even without overflow", "\n" + ranked, "", false, true, ranked},
+		{"early record recovered from chatter tail", "\n" + chatter + "\n" + chatter, "", true, true, early},
+		{"early record still visible keeps tail selection", "\n" + early + "\n" + chatter, "", true, true, chatter + " (" + exitText + ")"},
+		{"early record ignored without overflow", "\n" + chatter, "", false, true, chatter + " (" + exitText + ")"},
+		{"withheld tail keeps phase-and-exit phrase", "", "", true, true, ""},
+		{"without early record unranked keeps exit context", "\n" + chatter, "", true, false, chatter + " (" + exitText + ")"},
+		{"nothing usable stays empty", "", "", false, false, ""},
+		{"merged fragment does not outrank early record", chatter + "\nerror: st", chatter + "\n", true, true, early},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			earlyText := ""
 			if tc.hasEarly {
 				earlyText = early
 			}
-			if got := selectCheckSummary(tc.safe, tc.overflowed, earlyText, exitText); got != tc.want {
+			if got := selectCheckSummary(tc.safe, tc.overflowed, earlyText, exitText, tc.streamTails); got != tc.want {
 				t.Fatalf("summary = %q, want %q", got, tc.want)
 			}
 		})
@@ -342,7 +344,7 @@ func TestCheckLateRankedCauseBeatsEarlyRecord(t *testing.T) {
 	candidate := &Candidate{
 		Dir: t.TempDir(), Head: strings.Repeat("a", 40), branch: "refs/heads/dev", remote: "/unused",
 	}
-	command := fmt.Sprintf(`printf '%%s\n' '%s'
+	command := fmt.Sprintf(`printf '%%s\n' '%s' >&2
 for i in $(seq 600); do printf '%%s\n' '%s' >&2; done
 printf '%%s\n' '%s'
 exit 5`, early, chatter, ranked)
@@ -356,6 +358,38 @@ exit 5`, early, chatter, ranked)
 	}
 	if strings.Contains(failure.summary, early) {
 		t.Fatal("recovery overrode a ranked tail selection")
+	}
+}
+
+func TestCheckRankedCauseSurvivesOtherStreamOverflow(t *testing.T) {
+	const (
+		early   = "stage gate: sample dataset absent"
+		chatter = "verbose teardown filler padding lines\n"
+		ranked  = "error: late blocker at https://[REDACTED]@fixture.test"
+	)
+	var out checkOutput
+	capture := &checkCapture{out: &out}
+	stdout := checkOutputStream{capture: capture}
+	stderr := checkOutputStream{capture: capture, early: &checkEarlyRecord{}}
+
+	// Simulate a stderr backlog draining after stdout. The explicit error
+	// also spans two separate reads, with a stderr record between them.
+	_, _ = io.WriteString(&stderr, early+"\n")
+	_, _ = io.WriteString(&stdout, "error: late blocker at https://fixture-user:")
+	_, _ = io.WriteString(&stderr, chatter)
+	_, _ = io.WriteString(&stdout, "fixture-password@fixture.test\n")
+	_, _ = io.WriteString(&stdout, "error: st")
+	_, _ = io.WriteString(&stderr, strings.Repeat(chatter, checkOutputLimit/len(chatter)+2))
+
+	redactor := newCheckRedactor(nil, "")
+	safe := redactor.redact(out.completeLines())
+	if !out.full || stderr.early.kept != early || strings.Contains(safe, "late blocker") {
+		t.Fatal("fixture must retain the early record and evict the ranked error from the shared tail")
+	}
+	streamTails := redactor.redact(stdout.tail.terminatedLines()) + "\n" +
+		redactor.redact(stderr.tail.terminatedLines())
+	if got := selectCheckSummary(safe, out.full, stderr.early.kept, "exit", streamTails); got != ranked {
+		t.Fatalf("summary = %q, want the redacted ranked cause %q", got, ranked)
 	}
 }
 

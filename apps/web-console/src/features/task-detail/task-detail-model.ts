@@ -195,7 +195,12 @@ export interface TaskSnapshot {
   title: string
   state: string
   depends_on: string[]
-  branch?: string
+  branch?: string | undefined
+  base_branch?: string | undefined
+  effective_base_branch?: string | undefined
+  base_branch_error?: string | undefined
+  /** Repo default at read time; '' on the wire when the config is unreadable. */
+  default_base_branch?: string | undefined
   pr_number?: number
   pr_url?: string
   reviewed_sha?: string
@@ -211,7 +216,6 @@ export interface TaskSnapshot {
   lead_session_id?: string
   pending_effect?: string
   reviewed_base_sha?: string
-  effective_base_branch?: string
   review_report?: string
 }
 
@@ -448,7 +452,7 @@ export function toControlSnapshot(
     runs: readonly TaskRun[]
     pr_number?: number
     reviewed_base_sha?: string
-    effective_base_branch?: string
+    effective_base_branch?: string | undefined
   },
   reviewAdmin = false,
 ): ControlSnapshot {

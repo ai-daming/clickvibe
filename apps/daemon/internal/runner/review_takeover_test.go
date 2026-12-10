@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,11 +40,22 @@ func (w takeoverWorktrees) Diff(context.Context, Workspace) (string, error) {
 
 type takeoverGitHub struct {
 	*fakeReviewGitHub
-	issue issue.Issue
+	issue     issue.Issue
+	branchErr error
 }
 
 func (g *takeoverGitHub) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
 	return g.issue, nil
+}
+
+func (g *takeoverGitHub) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
+	if branch != g.pr.HeadBranch {
+		return "", false, fmt.Errorf("fixture: unexpected branch read %s", branch)
+	}
+	if g.branchErr != nil {
+		return "", false, g.branchErr
+	}
+	return g.pr.HeadSHA, true, nil
 }
 
 func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
@@ -53,6 +65,7 @@ func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
 		fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
 		issue:            issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: body},
 	}
+	host.pr.SameRepositoryHead = true
 	engine.GitHub = host
 	engine.Worktrees = takeoverWorktrees{worktrees, wsDir}
 	session := &fakeDetachable{events: make(chan SessionEvent, 1)}
@@ -141,7 +154,9 @@ func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
 	evidence := []review.ManualEvidence{{Name: "latency", CandidateSHA: reviewCandidateHEAD,
 		Command: "./measure", Result: "pass", EvidenceURL: "https://example.org/run/1"}}
 	original := host.pr
-	for _, drift := range []string{"head", "base", "issue"} {
+	const branchSecret = "ghp_branchFixtureSecret"
+	for _, drift := range []string{"head", "base", "issue", "branch query failed"} {
+		want, code := http.StatusConflict, "review_stale"
 		switch drift {
 		case "head":
 			host.pr.HeadSHA = strings.Repeat("b", 40)
@@ -150,15 +165,25 @@ func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
 			worktrees.fetchSHA = strings.Repeat("c", 40)
 		case "issue":
 			host.issue.Body += "\n- CI: integration"
+		case "branch query failed":
+			host.pr.HeadSHA = strings.Repeat("b", 40)
+			host.branchErr = fmt.Errorf("branch query reset\nAuthorization: Bearer %s", branchSecret)
+			want, code = http.StatusServiceUnavailable, "review_unavailable"
 		}
-		if rec := submit(attention, evidence, "", false); rec.Code != 409 {
+		rec := submit(attention, evidence, "", false)
+		if rec.Code != want || !strings.Contains(rec.Body.String(), code) {
 			t.Fatalf("%s drift = %d %s", drift, rec.Code, rec.Body)
+		}
+		if host.branchErr != nil && (!strings.Contains(rec.Body.String(), "branch query reset") ||
+			strings.Contains(rec.Body.String(), branchSecret)) {
+			t.Fatalf("read failure response lost its bounded diagnostic: %s", rec.Body)
 		}
 		_, current := readAttention()
 		if current.ID != attention.ID || current.Revision != attention.Revision {
 			t.Fatalf("%s drift changed attention: %+v", drift, current)
 		}
 		host.pr, worktrees.fetchSHA, host.issue.Body = original, "", body
+		host.branchErr = nil
 	}
 	if rec := submit(attention, evidence, "missing", false); rec.Code != 200 {
 		t.Fatalf("missing named check = %d %s", rec.Code, rec.Body)
@@ -247,6 +272,115 @@ func TestTerminalProviderErrorLeavesTakeover(t *testing.T) {
 	handler = reopenedHandler
 	if rec := submit(outstanding, evidence, "pass", false); rec.Code != 200 || rec.Header().Get("Idempotent-Replay") != "true" {
 		t.Fatalf("replay after handler restart = %d %s", rec.Code, rec.Body)
+	}
+}
+
+type takeoverSnapshotProbe struct {
+	snapshotTestHost
+	issueReads int
+}
+
+func (p *takeoverSnapshotProbe) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
+	p.issueReads++
+	return issue.Issue{}, errors.New("fixture: takeover verification must not read the Issue contract")
+}
+
+func TestCheckReviewTakeoverConvergenceClassification(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	const stale = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const moved = "dddddddddddddddddddddddddddddddddddddddd"
+	const secret = "ghp_fixtureSecretToken"
+	readCause := errors.New("network reset reading GitHub")
+	diagnostic := fmt.Errorf("%w\ntoken=%s %s", readCause, secret, strings.Repeat("padding ", 400))
+	binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: reviewCandidateHEAD,
+		BaseSHA: reviewFrozenBase, BaseBranch: repo.BaseBranch, IssueDigest: issueReviewDigest("fixture")}
+	basePR := merge.PullRequest{Number: task.PRNumber, URL: task.PRURL, State: "open", HeadSHA: stale,
+		HeadBranch: task.Branch, BaseBranch: repo.BaseBranch, SameRepositoryHead: true}
+	engine.Worktrees = takeoverWorktrees{worktrees, wsDir}
+
+	for _, tc := range []struct {
+		name           string
+		alter          func(*merge.PullRequest)
+		movedBranch    bool
+		branchErr      error
+		cancelAtBranch bool
+		readErr        error
+		wantConflict   bool
+		wantCause      error
+		want           string
+		wantBranch     int
+		wantReview     int
+	}{
+		{name: "branch moved", movedBranch: true, wantConflict: true,
+			want:       "did not confirm the pushed branch at the journaled HEAD (expected " + shortSHA(reviewCandidateHEAD) + ", got " + shortSHA(moved) + ")",
+			wantBranch: 1, wantReview: 1},
+		{name: "branch query error", branchErr: diagnostic, wantCause: readCause,
+			want: "network reset reading GitHub", wantBranch: 1, wantReview: 1},
+		{name: "second PR read error", readErr: diagnostic, wantCause: readCause,
+			want: "refresh PR snapshot: network reset reading GitHub", wantBranch: 1, wantReview: 2},
+		{name: "genuine retarget", alter: func(pr *merge.PullRequest) { pr.BaseBranch = "release/2.0" },
+			wantConflict: true, want: "PR identity does not match (base branch): PR #21 head expected " +
+				shortSHA(reviewCandidateHEAD) + ", got " + shortSHA(stale), wantBranch: 0, wantReview: 1},
+		{name: "cancel at branch proof", cancelAtBranch: true, movedBranch: true, wantCause: context.Canceled,
+			want: "context canceled", wantBranch: 1, wantReview: 1},
+		{name: "missing identity evidence", alter: func(pr *merge.PullRequest) { pr.Number, pr.BaseBranch, pr.State = 0, "", "" },
+			want: "number expected #21, got #0", wantReview: 1},
+		{name: "nonconvergence", want: "after 3 reads", wantBranch: 1, wantReview: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pr := basePR
+			if tc.alter != nil {
+				tc.alter(&pr)
+			}
+			probe := &takeoverSnapshotProbe{}
+			branchReads := 0
+			probe.branch = func(_ context.Context, r config.Repo, branch string) (string, bool, error) {
+				branchReads++
+				if r.Repo != repo.Repo || branch != task.Branch {
+					t.Fatalf("branch proof used %s:%s", r.Repo, branch)
+				}
+				if tc.cancelAtBranch {
+					cancel()
+				}
+				if tc.branchErr != nil {
+					return "", false, tc.branchErr
+				}
+				if tc.movedBranch {
+					return moved, true, nil
+				}
+				return reviewCandidateHEAD, true, nil
+			}
+			reviewReads := 0
+			probe.review = func(_ context.Context, r config.Repo, number int) (merge.PullRequest, error) {
+				reviewReads++
+				if r.Repo != repo.Repo || number != task.PRNumber {
+					t.Fatalf("PR read used %s#%d", r.Repo, number)
+				}
+				if tc.readErr != nil && reviewReads > 1 {
+					return merge.PullRequest{}, tc.readErr
+				}
+				return pr, nil
+			}
+			engine.GitHub = probe
+			_, err := engine.CheckReviewTakeover(ctx, task, binding)
+			if err == nil || !strings.Contains(err.Error(), tc.want) ||
+				strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), secret) ||
+				len(err.Error()) > 300 {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+			if errors.Is(err, store.ErrConflict) != tc.wantConflict {
+				t.Fatalf("conflict classification = %t, want %t: %v", errors.Is(err, store.ErrConflict), tc.wantConflict, err)
+			}
+			if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+				t.Fatalf("lost the read cause: %v", err)
+			}
+			if branchReads != tc.wantBranch || reviewReads != tc.wantReview || probe.issueReads != 0 {
+				t.Fatalf("reads branch=%d review=%d issue=%d; want %d, %d, 0",
+					branchReads, reviewReads, probe.issueReads, tc.wantBranch, tc.wantReview)
+			}
+		})
 	}
 }
 

@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
 import { queryClient } from '@/api/query-client'
-import { TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
+import { parseTaskRecord, TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
 import { AttentionPage } from '@/features/cockpit/attention-page'
 import { useCockpitStore } from '@/features/cockpit/event-cache'
 import { AttentionRecoveryNotice, TasksErrorCard } from '@/features/cockpit/task-bits'
@@ -76,6 +76,65 @@ beforeEach(() => {
 })
 
 describe('TasksPage markup', () => {
+  it('badges explicit targets and shows ordinary and malformed tasks with known targets as plain text', () => {
+    const tasks = [
+      { ...task({ id: 'explicit' }), base_branch: 'release/requested', effective_base_branch: 'release/<bound>' },
+      { ...task({ id: 'explicit-default' }), base_branch: 'integration', effective_base_branch: 'integration' },
+      { ...task({ id: 'declared-only' }), base_branch: 'release/requested' },
+      { ...task({ id: 'default' }), base_branch: '', effective_base_branch: 'integration' },
+      { ...task({ id: 'legacy' }), effective_base_branch: 'integration' },
+      { ...task({ id: 'malformed' }), base_branch: ['release/broken'], effective_base_branch: 'integration' },
+      { ...task({ id: 'unknown' }), base_branch: 'invalid branch' },
+    ].map(parseTaskRecord)
+    seed(tasks.filter((entry) => entry !== undefined))
+    const markup = render(<TasksPage />)
+    const row = (id: string) => new RegExp(`data-testid="task-item-${id}"[^>]*>(.*?)</a>`).exec(markup)?.[1]
+    expect(row('explicit')).toMatch(/Explicit target.*release\/&lt;bound&gt;/)
+    expect(row('explicit')).not.toContain('release/requested')
+    expect(row('explicit-default')).toMatch(/rounded-full[^>]*>Explicit target.*integration/)
+    expect(row('declared-only')).toMatch(/Explicit target.*release\/requested/)
+    for (const id of ['default', 'legacy', 'malformed']) {
+      expect(row(id)).toContain('Task cockpit')
+      expect(row(id)).toMatch(/<p class="[^"]*text-muted-foreground">integration<\/p>/)
+      expect(row(id)).not.toContain('Explicit target')
+    }
+    expect(row('unknown')).not.toMatch(/integration|invalid branch|target/i)
+  })
+
+  it('shows the projected snapshot default as plain text only under the existing target precedence', () => {
+    const tasks = [
+      { ...task({ id: 'default-only' }), base_branch: '', default_base_branch: 'release/v2' },
+      {
+        ...task({ id: 'bound-wins' }),
+        base_branch: '',
+        effective_base_branch: 'integration',
+        default_base_branch: 'release/v2',
+      },
+      { ...task({ id: 'declared-wins' }), base_branch: 'release/requested', default_base_branch: 'release/v2' },
+      {
+        ...task({ id: 'explicit-equals-default' }),
+        base_branch: 'integration',
+        effective_base_branch: 'integration',
+        default_base_branch: 'integration',
+      },
+      { ...task({ id: 'malformed-default' }), base_branch: '', default_base_branch: 'release/*' },
+    ].map(parseTaskRecord)
+    seed(tasks.filter((entry) => entry !== undefined))
+    const markup = render(<TasksPage />)
+    const row = (id: string) => new RegExp(`data-testid="task-item-${id}"[^>]*>(.*?)</a>`).exec(markup)?.[1]
+    // A default alone stays plain text — never the explicit badge.
+    expect(row('default-only')).toMatch(/<p class="[^"]*text-muted-foreground">release\/v2<\/p>/)
+    expect(row('default-only')).not.toContain('Explicit target')
+    // Precedence: the persisted bound target and a valid declaration both win.
+    expect(row('bound-wins')).toMatch(/<p class="[^"]*text-muted-foreground">integration<\/p>/)
+    expect(row('bound-wins')).not.toContain('release/v2')
+    expect(row('declared-wins')).toMatch(/Explicit target.*release\/requested/)
+    // A valid explicit declaration equal to the repo default still highlights.
+    expect(row('explicit-equals-default')).toMatch(/rounded-full[^>]*>Explicit target.*integration/)
+    // Invalid projections degrade to no target instead of a misleading label.
+    expect(row('malformed-default')).not.toMatch(/release\/\*|Explicit target|text-muted-foreground">\w+</)
+  })
+
   /** Extract the class attribute of the element carrying `testId`. */
   function classAttr(markup: string, testId: string): string {
     const marker = `data-testid="${testId}"`

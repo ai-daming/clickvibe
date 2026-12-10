@@ -260,6 +260,9 @@ func TestDetachedReviewerHotDetachPreservesScratchAndRun(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42", sessionID: "sess-1"}
 	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	if _, err := piArgs(session.cfg); err != nil {
+		t.Fatalf("create Pi Reviewer session from the production launch configuration: %v", err)
+	}
 	if session.detaches != 1 || session.closes != 0 {
 		t.Fatalf("detaches=%d closes=%d, want detach only", session.detaches, session.closes)
 	}
@@ -364,6 +367,131 @@ func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 	}
 	if _, err := loadReviewContinuation(completed, &task); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("continuation should be removed after durable completion: %v", err)
+	}
+}
+
+func waitVerdictText() string {
+	return fmt.Sprintf(`{"decision":"WAIT","baseline":%q,"summary":"## 独立复核报告\n\n## 结论\n\n- 未发现代码缺陷\n- 缺少外部配额审批\n\n## 证据\n\n- git diff --name-status %s %s --\n- go test ./internal/example — passed","decisionBrief":"未发现代码缺陷；缺少外部配额审批；同项检查在基线同样未运行；阻断为外部原因。"}`,
+		reviewCandidateHEAD, reviewFrozenBase, reviewCandidateHEAD)
+}
+
+// TestDetachedReviewerClaudeStructuredWaitResume pins the #435 Claude
+// structured-output resume contract for both the frozen structured sidecar
+// and the legacy pre-upgrade sidecar: the persisted flag drives attach-time
+// schema configuration, the prompt is never re-sent, and an already-
+// normalized structured WAIT keeps its full Markdown report while routing
+// through the Lead (Running + Reviewing).
+func TestDetachedReviewerClaudeStructuredWaitResume(t *testing.T) {
+	text := waitVerdictText()
+	verdict, err := review.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verdict.Decision != review.Wait || !strings.Contains(verdict.Summary, "## 结论") {
+		t.Fatalf("fixture WAIT verdict = %+v", verdict)
+	}
+	cases := []struct {
+		name       string
+		freezeFlag bool
+		wantSchema string
+	}{
+		{name: "structured", freezeFlag: true, wantSchema: review.VerdictJSONSchema},
+		{name: "legacy", freezeFlag: false, wantSchema: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+			repo.Roles.Reviewer = config.Role{Backend: config.BackendClaude, Model: "claude-sonnet-4-5"}
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42", sessionID: "sess-1"}
+			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
+			if tc.freezeFlag {
+				if session1.cfg.claudeOutputSchema != review.VerdictJSONSchema {
+					t.Fatal("initial Claude launch missed the verdict schema")
+				}
+				if binding, err := loadReviewContinuation(run, &task); err != nil || !binding.StructuredOutput {
+					t.Fatalf("frozen continuation lost the structured-output flag: %+v (%v)", binding, err)
+				}
+			} else {
+				// Legacy sidecar: clear the frozen optional bool and save;
+				// JSON omitempty drops the flag like an older sidecar.
+				binding, err := loadReviewContinuation(run, &task)
+				if err != nil {
+					t.Fatal(err)
+				}
+				binding.StructuredOutput = false
+				if err := saveReviewContinuation(run, binding); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(continuationPath(run))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(raw), "structured_output") {
+					t.Fatal("cleared structured_output flag was not omitted from the sidecar")
+				}
+			}
+			events := make(chan SessionEvent, 1)
+			events <- SessionEvent{Kind: SessionTurnFinished, Text: text, SessionID: "sess-1", Model: "claude-actual"}
+			session2 := &fakeDetachable{events: events, sessionID: "sess-1"}
+			var attachedCfg SessionConfig
+			engine.Detached.Attach = func(_ context.Context, cfg SessionConfig, _ shim.Meta, _ string) (DetachableSession, error) {
+				attachedCfg = cfg
+				return session2, nil
+			}
+			// The task is active after the WAIT, so the resumed run hands
+			// control to the Lead synchronously; park there in stage mode.
+			engine.DrainMode = func(context.Context) (string, error) {
+				observed, err := engine.Store.Task(t.Context(), task.ID)
+				if err != nil || observed.State != store.Running || observed.ResumeState != store.Reviewing {
+					t.Fatalf("post-WAIT state at Lead boundary: %+v (%v)", observed, err)
+				}
+				return "stage", nil
+			}
+			probe := resumeProbe{}
+			meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+				Kind:  shim.KindDuplex,
+				RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+			if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+				t.Fatalf("ResumeReviewer %s WAIT: %v", tc.name, err)
+			}
+			if probe.calls != 1 || probe.err != nil {
+				t.Fatalf("ready called %d times with %v", probe.calls, probe.err)
+			}
+			if attachedCfg.claudeOutputSchema != tc.wantSchema {
+				t.Fatalf("attached cfg schema = %q, want %q", attachedCfg.claudeOutputSchema, tc.wantSchema)
+			}
+			if attachedCfg.Role.Backend != config.BackendClaude {
+				t.Fatalf("attached role backend = %q, want claude", attachedCfg.Role.Backend)
+			}
+			if len(session2.sent) != 0 {
+				t.Fatalf("resume re-sent the prompt %d times", len(session2.sent))
+			}
+			if session2.closes == 0 || worktrees.cleanups == 0 {
+				t.Fatalf("durable WAIT did not tear down: closes=%d cleanups=%d", session2.closes, worktrees.cleanups)
+			}
+			fresh, err := engine.Store.Task(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The stage drain parked the handoff exactly once: the resume
+			// state still names the Reviewing phase and the full Markdown
+			// report persists verbatim.
+			if fresh.State != store.Queued || fresh.ResumeState != store.Reviewing || fresh.ReviewRounds != 0 {
+				t.Fatalf("task after WAIT handoff: state=%q resume=%q rounds=%d", fresh.State, fresh.ResumeState, fresh.ReviewRounds)
+			}
+			if fresh.ReviewReport != text {
+				t.Fatalf("stored review report lost the full Markdown:\n got: %q\nwant: %q", fresh.ReviewReport, text)
+			}
+			completed, err := engine.Store.Run(t.Context(), task.ID, run.ID)
+			if err != nil || completed.Status != "done" {
+				t.Fatalf("resumed run = %+v (%v)", completed, err)
+			}
+			runs, err := engine.Store.Runs(t.Context(), task.ID, false)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("resume created extra runs: %d (%v)", len(runs), err)
+			}
+		})
 	}
 }
 
@@ -935,6 +1063,17 @@ func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
 	}
 	if fresh.BaseDriftRounds != 1 {
 		t.Fatalf("base drift rounds = %d, want 1", fresh.BaseDriftRounds)
+	}
+}
+
+func TestStoredFencedReviewerVerdictRejectsWrongCandidate(t *testing.T) {
+	binding := reviewContinuation{
+		CandidateHEAD: reviewCandidateHEAD,
+		Result: &reviewerTurnResult{Text: "已完成独立复核。\n\n```json\n" +
+			`{"decision":"APPROVE","baseline":"` + reviewMovedBase + `","summary":"Verified","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}` + "\n```"},
+	}
+	if verdict, err := parseStoredReviewerResult(binding); verdict != nil || err == nil || !strings.Contains(err.Error(), "does not match the frozen candidate HEAD") {
+		t.Fatalf("wrong candidate: verdict = %+v, error = %v", verdict, err)
 	}
 }
 

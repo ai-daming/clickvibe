@@ -11,8 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// routeLeadAnswer returns the task to the blocker it temporarily left for
-// dialogue. The original Attention, approval, and resume phase remain valid.
+// routeLeadAnswer settles the blocker the task temporarily left for dialogue.
 func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
@@ -52,6 +51,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
 			return tx.RetireLeadBlocker(task.ID)
 		}
+		if verdict.ContinueWork && attention.Status == "open" && attention.Kind == store.NeedsInput &&
+			(reply.ResumePhase == store.Running || reply.ResumePhase == "") && task.ResumeState == "" &&
+			!attention.HasReviewerCIHandoff() {
+			// The human reply already resumed running. Retire only its own
+			// question, without treating the dialogue as human approval.
+			return tx.ResolveAttention(attention, "", "")
+		}
 		if attention.Status != "open" {
 			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {
 				return err
@@ -76,14 +82,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		task.State, task.ResumeState = store.Reviewing, ""
 		return tx.SaveTask(&task)
 	}
-	if prompt := waitBlockerSummary(task.ReviewReport); prompt != "" {
-		// A verdict committed while a reply was pending may never have
-		// published its WAIT. This is the first Attention for that decision.
+	if prior, err := review.Parse(task.ReviewReport); err == nil && prior.Decision == review.Wait {
+		// The Lead completed a dialogue without clearing the review blocker.
 		task.State, task.ResumeState = store.NeedsInput, store.Reviewing
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		return tx.NewAttention(task, store.NeedsInput, prompt)
+		return tx.NewAttention(task, store.NeedsInput, reviewWaitAttention(prior, &task))
 	}
 	return nil
 }
@@ -143,17 +148,6 @@ func reviewPriorApproved(task store.Task) bool {
 		task.ReviewedSHA != "" && verdict.Baseline == task.ReviewedSHA
 }
 
-// waitBlockerSummary derives a bounded, safe blocker text from a recorded
-// review report: the WAIT decision brief when the report parses as a WAIT
-// verdict, an empty string otherwise.
-func waitBlockerSummary(report string) string {
-	verdict, err := review.Parse(report)
-	if err != nil || verdict == nil || verdict.Decision != review.Wait {
-		return ""
-	}
-	return safeAttentionReport(verdict.DecisionBrief)
-}
-
 // enterExplicitReview hands a recorded, unchanged candidate to the review
 // phase after an explicit Lead "review" verdict: the workspace must still be
 // unchanged, the recorded PR must exist and match the task identity and the
@@ -180,30 +174,26 @@ func (e *Engine) enterExplicitReview(ctx context.Context, task *store.Task, repo
 	if pr.State != "open" {
 		return e.pauseClosedPR(ctx, task, pr, "关联 PR 需要重新打开后才能复审。")
 	}
-	if pr.HeadSHA != head {
-		return fmt.Errorf("explicit review refused: recorded PR #%d head %s does not match the Lead worktree HEAD %s",
-			task.PRNumber, shortSHA(pr.HeadSHA), shortSHA(head))
-	}
 	latest := ws.BaseSHA
 	if repo.GitMergeQueue == nil {
-		fetched, err := e.Worktrees.FetchBase(ctx, repo, ws)
-		if err != nil {
+		var drifted bool
+		latest, drifted, err = e.gateCandidateAncestry(ctx, task, repo, ws)
+		if drifted || err != nil {
 			return err
 		}
-		contains, err := e.Worktrees.ContainsBase(ctx, ws, fetched)
-		if err != nil {
-			return err
-		}
-		if !contains {
-			// Use the previously frozen baseline as stale evidence when
-			// present; on a first explicit review it is empty.
-			stale := task.ReviewedBaseSHA
-			if stale == "" {
-				stale = ws.BaseSHA
+	}
+	if _, err := e.convergeOpenPR(ctx, task, repo, pr, head, false, e.GitHub.GetPRLifecycle); err != nil {
+		return fmt.Errorf("explicit review: %w", err)
+	}
+	// A differing recorded head required fresh remote evidence during
+	// convergence. Confirm the ancestry-proved tip before freezing it.
+	if pr.HeadSHA != head {
+		if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, latest); err != nil {
+			if errors.Is(err, baseDriftHandled) {
+				return nil
 			}
-			return e.handleBaseDrift(ctx, task, repo, ws, stale, fetched)
+			return err
 		}
-		latest = fetched
 	}
 	err = e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
