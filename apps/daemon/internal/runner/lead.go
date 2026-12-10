@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
@@ -731,7 +731,7 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 }
 
 func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, after string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, after, "--")
+	cmd := gitexec.Command(ctx, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, after, "--")
 	cmd.Dir, cmd.Env = ws.Dir, w.operationEnv(nil)
 	out, err := cmd.Output()
 	if err != nil {
