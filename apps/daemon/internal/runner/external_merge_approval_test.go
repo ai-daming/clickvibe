@@ -107,8 +107,8 @@ func TestExternalMergeFromOrdinaryReviewerApproval(t *testing.T) {
 				}
 				wantItems = slices.Clone(wantHistorical)
 				if tc.head != binding.CandidateSHA {
-					wantItems[0].Complete, wantItems[0].Deficit = false, "requires the specified command, a passing result, and an evidence URL for this candidate"
-					wantItems[1].Complete, wantItems[1].Deficit = false, "requires a successful matching CI job on this candidate"
+					wantItems[0].Complete, wantItems[0].Deficit = false, "requires manual evidence recorded on the exact reviewed candidate"
+					wantItems[1].Complete, wantItems[1].Deficit = false, "requires a fresh CI snapshot showing a successful matching job on this candidate"
 				}
 			}
 			if historical.Requirements == nil || !slices.Equal(historical.Requirements, wantHistorical) {
@@ -125,7 +125,7 @@ func TestExternalMergeFromOrdinaryReviewerApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.head == newHead && !tc.empty {
-				const wantWire = `"requirements":[{"kind":"manual","name":"Browser QA","command":"browser fixture","complete":false,"deficit":"requires the specified command, a passing result, and an evidence URL for this candidate"},{"kind":"ci","name":"integration","complete":false,"deficit":"requires a successful matching CI job on this candidate"}]`
+				const wantWire = `"requirements":[{"kind":"manual","name":"Browser QA","command":"browser fixture","complete":false,"deficit":"requires manual evidence recorded on the exact reviewed candidate"},{"kind":"ci","name":"integration","complete":false,"deficit":"requires a fresh CI snapshot showing a successful matching job on this candidate"}]`
 				if !strings.Contains(string(wire), wantWire) {
 					t.Fatalf("unexpected per-item JSON: %s", wire)
 				}

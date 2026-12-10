@@ -107,8 +107,8 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 
 			wantItems := slices.Clone(history.Requirements)
 			if tc.head != binding.CandidateSHA {
-				wantItems[1].Complete = false
-				wantItems[1].Deficit = "requires a successful matching CI job on this candidate"
+				wantItems[0].Complete, wantItems[0].Deficit = false, "requires manual evidence recorded on the exact reviewed candidate"
+				wantItems[1].Complete, wantItems[1].Deficit = false, "requires a fresh CI snapshot showing a successful matching job on this candidate"
 			}
 			wantIndependent, wantAcceptance := store.MergeEvidenceMissing, store.MergeEvidenceMissing
 			if tc.decision == review.Approve {
