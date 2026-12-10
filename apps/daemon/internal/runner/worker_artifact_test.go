@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -172,13 +173,152 @@ func TestCandidateVerificationManagedArtifactDegradation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := engine.Store.AddVerification(ctx, task.ID, "w-unit:req-fail", fail); err != nil {
+	failRecord, _, err := engine.Store.AddVerification(ctx, task.ID, "w-unit:req-fail", fail)
+	if err != nil {
 		t.Fatal(err)
 	}
 	item = engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil).Items[0]
 	if item.Status != verification.Stale || !strings.Contains(item.Cause, "recorded execution failed") ||
 		item.ArtifactStatus != runlog.ArtifactStatusOK {
 		t.Fatalf("failed execution semantics: %+v", item)
+	}
+
+	// A lost artifact never demotes the newest bound failure: the failed
+	// result semantics stay, the concrete missing entry is reported, and
+	// the older passes are not resurrected as proof.
+	failEntry := filepath.Join(logRoot, "testorg__project", "issue-7", "artifacts", "w-unit", "6", "fail.log")
+	if err := os.Remove(failEntry); err != nil {
+		t.Fatal(err)
+	}
+	item = engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil).Items[0]
+	if item.Status != verification.Stale || !strings.Contains(item.Cause, "recorded execution failed") ||
+		item.Status == verification.ValidLocal || item.ArtifactStatus != runlog.ArtifactStatusMissing ||
+		!strings.Contains(item.ArtifactCause, failRef) || item.RecordID != failRecord.ID {
+		t.Fatalf("lost-artifact failure must keep superseding the older passes: %+v", item)
+	}
+}
+
+// TestCandidateVerificationSupersessionIndependentOfArtifactAvailability
+// pins the recency fix: which recorded run supersedes another for one
+// execution follows the matching command, scopes and candidate binding and
+// never the availability of the managed artifact. A lost artifact is
+// reported as missing evidence on the newest bound record; it can neither
+// demote a known newer failure nor resurrect an older proof.
+func TestCandidateVerificationSupersessionIndependentOfArtifactAvailability(t *testing.T) {
+	engine, task, _, _, dir := newReviewerFixture(t)
+	ctx := t.Context()
+	gitT(t, dir, "init", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(dir, "one"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, dir, "add", "--all")
+	gitT(t, dir, "commit", "-qm", "fixture")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	digest := strings.Repeat("a", 64)
+	otherDigest := strings.Repeat("b", 64)
+	candidate := verification.Candidate{Commit: head, IssueDigest: digest}
+	logRoot := filepath.Join(t.TempDir(), "logs")
+	engine.LogRoot = logRoot
+	scopes := []string{"one"}
+
+	// Three executions with the same candidate, command shape and scopes
+	// but distinct identifiers, so each exercises its own selection.
+	identifiers := []string{"unit-a", "unit-b", "unit-c"}
+	var requirements []review.Requirement
+	for _, name := range identifiers {
+		requirements = append(requirements, review.Requirement{Kind: review.Manual, Name: name, Command: "make " + name})
+	}
+	record := func(request, name string, result verification.Result, artifact, issueDigest string) int64 {
+		t.Helper()
+		ev := verification.Evidence{Source: verification.SourceWorker, Identifier: name, Command: "make " + name,
+			Result: result, Scopes: scopes, ArtifactIndex: artifact}
+		var err error
+		if ev.Binding, err = verification.Capture(ctx, dir, issueDigest, scopes); err != nil {
+			t.Fatal(err)
+		}
+		added, _, err := engine.Store.AddVerification(ctx, task.ID, request, ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added.ID
+	}
+	item := func(name string) candidateVerificationItem {
+		t.Helper()
+		items := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil).Items
+		for _, observed := range items {
+			if observed.Identifier == name {
+				return observed
+			}
+		}
+		t.Fatalf("execution %s missing from the report: %+v", name, items)
+		return candidateVerificationItem{}
+	}
+	entry := func(worker string, turn int64, name string) string {
+		return filepath.Join(logRoot, "testorg__project", "issue-7", "artifacts", worker, strconv.FormatInt(turn, 10), name)
+	}
+
+	// unit-a: same candidate, same command and same scopes; an old bound
+	// pass, then the newest bound failure whose artifact later vanishes.
+	record("w-unit:req-a-pass", identifiers[0], verification.ResultPass,
+		retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 10, "old-a.log", "old pass\n"), digest)
+	failRef := retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 11, "fail-a.log", "failure\n")
+	failID := record("w-unit:req-a-fail", identifiers[0], verification.ResultFail, failRef, digest)
+	if got := item(identifiers[0]); got.Status != verification.Stale ||
+		!strings.Contains(got.Cause, "recorded execution failed") ||
+		got.ArtifactStatus != runlog.ArtifactStatusOK || got.RecordID != failID {
+		t.Fatalf("intact newest failure: %+v", got)
+	}
+	if err := os.Remove(entry("w-unit", 11, "fail-a.log")); err != nil {
+		t.Fatal(err)
+	}
+	got := item(identifiers[0])
+	if got.Status != verification.Stale || !strings.Contains(got.Cause, "recorded execution failed") ||
+		got.Status == verification.ValidLocal || got.ArtifactStatus != runlog.ArtifactStatusMissing ||
+		!strings.Contains(got.ArtifactCause, failRef) || got.RecordID != failID {
+		t.Fatalf("lost-artifact failure must keep superseding the older pass: %+v", got)
+	}
+
+	// unit-b: a lost artifact on the newest bound pass is missing
+	// necessary evidence: it stays the selected run and degrades to
+	// MISSING instead of resurrecting the older intact pass. The intact
+	// pass is recorded first, so the deleted-artifact pass holds the
+	// newest ledger position.
+	record("w-unit:req-b-old", identifiers[1], verification.ResultPass,
+		retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 12, "old-b.log", "old pass\n"), digest)
+	newID := record("w-unit:req-b-new", identifiers[1], verification.ResultPass,
+		retainFixtureArtifact(t, ctx, logRoot, task, "w-unit", 13, "new-b.log", "new pass\n"), digest)
+	if err := os.Remove(entry("w-unit", 13, "new-b.log")); err != nil {
+		t.Fatal(err)
+	}
+	if got := item(identifiers[1]); got.Status != verification.Missing ||
+		got.ArtifactStatus != runlog.ArtifactStatusMissing || got.RecordID != newID ||
+		got.Status == verification.ValidLocal {
+		t.Fatalf("lost-artifact newest pass must keep superseding the older proof: %+v", got)
+	}
+
+	// unit-c: a newest run bound to a different Issue snapshot stays
+	// unbound for this candidate and never suppresses the older bound
+	// pass; the historical differently-bound rule is preserved.
+	boundID := record("w-unit:req-c-pass", identifiers[2], verification.ResultPass, "", digest)
+	staleID := record("w-unit:req-c-fail", identifiers[2], verification.ResultFail, "", otherDigest)
+	got = item(identifiers[2])
+	if got.Status != verification.ValidLocal || got.RecordID != boundID || got.RecordID == staleID {
+		t.Fatalf("differently-bound newest failure must not suppress the older bound pass: %+v", got)
+	}
+
+	// Every execution reports exactly once, and no execution resolves to
+	// an obsolete VALID_LOCAL proof in the lost-artifact scenarios.
+	items := engine.observeCandidateVerification(ctx, task.ID, dir, candidate, requirements, nil).Items
+	if len(items) != len(identifiers) {
+		t.Fatalf("report carries %d items, want one per execution: %+v", len(items), items)
+	}
+	for _, observed := range items {
+		if observed.Identifier == identifiers[0] && observed.Status == verification.ValidLocal {
+			t.Fatalf("older pass resurrected behind the newest bound failure: %+v", observed)
+		}
+		if observed.Identifier == identifiers[1] && observed.Status == verification.ValidLocal {
+			t.Fatalf("older pass resurrected behind the newest missing pass: %+v", observed)
+		}
 	}
 }
 
@@ -249,6 +389,9 @@ func TestWorkerVerificationWakeArtifactAndRunID(t *testing.T) {
 	for _, want := range []string{
 		`"run_id":77`, ref, `"artifact_status":"ok"`, `"artifact_status":"missing"`,
 		"managed artifact entry is missing", `"worker_id":"w-miss"`, `"worker_id":"w-legacy"`,
+		// The advisory tail keeps binding distinct from reusable status.
+		"applicability is matches_current_head and artifact_status is ok",
+		"stays unproven even when bound to the current HEAD",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("wake missing %q: %s", want, wake)

@@ -99,13 +99,45 @@ func TestWorkerHandoffGuidanceOnlyForResultEvents(t *testing.T) {
 		if !strings.HasPrefix(guidance, "\n\n") || strings.Contains(guidance, "\r") {
 			t.Fatalf("guidance shape: %q", guidance)
 		}
-		for _, want := range []string{"--run-id", "--raw --offset", "run_id", "log_path", "verification advisory", "cv-worker logs WORKER_ID"} {
+		for _, want := range []string{"--run-id", "--raw --offset", "run_id", "log_path", "verification advisory", "cv-worker logs WORKER_ID",
+			// Binding stays distinct from reusable status; a terminal wake
+			// keeps the ended turn's run readable while its managed evidence
+			// is intact.
+			"stays readable after the Worker closes", "matches_current_head", "artifact_status ok"} {
 			if !strings.Contains(guidance, want) {
 				t.Fatalf("guidance missing %q: %s", want, guidance)
 			}
 		}
-		if runes := len([]rune(guidance)); runes > 1024 {
+		if runes := len([]rune(guidance)); runes > 1400 {
 			t.Fatalf("guidance grew to %d runes", runes)
+		}
+	}
+}
+
+// TestWorkerHandoffGuidanceKeepsBindingDistinctFromReusableStatus pins the
+// reuse contract of the completion/failed/stalled guidance: the positive
+// reusable case names both machine statuses, missing or invalid managed
+// evidence is never reused from the original ended turn, cross-task and
+// worker-mismatch diagnostics preclude reuse, and the offered choices stay
+// feasible — a fresh Worker turn rerun on the current candidate, or keeping
+// the evidence missing when a rerun is blocked.
+func TestWorkerHandoffGuidanceKeepsBindingDistinctFromReusableStatus(t *testing.T) {
+	guidance := workerHandoffGuidance([]store.ActorMessage{{Kind: "worker_stalled"}})
+	for _, want := range []string{
+		// Positive reusable case: both machine statuses together.
+		"reusable proof only with both applicability matches_current_head and artifact_status ok",
+		// A current-head binding alone never proves; missing or invalid
+		// managed evidence stays unproven.
+		"missing or invalid entry stays unproven even when bound to the current HEAD",
+		// Cross-task and worker-mismatch diagnostics.
+		"belonging to another task", "bound to another worker", "never reusable for this task",
+		// Feasible choices instead of retrying the ended turn.
+		"fresh Worker turn on the current candidate", "keep the evidence missing when a rerun is blocked",
+		// Stale, unbound, failed or unproven executions rerun too.
+		"Rerun anything stale, unbound, failed or unproven",
+	} {
+		if !strings.Contains(guidance, want) {
+			t.Fatalf("guidance lost %q: %s", want, guidance)
 		}
 	}
 }

@@ -151,7 +151,9 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		return "\n\n" + phase + ": encode verification records failed"
 	}
 	return "\n\n" + phase + " (JSON data):\n" + string(data) +
-		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution.\n"
+		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution. " +
+		"An execution is reusable proof only when applicability is matches_current_head and artifact_status is ok; " +
+		"a missing or invalid artifact entry stays unproven even when bound to the current HEAD.\n"
 }
 
 // WorkerVerification contains only fields the Worker may report. The Task

@@ -79,12 +79,16 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		jobs = ci.SuccessfulJobs()
 	}
 
-	// Keep the newest applicable run for each execution. If none applies,
-	// retain the newest record to explain why the execution is stale.
+	// Keep the newest run bound to this candidate for each execution. If
+	// none is bound, retain the newest record to explain why the execution
+	// is stale. Supersession follows the matching execution and candidate
+	// binding alone and never artifact availability: a lost artifact is
+	// reported as missing evidence on the newest bound record and can
+	// never resurrect an older proof.
 	type executionKey struct{ identifier, command, scope string }
 	type selection struct {
-		index      int
-		applicable bool
+		index int
+		bound bool
 	}
 	selected := make(map[executionKey]selection)
 	var local []candidateVerificationItem
@@ -99,22 +103,24 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 		slices.Sort(scope)
 		key := executionKey{ev.Identifier, ev.Command, strings.Join(scope, "\x00")}
 		previous, seen := selected[key]
-		if previous.applicable {
+		if previous.bound {
 			continue
 		}
 		status := evaluateLocalBinding(ctx, dir, candidate, *ev)
-		applicable := status.Status == verification.ValidLocal
+		bound := status.Status == verification.ValidLocal
 		workerID, _, _ := strings.Cut(record.RequestID, ":")
 		item := candidateVerificationItem{
 			Identifier: ev.Identifier, Command: ev.Command, Source: ev.Source,
 			Scope: scope, RecordID: record.ID, TestedHEAD: ev.Binding.ObservedCommit,
 			Artifact: ev.ArtifactIndex, Status: status.Status, Cause: status.Cause,
 		}
-		// Resolve only the applicable managed entry: a binding that is
-		// already stale keeps its own cause, while otherwise-eligible proof
-		// with a missing, unreadable or identity-mismatched artifact entry
-		// degrades to MISSING with the concrete entry and binding.
-		if applicable {
+		if bound {
+			// Resolve only the bound managed entry: a missing, unreadable or
+			// identity-mismatched artifact entry degrades the reported proof
+			// to MISSING with the concrete entry and binding, but never
+			// demotes the record from superseding older runs. A recorded
+			// failure keeps the failed result semantics; the entry status
+			// stays alongside it.
 			var resolution managedArtifactResolution
 			if artifactTaskErr != nil {
 				resolution = managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
@@ -126,23 +132,28 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 				item.ArtifactStatus, item.ArtifactCause = resolution.Status, resolution.Cause
 				if resolution.Status != runlog.ArtifactStatusOK {
 					item.Status, item.Cause = verification.Missing, resolution.Cause
-					applicable = false
 				}
 			}
-		}
-		if seen && !applicable {
+			if ev.Result == verification.ResultFail {
+				item.Status, item.Cause = verification.Stale, "verification local: recorded execution failed"
+			}
+			// A candidate-bound record supersedes every older run of this
+			// execution regardless of its artifact availability.
+			if seen {
+				local[previous.index] = item
+			} else {
+				selected[key] = selection{len(local), true}
+				local = append(local, item)
+			}
 			continue
 		}
-		if applicable && ev.Result == verification.ResultFail {
-			item.Status, item.Cause = verification.Stale, "verification local: recorded execution failed"
-		}
+		// A record bound elsewhere only explains staleness until a bound
+		// record of the same execution appears.
 		if seen {
-			local[previous.index] = item
-			selected[key] = selection{previous.index, applicable}
-		} else {
-			selected[key] = selection{len(local), applicable}
-			local = append(local, item)
+			continue
 		}
+		selected[key] = selection{len(local), false}
+		local = append(local, item)
 	}
 	slices.SortFunc(local, func(a, b candidateVerificationItem) int { return cmp.Compare(b.RecordID, a.RecordID) })
 

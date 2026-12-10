@@ -145,7 +145,10 @@ func workerHandoffGuidance(messages []store.ActorMessage) string {
 const workerHandoffGuidanceText = "Worker result handoff: result summaries are bounded; read the full evidence of one run exactly with " +
 	"cv-worker logs WORKER_ID --run-id RUN_ID (add --raw --offset BYTES to page the original NDJSON in bounded chunks). " +
 	"Use the run_id and log_path from the result payload; a run stays readable after the Worker closes or newer runs finish. " +
-	"Retained artifacts surface as advisory references only: read them by exact reference with cv-worker artifact-get --ref REF --offset BYTES --length BYTES, " +
-	"and treat a missing, unreadable or size-mismatched entry as unproven. " +
-	"When a Worker verification advisory lists records for a finished Worker, reuse pass records bound to the current HEAD, " +
-	"and rerun anything stale, unbound or failed before integrating."
+	"If that exact read or the verification advisory reports an entry missing or invalid, stop retrying the ended turn: " +
+	"rerun the execution in a fresh Worker turn on the current candidate, or keep the evidence missing when a rerun is blocked. " +
+	"Retained artifacts surface as advisory references only: read them by exact reference with cv-worker artifact-get --ref REF --offset BYTES --length BYTES. " +
+	"A pass record is reusable proof only with both applicability matches_current_head and artifact_status ok in the advisory; " +
+	"a missing or invalid entry stays unproven even when bound to the current HEAD, and a reference reported as belonging to " +
+	"another task or bound to another worker is never reusable for this task. " +
+	"Rerun anything stale, unbound, failed or unproven in a fresh Worker turn on the current candidate before integrating."

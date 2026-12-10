@@ -109,7 +109,8 @@ type workerArtifactWakeData struct {
 const workerArtifactWakeGuidance = "Retained artifacts are advisory references, not verification results: an artifact never proves an execution by itself. " +
 	"Read evidence by exact reference with cv-worker artifact-get --ref REF --offset BYTES --length BYTES (bounded reads, at most 64 KiB per request). " +
 	"List entries beyond a truncated page with cv-worker artifacts WORKER_ID --run-id RUN_ID. " +
-	"A missing, unreadable or size-mismatched entry stays unproven; ask the Worker to re-retain it before finishing."
+	"A missing, unreadable or size-mismatched entry stays unproven: rerun the execution in a fresh Worker turn on the current candidate to re-retain it, " +
+	"or keep the evidence missing when a rerun is blocked."
 
 // workerArtifactWake lists, for each delivered exact run of this batch, the
 // bounded first page of its retained managed artifacts together with their
