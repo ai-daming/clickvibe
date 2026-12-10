@@ -68,8 +68,12 @@ const helpText = `Usage: cv-worker <command> [arguments]
 
     Lead-authorized bounded range read of one managed artifact entry
     (at most 64 KiB per request). Page through large evidence with
-    repeated --offset reads; a missing, unreadable or size-mismatched
-    entry is reported as missing evidence, never as proof.
+    repeated --offset reads; the exact artifact bytes, and nothing
+    else, are written to stdout with no added terminator, and the
+    paging continuation notice goes to stderr so stdout redirection
+    and concatenation stay byte-exact. A missing, unreadable or
+    size-mismatched entry is reported as missing evidence, never as
+    proof.
   artifacts WORKER_ID --run-id RUN_ID [--offset N]
 
     Lead-authorized bounded page (at most 16 entries) of the managed
@@ -78,7 +82,18 @@ const helpText = `Usage: cv-worker <command> [arguments]
     metadata only and never reads artifact content.
 `
 
+// CLI runs one worker command and writes its primary output to stdout.
+// It is the compatibility adapter over CLIStreams for existing callers;
+// diagnostics such as the artifact-get continuation notice go to the
+// process stderr.
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
+	return CLIStreams(ctx, args, stdout, os.Stderr)
+}
+
+// CLIStreams runs one worker command with explicit output streams. Data
+// channels write only their payload to stdout; auxiliary notices and
+// continuations go to stderr so stdout redirection stays byte-exact.
+func CLIStreams(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("worker: missing command; use cv-worker help")
 	}
@@ -148,11 +163,15 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		case resp.Error != "":
 			return artifactDiagnostic("read", resp.Error)
 		default:
+			// stdout carries exactly the requested artifact byte range,
+			// binary-safe and without any added terminator; the paging
+			// continuation is a diagnostic on stderr so redirection and
+			// concatenation of stdout reassemble the artifact exactly.
 			if _, err := stdout.Write(resp.ArtifactData); err != nil {
 				return err
 			}
 			if resp.LogNotice != "" {
-				_, err := fmt.Fprintln(stdout, resp.LogNotice)
+				_, err := fmt.Fprintln(stderr, resp.LogNotice)
 				return err
 			}
 			return nil

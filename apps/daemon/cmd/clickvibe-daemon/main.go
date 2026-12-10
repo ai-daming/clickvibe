@@ -69,7 +69,7 @@ func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return worker.CLI(ctx, args[1:], os.Stdout)
+		return worker.CLIStreams(ctx, args[1:], os.Stdout, os.Stderr)
 	}
 	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
 	flags.SetOutput(stderr)
