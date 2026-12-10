@@ -53,12 +53,6 @@ const leadRedactionPlaceholder = "[REDACTED]"
 // invalidates older proofs instead of silently reinterpreting them.
 const leadBaselineProofSalt = "clickvibe/lead-edit-baseline/v1\x00"
 
-// leadAnchorWindowBytes bounds how much literal context on each side of a
-// title credential occurrence anchors it to a source occurrence. The value
-// only has to exceed realistic localized edit spans while staying far below
-// the field size.
-const leadAnchorWindowBytes = 64
-
 // errLeadMetadataAmbiguous marks a journaled plan that can only be matched
 // against the remote text after a lossy credential redaction, or whose text
 // cannot be proven to preserve the authoritative source: relocated or
@@ -231,10 +225,9 @@ func leadContainingLine(text string, q int) string {
 }
 
 // leadCredentialURLPattern matches a complete credential-bearing URL up to
-// the first whitespace, so a placeholder or credential occurrence can be
-// anchored to its full URL instead of a clipped window (PR titles carry the
-// field's whole text in one line, where a line rule would be the field
-// itself).
+// the first whitespace, so a placeholder or retained credential occurrence
+// can be anchored to its full URL (PR titles carry the field's whole text
+// in one line, where a line rule would be the field itself).
 // The class keeps square brackets because a redacted placeholder carries
 // them, and stops at whitespace, quotes and common delimiters.
 var leadCredentialURLPattern = regexp.MustCompile(`(?:https?|socks5h?)://[^\s"'` + "`" + `<>(){}]+`)
@@ -255,9 +248,10 @@ func leadContainingURL(text string, q int) (string, bool) {
 // authoritative source with at least the same multiplicity — moving an
 // occurrence to another line, changing the host or path around a retained
 // userinfo, or swapping occurrences all change the line. On a PR title the
-// occurrence must sit in a complete URL that the source also carries and
-// its surrounding windows must anchor to that source occurrence (append or
-// prepend elsewhere tolerated). Beyond that, no known source credential
+// payload must carry the intact normalized source title exactly once — an
+// edit confined to a prefix or suffix around it — and every retained
+// credential span must map to its source offsets with its complete
+// containing URL retained. Beyond that, no known source credential
 // value may occur more often than in the source — in a recognized span or
 // as plain text.
 func leadPayloadCredentialsProvenanced(actualN, payloadN, field string) bool {
@@ -292,34 +286,35 @@ func leadPayloadCredentialsProvenanced(actualN, payloadN, field string) bool {
 	return true
 }
 
-// leadTitleOccurrencesProvenanced anchors every PR title credential
-// occurrence to a source occurrence of the same value: the containing URL
-// (when the value sits inside one) must exist verbatim in the source and
-// the adjacent windows must anchor to that occurrence, tolerating append or
-// prepend elsewhere but not a destination change.
+// leadTitleOccurrencesProvenanced anchors every retained PR title
+// credential span to the intact normalized source title: the payload must
+// carry the complete source title exactly once — any edit is confined to a
+// prefix or suffix around it — and its recognized spans must be exactly
+// the source spans at the title's payload offsets, so each occurrence maps
+// to its source position with its complete containing URL retained. A
+// moved, rewritten, duplicated or partially kept credential context
+// refuses the plan.
 func leadTitleOccurrencesProvenanced(actualN, payloadN string, payloadSpans []github.CredentialSpan) bool {
-	for _, span := range payloadSpans {
-		value := payloadN[span.Start:span.End]
-		if unit, ok := leadContainingURL(payloadN, span.Start); ok && !strings.Contains(actualN, unit) {
+	// The intact source title must appear in the payload exactly once;
+	// edits are only tolerated as a prefix or suffix around it.
+	if strings.Count(payloadN, actualN) != 1 {
+		return false
+	}
+	offset := strings.Index(payloadN, actualN)
+	sourceSpans := leadMergedCredentialSpans(actualN)
+	if len(payloadSpans) != len(sourceSpans) {
+		return false
+	}
+	for i, span := range payloadSpans {
+		source := sourceSpans[i]
+		if span.Start != source.Start+offset || span.End != source.End+offset {
 			return false
 		}
-		before := leadLiteralWindowBefore(payloadN, []int{span.Start}, 0)
-		after := leadLiteralWindowAfter(payloadN, []int{span.Start}, 0)
-		// The occurrence must anchor to some source occurrence of the same
-		// value: adjacent windows agree (append or prepend tolerated, a
-		// destination change is not).
-		anchored := false
-		for from := 0; !anchored; {
-			at := strings.Index(actualN[from:], value)
-			if at < 0 {
-				return false
-			}
-			pos := from + at
-			from = pos + len(value)
-			if suffixPrefixAgrees(before, leadLiteralWindowBefore(actualN, []int{pos}, 0)) &&
-				prefixSuffixAgrees(after, leadLiteralWindowAfter(actualN, []int{pos}, 0)) {
-				anchored = true
-			}
+		// The complete containing URL of every retained occurrence must be
+		// the source's own: a URL that extends past the intact title's edge
+		// (an appended port, path or host) is a destination change.
+		if unit, ok := leadContainingURL(payloadN, span.Start); ok && !strings.Contains(actualN, unit) {
+			return false
 		}
 	}
 	return true
@@ -569,25 +564,6 @@ func restoreLeadDesiredText(actualN, desiredN, field string) (string, error) {
 	return payload, nil
 }
 
-// suffixPrefixAgrees reports whether the shorter of window and run is a
-// suffix of the longer, so text prepended elsewhere in the run still
-// anchors while a rewritten window does not.
-func suffixPrefixAgrees(window, run string) bool {
-	if len(window) <= len(run) {
-		return strings.HasSuffix(run, window)
-	}
-	return strings.HasSuffix(window, run)
-}
-
-// prefixSuffixAgrees is the forward-direction counterpart of
-// suffixPrefixAgrees for the literal run following a placeholder.
-func prefixSuffixAgrees(window, run string) bool {
-	if len(window) <= len(run) {
-		return strings.HasPrefix(run, window)
-	}
-	return strings.HasPrefix(window, run)
-}
-
 // leadMarkerOccurrences returns the start offsets of every non-overlapping
 // occurrence of marker in text, in order.
 func leadMarkerOccurrences(text, marker string) []int {
@@ -601,39 +577,4 @@ func leadMarkerOccurrences(text, marker string) []int {
 		at = append(at, q)
 		from = q + len(marker)
 	}
-}
-
-// leadLiteralWindowBefore returns up to leadAnchorWindowBytes of desired
-// text immediately before markers[mi], clipped so it never crosses the
-// previous marker.
-func leadLiteralWindowBefore(text string, markers []int, mi int) string {
-	start := markers[mi]
-	if mi > 0 {
-		if prev := markers[mi-1] + len(leadRedactionPlaceholder); prev > start-leadAnchorWindowBytes {
-			start = prev
-		} else {
-			start = start - leadAnchorWindowBytes
-		}
-	} else {
-		start -= leadAnchorWindowBytes
-		if start < 0 {
-			start = 0
-		}
-	}
-	return text[start:markers[mi]]
-}
-
-// leadLiteralWindowAfter returns up to leadAnchorWindowBytes of desired text
-// immediately after markers[mi], clipped so it never crosses the next
-// marker.
-func leadLiteralWindowAfter(text string, markers []int, mi int) string {
-	from := markers[mi] + len(leadRedactionPlaceholder)
-	end := from + leadAnchorWindowBytes
-	if mi+1 < len(markers) && markers[mi+1] < end {
-		end = markers[mi+1]
-	}
-	if end > len(text) {
-		end = len(text)
-	}
-	return text[from:end]
 }

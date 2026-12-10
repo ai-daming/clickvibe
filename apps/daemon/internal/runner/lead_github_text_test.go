@@ -332,6 +332,70 @@ func TestExactPathTitleCredentialDestinationChangesAreRefused(t *testing.T) {
 	}
 }
 
+func TestExactPathTitleRewrittenContextBeyondTheWindowIsRefused(t *testing.T) {
+	// A PR title long enough that the credential occurrence's clipped anchor
+	// windows stay intact while the context beyond them is rewritten: a
+	// provenance heuristic that anchors only a localized window accepts a
+	// title-context rewrite it cannot see. Provenance must refuse it.
+	filler := strings.Repeat("context:", 10) // 80 bytes, wider than any clipped window
+	actualN := "Head " + filler + " http://user:secret@host/path " + filler + " tail"
+	rewritten := "Head " + filler + " http://user:secret@host/path " + filler + " REPLACED TAIL CONTEXT beyond the reach of any window anchor"
+	if leadPayloadCredentialsProvenanced(actualN, rewritten, store.LeadEditPRTitle) {
+		t.Fatal("a title credential whose surrounding context was rewritten beyond a clipped window was accepted")
+	}
+	// The same refusal on the shared delivery path: a proof-backed plan
+	// whose restored payload rewrites context inside the title (so the
+	// intact source title no longer appears) must never be written.
+	task := &store.Task{PRNumber: 5}
+	const repoName = "org/repo"
+	proof := leadBaselineProof(repoName, 5, store.LeadEditPRTitle, actualN)
+	redactedN := leadRedactedText(actualN)
+	row := store.LeadGitHubEditRow{LeadGitHubEdit: store.LeadGitHubEdit{
+		Field: store.LeadEditPRTitle, Expected: redactedN,
+		Desired: strings.Replace(redactedN, " tail", " REPLACED TAIL CONTEXT beyond the reach of any window anchor", 1), BaselineProof: proof,
+	}}
+	if _, err := resolveLeadDeliveryText(actualN, row, repoName, task); !errorsIsAmbiguous(err) {
+		t.Fatalf("rewritten title context on the delivery path: err=%v", err)
+	}
+}
+
+func TestExactPathTitleIntactSourceAnchorPrefixSuffixAndRemoval(t *testing.T) {
+	actualN := "Smoke check notes for http://user:secret@127.0.0.1:8080"
+	// Appending after the intact source title stays legal.
+	if !leadPayloadCredentialsProvenanced(actualN, actualN+" (local runs only)", store.LeadEditPRTitle) {
+		t.Fatal("an intact title append must stay legal")
+	}
+	// Prepending before the intact source title stays legal.
+	if !leadPayloadCredentialsProvenanced(actualN, "draft: "+actualN, store.LeadEditPRTitle) {
+		t.Fatal("an intact title prepend must stay legal")
+	}
+	// Duplicating the intact title is not a tolerated edit.
+	if leadPayloadCredentialsProvenanced(actualN, actualN+" "+actualN, store.LeadEditPRTitle) {
+		t.Fatal("a duplicated intact title must be refused")
+	}
+	// Rewriting the host around the retained credential changes the intact
+	// containing URL and refuses the plan.
+	if leadPayloadCredentialsProvenanced(actualN, "Smoke check notes for http://user:secret@10.0.0.9:8080", store.LeadEditPRTitle) {
+		t.Fatal("a rehosted title credential must be refused")
+	}
+	// Partially keeping the credentials of a two-credential title refuses
+	// the plan: the intact source title no longer appears.
+	twoCred := "a http://one:s1@h1 b http://two:s2@h2 c"
+	if leadPayloadCredentialsProvenanced(twoCred, "a http://one:s1@h1 c", store.LeadEditPRTitle) {
+		t.Fatal("a partially kept credential title must be refused")
+	}
+	// A URL that extends past the intact title's edge (an appended path)
+	// is a destination change around the retained credential.
+	if leadPayloadCredentialsProvenanced(actualN, actualN+"/extra", store.LeadEditPRTitle) {
+		t.Fatal("a title credential whose containing URL was extended must be refused")
+	}
+	// Dropping every credential occurrence keeps the credential-free path
+	// legal.
+	if !leadPayloadCredentialsProvenanced(actualN, "Smoke check notes for the local host", store.LeadEditPRTitle) {
+		t.Fatal("a credential-free title rewrite must stay legal")
+	}
+}
+
 func TestRestoreLeadDesiredTextRejectsSameLineEditsBeyondTheWindow(t *testing.T) {
 	actualN, redactedN := metadataResolveFixture()
 	// A rewrite on the marker's line beyond any clipped window still
