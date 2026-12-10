@@ -381,7 +381,9 @@ type snapshotStageError struct {
 func (e *snapshotStageError) Error() string { return "pi: " + e.stage + ": " + e.cause.Error() }
 func (e *snapshotStageError) Unwrap() error { return e.cause }
 
-const explicitBranchPrepareTimeout = 30 * time.Second
+// An explicitly selected branch also needs time for validation and snapshot
+// preparation around the fetch.
+const explicitBranchPrepareTimeout = gitFetchTimeout + 30*time.Second
 
 func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir string, explicit bool) (snap string, cleanup func(), err error) {
 	var checkedBranch string
@@ -592,10 +594,10 @@ func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) e
 	return errors.New(gitCommandCause(stderr, err))
 }
 
-const gitFetchTimeout = 30 * time.Second
+const gitFetchTimeout = 10 * time.Minute
 
 func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) error {
-	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
+	ctx, cancel := context.WithTimeout(ctx, gitFetchTimeout)
 	defer cancel()
 	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
 	// Failure classification matches Git's C-locale diagnostics.
