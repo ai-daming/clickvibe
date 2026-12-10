@@ -587,6 +587,19 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 		t.Fatalf("foreign turn reference accepted: %v", err)
 	}
 
+	// A truncated managed reference — its final filename omitted — is
+	// rejected input at the recording entry, before persisting or
+	// replaying; the exact printed reference stays the only acceptable
+	// citation.
+	truncated := strings.TrimSuffix(ref.String(), ref.Name)
+	_, err = h.c.RecordVerification(h.ctx, worker.WorkerID, "req-truncated", WorkerVerification{
+		Identifier: "unit", Command: "sh check.sh", Result: verification.ResultPass,
+		Scopes: []string{"check.sh", "src"}, ExpectedHead: tested, ArtifactIndex: truncated,
+	})
+	if err == nil || !strings.Contains(err.Error(), "malformed") || !strings.Contains(err.Error(), "cv-worker artifact-put") {
+		t.Fatalf("truncated managed reference accepted: %v", err)
+	}
+
 	// The worker worktree disappears (post-close) before the Lead wakes.
 	if err := os.RemoveAll(workerDir); err != nil {
 		t.Fatal(err)

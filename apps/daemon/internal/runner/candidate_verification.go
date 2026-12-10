@@ -126,7 +126,10 @@ func (e *Engine) observeCandidateVerification(ctx context.Context, taskID, dir s
 				resolution = managedArtifactResolution{Status: runlog.ArtifactStatusMissing,
 					Cause: summarizeArtifactCause("managed artifact log scope is unavailable: " + artifactTaskErr.Error())}
 			} else {
-				resolution = resolveManagedArtifact(ctx, e.LogRoot, artifactTask, ev.ArtifactIndex, workerID)
+				// A persisted current-prefix reference that does not parse is
+				// malformed evidence: it degrades exactly like a lost entry
+				// instead of acting as opaque proof.
+				resolution = resolveVerificationArtifact(ctx, e.LogRoot, artifactTask, ev.ArtifactIndex, workerID)
 			}
 			if resolution.Status != "" {
 				item.ArtifactStatus, item.ArtifactCause = resolution.Status, resolution.Cause

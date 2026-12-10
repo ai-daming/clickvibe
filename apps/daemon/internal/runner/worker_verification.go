@@ -99,7 +99,7 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 			Command: ev.Command, Scopes: ev.Scopes, Result: ev.Result,
 			Binding: ev.Binding, Artifact: ev.ArtifactIndex, RunID: runLabel(worker, ev.ArtifactIndex),
 		}
-		if resolution := resolveManagedArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
+		if resolution := resolveVerificationArtifact(ctx, c.config.LogRoot, c.task, ev.ArtifactIndex, worker); resolution.Status != "" {
 			observation.ArtifactStatus = resolution.Status
 			observation.ArtifactCause = resolution.Cause
 		}
@@ -154,7 +154,7 @@ func (c *TaskController) workerVerificationWake(messages []store.ActorMessage, d
 		"\nApplicability describes the current Lead HEAD and Issue snapshot. Recheck the binding after cherry-pick before reusing an execution. " +
 		"An execution is reusable proof when applicability is matches_current_head and the recorded result is a pass: " +
 		"a managed reference additionally needs artifact_status ok; a legacy or absent artifact_index keeps its recorded binding and pass result, " +
-		"while a missing or invalid managed entry stays unproven even when bound to the current HEAD.\n"
+		"while a missing, invalid or malformed managed entry stays unproven even when bound to the current HEAD.\n"
 }
 
 // WorkerVerification contains only fields the Worker may report. The Task
@@ -166,6 +166,37 @@ type WorkerVerification struct {
 	Scopes        []string            `json:"scopes"`
 	ArtifactIndex string              `json:"artifact_index,omitempty"`
 	ExpectedHead  string              `json:"expected_head"`
+}
+
+// malformedArtifactReference classifies an artifact_index value that
+// carries the current managed reference prefix but does not parse as a
+// well-formed managed reference — for example a truncated reference with
+// its final filename omitted. Legacy opaque values and empty values are
+// never malformed: they keep the historical opaque semantics.
+func malformedArtifactReference(reference string) bool {
+	if !strings.HasPrefix(reference, runlog.ArtifactRefPrefix) {
+		return false
+	}
+	_, ok := runlog.ParseArtifactRef(reference)
+	return !ok
+}
+
+// resolveVerificationArtifact resolves one verification record's managed
+// artifact entry for the Lead wake and candidate observation. A persisted
+// current-prefix reference that does not parse is malformed evidence, never
+// opaque: it resolves as invalid with a bounded single-line redacted cause
+// so it can never act as proof. Legacy opaque and empty values keep the
+// historical no-status semantics, and well-formed references resolve
+// exactly as resolveManagedArtifact does.
+func resolveVerificationArtifact(ctx context.Context, logRoot string, task store.Task, reference, workerID string) managedArtifactResolution {
+	if resolution := resolveManagedArtifact(ctx, logRoot, task, reference, workerID); resolution.Status != "" {
+		return resolution
+	}
+	if malformedArtifactReference(reference) {
+		return managedArtifactResolution{Status: runlog.ArtifactStatusInvalid,
+			Cause: summarizeArtifactCause("managed artifact reference is malformed and names no retained entry: " + reference)}
+	}
+	return managedArtifactResolution{}
 }
 
 func (c *TaskController) RecordVerification(ctx context.Context, actorID, requestID string, entry WorkerVerification) (int64, error) {
@@ -196,13 +227,17 @@ func (c *TaskController) recordWorkerVerification(call workerCall) (int64, error
 	if err := verification.ValidateSubmission(evidence, entry.ExpectedHead); err != nil {
 		return 0, err
 	}
-	// A managed artifact reference must name this task, this Worker and
-	// the exact recording turn; anything else is bound elsewhere and must
-	// not be reusable as this record's evidence entry.
+	// A managed artifact reference must be well formed and name this
+	// task, this Worker and the exact recording turn; a malformed
+	// current-prefix reference is rejected input and must not be
+	// persisted or replayed, and anything bound elsewhere must not be
+	// reusable as this record's evidence entry.
 	if ref, managed := runlog.ParseArtifactRef(entry.ArtifactIndex); managed {
 		if ref.TaskID != c.task.ID || ref.WorkerID != actor.ID || rt.turn == nil || ref.TurnID != rt.turn.ID {
 			return 0, errors.New("verification artifact reference does not match this task, Worker and recording turn")
 		}
+	} else if malformedArtifactReference(entry.ArtifactIndex) {
+		return 0, errors.New("verification artifact reference is malformed and names no retained entry: retain the artifact in this turn with cv-worker artifact-put --path PATH --name NAME and record the exact managed reference it prints")
 	}
 	for _, value := range append([]string{entry.Identifier, entry.Command, entry.ArtifactIndex}, entry.Scopes...) {
 		if github.RedactDiagnostic(value) != value {
