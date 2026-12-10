@@ -72,8 +72,12 @@ type reviewContinuation struct {
 	// before the digest existed, which keeps continuationVersion at 1.
 	IssueDigest  string                     `json:"issue_digest,omitempty"`
 	Requirements []review.RequirementStatus `json:"requirements,omitempty"`
-	Result       *reviewerTurnResult        `json:"result,omitempty"`
-	CIRoute      *detachedCIRoute           `json:"ci_route,omitempty"`
+	// StructuredOutput marks a Claude reviewer launched with the daemon's
+	// verdict output schema (additive). Absent on older sidecars, which
+	// keep the pre-schema bare-JSON parser mode.
+	StructuredOutput bool                `json:"structured_output,omitempty"`
+	Result           *reviewerTurnResult `json:"result,omitempty"`
+	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -321,15 +325,20 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 	// it closes the log without finalizing the run row.
 	defer func() { _ = writer.Close() }()
 	run := writer.Run
-	// The frozen binding must be on disk before the reviewer launches so any
-	// restart can resume the exact turn.
 	// The full reviewer role (including Sandbox) keeps the detached session
 	// identical to a direct one. Pi needs its own session directory.
+	cfg := SessionConfig{Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, Prompt: prompt,
+		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
+	cfg.claudeOutputSchema = reviewerOutputSchema(repo.Roles.Reviewer.Backend)
+	// The frozen binding must be on disk before the reviewer launches so any
+	// restart can resume the exact turn. The persisted structured flag is
+	// derived from the actual session schema configuration.
 	binding := reviewContinuation{
 		Version: continuationVersion, RunID: run.ID, TaskID: task.ID, Repo: task.Repo, PRNumber: task.PRNumber,
 		CandidateHEAD: head, FrozenBase: frozen, TaskWorkspace: ws.Dir, ScratchWorkspace: scratch.Dir,
 		Backend: record.Backend, Provider: repo.Roles.Reviewer.Provider, ConfiguredModel: record.Model, PRDigest: digest,
 		IssueDigest: issueDigest, Requirements: requirements,
+		StructuredOutput: cfg.claudeOutputSchema != "",
 	}
 	if err := saveReviewContinuation(run, binding); err != nil {
 		err = fmt.Errorf("persist detached reviewer continuation: %w", err)
@@ -337,10 +346,6 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 		_ = e.cleanupDetachedReview(ctx, ws, scratch)
 		return err
 	}
-	// The full reviewer role (including Sandbox) keeps the detached session
-	// identical to a direct one.
-	cfg := SessionConfig{Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, Prompt: prompt,
-		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
 	detachable := e.Detached.New(ShimIdentity{TaskID: task.ID, Role: roleReview, RunID: strconv.FormatInt(run.ID, 10)})
 	if cfg.Role.Backend == "codex" {
 		if raw, ok := detachable.(*stdioDriver); ok {
@@ -805,6 +810,11 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	}
 	cfg := SessionConfig{Role: resumeReviewerRole(repo, binding), WorkDir: scratch.Dir, SessionID: run.SessionID,
 		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
+	// The schema is restored only for bindings that persisted it; an absent
+	// flag means an older in-flight Claude reviewer in bare-JSON parser mode.
+	if binding.StructuredOutput && binding.Backend == config.BackendClaude {
+		cfg.claudeOutputSchema = reviewerOutputSchema(config.BackendClaude)
+	}
 	if ciRouted && cfg.SessionID == "" {
 		cfg.SessionID = binding.Result.SessionID
 	}
