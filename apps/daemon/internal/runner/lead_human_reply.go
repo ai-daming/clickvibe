@@ -11,8 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// routeLeadAnswer returns the task to the blocker it temporarily left for
-// dialogue. The original Attention, approval, and resume phase remain valid.
+// routeLeadAnswer settles the blocker the task temporarily left for dialogue.
 func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
@@ -51,6 +50,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
 			return tx.RetireLeadBlocker(task.ID)
+		}
+		if verdict.ContinueWork && attention.Status == "open" && attention.Kind == store.NeedsInput &&
+			(reply.ResumePhase == store.Running || reply.ResumePhase == "") && task.ResumeState == "" &&
+			!attention.HasReviewerCIHandoff() {
+			// The human reply already resumed running. Retire only its own
+			// question, without treating the dialogue as human approval.
+			return tx.ResolveAttention(attention, "", "")
 		}
 		if attention.Status != "open" {
 			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {
