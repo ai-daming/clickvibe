@@ -352,54 +352,99 @@ func TestCreateIntakeIssueUnsentOnPreSendConnectionFailure(t *testing.T) {
 	}
 }
 
+// intakeLostReceiptBound bounds every fixture-side wait: the TLS handshake,
+// the request read and the cleanup join, so nothing in the fixture can hang
+// the test or outlive it unbounded.
+const intakeLostReceiptBound = 5 * time.Second
+
 // intakeServedRequest records one HTTP request the lost-receipt fixture
-// served. complete is true only when the request validated as a POST whose
-// body was read to the end — the only shape counted as a complete POST.
+// served. complete is true only when the request validated as a POST to the
+// expected intake path whose declared body size arrived in full, without a
+// read error, decoding as the intake payload — the only shape counted as a
+// complete POST.
 type intakeServedRequest struct {
 	method, path string
 	complete     bool
 }
 
 // intakeLostReceiptServer accepts TLS connections until the test ends and
-// turns every fully-read POST away without a response, the exact shape of a
-// lost receipt after a completed send. The listener keeps serving and
-// observing during the caller's bounded no-replay assertion, and every
-// served request is signalled on the returned channel, so the test counts
-// actual transport POSTs rather than adapter dispatches.
-func intakeLostReceiptServer(t *testing.T, cert tls.Certificate) (addr string, served chan intakeServedRequest) {
+// turns every fully-validated POST away without a response, the exact shape
+// of a lost receipt after a completed send. The handshake and the request
+// read run under bounded deadlines, and cleanup closes the listener and
+// joins the serving goroutines under the same bound so nothing outlives the
+// test. The listener keeps serving and observing during the caller's bounded
+// no-replay assertion, and every served request is signalled on the returned
+// channel, so the test counts actual transport POSTs rather than adapter
+// dispatches and fails on any partial read.
+func intakeLostReceiptServer(t *testing.T, cert tls.Certificate, wantPath string) (addr string, served chan intakeServedRequest) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
 	served = make(chan intakeServedRequest, 8)
+	var handlers sync.WaitGroup
+	accepting := make(chan struct{})
 	go func() {
+		defer close(accepting)
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			func() {
+			handlers.Add(1)
+			go func() {
+				defer handlers.Done()
 				tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 				defer tlsConn.Close() // drops the connection without a response: lost receipt
-				if tlsConn.HandshakeContext(context.Background()) != nil {
+				handshake, cancel := context.WithTimeout(context.Background(), intakeLostReceiptBound)
+				defer cancel()
+				if tlsConn.HandshakeContext(handshake) != nil {
 					return
 				}
-				_ = tlsConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				_ = tlsConn.SetReadDeadline(time.Now().Add(intakeLostReceiptBound))
 				req, err := http.ReadRequest(bufio.NewReader(tlsConn))
 				if err != nil {
 					return
 				}
 				rec := intakeServedRequest{method: req.Method, path: req.URL.Path}
-				if req.Method == http.MethodPost {
-					_, _ = io.Copy(io.Discard, req.Body) // full body read completes the POST
-					rec.complete = true
+				if req.Method == http.MethodPost && req.URL.Path == wantPath {
+					// A POST only completes when its declared body size
+					// arrived in full without a read error and the payload
+					// decodes as the intake create; a partial read stays
+					// incomplete so the caller fails on it.
+					body, readErr := io.ReadAll(io.LimitReader(req.Body, intakeReceiptLimit+1))
+					var payload struct {
+						Title string `json:"title"`
+						Body  string `json:"body"`
+					}
+					if readErr == nil && req.ContentLength >= 0 && int64(len(body)) == req.ContentLength &&
+						json.Unmarshal(body, &payload) == nil && strings.TrimSpace(payload.Body) != "" {
+						rec.complete = true
+					}
 				}
 				served <- rec
 			}()
 		}
 	}()
+	t.Cleanup(func() {
+		listener.Close()
+		select {
+		case <-accepting:
+		case <-time.After(intakeLostReceiptBound):
+			t.Error("lost-receipt fixture accept loop did not finish")
+		}
+		finished := make(chan struct{})
+		go func() {
+			handlers.Wait()
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-time.After(intakeLostReceiptBound):
+			t.Error("lost-receipt fixture handlers did not finish")
+		}
+	})
 	return listener.Addr().String(), served
 }
 
@@ -408,7 +453,7 @@ func TestCreateIntakeIssueLostReceiptAfterFullSendStaysAmbiguous(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	intakeTokenGH(t, counter)
 
-	addr, served := intakeLostReceiptServer(t, cert)
+	addr, served := intakeLostReceiptServer(t, cert, "/repos/example/repo/issues")
 	client := intakeTestClient(t, cert, roots)
 	client.intakeAPIBaseOverride = "https://" + addr
 	repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo"}
@@ -427,20 +472,26 @@ func TestCreateIntakeIssueLostReceiptAfterFullSendStaysAmbiguous(t *testing.T) {
 		t.Fatalf("gh calls = %d, want one auth token lookup", calls)
 	}
 	// The failure can only classify after the server validated the method,
-	// read the whole body and dropped the connection, so the first complete
-	// POST is already on the channel when CreateIntakeIssue returns; the
-	// bound only guards against a broken fixture.
+	// path, declared body size, payload content and dropped the connection,
+	// so the first complete POST is already on the channel when
+	// CreateIntakeIssue returns; the bound only guards against a broken
+	// fixture. Any incomplete record — a partial body read, a size mismatch,
+	// an unexpected shape — fails the test.
 	select {
 	case got := <-served:
-		if !got.complete || got.method != http.MethodPost || got.path != "/repos/example/repo/issues" {
-			t.Fatalf("first served request was not a complete POST: %+v", got)
+		if !got.complete {
+			t.Fatalf("first served request was not a complete POST (method=%s path=%s): partial or malformed reads must fail", got.method, got.path)
+		}
+		if got.method != http.MethodPost || got.path != "/repos/example/repo/issues" {
+			t.Fatalf("first served request was not the intake create POST: %+v", got)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server never completed a POST read")
 	}
-	// The transport is single-shot: a replay would be a second complete POST
-	// observed at the listener while it keeps serving. Bounded negative
-	// assertion, deterministic and scoped to actual HTTP requests.
+	// The transport is single-shot: a replay would be a second request
+	// observed at the listener while it keeps serving — complete or not.
+	// Bounded negative assertion, deterministic and scoped to actual HTTP
+	// requests.
 	select {
 	case got := <-served:
 		t.Fatalf("client attempted an extra HTTP request after the lost receipt: %+v", got)
@@ -689,6 +740,13 @@ func TestCreateIntakeIssuePreservesErrorEnvelopeReasons(t *testing.T) {
 			wantReason: nil,
 		},
 		{
+			name:       "message-less envelope stays status-only",
+			status:     "422",
+			body:       `{"errors":[{"field":"title","code":"missing_field"}],"documentation_url":"https://docs.github.com/rest"}`,
+			wantReason: nil,
+			avoid:      []string{"missing_field", "docs.github.com"},
+		},
+		{
 			name:       "html failure page stays status-only",
 			status:     "502",
 			body:       "<html><body>502 Bad Gateway GATEWAY-SECRET-NOISE</body></html>",
@@ -800,10 +858,12 @@ func TestCreateIntakeIssueErrorEnvelopeNeverSurfacesRequestToken(t *testing.T) {
 }
 
 // TestIntakeReceiptReasonExtraction pins the extraction vocabulary itself:
-// recognized shapes render useful facts, everything else renders nothing,
-// and the result is always request-token-screened, credential-redacted,
-// single-line and bounded — with redaction applied before the clip, so no
-// budget cut can split a credential open.
+// a body is an error envelope only with a recognized top-level message,
+// unknown object keys are ignored by design (ordinary metadata such as
+// documentation_url is dropped), invalid or nested values of recognized
+// fields render nothing, and the result is always request-token-screened,
+// credential-redacted, single-line and bounded — with redaction applied
+// before the clip, so no budget cut can split a credential open.
 func TestIntakeReceiptReasonExtraction(t *testing.T) {
 	client := New(nil)
 	const opaque = "OPAQUE-REQUEST-TOKEN-9f8e7d6c5b4a"
@@ -823,6 +883,11 @@ func TestIntakeReceiptReasonExtraction(t *testing.T) {
 			avoid: "custom",
 		},
 		{
+			name: "null entry message falls back to the triple",
+			body: `{"message":"Validation Failed","errors":[{"message":null,"resource":"Issue","field":"title","code":"missing_field"}]}`,
+			want: "Validation Failed; Issue title missing_field",
+		},
+		{
 			name:  "facts past the limit are dropped",
 			body:  `{"message":"Validation Failed","errors":["one","two","three","four"]}`,
 			want:  "Validation Failed; one; two",
@@ -840,6 +905,47 @@ func TestIntakeReceiptReasonExtraction(t *testing.T) {
 			body:  `{"message":"Validation Failed\nfield title: token: supersecretvalue123\nrequired"}`,
 			want:  "Validation Failed field title: token: [REDACTED] required",
 			avoid: "supersecretvalue123",
+		},
+		{
+			name:  "unknown top-level metadata is ignored, message kept",
+			body:  `{"message":"Validation Failed","documentation_url":"https://docs.github.com/rest","extra":{"deep":[1,2]}}`,
+			want:  "Validation Failed",
+			avoid: "docs.github.com",
+		},
+		{
+			name:  "missing message is not an error envelope",
+			body:  `{"errors":["one"]}`,
+			want:  "",
+			avoid: "one",
+		},
+		{
+			name:  "null message is not an error envelope",
+			body:  `{"message":null,"errors":["one"]}`,
+			want:  "",
+			avoid: "one",
+		},
+		{
+			name:  "empty message is not an error envelope",
+			body:  `{"message":"  ","errors":["one"]}`,
+			want:  "",
+			avoid: "one",
+		},
+		{
+			name: "null errors field contributes no entries",
+			body: `{"message":"Validation Failed","errors":null}`,
+			want: "Validation Failed",
+		},
+		{
+			name:  "non-array errors field contributes no entries",
+			body:  `{"message":"Validation Failed","errors":"noise"}`,
+			want:  "Validation Failed",
+			avoid: "noise",
+		},
+		{
+			name:  "entry with invalid recognized field value is skipped",
+			body:  `{"message":"Validation Failed","errors":[{"resource":123,"field":"title"},{"resource":"Issue","field":"title","code":"missing_field"}]}`,
+			want:  "Validation Failed; Issue title missing_field",
+			avoid: "123",
 		},
 		{
 			name:         "long reason clips after redaction",

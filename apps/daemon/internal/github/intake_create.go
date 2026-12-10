@@ -95,15 +95,19 @@ const (
 	// envelope, so the whole cause still survives the Daemon's persisted
 	// failure line and the Bridge's notice clipping.
 	intakeReasonLimit = 160
-	// intakeReasonEntryLimit bounds how many envelope error entries render
-	// into the reason.
-	intakeReasonEntryLimit = 3
+	// intakeReasonFactLimit bounds how many facts render into the reason.
+	// The top-level message counts as one fact, so with a message present at
+	// most two envelope error entries render.
+	intakeReasonFactLimit = 3
 )
 
-// intakeErrorEnvelope is the recognized GitHub REST error envelope shape:
-// only these keys are ever read. Unrecognized keys are ignored entirely and
-// never echoed, retained or formatted; a body that does not decode as this
-// object yields no reason at all.
+// intakeErrorEnvelope is the recognized GitHub REST error envelope shape.
+// encoding/json ignores unknown object keys, so ordinary metadata such as
+// documentation_url is dropped by design: only the allowlisted fields are
+// read, and only their recognized string values can ever render. A body
+// counts as an error envelope only when the top-level message is a present,
+// non-empty string; a null, non-string or empty message means the body is
+// not recognized and no reason is extracted at all.
 type intakeErrorEnvelope struct {
 	Message string          `json:"message"`
 	Errors  json.RawMessage `json:"errors"`
@@ -111,8 +115,10 @@ type intakeErrorEnvelope struct {
 
 // intakeValidationError is one recognized errors entry: either a plain
 // string or an object whose message/resource/field/code keys hold plain
-// strings. Pointer fields distinguish an absent key from an empty one, so
-// nested or non-string payload can never render.
+// strings. A field that is absent or JSON null contributes nothing; a field
+// with any other invalid value (number, bool, object, array) fails the entry
+// decode, so arbitrary nested values are skipped whole — never rendered
+// partially.
 type intakeValidationError struct {
 	Message  *string `json:"message"`
 	Resource *string `json:"resource"`
@@ -121,20 +127,22 @@ type intakeValidationError struct {
 }
 
 // intakeEnvelopeReason renders the useful validation or permission facts of
-// a recognized GitHub error envelope: the envelope message plus at most
-// intakeReasonEntryLimit recognized error entries, joined with "; ". An
-// errors entry renders as its plain string, its message, or the classic
-// validation triple as "resource field code"; every other shape is skipped.
-// No entry ever renders nested or non-string values.
-func intakeEnvelopeReason(env intakeErrorEnvelope) string {
-	var parts []string
-	if strings.TrimSpace(env.Message) != "" {
-		parts = append(parts, env.Message)
+// a recognized GitHub error envelope: the required top-level message plus
+// recognized error entries, joined with "; ", up to intakeReasonFactLimit
+// facts total. An errors entry renders as its plain string, its message, or
+// the classic validation triple as "resource field code"; entries with
+// invalid or nested values render nothing. ok is false when the body lacks
+// a recognized top-level message, i.e. it is not treated as an error
+// envelope.
+func intakeEnvelopeReason(env intakeErrorEnvelope) (reason string, ok bool) {
+	if strings.TrimSpace(env.Message) == "" {
+		return "", false
 	}
+	parts := []string{env.Message}
 	var entries []json.RawMessage
-	_ = json.Unmarshal(env.Errors, &entries) // a non-array errors field is ignored entirely
+	_ = json.Unmarshal(env.Errors, &entries) // a null or non-array errors field contributes no entries
 	for _, raw := range entries {
-		if len(parts) >= intakeReasonEntryLimit {
+		if len(parts) >= intakeReasonFactLimit {
 			break
 		}
 		var entry string
@@ -145,13 +153,15 @@ func intakeEnvelopeReason(env intakeErrorEnvelope) string {
 			parts = append(parts, entry)
 		}
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, "; "), true
 }
 
 // parseIntakeValidationError renders one errors entry when it is an object
 // carrying only recognized validation keys with string values: the message
-// when present, else the resource/field/code triple. Anything else renders
-// as empty, never as a partial echo of unknown data.
+// when present, else the resource/field/code triple. Absent or null fields
+// contribute nothing; any other invalid value rejects the whole entry, so
+// arbitrary nested payload renders as empty, never as a partial echo of
+// unknown data.
 func parseIntakeValidationError(raw json.RawMessage) string {
 	var v intakeValidationError
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -187,8 +197,8 @@ func (c *Client) intakeReceiptReason(receipt []byte, token string) string {
 	if err := json.Unmarshal(receipt, &env); err != nil {
 		return ""
 	}
-	reason := intakeEnvelopeReason(env)
-	if reason == "" {
+	reason, recognized := intakeEnvelopeReason(env)
+	if !recognized {
 		return ""
 	}
 	if token != "" {
