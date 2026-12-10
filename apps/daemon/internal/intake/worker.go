@@ -25,6 +25,12 @@ type WorkerOptions struct {
 	Scan          func(string)
 	AttachmentDir string
 	DrainMode     func(context.Context) (string, error)
+	// AgentBackend / AgentProvider / AgentModel describe the configured
+	// identity of the backend for attempt telemetry. They are display-only:
+	// admission and auth never depend on them.
+	AgentBackend  string
+	AgentProvider string
+	AgentModel    string
 }
 
 func admitting(ctx context.Context, o WorkerOptions) bool {

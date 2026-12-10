@@ -76,6 +76,10 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	if configured.Backend == "" || configured.Backend == actor.Backend {
 		role.Sandbox = configured.Sandbox
 		role.DelegatePi = configured.DelegatePi
+		// The provider rides with the same backend-match rule: a resumed
+		// session against a changed route is rejected by bindSessionRoute,
+		// never silently rerouted.
+		role.Provider = configured.Provider
 	}
 	return role
 }
@@ -190,7 +194,13 @@ func (c *TaskController) attachAdopted() error {
 			errs = errors.Join(errs, fmt.Errorf("adopted shim %q targets a closed actor", id))
 			continue
 		}
-		driver, err := c.config.Detached.Attach(c.ctx, c.sessionConfig(rt), meta, turnAnchor(rt.turn))
+		cfg := c.sessionConfig(rt)
+		// A live adopted shim keeps its established route: the child process
+		// already carries the launch environment.
+		if pinned, err := loadSessionRoute(rt.actor.SessionDir); err == nil && pinned != nil && pinned.Provider != "" {
+			cfg.Role.Provider = pinned.Provider
+		}
+		driver, err := c.config.Detached.Attach(c.ctx, cfg, meta, turnAnchor(rt.turn))
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("adopt shim %q: %w", id, err))
 			continue
@@ -488,6 +498,10 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 	var initialize bool
 	cfg := c.sessionConfig(rt)
 	if rt.driver == nil {
+		if err := c.bindSessionRoute(rt, &cfg); err != nil {
+			rt.blocked = true
+			return c.finishFromEvent(rt, SessionEvent{Err: err})
+		}
 		driver, err := c.newDriver(rt)
 		if err != nil {
 			rt.blocked = true
@@ -551,6 +565,48 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 	}
 	c.startOperation(rt, actorLaunch, ids, nil, work)
 	rt.operation.worker = worker
+	return nil
+}
+
+// bindSessionRoute pins or verifies the model route of a session before a
+// driver launches. Fresh sessions record the current route. A resuming
+// session must match its pinned route: a legacy session cannot be pointed
+// at a newly selected custom route, and a pinned route cannot resume after
+// its profile changed or disappeared. The session either resumes exactly
+// or fails diagnostically; there is no covert fallback.
+func (c *TaskController) bindSessionRoute(rt *controllerActor, cfg *SessionConfig) error {
+	var conn *config.ModelConnection
+	if name := strings.TrimSpace(cfg.Role.Provider); name != "" {
+		resolved, ok := c.config.Repo.ModelConnections[name]
+		if !ok {
+			return fmt.Errorf("%s provider %q does not match any configured model connection", cfg.Role.Backend, name)
+		}
+		conn = &resolved
+	}
+	if !cfg.Resume {
+		return saveSessionRoute(rt.actor.SessionDir, cfg.Role, conn)
+	}
+	// A blank session directory can only be a legacy no-provider session:
+	// there is no pinned route to read and nothing to drift against.
+	if cfg.Role.Provider == "" && rt.actor.SessionDir == "" {
+		return nil
+	}
+	pinned, err := loadSessionRoute(rt.actor.SessionDir)
+	if err != nil {
+		return fmt.Errorf("read %s session route: %w", rt.actor.Role, err)
+	}
+	if pinned == nil {
+		if cfg.Role.Provider != "" {
+			return fmt.Errorf("%s session %s predates the selected model route %q; start a fresh session",
+				rt.actor.Role, rt.actor.SessionID, cfg.Role.Provider)
+		}
+		// Legacy generic session without a pinned route keeps resuming.
+		return nil
+	}
+	if fingerprintRoute(cfg.Role, conn) != pinned.Fingerprint {
+		return fmt.Errorf("%s session %s was started on a different model route; start a fresh session",
+			rt.actor.Role, rt.actor.SessionID)
+	}
 	return nil
 }
 

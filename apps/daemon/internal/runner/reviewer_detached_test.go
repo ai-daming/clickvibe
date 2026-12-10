@@ -260,6 +260,9 @@ func TestDetachedReviewerHotDetachPreservesScratchAndRun(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42", sessionID: "sess-1"}
 	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	if _, err := piArgs(session.cfg); err != nil {
+		t.Fatalf("create Pi Reviewer session from the production launch configuration: %v", err)
+	}
 	if session.detaches != 1 || session.closes != 0 {
 		t.Fatalf("detaches=%d closes=%d, want detach only", session.detaches, session.closes)
 	}

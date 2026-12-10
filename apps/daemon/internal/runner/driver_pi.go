@@ -48,8 +48,12 @@ func piArgs(cfg SessionConfig) ([]string, error) {
 		args = append(args, "--tools", "read,grep,find,ls")
 	}
 	if model := sessionModel(cfg); model != "" {
-		// Stored selections may be legacy explicit values. Preserve their spelling
-		// and any existing qualification independently of the current repo default.
+		if cfg.Role.Provider != "" {
+			// The model resolves inside the isolated agent configuration,
+			// namespaced by profile so it cannot collide with a built-in
+			// provider catalog entry.
+			model = profileKey(cfg.Role.Provider) + "/" + model
+		}
 		args = append(args, "--model", model)
 	}
 	if cfg.SessionID != "" {

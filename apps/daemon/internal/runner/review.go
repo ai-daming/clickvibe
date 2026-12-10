@@ -1149,6 +1149,7 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 	}
 	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, ReadOnly: false, Prompt: prompt,
+		SessionDir: reviewerSessionDir(e.LogRoot, task.ID),
 	}, func(result Result, run *store.Run) error {
 		parsed, err := review.Parse(result.Text)
 		if err != nil {

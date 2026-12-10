@@ -1,5 +1,19 @@
 import { getJson, writeJson } from '@/lib/http'
 
+export interface Run {
+  phase: string
+  status: string
+  started_at?: number
+  finished_at?: number
+  backend?: string
+  provider?: string
+  model?: string
+  actual_model?: string
+  tokens_in?: number | null
+  tokens_out?: number | null
+  cause?: string
+}
+
 export interface Session {
   id: string
   repo: string
@@ -15,6 +29,7 @@ export interface Session {
   issue_key?: string
   issue_url?: string
   error?: string
+  runs?: Run[]
 }
 
 export interface Input {

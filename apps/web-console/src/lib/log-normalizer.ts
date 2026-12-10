@@ -235,6 +235,16 @@ function daemonKind(value: string | undefined): LogKind {
 
 function describe(outer: string | undefined, detail: unknown, backend?: string): Activity {
   const frame = record(detail)
+  if (outer === 'agent_selection' || outer === 'model_observation') {
+    const selection = [
+      ['Tool', text(frame.backend)],
+      ['Connection', text(frame.provider)],
+      ['Configured model', text(frame.configured_model)],
+      ['Reported model', text(frame.reported_model)],
+    ].flatMap(([name, value]) => (value ? [`${name} ${value}`] : []))
+    const label = outer === 'model_observation' ? 'Agent model' : 'Agent selection'
+    return activity('turn', label, selection.join(' · ') || undefined)
+  }
   const event = text(frame.method) ?? text(frame.type) ?? ''
   const kind = daemonKind(outer)
   const native =
