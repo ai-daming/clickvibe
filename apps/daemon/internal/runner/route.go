@@ -86,8 +86,20 @@ func saveSessionRoute(sessionDir string, role config.Role, conn *config.ModelCon
 	return nil
 }
 
+// removeSessionRoute clears a named connection pin when a fresh session uses
+// the native tool configuration. It leaves directory ownership to the driver.
+func removeSessionRoute(sessionDir string) error {
+	if sessionDir == "" {
+		return nil
+	}
+	if err := os.Remove(routeFilePath(sessionDir)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear session route: %w", err)
+	}
+	return nil
+}
+
 // loadSessionRoute reads a pinned route. A missing file yields nil: the
-// session predates route pinning.
+// session either uses the native tool configuration or predates route pinning.
 func loadSessionRoute(sessionDir string) (*sessionRoute, error) {
 	raw, err := os.ReadFile(routeFilePath(sessionDir))
 	if os.IsNotExist(err) {

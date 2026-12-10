@@ -569,8 +569,8 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 }
 
 // bindSessionRoute pins or verifies the model route of a session before a
-// driver launches. Fresh sessions record the current route. A resuming
-// session must match its pinned route: a legacy session cannot be pointed
+// driver launches. Fresh sessions with a named connection pin that route.
+// A resuming session must match its pinned route: a legacy session cannot be pointed
 // at a newly selected custom route, and a pinned route cannot resume after
 // its profile changed or disappeared. The session either resumes exactly
 // or fails diagnostically; there is no covert fallback.
@@ -584,6 +584,9 @@ func (c *TaskController) bindSessionRoute(rt *controllerActor, cfg *SessionConfi
 		conn = &resolved
 	}
 	if !cfg.Resume {
+		if conn == nil {
+			return removeSessionRoute(rt.actor.SessionDir)
+		}
 		return saveSessionRoute(rt.actor.SessionDir, cfg.Role, conn)
 	}
 	// A blank session directory can only be a legacy no-provider session:

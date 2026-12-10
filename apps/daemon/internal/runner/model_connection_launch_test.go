@@ -169,6 +169,31 @@ func TestSessionRouteLegacyWithoutProviderResumes(t *testing.T) {
 	}
 }
 
+func TestSessionRouteNativeLaunchLeavesDirectoryToDriver(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "session")
+	rt := &controllerActor{actor: store.Actor{SessionDir: dir}}
+	connections := claudeConnectionCLI().ModelConnections
+	c := &TaskController{config: ControllerConfig{Repo: config.Repo{ModelConnections: connections}}}
+	cfg := SessionConfig{Role: config.Role{Backend: config.BackendClaude, Model: "default"}}
+	if err := c.bindSessionRoute(rt, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("native launch touched the driver session directory: %v", err)
+	}
+	named := config.Role{Backend: config.BackendClaude, Provider: "zhipu", Model: "glm-5.3-flash"}
+	connection := connections["zhipu"]
+	if err := saveSessionRoute(dir, named, &connection); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.bindSessionRoute(rt, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if pinned, err := loadSessionRoute(dir); err != nil || pinned != nil {
+		t.Fatalf("native launch retained route from a previous named connection: %v, %v", pinned, err)
+	}
+}
+
 func TestSessionRouteBlankDirLegacySkip(t *testing.T) {
 	c := &TaskController{}
 	cfg := SessionConfig{Resume: true, Role: config.Role{Backend: config.BackendCodex, Model: "default"}}

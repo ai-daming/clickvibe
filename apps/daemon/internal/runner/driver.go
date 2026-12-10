@@ -303,14 +303,14 @@ func (d *stdioDriver) emitAgentSelection(provider string) {
 	}})
 }
 
-// observeReportedModel records a sanitized correction when the backend
-// reports a model that differs from the configured alias. The configured
+// observeReportedModel records a sanitized correction when a named
+// connection reports a model that differs from the configured alias. The configured
 // alias is preserved; the observation is bounded to the two names and
 // never carries endpoint or credential material. Callers hold d.mu.
 func (d *stdioDriver) observeReportedModel(model string) {
 	reported := strings.TrimSpace(model)
 	configured := strings.TrimSpace(d.config.Role.Model)
-	if reported == "" || reported == configured || d.modelObserved {
+	if d.config.Role.Provider == "" || reported == "" || reported == configured || d.modelObserved {
 		return
 	}
 	d.modelObserved = true
