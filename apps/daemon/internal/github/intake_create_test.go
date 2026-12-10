@@ -2,6 +2,7 @@ package github
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -80,8 +82,9 @@ func intakeLoopbackTLS(t *testing.T) (tls.Certificate, *x509.CertPool) {
 }
 
 // intakeTLSServer runs an HTTP server over the fixture TLS certificate on
-// 127.0.0.1 and returns its base URL.
-func intakeTLSServer(t *testing.T, cert tls.Certificate, handler http.HandlerFunc) *url.URL {
+// 127.0.0.1 and returns its base URL. alpn is offered verbatim to the client
+// so tests can pin what the transport may negotiate.
+func intakeTLSServerWithAlpn(t *testing.T, cert tls.Certificate, alpn []string, handler http.HandlerFunc) *url.URL {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -89,7 +92,7 @@ func intakeTLSServer(t *testing.T, cert tls.Certificate, handler http.HandlerFun
 	}
 	server := &http.Server{
 		Handler:           handler,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, NextProtos: alpn},
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	done := make(chan struct{})
@@ -102,6 +105,10 @@ func intakeTLSServer(t *testing.T, cert tls.Certificate, handler http.HandlerFun
 		<-done
 	})
 	return &url.URL{Scheme: "https", Host: listener.Addr().String()}
+}
+
+func intakeTLSServer(t *testing.T, cert tls.Certificate, handler http.HandlerFunc) *url.URL {
+	return intakeTLSServerWithAlpn(t, cert, []string{"http/1.1"}, handler)
 }
 
 // intakeTokenGH installs a fake gh that serves exactly one auth token lookup
@@ -197,6 +204,113 @@ func TestCreateIntakeIssueSinglePostOverLoopbackTLS(t *testing.T) {
 	}
 	if calls := callCount(t, counter); calls != 1 {
 		t.Fatalf("gh calls = %d, want exactly one auth token lookup", calls)
+	}
+}
+
+func TestCreateIntakeIssueStaysOnHTTP1WhenServerOffersH2(t *testing.T) {
+	cert, roots := intakeLoopbackTLS(t)
+	counter := filepath.Join(t.TempDir(), "calls")
+	intakeTokenGH(t, counter)
+
+	// The server advertises h2 first: the single-shot create must still come
+	// in on HTTP/1.1, because Go's HTTP/2 stack replays replayable POSTs on
+	// REFUSED_STREAM / qualifying GOAWAY even on a fresh connection.
+	var requests atomic.Int32
+	server := intakeTLSServerWithAlpn(t, cert, []string{"h2", "http/1.1"}, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.ProtoMajor != 1 {
+			t.Errorf("create arrived over %s", r.Proto)
+		}
+		if r.TLS == nil || r.TLS.NegotiatedProtocol == "h2" {
+			t.Errorf("h2 ALPN was negotiated: %q", r.TLS.NegotiatedProtocol)
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"number":23,"html_url":"https://github.com/Example/Repo/issues/23","title":"GitHub Title","labels":[]}`)
+	})
+	client := intakeTestClient(t, cert, roots)
+	client.intakeAPIBaseOverride = server.String()
+	repo := config.Repo{Repo: "example/repo", GHConfigDir: "/cfg/repo"}
+	if _, err := client.CreateIntakeIssue(t.Context(), repo, "Title", "Body"); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || callCount(t, counter) != 1 {
+		t.Fatalf("requests=%d ghCalls=%d, want exactly one of each", requests.Load(), callCount(t, counter))
+	}
+}
+
+// TestIntakeHTTP2BaselineReproduction runs the pre-fix configuration (h2
+// allowed, GetBody populated) against the same h2-offering server to prove
+// the regression test above discriminates: the old transport really did
+// negotiate h2, so pinning the protocols is load-bearing.
+func TestIntakeHTTP2BaselineReproduction(t *testing.T) {
+	cert, roots := intakeLoopbackTLS(t)
+	var negotiatedMu sync.Mutex
+	negotiated := ""
+	server := intakeTLSServerWithAlpn(t, cert, []string{"h2", "http/1.1"}, func(w http.ResponseWriter, r *http.Request) {
+		negotiatedMu.Lock()
+		negotiated = r.TLS.NegotiatedProtocol
+		negotiatedMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	})
+	legacy := &http.Transport{
+		ForceAttemptHTTP2: true, // the removed baseline configuration
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+	}
+	client := &http.Client{Transport: legacy, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		server.String()+"/repos/example/repo/issues", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	negotiatedMu.Lock()
+	alpn := negotiated
+	negotiatedMu.Unlock()
+	if resp.ProtoMajor != 2 || alpn != "h2" {
+		t.Fatalf("baseline did not negotiate h2: protoMajor=%d alpn=%q", resp.ProtoMajor, alpn)
+	}
+}
+
+func TestIntakeHTTPClientPinsHTTP1WithoutReplaySupport(t *testing.T) {
+	client := New(nil)
+	c, err := client.intakeHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T", c.Transport)
+	}
+	if transport.Protocols == nil || !transport.Protocols.HTTP1() ||
+		transport.Protocols.HTTP2() || transport.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("protocols = %v, want a non-nil HTTP/1.1-only pin", transport.Protocols)
+	}
+	if !transport.DisableKeepAlives {
+		t.Fatal("keep-alives must stay disabled")
+	}
+	repo := config.Repo{Repo: "example/repo"}
+	req, err := intakeCreateRequest(t.Context(), "https://api.github.com", repo, "tok", []byte(`{"a":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.GetBody != nil {
+		t.Fatal("request still carries GetBody replay support")
+	}
+	if req.Method != http.MethodPost || req.URL.Path != "/repos/example/repo/issues" {
+		t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+	}
+	if got := req.Header.Get("Authorization"); got != "Bearer tok" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	if got := req.Header.Get("X-GitHub-Api-Version"); got != "2022-11-28" {
+		t.Fatalf("X-GitHub-Api-Version = %q", got)
 	}
 }
 
@@ -596,26 +710,56 @@ func TestTransientIntakeConnectionFailureClassification(t *testing.T) {
 
 func TestIntakeProxyBypassRules(t *testing.T) {
 	for _, tc := range []struct {
-		host    string
-		noProxy []string
-		want    bool
+		name, host, port string
+		noProxy          []string
+		want             bool
 	}{
-		{"127.0.0.1", nil, true},
-		{"::1", nil, true},
-		{"localhost", nil, true},
-		{"github.com", []string{"github.com"}, true},
-		{"api.github.com", []string{"github.com"}, true},
-		{"notgithub.com", []string{"github.com"}, false},
-		{"192.168.1.1", []string{"192.168.1.1"}, true},
-		{"10.0.0.9", []string{"10.0.0.9"}, true},
-		{"192.168.1.1", []string{"192.168.1.2"}, false}, // IP entries match only exactly
-		{"github.com", nil, false},
+		{"empty host never bypasses", "", "443", nil, false},
+		{"localhost always bypasses", "localhost", "443", nil, true},
+		{"whole loopback range", "127.0.0.2", "443", nil, true},
+		{"ipv6 loopback", "::1", "443", nil, true},
+		{"star bypasses everything", "api.github.com", "443", []string{"*"}, true},
+		{"star bypasses loopback port too", "127.0.0.1", "9443", []string{"*"}, true},
+		{"cidr contains", "10.1.2.3", "443", []string{"10.0.0.0/8"}, true},
+		{"cidr outside", "11.0.0.1", "443", []string{"10.0.0.0/8"}, false},
+		{"cidr ipv6", "2001:db8::5", "443", []string{"2001:db8::/32"}, true},
+		{"ip entry exact", "192.168.1.1", "443", []string{"192.168.1.1"}, true},
+		{"ip entry never suffix-matches", "192.168.1.20", "443", []string{"192.168.1.2"}, false},
+		{"ip entry with matching port", "192.168.1.1", "8443", []string{"192.168.1.1:8443"}, true},
+		{"ip entry with other port", "192.168.1.1", "443", []string{"192.168.1.1:8443"}, false},
+		{"domain matches apex and subdomains", "api.github.com", "443", []string{"github.com"}, true},
+		{"domain suffix boundary", "notgithub.com", "443", []string{"github.com"}, false},
+		{"leading dot is subdomains only", "github.com", "443", []string{".github.com"}, false},
+		{"leading dot matches subdomain", "api.github.com", "443", []string{".github.com"}, true},
+		{"star prefix is subdomains only", "github.com", "443", []string{"*.github.com"}, false},
+		{"star prefix matches subdomain", "sub.github.com", "443", []string{"*.github.com"}, true},
+		{"domain with matching port", "example.com", "8443", []string{"example.com:8443"}, true},
+		{"domain with other port", "example.com", "443", []string{"example.com:8443"}, false},
+		{"domain never applies to ip host", "10.1.2.3", "443", []string{"10.0.0.0/8:8443"}, false},
+		{"ipv6 loopback with explicit port", "::1", "8443", nil, true},
+		{"no proxy config", "github.com", "443", nil, false},
 	} {
-		t.Run(tc.host+"/"+strings.Join(tc.noProxy, ","), func(t *testing.T) {
-			if got := intakeProxyBypass(tc.host, tc.noProxy); got != tc.want {
-				t.Fatalf("bypass(%q, %v) = %v", tc.host, tc.noProxy, got)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			if got := intakeProxyBypass(tc.host, tc.port, tc.noProxy); got != tc.want {
+				t.Fatalf("bypass(%q, %q, %v) = %v", tc.host, tc.port, tc.noProxy, got)
 			}
 		})
+	}
+}
+
+func TestIntakeProxyBypassMergesAmbientEntries(t *testing.T) {
+	t.Setenv("NO_PROXY", "ambient.example.test,10.0.0.0/8")
+	t.Setenv("no_proxy", "")
+	if !intakeProxyBypass("host.ambient.example.test", "443", nil) {
+		t.Fatal("ambient NO_PROXY domain entry did not bypass")
+	}
+	if !intakeProxyBypass("10.9.9.9", "443", nil) {
+		t.Fatal("ambient NO_PROXY CIDR entry did not bypass")
+	}
+	if intakeProxyBypass("github.com", "443", nil) {
+		t.Fatal("host outside ambient entries bypassed")
 	}
 }
 

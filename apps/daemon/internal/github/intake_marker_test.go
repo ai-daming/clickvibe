@@ -14,62 +14,77 @@ import (
 
 const intakeFixtureMarker = "<!-- clickvibe-intake-create:0123456789abcdef0123456789abcdef -->"
 
-// intakeMarkerGH installs a fake gh serving a single-page search evidence and
-// per-candidate issue bodies from INTAKE_* fixtures. The script rejects any
-// non-read invocation shape, so the lookup can never smuggle in a write.
-func intakeMarkerGH(t *testing.T, counter, searchEvidence string) {
+// intakeFixtureStartedAt is the persisted dispatch time every lookup fixture
+// uses; the fake asserts the request subtracts exactly the documented skew.
+var intakeFixtureStartedAt = time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+
+func intakeFixtureSince() string {
+	return intakeFixtureStartedAt.UTC().Add(-intakeMarkerWindowSkew).Format(time.RFC3339)
+}
+
+// intakeMarkerGH installs a fake gh serving one authoritative single-page
+// issues listing from the INTAKE_ISSUES_EVIDENCE fixture. The script rejects
+// any invocation that is not exactly the bounded state=all listing read, so
+// the lookup can never smuggle in a write or an unbounded pagination run.
+func intakeMarkerGH(t *testing.T, counter, evidence string) {
 	t.Helper()
 	countingGH(t, counter, `
+[ "$#" -eq 16 ] || exit 50
 [ "$1" = 'api' ] && [ "$2" = '--hostname' ] && [ "$3" = 'github.com' ] || exit 51
-if [ "$4" = 'search/issues' ]; then
-  [ "$5 $6" = '--method GET' ] || exit 52
-  [ "$7" = '-f' ] || exit 53
-  case "$8" in
-    "q=repo:example/repo is:issue in:title,body 0123456789abcdef0123456789abcdef") ;;
-    *) exit 54 ;;
-  esac
-  [ "$9" = '-f' ] && [ "${10}" = 'per_page=100' ] || exit 55
-  printf '%s' "$INTAKE_SEARCH_EVIDENCE"
-  exit 0
-fi
-case "$4" in
-  repos/example/repo/issues/9) printf '%s' "$INTAKE_ISSUE_9"; exit 0;;
-  repos/example/repo/issues/8) printf '%s' "$INTAKE_ISSUE_8"; exit 0;;
-  repos/example/repo/issues/7) printf '%s' "$INTAKE_ISSUE_7"; exit 0;;
-  repos/example/repo/issues/5) printf '%s' "$INTAKE_ISSUE_5"; exit 0;;
-  repos/example/repo/issues/4) printf '%s' "$INTAKE_ISSUE_4"; exit 0;;
-  *) printf 'gh: HTTP 502\n' >&2; exit 1;;
-esac
+[ "$4" = 'repos/example/repo/issues' ] || exit 52
+[ "$5 $6" = '--method GET' ] || exit 53
+[ "$7 $8" = '-f state=all' ] || exit 54
+[ "$9 ${10}" = '-f sort=updated' ] || exit 55
+[ "${11} ${12}" = '-f direction=desc' ] || exit 56
+[ "${13} ${14}" = "-f since=$INTAKE_EXPECTED_SINCE" ] || exit 57
+[ "${15} ${16}" = '-f per_page=100' ] || exit 58
+printf '%s' "$INTAKE_ISSUES_EVIDENCE"
 `)
-	t.Setenv("INTAKE_SEARCH_EVIDENCE", searchEvidence)
+	t.Setenv("INTAKE_EXPECTED_SINCE", intakeFixtureSince())
+	t.Setenv("INTAKE_ISSUES_EVIDENCE", evidence)
 }
 
 func intakeIssueFixture(number int, state, body string) string {
-	return fmt.Sprintf(`{"number":%d,"state":%q,"title":"Issue %d","body":%q}`, number, state, number, body)
+	return intakeIssueFixtureFromRepo(number, state, body, "example/repo")
+}
+
+func intakeIssueFixtureFromRepo(number int, state, body, repoSlug string) string {
+	return fmt.Sprintf(`{"number":%d,"state":%q,"title":"Issue %d","body":%q,"repository_url":"https://api.github.com/repos/%s"}`,
+		number, state, number, body, repoSlug)
 }
 
 func intakePRIssueFixture(number int, state, body string) string {
-	return fmt.Sprintf(`{"number":%d,"state":%q,"title":"Issue %d","body":%q,"pull_request":{"url":"https://api.github.com/repos/example/repo/pulls/%d"}}`,
+	return fmt.Sprintf(`{"number":%d,"state":%q,"title":"Issue %d","body":%q,"repository_url":"https://api.github.com/repos/example/repo","pull_request":{"url":"https://api.github.com/repos/example/repo/pulls/%d"}}`,
 		number, state, number, body, number)
+}
+
+func intakeMarkerLookup(t *testing.T, counter string) ([]IntakeIssue, error) {
+	t.Helper()
+	client := New(nil)
+	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	return client.FindIntakeIssuesForReconciliation(t.Context(),
+		config.Repo{Repo: "example/repo"}, intakeFixtureMarker, intakeFixtureStartedAt)
+}
+
+func assertMarkerNeverLeaked(t *testing.T, message string) {
+	t.Helper()
+	if strings.Contains(message, intakeFixtureMarker) || strings.Contains(message, "0123456789abcdef") ||
+		strings.Contains(message, "clickvibe-intake-create") {
+		t.Fatalf("failure diagnostic exposed the private marker: %q", message)
+	}
 }
 
 func TestFindIntakeIssuesMatchesExactStandaloneLines(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	longBody := strings.Repeat("filler ", 120) + "\n" + intakeFixtureMarker
-	intakeMarkerGH(t, counter, `{"total_count":4,"incomplete_results":false,"items":[
-		{"number":9,"state":"closed","title":"closed hit","body":"search evidence is not trusted"},
-		{"number":7,"state":"open","title":"open hit","body":""},
-		{"number":5,"state":"open","title":"inline only","body":"ignored"},
-		{"number":4,"state":"open","title":"pull request","body":"ignored"}]}`)
-	t.Setenv("INTAKE_ISSUE_9", intakeIssueFixture(9, "closed", longBody))
-	t.Setenv("INTAKE_ISSUE_7", intakeIssueFixture(7, "open", "intro\n\n"+intakeFixtureMarker+"\n\noutro"))
-	t.Setenv("INTAKE_ISSUE_5", intakeIssueFixture(5, "open", "prefix "+intakeFixtureMarker+" suffix"))
-	t.Setenv("INTAKE_ISSUE_4", intakePRIssueFixture(4, "open", intakeFixtureMarker))
+	evidence := "[" +
+		intakeIssueFixture(9, "closed", longBody) + "," +
+		intakeIssueFixture(7, "open", "intro\n\n"+intakeFixtureMarker+"\n\noutro") + "," +
+		`{"number":5,"state":"open","title":"inline only","body":"prefix ` + intakeFixtureMarker + ` suffix"}` + "," +
+		intakePRIssueFixture(4, "open", intakeFixtureMarker) + "]"
+	intakeMarkerGH(t, counter, evidence)
 
-	client := New(nil)
-	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-	got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-		config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
+	got, err := intakeMarkerLookup(t, counter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +100,8 @@ func TestFindIntakeIssuesMatchesExactStandaloneLines(t *testing.T) {
 	if got[0].URL != "https://github.com/example/repo/issues/9" || got[1].URL != "https://github.com/example/repo/issues/7" {
 		t.Fatalf("unexpected URLs: %+v", got)
 	}
-	if calls := callCount(t, counter); calls != 5 { // one search + four candidate fetches
-		t.Fatalf("gh calls = %d, want 1 search + 4 candidate fetches", calls)
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("gh calls = %d, want exactly the single authoritative listing", calls)
 	}
 }
 
@@ -104,13 +119,9 @@ func TestFindIntakeIssuesRejectsNearMissBodies(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
-			intakeMarkerGH(t, counter, `{"total_count":1,"incomplete_results":false,"items":[
-				{"number":9,"state":"open","title":"`+intakeFixtureMarker+`","body":"ignored"}]}`)
-			t.Setenv("INTAKE_ISSUE_9", intakeIssueFixture(9, "open", tc.body))
-			client := New(nil)
-			client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-				config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
+			evidence := "[" + intakeIssueFixture(9, "open", tc.body) + "]"
+			intakeMarkerGH(t, counter, evidence)
+			got, err := intakeMarkerLookup(t, counter)
 			if err != nil || len(got) != 0 {
 				t.Fatalf("got %d matches, %v; want no match for %q", len(got), err, tc.body)
 			}
@@ -118,61 +129,46 @@ func TestFindIntakeIssuesRejectsNearMissBodies(t *testing.T) {
 	}
 }
 
-func TestFindIntakeIssuesFailsClosedOnIncompleteSearchEvidence(t *testing.T) {
-	for _, tc := range []struct {
-		name, evidence string
-	}{
-		{"incomplete results flag", `{"total_count":1,"incomplete_results":true,"items":[{"number":9,"state":"open","body":"x"}]}`},
-		{"matches beyond the page", `{"total_count":2,"incomplete_results":false,"items":[{"number":9,"state":"open","body":"x"}]}`},
-		{"zeroed total", `{"total_count":0,"incomplete_results":false,"items":[{"number":9,"state":"open","body":"x"}]}`},
-		{"malformed response", `{"total_count":1,"incomplete_results":false}`},
-		{"unidentifiable candidate", `{"total_count":1,"incomplete_results":false,"items":[{"number":0,"state":"open","body":"x"}]}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			counter := filepath.Join(t.TempDir(), "calls")
-			intakeMarkerGH(t, counter, tc.evidence)
-			client := New(nil)
-			client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-				config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
-			if err == nil || len(got) != 0 {
-				t.Fatalf("got %d matches, %v; want a fail-closed lookup", len(got), err)
-			}
-			if calls := callCount(t, counter); calls != 1 {
-				t.Fatalf("gh calls = %d, want only the single search with no candidate fetches", calls)
-			}
-		})
+func TestFindIntakeIssuesReturnsWindowInEvidenceOrder(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	evidence := "[" + intakeIssueFixture(7, "open", intakeFixtureMarker) + "," +
+		intakeIssueFixture(12, "closed", intakeFixtureMarker) + "]"
+	intakeMarkerGH(t, counter, evidence)
+	got, err := intakeMarkerLookup(t, counter)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("got %d matches, %v; want every exact match, not just one", len(got), err)
+	}
+	if got[0].Number != 7 || got[1].Number != 12 {
+		t.Fatalf("matches lost the authoritative listing order: %+v", got)
 	}
 }
 
-func TestFindIntakeIssuesFailsClosedOnUnverifiableCandidate(t *testing.T) {
+func TestFindIntakeIssuesFailsClosedOnPartialOrMalformedEvidence(t *testing.T) {
+	capEvidence := make([]string, 0, intakeMarkerPageCap)
+	for i := 0; i < intakeMarkerPageCap; i++ {
+		capEvidence = append(capEvidence, intakeIssueFixture(i+1, "open", "noise"))
+	}
 	for _, tc := range []struct {
 		name, evidence string
-		fetches        int // candidate fetch attempts after the successful search
 	}{
-		// Issue 7's fetch exits 0 with an empty body: the lookup must fail
-		// closed immediately on the unparseable receipt, without retries and
-		// without returning the verified match for issue 9.
-		{"malformed candidate receipt", `{"total_count":2,"incomplete_results":false,"items":[
-			{"number":9,"state":"open","body":"x"},{"number":7,"state":"open","body":"x"}]}`, 1},
-		// Issue 3 hits the fake's transient HTTP 502 wildcard: the bounded
-		// read retry budget applies, then the lookup fails closed.
-		{"transient candidate failure", `{"total_count":2,"incomplete_results":false,"items":[
-			{"number":9,"state":"open","body":"x"},{"number":3,"state":"open","body":"x"}]}`, 3},
+		{"at the page cap", "[" + strings.Join(capEvidence, ",") + "]"},
+		{"object instead of array", `{"number":9,"body":"x"}`},
+		{"malformed json", `[{broken`},
+		{"unidentifiable issue", "[" + intakeIssueFixture(0, "open", "x") + "]"},
+		{"match without repository identity", `[{"number":9,"state":"open","body":"` + intakeFixtureMarker + `"}]`},
+		{"match from another repository", "[" + intakeIssueFixtureFromRepo(9, "open", intakeFixtureMarker, "other/repo") + "]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
 			intakeMarkerGH(t, counter, tc.evidence)
-			t.Setenv("INTAKE_ISSUE_9", intakeIssueFixture(9, "open", intakeFixtureMarker))
-			client := New(nil)
-			client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-				config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
+			got, err := intakeMarkerLookup(t, counter)
 			if err == nil || len(got) != 0 {
-				t.Fatalf("got %d matches, %v; want fail-closed when a candidate cannot be verified", len(got), err)
+				t.Fatalf("got %d matches, %v; want a fail-closed lookup", len(got), err)
 			}
-			if calls := callCount(t, counter); calls != 1+1+tc.fetches {
-				t.Fatalf("gh calls = %d, want the search plus %d fetch attempts", calls, tc.fetches)
+			assertMarkerNeverLeaked(t, err.Error())
+			assertBoundedRedactedLine(t, err.Error())
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("gh calls = %d, want only the single listing with no fallbacks", calls)
 			}
 		})
 	}
@@ -183,21 +179,22 @@ func TestFindIntakeIssuesBoundedReadRetriesThenFailsTyped(t *testing.T) {
 		name, stderr string
 		retryable    bool
 	}{
-		{"transient search failure", "gh: HTTP 502\n", true},
-		{"permanent search failure", "gh: HTTP 404 Not Found\n", false},
+		{"transient listing failure", "gh: HTTP 502\n", true},
+		{"permanent listing failure", "gh: HTTP 404 Not Found\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
 			countingGH(t, counter, `
-[ "$1 $2 $3 $4" = 'api --hostname github.com search/issues' ] || exit 61
+[ "$1 $2 $3 $4" = 'api --hostname github.com repos/example/repo/issues' ] || exit 61
 printf '%s' "$INTAKE_STDERR" >&2
 exit 1
 `)
 			t.Setenv("INTAKE_STDERR", tc.stderr)
+			t.Setenv("INTAKE_EXPECTED_SINCE", intakeFixtureSince())
 			client := New(nil)
 			client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 			got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-				config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
+				config.Repo{Repo: "example/repo"}, intakeFixtureMarker, intakeFixtureStartedAt)
 			if err == nil || len(got) != 0 {
 				t.Fatalf("got %d matches, %v", len(got), err)
 			}
@@ -216,16 +213,18 @@ exit 1
 				t.Fatalf("retryable = %v, want %v", cli.retryable(), tc.retryable)
 			}
 			assertBoundedRedactedLine(t, err.Error())
+			assertMarkerNeverLeaked(t, err.Error())
 		})
 	}
 }
 
-func TestFindIntakeIssuesValidatesMarkerBeforeAnyCall(t *testing.T) {
+func TestFindIntakeIssuesValidatesInputsBeforeAnyCall(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	if err := os.WriteFile(counter, []byte("0\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	countingGH(t, counter, "exit 0")
+	client := New(nil)
 	for _, marker := range []string{
 		"",
 		"0123456789abcdef0123456789abcdef",
@@ -235,36 +234,22 @@ func TestFindIntakeIssuesValidatesMarkerBeforeAnyCall(t *testing.T) {
 		"<!-- clickvibe-intake-create:0123456789abcdef0123456789abcdeff -->",
 		"clickvibe-intake-create:0123456789abcdef0123456789abcdef",
 	} {
-		client := New(nil)
 		got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-			config.Repo{Repo: "example/repo"}, marker)
+			config.Repo{Repo: "example/repo"}, marker, intakeFixtureStartedAt)
 		if err == nil || len(got) != 0 {
 			t.Fatalf("marker %q: got %d matches, %v; want a rejected marker", marker, len(got), err)
 		}
 	}
-	if _, err := New(nil).FindIntakeIssuesForReconciliation(t.Context(),
-		config.Repo{Repo: "invalid"}, intakeFixtureMarker); err == nil {
+	if _, err := client.FindIntakeIssuesForReconciliation(t.Context(),
+		config.Repo{Repo: "invalid"}, intakeFixtureMarker, intakeFixtureStartedAt); err == nil {
 		t.Fatal("invalid repository identity must fail")
 	}
-	if calls := callCount(t, counter); calls != 0 {
-		t.Fatalf("gh calls = %d, want zero calls for invalid markers", calls)
-	}
-}
-
-func TestFindIntakeIssuesReturnsAllExactMatches(t *testing.T) {
-	counter := filepath.Join(t.TempDir(), "calls")
-	intakeMarkerGH(t, counter, `{"total_count":2,"incomplete_results":false,"items":[
-		{"number":7,"state":"open","body":"x"},{"number":9,"state":"open","body":"x"}]}`)
-	t.Setenv("INTAKE_ISSUE_9", intakeIssueFixture(9, "open", intakeFixtureMarker))
-	t.Setenv("INTAKE_ISSUE_7", intakeIssueFixture(7, "open", intakeFixtureMarker))
-	client := New(nil)
-	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 	got, err := client.FindIntakeIssuesForReconciliation(t.Context(),
-		config.Repo{Repo: "example/repo"}, intakeFixtureMarker)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("got %d matches, %v; want every exact match, not just one", len(got), err)
+		config.Repo{Repo: "example/repo"}, intakeFixtureMarker, time.Time{})
+	if err == nil || len(got) != 0 {
+		t.Fatalf("zero dispatch time: got %d matches, %v; want a rejected window", len(got), err)
 	}
-	if got[0].Number != 9 || got[1].Number != 7 {
-		t.Fatalf("matches lost their deterministic order: %+v", got)
+	if calls := callCount(t, counter); calls != 0 {
+		t.Fatalf("gh calls = %d, want zero calls for invalid inputs", calls)
 	}
 }

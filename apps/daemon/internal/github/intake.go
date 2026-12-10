@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
-	"slices"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
@@ -52,76 +53,89 @@ func bodyHasIntakeMarkerLine(body, marker string) bool {
 	return false
 }
 
+// intakeMarkerWindowSkew widens the reconciliation window for clock drift:
+// GitHub filters the authoritative listing by its own updated_at clock, and
+// the daemon's persisted dispatch time comes from a different host. Two
+// minutes is small next to any realistic dispatch delay but safely wider
+// than realistic NTP drift; RFC3339 truncation of sub-second digits is
+// likewise covered by the margin.
+const intakeMarkerWindowSkew = 2 * time.Minute
+
+// intakeMarkerPageCap is the authoritative single-page bound: at the cap the
+// evidence may be truncated and the lookup fails closed instead of risking a
+// unique-looking result from a knowingly partial window.
+const intakeMarkerPageCap = 100
+
+// issuePayloadIdentityMatches verifies a marker-matched row came back for the
+// target repository, so a misrouted response can never be auto-bound to a
+// task. Empty repository_url fails closed.
+func issuePayloadIdentityMatches(row issuePayload, repoSlug string) bool {
+	u, err := url.Parse(row.RepositoryURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() != "api.github.com" {
+		return false
+	}
+	return strings.EqualFold(strings.Trim(u.Path, "/"), "repos/"+repoSlug)
+}
+
 // FindIntakeIssuesForReconciliation is the bounded pure read that finds every
 // issue of the target repository whose body carries the exact full persisted
 // marker line, whatever its open/closed state. Pull requests never match.
 //
-// Evidence stays bounded and fail-closed: one single-page issue search for
-// the marker's hex token enumerates the candidates, and the search evidence
-// must be complete (no incomplete_results flag, no matches beyond the page)
-// before any result is produced; each candidate is re-fetched at its exact
-// issue endpoint so the full untruncated body grounds the exact-line match,
-// and any candidate that cannot be verified fails the whole lookup instead of
-// yielding a partial result. Bodies in the returned issues are never
-// truncated. Only reconciliation calls this read; execution and scheduling
-// discovery keep their own scoped queries.
-func (c *Client) FindIntakeIssuesForReconciliation(ctx context.Context, repo config.Repo, marker string) ([]IntakeIssue, error) {
+// Evidence comes from the authoritative target-repo Issues REST listing over
+// one time-bounded window, not from the GitHub search index: search can lag
+// a just-created issue and does not index hidden HTML comments reliably, so
+// it may silently omit an exact match right when reconciliation needs it.
+// The listing covers updated_at >= startedAt minus a small documented
+// clock-skew margin (intakeMarkerWindowSkew) with state=all, and stays
+// bounded to one authoritative page: at the page cap — any sign of more
+// candidates than the evidence carries — the lookup fails closed instead of
+// returning a possibly unique result from a knowingly partial window. Listed
+// issues carry their full untruncated body, so the exact-line match never
+// sees truncation, and every matched row is identity-verified against the
+// target repository. Failure diagnostics stay bounded, redacted and free of
+// the marker or body content. Only reconciliation calls this read; execution
+// and scheduling discovery keep their own scoped queries.
+func (c *Client) FindIntakeIssuesForReconciliation(ctx context.Context, repo config.Repo, marker string, startedAt time.Time) ([]IntakeIssue, error) {
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("intake marker lookup: invalid repository identity")
 	}
 	canonical := strings.TrimSpace(marker)
-	match := intakeMarkerRe.FindStringSubmatch(canonical)
-	if match == nil {
+	if intakeMarkerRe.FindStringSubmatch(canonical) == nil {
 		return nil, fmt.Errorf("intake marker lookup: marker is not a canonical intake marker line")
 	}
-	data, err := c.apiGET(ctx, repo, "search/issues",
-		"-f", "q=repo:"+repoSlug(repo)+" is:issue in:title,body "+match[1],
-		"-f", "per_page=100")
+	if startedAt.IsZero() {
+		return nil, fmt.Errorf("intake marker lookup: dispatch time is unknown")
+	}
+	data, err := c.apiGET(ctx, repo, "repos/"+repoSlug(repo)+"/issues",
+		"-f", "state=all",
+		"-f", "sort=updated",
+		"-f", "direction=desc",
+		"-f", "since="+startedAt.UTC().Add(-intakeMarkerWindowSkew).Format(time.RFC3339),
+		"-f", "per_page="+fmt.Sprint(intakeMarkerPageCap))
 	if err != nil {
 		return nil, fmt.Errorf("intake marker lookup: %w", err)
 	}
-	var page struct {
-		TotalCount        int            `json:"total_count"`
-		IncompleteResults bool           `json:"incomplete_results"`
-		Items             []issuePayload `json:"items"`
+	var rows []issuePayload
+	if err := json.Unmarshal(data, &rows); err != nil || rows == nil {
+		return nil, fmt.Errorf("intake marker lookup: invalid GitHub issues response")
 	}
-	if err := json.Unmarshal(data, &page); err != nil || page.Items == nil {
-		return nil, fmt.Errorf("intake marker lookup: invalid GitHub search response")
+	if len(rows) >= intakeMarkerPageCap {
+		return nil, fmt.Errorf("intake marker lookup: window evidence reached the %d-item page cap and may not cover the full window", intakeMarkerPageCap)
 	}
-	if page.IncompleteResults {
-		return nil, fmt.Errorf("intake marker lookup: GitHub reported incomplete search evidence")
-	}
-	if page.TotalCount != len(page.Items) {
-		return nil, fmt.Errorf("intake marker lookup: GitHub reported %d matches but the bounded evidence covers %d", page.TotalCount, len(page.Items))
-	}
-	numbers := make([]int, 0, len(page.Items))
-	seen := make(map[int]bool, len(page.Items))
-	for _, row := range page.Items {
+	results := make([]IntakeIssue, 0, len(rows))
+	for _, row := range rows {
 		if row.Number <= 0 {
-			return nil, fmt.Errorf("intake marker lookup: GitHub returned an unidentifiable search candidate")
+			return nil, fmt.Errorf("intake marker lookup: GitHub returned an unidentifiable issue")
 		}
-		if row.isPR() || seen[row.Number] {
+		if row.isPR() || !bodyHasIntakeMarkerLine(row.Body, canonical) {
 			continue
 		}
-		seen[row.Number] = true
-		numbers = append(numbers, row.Number)
-	}
-	slices.SortFunc(numbers, func(a, b int) int { return b - a })
-	results := make([]IntakeIssue, 0, len(numbers))
-	for _, number := range numbers {
-		var p issuePayload
-		if err := c.fetchAPI(ctx, repo, issueEndpoint(repo, number), &p); err != nil {
-			return nil, fmt.Errorf("intake marker lookup: %w", err)
-		}
-		if p.Number != number {
-			return nil, fmt.Errorf("intake marker lookup: GitHub returned a different issue")
-		}
-		if p.isPR() || !bodyHasIntakeMarkerLine(p.Body, canonical) {
-			continue
+		if !issuePayloadIdentityMatches(row, repo.Repo) {
+			return nil, fmt.Errorf("intake marker lookup: GitHub returned a marker match outside the target repository")
 		}
 		results = append(results, IntakeIssue{
-			Number: p.Number, Title: p.Title, State: p.State, Body: p.Body,
-			URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo.Repo, p.Number),
+			Number: row.Number, Title: row.Title, State: row.State, Body: row.Body,
+			URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo.Repo, row.Number),
 		})
 	}
 	return results, nil

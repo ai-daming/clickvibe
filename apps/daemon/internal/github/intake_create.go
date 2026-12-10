@@ -203,46 +203,139 @@ func transientIntakeConnectionFailure(err error) bool {
 }
 
 // intakeProxySelector routes requests through the configured proxy with the
-// same bypass semantics ApplyEnv installs for gh: loopback hosts, ambient
-// NO_PROXY entries and the configured NoProxy list always connect directly.
+// same bypass semantics ApplyEnv installs for gh: gh consumes the same
+// NO_PROXY environment through Go's vendored httpproxy, so the matcher below
+// mirrors those rules entry by entry ("*", CIDR, IP, host:port, domain and
+// leading-dot domains), plus the loopback/localhost rule useProxy applies
+// before any entry.
 func (c *Client) intakeProxySelector(proxy *url.URL) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
-		if intakeProxyBypass(req.URL.Hostname(), c.Proxy.NoProxy) {
+		if intakeProxyBypass(req.URL.Hostname(), intakeCanonicalPort(req.URL), c.Proxy.NoProxy) {
 			return nil, nil
 		}
 		return proxy, nil
 	}
 }
 
-// intakeProxyBypass mirrors Go's httpproxy rules for the daemon's proxy
-// configuration: IP entries match exactly, host entries by exact name or
-// dot-suffix, loopback always bypasses.
-func intakeProxyBypass(host string, noProxy []string) bool {
-	switch host {
-	case "", "127.0.0.1", "::1", "localhost":
+// intakeCanonicalPort mirrors httpproxy's canonicalAddr port derivation:
+// the URL's explicit port, else the scheme default.
+func intakeCanonicalPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	case "socks5", "socks5h":
+		return "1080"
+	}
+	return ""
+}
+
+// intakeProxyBypass reports whether (host, port) must connect directly, with
+// the matching rules of Go's vendored httpproxy useProxy: an empty host never
+// bypasses; localhost and any loopback IP always bypass; "*" bypasses
+// everything; CIDR entries match by prefix containment; IP entries match
+// exactly (never by suffix) with an optional port; domain entries match the
+// host or any subdomain (only subdomains for leading-dot or "*." entries)
+// with an optional port. Domain rules never apply to IP hosts.
+func intakeProxyBypass(host, port string, noProxy []string) bool {
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
 		return true
 	}
-	entries := make([]string, 0, len(noProxy)+2)
+	host = strings.ToLower(strings.TrimSpace(host))
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		return true
+	}
+	all := false
+	var cidrs []*net.IPNet
+	type ipEntry struct {
+		ip   net.IP
+		port string
+	}
+	var ipEntries []ipEntry
+	type domainEntry struct {
+		host      string
+		port      string
+		matchHost bool
+	}
+	var domains []domainEntry
+	add := func(raw string) {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" {
+			return
+		}
+		if p == "*" {
+			all = true
+			return
+		}
+		if _, pnet, err := net.ParseCIDR(p); err == nil {
+			cidrs = append(cidrs, pnet)
+			return
+		}
+		phost, pport, err := net.SplitHostPort(p)
+		if err != nil {
+			phost = p
+		} else {
+			if phost == "" {
+				return // no host part: malformed entry, ignored like httpproxy
+			}
+			if phost[0] == '[' && phost[len(phost)-1] == ']' {
+				phost = phost[1 : len(phost)-1]
+			}
+		}
+		if pip := net.ParseIP(phost); pip != nil {
+			ipEntries = append(ipEntries, ipEntry{ip: pip, port: pport})
+			return
+		}
+		if phost == "" {
+			return
+		}
+		if strings.HasPrefix(phost, "*.") {
+			phost = phost[1:]
+		}
+		matchHost := false
+		if phost[0] != '.' {
+			matchHost = true
+			phost = "." + phost
+		}
+		domains = append(domains, domainEntry{host: phost, port: pport, matchHost: matchHost})
+	}
 	for _, key := range []string{"NO_PROXY", "no_proxy"} {
 		if value := os.Getenv(key); value != "" {
-			entries = append(entries, value)
+			for entry := range strings.SplitSeq(value, ",") {
+				add(entry)
+			}
 		}
 	}
-	entries = append(entries, noProxy...)
-	for _, raw := range entries {
-		for entry := range strings.SplitSeq(raw, ",") {
-			entry = strings.TrimSpace(entry)
-			entry = strings.TrimPrefix(entry, ".")
-			if entry == "" {
-				continue
+	for _, raw := range noProxy {
+		add(raw)
+	}
+	if all {
+		return true
+	}
+	if ip != nil {
+		for _, pnet := range cidrs {
+			if pnet.Contains(ip) {
+				return true
 			}
-			if net.ParseIP(entry) != nil {
-				if host == entry {
-					return true
-				}
-				continue
+		}
+		for _, entry := range ipEntries {
+			if entry.ip.Equal(ip) && (entry.port == "" || entry.port == port) {
+				return true
 			}
-			if strings.EqualFold(host, entry) || strings.HasSuffix(strings.ToLower(host), "."+strings.ToLower(entry)) {
+		}
+		return false
+	}
+	for _, entry := range domains {
+		if strings.HasSuffix(host, entry.host) || (entry.matchHost && host == entry.host[1:]) {
+			if entry.port == "" || entry.port == port {
 				return true
 			}
 		}
@@ -268,16 +361,25 @@ func (c *Client) intakeAuthToken(ctx context.Context, repo config.Repo) (string,
 	return token, nil
 }
 
-// intakeHTTPClient builds the single-shot client: one fresh transport, no
-// keep-alive reuse (so the transport cannot implicitly replay the write on a
-// pooled connection) and redirects disabled (3xx is returned as-is, never
-// followed with a second request).
+// intakeHTTPClient builds the single-shot client: one fresh transport
+// pinned to HTTP/1.1, no keep-alive reuse (so the transport cannot
+// implicitly replay the write on a pooled connection) and redirects
+// disabled (3xx is returned as-is, never followed with a second request).
 func (c *Client) intakeHTTPClient() (*http.Client, error) {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		ForceAttemptHTTP2: true,
 		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 	}
+	// The single-shot write is pinned to HTTP/1.1. Go's HTTP/2 stack retries
+	// REFUSED_STREAM errors and qualifying GOAWAYs in place when the request
+	// is replayable, even for POSTs on a fresh connection — independent of
+	// DisableKeepAlives — so h2 negotiation must be off entirely. A nil
+	// Protocols would leave the negotiation to transport defaults; pinning
+	// keeps the write on HTTP/1.1 even if those defaults ever change.
+	protocols := &http.Protocols{}
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(false)
+	transport.Protocols = protocols
 	if c.intakeTLSRoots != nil {
 		transport.TLSClientConfig.RootCAs = c.intakeTLSRoots
 	}
@@ -296,6 +398,25 @@ func (c *Client) intakeHTTPClient() (*http.Client, error) {
 			return http.ErrUseLastResponse
 		},
 	}, nil
+}
+
+// intakeCreateRequest builds the single POST request. It strips GetBody as
+// defense in depth: a populated GetBody marks the request replayable, and
+// that is exactly what lets HTTP/2 stacks retry refused streams in place —
+// one implicit replay is one POST too many for this write.
+func intakeCreateRequest(ctx context.Context, base string, repo config.Repo, token string, payload []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		base+"/repos/"+repoSlug(repo)+"/issues", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.GetBody = nil
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "clickvibe-daemon intake issue create")
+	return req, nil
 }
 
 // CreateIntakeIssue creates the intake issue with one positively instrumented
@@ -349,16 +470,7 @@ func (c *Client) CreateIntakeIssue(ctx context.Context, repo config.Repo, title,
 
 	trace := &intakeCreateTrace{}
 	reqCtx := httptrace.WithClientTrace(ctx, trace.clientTrace())
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
-		base+"/repos/"+repoSlug(repo)+"/issues", bytes.NewReader(raw))
-	if err != nil {
-		return CreatedIssue{}, fmt.Errorf("create intake issue: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "clickvibe-daemon intake issue create")
+	req, err := intakeCreateRequest(reqCtx, base, repo, token, raw)
 
 	resp, err := client.Do(req)
 	if err != nil {
