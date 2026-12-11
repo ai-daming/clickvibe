@@ -93,6 +93,10 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 		return false, fmt.Errorf("binding lookup: %w", err)
 	}
 	if binding != nil || requireBinding {
+		// Unsupported, MentionsOthers, HasAttachments and CreatedAt are
+		// the exact root-integration DTO fields; ParentID carries the
+		// Feishu quote target for the superseded-notice reply fence
+		// (issue #440).
 		consumed, err := a.Bridge.HandleMessage(ctx, bridge.Message{
 			Bot:            bot,
 			ChatID:         msg.ChatID,
@@ -105,6 +109,7 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 			MentionsOthers: msg.MentionsOthers,
 			HasAttachments: len(msg.Resources) > 0,
 			CreatedAt:      msg.CreatedAt,
+			ParentID:       msg.ParentID,
 		})
 		if requireBinding && !consumed && err == nil {
 			// Leave the row pending if its binding changed after admission.

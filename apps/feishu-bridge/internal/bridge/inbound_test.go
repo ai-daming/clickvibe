@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,16 @@ type inboundCase struct {
 	dropTimestamp  bool      // leave CreatedAt zero on the message
 	msgAt          time.Time // overridden message creation time
 	pendingEffect  string    // task.PendingEffect (reconcile gates)
+	parentID       string    // Feishu parent_id the message quotes
+	// oldNoticeKind + oldNoticeID seed one delivered attention notice
+	// receipt (message id oldNoticeMessageID) into the outbox before the
+	// message is handled, so the superseded-notice fence has durable
+	// evidence to resolve (issue #440). oldNoticeAsRoot seeds the receipt
+	// under the topic ROOT message id instead, reproducing a legacy
+	// attention-root topic.
+	oldNoticeKind   string
+	oldNoticeID     int64
+	oldNoticeAsRoot bool
 
 	wantMutations int      // daemon writes expected afterwards
 	wantPath      string   // mutation path substring
@@ -91,6 +102,41 @@ type inboundCase struct {
 	wantHintKey   string   // outbox hint/ack key prefix
 	wantHintText  string   // exact text for guidance hints
 	wantErr       bool     // transient READ error must propagate
+}
+
+// oldNoticeMessageID is the fixed Feishu message id of the seeded
+// historical attention notice receipt; parentID quotes it to reproduce a
+// reply physically attached to a superseded notice.
+const oldNoticeMessageID = "om_old_notice"
+
+// currentNoticeMessageID seeds the receipt of the CURRENT attention's own
+// notice: quoting it is a valid in-flight answer, never fenced.
+const currentNoticeMessageID = "om_current_notice"
+
+// seedAttentionNoticeReceipt records one delivered attention notice exactly
+// as the real flow leaves it: a notify outbox row completed with the Feishu
+// receipt. CompleteOutbox is the only writer, so the fence lookup sees the
+// same durable evidence production has.
+func seedAttentionNoticeReceipt(t *testing.T, st *store.Store, messageID, kind string, id int64) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{
+		Text: "旧待办提示正文", AttentionCard: &store.AttentionCard{Phase: kind, Core: "旧的问题"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := store.Outbox{
+		Key: outboxKey("notify", testIssue, kind, strconv.FormatInt(id, 10)),
+		Bot: testBot, ChatID: testChat, ThreadID: "ot_thread_7", IssueKey: testIssue,
+		Payload: payload,
+	}
+	ctx := context.Background()
+	if queued, err := st.EnqueueOutbox(ctx, item); err != nil || !queued {
+		t.Fatalf("seed notice %s: queued=%v err=%v", item.Key, queued, err)
+	}
+	if err := st.CompleteOutbox(ctx, item.Key, messageID, "ot_thread_7"); err != nil {
+		t.Fatalf("seed notice receipt %s: %v", messageID, err)
+	}
 }
 
 func runInboundCase(t *testing.T, tc inboundCase) {
@@ -129,6 +175,16 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 	task := testTask(tc.taskState)
 	task.PendingEffect = tc.pendingEffect
 	daemon.setTask(task, tc.attention)
+	if tc.oldNoticeID != 0 {
+		noticeID := oldNoticeMessageID
+		if tc.oldNoticeAsRoot {
+			noticeID = "omroot_7" // the bound topic root of the harness
+		}
+		seedAttentionNoticeReceipt(t, st, noticeID, tc.oldNoticeKind, tc.oldNoticeID)
+	}
+	if tc.parentID == currentNoticeMessageID && tc.attention != nil {
+		seedAttentionNoticeReceipt(t, st, currentNoticeMessageID, tc.attention.Kind, tc.attention.ID)
+	}
 	if tc.failBody != "" {
 		daemon.setFailureBody("/t1/", tc.failStatus, tc.failBody)
 	} else if tc.failStatus != 0 {
@@ -148,6 +204,7 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 		MentionsOthers: tc.mentionsOthers,
 		HasAttachments: tc.hasAttachments,
 		CreatedAt:      msgAt,
+		ParentID:       tc.parentID,
 	}
 	handled, err := svc.HandleMessage(context.Background(), msg)
 	if tc.wantErr {
@@ -244,8 +301,18 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			wantHintKey: testActKey,
 		},
 		{
-			name: "needs_input answer with stale attention timestamp still replies", taskState: "needs_input",
+			// Issue #440: a reply that provably predates the current attention
+			// cannot be its answer — time alone fences it into the stale hint,
+			// even unquoted. The daemon never sees it.
+			name: "needs_input answer older than the attention is consumed as stale", taskState: "needs_input",
 			attention: testAttention("needs_input", 7, 3), sender: testOther, msgAt: staleMsgAt,
+			text: "蓝色", wantMutations: 0, wantHintKey: outboxKey("hint", testIssue, "stale-attention", testMsgID),
+		},
+		{
+			// A zero timestamp cannot prove staleness: legacy in-flight
+			// dialogue without a parsable CreateTime keeps replying.
+			name: "needs_input answer without a timestamp still replies", taskState: "needs_input",
+			attention: testAttention("needs_input", 7, 3), sender: testOther, dropTimestamp: true,
 			text: "蓝色", wantMutations: 1, wantPath: "/reply",
 		},
 		{
