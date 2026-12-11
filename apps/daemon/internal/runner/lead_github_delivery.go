@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -43,38 +44,6 @@ func leadMetadataConflictError(detail string) error {
 // diagnosis. The cause stays single-line and credential-free.
 func leadMetadataAmbiguousError(detail string) error {
 	return fmt.Errorf("%w: %s: %w", errLeadMetadataAmbiguous, detail, errLeadMetadataConflict)
-}
-
-// leadQuotesPrivateContext reports whether the resolved payload quotes the
-// task's private reply or steering context. Whitespace runs fold to single
-// spaces on both sides so a reflowed quote cannot slip through, matching the
-// whitespace-flexible matching of the retired transcript envelope. The
-// upstream outbound privacy judge is stateless and carries no per-task
-// transcript envelope, so this write-authorization screen lives at the
-// delivery boundary, bounded to the private texts the task itself carries.
-func leadQuotesPrivateContext(payload string, task *store.Task) bool {
-	folded := foldPrivateSpaces(payload)
-	if folded == "" {
-		return false
-	}
-	private := make([]string, 0, 1+len(task.Steering))
-	if task.ReplyText != "" {
-		private = append(private, task.ReplyText)
-	}
-	private = append(private, task.Steering...)
-	for _, text := range private {
-		pattern := foldPrivateSpaces(text)
-		if pattern != "" && strings.Contains(folded, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
-// foldPrivateSpaces collapses whitespace runs so verbatim private text stays
-// recognizable across ordinary reflowing.
-func foldPrivateSpaces(text string) string {
-	return strings.Join(strings.Fields(text), " ")
 }
 
 type leadMetadataDeliveryError struct {
@@ -114,8 +83,11 @@ func (e *Engine) deliverLeadGitHubEdits(ctx context.Context, task *store.Task, r
 	if !ok {
 		return fmt.Errorf("lead github metadata edits are journaled but the GitHub client does not support metadata delivery")
 	}
+	// One bounded local screen read covers every row of this delivery: the
+	// private reply history is joined once and judged per resolved payload.
+	screen := leadPrivateWriteScreenFor(ctx, e.Store, task)
 	for _, row := range rows {
-		if err := e.deliverOneLeadEdit(ctx, mc, task, repo, head, row, recovering, branchConfirmed); err != nil {
+		if err := e.deliverOneLeadEdit(ctx, mc, task, repo, head, row, recovering, branchConfirmed, screen); err != nil {
 			return leadMetadataDeliveryError{field: row.Field, cause: err}
 		}
 	}
@@ -213,7 +185,8 @@ func (e *Engine) handBackLeadGitHubEdits(ctx context.Context, task *store.Task, 
 // only on proof. An unproven write retains the journal and surfaces the
 // original bounded cause — never a blind replay.
 func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, task *store.Task,
-	repo config.Repo, head string, row store.LeadGitHubEditRow, recovering, branchConfirmed bool) error {
+	repo config.Repo, head string, row store.LeadGitHubEditRow, recovering, branchConfirmed bool,
+	screen leadPrivateWriteScreen) error {
 	if row.Candidate != "" && row.Candidate != head {
 		return fmt.Errorf("%w: %s edit is bound to a different candidate", store.ErrLeadEditConflict, row.Field)
 	}
@@ -274,20 +247,35 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 	if deliveredBodyMatches(actual, desired) {
 		return e.markLeadEditDone(ctx, task, row, head)
 	}
-	// The exact payload is about to be written to the public field: refuse
-	// anything that quotes the task's private reply or steering context.
-	// The credential inventory was already screened against the
-	// authoritative text inside the resolver; the stateless outbound privacy
-	// judge carries no per-task transcript envelope, so the private-context
-	// screen runs here against the task's carried texts. A confirmed quote
-	// defers the write fail-closed with the same ambiguous cause as before:
-	// the journal is retained and nothing is written.
-	if leadQuotesPrivateContext(desired, task) {
+	// The exact payload is about to be written to the public field: run the
+	// private write screen before binding or writing anything. A suspect
+	// screen (history unavailable, over budget, or unpatterning) defers the
+	// write with one bounded static cause, keeps the journal pending at its
+	// phase-valid effect, and never claims a confirmed quote — the screen
+	// itself could not be proven complete. A confirmed quote of the task's
+	// private reply or steering context (carried or historical) defers the
+	// write fail-closed with the ambiguous cause and retires on recovery.
+	// The stateless outbound judge then adds the shape-level sweep (secret
+	// keys, block scalars, egress URL forms, paths) that the resolver's
+	// occurrence-local provenance check does not cover.
+	if screen.suspect != "" {
+		return errors.New("the private reply history could not be screened, so the write was deferred; retry the metadata delivery")
+	}
+	if screen.quotesPrivateTranscript(desired) {
 		ambiguous := leadMetadataAmbiguousError(
 			"the authorized text quotes private reply material that must never be written to GitHub")
 		if recovering && row.Candidate != "" {
 			return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
 				"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
+		}
+		return ambiguous
+	}
+	if safe := (audit.Privacy{}).Text(desired); safe.Reason() != "" {
+		ambiguous := leadMetadataAmbiguousError(
+			"the authorized text carries material the outbound privacy sweep cannot prove safe for GitHub")
+		if recovering && row.Candidate != "" {
+			return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
+				"GitHub metadata recovery stopped before rewriting unprovable material. Propose the edit from the current remote text."))
 		}
 		return ambiguous
 	}

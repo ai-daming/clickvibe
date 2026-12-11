@@ -8,14 +8,121 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
+
+// resolveExtraReply resolves one more attention with an additional private
+// reply, so the text lives only in the durable reply history: the task's
+// carried ReplyText stays the fixture reply. Resolving BEFORE the authorizing
+// seedReply keeps the cited attention the latest resolved human reply.
+func resolveExtraReply(t *testing.T, db *store.Store, task store.Task, reply string) {
+	t.Helper()
+	err := db.Change(context.Background(), func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, hitl.KindNeedsInput, "更早的阻塞"); err != nil {
+			return err
+		}
+		open, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(open, hitl.ChannelControlAPI, reply)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// metadataFixtureWithHistory is metadataFixture with prior private replies
+// resolved before the authorizing reply, so they survive only in the
+// durable reply history.
+func metadataFixtureWithHistory(t *testing.T, reply string, prior []string) (*Engine, *metadataHost, store.Task, config.Repo, string) {
+	t.Helper()
+	engine, _, w, _, _, _, db, task, repo := concludeFixture(t, 5)
+	for _, older := range prior {
+		resolveExtraReply(t, db, task, older)
+	}
+	task = seedReply(t, db, task, reply)
+	repo.Repo = task.Repo
+	ws, err := w.Prepare(t.Context(), repo, task.IssueNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := w.Head(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &metadataHost{fakePRHost: &fakePRHost{issueState: "open"}}
+	host.issue = discovery.Issue{Repo: task.Repo, Number: task.IssueNumber, State: "open", Body: "old body"}
+	host.prMeta = merge.PullRequest{
+		Number: task.PRNumber, URL: "https://example.test/pull/" + strconv.Itoa(task.PRNumber),
+		Title: "old title", State: "open", HeadBranch: task.Branch, HeadSHA: head,
+		BaseBranch: repo.BaseBranch, SameRepositoryHead: true,
+	}
+	engine.GitHub = host
+	return engine, host, task, repo, head
+}
+
+// persistEditsCitingLatest journals the plan citing the task's latest
+// resolved reply as its authorizing attention.
+func persistEditsCitingLatest(t *testing.T, db *store.Store, task store.Task, edits *leadGitHubEdits) {
+	t.Helper()
+	err := db.Change(context.Background(), func(tx *store.Tx) error {
+		latest, err := tx.LatestAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		edits.AttentionID = latest.ID
+		return persistLeadGitHubEdits(tx, current, edits)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// enqueueLeadMailboxReply retains one delivered Lead-mailbox human reply
+// with the exact typed payload the reply route persists.
+func enqueueLeadMailboxReply(t *testing.T, db *store.Store, task store.Task, reply string) {
+	t.Helper()
+	payload, err := json.Marshal(store.LeadReply{Message: reply, Phase: store.NeedsInput})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(context.Background(), func(tx *store.Tx) error {
+		actor := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead"}
+		if err := tx.CreateActor(&actor); err != nil && !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+		message, err := tx.EnqueueActorMessage(store.ActorMessage{
+			TaskID:    task.ID,
+			ToActorID: store.LeadActorID(task.ID),
+			Kind:      store.MailboxHumanReply,
+			Payload:   payload,
+		})
+		if err != nil {
+			return err
+		}
+		return tx.MarkActorMessagesDelivered(task.ID, store.LeadActorID(task.ID), []int64{message.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Illustrative values only: the authoritative field text is a documentation
 // example URL with credential-like userinfo, exactly like production
@@ -467,5 +574,208 @@ func TestLeadGitHubMetadataExactPathRecoveryReplaysResolvedTarget(t *testing.T) 
 	}
 	if current.PendingEffect != "push:"+head {
 		t.Fatalf("journal was not handed back: %q", current.PendingEffect)
+	}
+}
+
+// A superseded reply that survives only in the resolved-attention history is
+// still private: a payload quoting it must be refused with zero writes and a
+// bounded cause that never echoes the quoted text.
+func TestLeadGitHubMetadataScreenRefusesSupersededHistoryReply(t *testing.T) {
+	superseded := "旧的私密回复不要写进正文"
+	engine, host, task, repo, head := metadataFixtureWithHistory(t, "改成新的描述", []string{superseded})
+	ctx := t.Context()
+	persistEditsCitingLatest(t, engine.Store, task, &leadGitHubEdits{
+		IssueBody: &githubTextEdit{Expected: "old body", Desired: "old body\n\n" + superseded},
+	})
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+	if !errors.Is(err, errLeadMetadataAmbiguous) || !errors.Is(err, errLeadMetadataConflict) {
+		t.Fatalf("superseded history reply must be refused: %v", err)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("history reply quote wrote %d times", host.issueBodyEdits)
+	}
+	if cause := err.Error(); strings.Contains(cause, superseded) || strings.ContainsAny(cause, "\r\n") {
+		t.Fatalf("rejection diagnostic echoed the private history: %q", cause)
+	}
+	for _, row := range metadataBodyRows(t, engine.Store, task.ID) {
+		if row.Field == store.LeadEditIssueBody && row.State != "pending" {
+			t.Fatalf("history quote changed the row state to %s", row.State)
+		}
+	}
+}
+
+// A retained Lead-mailbox human reply is private even after its attention
+// (and the task's carried ReplyText) moved on.
+func TestLeadGitHubMetadataScreenRefusesRetainedMailboxReply(t *testing.T) {
+	engine, host, task, repo, head := metadataFixture(t, "改成新的描述")
+	ctx := t.Context()
+	retained := "邮箱里留过的话也保密"
+	enqueueLeadMailboxReply(t, engine.Store, task, retained)
+	persistEdits(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1,
+		IssueBody:   &githubTextEdit{Expected: "old body", Desired: "old body\n\n" + retained},
+	})
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+	if !errors.Is(err, errLeadMetadataAmbiguous) || !errors.Is(err, errLeadMetadataConflict) {
+		t.Fatalf("retained mailbox reply must be refused: %v", err)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("mailbox reply quote wrote %d times", host.issueBodyEdits)
+	}
+	if cause := err.Error(); strings.Contains(cause, retained) || strings.ContainsAny(cause, "\r\n") {
+		t.Fatalf("rejection diagnostic echoed the mailbox reply: %q", cause)
+	}
+}
+
+// Multiline private text is screened line by line, and a quote reflowed
+// across whitespace (a line break folded into spaces) still matches.
+func TestLeadGitHubMetadataScreenRefusesMultilineQuotes(t *testing.T) {
+	for name, payload := range map[string]string{
+		"single line": "old body\n\n第二行也有凭据内容",
+		"reflowed":    "old body\n\n第一行私密说明 第二行也有凭据内容 第三行收尾",
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine, host, task, repo, head := metadataFixture(t, "第一行私密说明\n第二行也有凭据内容\n第三行收尾")
+			ctx := t.Context()
+			persistEdits(t, engine.Store, task, &leadGitHubEdits{
+				AttentionID: 1,
+				IssueBody:   &githubTextEdit{Expected: "old body", Desired: payload},
+			})
+			current, err := engine.Store.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+			if !errors.Is(err, errLeadMetadataAmbiguous) || !errors.Is(err, errLeadMetadataConflict) {
+				t.Fatalf("multiline private quote must be refused: %v", err)
+			}
+			if host.issueBodyEdits != 0 {
+				t.Fatalf("multiline quote wrote %d times", host.issueBodyEdits)
+			}
+			if cause := err.Error(); strings.Contains(cause, "凭据") || strings.Contains(cause, "私密") || strings.ContainsAny(cause, "\r\n") {
+				t.Fatalf("rejection diagnostic echoed the private lines: %q", cause)
+			}
+		})
+	}
+}
+
+// Short ordinary replies still match only at whole-token boundaries: an
+// embedded run inside a longer word must not withhold an unrelated payload,
+// while a genuine whole-token quote must be refused.
+func TestLeadGitHubMetadataScreenShortWordBoundary(t *testing.T) {
+	engine, host, task, repo, head := metadataFixture(t, "go")
+	ctx := t.Context()
+	persistEdits(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1,
+		IssueBody:   &githubTextEdit{Expected: "old body", Desired: "old body\n\nThe golang toolchain cycles in the documented example."},
+	})
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err != nil {
+		t.Fatalf("embedded short word must not withhold the payload: %v", err)
+	}
+	if host.issueBodyEdits != 1 {
+		t.Fatalf("embedded short word blocked the write: %d", host.issueBodyEdits)
+	}
+
+	engine, host, task, repo, head = metadataFixture(t, "go")
+	persistEdits(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1,
+		IssueBody:   &githubTextEdit{Expected: "old body", Desired: "old body\n\nPlease go ahead with the authorized update."},
+	})
+	current, err = engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+	if !errors.Is(err, errLeadMetadataAmbiguous) {
+		t.Fatalf("whole-token short reply quote must be refused: %v", err)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("whole-token short quote wrote %d times", host.issueBodyEdits)
+	}
+}
+
+// When the reply history cannot be read the screen fails closed: the write
+// defers with a bounded static diagnostic, the journal stays pending at the
+// metadata effect, and nothing claims a confirmed quote.
+func TestLeadGitHubMetadataScreenDefersWhenHistoryUnreadable(t *testing.T) {
+	engine, host, task, repo, head := metadataFixture(t, "改成新的描述")
+	ctx := t.Context()
+	persistEdits(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1,
+		IssueBody:   &githubTextEdit{Expected: "old body", Desired: "old body\n\nMaintainer note added by the authorized update."},
+	})
+	if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("DROP TABLE attentions")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+	if err == nil || !strings.Contains(err.Error(), "could not be screened") {
+		t.Fatalf("unreadable history must defer the write: %v", err)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("deferred write applied %d times", host.issueBodyEdits)
+	}
+	// The journal stays pending and the task effect is untouched: the
+	// ordinary push-phase delivery can retry the screen when the store is
+	// healthy again.
+	for _, row := range metadataBodyRows(t, engine.Store, task.ID) {
+		if row.Field == store.LeadEditIssueBody && row.State != "pending" {
+			t.Fatalf("deferred write changed the row state to %s", row.State)
+		}
+	}
+	if current.PendingEffect != "" {
+		t.Fatalf("deferred write moved the task effect: %q", current.PendingEffect)
+	}
+}
+
+// History over the screening budget also defers the write: the probe reads
+// one entry past the bound so a task sitting exactly at the bound stays
+// deliverable.
+func TestLeadGitHubMetadataScreenDefersWhenHistoryOverCap(t *testing.T) {
+	prior := make([]string, 0, 64)
+	for i := 0; i < 64; i++ {
+		prior = append(prior, fmt.Sprintf("历史回复-%02d-不同内容", i))
+	}
+	engine, host, task, repo, head := metadataFixtureWithHistory(t, "改成新的描述", prior)
+	ctx := t.Context()
+	persistEditsCitingLatest(t, engine.Store, task, &leadGitHubEdits{
+		IssueBody: &githubTextEdit{Expected: "old body", Desired: "old body\n\nMaintainer note added by the authorized update."},
+	})
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
+	if err == nil || !strings.Contains(err.Error(), "could not be screened") {
+		t.Fatalf("over-budget history must defer the write: %v", err)
+	}
+	if host.issueBodyEdits != 0 {
+		t.Fatalf("deferred write applied %d times", host.issueBodyEdits)
+	}
+	for _, row := range metadataBodyRows(t, engine.Store, task.ID) {
+		if row.Field == store.LeadEditIssueBody && row.State != "pending" {
+			t.Fatalf("deferred write changed the row state to %s", row.State)
+		}
+	}
+	if current.PendingEffect != "" {
+		t.Fatalf("deferred write moved the task effect: %q", current.PendingEffect)
 	}
 }
