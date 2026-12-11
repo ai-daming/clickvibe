@@ -151,6 +151,41 @@ func TestRemoteTipPersistentConnectRefusalCarriesWaitable(t *testing.T) {
 	}
 }
 
+// TestRemoteTipParentDeadlineCarriesWaitable proves a read whose own caller
+// budget runs out mid-attempt reports a waitable deadline, not a bare one:
+// the pre-write read of Publish hands remoteTip exactly such a budget.
+func TestRemoteTipParentDeadlineCarriesWaitable(t *testing.T) {
+	newGitErrorShim(t)
+	mq, remote, _ := newFixture(t)
+	t.Setenv("MQ_SHIM_VERB", "ls-remote")
+	t.Setenv("MQ_SHIM_HANG", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := mq.remoteTip(ctx, remote, "refs/heads/dev")
+	if err == nil {
+		t.Fatal("a hung ls-remote must fail once the caller budget runs out")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline identity lost: %v", err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("caller-budget deadline class = (%s, %v), want waitable", class, ok)
+	}
+}
+
+// TestInspectBudgetExhaustedIsWaitable pins the one branch of the remote
+// branch read that does not pass through a git command's own record: a read
+// ladder that overran its whole budget is as waitable as each of its attempts.
+func TestInspectBudgetExhaustedIsWaitable(t *testing.T) {
+	err := errInspectBudgetExhausted()
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "total budget") {
+		t.Fatalf("budget exhaustion lost its identity or wording: %v", err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("budget exhaustion class = (%s, %v), want waitable", class, ok)
+	}
+}
+
 // newGitErrorShim prepends a PATH git shim that intercepts one verb. The
 // intercepted verb either hangs forever (MQ_SHIM_HANG=1) or prints
 // MQ_SHIM_STDERR to stderr and exits MQ_SHIM_CODE (default 128); every other
@@ -304,31 +339,44 @@ func TestFailKeepsFailureClass(t *testing.T) {
 	}
 }
 
-// TestCheckProxyFailureCarriesWaitableClass proves a recognized proxy refusal
-// takes the queued-delivery route carrying the waitable class, in both the
-// legacy curl wording and the newer contraction newer libcurl prints.
-func TestCheckProxyFailureCarriesWaitableClass(t *testing.T) {
+// TestCheckProxyFailureCarriesTheSharedClass proves a recognized proxy
+// failure takes the queued-delivery route carrying the class the shared
+// classifier gives the same record: proxy authentication needs a human, and
+// everything else that leaves the change queued resolves by waiting. The
+// route is the same for all of them.
+func TestCheckProxyFailureCarriesTheSharedClass(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	g := Git{Proxy: config.Proxy{URL: "http://proxy.invalid:3128"}}
 	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
 	for _, tc := range []struct {
-		name   string
-		detail string
+		name, detail string
+		want         gitexec.FailureClass
 	}{
-		{"older curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server"},
-		{"newer curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server"},
+		{"older curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", gitexec.FailureWaitable},
+		{"newer curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server", gitexec.FailureWaitable},
+		{"proxy gateway answer", "curl: (7) CONNECT tunnel failed, response 504", gitexec.FailureWaitable},
+		{"proxy tunnel cut", "curl: (56) Proxy CONNECT aborted due to timeout", gitexec.FailureWaitable},
+		{"proxy name unresolved", "curl: (5) Could not resolve proxy: proxy.invalid", gitexec.FailureWaitable},
+		{"proxy authentication", "curl: (56) CONNECT tunnel failed, response 407", gitexec.FailureNeedsHuman},
+		{"proxy authentication code", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Received HTTP code 407 from proxy after CONNECT", gitexec.FailureNeedsHuman},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.detail)
 			err := g.Check(t.Context(), c, `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 19`)
 			if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrCheckFailed) {
-				t.Fatalf("proxy refusal took the wrong route: %v", err)
+				t.Fatalf("proxy failure took the wrong route: %v", err)
 			}
-			if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
-				t.Fatalf("proxy refusal class = (%s, %v), want waitable", class, ok)
+			if class, ok := gitexec.FailureClassOf(err); !ok || class != tc.want {
+				t.Fatalf("proxy failure class = (%s, %v), want %s", class, ok, tc.want)
 			}
-			if !strings.Contains(err.Error(), strings.TrimPrefix(tc.detail, "curl: (7) ")) {
-				t.Fatalf("cause lost the actionable detail: %q", err.Error())
+			// The same record read by the shared classifier directly must
+			// agree with what the check reported for it. The check hands the
+			// classifier the record without the curl tool prefix.
+			if shared := gitexec.ClassifyEvidence(checkCurlError.ReplaceAllString(tc.detail, "")); shared != tc.want {
+				t.Fatalf("shared classifier says %s for the same record, want %s", shared, tc.want)
+			}
+			if strings.Contains(err.Error(), "\n") {
+				t.Fatalf("cause must stay single-line: %q", err.Error())
 			}
 		})
 	}

@@ -510,7 +510,22 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	if errors.As(err, &ge) && staleInfoPattern.MatchString(ge.stdout) {
 		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", safeTarget(qual), candidate.Base, ErrBaseMoved)
 	}
-	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
+	// The outcome of any other failed push is unknown as well. The class of
+	// the failure rides along as information only: this write is reconciled
+	// before anything is replayed, whatever its class.
+	publishErr := fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
+	if class, ok := gitexec.FailureClassOf(err); ok {
+		return gitexec.WithFailureClass(publishErr, class)
+	}
+	return publishErr
+}
+
+// errInspectBudgetExhausted reports a read ladder that overran the whole
+// probe budget. Like each of its attempts, a remote read that ran out of its
+// budget resolves by waiting, so the error carries the waitable class.
+func errInspectBudgetExhausted() error {
+	return gitexec.WaitableDeadline(fmt.Errorf(
+		"mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded))
 }
 
 // InspectOptions tunes one Inspect call. The zero value keeps the
@@ -593,7 +608,7 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string, 
 	stopProbe()
 	if err != nil {
 		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
-			return "", false, fmt.Errorf("mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded)
+			return "", false, errInspectBudgetExhausted()
 		}
 		return "", false, fail(err, "read remote branch")
 	}
@@ -743,9 +758,12 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		detail := capture.detail
 		capture.mu.Unlock()
 		if detail != "" {
-			// A recognized proxy refusal is a network failure by definition,
-			// so it carries the waitable class.
-			return gitexec.WithFailureClass(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), gitexec.FailureWaitable)
+			// The recognized proxy record is the evidence the shared
+			// classifier reads, so the class is the one every other Git path
+			// reports for the same record: proxy authentication needs a
+			// human, while a refused connection, a cut tunnel or a gateway
+			// answer resolves by waiting. The route is the same for all.
+			return gitexec.ClassifyFailure(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), detail)
 		}
 		return failed("")
 	}
