@@ -525,10 +525,13 @@ type InspectOptions struct {
 const (
 	// Candidate transfer and checks share this budget in the queue.
 	candidateCheckTimeout = 20 * time.Minute
+	// One remote ref read (ls-remote) keeps a two-minute attempt: a slow but
+	// healthy route answers in tens of seconds, and a shorter attempt cut off
+	// requests that were about to succeed.
+	remoteRefAttemptTimeout = 2 * time.Minute
 	// Publish preflight has its own read budget inside the conditional write
-	// phase, leaving time for the push itself.
-	publishRefReadTimeout   = 45 * time.Second
-	remoteRefAttemptTimeout = 15 * time.Second
+	// phase, leaving time for the push itself. It never cuts one attempt short.
+	publishRefReadTimeout = remoteRefAttemptTimeout
 
 	// inspectProbeTimeout bounds the initial ls-remote probe including its
 	// internal read retries.

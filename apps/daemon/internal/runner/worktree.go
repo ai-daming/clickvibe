@@ -193,7 +193,10 @@ func (res gitResult) exitError(command string) error {
 	}
 }
 
-const gitCommandTimeout = 60 * time.Second
+// gitCommandTimeout covers every worktree Git command, including a remote
+// fetch or push. A slow but healthy route answers in tens of seconds, so one
+// attempt keeps two minutes instead of cutting off a request about to succeed.
+const gitCommandTimeout = 2 * time.Minute
 
 func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
@@ -461,9 +464,9 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
-// baseFetchBudget allows three one-minute attempts plus the default backoff
+// baseFetchBudget allows three two-minute attempts plus the default backoff
 // and cleanup, while bounding time spent on the network under the cache lock.
-const baseFetchBudget = 3*time.Minute + 5*time.Second
+const baseFetchBudget = 3*gitCommandTimeout + 5*time.Second
 
 // fetchBaseRef fetches the exact branch into the cache's FETCH_HEAD, then
 // refreshes the tracking ref shared by the managed worktrees. The caller

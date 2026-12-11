@@ -541,7 +541,9 @@ func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) e
 	return errors.New(gitCommandCause(stderr, err))
 }
 
-const gitFetchTimeout = 30 * time.Second
+// A snapshot fetch on a slow but healthy route takes tens of seconds, so the
+// budget keeps two minutes; a shorter one cut off requests about to succeed.
+const gitFetchTimeout = 2 * time.Minute
 
 func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) error {
 	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
