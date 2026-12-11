@@ -320,7 +320,8 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 		syncErr := errors.Join(dst.Sync(), dst.Close())
 		if copyErr != nil {
 			_ = scope.Remove(tmpRel)
-			return ArtifactRef{}, errors.Join(copyErr, syncErr)
+			return ArtifactRef{}, fmt.Errorf("runlog: retain artifact content: %s",
+				artifactCauseLine(errors.Join(copyErr, syncErr).Error()))
 		}
 		if syncErr != nil {
 			_ = scope.Remove(tmpRel)
@@ -472,22 +473,25 @@ func copyArtifactContent(dst, src *os.File, size int64) error {
 	if _, err := io.CopyN(dst, src, size); err != nil {
 		return fmt.Errorf("runlog: copy artifact content: %w", err)
 	}
-	return nil
+	// The dense pass ends on the same check as the extent pass, so a source
+	// that moved under the copy fails the retention on every platform.
+	return finalizeArtifactCopy(dst, src, size)
 }
 
 // finalizeArtifactCopy materializes a trailing hole and verifies that the
 // destination holds exactly the recorded size of an unchanged source. Every
 // deviation is an error: a destination past the recorded size or a source
 // that moved under the copy must fail the retention, never publish short or
-// padded evidence.
+// padded evidence. Its causes are bounded single lines like every other
+// runlog failure, whatever the underlying PathError carries.
 func finalizeArtifactCopy(dst, src *os.File, size int64) error {
 	if info, err := dst.Stat(); err != nil {
-		return err
+		return fmt.Errorf("runlog: stat artifact copy: %s", artifactCauseLine(err.Error()))
 	} else if info.Size() > size {
 		return errors.New("runlog: artifact destination grew beyond the recorded size")
 	} else if info.Size() < size {
 		if err := dst.Truncate(size); err != nil {
-			return err
+			return fmt.Errorf("runlog: size artifact copy: %s", artifactCauseLine(err.Error()))
 		}
 	}
 	if info, err := src.Stat(); err != nil || info.Size() != size {

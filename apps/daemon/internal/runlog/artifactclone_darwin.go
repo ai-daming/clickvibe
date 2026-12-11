@@ -23,11 +23,16 @@ import (
 // A clone carries every attribute of its source, so the fast path is taken
 // only for a plain regular file without file flags: an inherited immutable
 // or append-only flag would put the temp file beyond the reach of the step
-// that normalizes it and of the removal a failed attempt needs. Every other
-// refusal — another volume, a volume without clones, any other error — is
-// reported the same way, with errArtifactCloneUnavailable, and the caller
-// falls back to the streaming copy. A success means the temp file holds
-// exactly the recorded size and reads like a streamed copy.
+// that normalizes it and of the removal a failed attempt needs.
+//
+// Every error means the caller has no usable clone. A refusal before a clone
+// exists — another volume, a volume without clones, any other error — and a
+// clone that does not hold the recorded size are reported with
+// errArtifactCloneUnavailable; a failure to normalize or persist an existing
+// clone is reported as the retention failure it is. Either way the caller
+// removes what is left and falls back to the streaming copy. A success means
+// the temp file holds exactly the recorded size and reads like a streamed
+// copy.
 func cloneArtifact(scope *os.Root, tmpRel string, src *os.File, size int64) error {
 	unavailable := func(cause error) error {
 		return fmt.Errorf("%w: %s", errArtifactCloneUnavailable, artifactCauseLine(cause.Error()))
