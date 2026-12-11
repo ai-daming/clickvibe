@@ -65,9 +65,9 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 		{"legacy", historicalReply, "complete", 1, false, true},
 		{"current", currentReply, "complete", 1, false, true},
 		{"clipped", currentReply, "truncated", 1, false, false},
-		// History over cap fails the one pre-write snapshot closed, so even
-		// benign stderr prose is withheld from the post warning.
-		{"overcap", "transient backend outage", "complete", 65, false, false},
+		// Issue #406: reply history past the old envelope cap no longer fails
+		// the cause closed, so the diagnosis renders unchanged.
+		{"overcap", "transient backend outage", "complete", 65, false, true},
 		// The single POST is killed while awaiting the response: the comment
 		// may or may not have landed, so the write outcome stays uncertain
 		// and the durable attempted-ref claim must keep every later poll
@@ -137,10 +137,14 @@ esac
 			if strings.Contains(err.Error(), "HTTP 503") != tc.wantStatus {
 				t.Fatal("unexpected status attribution")
 			}
-			for _, formatted := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
-				if strings.Contains(formatted, tc.reply) || strings.Contains(formatted, "gh: denied") {
-					t.Fatal("private stderr in warning")
-				}
+			// Issue #406: a complete, evaluated stderr quoting the human reply
+			// renders it (secret-redacted, bounded); a truncated capture is
+			// still never evaluated.
+			if tc.source == "complete" && !strings.Contains(err.Error(), tc.reply) {
+				t.Fatalf("warning withheld the quoted human reply from the complete capture: %v", err)
+			}
+			if tc.source == "truncated" && strings.Contains(err.Error(), tc.reply) {
+				t.Fatalf("warning evaluated a truncated capture: %v", err)
 			}
 			for range 2 {
 				requireReconcileOK(t, poller.Tick(ctx))
@@ -165,7 +169,7 @@ esac
 					t.Errorf("prompt missing %q: %s", want, body)
 				}
 			}
-			for _, unwanted := range []string{tc.reply, "untrusted phase", "(HTTP 502)", task.PRURL, "/resolve-unmerged"} {
+			for _, unwanted := range []string{"untrusted phase", "(HTTP 502)", task.PRURL, "/resolve-unmerged"} {
 				if strings.Contains(body, unwanted) {
 					t.Errorf("prompt contains %q: %s", unwanted, body)
 				}
@@ -399,7 +403,7 @@ func bindReconcilePause(t *testing.T, ctx context.Context, db *store.Store, task
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
-		refs := map[string]string{store.AttentionCauseRef: audit.BindPauseCause(ctx, tx, current, cause)}
+		refs := map[string]string{store.AttentionCauseRef: audit.BindPauseCause(current, cause)}
 		return tx.NewReconcileAttention(current, prompt, refs)
 	}))
 	attention, err := db.OpenAttention(ctx, task.ID)
@@ -532,8 +536,8 @@ exit 1
 			}
 			if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &diagnostic) || !strings.Contains(err.Error(), operation) ||
 				!strings.Contains(err.Error(), "HTTP 503") || !strings.Contains(err.Error(), "cancel=deadline") ||
-				strings.Contains(err.Error(), historical) {
-				t.Fatal("GET backoff warning did not preserve safe evidence and deadline or exposed task-private evidence")
+				!strings.Contains(err.Error(), historical) {
+				t.Fatal("GET backoff warning lost the safe deadline and evaluated evidence or withheld the quoted reply")
 			}
 			got, err := os.ReadFile(counter)
 			requireReconcileOK(t, err)

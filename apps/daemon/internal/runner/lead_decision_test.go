@@ -90,6 +90,7 @@ func TestLeadDecisionDefersToUnseenReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	replies := 0
+	var publicText string
 	for _, event := range events {
 		switch event.Type {
 		case "attention.changed":
@@ -104,14 +105,22 @@ func TestLeadDecisionDefersToUnseenReply(t *testing.T) {
 				reply.Status != "done" || reply.Text == "" {
 				t.Fatalf("invalid reply event: %+v", reply)
 			}
+			publicText = reply.Text
 		}
-		if event.Type != "task.updated" && (strings.Contains(string(event.Payload), newer) ||
-			strings.Contains(string(event.Payload), "opaqueFixtureSecret") || strings.Contains(string(event.Payload), "private plan body")) {
+		if event.Type != "task.updated" && (strings.Contains(string(event.Payload), "opaqueFixtureSecret") ||
+			strings.Contains(string(event.Payload), "private plan body")) {
 			t.Fatalf("private data in %s: %s", event.Type, event.Payload)
 		}
 	}
 	if replies != 1 {
 		t.Fatalf("got %d reply events, want 1", replies)
+	}
+	// Issue #406: the published Lead reply renders the quoted human reply
+	// instead of withholding wholesale, while the credential inside it stays
+	// redacted (by the sweep or the summarizer's marker).
+	if !strings.Contains(publicText, newer) || strings.Contains(publicText, "opaqueFixtureSecret") ||
+		(!strings.Contains(publicText, "[REDACTED]") && !strings.Contains(publicText, "[凭据已省略]")) {
+		t.Fatalf("Lead public reply lost the quoted human reply or its credential redaction: %q", publicText)
 	}
 }
 

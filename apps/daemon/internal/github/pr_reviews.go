@@ -14,25 +14,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
 
-type PRReviewRequest struct {
-	Head, Event, Body, Marker string
-	Findings                  []PRReviewFinding
-}
+type PRReviewRequest = codehost.ChangeReviewRequest
 
-type PRReviewFinding struct {
-	Path string
-	Line int
-	Body string
-}
+type PRReviewFinding = codehost.ChangeReviewFinding
 
-type PRReviewResult struct {
-	ID   int64
-	Note error
-}
+type PRReviewResult = codehost.ChangeReviewResult
 
 const (
 	prReviewHistorical = "The pull request head has changed. This review is a comment on the reviewed commit."

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -151,10 +152,20 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 			return err
 		}
 		writeErr := e.GitHub.UpdatePRBody(ctx, repo, task.PRNumber, body)
-		if writeErr != nil && !github.IsTransientPRBodyUpdate(writeErr) {
+		recovery := codehost.BodyWriteRecoveryFor(writeErr)
+		readback := recovery == codehost.BodyWriteReadbackOnly
+		if writeErr != nil && recovery == codehost.BodyWriteNotRecoverable {
 			return boundedPhaseCause(fmt.Errorf("write PR body: %w", writeErr))
 		}
-		if writeErr != nil && attempt < maxAttempts {
+		if writeErr != nil && readback {
+			// The known statusless GraphQL diagnostic leaves the write outcome
+			// uncertain: only the authoritative readback below may settle it.
+			// Honor cancellation before the new read; never back off for a
+			// replay — this class is never replayed automatically.
+			if err := ctx.Err(); err != nil {
+				return boundedPhaseCause(fmt.Errorf("waiting to reconcile the PR body update: %w: %w", err, writeErr))
+			}
+		} else if writeErr != nil && attempt < maxAttempts {
 			timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
 			select {
 			case <-ctx.Done():
@@ -178,6 +189,13 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 		}
 		if writeErr == nil || deliveredBodyMatches(pr.Body, body) {
 			return e.recordDeliveredPR(ctx, task, pr, head)
+		}
+		if readback {
+			// The readback proved the requested body absent (stale or
+			// human-modified). This diagnostic is never replayed: keep the
+			// pending update_pr_body intent and surface the bounded original
+			// cause — a human decides on any retry.
+			return boundedPhaseCause(fmt.Errorf("PR body update not confirmed, the update stays pending: %w", writeErr))
 		}
 		// Readback proved the requested change absent. Recheck the journal
 		// and Lead input together before admitting another write.

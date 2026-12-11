@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/webauth"
@@ -53,7 +53,7 @@ type Options struct {
 	Repo                func(context.Context, string) (config.Repo, string, error)
 	UpdateRepo          func(context.Context, *store.Tx, string, string, []byte) (config.Repo, string, error)
 	RequestScan         func(repo string)
-	CreateIssue         func(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
+	CreateIssue         func(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
 	CheckReviewTakeover func(context.Context, store.Task, store.ReviewBinding) (store.ReviewObservation, error)
 	ApplyAction         func(context.Context, *store.Tx, string, string, []byte) (store.Task, error)
 	Stats               func(context.Context, time.Duration) (any, error)

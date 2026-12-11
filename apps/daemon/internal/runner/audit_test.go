@@ -431,17 +431,15 @@ func TestExecutionAuditReconcileUsesLiveCauseWithFeedbackOff(t *testing.T) {
 // with the attention as the reserved versioned ref tied to the exact
 // attention revision, so both HITL routes and a restarted poller render the
 // same durable evidence — the actionable typed CLI diagnosis kept, the
-// private reply and the credential withheld. A fail-closed envelope (reply
-// history over cap) never aborts the transition and stores only the typed
-// metadata label.
+// credential surgically redacted. Reply history past the old envelope cap
+// no longer fails the cause closed (issue #406).
 func TestExecutionAuditFreshPauseBindsCauseAtomically(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		history   int
-		wantCause bool
+		name    string
+		history int
 	}{
-		{name: "healthy envelope keeps the diagnosis", wantCause: true},
-		{name: "over-cap history fails closed", history: 65},
+		{name: "healthy history keeps the diagnosis"},
+		{name: "history over the old cap keeps the diagnosis", history: 65},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, task, repo, _, _ := newReviewerFixture(t)
@@ -500,11 +498,8 @@ exit 1
 			if !ok || phase != store.Reviewing {
 				t.Fatalf("PauseEvidence ok=%v phase=%q: fresh cause did not cross SQLite atomically", ok, phase)
 			}
-			if tc.wantCause && !strings.Contains(bound.String(), "could not resolve host github.com (HTTP 502)") {
+			if !strings.Contains(bound.String(), "could not resolve host github.com (HTTP 502)") {
 				t.Errorf("bound evidence lost the safe actionable diagnosis: %q", bound.String())
-			}
-			if !tc.wantCause && (strings.Contains(bound.String(), "could not resolve host") || strings.Contains(bound.String(), "502")) {
-				t.Errorf("fail-closed envelope leaked stderr prose: %q", bound.String())
 			}
 			if strings.Contains(bound.String(), private) || strings.Contains(bound.String(), "syntheticPauseCredential") {
 				t.Errorf("bound evidence leaked private reply or credential: %q", bound.String())
@@ -797,8 +792,8 @@ func changesVerdictText(summary string) string {
 // transaction commits the Running next-round state and the sanitized
 // Review/run milestone together; the publisher drains exactly one marker
 // POST; the legacy replay entry and the durable claim never duplicate the
-// accepted marker; and the outbound evidence withholds the private reply
-// and steering the envelope judged.
+// accepted marker; and the outbound evidence keeps the quoted human reply
+// and steering while redacting credentials (issue #406).
 func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
 	engine, task, repo, _, wsDir := newReviewerFixture(t)
 	const private = "synthetic private reply from the operator"
@@ -885,8 +880,10 @@ func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(events[0].Evidence, private) {
-		t.Fatalf("review evidence leaked private content: %s", events[0].Evidence)
+	// Issue #406: the verdict summary quoting the task's own reply renders
+	// in the evidence and on the PR review, instead of a wholesale withhold.
+	if !strings.Contains(events[0].Evidence, private) {
+		t.Fatalf("review evidence lost the quoted human context: %s", events[0].Evidence)
 	}
 	stop := startRunnerAudit(t, engine.Publisher)
 	body := waitAuditPost(t, posts)
@@ -896,8 +893,10 @@ func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
 		t.Fatalf("changes-required POST = %s", body)
 	}
 	req := <-reviews
+	// Issue #406: the PR review body renders the quoted human reply from the
+	// verdict summary instead of withholding it wholesale.
 	if req.Event != "REQUEST_CHANGES" || req.Head != binding.CandidateHEAD || len(req.Findings) != 1 ||
-		!strings.Contains(req.Findings[0].Body, "add it") || strings.Contains(req.Body, private) {
+		!strings.Contains(req.Findings[0].Body, "add it") || !strings.Contains(req.Body, private) {
 		t.Fatalf("changes-required Review = %+v", req)
 	}
 

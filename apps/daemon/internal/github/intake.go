@@ -7,17 +7,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
-// IntakeIssue is the bounded view needed to detect and confirm reuse.
-type IntakeIssue struct {
-	Number int
-	Title  string
-	URL    string
-	Body   string
-	State  string
-}
+type IntakeIssue = codehost.IntakeIssue
 
 // RetryableIntakeRead is for Intake lookups only. Never apply it to a write.
 func RetryableIntakeRead(err error) bool {

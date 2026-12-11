@@ -31,6 +31,36 @@ func TestIntakeFetchUsesSeparateBudgetAndHonorsCallerDeadline(t *testing.T) {
 	}
 }
 
+func TestIntakeFetchRetriesTransientRPCTLSFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(`#!/bin/sh
+log="${0%/*}/attempts"
+n=0
+[ -e "$log" ] && n=$(cat "$log")
+n=$((n+1))
+printf '%s\n' "$n" > "$log"
+if [ "$n" = 1 ]; then
+	printf '%s\n' 'error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding the received TLS packet.' >&2
+	printf '%s\n' 'error: 29801 bytes of body are still expected' >&2
+	printf '%s\n' 'fatal: early EOF' >&2
+	exit 128
+fi
+exit 0
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewPiAgent(PiOptions{})
+	const ref = "+refs/heads/dev:refs/heads/dev"
+	if err := a.fetch(t.Context(), dir, dir, ref); err != nil {
+		t.Fatalf("transient RPC/TLS failure was not retried to success: %v", err)
+	}
+	attempts, err := os.ReadFile(filepath.Join(dir, "attempts"))
+	if err != nil || string(attempts) != "2\n" {
+		t.Fatalf("attempt log = %q (want final count 2 after one retry), err = %v", attempts, err)
+	}
+}
+
 func TestIntakeProxyReachesGitAndModelWithoutGitHubCredentials(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
