@@ -12,6 +12,8 @@ Repository-level guardrails for all coding and review agents working in `ai-dami
 - Preserve a bounded, single-line, secret-redacted cause for CLI and HTTP failures. Use bounded, context-aware retries only for transient failures on pure reads. Reconcile uncertain remote writes explicitly before any replay. [GitHub retry and diagnostic guards](apps/daemon/internal/github/retry_invariants_test.go) cover the CLI adapter.
 - Name the phase and redacted cause in failure or pause messages. Offer only recovery actions valid for the current state and pending effect. The [Feishu recovery notice matrix](apps/feishu-bridge/internal/bridge/recovery_guidance_test.go) checks those command sets.
 - Add failure-path tests when changing external I/O, error wrapping, retry logic, or user-facing failure notifications.
+- Baseline failures are failures. A test that already fails before a change, on any platform the suite runs on, is a defect to fix: reproduce it, find the root cause, and fix the code, the fixture, or the synchronization. Do not excuse it as environmental or pre-existing, do not rely on another platform's green CI, and never make it pass by skipping or loosening an assertion.
+- Hold on both platforms. The suite is developed on macOS and runs in production on Linux (Ubuntu). Platform-specific code sits behind a build tag, and a change specific to one platform leaves the other's behaviour unchanged unless the defect exists on both. Failure wording (curl, git) is matched against the production host's wording, not only the CI image's.
 
 ## Verification Commands
 - Daemon: `cd apps/daemon && go test ./...`
