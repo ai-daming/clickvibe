@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the daemon's full Go suite in separate test processes on one Linux runner."""
+"""Run the daemon's full Go suite in separate test processes on one machine."""
 
 import argparse
 from collections import Counter
@@ -21,6 +21,22 @@ SHARDS_PER_PACKAGE = {
     "internal/github": 3,
     "internal/runner": 18,
 }
+
+# The daemon launches every managed agent with a TMPDIR of about 103 bytes
+# below its state directory. A test that builds a Unix socket path from
+# t.TempDir() passes under a short TMPDIR and fails under that one, so the
+# shards run beneath a directory of at least the same length.
+MANAGED_TMPDIR_BYTES = 103
+
+
+def managed_tmpdir(scratch):
+    digits = "1409385137"
+    while True:
+        path = scratch / "state" / "agent-tmp" / "octo__demo" / "issue-1" / f"issue-1-{digits}" / "task"
+        if len(str(path)) >= MANAGED_TMPDIR_BYTES:
+            path.mkdir(parents=True)
+            return path
+        digits += "0"
 
 
 @dataclass(frozen=True)
@@ -70,7 +86,7 @@ def discover_shards(module, binaries, workers):
     return [shard for group in split + whole for shard in group]
 
 
-def run_shards(shards, test2json, workers):
+def run_shards(shards, test2json, tmpdir, workers):
     def run(shard):
         pattern = "^(" + "|".join(map(re.escape, shard.tests)) + ")$"
         if not shard.tests:
@@ -82,7 +98,7 @@ def run_shards(shards, test2json, workers):
         ]
         result = subprocess.run(
             command, cwd=shard.directory,
-            env={**os.environ, "GOMAXPROCS": "2"},
+            env={**os.environ, "GOMAXPROCS": "2", "TMPDIR": str(tmpdir)},
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
 
@@ -147,9 +163,11 @@ def main():
                 fixture.result()
                 os.environ["CLICKVIBE_TEST_DAEMON"] = str(args.fixture.resolve())
         print(f"Built test binaries and fixtures in {monotonic() - compile_started:.2f}s", flush=True)
+        tmpdir = managed_tmpdir(scratch)
         test_started = monotonic()
-        outcomes = run_shards(shards, test2json, args.workers)
-        print(f"Ran test shards in {monotonic() - test_started:.2f}s", flush=True)
+        outcomes = run_shards(shards, test2json, tmpdir, args.workers)
+        print(f"Ran test shards in {monotonic() - test_started:.2f}s "
+              f"under a {len(str(tmpdir))}-byte TMPDIR", flush=True)
 
     if args.results:
         args.results.write_text(json.dumps(outcomes) + "\n")
