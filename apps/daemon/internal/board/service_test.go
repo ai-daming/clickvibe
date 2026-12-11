@@ -483,3 +483,45 @@ func readPage(svc *Service, ctx context.Context, token string, raw string) (Page
 	}
 	return res.(Page), nil
 }
+
+func TestReadDisplaysAuthorIDWithoutStoredLabel(t *testing.T) {
+	ctx := t.Context()
+	db := openStore(t)
+	seedTask(t, db, "t-1", "acme/widget", 7)
+	createActor(t, db, "t-1:lead", "t-1", "lead")
+	svc := New(db, nil)
+	token, release, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "lead", ActorID: "t-1:lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	if _, err := db.InsertBoardPost(ctx, store.BoardPost{
+		Body: "old post", Repo: "acme/widget", Issue: 7, TaskID: "t-1",
+		AuthorRole: "worker", AuthorID: "w-legacy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"read"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Posts []struct {
+			AuthorID      string `json:"author_id"`
+			AuthorLabel   string `json:"author_label"`
+			AuthorDisplay string `json:"author_display"`
+		}
+	}
+	if err := json.Unmarshal(raw, &page); err != nil || len(page.Posts) != 1 {
+		t.Fatalf("read response = %s, error = %v", raw, err)
+	}
+	post := page.Posts[0]
+	if post.AuthorLabel != "" || post.AuthorID != "w-legacy" || post.AuthorDisplay != "w-legacy" {
+		t.Fatalf("legacy post should display its original author ID: %+v", post)
+	}
+}

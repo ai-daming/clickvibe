@@ -624,7 +624,8 @@ Usage:
   cv-board post < notes.txt
   cv-board read|post --help
 
-read lists matching posts from newest to oldest. post reads the UTF-8 body
+read lists matching posts from newest to oldest. Use author_display for the
+author name or its ID when no label is available. post reads the UTF-8 body
 from standard input, preserving newlines, up to 64 KiB. Both return JSON.
 
 Read flags (all optional):
