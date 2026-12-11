@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,83 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+// triggerDeadline is a test context whose Err flips only when fire runs, so a
+// deadline can be landed deterministically after a fake process signal
+// instead of racing a fixed timeout against process spawn latency. Before
+// firing it delegates to the wrapped parent.
+type triggerDeadline struct {
+	context.Context
+	mu    sync.Mutex
+	done  chan struct{}
+	cause error
+}
+
+func newTriggerDeadline(parent context.Context) *triggerDeadline {
+	c := &triggerDeadline{Context: parent, done: make(chan struct{})}
+	if parentDone := parent.Done(); parentDone != nil {
+		go func() {
+			select {
+			case <-parentDone:
+				c.fire(parent.Err())
+			case <-c.done:
+			}
+		}()
+	}
+	return c
+}
+
+func (c *triggerDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *triggerDeadline) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cause != nil {
+		return c.cause
+	}
+	return c.Context.Err()
+}
+
+// fire lands the deadline with the given cause exactly once.
+func (c *triggerDeadline) fire(cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cause == nil {
+		c.cause = cause
+		close(c.done)
+	}
+}
+
+// fireDeadlineWhenFileAppears lands trigger's deadline deterministically once
+// the fake gh process signals it is in place (its ready marker file exists),
+// then holds a short settle margin so the daemon has reaped the attempt and
+// entered its next phase before the deadline lands. A fixed sub-second
+// timeout instead races process spawn latency, which on macOS regularly
+// outlasts the budget and leaves the fake process killed before it recorded
+// the invocation or wrote its stderr. The wait is bounded and names the
+// missing signal when it expires.
+func fireDeadlineWhenFileAppears(t *testing.T, trigger *triggerDeadline, signal string) {
+	t.Helper()
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		signaled := false
+		for {
+			if _, err := os.Stat(signal); err == nil {
+				signaled = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !signaled {
+			t.Errorf("fake gh never signaled readiness at %s; landing the deadline anyway", signal)
+		}
+		time.Sleep(50 * time.Millisecond)
+		trigger.fire(context.DeadlineExceeded)
+	}()
+}
 
 func requireReconcileOK(t *testing.T, err error) {
 	t.Helper()
@@ -94,6 +172,7 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 			t.Setenv("TEST_GH_PRIVATE_REPLY", tc.reply)
 			t.Setenv("TEST_GH_STDERR_SOURCE", tc.source)
 			t.Setenv("TEST_GH_POST_TIMEOUT", strconv.FormatBool(tc.timeout))
+			t.Setenv("TEST_GH_READY", filepath.Join(dir, "ready"))
 			requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 case "$4:$5:$6" in
 	user:*) printf '%s\n' daemon-bot ;;
@@ -103,6 +182,7 @@ case "$4:$5:$6" in
 		printf 'gh: denied (HTTP 503): %s' "$TEST_GH_PRIVATE_REPLY" >&2
 		if [ "$TEST_GH_STDERR_SOURCE" = truncated ]; then printf ' %09000d' 0 >&2; fi
 		printf '\n' >&2
+		: > "$TEST_GH_READY"
 		if [ "$TEST_GH_POST_TIMEOUT" = true ]; then exec sleep 30; fi
 		exit 1 ;;
 	*) exit 2 ;;
@@ -111,9 +191,13 @@ esac
 			poller := &Poller{Store: db, GitHub: github.New(repoResolver(true)), Resolve: repoResolver(true)}
 			notifyCtx := ctx
 			if tc.timeout {
-				var cancel context.CancelFunc
-				notifyCtx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
-				defer cancel()
+				// Land the deadline only once the fake gh has written the POST body
+				// and its complete stderr and is parked in exec sleep: a fixed 500ms
+				// budget raced process spawn latency, which on macOS regularly
+				// outlasted it and killed the POST without any captured evidence.
+				trigger := newTriggerDeadline(ctx)
+				fireDeadlineWhenFileAppears(t, trigger, filepath.Join(dir, "ready"))
+				notifyCtx = trigger
 			}
 			err = poller.Notify(notifyCtx, attention, task)
 			var raw github.Diagnostic
@@ -523,11 +607,18 @@ case "$4:$5:$6" in
 	*) echo unexpected >> "$CLICKVIBE_224_COUNTER"; exit 80 ;;
 esac
 printf 'gh: temporary response (HTTP 503), %s\n' "$CLICKVIBE_224_HISTORY" >&2
+: > "$CLICKVIBE_224_READY"
 exit 1
 `), 0700))
 			poller := &Poller{Store: db, GitHub: github.New(nil), Resolve: repoResolver(true)}
-			readCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
-			defer cancel()
+			// Land the deadline only after the failing read has written its
+			// complete stderr and the loop is inside the read-only backoff:
+			// a fixed 350ms budget raced process spawn latency, which on
+			// macOS regularly outlasted it and left the warning without any
+			// attempt evidence behind.
+			t.Setenv("CLICKVIBE_224_READY", filepath.Join(dir, "ready"))
+			readCtx := newTriggerDeadline(ctx)
+			fireDeadlineWhenFileAppears(t, readCtx, filepath.Join(dir, "ready"))
 			err := poller.Tick(readCtx)
 			var diagnostic github.Diagnostic
 			operation := "resolve GitHub comment actor"

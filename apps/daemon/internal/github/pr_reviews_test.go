@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -349,6 +350,66 @@ func TestPublishPRReviewPatchReadFailures(t *testing.T) {
 	})
 }
 
+// writeKillContext serves the uncertain-write scenarios: the caller context
+// starts alive, is killed by fire (triggered from the fake gh's ready
+// signal), and is revived from the killed write's egress diagnostic — which
+// fires synchronously before command() returns — so the reconciliation
+// read-back that follows an uncertain write runs against a usable context,
+// the way a caller deadline reserves budget for those reads. The reported
+// deadline is far beyond the trigger, so the write is still killed by the
+// trigger alone (the fake process's spawn latency never competes with a
+// fixed caller budget) while the caller-deadline budget split in
+// createPRReview stays exercised.
+type writeKillContext struct {
+	context.Context // Background: no ambient values
+	mu              sync.Mutex
+	done            chan struct{}
+	err             error
+}
+
+func newWriteKillContext() *writeKillContext {
+	return &writeKillContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+// Deadline reports a horizon far beyond the trigger so the write budget
+// split runs, yet the trigger alone lands the kill.
+func (c *writeKillContext) Deadline() (time.Time, bool) {
+	return time.Now().Add(20 * time.Second), true
+}
+
+func (c *writeKillContext) Done() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done
+}
+
+func (c *writeKillContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+// fire lands the deadline with the given cause exactly once.
+func (c *writeKillContext) fire(cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = cause
+		close(c.done)
+	}
+}
+
+// revive returns the context to its alive state after a killed phase so the
+// next phase runs against a usable context.
+func (c *writeKillContext) revive() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		c.err = nil
+		c.done = make(chan struct{})
+	}
+}
+
 func TestPublishPRReviewReconcilesUncertainWrites(t *testing.T) {
 	matches := reviewTestResponse(12345678901, reviewTestHead, "COMMENTED", "body\n\n"+reviewTestMark)
 	wrongMarker := reviewTestResponse(2, reviewTestHead, "COMMENTED", "body\n"+reviewTestMark+" trailing")
@@ -387,9 +448,18 @@ func TestPublishPRReviewReconcilesUncertainWrites(t *testing.T) {
 			client, payloadAt := reviewTestClient(t, append(steps, tc.reads...)...)
 			ctx := t.Context()
 			if tc.post.timeout {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, time.Second)
-				defer cancel()
+				// Land the deadline only once the fake gh has written the POST
+				// payload and is parked in exec sleep, and revive the context
+				// from the killed write's egress diagnostic so the
+				// reconciliation read-back runs against a usable context (the
+				// way a caller deadline reserves budget for those reads). A
+				// fixed 1s budget instead raced process spawn latency, which
+				// on macOS regularly outlasted it and left no payload behind.
+				wkc := newWriteKillContext()
+				client.OnDiagnostic = func(_ context.Context, _ Diagnostic) { wkc.revive() }
+				fireWhenFileAppears(t, filepath.Join(os.Getenv("REVIEW_TEST_DATA"), "2.input"),
+					func() { wkc.fire(context.DeadlineExceeded) })
+				ctx = wkc
 			}
 			result, err := client.PublishPRReview(ctx, config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("COMMENT"))
 			payloadAt(2)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,83 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+// triggerDeadline is a test context whose Err flips only when fire runs, so a
+// deadline can be landed deterministically after a fake process signal
+// instead of racing a fixed timeout against process spawn latency. Before
+// firing it delegates to the wrapped parent.
+type triggerDeadline struct {
+	context.Context
+	mu    sync.Mutex
+	done  chan struct{}
+	cause error
+}
+
+func newTriggerDeadline(parent context.Context) *triggerDeadline {
+	c := &triggerDeadline{Context: parent, done: make(chan struct{})}
+	if parentDone := parent.Done(); parentDone != nil {
+		go func() {
+			select {
+			case <-parentDone:
+				c.fire(parent.Err())
+			case <-c.done:
+			}
+		}()
+	}
+	return c
+}
+
+func (c *triggerDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *triggerDeadline) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cause != nil {
+		return c.cause
+	}
+	return c.Context.Err()
+}
+
+// fire lands the deadline with the given cause exactly once.
+func (c *triggerDeadline) fire(cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cause == nil {
+		c.cause = cause
+		close(c.done)
+	}
+}
+
+// fireDeadlineWhenFileAppears lands trigger's deadline deterministically once
+// the fake gh process signals it is in place (its ready marker file exists),
+// then holds a short settle margin so the daemon has reaped the attempt and
+// entered its next phase before the deadline lands. A fixed sub-second
+// timeout instead races process spawn latency, which on macOS regularly
+// outlasts the budget and leaves the fake process killed before it recorded
+// the invocation or wrote its stderr. The wait is bounded and names the
+// missing signal when it expires.
+func fireDeadlineWhenFileAppears(t *testing.T, trigger *triggerDeadline, signal string) {
+	t.Helper()
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		signaled := false
+		for {
+			if _, err := os.Stat(signal); err == nil {
+				signaled = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !signaled {
+			t.Errorf("fake gh never signaled readiness at %s; landing the deadline anyway", signal)
+		}
+		time.Sleep(50 * time.Millisecond)
+		trigger.fire(context.DeadlineExceeded)
+	}()
+}
 
 type closureComments struct {
 	bodies []string
@@ -41,11 +119,14 @@ func TestIssueClosureTimeoutPersistsReconciliationReason(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	callsPath := filepath.Join(dir, "calls")
+	readyPath := filepath.Join(dir, "ready")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GH_CALLS_PATH", callsPath)
+	t.Setenv("GH_READY_PATH", readyPath)
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 printf '%s\n' "$*" >> "$GH_CALLS_PATH"
 printf 'gh: connection reset after sending PATCH\nAuthorization: Bearer ghp_FIXTURE_TIMEOUT\n' >&2
+: > "$GH_READY_PATH"
 exec sleep 30
 `), 0700); err != nil {
 		t.Fatal(err)
@@ -99,8 +180,12 @@ exec sleep 30
 			return discovery.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open"}, nil
 		},
 		closeIssue: func(effectCtx context.Context, repo config.Repo, number int) error {
-			patchCtx, cancel := context.WithTimeout(effectCtx, 500*time.Millisecond)
-			defer cancel()
+			// Land the deadline only after the fake gh has written the call
+			// record and its stderr and is parked in exec sleep: a fixed
+			// 500ms budget raced process spawn latency, which on macOS
+			// regularly won and left the test without any call record.
+			patchCtx := newTriggerDeadline(effectCtx)
+			fireDeadlineWhenFileAppears(t, patchCtx, readyPath)
 			err := client.CloseIssue(patchCtx, repo, number)
 			if !errors.Is(err, context.DeadlineExceeded) || effectCtx.Err() != nil {
 				t.Fatalf("PATCH error = %v, engine context error = %v", err, effectCtx.Err())
