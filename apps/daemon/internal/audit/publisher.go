@@ -18,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const (
@@ -454,14 +455,17 @@ const maxPauseCauseRefRunes = 1024
 // pauseCausePayload is the versioned document bound under the reserved
 // attention cause ref (store.AttentionCauseRef) in the same transaction
 // that creates the attention: the exact task/revision identity, the
-// execution phase the pause replays, and the bounded already-safe cause
-// rendered by the outbound privacy envelope.
+// execution phase the pause replays, the bounded already-safe cause
+// rendered by the outbound privacy envelope, and — when the cause carries
+// external-failure evidence (gitexec.FailureClassOf) — the failure class
+// that says what has to change before the same external call can succeed.
 type pauseCausePayload struct {
-	Version  int    `json:"v"`
-	TaskID   string `json:"task"`
-	Revision int64  `json:"rev"`
-	Phase    string `json:"phase"`
-	Cause    string `json:"cause,omitempty"`
+	Version  int                  `json:"v"`
+	TaskID   string               `json:"task"`
+	Revision int64                `json:"rev"`
+	Phase    string               `json:"phase"`
+	Cause    string               `json:"cause,omitempty"`
+	Class    gitexec.FailureClass `json:"class,omitempty"`
 }
 
 // BindPauseCause renders one fresh pause cause through the stateless
@@ -472,13 +476,17 @@ type pauseCausePayload struct {
 // rendering is stateless and the ref then carries the typed cause, or the
 // empty metadata-only payload for a nil cause.
 func BindPauseCause(task store.Task, cause error) string {
-	return encodePauseCause(pauseCausePayload{
+	payload := pauseCausePayload{
 		Version:  pauseCauseVersion,
 		TaskID:   task.ID,
 		Revision: task.Revision,
 		Phase:    ReconcilePhase(task),
 		Cause:    bound(Privacy{}.Diagnostic(cause).String(), maxCauseRunes),
-	})
+	}
+	if class, ok := gitexec.FailureClassOf(cause); ok {
+		payload.Class = class
+	}
+	return encodePauseCause(payload)
 }
 
 func encodePauseCause(payload pauseCausePayload) string {
@@ -500,28 +508,64 @@ func encodePauseCause(payload pauseCausePayload) string {
 // must then render metadata-only — otherwise. Prose trust is never inferred
 // from the stored prompt or its labels.
 func PauseEvidence(attention store.Attention) (phase string, cause Safe, ok bool) {
+	payload, ok := parsePauseCause(attention)
+	if !ok {
+		return "", Safe{}, false
+	}
+	return payload.Phase, Safe{text: payload.Cause}, true
+}
+
+// PauseFailureClass reads the durable external failure class bound beside the
+// pause cause (gitexec.FailureClassOf at bind time): what has to change before
+// the same external call can succeed again. ok is false when the stored
+// document carries no class — an unclassified cause, or any payload that
+// fails validation, including an unknown class value, which renders
+// metadata-only like every other unparseable document. The phase and cause
+// evidence keeps flowing through PauseEvidence.
+func PauseFailureClass(attention store.Attention) (gitexec.FailureClass, bool) {
+	payload, ok := parsePauseCause(attention)
+	if !ok || payload.Class == "" {
+		return "", false
+	}
+	return payload.Class, true
+}
+
+// parsePauseCause is the single validator behind PauseEvidence and
+// PauseFailureClass: one bounded, single-line, complete, current-version JSON
+// document whose task/revision identity matches the attention exactly and
+// whose class, when present, is one of the known failure classes.
+func parsePauseCause(attention store.Attention) (pauseCausePayload, bool) {
 	raw := attention.ExternalRefs[store.AttentionCauseRef]
 	if raw == "" || utf8.RuneCountInString(raw) > maxPauseCauseRefRunes ||
 		strings.ContainsAny(raw, "\n\r") {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	var payload pauseCausePayload
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&payload); err != nil {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	// Complete: exactly one document, no trailing bytes.
 	if decoder.Decode(&struct{}{}) != io.EOF {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	if payload.Version != pauseCauseVersion || payload.TaskID != attention.TaskID ||
 		payload.Revision != attention.Revision || payload.Revision <= 0 ||
 		phaseLabel(payload.Phase) == "" || utf8.RuneCountInString(payload.Cause) > maxCauseRunes+len("...") ||
-		strings.ContainsAny(payload.Cause, "\n\r") {
-		return "", Safe{}, false
+		strings.ContainsAny(payload.Cause, "\n\r") ||
+		payload.Class != "" && !validPauseFailureClass(payload.Class) {
+		return pauseCausePayload{}, false
 	}
-	return payload.Phase, Safe{text: payload.Cause}, true
+	return payload, true
+}
+
+func validPauseFailureClass(class gitexec.FailureClass) bool {
+	switch class {
+	case gitexec.FailureDeterministic, gitexec.FailureWaitable, gitexec.FailureNeedsHuman:
+		return true
+	}
+	return false
 }
 
 // AttentionReconcileEvidence is the centralized pause-evidence reader shared

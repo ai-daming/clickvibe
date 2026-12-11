@@ -187,6 +187,15 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (status, id);
 
+-- Confirmed attention-notice receipt lookup (issue #440): the inbound fence
+-- that keeps a superseded notice's reply from answering a newer attention
+-- resolves a Feishu parent_id to the durable receipt the Bridge itself
+-- completed (status sent with the attention journal payload). The partial
+-- index covers exactly that probe — one sent row per delivered bot message
+-- id — so fence lookups stay exact index hits on the inbound path.
+CREATE INDEX IF NOT EXISTS outbox_notice_receipt
+	ON outbox (bot, chat_id, message_id) WHERE status = 'sent' AND message_id != '';
+
 CREATE TABLE IF NOT EXISTS actions (
 	key TEXT PRIMARY KEY,
 	payload BLOB NOT NULL,
@@ -266,6 +275,25 @@ func ensureTopicTimelineSchema(tx *Tx) error {
 // TopicMessagesSchemaRecovery re-creates the topic_messages table after a
 // dropped table in tests; production opens always run ensure.
 func TopicMessagesSchemaRecovery() string { return topicMessagesSchema }
+
+// noticeReceiptIndexSchema is the confirmed attention-notice receipt index
+// (issue #440). It rides on baseSchema so brand-new and ascending-migrated
+// databases gain it with the version stamp; databases already stamped at the
+// current version by an earlier binary gain it idempotently through
+// ensureNoticeReceiptIndex on writable Open — the same additive pattern as
+// the topic timeline and the Intake outbox indexes, without a
+// snapshot-bearing version bump.
+const noticeReceiptIndexSchema = `
+CREATE INDEX IF NOT EXISTS outbox_notice_receipt
+	ON outbox (bot, chat_id, message_id) WHERE status = 'sent' AND message_id != '';
+`
+
+// ensureNoticeReceiptIndex re-applies the notice receipt index DDL inside an
+// existing writable open. The statement is idempotent.
+func ensureNoticeReceiptIndex(tx *Tx) error {
+	_, err := tx.Exec(noticeReceiptIndexSchema)
+	return err
+}
 
 // These indexes are compatible with older v2 binaries. Writable Open installs
 // them even when no versioned migration is needed.

@@ -61,7 +61,8 @@ type actorUpdate struct {
 
 // actorRole builds the runtime Role for a Lead or Worker actor, keeping its
 // persisted backend/model while preserving configured execution settings such
-// as Sandbox and DelegatePi when the backend still matches the repo role.
+// as Sandbox, DelegatePi and the Worker-only Pi fallback model when the
+// backend still matches the repo role.
 func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	role := config.Role{Backend: actor.Backend, Model: actor.Model}
 	var configured config.Role
@@ -76,6 +77,7 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	if configured.Backend == "" || configured.Backend == actor.Backend {
 		role.Sandbox = configured.Sandbox
 		role.DelegatePi = configured.DelegatePi
+		role.FallbackModel = configured.FallbackModel
 		// The provider rides with the same backend-match rule: a resumed
 		// session against a changed route is rejected by bindSessionRoute,
 		// never silently rerouted.
@@ -1343,6 +1345,11 @@ func (c *TaskController) reclaimAfter() time.Duration {
 }
 
 func (c *TaskController) workerTurnTimeout() time.Duration {
+	// Test harnesses fix a short deadline before Run starts; the value is
+	// immutable while the controller loop owns the turn windows.
+	if c.workerTurnLimit > 0 {
+		return c.workerTurnLimit
+	}
 	minutes := c.config.Repo.WorkerTurnTimeoutMinutes
 	if minutes <= 0 {
 		minutes = 20

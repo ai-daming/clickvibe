@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -117,6 +118,10 @@ type Git struct {
 
 	// refReadAttemptTimeout overrides the per-attempt deadline in tests.
 	refReadAttemptTimeout time.Duration
+	// lendCacheTimeout overrides the budget of one attempt to borrow the
+	// repository's bare cache while a candidate is prepared. Zero means
+	// defaultLendCacheTimeout.
+	lendCacheTimeout time.Duration
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -174,7 +179,7 @@ var (
 	// "!\t<old>:<new>\t[rejected] (stale info)"
 	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
 	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
-	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
+	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Couldn't connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
 	// The via route identifies the proxy host. checkCurlViaRefusal is the
 	// same refusal with the curl tool prefix; the prefix pins curl exit 7
 	// (CURLE_COULDNT_CONNECT) so no other curl code can impersonate it.
@@ -216,7 +221,11 @@ func (g Git) validateChange(ctx context.Context, change GitChange, index int) er
 // must match the fetched base or Prepare returns ErrBaseMoved. Unrelated
 // histories fail without force. On any failure the temp repository is
 // removed.
-func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange) (*Candidate, error) {
+//
+// With a repository named in the options, the temp repository first borrows
+// the objects of that repository's bare cache, so the bulk fetch makes the
+// remote send only what the cache lacks (see lendCache).
+func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange, options ...PrepareOptions) (*Candidate, error) {
 	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return nil, err
@@ -232,6 +241,10 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			return nil, err
 		}
 	}
+	var opts PrepareOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 
 	dir, err := g.newTempRepo(ctx)
 	if err != nil {
@@ -243,6 +256,27 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			os.RemoveAll(dir)
 		}
 	}()
+
+	if opts.Repo != "" && g.OpenInspectionCache != nil {
+		// The cache is an optimization on a budget of its own. Resolving it
+		// waits on the repository lock, which a base fetch may hold for as
+		// long as it runs, and that wait must not come out of the fetch
+		// budget below. When the cache cannot be used in time the repository
+		// is left as it was, the cause is logged, and the fetch downloads
+		// everything, exactly as it would have without a cache.
+		budget := g.lendCacheTimeout
+		if budget <= 0 {
+			budget = defaultLendCacheTimeout
+		}
+		lendCtx, cancel := context.WithTimeout(ctx, budget)
+		// A cancelled candidate is not a missed cache: the fetch that follows
+		// is about to fail for the same reason, and that failure is reported.
+		if err := g.lendCache(lendCtx, opts.Repo, remote, dir); err != nil && ctx.Err() == nil {
+			log.Printf("mergequeue: candidate prepared without the repository cache for %s: %s",
+				github.SummarizeDiagnostic(opts.Repo), github.SummarizeDiagnostic(err.Error()))
+		}
+		cancel()
+	}
 
 	// One bulk fetch: the base plus every task ref into private slots.
 	refspecs := []string{"+" + qual + ":" + slotPrefix + "base"}
@@ -510,7 +544,22 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	if errors.As(err, &ge) && staleInfoPattern.MatchString(ge.stdout) {
 		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", safeTarget(qual), candidate.Base, ErrBaseMoved)
 	}
-	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
+	// The outcome of any other failed push is unknown as well. The class of
+	// the failure rides along as information only: this write is reconciled
+	// before anything is replayed, whatever its class.
+	publishErr := fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
+	if class, ok := gitexec.FailureClassOf(err); ok {
+		return gitexec.WithFailureClass(publishErr, class)
+	}
+	return publishErr
+}
+
+// errInspectBudgetExhausted reports a read ladder that overran the whole
+// probe budget. Like each of its attempts, a remote read that ran out of its
+// budget resolves by waiting, so the error carries the waitable class.
+func errInspectBudgetExhausted() error {
+	return gitexec.WaitableDeadline(fmt.Errorf(
+		"mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded))
 }
 
 // InspectOptions tunes one Inspect call. The zero value keeps the
@@ -593,7 +642,7 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string, 
 	stopProbe()
 	if err != nil {
 		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
-			return "", false, fmt.Errorf("mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded)
+			return "", false, errInspectBudgetExhausted()
 		}
 		return "", false, fail(err, "read remote branch")
 	}
@@ -743,7 +792,15 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		detail := capture.detail
 		capture.mu.Unlock()
 		if detail != "" {
-			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail))
+			// The recognized proxy record is the evidence the shared
+			// classifier reads, so the class is the one every other Git path
+			// reports for the same record: proxy authentication needs a
+			// human, while a refused connection, a cut tunnel or a gateway
+			// answer resolves by waiting. The route is the same for all.
+			// A record proxyDiagMatcher accepts must therefore be one the
+			// classifier knows: an unknown one would leave the change queued
+			// and still report the deterministic class.
+			return gitexec.ClassifyFailure(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), detail)
 		}
 		return failed("")
 	}
@@ -1176,9 +1233,10 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 	// an uncertain stderr is never used as retry evidence, and raw output is
 	// never exposed past the bounded, redacted cause below.
 	ge := &gitError{stderr: stderr.completeLines(), stderrTruncated: stderr.full,
-		stdout: stdout.String(), code: -1}
+		stdout: stdout.String(), code: -1, verb: verb}
 	if err := ctx.Err(); err != nil {
 		ge.cause = fmt.Errorf("git %s canceled: %w", verb, err)
+		ge.endedByDeadline = errors.Is(err, context.DeadlineExceeded)
 		return ge.code, stdout.String(), ge
 	}
 	var exit *exec.ExitError
@@ -1193,6 +1251,7 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 		output = ge.stdout
 	}
 	ge.cause = fmt.Errorf("git %s: %s", verb, g.commandCause(runErr.Error(), output))
+	ge.evidence = output
 	return ge.code, stdout.String(), ge
 }
 
@@ -1227,22 +1286,52 @@ type gitError struct {
 	stdout          string
 	stderr          string // bounded complete lines, adapter-internal only
 	stderrTruncated bool   // capture overflowed: stderr is not trustworthy evidence
+	verb            string // Git subcommand the failure belongs to
+	endedByDeadline bool   // the context deadline ended the command
+	evidence        string // the same record the cause was built from
 }
 
 func (e *gitError) Error() string { return e.cause.Error() }
 
 func (e *gitError) Unwrap() error { return e.cause }
 
+// FailureClass reports the external-failure class the command's own
+// record proves. A remote command a deadline ended resolves by waiting;
+// cancellation carries no evidence. An exit failure with an untruncated
+// capture reads the same evidence the cause was built from, so the class
+// can never contradict the reported cause; a truncated capture proves
+// nothing.
+func (e *gitError) FailureClass() (gitexec.FailureClass, bool) {
+	if e.endedByDeadline {
+		if gitexec.IsRemoteVerb(e.verb) {
+			return gitexec.FailureWaitable, true
+		}
+		return gitexec.FailureDeterministic, false
+	}
+	if e.code > 0 && !e.stderrTruncated {
+		return gitexec.ClassifyEvidence(e.evidence), true
+	}
+	return gitexec.FailureDeterministic, false
+}
+
 // fail adds the operation context and keeps raw command captures in the
-// adapter, preserving cancellation and other error identities.
+// adapter, preserving cancellation and other error identities. The
+// external-failure class the command proved rides on the returned error.
 func fail(err error, format string, args ...any) error {
 	if err == nil {
 		return nil
 	}
+	var class gitexec.FailureClass
+	var classified bool
 	if ge, ok := err.(*gitError); ok {
+		class, classified = ge.FailureClass()
 		err = ge.cause
 	}
-	return fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
+	wrapped := fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
+	if classified {
+		return gitexec.WithFailureClass(wrapped, class)
+	}
+	return wrapped
 }
 
 func (g Git) diagnostic(detail string) string {
@@ -1343,7 +1432,8 @@ func checkEnv() []string {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-			"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES":
+			"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES":
 			continue
 		}
 		filtered = append(filtered, kv)

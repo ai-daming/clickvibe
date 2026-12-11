@@ -11,6 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // Dispatch is the legacy entry point: admission wakes only on its internal
@@ -240,9 +241,12 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		prompt = fmt.Sprintf("Execution paused during the %s stage: %s", current.State, diagnosticText())
 		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}
 		var produce func(*store.Tx, store.Task) (string, error)
-		// Only typed CLI and context diagnostics have fresh outbound evidence.
+		// Only typed CLI diagnostics, context diagnostics, and causes that
+		// carry their own external failure class (gitexec.FailureClassOf) have
+		// fresh outbound evidence; the class rides the durable pause cause.
+		_, classified := gitexec.FailureClassOf(err)
 		var diagnostic github.Diagnostic
-		if errors.As(err, &diagnostic) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if errors.As(err, &diagnostic) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || classified {
 			bind := hitl.ReconcileCauseEvidence(err)
 			produce = func(tx *store.Tx, current store.Task) (string, error) { return bind(ctx, tx, current, attention) }
 		}

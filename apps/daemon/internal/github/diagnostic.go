@@ -12,6 +12,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // Typed CLI failure diagnostics — the source-diagnostic link of the #224
@@ -691,6 +693,17 @@ func (e *cliFailure) Stderr() (string, bool) {
 	return e.capture.Source()
 }
 
+// FailureClass reports the waitable class when this invocation's deadline
+// ended the call: a remote call that ran out of time resolves by waiting.
+// A cancellation is a decision, not evidence of an external failure, so it
+// reports no evidence.
+func (e *cliFailure) FailureClass() (gitexec.FailureClass, bool) {
+	if errors.Is(e.cancel, context.DeadlineExceeded) {
+		return gitexec.FailureWaitable, true
+	}
+	return gitexec.FailureDeterministic, false
+}
+
 func (e *cliFailure) PersistLabel() string {
 	exit := "none"
 	if e.exited {
@@ -743,6 +756,17 @@ func (e *commandError) Stderr() (string, bool) {
 	return e.capture.Source()
 }
 
+// FailureClass reads the class of the complete captured stderr, the same
+// evidence the egress hand-off judges. An incomplete capture proves nothing,
+// so it reports no evidence instead of guessing from a truncated record.
+func (e *commandError) FailureClass() (gitexec.FailureClass, bool) {
+	source, complete := e.Stderr()
+	if !complete {
+		return gitexec.FailureDeterministic, false
+	}
+	return gitexec.ClassifyCLIEvidence(source), true
+}
+
 func (e *commandError) PersistLabel() string {
 	class := "permanent"
 	if e.retryable() {
@@ -772,8 +796,10 @@ func (e commandError) Format(s fmt.State, verb rune) {
 }
 
 var (
-	_ Diagnostic    = (*commandError)(nil)
-	_ Diagnostic    = (*cliFailure)(nil)
-	_ fmt.Formatter = (*commandError)(nil)
-	_ fmt.Formatter = (*cliFailure)(nil)
+	_ Diagnostic         = (*commandError)(nil)
+	_ Diagnostic         = (*cliFailure)(nil)
+	_ fmt.Formatter      = (*commandError)(nil)
+	_ fmt.Formatter      = (*cliFailure)(nil)
+	_ gitexec.Classified = (*commandError)(nil)
+	_ gitexec.Classified = (*cliFailure)(nil)
 )

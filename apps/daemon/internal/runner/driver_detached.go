@@ -426,9 +426,9 @@ func (d *stdioDriver) endFrame(f shim.Frame) {
 func (d *stdioDriver) onShimFrame(f shim.Frame) error {
 	switch f.Stream {
 	case "stdout":
-		return d.onBytes("stdout", f.Data, &d.carryOut, maxAgentLineBytes, d.onLine)
+		return d.onBytes("stdout", f.Data, &d.carryOut, &d.carryOutTS, maxAgentLineBytes, d.onLine, f.TS)
 	case "stderr":
-		return d.onBytes("stderr", f.Data, &d.carryErr, maxAgentLineBytes, d.onStderr)
+		return d.onBytes("stderr", f.Data, &d.carryErr, &d.carryErrTS, maxAgentLineBytes, d.onStderr, f.TS)
 	case "stdin_attempt":
 		// stdin_attempt precedes child visibility of the bytes (stdin
 		// acceptance may be journaled after a child reply), so outbound
@@ -436,16 +436,22 @@ func (d *stdioDriver) onShimFrame(f shim.Frame) error {
 		// The accepted stdin frame is never re-parsed, which rules out
 		// double counting without resending anything.
 		// Raw client NDJSON may cross several 8 MiB shim chunks.
-		return d.onBytes("stdin", f.Data, &d.carryIn, maxStdinLineBytes, d.onOutboundLine)
+		return d.onBytes("stdin", f.Data, &d.carryIn, &d.carryInTS, maxStdinLineBytes, d.onOutboundLine, f.TS)
 	}
 	return nil
 }
 
 // onBytes splits raw frame data into scanner-equivalent lines with a
 // bounded per-stream carry across chunks, mirroring bufio.Scanner
-// semantics (the final unterminated line is delivered on flush).
-func (d *stdioDriver) onBytes(stream string, data []byte, carry *[]byte, limit int, consume func([]byte)) error {
+// semantics (the final unterminated line is delivered on flush). ts is
+// the trusted journal timestamp of the frame that delivered the data;
+// every line completed here — including a carry completed by this frame
+// or several lines sharing one frame — reports that original time, and
+// the per-stream carry remembers it for an EOF flush.
+func (d *stdioDriver) onBytes(stream string, data []byte, carry *[]byte, carryTS *time.Time, limit int, consume func([]byte), ts time.Time) error {
 	*carry = append(*carry, data...)
+	*carryTS = ts
+	d.lineTS = ts
 	for {
 		idx := bytes.IndexByte(*carry, '\n')
 		end := idx
@@ -488,11 +494,13 @@ func (d *stdioDriver) flushCarries() {
 	if len(d.carryOut) != 0 {
 		line := bytes.Clone(bytes.TrimSuffix(d.carryOut, []byte{'\r'}))
 		d.carryOut = nil
+		d.lineTS = d.carryOutTS
 		d.onLine(line)
 	}
 	if len(d.carryErr) != 0 {
 		line := bytes.Clone(bytes.TrimSuffix(d.carryErr, []byte{'\r'}))
 		d.carryErr = nil
+		d.lineTS = d.carryErrTS
 		d.onStderr(line)
 	}
 	if len(d.carryIn) != 0 {

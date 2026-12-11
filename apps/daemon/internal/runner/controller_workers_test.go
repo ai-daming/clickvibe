@@ -5,19 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
@@ -750,6 +756,518 @@ func TestWorkerAdoptedWithPendingCommandChecksRecoveredMailbox(t *testing.T) {
 		t.Fatalf("unexpected extra adoption work: turns=%d extra prompts=%d err=%v", len(turns), len(worker.initial)+len(worker.steers), err)
 	}
 	t.Log("adopted Worker preserved original turn, recovered command prompts=0 aborts=0, explicit prompts=1, total turns=2")
+}
+
+// startPiFallbackController starts one detached controller whose Worker role
+// carries the opt-in Pi backup model, with the Lead served by the mock
+// detached session and Workers running the real managed Pi launcher. Options
+// run before Run starts, so any value they configure stays immutable while
+// the controller's own event loop owns it.
+func startPiFallbackController(t *testing.T, cli CLI, ds *DetachedSessions, options ...func(*TaskController)) (*TaskController, *store.Store, store.Task) {
+	t.Helper()
+	db, task, repo, root := newDetachedStore(t)
+	repo.Roles.Worker.Model = "zai-coding-cn/glm-5.3-flash"
+	repo.Roles.Worker.FallbackModel = "deepseek/deepseek-flash"
+	ctx, cancel := context.WithCancel(t.Context())
+	ready := make(chan error, 1)
+	cfg := detachedConfig(db, task, repo, root, func(err error) { ready <- err })
+	cfg.Detached = ds
+	c := NewTaskController(cfg)
+	for _, option := range options {
+		option(c)
+	}
+	exit := make(chan error, 1)
+	go func() { _, err := c.Run(ctx); exit <- err }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-exit:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		case <-time.After(8 * time.Second):
+			t.Error("controller did not shut down")
+		}
+	})
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("controller did not become ready")
+	}
+	return c, db, task
+}
+
+// TestWorkerPiFallbackFailureDeliversOneLeadResult drives the real controller
+// Worker entry with real Pi 1.7.0 RPC and fixed loopback providers: when both
+// routes answer with rate limit evidence, exactly one Worker failure reaches
+// the Lead result mailbox naming both models with one bounded redacted cause
+// each, and the actor is failed.
+func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
+	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
+		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
+	}
+	if _, err := exec.LookPath("pi"); err != nil {
+		t.Skip("no pi executable on PATH")
+	}
+	t.Setenv("PI_OFFLINE", "1")
+	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
+	t.Setenv("DEEPSEEK_API_KEY", "fixture-key")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	var zaiRequests, deepseekRequests atomic.Int32
+	zai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		zaiRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"error":{"code":"1302","message":"busy"}}`)
+	}))
+	defer zai.Close()
+	deepseek := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		deepseekRequests.Add(1)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, "Too many requests")
+	}))
+	defer deepseek.Close()
+	agentDir := t.TempDir()
+	models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"},"deepseek":{"baseUrl":%q}}}`,
+		zai.URL+"/v1", deepseek.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
+	shimtest.RegisterRuntime(t, runtimeDir)
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	turns := NewPiTurns(2)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	ds := NewDetachedSessions(cli, runtimeDir, binary)
+	newSession := ds.New
+	ds.New = func(id ShimIdentity) DetachableSession {
+		if id.Role == "lead" {
+			return newMockDetached()
+		}
+		return newSession(id)
+	}
+	c, db, task := startPiFallbackController(t, cli, ds)
+
+	spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
+	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "fallback", Prompt: "Use the model fixture.", TargetFiles: []string{"fallback"}})
+	stopSpawn()
+	if err != nil || status.State != store.ActorRunning {
+		t.Fatalf("spawned %+v: %v", status, err)
+	}
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		actor, err := db.Actor(t.Context(), task.ID, status.WorkerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actor.State == store.ActorFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker did not fail in time: %+v", actor)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Exactly one Worker failure reaches the Lead result mailbox for this
+	// specific Worker turn, naming both models with two independent bounded
+	// redacted limit causes (the primary's structured 1302 code and the
+	// backup's plain HTTP 429).
+	var stalledPayload json.RawMessage
+	failed, err := db.ListActorMessages(t.Context(), task.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range failed {
+		if message.Kind != "worker_failed" || message.ToActorID != store.LeadActorID(task.ID) {
+			continue
+		}
+		if stalledPayload != nil {
+			t.Fatalf("Lead received a second worker_failed result: %s", message.Payload)
+		}
+		var body struct {
+			WorkerID string `json:"worker_id"`
+			Summary  string `json:"summary"`
+		}
+		if json.Unmarshal(message.Payload, &body) != nil {
+			t.Fatalf("worker_failed payload = %s", message.Payload)
+		}
+		if body.WorkerID != status.WorkerID {
+			t.Fatalf("worker_failed result belongs to %s, want %s", body.WorkerID, status.WorkerID)
+		}
+		summary := body.Summary
+		for _, want := range []string{
+			"zai-coding-cn/glm-5.3-flash: HTTP 429 provider rate limit (code 1302)",
+			"deepseek/deepseek-flash: HTTP 429 provider rate limit",
+		} {
+			if !strings.Contains(summary, want) {
+				t.Fatalf("Lead mailbox summary missing independent cause %s: %q", want, summary)
+			}
+		}
+		if strings.ContainsFunc(summary, unicode.IsControl) || len(summary) > 300 || strings.Contains(summary, "fixture-key") {
+			t.Fatalf("Lead mailbox summary is not one bounded redacted line: %q", summary)
+		}
+		stalledPayload = message.Payload
+	}
+	if stalledPayload == nil {
+		t.Fatal("no worker_failed message reached the Lead mailbox")
+	}
+	if got := int(zaiRequests.Load()); got != 1 {
+		t.Fatalf("primary requests = %d, want 1 armed attempt", got)
+	}
+	if got := int(deepseekRequests.Load()); got != 1 {
+		t.Fatalf("backup requests = %d, want 1 armed attempt", got)
+	}
+	// The daemon persisted the shared cooldown for both physical models.
+	data, err := os.ReadFile(shared)
+	if err != nil || !strings.Contains(string(data), "deepseek/deepseek-flash") {
+		t.Fatalf("shared cooldown file = %s, %v", data, err)
+	}
+}
+
+// awaitWorkerState polls the actor until it reaches the wanted state.
+func awaitWorkerState(t *testing.T, db *store.Store, task store.Task, workerID, state string) {
+	t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		actor, err := db.Actor(t.Context(), task.ID, workerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actor.State == state {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker %s did not reach %s in time: %+v", workerID, state, actor)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// leadWorkerFinished returns the summary of the worker_finished message a
+// worker delivered to the Lead result mailbox.
+func leadWorkerFinished(t *testing.T, db *store.Store, task store.Task) string {
+	t.Helper()
+	messages, err := db.ListActorMessages(t.Context(), task.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := ""
+	for _, message := range messages {
+		if message.Kind != "worker_finished" || message.ToActorID != store.LeadActorID(task.ID) {
+			continue
+		}
+		var body struct {
+			Summary string `json:"summary"`
+		}
+		if json.Unmarshal(message.Payload, &body) != nil {
+			t.Fatalf("worker_finished payload = %s", message.Payload)
+		}
+		summary = body.Summary
+	}
+	return summary
+}
+
+// TestWorkerPiFallbackSuccessSharedCooldownAndExpiry drives the real
+// controller Worker entry with real Pi 1.7.0 and fixed loopback providers:
+// a Worker that hits a definite rate limit after one completed tool effect
+// delivers its successful result through the Lead mailbox with the effect
+// performed once; a second Worker in the same daemon observes the shared
+// cooldown and skips the primary before any inference; after expiry a third
+// Worker prefers the recovered primary.
+func TestWorkerPiFallbackSuccessSharedCooldownAndExpiry(t *testing.T) {
+	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
+		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
+	}
+	if _, err := exec.LookPath("pi"); err != nil {
+		t.Skip("no pi executable on PATH")
+	}
+	t.Setenv("PI_OFFLINE", "1")
+	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
+	t.Setenv("DEEPSEEK_API_KEY", "fixture-key")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	var zaiRequests, deepseekRequests atomic.Int32
+	zai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		n := zaiRequests.Add(1)
+		switch {
+		case n == 1:
+			writePiFixtureStream(w, `{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo once >> tool-count\"}"}}]}`, "tool_calls")
+		case n == 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"code":"1302","message":"busy"}}`)
+		default:
+			writePiFixtureStream(w, `{"content":"primary recovered"}`, "stop")
+		}
+	}))
+	defer zai.Close()
+	deepseek := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		deepseekRequests.Add(1)
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	}))
+	defer deepseek.Close()
+	agentDir := t.TempDir()
+	models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"},"deepseek":{"baseUrl":%q}}}`,
+		zai.URL+"/v1", deepseek.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
+	shimtest.RegisterRuntime(t, runtimeDir)
+	// Regression: a relative state path used to hand the launcher the same
+	// relative cooldown location, which detached Pi resolved against each
+	// Worker worktree instead of the daemon directory, so Worker B never saw
+	// Worker A's evidence. The daemon must resolve one absolute location
+	// shared by its own reader and every shim-side writer.
+	t.Chdir(t.TempDir())
+	const state = "state"
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(state, "pi-cooldown.json")
+	turns := NewPiTurns(2)
+	turns.cooldown = newPiCooldown(shared)
+	if resolved := turns.cooldown.path(); !filepath.IsAbs(resolved) {
+		t.Fatalf("cooldown path %q is not daemon-absolute", resolved)
+	}
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	ds := NewDetachedSessions(cli, runtimeDir, binary)
+	newSession := ds.New
+	ds.New = func(id ShimIdentity) DetachableSession {
+		if id.Role == "lead" {
+			return newMockDetached()
+		}
+		return newSession(id)
+	}
+	c, db, task := startPiFallbackController(t, cli, ds)
+	spawn := func(label string) store.Actor {
+		spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
+		status, err := c.Spawn(spawnCtx, WorkerSpec{Label: label, Prompt: "Use the model fixture.", TargetFiles: []string{label}})
+		stopSpawn()
+		if err != nil || status.State != store.ActorRunning {
+			t.Fatalf("spawned %+v: %v", status, err)
+		}
+		actor, err := db.Actor(t.Context(), task.ID, status.WorkerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return actor
+	}
+
+	// Worker A: tool effect runs once, the follow-up request hits a definite
+	// 1302 limit, and the backup completes the turn successfully.
+	a := spawn("fallback-a")
+	awaitWorkerState(t, db, task, a.ID, store.ActorIdle)
+	if got, err := os.ReadFile(filepath.Join(a.WorktreePath, "tool-count")); err != nil || string(got) != "once\n" {
+		t.Fatalf("tool effect = %q, %v", got, err)
+	}
+	if summary := leadWorkerFinished(t, db, task); !strings.Contains(summary, "fixture success") {
+		t.Fatalf("Lead mailbox worker_finished summary = %q", summary)
+	}
+	if got := int(zaiRequests.Load()); got != 2 {
+		t.Fatalf("primary requests = %d, want tool loop plus one armed attempt", got)
+	}
+	data, err := os.ReadFile(shared)
+	if err != nil || !strings.Contains(string(data), "zai-coding-cn/glm-5.3-flash") {
+		t.Fatalf("cooldown file = %s, %v", data, err)
+	}
+
+	// Worker B in the same daemon skips the cooled primary before any
+	// inference and completes on the backup.
+	before := int(zaiRequests.Load())
+	b := spawn("fallback-b")
+	awaitWorkerState(t, db, task, b.ID, store.ActorIdle)
+	if summary := leadWorkerFinished(t, db, task); !strings.Contains(summary, "fixture success") {
+		t.Fatalf("Worker B Lead summary = %q", summary)
+	}
+	if got := int(zaiRequests.Load()); got != before {
+		t.Fatalf("cooled primary consulted for Worker B: zai=%d", got)
+	}
+
+	// After the shared cooldown expires, Worker C prefers the recovered
+	// primary.
+	expired := fmt.Sprintf(`{"entries":{"zai-coding-cn/glm-5.3-flash":{"until":%d,"cause":"expired"}}}`, time.Now().Add(-time.Second).UnixMilli())
+	if err := os.WriteFile(shared, []byte(expired), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cBefore := int(zaiRequests.Load())
+	dBefore := int(deepseekRequests.Load())
+	cc := spawn("fallback-c")
+	awaitWorkerState(t, db, task, cc.ID, store.ActorIdle)
+	if summary := leadWorkerFinished(t, db, task); !strings.Contains(summary, "primary recovered") {
+		t.Fatalf("Worker C Lead summary = %q; zai=%d->%d deepseek=%d->%d",
+			summary, cBefore, zaiRequests.Load(), dBefore, deepseekRequests.Load())
+	}
+	if got := int(zaiRequests.Load()); got != cBefore+1 || int(deepseekRequests.Load()) != dBefore {
+		t.Fatalf("expired cooldown routing zai=%d->%d deepseek=%d->%d", cBefore, zaiRequests.Load(), dBefore, deepseekRequests.Load())
+	}
+}
+
+// TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot drives the controller's
+// own event loop against a real Pi Worker whose loopback provider hangs in
+// flight: the pre-start total turn deadline expires inside the controller's
+// serial loop, which aborts the turn exactly once, delivers exactly one
+// terminal stalled result to the Lead, makes no further inference, and lets
+// a fresh Worker reuse the same PiTurns slot. The test never touches
+// controller-owned state from its own goroutine.
+func TestWorkerPiFallbackTurnTimeoutStopsAndFreesSlot(t *testing.T) {
+	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
+		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
+	}
+	if _, err := exec.LookPath("pi"); err != nil {
+		t.Skip("no pi executable on PATH")
+	}
+	t.Setenv("PI_OFFLINE", "1")
+	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
+	t.Setenv("DEEPSEEK_API_KEY", "fixture-key")
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	release := make(chan struct{})
+	var zaiRequests, deepseekRequests atomic.Int32
+	zai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if zaiRequests.Add(1) == 1 {
+			// Hold the first inference in flight until the deadline aborts it.
+			<-release
+		}
+		writePiFixtureStream(w, `{"content":"primary recovered"}`, "stop")
+	}))
+	defer zai.Close()
+	deepseek := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		deepseekRequests.Add(1)
+		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
+	}))
+	defer deepseek.Close()
+	agentDir := t.TempDir()
+	models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"},"deepseek":{"baseUrl":%q}}}`,
+		zai.URL+"/v1", deepseek.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
+	shimtest.RegisterRuntime(t, runtimeDir)
+	shared := filepath.Join(t.TempDir(), "pi-cooldown.json")
+	// A single PiTurns slot proves the fresh Worker reuses the timed-out
+	// Worker's slot rather than a second one.
+	turns := NewPiTurns(1)
+	turns.cooldown = newPiCooldown(shared)
+	cli := CLI{PiTurns: turns, PiInferenceRetry: true}
+	ds := NewDetachedSessions(cli, runtimeDir, binary)
+	newSession := ds.New
+	ds.New = func(id ShimIdentity) DetachableSession {
+		if id.Role == "lead" {
+			return newMockDetached()
+		}
+		return newSession(id)
+	}
+	// A short turn deadline is fixed before Run starts and stays immutable
+	// while the controller's serial loop owns it; it must stay longer than
+	// real Pi startup plus the first provider call.
+	const turnTimeout = 8 * time.Second
+	c, db, task := startPiFallbackController(t, cli, ds, func(c *TaskController) {
+		c.workerTurnLimit = turnTimeout
+	})
+
+	spawnCtx, stopSpawn := context.WithTimeout(t.Context(), 5*time.Second)
+	status, err := c.Spawn(spawnCtx, WorkerSpec{Label: "timeout", Prompt: "Use the model fixture.", TargetFiles: []string{"timeout"}})
+	stopSpawn()
+	if err != nil || status.State != store.ActorRunning {
+		t.Fatalf("spawned %+v: %v", status, err)
+	}
+	// Wait only on the test-owned provider counter: the in-flight request
+	// proves the turn started and the deadline is armed on the controller's
+	// own loop, which fires it without any direct state access from here.
+	deadline := time.Now().Add(40 * time.Second)
+	for int(zaiRequests.Load()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("provider never saw the in-flight inference")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The controller's event loop expires the total turn deadline on its
+	// own: the held inference keeps the turn running past turnTimeout while
+	// the Lead stays well inside its idle reclaim window.
+	awaitWorkerState(t, db, task, status.WorkerID, store.ActorFailed)
+
+	// Exactly one terminal stalled result reached the Lead, and no provider
+	// saw an additional attempt after the timeout.
+	var stalled int
+	messages, err := db.ListActorMessages(t.Context(), task.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range messages {
+		if message.ToActorID == store.LeadActorID(task.ID) && message.Kind == "worker_stalled" {
+			stalled++
+		}
+	}
+	if stalled != 1 {
+		t.Fatalf("Lead stalled results = %d, want exactly one", stalled)
+	}
+	if got := int(zaiRequests.Load()); got != 1 || int(deepseekRequests.Load()) != 0 {
+		t.Fatalf("attempts after timeout zai=%d deepseek=%d", got, deepseekRequests.Load())
+	}
+
+	// Release the provider and prove the slot was freed: a fresh Worker
+	// completes through the same single PiTurns slot.
+	close(release)
+	spawnCtx2, stopSpawn2 := context.WithTimeout(t.Context(), 30*time.Second)
+	nextStatus, err := c.Spawn(spawnCtx2, WorkerSpec{Label: "timeout-next", Prompt: "Use the model fixture.", TargetFiles: []string{"timeout-next"}})
+	stopSpawn2()
+	if err != nil || nextStatus.State != store.ActorRunning {
+		t.Fatalf("fresh spawn %+v: %v", nextStatus, err)
+	}
+	awaitWorkerState(t, db, task, nextStatus.WorkerID, store.ActorIdle)
+	if summary := leadWorkerFinished(t, db, task); !strings.Contains(summary, "primary recovered") {
+		t.Fatalf("fresh Worker Lead summary = %q", summary)
+	}
 }
 
 // TestLeadWakeRecoveryFollowsObservedRootFailure pins the one shared Lead

@@ -104,6 +104,7 @@ type TaskController struct {
 	result           *ControllerResult
 	noProgress       int
 	workerIdleLimit  time.Duration
+	workerTurnLimit  time.Duration
 	idleReclaimLimit time.Duration
 	drain            func(context.Context) (string, error)
 	drainMode        string

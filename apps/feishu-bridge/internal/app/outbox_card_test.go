@@ -1305,7 +1305,7 @@ func groupedTestCard() *store.IntakeCard {
 	}
 }
 
-func TestExecutionCardPatchRendersGroupedPayload(t *testing.T) {
+func TestExecutionCardPatchRendersUnifiedTimeline(t *testing.T) {
 	fx := &execCardFixture{}
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
@@ -1319,28 +1319,120 @@ func TestExecutionCardPatchRendersGroupedPayload(t *testing.T) {
 		t.Fatalf("text sends=%d, want 0 for a card-only progress row", got)
 	}
 	patch := fx.lastPatchContent()
-	// One native plain_text div per actor: first line the title, remaining
-	// lines the activities.
+	// Issue #440: one chronological 处理过程 line per event — Beijing time,
+	// source role, action — with adjacent same-executor repeats folded, and
+	// the Worker row carrying its observed start, status and usage fields.
 	for _, want := range []string{
-		"🧑‍✈️ Lead\\n23:46:13 · 已开始",
-		"🛠️ 组件接入（第 2 轮）\\n23:46:13 · 已派发\\n23:46:14 · 运行测试 · go test ./internal/runner\\n23:46:15 · 未完成 · token [REDACTED] rejected",
+		"23:46:13 · 🛠️ 组件接入（第 2 轮） · 已派发",
+		"23:46:13 · 🧑‍✈️ Lead · 已开始",
 		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+		"23:46:14 · 🛠️ 组件接入（第 2 轮） · 运行测试 · go test ./internal/runner",
+		"23:46:15 · 🛠️ 组件接入（第 2 轮） · 未完成 · token [REDACTED] rejected",
 		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
+		"🛠️ 组件接入（第 2 轮） · — · 正在思考 · —",
 	} {
 		if !strings.Contains(patch, want) {
-			t.Fatalf("grouped PATCH missing %q in %s", want, patch)
+			t.Fatalf("unified PATCH missing %q in %s", want, patch)
 		}
 	}
 	secret := "ghp_" + strings.Repeat("a", 30)
 	if strings.Contains(patch, secret) {
-		t.Fatal("grouped PATCH leaked the legacy persisted secret")
+		t.Fatal("unified PATCH leaked the legacy persisted secret")
 	}
 	if size := feishu.CardWireBytes(patch); size >= feishu.MaxCardWireBytes {
 		t.Fatalf("twice-encoded PATCH card size = %d exceeds the ceiling", size)
 	}
 	if status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent ||
 		messageID != execCardMessage || marker != execCardMessage {
-		t.Fatalf("acknowledged grouped row: status=%s messageID=%q marker=%q", status, messageID, marker)
+		t.Fatalf("acknowledged unified row: status=%s messageID=%q marker=%q", status, messageID, marker)
+	}
+}
+
+// TestExecutionUnifiedTimelineOrderFoldLimitAndLegacy is the issue #440
+// proof: 18 interleaved Lead, Worker, Reviewer and shared phase events —
+// several arriving out of order — render on one chronological timeline with
+// Beijing times, source roles and actions; only adjacent same-executor
+// repeats fold into a range-and-count line, cross-role events between them
+// keep the interleaved order, the latest ExecutionHistoryLimit entries
+// survive oldest-first, and a legacy persisted snapshot (bare Timeline
+// lines, no events) keeps rendering unchanged.
+func TestExecutionUnifiedTimelineOrderFoldLimitAndLegacy(t *testing.T) {
+	at := func(sec int) time.Time { return time.Date(2026, 12, 2, 15, 46, sec, 0, time.UTC) }
+	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running",
+		ExecutionSteps: []store.ExecutionStep{
+			// The resume and the transport notices arrive out of order and
+			// with a cross-role event between the first two repeats, so the
+			// notice repeats must stay unfolded on their own lines.
+			{Text: "已收到回复，继续执行", At: at(8)},
+			{Text: "🛠️ 组件接入 · 连接重试中（1/5）", At: at(16), Notice: store.ExecutionNotice{TaskID: "t1", ActorID: "w-1", Role: "worker", RunID: 9}},
+			{Text: "🛠️ 组件接入 · 连接重试中（1/5）", At: at(11), Notice: store.ExecutionNotice{TaskID: "t1", ActorID: "w-1", Role: "worker", RunID: 9}},
+			{Text: "🛠️ 组件接入 · 连接重试中（1/5）", At: at(10), Notice: store.ExecutionNotice{TaskID: "t1", ActorID: "w-1", Role: "worker", RunID: 9}},
+		},
+		Groups: []store.ExecutionGroup{
+			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: "派出执行器", At: at(11)},
+				{Text: "等待人工输入", At: at(18)},
+				{Text: "已开始", At: at(10)},
+				{Text: "汇总进度", At: at(17)},
+			}},
+			{Role: "reviewer", Title: "Review", Events: []store.ExecutionStep{
+				{Text: "复核注释", At: at(19)},
+				{Text: "审查变更", At: at(14)},
+			}},
+			{Role: "worker", ActorID: "w-1", RunID: 9, Title: "🛠️ 组件接入", Events: []store.ExecutionStep{
+				{Text: "运行测试 · go test ./...", At: at(15)},
+				{Text: "已派发", At: at(9)},
+				{Text: "正在思考 · 分析", At: at(13)},
+				{Text: "部署验证", At: at(20)},
+				{Text: "正在思考 · 分析", At: at(12)},
+			}},
+			{Role: "worker", ActorID: "w-2", RunID: 11, Title: "🛠️ 场景补充", Events: []store.ExecutionStep{
+				{Text: "正在补充场景", At: at(22)},
+				{Text: "已派发", At: at(9)},
+				{Text: "正在拉取场景", At: at(21)},
+			}},
+		},
+	}
+	lines := cardTimeline(card)
+	want := []string{
+		"另有 1 条较早记录",
+		"23:46:09 · 🛠️ 组件接入 · 已派发",
+		"23:46:09 · 🛠️ 场景补充 · 已派发",
+		"23:46:10 · 🛠️ 组件接入 · 连接重试中（1/5）",
+		"23:46:10 · 🧑‍✈️ Lead · 已开始",
+		"23:46:11 · 🛠️ 组件接入 · 连接重试中（1/5）",
+		"23:46:11 · 🧑‍✈️ Lead · 派出执行器",
+		"23:46:12–23:46:13 · 🛠️ 组件接入 · 正在思考 · 分析 ×2",
+		"23:46:14 · 🔍 Review · 审查变更",
+		"23:46:15 · 🛠️ 组件接入 · 运行测试 · go test ./...",
+		"23:46:16 · 🛠️ 组件接入 · 连接重试中（1/5）",
+		"23:46:17 · 🧑‍✈️ Lead · 汇总进度",
+		"23:46:18 · 🧑‍✈️ Lead · 等待人工输入",
+		"23:46:19 · 🔍 Review · 复核注释",
+		"23:46:20 · 🛠️ 组件接入 · 部署验证",
+		"23:46:21 · 🛠️ 场景补充 · 正在拉取场景",
+		"23:46:22 · 🛠️ 场景补充 · 正在补充场景",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("unified timeline lines = %d, want %d:\n%v", len(lines), len(want), lines)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("unified timeline line %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+	// Legacy persisted snapshots render without any event times.
+	legacy := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running",
+		Timeline: []string{"Lead 已开始", "Worker #8（组件接入） 未完成 · agent output error"}}
+	legacyLines := cardTimeline(legacy)
+	wantLegacy := []string{"🧑‍✈️ Lead 已开始", "🛠️ 组件接入 未完成 · agent output error"}
+	if len(legacyLines) != len(wantLegacy) {
+		t.Fatalf("legacy timeline = %q, want %q", legacyLines, wantLegacy)
+	}
+	for i := range wantLegacy {
+		if legacyLines[i] != wantLegacy[i] {
+			t.Fatalf("legacy timeline line %d = %q, want %q", i, legacyLines[i], wantLegacy[i])
+		}
 	}
 }
 
@@ -1405,6 +1497,13 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	// The activity was passed as public commentary by an older producer.
 	// Each secret part has a distinct marker to catch partial masking.
 	const liveSummary = `Quiet lead activity · API_KEY = "liveHead288 \"quoted\"` + "\n" + `liveTail288" retained`
+	// The worker burst arrives first so the unified latest-16 timeline
+	// still keeps the later quiet lead/review activity and their projected
+	// commands (issue #440): a busy card shows the newest events, and the
+	// Worker summary rows carry every worker regardless of the window.
+	for i := range workers {
+		sendThinking(fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker detail %02d", i))
+	}
 	sendThinking("lead", liveSummary)
 	sendThinking("review", "Quiet reviewer activity")
 	// Use the producer's raw JSON fields, including the omitted kind on
@@ -1413,9 +1512,6 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	sendCommand("review", `"type":"bash","action":"bash","command_kind":"test"`)
 	sendCommand("lead", `"type":"bash","action":"bash","command_kind":"build"`)
 	sendCommand("review", `"type":"bash","action":"bash go install example.invalid/tool@latest"`)
-	for i := range workers {
-		sendThinking(fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker detail %02d", i))
-	}
 	waitFor(t, "busy execution SSE cursor", func() bool {
 		cursor, err := h.db.Cursor(ctx, testNodeID)
 		return err == nil && cursor == strconv.Itoa(seq)
@@ -1478,50 +1574,65 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 		t.Fatalf("live PATCH has %d generic testing activities, want 2", got)
 	}
 	for _, want := range []string{"Quiet lead activity", "[REDACTED]", "retained", "Quiet reviewer activity",
-		"运行构建", "安装依赖 · go install example.invalid/tool@latest"} {
+		"运行构建", "安装依赖 · go install example.invalid/tool@latest",
+		"本轮已派发 16 个 Worker · 执行中 16 · 已完成 0 · 未完成 0",
+		"另外 4 个 Worker 已在本轮派发"} {
 		if !strings.Contains(patch, want) {
 			t.Errorf("rendered card lost %q", want)
 		}
 	}
-	for i := range workers {
-		if want := fmt.Sprintf(`Worker task %02d\n`, i); !strings.Contains(patch, want) {
-			t.Errorf("rendered card lost %q", want)
+	// Every displayed Worker row keeps its name, observed start, latest
+	// action and the unknown-usage dash; the first four workers are summed
+	// up by the bounded counts line.
+	for i := 4; i < workers; i++ {
+		want := fmt.Sprintf("🛠️ Worker task %02d · 09:02:03 开始 · 正在思考 · Worker detail %02d · —", i, i)
+		if !strings.Contains(patch, want) {
+			t.Errorf("rendered card lost worker row %q", want)
 		}
 	}
 }
 
-func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
+func TestExecutionCardPatchCapsUnifiedTimelineUnder30KBDoublyEncoded(t *testing.T) {
 	fx := &execCardFixture{}
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
 	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
-	// Twenty three-line groups overflow the wire budget, but all fit with
-	// their latest activity. Keep each event marker ahead of the line cap.
+	// Sixty oversized events across twenty worker windows overflow any
+	// unbounded history: the unified timeline keeps the latest sixteen with
+	// its omission prefix, every displayed Worker row keeps its capped
+	// model ranking with separate counters, and the twice-encoded card
+	// stays inside the enforced budget.
 	var groups []store.ExecutionGroup
 	usage := make(map[int64]store.RunUsage)
-	for i := range 20 {
-		events := make([]store.ExecutionStep, 0, 3)
-		for j := range 3 {
-			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300), At: at})
-		}
+	var workers []store.ExecutionWorker
+	for i := range 13 {
 		actor := "w-" + strconv.Itoa(i)
+		workers = append(workers, store.ExecutionWorker{RunID: int64(i + 50), ActorID: actor,
+			Title: "🛠️ 大组" + strconv.Itoa(i), Status: "running", Activity: "正在思考"})
 		for j := range 4 {
 			usage[int64(i*4+j+1)] = store.RunUsage{Role: "worker", ActorID: actor,
 				Model: fmt.Sprintf("m%d_%s", j, strings.Repeat("字", 120)), TokensOut: new(int64(1234))}
 		}
+	}
+	for i := range 20 {
+		events := make([]store.ExecutionStep, 0, 3)
+		for j := range 3 {
+			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300),
+				At: at.Add(time.Duration(j) * time.Second)})
+		}
 		groups = append(groups, store.ExecutionGroup{
-			Role: "worker", ActorID: actor, RunID: int64(i*4 + 4),
+			Role: "worker", ActorID: "w-" + strconv.Itoa(i%13), RunID: int64(i*4 + 4),
 			Title: "🛠️ 大组" + strconv.Itoa(i), Events: events,
 		})
 	}
 	card := groupedTestCard()
-	card.Groups, card.RunUsage = groups, usage
+	card.Workers, card.Groups, card.RunUsage = workers, groups, usage
 	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "")
 	h.pollOutbox(t, ctx)
 
 	patch := fx.lastPatchContent()
 	if !strings.Contains(patch, "…，出 1.2K；+1）") {
-		t.Fatalf("usage model cap missing from rendered group")
+		t.Fatalf("usage model cap missing from rendered worker rows")
 	}
 	size := feishu.CardWireBytes(patch)
 	if size >= feishu.MaxCardWireBytes {
@@ -1531,55 +1642,20 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 		t.Fatalf("twice-encoded card size = %d exceeds the enforced budget %d",
 			size, feishu.MaxCardWireBytes-feishu.CardWireHeadroom)
 	}
-	for i := range groups {
+	// The latest chronological window holds every group's last event in
+	// order; the older rounds roll off behind the omission prefix.
+	for i := 4; i < 20; i++ {
 		if want := fmt.Sprintf("活动-%02d-2", i); !strings.Contains(patch, want) {
-			t.Errorf("missing latest group activity %q", want)
+			t.Errorf("missing latest unified timeline activity %q", want)
 		}
 	}
-	var env struct {
-		Body struct {
-			Elements []json.RawMessage `json:"elements"`
-		} `json:"body"`
-	}
-	if err := json.Unmarshal([]byte(patch), &env); err != nil {
-		t.Fatal(err)
-	}
-	groupDivs, shortened := 0, 0
-	for _, el := range env.Body.Elements {
-		var probe struct {
-			Tag  string `json:"tag"`
-			Text *struct {
-				Content string `json:"content"`
-			} `json:"text"`
-			Elements []json.RawMessage `json:"elements"`
-		}
-		if json.Unmarshal(el, &probe) != nil {
-			continue
-		}
-		if probe.Tag == "collapsible_panel" {
-			for _, inner := range probe.Elements {
-				var div struct {
-					Tag  string `json:"tag"`
-					Text struct {
-						Content string `json:"content"`
-					} `json:"text"`
-				}
-				if json.Unmarshal(inner, &div) != nil || div.Tag != "div" {
-					continue
-				}
-				lines := strings.Split(div.Text.Content, "\n")
-				if len(lines) < 2 || !strings.HasPrefix(lines[0], "🛠️ 大组") {
-					continue
-				}
-				groupDivs++
-				if len(lines) < 4 {
-					shortened++
-				}
-			}
+	for _, dropped := range []string{"活动-03-2", "活动-00-0"} {
+		if strings.Contains(patch, dropped) {
+			t.Errorf("rolled-off activity %q still rendered", dropped)
 		}
 	}
-	if groupDivs != len(groups) || shortened == 0 {
-		t.Fatalf("wire pruning rendered %d of %d groups, %d shortened, size=%d", groupDivs, len(groups), shortened, size)
+	if strings.Contains(patch, strings.Repeat("字", 250)) {
+		t.Fatal("unified timeline activity escaped the per-line clip")
 	}
 	if got := fx.reads.Load(); got != 0 {
 		t.Fatalf("GETs=%d, want 0", got)
@@ -1693,7 +1769,7 @@ func TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory(t *testing.T) 
 		patch := fresh.lastPatchContent()
 		for _, want := range []string{
 			"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
-			"🛠️ 组件接入（第 2 轮）\\n23:46:13 · 已派发",
+			"23:46:13 · 🛠️ 组件接入（第 2 轮） · 已派发",
 			"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
 		} {
 			if !strings.Contains(patch, want) {
@@ -1728,7 +1804,7 @@ func TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory(t *testing.T) 
 		if strings.Contains(patch, "组件接入（第 2 轮）") || strings.Contains(patch, "连接重试中") {
 			t.Fatalf("hydration overwrote present history: %s", patch)
 		}
-		if !strings.Contains(patch, "Review\\n23:46:13 · 已开始") {
+		if !strings.Contains(patch, "23:46:13 · 🔍 Review · 已开始") {
 			t.Fatalf("final's own groups missing: %s", patch)
 		}
 	})
@@ -1776,14 +1852,16 @@ func TestExecutionUsageCardCreateUpdateAndMerged(t *testing.T) {
 		}
 		h.pollOutbox(t, ctx)
 	}
+	// Issue #440: usage renders as its own Worker row segment — model and
+	// separate counters after the observed start and status.
 	assertUsage := func(content, suffix, status string) {
 		t.Helper()
 		for _, want := range []string{
-			"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · " + status,
-			"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
-			"🛠️ 仅模型（silent） · 23:46:13 · 正在思考",
-			"🛠️ 仅模型（silent）\n23:46:13 · 已派发",
-			"🧑‍✈️ Lead（lead-model）",
+			"🛠️ 组件接入（第 2 轮） · — · " + status + " · " + suffix,
+			"23:46:13 · 🛠️ 组件接入（第 2 轮） · 已派发",
+			"🛠️ 仅模型 · — · 正在思考 · （silent）",
+			"23:46:13 · 🛠️ 仅模型 · 已派发",
+			"23:46:13 · 🧑‍✈️ Lead · 已开始",
 		} {
 			encoded, err := json.Marshal(want)
 			if err != nil || !strings.Contains(content, string(encoded[1:len(encoded)-1])) {
@@ -1851,9 +1929,9 @@ func TestExecutionUsageFinalRejectionSendsHydratedText(t *testing.T) {
 	}
 	for _, want := range []string{
 		result,
-		"🛠️ 组件接入（第 2 轮）" + suffix + " · 23:46:13 · 正在思考",
-		"🛠️ 组件接入（第 2 轮）" + suffix + "\n23:46:13 · 已派发",
-		"🧑‍✈️ Lead（lead-model）\n23:46:13 · 已开始",
+		"🛠️ 组件接入（第 2 轮） · — · 正在思考 · " + suffix,
+		"23:46:13 · 🛠️ 组件接入（第 2 轮） · 已派发",
+		"23:46:13 · 🧑‍✈️ Lead · 已开始",
 		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
 	} {
 		if !strings.Contains(texts[0], want) {

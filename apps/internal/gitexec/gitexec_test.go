@@ -241,7 +241,9 @@ func TestRetryReadWithAttemptTimeout(t *testing.T) {
 				<-ctx.Done()
 				return false, ctx.Err()
 			})
-			if attempts != 2 || err != context.DeadlineExceeded {
+			// The parent deadline surfaces as the context error itself,
+			// carrying the class of a read that ran out of time.
+			if attempts != 2 || !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("attempts = %d, err = %v, want two attempts and the parent deadline", attempts, err)
 			}
 		})
@@ -269,6 +271,9 @@ func TestIsTransientReadFailureEvidence(t *testing.T) {
 		"error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
 		"Failed to connect to host.invalid port 443 after 130000 ms: Connection timed out",
 		"GnuTLS recv error (-110): The TLS connection was non-properly terminated",
+		// A refused connection is waitable whatever the port: the same curl
+		// record with port 443 is the production failure of #453.
+		"Failed to connect to proxy.invalid port 407 after 10 ms: Connection refused",
 	}
 	for _, s := range transient {
 		if !IsTransientReadFailure(s) {
@@ -282,8 +287,6 @@ func TestIsTransientReadFailureEvidence(t *testing.T) {
 		"fatal: couldn't find remote ref refs/heads/dev\nfatal: early EOF",
 		// Auth veto wins over transient noise.
 		"fatal: early EOF\nfatal: Authentication failed",
-		// Arbitrary port numbers are not CONNECT 407 evidence.
-		"Failed to connect to proxy.invalid port 407 after 10 ms: Connection refused",
 		"fatal: unable to access 'https://host/operation-timed-out/': 404",
 	}
 	for _, s := range permanent {

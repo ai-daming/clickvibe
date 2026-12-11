@@ -1006,8 +1006,8 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 // TestCheckGitLegacyRefusalShapes pins the two legacy Git diagnostic
 // shapes deterministically (no alternate Git/libcurl toolchain needed):
 // a recognized direct-endpoint refusal classifies as a proxy failure and
-// keeps only its detail, while the unrecognized legacy contraction stays
-// on the repair route with the full fatal wrapper intact.
+// keeps only its detail, in both the legacy curl wording and the newer
+// libcurl contraction (issue #453).
 func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	const wrapper = "fatal: unable to access 'https://dependency.invalid/': "
@@ -1022,9 +1022,8 @@ func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 	}{
 		{name: "recognized direct refusal keeps detail only", output: wrapper + recognized,
 			want: errCheckProxy, wantDetail: "exit status 128 " + recognized},
-		{name: "unrecognized contraction keeps the fatal wrapper",
-			output: wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server",
-			want:   ErrCheckFailed, wantDetail: wrapper + "Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server"},
+		{name: "recognized newer curl contraction keeps detail only", output: wrapper + strings.Replace(recognized, "Could not connect", "Couldn't connect", 1),
+			want: errCheckProxy, wantDetail: "exit status 128 " + strings.Replace(recognized, "Could not connect", "Couldn't connect", 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.output)

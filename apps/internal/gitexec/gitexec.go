@@ -51,17 +51,18 @@ func RetryRead(ctx context.Context, delays []time.Duration, attempt func(attempt
 	var lastErr error
 	for i := 1; i <= attempts; i++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return WaitableDeadline(err)
 		}
 		retry, err := attempt(i)
 		// The parent context takes priority, even over a successful callback
 		// racing with cancellation. An error that already wraps ctx.Err() is
-		// returned as-is so its identity is preserved.
+		// returned unchanged apart from the class of a deadline, so its
+		// identity is preserved.
 		if cerr := ctx.Err(); cerr != nil {
 			if err != nil && errors.Is(err, cerr) {
-				return err
+				return WaitableDeadline(err)
 			}
-			return cerr
+			return WaitableDeadline(cerr)
 		}
 		if err == nil {
 			return nil
@@ -74,7 +75,7 @@ func RetryRead(ctx context.Context, delays []time.Duration, attempt func(attempt
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return WaitableDeadline(ctx.Err())
 		case <-timer.C:
 		}
 	}
@@ -93,8 +94,10 @@ func RetryReadWithAttemptTimeout(ctx context.Context, timeout time.Duration, del
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		retry, err := attempt(attemptCtx, number)
+		// A deadline that ends an attempt is a network timeout: it keeps the
+		// waitable class whatever else the callback reported.
 		if ctx.Err() == nil && attemptCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
-			return true, fmt.Errorf("%w (attempt %d timed out after %s)", err, number, timeout)
+			return true, fmt.Errorf("%w (attempt %d timed out after %s)", WaitableDeadline(err), number, timeout)
 		}
 		return retry, err
 	})
@@ -161,79 +164,11 @@ func normalizeDiagnostics(s string) string {
 	return b.String()
 }
 
-// Transient read failures: network-level hiccups that a bounded retry can
-// resolve. Evidence is anchored to Git/curl record forms after masking and
-// normalization; naked prose in arbitrary output is never evidence.
-var transientRes = []*regexp.Regexp{
-	// Truncated responses and early disconnects, Git-framed only.
-	regexp.MustCompile(`(?i)\bearly eof\b`),
-	regexp.MustCompile(`(?i)\bunexpected disconnect\b`),
-	regexp.MustCompile(`(?i)\d+ bytes of body are still expected`),
-	// HTTP 5xx gateway forms: bare, curl's requested-URL record and CONNECT
-	// tunnel failure.
-	regexp.MustCompile(`(?i)the requested url returned error: 5\d\d`),
-	regexp.MustCompile(`(?i)\bhttp 5\d\d\b`),
-	regexp.MustCompile(`(?i)connect tunnel failed, response 5\d\d`),
-	// TLS handshake failures, current GnuTLS spellings and legacy
-	// TLS/OpenSSL records.
-	regexp.MustCompile(`(?i)gnutls,?\s+handshake`),
-	regexp.MustCompile(`(?i)gnutls recv error \(-(?:9|110)\)`),
-	regexp.MustCompile(`(?i)\btls handshake\b`),
-	regexp.MustCompile(`(?i)openssl ssl_connect`),
-	// Connection resets, timeouts and temporary name resolution failures.
-	regexp.MustCompile(`(?i)connection (?:was )?reset`),
-	regexp.MustCompile(`(?i)(?:operation|connection) timed out`),
-	regexp.MustCompile(`(?i)failed to connect\b.*timed out`),
-	regexp.MustCompile(`(?i)proxy connect.*timed out`),
-	regexp.MustCompile(`(?i)could not resolve host`),
-	regexp.MustCompile(`(?i)temporary failure in (?:dns )?name resolution`),
-	// RPC failure only with concrete curl 18/28/56 or HTTP 5xx evidence;
-	// a bare "RPC failed" record is never transient evidence on its own.
-	regexp.MustCompile(`(?i)rpc failed.*(?:\bcurl (?:18|28|56)\b|http 5\d\d|url returned error: 5\d\d)`),
-}
-
-// Permanent failures: waiting cannot fix these; the caller must repair
-// credentials, refs or configuration.
-var permanentRes = []*regexp.Regexp{
-	// Authentication and permission.
-	regexp.MustCompile(`(?i)\bauthentication\b`),
-	regexp.MustCompile(`(?i)\bauthorization\b`),
-	regexp.MustCompile(`(?i)permission denied`),
-	regexp.MustCompile(`(?i)could not read username`),
-	// Proxy authentication is signaled by a CONNECT 407 tunnel response;
-	// an arbitrary "port 407" in payload text is not evidence.
-	regexp.MustCompile(`(?i)connect tunnel failed, response 407`),
-	regexp.MustCompile(`(?i)received http code 407 from proxy after connect`),
-	// TLS certificate problems.
-	regexp.MustCompile(`(?i)ssl certificate`),
-	regexp.MustCompile(`(?i)certificate (?:problem|verify)`),
-	// Missing refs, repos and refspec/configuration mistakes.
-	regexp.MustCompile(`(?i)couldn't find remote ref`),
-	regexp.MustCompile(`(?i)repository .*not found`),
-	regexp.MustCompile(`(?i)invalid refspec`),
-	regexp.MustCompile(`(?i)malformed proxy`),
-	// HTTP 4xx responses.
-	regexp.MustCompile(`(?i)the requested url returned error: 4\d\d`),
-	regexp.MustCompile(`(?i)\bhttp 4\d\d\b`),
-	regexp.MustCompile(`(?i)connect tunnel failed, response 4\d\d`),
-}
-
-// IsTransientReadFailure classifies Git stderr as a transient read failure.
-// Evidence is masked, normalized to evidence lines, matched
-// case-insensitively, and vetoed by any permanent failure pattern.
+// IsTransientReadFailure classifies Git stderr as a transient read failure:
+// the one class a bounded read retry can resolve. It reads the same masked,
+// normalized evidence as ClassifyEvidence, under the same vetoes.
 func IsTransientReadFailure(stderr string) bool {
-	normalized := normalizeDiagnostics(maskEvidence(stderr))
-	for _, re := range permanentRes {
-		if re.MatchString(normalized) {
-			return false
-		}
-	}
-	for _, re := range transientRes {
-		if re.MatchString(normalized) {
-			return true
-		}
-	}
-	return false
+	return ClassifyEvidence(stderr) == FailureWaitable
 }
 
 // ProxyEnv returns the environment for a Git child process using proxyURL.

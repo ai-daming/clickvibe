@@ -18,12 +18,10 @@ import (
 
 func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 	const (
-		root         = "om_root1"
-		thread       = "om_thread"
-		mergedKey    = execCardAnchor + "/update/state/merged/2"
-		workerSuffix = "交付验证（worker-model，入 1.2K / 出 20）"
-		leadSuffix   = "Lead（lead-model，入 900）"
-		reviewSuffix = "Review（出 60）"
+		root        = "om_root1"
+		thread      = "om_thread"
+		mergedKey   = execCardAnchor + "/update/state/merged/2"
+		workerUsage = "已派发 · （worker-model，入 1.2K / 出 20）"
 	)
 	for _, tc := range []struct {
 		name    string
@@ -132,10 +130,32 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 			h.pollOutbox(t, ctx)
 			status, receipt, marker := execCardRowState(t, ctx, h, mergedKey)
 			texts := fx.texts()
+			// Issue #440: the card renders the Worker row's model and
+			// counters; the Lead/Review evidence stays in the persisted
+			// RunUsage ledger the fallback carries (asserted onTextReply).
 			if fx.patches.Load() != 1 || fx.reads.Load() != 0 ||
-				!strings.Contains(fx.lastPatchContent(), workerSuffix) || !strings.Contains(fx.lastPatchContent(), leadSuffix) ||
-				!strings.Contains(fx.lastPatchContent(), reviewSuffix) {
+				!strings.Contains(fx.lastPatchContent(), workerUsage) {
 				t.Fatalf("wrong Feishu PATCH activity: PATCH=%d GET=%d body=%q", fx.patches.Load(), fx.reads.Load(), fx.lastPatchContent())
+			}
+			// The Lead/Review evidence leaves the visible card with the
+			// standalone run summary but stays in the persisted projection.
+			mergedRow, err := h.db.OutboxItem(ctx, mergedKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mergedPayload store.OutboundPayload
+			if err := json.Unmarshal(mergedRow.Payload, &mergedPayload); err != nil {
+				t.Fatal(err)
+			}
+			projected := mergedPayload.IntakeCard
+			if projected == nil {
+				projected = mergedPayload.ArchivedExecutionCard
+			}
+			if projected == nil ||
+				projected.RunUsage[9].Model != "lead-model" ||
+				projected.RunUsage[9].TokensIn == nil || *projected.RunUsage[9].TokensIn != 900 ||
+				projected.RunUsage[12].TokensOut == nil || *projected.RunUsage[12].TokensOut != 60 {
+				t.Fatalf("merged projection lost Lead/Review usage evidence: %s", mergedRow.Payload)
 			}
 			if !strings.Contains(strings.Join(texts, "\n"), "🎉 已合并交付，本次需求完成。") {
 				t.Fatalf("ordinary merge notice missing: %q", texts)
@@ -155,17 +175,16 @@ func TestExecutionUsageMergedSSEPatchDisposition(t *testing.T) {
 				}
 				var matching int
 				for _, text := range texts {
-					if strings.Contains(text, workerSuffix) && strings.Contains(text, leadSuffix) &&
-						strings.Contains(text, reviewSuffix) {
+					if strings.Contains(text, workerUsage) {
 						matching++
 					}
 				}
 				if matching != 1 {
-					t.Fatalf("expected one text with every usage suffix: %q", texts)
+					t.Fatalf("expected one durable text with the Worker usage row: %q", texts)
 				}
 				requireSafeExecCardLog(t, fx, []string{"phase=merged", "status=400", "code=230099"}, "execution card patch rejected")
 			}
-			if log := fx.logs.String(); strings.Contains(log, "private-response-token") || strings.Contains(log, workerSuffix) {
+			if log := fx.logs.String(); strings.Contains(log, "private-response-token") || strings.Contains(log, workerUsage) {
 				t.Fatalf("PATCH diagnostics exposed an HTTP body: %q", log)
 			}
 			t.Logf("Feishu PATCH=%d readback GET=%d ordinary text=2 fallback text=%d, outbox=%s",
@@ -236,7 +255,7 @@ func TestExecutionUsageProgressSSEWithoutModel(t *testing.T) {
 	h.pollOutbox(t, ctx)
 	body := fx.lastPatchContent()
 	if fx.patches.Load() != 1 || fx.reads.Load() != 0 || fx.cardReplies.Load() != 1 || fx.textReplies.Load() != textReplies ||
-		strings.Count(body, "交付验证（worker-model，入 1.2K / 出 20）") != 2 ||
+		strings.Count(body, "（worker-model，入 1.2K / 出 20）") != 1 ||
 		!strings.Contains(body, "正在思考") || !strings.Contains(body, "处理过程") {
 		t.Fatalf("PATCH=%d GET=%d card replies=%d body=%q", fx.patches.Load(), fx.reads.Load(), fx.cardReplies.Load(), body)
 	}
@@ -353,24 +372,23 @@ func TestExecutionUsageReconnectAfterDraftDelivery(t *testing.T) {
 		occurrences := strings.Count(body, suffix)
 		t.Logf("event %s: task detail GET=%d Feishu GET=%d cumulative PATCH=%d visible suffix=%q occurrences=%d",
 			id, details.Load(), fx.reads.Load(), fx.patches.Load(), suffix, occurrences)
-		if details.Load() != 0 || fx.reads.Load() != 0 || fx.patches.Load() != wantPatches || occurrences != 2 ||
+		if details.Load() != 0 || fx.reads.Load() != 0 || fx.patches.Load() != wantPatches || occurrences != 1 ||
 			row.Status != store.OutboxSent || row.MessageID != execCardMessage || p.ExecutionCardPatchMessageID != execCardMessage ||
 			row.RootMessageID != root || row.ThreadID != thread || p.ReplyTo != root {
 			t.Fatalf("expected one acknowledged update to the original card: row=%+v body=%q", row, body)
 		}
 		elements := card.Body.Elements
 		if len(elements) < 2 || strings.Count(string(elements[0]), suffix) != 1 ||
-			!strings.Contains(string(elements[1]), "处理过程") ||
-			!strings.Contains(string(elements[1]), suffix+`\n`) {
-			t.Fatalf("expected identical suffix in Worker status and group title: %s", body)
+			!strings.Contains(string(elements[1]), "处理过程") {
+			t.Fatalf("expected the usage suffix once in the Worker summary row: %s", body)
 		}
 	}
 	resume("3", `{"task_id":"t1","run_id":8,"actor_id":"a","role":"worker","type":"thinking","tokens_in":1200,"tokens_out":20}`,
-		"交付验证（m，入 1.2K / 出 20）", 1)
+		"（m，入 1.2K / 出 20）", 1)
 	// The latest snapshot now has explicit locators, but its anchor still
 	// depends on the binding for its topic. Reconnect with counters only.
 	row, p = readCard(execCardAnchor)
 	requireDraftLocators(row, p)
 	resume("4", `{"task_id":"t1","run_id":8,"actor_id":"a","role":"worker","type":"turn","tokens_out":30}`,
-		"交付验证（m，入 1.2K / 出 30）", 2)
+		"（m，入 1.2K / 出 30）", 2)
 }

@@ -1146,80 +1146,47 @@ func trimExecutionGroups(card *store.IntakeCard) {
 	}
 }
 
-// appendExecutionDetail folds one detail event into its actor's rolling
-// group window (issue #288). Consecutive identical events share one
-// counted entry, a consecutive empty thinking never occupies a second
-// slot (the marker state resets whenever any other detail or transport
-// notice lands first), and each group keeps only the latest
-// ExecutionGroupDetailLimit events. Worker groups follow the aggregated
-// rows: an actor detail binds a legacy run-only group to its actor, and a
-// duplicate run-only group of the same run reconciles into the existing
-// actor group. It reports whether the card changed.
+// appendExecutionDetail folds one actor's detail event into the card's
+// single rolling chronology (issue #440): the self-contained
+// "title · action" line lands in the ExecutionSteps window, whose folding
+// keeps only the globally latest events — never a per-actor side window
+// that would lose interleaved history before the render-time latest-16
+// boundary. The step carries the actor/run identity so only the same
+// executor's adjacent repeats fold, and legacy persisted groups (read by
+// the recovery paths and the render-time merge) are no longer written. It
+// reports whether a chronology step was appended.
 func appendExecutionDetail(card *store.IntakeCard, detail executionDetail, at time.Time, title string) bool {
-	index := matchExecutionGroup(card.Groups, detail.role, detail.actorID, detail.runID)
-	changed := false
-	if index == -1 {
-		if detail.text == "" {
-			return false
-		}
-		index = len(card.Groups)
-		card.Groups = append(card.Groups, store.ExecutionGroup{
-			Role: detail.role, ActorID: detail.actorID, RunID: detail.runID, Title: title,
-		})
-	} else if detail.role == "worker" && detail.actorID != "" {
-		group := &card.Groups[index]
-		if group.ActorID == "" {
-			group.ActorID = detail.actorID
-			changed = true
-		} else if duplicate := slices.IndexFunc(card.Groups, func(group store.ExecutionGroup) bool {
-			return group.Role == "worker" && group.ActorID == "" && group.RunID == detail.runID
-		}); duplicate != -1 {
-			for _, event := range card.Groups[duplicate].Events {
-				if !slices.Contains(group.Events, event) {
-					group.Events = append(group.Events, event)
-				}
-			}
-			group.Events = group.Events[max(0, len(group.Events)-store.ExecutionGroupDetailLimit):]
-			card.Groups = slices.Delete(card.Groups, duplicate, duplicate+1)
-			if duplicate < index {
-				index--
-			}
-			changed = true
-		}
-	}
-	group := &card.Groups[index]
-	if title != "" && title != group.Title {
-		group.Title = title
-		changed = true
-	}
-	if detail.role == "worker" && detail.runID != 0 && detail.runID != group.RunID {
-		group.RunID = detail.runID
-		changed = true
-	}
 	if detail.text == "" {
-		return changed
+		return false
 	}
-	if n := len(group.Events); detail.text == executionThinkingPending && n > 0 &&
-		group.Events[n-1].Text == executionThinkingPending {
-		return changed
+	text := detail.text
+	if title != "" {
+		text = title + " · " + detail.text
 	}
-	step := store.ExecutionStep{Text: detail.text, At: at}
-	if n := len(group.Events); n > 0 && group.Events[n-1].Text == step.Text && !step.At.IsZero() &&
-		!group.Events[n-1].At.IsZero() && !step.At.Before(group.Events[n-1].At) {
-		last := &group.Events[n-1]
-		if last.Since.IsZero() {
-			last.Since = last.At
-		}
-		last.At, last.Count = step.At, max(last.Count, 1)+1
-		trimExecutionGroups(card)
-		return true
-	}
-	group.Events = append(group.Events, step)
-	if n := len(group.Events); n > store.ExecutionGroupDetailLimit {
-		group.Events = group.Events[n-store.ExecutionGroupDetailLimit:]
-	}
-	trimExecutionGroups(card)
+	appendExecutionStep(card, store.ExecutionStep{Text: text, At: at,
+		Notice: store.ExecutionNotice{ActorID: detail.actorID, Role: detail.role, RunID: detail.runID}})
 	return true
+}
+
+// executionPhaseStep renders the public phase transition line for the
+// unified timeline (issue #440). Only named transitions between known
+// phases carry one: an empty legacy phase cannot claim a named transition,
+// replies and resumes announce their own step, and queued pauses plus the
+// closed states announce themselves through the card header and result
+// text.
+func executionPhaseStep(from, to string) string {
+	if from == "" || from == to {
+		return ""
+	}
+	switch to {
+	case stateRunning:
+		return "开始开发"
+	case stateReviewing:
+		return "进入代码审查"
+	case stateMerging:
+		return "开始合并 PR"
+	}
+	return ""
 }
 
 // executionGroupEndsInThinking reports whether the worker's grouped window
@@ -1735,6 +1702,16 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				if previous.ExecutionTaskID == "" || previous.ExecutionTaskID == ref.taskID {
 					card.ActiveRuns = old.ActiveRuns
 				}
+				// Issue #440: a public phase transition joins the unified
+				// timeline even though the header carries the phase — the
+				// interleaved chronology stays readable without headers.
+				// Replies, resume transitions and closed states announce
+				// themselves through their own steps or the result text.
+				if reply == nil && final == "" && !waiting {
+					if step := executionPhaseStep(old.Phase, ref.state); step != "" {
+						appendExecutionStep(&card, store.ExecutionStep{Text: step, At: at})
+					}
+				}
 				// The reply patch marks its card so running/reviewing keep
 				// updating it; a queued pause patch clears the marker again.
 				card.ReplyCard = reply != nil || old.ReplyCard && final == ""
@@ -1822,13 +1799,6 @@ func applyExecutionLine(card *store.IntakeCard, line string, at time.Time, worke
 		}
 		if resolved == "" {
 			line = ""
-			if detail != nil {
-				if index := matchExecutionWorker(card.Workers, *worker).index; index != -1 {
-					identity := *detail
-					identity.text = ""
-					appendExecutionDetail(card, identity, at, card.Workers[index].Title)
-				}
-			}
 		} else {
 			resolvedTitle = resolved
 			if resolved != worker.Title {
@@ -1838,12 +1808,12 @@ func applyExecutionLine(card *store.IntakeCard, line string, at time.Time, worke
 		}
 	}
 	if transport {
-		// Issue #288: transport notices roll into their actor's grouped
-		// window under their fixed safe labels; the throttle ring and the
+		// Issue #440: every actor detail lands in the single rolling
+		// chronology under its fixed safe label; the throttle ring and the
 		// terminal/superseded checks above are unchanged, and counts and
-		// time ranges survive through the group's consecutive fold. Two
-		// distinct actors can share one display title; the identity keeps
-		// their windows apart.
+		// time ranges survive through the chronology's same-actor adjacent
+		// fold. Two distinct actors can share one display title; the step
+		// identity keeps their repeats apart.
 		if detail != nil {
 			title := detail.title
 			if resolvedTitle != "" {
@@ -1854,8 +1824,8 @@ func applyExecutionLine(card *store.IntakeCard, line string, at time.Time, worke
 			appendExecutionStep(card, store.ExecutionStep{Text: line, At: at, Notice: notice})
 		}
 	} else if line != "" && detail != nil {
-		// Issue #288: ordinary detail events roll into their actor's own
-		// window instead of the shared mixed timeline. The worker row's
+		// Issue #440: ordinary detail events roll into the shared rolling
+		// chronology instead of a per-actor side window. The worker row's
 		// resolved title wins over the frame's so a labelless update keeps
 		// the known label. A deduped consecutive empty thinking changes
 		// nothing and skips the whole snapshot.

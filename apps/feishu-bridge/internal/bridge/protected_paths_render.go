@@ -50,7 +50,12 @@ func (s *Service) protectedApprovalPayload(attention daemonclient.Attention, pre
 		}
 		card := store.AttentionCard{Phase: attention.Kind, Core: cardCore,
 			Appendix: extra, Instructions: instructions, Link: link}
-		payload := store.OutboundPayload{Text: plain, MentionOpenIDs: mentions, AttentionCard: &card}
+		// Issue #440: protected-path approvals are also delivered as the
+		// actionable text first — the plain body already carries the policy
+		// reason, the path list, the approval audience instructions and the
+		// link — while the card stays in the payload as the journal anchor.
+		payload := store.OutboundPayload{Text: plain, MentionOpenIDs: mentions, AttentionCard: &card,
+			AttentionDelivery: store.AttentionTextPending}
 		if utf8.RuneCountInString(plain) > feishu.PlainOutgoingBudget(len(mentions)) || !feishu.AttentionCardCoreFits(cardCore) {
 			return payload, false
 		}

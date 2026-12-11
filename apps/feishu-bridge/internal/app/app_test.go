@@ -613,7 +613,7 @@ func TestExecutionCardWritesRedactHistoricalCredentials(t *testing.T) {
 		"🛠️ 组件接入 未完成 · " + redactedReason,
 		"23:46:13–23:46:14 · 🔍 Review 未完成 · " + redactedReason + " ×2",
 		"本轮已派发 1 个 Worker · 执行中 0 · 已完成 1 · 未完成 0",
-		"🛠️ 组件接入（第 2 轮） · 已完成 · 交付完成",
+		"🛠️ 组件接入（第 2 轮） · — · 已完成 · 交付完成 · —",
 	} {
 		if !strings.Contains(patch, want) {
 			t.Errorf("Feishu PATCH missing %q", want)
@@ -681,7 +681,7 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker · 查询依赖信息 ×3") ||
 		!strings.Contains(writes[1].content, "23:46:15 · 🔍 Review · 运行测试") ||
 		!strings.Contains(writes[1].content, "已派发 🛠️ 组件接入") ||
-		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ 组件接入 · 23:46:13 · 未完成 · agent output error") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ 组件接入 · — · 未完成 · agent output error · —") ||
 		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
 		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":false`) ||
 		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {

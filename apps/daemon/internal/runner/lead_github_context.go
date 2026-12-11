@@ -75,7 +75,8 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 				err = verifyPRIdentity(task, repo, pr)
 			}
 			if err == nil && pr.State == "open" {
-				prTitleContext = fmt.Sprintf("\nCurrent GitHub PR title (read back): %q.", pr.Title)
+				prTitleContext = fmt.Sprintf("\nCurrent GitHub PR title (read back): %q.\n%s",
+					pr.Title, leadSnapshotProofContext(task.ID, store.LeadEditPRTitle, repo.Repo, task.PRNumber, pr.Title))
 			} else if err != nil {
 				prTitleContext = "\nThe current PR title could not be verified: " + summarizeExecutionError(err.Error())
 			}
@@ -110,8 +111,22 @@ func (e *Engine) refreshLeadGitHubReplyContext(ctx context.Context, taskID strin
 		return metadata + "\nThe current Issue body could not be verified: " + summarizeExecutionError(err.Error()), nil
 	}
 	digest := ""
+	proof := ""
+	// Only an identity-valid read is authoritative: its snapshot proof may
+	// be published and cited. An invalid read keeps the body display for
+	// context but publishes no proof, so no plan can bind this delivery to
+	// an unverified snapshot.
 	if validateReviewIssue(current, &task, repo) == nil {
 		digest = issueReviewDigest(current.Body)
+		proof = leadSnapshotProofContext(taskID, store.LeadEditIssueBody, repo.Repo, task.IssueNumber, current.Body)
 	}
-	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n", &digest
+	return metadata + "\nCurrent GitHub Issue body (read back):\n" + current.Body + "\n" + proof + "\n", &digest
+}
+
+// leadIssueSnapshotProofContext publishes the opaque baseline proof for the
+// initial Lead Issue snapshot next to the same text in the prompt, so a plan
+// interpreted against the startup snapshot can cite it too. It runs only on
+// an eligible metadata round, never as an extra remote read.
+func (e *Engine) leadIssueSnapshotProofContext(task *store.Task, repo config.Repo, body string) string {
+	return "\n" + leadSnapshotProofContext(task.ID, store.LeadEditIssueBody, repo.Repo, task.IssueNumber, body) + "\n"
 }

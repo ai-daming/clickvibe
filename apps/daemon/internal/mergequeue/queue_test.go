@@ -43,6 +43,8 @@ type queueTestGit struct {
 	inspectCalls        int
 	lastInspectOpts     InspectOptions
 	failInspectOnCancel bool
+
+	lastPrepareOpts PrepareOptions
 }
 
 // gateProbeGit observes the caller context around the write gate without
@@ -67,9 +69,13 @@ func (g *gateProbeGit) Inspect(ctx context.Context, remote, branch, head string,
 	return g.queueTestGit.Inspect(ctx, remote, branch, head, opts...)
 }
 
-func (g *queueTestGit) Prepare(_ context.Context, _, _, base string, changes []GitChange) (*Candidate, error) {
+func (g *queueTestGit) Prepare(_ context.Context, _, _, base string, changes []GitChange, opts ...PrepareOptions) (*Candidate, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.lastPrepareOpts = PrepareOptions{}
+	if len(opts) > 0 {
+		g.lastPrepareOpts = opts[0]
+	}
 	if g.prepareErr != nil {
 		return nil, g.prepareErr
 	}

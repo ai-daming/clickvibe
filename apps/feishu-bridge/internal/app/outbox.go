@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -335,7 +336,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	content := feishu.IntakeCardContent{
 		Summary: cardSummaryLines(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
-		Groups: cardGroups(card), Execution: hasExecutionCardContent(card), Heartbeat: card.Heartbeat,
+		Execution: hasExecutionCardContent(card), Heartbeat: card.Heartbeat,
 	}
 	if execution && a.Config != nil {
 		content.LogsURL = a.Config.TaskLogsURL(p.ExecutionTaskID)
@@ -488,7 +489,6 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 				}
 				content.Timeline = cardTimeline(card)
 				content.Summary = cardSummaryLines(card)
-				content.Groups = cardGroups(card)
 				content.Execution = hasExecutionCardContent(card)
 				if content.Execution {
 					content.Result = safeExecutionCardText(p.Text)
@@ -1215,87 +1215,61 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 			status = string(runes[:179]) + "…"
 		}
 		title := bridge.SanitizeSummary(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap)
-		title += bridge.ExecutionUsageSuffix(card, "worker", worker.ActorID, worker.RunID)
-		prefix := title + " · "
-		if !worker.UpdatedAt.IsZero() {
-			prefix += executionTime(worker.UpdatedAt) + " · "
+		// Issue #440: every displayed Worker row carries its name, the
+		// actually observed start (Beijing time), its status or latest
+		// action, and its actual model with separate in/out counters.
+		// Unknown values stay "—"; unknown usage never renders as 0.
+		segments := []string{title, executionWorkerStart(card, worker), status}
+		if usage := bridge.ExecutionUsageSuffix(card, "worker", worker.ActorID, worker.RunID); usage != "" {
+			segments = append(segments, usage)
+		} else {
+			segments = append(segments, "—")
 		}
-		lines = append(lines, prefix+status)
+		lines = append(lines, strings.Join(segments, " · "))
 	}
 	return lines
 }
 
-// executionRunSummary uses only the recorded observation and elapsed time.
-func executionRunSummary(card *store.IntakeCard) []string {
-	if card.Finished || card.WaitingForInput {
-		return nil
-	}
-	switch card.Phase {
-	case "running", "reviewing", "merging":
-	default:
-		return nil
-	}
-	var lines []string
-	for _, run := range card.ActiveRuns {
-		if run.Finished {
+// executionWorkerStart renders the Worker's actually observed start (issue
+// #440). Only a real frame timestamp held by the run ledger (issue #397)
+// qualifies — receipt times and render times are never guessed. The
+// worker's actor-matched ledger entry wins over an exact-run duplicate, so
+// a reconciled actor never inherits another entry's start; a worker
+// observed queued without any observed start shows 未开始, and a start that
+// was never observed (mid-flight recovery, evicted ledger entry) stays
+// unknown.
+func executionWorkerStart(card *store.IntakeCard, worker store.ExecutionWorker) string {
+	var byActor, byRun *store.ExecutionRun
+	for i := range card.ActiveRuns {
+		run := &card.ActiveRuns[i]
+		if run.Role != "worker" {
 			continue
 		}
-		var fallback string
-		switch run.Role {
-		case "lead":
-			fallback = "Lead"
-		case "worker":
-			fallback = "Worker"
-		case "reviewer":
-			fallback = "Review"
-		default:
-			continue
-		}
-		title := bridge.SanitizeSummary(safeExecutionCardText(run.Title), cardGroupTitleCap)
-		if title == "" {
-			title = fallback
-		}
-		parts := []string{withExecutionRoleIcon(title)}
-		if elapsed := formatExecutionRunElapsed(run.ElapsedMS, run.StartedAt); elapsed != "" {
-			parts = append(parts, elapsed)
-		}
-		if !run.LastObservedAt.IsZero() {
-			parts = append(parts, "最近活跃 "+executionTime(run.LastObservedAt))
-		}
-		if action := bridge.SanitizeSummary(safeExecutionCardText(run.Activity), 120); action != "" {
-			parts = append(parts, action)
-		}
-		lines = append(lines, strings.Join(parts, " · "))
-		if len(lines) == store.ExecutionRunLimit {
-			break
+		if worker.ActorID != "" && run.ActorID == worker.ActorID {
+			byActor = run
+		} else if worker.RunID != 0 && run.RunID == worker.RunID {
+			byRun = run
 		}
 	}
-	return lines
+	latest := byActor
+	if latest == nil {
+		latest = byRun
+	}
+	if latest != nil && !latest.StartedAt.IsZero() {
+		return executionTime(latest.StartedAt) + " 开始"
+	}
+	if worker.Status == "running" && (worker.Activity == "" || worker.Activity == "已派发") {
+		return "未开始"
+	}
+	return "—"
 }
 
-// formatExecutionRunElapsed renders the run elapsed budget; zero is a valid
-// value when the run has a real StartedAt but has not accumulated time yet.
-func formatExecutionRunElapsed(ms int64, startedAt time.Time) string {
-	if ms < 0 || ms == 0 && startedAt.IsZero() {
-		return ""
-	}
-	const second, minute, hour = int64(1000), int64(60 * 1000), int64(60 * 60 * 1000)
-	switch {
-	case ms < second:
-		return "已运行 <1s"
-	case ms < minute:
-		return fmt.Sprintf("已运行 %ds", ms/second)
-	case ms < hour:
-		return fmt.Sprintf("已运行 %dm%02ds", ms/minute, ms%minute/second)
-	default:
-		return fmt.Sprintf("已运行 %dh%02dm", ms/hour, ms%hour/minute)
-	}
-}
-
-// cardSummaryLines joins the active-run ledger lines with the legacy Worker
-// summary so the existing Worker counts stay unchanged below the runs.
+// cardSummaryLines renders the card's summary: the per-round Worker counts
+// plus one bounded line per displayed Worker (issue #440). The standalone
+// active-run summary of issue #397 no longer renders; the persisted run
+// ledger stays the Worker start/usage evidence instead.
 func cardSummaryLines(card *store.IntakeCard) []string {
-	return append(executionRunSummary(card), cardWorkerSummary(card)...)
+	return cardWorkerSummary(card)
 }
 
 var executionCardZone = time.FixedZone("Asia/Shanghai", 8*60*60)
@@ -1353,26 +1327,25 @@ func safeExecutionCardText(text string) string {
 	return protectedExecutionUsageSeparator.ReplaceAllString(safe, "$1 / $2")
 }
 
-func formatExecutionCardStep(step store.ExecutionStep, text string) string {
-	if !step.At.IsZero() {
-		at := executionTime(step.At)
-		if step.Count > 1 && !step.Since.IsZero() {
-			if first := executionTime(step.Since); first != at {
-				at = first + "–" + at
-			}
-		}
-		text = at + " · " + text
-	}
-	if step.Count > 1 {
-		text += fmt.Sprintf(" ×%d", step.Count)
-	}
-	return text
+// executionTimelineEntry is one unified 处理过程 entry (issue #440): every
+// Lead, Worker, Reviewer and shared phase event renders on one
+// chronological line with Beijing time, source role and action. Entries
+// without an observed time (legacy persisted lines) keep their stored
+// order ahead of timed entries, so legacy snapshots render unchanged.
+type executionTimelineEntry struct {
+	at, since time.Time
+	count     int
+	// actor renders the source-role prefix of a per-actor detail event;
+	// shared lines carry their role inside the text and leave actor empty.
+	actor string
+	// identity limits folding to adjacent repeated actions of the same
+	// executor: the persisted group identity for detail events, the
+	// transport-notice identity for shared notice steps, and the empty
+	// identity only for identical consecutive legacy lines.
+	identity string
+	text     string
 }
 
-// cardTimeline renders the legacy shared history: the pre-group Timeline
-// lines plus the ExecutionSteps entries (transport notices, resume and
-// folded history). The per-actor grouped sections (issue #288) are a
-// separate concern rendered by cardGroups.
 func cardTimeline(card *store.IntakeCard) []string {
 	if !hasExecutionCardContent(card) {
 		lines := make([]string, 0, len(card.Timeline))
@@ -1381,18 +1354,87 @@ func cardTimeline(card *store.IntakeCard) []string {
 		}
 		return lines
 	}
-	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
+	entries := make([]executionTimelineEntry, 0, len(card.Timeline)+len(card.ExecutionSteps))
 	for _, line := range card.Timeline {
-		lines = append(lines, safeExecutionCardText(withExecutionRoleIcon(line)))
+		entries = append(entries, executionTimelineEntry{text: line})
 	}
 	for _, step := range card.ExecutionSteps {
-		lines = append(lines, formatExecutionCardStep(step, safeExecutionCardText(withExecutionRoleIcon(step.Text))))
+		entries = append(entries, executionTimelineEntry{at: step.At, since: step.Since, count: step.Count,
+			identity: executionNoticeIdentity(step.Notice), text: step.Text})
+	}
+	for _, group := range card.Groups {
+		actor := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(group.Title)), cardGroupTitleCap)
+		identity := group.Role + "\x00" + group.ActorID + "\x00" + strconv.FormatInt(group.RunID, 10) + "\x00" + group.Title
+		for _, event := range group.Events {
+			entries = append(entries, executionTimelineEntry{at: event.At, since: event.Since, count: event.Count,
+				actor: actor, identity: identity, text: event.Text})
+		}
+	}
+	// Out-of-order arrivals (late frames, reconciled duplicate groups) still
+	// render in event order; equal times keep the stored observation order.
+	slices.SortStableFunc(entries, func(a, b executionTimelineEntry) int {
+		switch {
+		case a.at.IsZero() && b.at.IsZero():
+			return 0
+		case a.at.IsZero():
+			return -1
+		case b.at.IsZero():
+			return 1
+		default:
+			return a.at.Compare(b.at)
+		}
+	})
+	// Only adjacent repeated actions of the same executor fold, keeping the
+	// established range-and-count form; a cross-role event between them
+	// preserves the interleaved order.
+	folded := make([]executionTimelineEntry, 0, len(entries))
+	for _, entry := range entries {
+		if n := len(folded); n > 0 && !entry.at.IsZero() && !folded[n-1].at.IsZero() &&
+			!entry.at.Before(folded[n-1].at) && folded[n-1].identity == entry.identity &&
+			folded[n-1].text == entry.text {
+			last := &folded[n-1]
+			if last.since.IsZero() {
+				last.since = last.at
+			}
+			last.at, last.count = entry.at, max(last.count, 1)+max(entry.count, 1)
+			continue
+		}
+		folded = append(folded, entry)
+	}
+	lines := make([]string, 0, len(folded))
+	for _, entry := range folded {
+		prefix := ""
+		if !entry.at.IsZero() {
+			prefix = executionTime(entry.at)
+			if entry.count > 1 && !entry.since.IsZero() {
+				if first := executionTime(entry.since); first != prefix {
+					prefix = first + "–" + prefix
+				}
+			}
+			prefix += " · "
+		}
+		if entry.actor != "" {
+			// A display clip can cut a redaction marker or its enclosing
+			// quote. Normalize the already-redacted line before adjoining
+			// other history, so a dangling quote never lets a later
+			// credential pass swallow the following lines.
+			text := safeExecutionCardText(clipCardRunes(safeExecutionCardText(entry.text), cardGroupLineCap))
+			if text == "" {
+				continue // never render a bare actor without its action
+			}
+			lines = append(lines, prefix+entry.actor+" · "+text+executionFoldCount(entry.count))
+			continue
+		}
+		text := safeExecutionCardText(withExecutionRoleIcon(entry.text))
+		if text == "" {
+			continue
+		}
+		lines = append(lines, prefix+text+executionFoldCount(entry.count))
 	}
 	// Keep the full card comfortably within Feishu's JSON size guidance,
-	// including the Worker summary and JSON escaping. The per-actor grouped
-	// sections are capped separately by the renderer's exact twice-encoded
-	// wire budget (feishu.intakeCardJSON), so this window only bounds the
-	// legacy history.
+	// including the Worker summary and JSON escaping. The renderer's exact
+	// twice-encoded wire budget (feishu.intakeCardJSON) trims the front of
+	// this window under pressure, so this bound only caps the history.
 	const historyBytes = 12 * 1024
 	var used int
 	first := len(lines)
@@ -1410,56 +1452,30 @@ func cardTimeline(card *store.IntakeCard) []string {
 	return lines
 }
 
-// cardGroupLineCap bounds one grouped activity line and cardGroupTitleCap
-// one group title at render time (issue #288).
+// executionNoticeIdentity renders the folded identity of a shared notice
+// step; ordinary steps share the empty identity, so only their identical
+// consecutive text can ever fold.
+func executionNoticeIdentity(notice store.ExecutionNotice) string {
+	if notice == (store.ExecutionNotice{}) {
+		return ""
+	}
+	return notice.TaskID + "\x00" + notice.ActorID + "\x00" + notice.Role + "\x00" + strconv.FormatInt(notice.RunID, 10)
+}
+
+// executionFoldCount renders the fold count suffix; single events stay bare.
+func executionFoldCount(count int) string {
+	if count > 1 {
+		return fmt.Sprintf(" ×%d", count)
+	}
+	return ""
+}
+
+// cardGroupLineCap bounds one unified timeline activity line and
+// cardGroupTitleCap one actor prefix at render time (issue #288, #440).
 const (
 	cardGroupTitleCap = 60
 	cardGroupLineCap  = 200
 )
-
-// cardGroups renders the per-actor grouped detail sections (issue #288) as
-// sanitized title+lines pairs for the Feishu card and the text fallback.
-// Persisted values are defended at render time: credentials are redacted
-// BEFORE the literal rune clip (never flattened, so text renders as
-// persisted), and a group without a usable header or without any activity
-// is dropped whole so no header or activity is ever orphaned.
-func cardGroups(card *store.IntakeCard) []feishu.IntakeCardGroup {
-	if len(card.Groups) == 0 {
-		return nil
-	}
-	groups := make([]feishu.IntakeCardGroup, 0, len(card.Groups))
-	for _, group := range card.Groups {
-		title := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(group.Title)), cardGroupTitleCap)
-		if title == "" {
-			continue
-		}
-		events := group.Events[max(0, len(group.Events)-store.ExecutionGroupDetailLimit):]
-		lines := make([]string, 0, len(events))
-		for _, step := range events {
-			text := clipCardRunes(safeExecutionCardText(step.Text), cardGroupLineCap)
-			if text == "" {
-				continue
-			}
-			lines = append(lines, formatExecutionCardStep(step, text))
-		}
-		if len(lines) == 0 {
-			continue // never render a bare header without its activities
-		}
-		title += bridge.ExecutionUsageSuffix(card, group.Role, group.ActorID, group.RunID)
-		rendered := feishu.IntakeCardGroup{Title: title, Lines: lines, UpdatedAt: events[len(events)-1].At}
-		switch {
-		case group.Role == "lead" || group.Role == "reviewer":
-			rendered.Priority = 2
-		case group.IsRunning(card.Workers):
-			rendered.Priority = 1
-		}
-		groups = append(groups, rendered)
-	}
-	if len(groups) == 0 {
-		return nil
-	}
-	return groups
-}
 
 // clipCardRunes bounds s to max runes with an ellipsis. Callers redact
 // first, so the clip can never expose a secret fragment at the cut.
@@ -1515,20 +1531,11 @@ func cardFallbackText(card *store.IntakeCard, final string, mentions int) string
 }
 
 // cardFallbackSections collects the card's sanitized sections in render
-// order: worker summary rows, grouped per-actor detail, legacy timeline.
+// order: worker summary rows and the unified 处理过程 timeline (issue #440).
 func cardFallbackSections(card *store.IntakeCard) []string {
-	lines := cardWorkerSummary(card)
+	lines := cardSummaryLines(card)
 	for i := range lines {
 		lines[i] = safeExecutionCardText(lines[i])
-	}
-	for _, group := range cardGroups(card) {
-		// A display clip can cut a redaction marker or quote. Normalize
-		// each already-redacted field before adjoining other history.
-		group.Title = safeExecutionCardText(group.Title)
-		for i := range group.Lines {
-			group.Lines[i] = safeExecutionCardText(group.Lines[i])
-		}
-		lines = append(lines, group.Title+"\n"+strings.Join(group.Lines, "\n"))
 	}
 	return append(lines, cardTimeline(card)...)
 }

@@ -1035,8 +1035,8 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 		`"api-key" = "[REDACTED]" retained`,
 		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
 		"🛠️ 组件接入（第 2 轮）",
-		"23:46:14 · 运行测试 · go test ./internal/runner",
-		"23:46:15 · 未完成 · token [REDACTED] rejected",
+		"23:46:14 · 🛠️ 组件接入（第 2 轮） · 运行测试 · go test ./internal/runner",
+		"23:46:15 · 🛠️ 组件接入（第 2 轮） · 未完成 · token [REDACTED] rejected",
 		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
 	} {
 		if !strings.Contains(fallback, want) {

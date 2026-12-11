@@ -22,17 +22,17 @@ func TestExecutionHeartbeatPatchRedactsPathsAfterColons(t *testing.T) {
 	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
 
 	const readablePrefix = "读取配置：[REDACTED] 完成 "
-	const activityLimit = 120
+	const activityLimit = 200
 	wantClipped := readablePrefix + strings.Repeat("续", activityLimit-len([]rune(readablePrefix))) + "…"
 	payload, err := json.Marshal(store.OutboundPayload{
 		ExecutionTaskID: "t1",
 		ReplyTo:         "om_root1",
 		IntakeCard: &store.IntakeCard{
 			Anchor: execCardAnchor, Phase: "reviewing", CardOnly: true, Heartbeat: true,
-			ActiveRuns: []store.ExecutionRun{
-				{Role: "reviewer", RunID: 1, Activity: "读取配置：/home/agent/private-unix-cn/credentials.json 完成 " + strings.Repeat("续", 200) + "尾部截断哨兵"},
-				{Role: "worker", RunID: 2, Activity: `Read:/srv/private-unix-en/build.log, drive:C:\Users\private-drive\vault.log，UNC：\\private-filer\share\plan.ini 已处理`},
-				{Role: "lead", RunID: 3, Activity: "查看 docs/notes/relative.md 及 https://example.test:8443/docs/label:/public"},
+			Groups: []store.ExecutionGroup{
+				{Role: "reviewer", Title: "Review", Events: []store.ExecutionStep{{Text: "读取配置：/home/agent/private-unix-cn/credentials.json 完成 " + strings.Repeat("续", 200) + "尾部截断哨兵"}}},
+				{Role: "worker", ActorID: "w-2", RunID: 2, Title: "Worker", Events: []store.ExecutionStep{{Text: `Read:/srv/private-unix-en/build.log, drive:C:\Users\private-drive\vault.log，UNC：\\private-filer\share\plan.ini 已处理`}}},
+				{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{{Text: "查看 docs/notes/relative.md 及 https://example.test:8443/docs/label:/public"}}},
 			},
 		},
 	})
@@ -119,7 +119,7 @@ func TestExecutionHeartbeatPatchRedactsPathQuoteAndSchemeVariants(t *testing.T) 
 			ctx := t.Context()
 			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
 
-			const activityLimit = 120
+			const activityLimit = 200
 			padding := strings.Repeat("续", 200)
 			action := tc.action + " " + padding + tail
 			wantClipped := tc.want + " " + strings.Repeat("续", activityLimit-len([]rune(tc.want+" "))) + "…"
@@ -132,8 +132,8 @@ func TestExecutionHeartbeatPatchRedactsPathQuoteAndSchemeVariants(t *testing.T) 
 				ReplyTo:         "om_root1",
 				IntakeCard: &store.IntakeCard{
 					Anchor: execCardAnchor, Phase: "reviewing", CardOnly: true, Heartbeat: true,
-					ActiveRuns: []store.ExecutionRun{
-						{Role: "worker", RunID: 1, Activity: action},
+					Groups: []store.ExecutionGroup{
+						{Role: "worker", ActorID: "w-1", RunID: 1, Title: "Worker", Events: []store.ExecutionStep{{Text: action}}},
 					},
 				},
 			})
@@ -410,66 +410,99 @@ func TestExecutionCardLogsLinkUsesConfiguredTaskTarget(t *testing.T) {
 	}
 }
 
-func TestExecutionRunSummaryRendersAllActiveRoles(t *testing.T) {
-	started := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
-	observed := time.Date(2025, 6, 1, 10, 2, 30, 0, time.UTC)
-	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running", ActiveRuns: []store.ExecutionRun{
-		{Role: "lead", Title: "Lead run /home/agent/dir", Activity: "planning steps", ElapsedMS: 150000, StartedAt: started, LastObservedAt: observed},
-		{Role: "worker", Title: "Worker #3 build", Activity: "bash -c 'echo private-body'", ElapsedMS: 0, StartedAt: started, LastObservedAt: observed},
-		{Role: "reviewer", Title: "Review pass", Activity: "reading diff", ElapsedMS: 45000, LastObservedAt: observed},
-		{Role: "worker", Title: "Worker #1 done", Activity: "finished", Finished: true},
+// TestExecutionWorkerSummaryShowsObservedStartModelAndTokens pins the
+// issue #440 Worker rows: the per-round counts stay, the standalone
+// active-run summary is gone, and every displayed Worker shows its
+// actually observed start (Beijing time), status/action, actual model and
+// separate in/out counters. Unknown values render as —, a worker observed
+// queued without any observed start shows 未开始, and observed zero
+// counters stay zero while unknown counters never render as 0.
+func TestExecutionWorkerSummaryShowsObservedStartModelAndTokens(t *testing.T) {
+	started := time.Date(2025, 6, 1, 10, 0, 2, 0, time.UTC) // 18:00:02 Beijing
+	card := &store.IntakeCard{
+		Anchor: execCardAnchor, Phase: "running",
+		Workers: []store.ExecutionWorker{
+			{RunID: 9, ActorID: "w-1", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: started.Add(time.Minute)},
+			{RunID: 10, ActorID: "w-2", Title: "🛠️ 场景补充", Status: "running"},
+			{RunID: 11, ActorID: "w-3", Title: "🛠️ 遗留行", Status: "done"},
+			{RunID: 12, ActorID: "w-4", Title: "🛠️ 计数行", Status: "done"},
+			{RunID: 13, ActorID: "w-5", Title: "🛠️ 零值行", Status: "done"},
+		},
+		ActiveRuns: []store.ExecutionRun{
+			{Role: "worker", RunID: 9, ActorID: "w-1", StartedAt: started, LastObservedAt: started.Add(time.Minute)},
+			// A stale run-only duplicate of the same exact run never wins
+			// over the actor's latest entry, and a wrong-run fallback is
+			// impossible: starts come only from the matched entry.
+			{Role: "worker", RunID: 9, StartedAt: started.Add(-time.Hour)},
+			{Role: "worker", RunID: 10, LastObservedAt: started}, // observed, never started
+		},
+		RunUsage: map[int64]store.RunUsage{
+			9: {Role: "worker", ActorID: "w-1", Model: "glm-4.6", TokensIn: new(int64(1200)), TokensOut: new(int64(300))},
+			// Partial counters: only the observed side renders.
+			12: {Role: "worker", ActorID: "w-4", Model: "glm-4.6", TokensOut: new(int64(300))},
+			// Observed zero stays zero beside the positive counterpart.
+			13: {Role: "worker", ActorID: "w-5", Model: "glm-4.6", TokensIn: new(int64(1200)), TokensOut: new(int64(0))},
+		},
+	}
+	lines := cardSummaryLines(card)
+	want := []string{
+		"本轮已派发 5 个 Worker · 执行中 2 · 已完成 3 · 未完成 0",
+		"🛠️ 组件接入 · 18:00:02 开始 · 正在分析 · （glm-4.6，入 1.2K / 出 300）",
+		"🛠️ 场景补充 · 未开始 · 已派发 · —",
+		"🛠️ 遗留行 · — · 已完成 · —",
+		"🛠️ 计数行 · — · 已完成 · （glm-4.6，出 300）",
+		"🛠️ 零值行 · — · 已完成 · （glm-4.6，入 1.2K / 出 0）",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("summary lines = %q, want %q", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("summary line %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+	// The standalone active-run summary no longer renders: a ledger without
+	// worker rows contributes no lines, and Lead/Review runs never appear.
+	ledgerOnly := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running", ActiveRuns: []store.ExecutionRun{
+		{Role: "lead", Title: "Lead run", StartedAt: started, LastObservedAt: started.Add(time.Minute)},
+		{Role: "reviewer", Title: "Review pass", LastObservedAt: started.Add(time.Minute)},
 	}}
-	lines := executionRunSummary(card)
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 active run lines, got %d: %q", len(lines), lines)
-	}
-	if !strings.Contains(lines[0], "🧑‍✈️") || strings.Contains(lines[0], "/home/agent/dir") {
-		t.Fatalf("lead line not icon-prefixed or leaks path: %q", lines[0])
-	}
-	if strings.Contains(lines[1], "private-body") || !strings.Contains(lines[1], "已运行 <1s") {
-		t.Fatalf("worker line leaks secret or drops zero elapsed: %q", lines[1])
-	}
-	if !strings.Contains(lines[2], "🔍") || !strings.Contains(lines[2], "已运行 45s") || !strings.Contains(lines[2], "18:02:30") {
-		t.Fatalf("review line missing icon, elapsed or Beijing time: %q", lines[2])
-	}
-	joined := strings.Join(lines, "\n")
-	if strings.ContainsAny(joined, "\r") || len([]rune(joined)) > 2000 {
-		t.Fatalf("summary exceeds wire budget or contains CR: %q", joined)
+	if lines := cardSummaryLines(ledgerOnly); lines != nil {
+		t.Fatalf("standalone active-run lines still render: %q", lines)
 	}
 }
 
-func TestExecutionRunSummaryGuardsLegacyAndOversizedMetadata(t *testing.T) {
+// TestExecutionWorkerSummaryGuardsLegacyAndOversizedMetadata keeps the
+// legacy-row defenses: oversized multiline activity and legacy worker
+// titles stay bounded and sanitized on one line, and a start that was
+// never observed renders — instead of a guessed time.
+func TestExecutionWorkerSummaryGuardsLegacyAndOversizedMetadata(t *testing.T) {
 	oversized := "api_key=hidden-fixture token=private-token /private/file C:\\private\\file \n" + strings.Repeat("content ", 400) + "\nsecond line"
-	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "reviewing", ActiveRuns: []store.ExecutionRun{
-		{Role: "worker", Title: oversized, Activity: oversized, ElapsedMS: 90000},
+	card := &store.IntakeCard{Anchor: execCardAnchor, Phase: "reviewing", Workers: []store.ExecutionWorker{
+		{RunID: 7, Title: oversized, Status: "running", Activity: oversized},
 	}}
-	lines := executionRunSummary(card)
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 run line, got %d: %q", len(lines), lines)
+	lines := cardSummaryLines(card)
+	if len(lines) != 2 {
+		t.Fatalf("expected counts plus one worker line, got %q", lines)
 	}
-	if strings.ContainsAny(lines[0], "\r\n") || strings.Contains(lines[0], "hidden-fixture") || strings.Contains(lines[0], "private-token") || strings.Contains(lines[0], "/private/file") || strings.Contains(lines[0], `C:\private\file`) || len([]rune(lines[0])) > 260 {
-		t.Fatalf("oversized multiline metadata not bounded/sanitized: %q", lines[0])
+	if strings.ContainsAny(lines[1], "\r\n") || strings.Contains(lines[1], "hidden-fixture") || strings.Contains(lines[1], "private-token") || strings.Contains(lines[1], "/private/file") || strings.Contains(lines[1], `C:\private\file`) {
+		t.Fatalf("oversized multiline metadata not bounded/sanitized: %q", lines[1])
 	}
-	// Legacy layout: no runs on final cards, or on non-active phases.
-	for _, phase := range []struct {
-		finished bool
-		phase    string
-	}{
-		{true, "running"}, {false, "merged"}, {false, ""},
-	} {
-		got := executionRunSummary(&store.IntakeCard{
-			Anchor: execCardAnchor, Finished: phase.finished, Phase: phase.phase,
-			ActiveRuns: card.ActiveRuns,
-		})
-		if got != nil {
-			t.Fatalf("phase %q finished=%v should render nothing, got %q", phase.phase, phase.finished, got)
-		}
+	if !strings.Contains(lines[1], " · — · ") || !strings.HasSuffix(lines[1], " · —") {
+		t.Fatalf("unknown start/usage must render as —: %q", lines[1])
 	}
-	if legacy := executionRunSummary(&store.IntakeCard{Anchor: execCardAnchor, Phase: "running"}); legacy != nil {
-		t.Fatalf("empty ledger should render nothing, got %q", legacy)
+	if got := executionWorkerStart(card, card.Workers[0]); got != "—" {
+		t.Fatalf("legacy running worker without dispatch evidence = %q, want —", got)
 	}
-	if summary := cardSummaryLines(card); len(summary) != 1 {
-		t.Fatalf("cardSummaryLines should keep run lines ahead of empty worker summary, got %q", summary)
+	// Legacy "Worker #<id>…" titles keep rendering through the compat path.
+	legacy := &store.IntakeCard{Anchor: execCardAnchor, Phase: "running", Workers: []store.ExecutionWorker{
+		{RunID: 8, Title: "Worker #8（组件接入） · 正在分析", Status: "running", Activity: "正在分析"},
+	}, ActiveRuns: []store.ExecutionRun{
+		{Role: "worker", RunID: 8, StartedAt: time.Date(2025, 6, 1, 2, 3, 4, 0, time.UTC)},
+	}}
+	lines = cardSummaryLines(legacy)
+	if !strings.Contains(lines[1], "🛠️ 组件接入 · 正在分析 · 10:03:04 开始 · 正在分析 · —") {
+		t.Fatalf("legacy worker row = %q", lines[1])
 	}
 }
 

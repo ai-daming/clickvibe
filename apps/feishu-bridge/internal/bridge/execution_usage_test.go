@@ -88,11 +88,12 @@ func TestExecutionUsageLedgerOutlivesWorkerActivityWindow(t *testing.T) {
 	}
 	_, payload := latestExecutionCard(t, db, executionCardKey(testIssue))
 	card := payload.IntakeCard
-	group := findExecutionGroup(card, "worker", "a", runs)
-	if len(card.RunUsage) != runs || group == nil || len(group.Events) != store.ExecutionGroupDetailLimit ||
+	// The usage ledger covers every run even though the rolling chronology
+	// only retains the globally latest steps (issue #440).
+	if len(card.RunUsage) != runs || len(card.ExecutionSteps) == 0 ||
 		ExecutionUsageSuffix(card, "worker", "a", runs) != "（m，入 6.4K）" {
-		t.Fatalf("activity capacity truncated accounting: runs=%d group=%+v suffix=%q",
-			len(card.RunUsage), group, ExecutionUsageSuffix(card, "worker", "a", runs))
+		t.Fatalf("activity capacity truncated accounting: runs=%d steps=%d suffix=%q",
+			len(card.RunUsage), len(card.ExecutionSteps), ExecutionUsageSuffix(card, "worker", "a", runs))
 	}
 }
 
@@ -151,9 +152,7 @@ func TestExecutionUsageMergedHistoryUsesExactRunAndMissingCounters(t *testing.T)
 	sendRunFrame(t, svc, node, "15", "task.updated", merged)
 	_, after := latestExecutionCard(t, db, anchor)
 	card := after.IntakeCard
-	group := findExecutionGroup(card, "worker", "a", 8)
-	if gets != 1 || !card.Finished || group == nil || !slices.Equal(groupTexts(*group), []string{"已派发"}) ||
-		!slices.Equal(before.IntakeCard.Workers, card.Workers) {
+	if gets != 1 || !card.Finished || !slices.Equal(before.IntakeCard.Workers, card.Workers) {
 		t.Fatalf("merged hydration changed activities or added GETs: gets=%d %+v", gets, card)
 	}
 	if got := ExecutionUsageSuffix(card, "worker", "a", 8); got != "（alpha，入 1.2K；beta，入 2K / 出 600；silent）" {

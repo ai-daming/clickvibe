@@ -15,6 +15,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
 func TestProtectedPathsApprovalOnFeishuWire(t *testing.T) {
@@ -43,6 +44,11 @@ func TestProtectedPathsApprovalOnFeishuWire(t *testing.T) {
 			payload := decodePayload(t, svc.attentionOutbox(attentionSenderBinding(), detail, attention))
 			if payload.AttentionCard == nil || payload.AttentionCard.Link != prLink || payload.AttentionCard.Appendix != "补充证据" {
 				t.Fatalf("approval card lost its review appendix or link: %+v", payload.AttentionCard)
+			}
+			// Issue #440: protected-path approvals deliver as the actionable
+			// text first through the same durable attention journal.
+			if payload.AttentionDelivery != store.AttentionTextPending {
+				t.Fatalf("protected-path approval must start text-first, got %q", payload.AttentionDelivery)
 			}
 
 			mock := newMockFeishu(t)

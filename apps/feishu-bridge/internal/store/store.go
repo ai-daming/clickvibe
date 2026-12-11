@@ -157,6 +157,9 @@ func Open(path string) (*Store, error) {
 		if err := ensureTopicTimelineSchema(tx); err != nil {
 			return fmt.Errorf("install topic timeline schema: %s", RootReactionPersistenceCause(err))
 		}
+		if err := ensureNoticeReceiptIndex(tx); err != nil {
+			return fmt.Errorf("install notice receipt index: %s", RootReactionPersistenceCause(err))
+		}
 		return nil
 	}); err != nil {
 		_ = s.Close()

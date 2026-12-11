@@ -34,6 +34,7 @@ type leadResult struct {
 	PRBody              string           `json:"pr_body"`
 	Question            string           `json:"question"`
 	Options             []string         `json:"options"`
+	TakeOver            bool             `json:"take_over,omitempty"`
 	ContinueWork        bool             `json:"continue_work,omitempty"`
 	GitHubEdits         *leadGitHubEdits `json:"github_edits,omitempty"`
 	GitHubAuthorization *[]string        `json:"github_authorization,omitempty"`
@@ -149,13 +150,22 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
 	issue *issue.Issue, ws Workspace, before string, startupPR merge.PullRequest, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
+	// The opaque snapshot proofs published by this control phase belong to
+	// it alone; a later phase re-publishes them from its own reads.
+	defer clearLeadSnapshotProofs(task.ID)
 	var prompt, verificationDigest string
 	if issue != nil {
-		if validateReviewIssue(*issue, task, repo) == nil {
+		identityValid := validateReviewIssue(*issue, task, repo) == nil
+		if identityValid {
 			verificationDigest = issueReviewDigest(issue.Body)
 		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
-		prompt += e.leadGitHubEditContext(ctx, task, repo)
+		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
+			prompt += metadataContext
+			if identityValid {
+				prompt += e.leadIssueSnapshotProofContext(task, repo, issue.Body)
+			}
+		}
 		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
 		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
 			redactReviewRequirements(review.Requirements(issue.Body)), nil).prompt()
@@ -763,6 +773,9 @@ func parseLeadResult(text string) (leadResult, error) {
 	}
 	if res.GitHubEdits != nil && res.Status != "done" {
 		return leadResult{}, errors.New("GitHub edits require a done verdict")
+	}
+	if res.TakeOver && res.Status != "answer" {
+		return leadResult{}, errors.New("take_over requires an answer verdict")
 	}
 	if res.ContinueWork && res.Status != "answer" {
 		return leadResult{}, errors.New("continue_work requires an answer verdict")

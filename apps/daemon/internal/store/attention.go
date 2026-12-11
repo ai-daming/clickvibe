@@ -87,6 +87,58 @@ func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error)
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
+// scanResolvedReplies drains bounded reply rows, newest first.
+func scanResolvedReplies(rows *sql.Rows, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var replies []string
+	for rows.Next() {
+		var reply string
+		if err := rows.Scan(&reply); err != nil {
+			return nil, err
+		}
+		replies = append(replies, reply)
+	}
+	return replies, rows.Err()
+}
+
+// resolvedRepliesQuery includes both resolved replies and typed dialogue
+// linked to a retained blocker. Legacy duplicates with identical response
+// text are represented by the Attention row. The result is newest-first
+// with a stable tie-break and a trailing limit.
+const resolvedRepliesQuery = `SELECT reply FROM (
+	SELECT response_text AS reply, resolved_at AS ts, id, 0 AS mbox FROM attentions
+		WHERE task_id=? AND status='resolved' AND response_text<>''
+	UNION ALL
+	SELECT json_extract(m.payload_json,'$.message') AS reply, m.created_at AS ts, m.id, 1 AS mbox
+		FROM actor_mailbox m
+		WHERE m.task_id=? AND m.to_actor_id=m.task_id||':lead' AND m.kind='human_reply'
+			AND json_extract(m.payload_json,'$.message')<>''
+			AND json_extract(m.payload_json,'$.phase') IS NOT NULL
+			AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.task_id=m.task_id
+				AND a.id=json_extract(m.payload_json,'$.attention_id') AND a.status='resolved'
+				AND a.response_text=json_extract(m.payload_json,'$.message'))
+	)
+	ORDER BY ts DESC, id DESC, mbox DESC LIMIT ?`
+
+// ResolvedReplies returns the private human reply texts recorded on the
+// task's resolved attentions plus the retained Lead-mailbox human replies,
+// newest first, bounded to limit entries. This is the narrowly scoped local
+// read backing the metadata write-authorization screen: a historical reply
+// quoted back by a later proposed edit must never be written to GitHub.
+// A pure local read of existing rows — no scheduling semantics, no remote
+// calls — it never returns open attention prompts and never mutates
+// anything. The caller bounds usage: a result of exactly limit entries says
+// nothing about older rows beyond the cut.
+func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return scanResolvedReplies(s.db.QueryContext(ctx, resolvedRepliesQuery, taskID, taskID, limit))
+}
+
 func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+attentionFields+" FROM attentions WHERE status='open' ORDER BY id")
 	if err != nil {
