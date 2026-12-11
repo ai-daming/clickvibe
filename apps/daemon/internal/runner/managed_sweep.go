@@ -21,7 +21,7 @@ var goCacheObjectName = regexp.MustCompile(`^[0-9a-f]{64}-[ad]$`)
 func (w *Worktrees) SweepAgentStorage(ctx context.Context, tempCutoff, cacheCutoff time.Time,
 	inactive func(context.Context, string, int) (bool, error), report func(error),
 ) {
-	w.sweepAgentStorage(ctx, tempCutoff, cacheCutoff, inactive, report, (*os.Root).RemoveAll)
+	w.sweepAgentStorage(ctx, tempCutoff, cacheCutoff, inactive, report, removeManagedEntry)
 }
 
 func (w *Worktrees) sweepAgentStorage(ctx context.Context, tempCutoff, cacheCutoff time.Time,
