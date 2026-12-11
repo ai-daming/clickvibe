@@ -627,7 +627,10 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 		return retry, classifyGitFetchFailure(stderr, err, ref)
 	})
 	if ctx.Err() != nil && fetchErr != nil && !interruptedInAttempt && lastDiagnostic != "" {
-		return fmt.Errorf("retry backoff: %w: %s", ctx.Err(), lastDiagnostic)
+		// Wrap the retry loop's error, not the bare context error: the
+		// rendered message is unchanged, and the class the loop attached to
+		// the expired budget stays on the returned failure.
+		return fmt.Errorf("retry backoff: %w: %s", fetchErr, lastDiagnostic)
 	}
 	return fetchErr
 }
@@ -639,13 +642,38 @@ var (
 type gitFetchFailure struct {
 	diagnostic string
 	reason     error
+	// class is the external-failure class the captured stderr proved;
+	// evidenced is false when that evidence was not usable.
+	class     gitexec.FailureClass
+	evidenced bool
 }
 
 func (e *gitFetchFailure) Error() string { return e.diagnostic }
 func (e *gitFetchFailure) Unwrap() error { return e.reason }
 
+// FailureClass reports the class the sanitized stderr proved, so every
+// reader between the fetch and a pause gate reads one classification
+// instead of re-deriving it.
+func (e *gitFetchFailure) FailureClass() (gitexec.FailureClass, bool) {
+	return e.class, e.evidenced
+}
+
+var _ gitexec.Classified = (*gitFetchFailure)(nil)
+
+// gitFetchEvidenceClass classifies the sanitized stderr once, under the same
+// usability gate as the retry decision: a buffer truncated mid-line and a
+// process that never reported an exit code carry no evidence.
+func gitFetchEvidenceClass(stderr limitedBuffer, err error) (gitexec.FailureClass, bool) {
+	var exit *exec.ExitError
+	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return "", false
+	}
+	return gitexec.ClassifyEvidence(SanitizeSecrets(stderr.String())), true
+}
+
 func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) error {
 	failure := &gitFetchFailure{diagnostic: gitCommandCause(stderr, err)}
+	failure.class, failure.evidenced = gitFetchEvidenceClass(stderr, err)
 	var exit *exec.ExitError
 	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() != 128 {
 		return failure
@@ -663,11 +691,8 @@ func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) er
 }
 
 func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
-	var exit *exec.ExitError
-	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
-		return false
-	}
-	return gitexec.IsTransientReadFailure(SanitizeSecrets(stderr.String()))
+	class, ok := gitFetchEvidenceClass(stderr, err)
+	return ok && class == gitexec.FailureWaitable
 }
 
 func runIntakeGit(ctx context.Context, env []string, args ...string) (limitedBuffer, error) {

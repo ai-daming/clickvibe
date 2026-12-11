@@ -173,6 +173,21 @@ func (e gitExitError) Cancelled() error      { return nil }
 
 func (e gitExitError) Stderr() (string, bool) { return e.capture.Source() }
 
+// FailureClass reports the external-failure class the captured stderr
+// proves. Only a real exit with a complete capture holds evidence; a
+// signal-ended process or a truncated capture proves nothing, so waiting
+// never masks an uncertain failure.
+func (e gitExitError) FailureClass() (gitexec.FailureClass, bool) {
+	if e.code <= 0 {
+		return gitexec.FailureDeterministic, false
+	}
+	source, complete := e.Stderr()
+	if !complete {
+		return gitexec.FailureDeterministic, false
+	}
+	return gitexec.ClassifyEvidence(source), true
+}
+
 // PersistLabel identifies the Git subcommand and exit without stderr text.
 func (e gitExitError) PersistLabel() string {
 	command, _, _ := strings.Cut(e.command, " ")
@@ -216,6 +231,12 @@ func (w *Worktrees) runGit(ctx context.Context, repo *config.Repo, dir string, a
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if ctx.Err() != nil {
+		// A remote command a deadline ended resolves by waiting, so its
+		// failure carries the waitable class; cancellation keeps the bare
+		// context error, and no error text changes.
+		if len(args) > 0 && gitexec.IsRemoteVerb(args[0]) {
+			return gitResult{}, gitexec.WaitableDeadline(ctx.Err())
+		}
 		return gitResult{}, ctx.Err()
 	}
 	res := gitResult{
@@ -509,7 +530,9 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 	stopFetch()
 	if err != nil {
 		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
-			return "", fmt.Errorf("runner: fetch base branch: total budget %s exhausted: %w", baseFetchBudget, context.DeadlineExceeded)
+			// A fetch whose whole budget ran out resolves by waiting, so the
+			// exhausted-budget error carries the waitable class.
+			return "", gitexec.WaitableDeadline(fmt.Errorf("runner: fetch base branch: total budget %s exhausted: %w", baseFetchBudget, context.DeadlineExceeded))
 		}
 		return "", err
 	}

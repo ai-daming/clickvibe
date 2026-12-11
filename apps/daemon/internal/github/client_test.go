@@ -1057,7 +1057,9 @@ exec sleep 20
 }
 
 func TestViewPRGraphQLHTTP4xxDoesNotRetry(t *testing.T) {
-	for _, status := range []string{"401", "403", "422", "429", "499"} {
+	// A 429 is a rate limit now: the shared classifier calls it waitable, so
+	// this pure read retries it within the budget (see the 429 test below).
+	for _, status := range []string{"401", "403", "422", "499"} {
 		t.Run(status, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
 			t.Setenv("GRAPHQL_HTTP_STATUS", status)
@@ -1071,6 +1073,23 @@ exit 1
 				t.Fatalf("HTTP %s after %d calls: %v, want an error after one call", status, calls, err)
 			}
 		})
+	}
+}
+
+// A GraphQL record carrying HTTP 429 is a rate limit: the shared classifier
+// proves it waitable, so the pure read retries within its bounded budget
+// before surfacing the exhaustion error.
+func TestViewPRGraphQLHTTP429RetriesWithinBudget(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("GRAPHQL_HTTP_STATUS", "429")
+	countingGH(t, counter, `printf 'GraphQL: Something went wrong while executing your query\n(HTTP\t%s)\n' "$GRAPHQL_HTTP_STATUS" >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 3 || err == nil || !strings.Contains(err.Error(), "HTTP 429") {
+		t.Fatalf("HTTP 429 after %d calls: %v, want an error after the three-attempt budget", calls, err)
 	}
 }
 
@@ -1304,7 +1323,9 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"GraphQL near match", "GraphQL: Something went wrong while executing your queryPlan", false},
 		{"GraphQL and network signals yield to other 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query", false},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
-		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
+		// gh's own client timeout is a network timeout like i/o timeout: a
+		// pure read retries it within its budget (issue #453).
+		{"client timeout while awaiting headers is waitable", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
 		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
 		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
 		{"http 403", "gh: Forbidden (HTTP 403)", false},
