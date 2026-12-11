@@ -186,11 +186,7 @@ done
 	// is an address-length artefact, not a denied environment, and would
 	// silently drop the detached cases onto the handoff-only fixture
 	// instead of exercising the real shim.
-	probeDir, probeDirErr := os.MkdirTemp("/tmp", "cv-probe")
-	if probeDirErr != nil {
-		t.Fatal(probeDirErr)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(probeDir) })
+	probeDir := shimtest.ShortSocketRoot(t)
 	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(probeDir, "probe.sock"), Net: "unix"})
 	if socketErr == nil {
 		probe.Close()
