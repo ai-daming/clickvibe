@@ -169,6 +169,7 @@ type Config struct {
 	LogRoot              string                     `json:"-"`
 	SkillsDir            string                     `json:"skills_dir,omitempty"`
 	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
 	ControlToken         string                     `json:"-"`
 	Proxy                Proxy                      `json:"-"`
 	IntakeAgent          IntakeAgent                `json:"-"`
@@ -255,6 +256,7 @@ type rawDoc struct {
 	StateDir             string                     `json:"state_dir"`
 	SkillsDir            string                     `json:"skills_dir"`
 	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
 	Proxy                json.RawMessage            `json:"proxy,omitempty"`
 	IntakeAgent          IntakeAgent                `json:"intake_agent,omitempty"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
@@ -397,9 +399,10 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:    strings.TrimSpace(raw.NodeID),
-		StateDir:  strings.TrimSpace(raw.StateDir),
-		SkillsDir: strings.TrimSpace(raw.SkillsDir),
+		NodeID:       strings.TrimSpace(raw.NodeID),
+		StateDir:     strings.TrimSpace(raw.StateDir),
+		SkillsDir:    strings.TrimSpace(raw.SkillsDir),
+		BoardEnabled: raw.BoardEnabled,
 	}
 	if cfg.NodeID == "" {
 		return Config{}, fmt.Errorf("config: node_id is required")

@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 25
+const schemaVersion = 26
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -889,6 +889,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 25:
+			if err := migrateV26(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1009,6 +1014,27 @@ func migrateV25(tx *Tx) error {
 		}
 	}
 	_, err := tx.Exec(`PRAGMA user_version = 25`)
+	return err
+}
+
+// migrateV26 adds the coordination board posts. The table is additive and
+// carries no events; existing data is untouched.
+func migrateV26(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_posts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	body TEXT NOT NULL,
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue INTEGER NOT NULL,
+	task_id TEXT NOT NULL,
+	author_role TEXT NOT NULL,
+	author_id TEXT NOT NULL,
+	published_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_posts_repo_idx ON board_posts(repo,published_at,id);`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`PRAGMA user_version = 26`)
 	return err
 }
 
