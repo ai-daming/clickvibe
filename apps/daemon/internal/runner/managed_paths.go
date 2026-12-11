@@ -173,7 +173,9 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 const diagnosticTargetBudget = 120
 
 // boundDiagnosticTarget keeps target inside diagnosticTargetBudget runes by
-// eliding its middle.
+// eliding its middle. The caller passes an already redacted single line: an
+// elision must never cut through a credential that the redaction still has
+// to recognise.
 func boundDiagnosticTarget(target string) string {
 	runes := []rune(target)
 	if len(runes) <= diagnosticTargetBudget {
@@ -190,7 +192,7 @@ func managedPathError(proxy config.Proxy, action, target string, err error) erro
 		err = pathErr.Err
 	}
 	return fmt.Errorf("runner: %s %s: %s", action,
-		summarizeExecutionError(proxy.RedactURLCredentials(boundDiagnosticTarget(target))),
+		boundDiagnosticTarget(summarizeExecutionError(proxy.RedactURLCredentials(target))),
 		summarizeExecutionError(proxy.RedactURLCredentials(err.Error())))
 }
 

@@ -449,4 +449,15 @@ func TestManagedPathErrorKeepsCausePastLongTargets(t *testing.T) {
 	if strings.ContainsAny(msg, "\r\n") {
 		t.Fatalf("diagnostic kept raw line breaks: %q", msg)
 	}
+	// A credential inside the target is redacted whole before anything is
+	// elided, whatever the path's length.
+	embedded := filepath.Join(root, "ghp_dontdisclosethistoken000000", strings.Repeat("segment", 30), leaf)
+	msg = managedPathError(config.Proxy{}, "inspect managed agent temp", embedded,
+		&os.PathError{Op: "remove", Path: "ignored", Err: errors.New("not a directory")}).Error()
+	if strings.Contains(msg, "dontdisclose") {
+		t.Fatalf("diagnostic kept a credential: %q", msg)
+	}
+	if !strings.HasSuffix(msg, ": not a directory") {
+		t.Fatalf("diagnostic lost its cause: %q", msg)
+	}
 }
