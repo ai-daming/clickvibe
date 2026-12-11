@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
@@ -34,6 +34,7 @@ type leadResult struct {
 	PRBody              string           `json:"pr_body"`
 	Question            string           `json:"question"`
 	Options             []string         `json:"options"`
+	ContinueWork        bool             `json:"continue_work,omitempty"`
 	GitHubEdits         *leadGitHubEdits `json:"github_edits,omitempty"`
 	GitHubAuthorization *[]string        `json:"github_authorization,omitempty"`
 	turnID              int64
@@ -364,33 +365,14 @@ func (e *Engine) deliverLeadDone(ctx context.Context, task *store.Task, repo con
 	// contain the latest origin/<base> before any push, PR write or review
 	// hand-off. The check runs after the controller released its workers and
 	// before the same-HEAD bypass below, so a stale candidate can never be
-	// pushed or frozen into a PR. Queue repos own integration: the pinned
-	// workspace base (the merge-base frozen at Lead preparation) is the
-	// review baseline and the queue builds the exact candidate onto the live
-	// base, so origin movement must not spin the Lead here.
-	fetchedBase, err := e.Worktrees.FetchBase(ctx, repo, ws)
-	if err != nil {
+	// pushed or frozen into a PR. On drift the accepted decision is claimed
+	// first (admission, authority/state checks and the human-reply budget
+	// reset) and only then does the drift transition account the round.
+	latest, drifted, err := e.gateCandidateAncestryAdmission(ctx, task, repo, ws, func() error {
+		return e.claimLeadDecision(ctx, task, decision, nil)
+	})
+	if err != nil || drifted {
 		return err
-	}
-	latest := ws.BaseSHA
-	if repo.GitMergeQueue == nil {
-		latest = fetchedBase
-		contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
-		if err != nil {
-			return err
-		}
-		if !contains {
-			// Use the previously frozen baseline as stale evidence when present;
-			// on a first Done it is empty, so fall back to the prepared base.
-			stale := task.ReviewedBaseSHA
-			if stale == "" {
-				stale = ws.BaseSHA
-			}
-			if err := e.claimLeadDecision(ctx, task, decision, nil); err != nil {
-				return err
-			}
-			return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
-		}
 	}
 	plan, err := decodeLeadDecision(decision)
 	if err != nil {
@@ -436,8 +418,12 @@ func (e *Engine) readRecordedPR(ctx context.Context, task *store.Task, repo conf
 	}
 	pr, err := e.GitHub.GetPRLifecycle(ctx, repo, task.PRNumber)
 	if err != nil {
-		return merge.PullRequest{}, fmt.Errorf("recheck recorded PR #%d: %s",
-			task.PRNumber, summarizeExecutionError(err.Error()))
+		cause := fmt.Errorf("recheck recorded PR #%d: %w", task.PRNumber, err)
+		// The execution summary also removes password and cookie assignments.
+		return merge.PullRequest{}, boundedPhaseError{
+			detail: summarizeExecutionError(github.RedactDiagnostic(cause.Error())),
+			cause:  cause,
+		}
 	}
 	if err := verifyPRIdentity(task, repo, pr); err != nil {
 		return merge.PullRequest{}, err
@@ -754,7 +740,7 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 }
 
 func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, after string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, after, "--")
+	cmd := gitexec.Command(ctx, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", before, after, "--")
 	cmd.Dir, cmd.Env = ws.Dir, w.operationEnv(nil)
 	out, err := cmd.Output()
 	if err != nil {
@@ -786,6 +772,9 @@ func parseLeadResult(text string) (leadResult, error) {
 	}
 	if res.GitHubEdits != nil && res.Status != "done" {
 		return leadResult{}, errors.New("GitHub edits require a done verdict")
+	}
+	if res.ContinueWork && res.Status != "answer" {
+		return leadResult{}, errors.New("continue_work requires an answer verdict")
 	}
 	switch res.Status {
 	case "done":

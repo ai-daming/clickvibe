@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,5 +93,142 @@ func TestClaudeSteerAllowsOutputDuringBlockedInput(t *testing.T) {
 				t.Fatal("Claude kept the turn open after all inputs settled")
 			}
 		})
+	}
+}
+
+func TestClaudeStructuredOutputResult(t *testing.T) {
+	const prose = "Human decision: the candidate is approved.\n\nReport: all checks passed.\n\n```json\n{\"decision\":\"APPROVE\"}\n```"
+	const objectJSON = `{"decision":"WAIT","baseline":"candidate","summary":"Missing execution evidence"}`
+	schema := `{"type":"object"}`
+	missing := "Claude result is missing a structured output object"
+	cases := []struct {
+		name       string
+		schema     string
+		isError    bool
+		structured json.RawMessage // nil omits the field entirely
+		prose      string          // overrides the shared fenced prose when set
+		wantText   string
+		wantErr    string
+	}{
+		{
+			name:       "structured object replaces prose",
+			schema:     schema,
+			structured: json.RawMessage(objectJSON),
+			wantText:   objectJSON,
+		},
+		{
+			name:    "missing structured output rejects fenced JSON prose",
+			schema:  schema,
+			wantErr: missing,
+		},
+		{
+			name:    "missing structured output rejects plain prose",
+			schema:  schema,
+			prose:   "Human decision: the candidate is approved.\n\nReport: all checks passed.",
+			wantErr: missing,
+		},
+		{
+			name:       "explicit null structured output is rejected",
+			schema:     schema,
+			structured: json.RawMessage("null"),
+			wantErr:    missing,
+		},
+		{
+			name:       "array structured output is rejected",
+			schema:     schema,
+			structured: json.RawMessage(`["verdict","pass"]`),
+			wantErr:    missing,
+		},
+		{
+			name:     "legacy prose result is preserved",
+			wantText: prose,
+		},
+		{
+			name:       "provider error preserves error text",
+			schema:     schema,
+			isError:    true,
+			structured: json.RawMessage(objectJSON),
+			wantText:   "provider exploded",
+			wantErr:    "provider exploded",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newStdioDriver(CLI{}, SessionConfig{claudeOutputSchema: tc.schema}, &claudeProtocol{pending: []string{"original"}})
+			turn := &driverTurn{done: make(chan struct{})}
+			caseProse := prose
+			if tc.prose != "" {
+				caseProse = tc.prose
+			}
+			turn.parse.text = caseProse
+			d.mu.Lock()
+			d.turn = turn
+			d.mu.Unlock()
+			result := caseProse
+			if tc.isError {
+				result = "provider exploded"
+			}
+			frame, err := json.Marshal(struct {
+				Type             string          `json:"type"`
+				UserMessageUUID  string          `json:"user_message_uuid"`
+				IsError          bool            `json:"is_error"`
+				Result           string          `json:"result"`
+				StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
+			}{
+				Type:             "result",
+				UserMessageUUID:  "original",
+				IsError:          tc.isError,
+				Result:           result,
+				StructuredOutput: tc.structured,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.onLine(frame)
+			select {
+			case <-turn.done:
+			case <-time.After(time.Second):
+				t.Fatal("result frame did not finish the turn")
+			}
+			d.queueMu.Lock()
+			defer d.queueMu.Unlock()
+			var finished *SessionEvent
+			for i := range d.queue {
+				if d.queue[i].Kind == SessionTurnFinished {
+					finished = &d.queue[i]
+				}
+			}
+			if finished == nil {
+				t.Fatal("no SessionTurnFinished event emitted")
+			}
+			if finished.Text != tc.wantText {
+				t.Fatalf("final text = %q, want %q", finished.Text, tc.wantText)
+			}
+			if tc.wantErr == "" {
+				if finished.Err != nil {
+					t.Fatalf("unexpected error: %v", finished.Err)
+				}
+				return
+			}
+			if finished.Err == nil || !strings.Contains(finished.Err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want containing %q", finished.Err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestClaudeJSONSchemaFlag(t *testing.T) {
+	schema := `{"type":"object"}`
+	args, _ := claudeArgs(SessionConfig{claudeOutputSchema: schema})
+	i := slices.Index(args, "--json-schema")
+	if i < 0 {
+		t.Fatal("--json-schema flag missing for structured output config")
+	}
+	if i+1 >= len(args) || args[i+1] != schema {
+		t.Fatalf("--json-schema flag value = %v, want %q", args[i+1:], schema)
+	}
+	args, _ = claudeArgs(SessionConfig{})
+	if slices.Contains(args, "--json-schema") {
+		t.Fatal("--json-schema flag present on legacy config")
 	}
 }

@@ -10,16 +10,19 @@ import (
 )
 
 const (
-	replyRecapOp = "reply-recap"
-	recordOp     = "record"
-	talkOp       = "talk"
-	teamOp       = "team"
+	replyRecapOp  = "reply-recap"
+	recordOp      = "record"
+	talkOp        = "talk"
+	teamOp        = "team"
+	artifactPutOp = "artifact-put"
+	artifactGetOp = "artifact-get"
+	artifactsOp   = "artifacts"
 )
 
 // workerBoundOp reports the commands a Worker may authenticate with its
 // HMAC-bound identity. Every other command accepts only the Lead token.
 func workerBoundOp(op string) bool {
-	return op == recordOp || op == talkOp || op == teamOp
+	return op == recordOp || op == talkOp || op == teamOp || op == artifactPutOp
 }
 
 type Request struct {
@@ -37,6 +40,13 @@ type Request struct {
 	Offset     int64    `json:"offset,omitempty"`
 	Head       string   `json:"head,omitempty"`
 	DeadlineMS int64    `json:"deadline_ms,omitempty"`
+	// Path, Name, Ref and Length carry the bounded arguments of the
+	// artifact commands. Only references and byte ranges cross the IPC;
+	// content itself never does.
+	Path   string `json:"path,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Ref    string `json:"ref,omitempty"`
+	Length int64  `json:"length,omitempty"`
 	// Verification carries the caller-supplied payload of one record
 	// command; the daemon supplies every binding field itself.
 	Verification *runner.WorkerVerification `json:"verification,omitempty"`
@@ -48,6 +58,52 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 	type wireRequest Request
 	if err := json.Unmarshal(data, (*wireRequest)(r)); err != nil {
 		return err
+	}
+	if r.Op == artifactPutOp {
+		var put struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			Path      string `json:"path"`
+			Name      string `json:"name"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&put); err != nil {
+			return errors.New("invalid artifact-put request")
+		}
+		return nil
+	}
+	if r.Op == artifactGetOp {
+		var get struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			Ref       string `json:"ref"`
+			Offset    int64  `json:"offset"`
+			Length    int64  `json:"length"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&get); err != nil {
+			return errors.New("invalid artifact-get request")
+		}
+		return nil
+	}
+	if r.Op == artifactsOp {
+		// The exact-run listing accepts only its own bounded fields; the
+		// entry offset doubles as the page cursor.
+		var list struct {
+			Op        string `json:"op"`
+			RequestID string `json:"request_id"`
+			WorkerID  string `json:"worker_id"`
+			TurnID    int64  `json:"turn_id"`
+			Offset    int64  `json:"offset"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&list); err != nil {
+			return errors.New("invalid artifacts request")
+		}
+		return nil
 	}
 	if r.Op == replyRecapOp {
 		var recap struct {
@@ -116,6 +172,11 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 	return decoder.Decode(&ci)
 }
 
+type ArtifactResult struct {
+	Reference string `json:"reference"`
+	Size      int64  `json:"size"`
+}
+
 type Response struct {
 	CIDiagnostics  string                `json:"ci_diagnostics,omitempty"`
 	VerificationID int64                 `json:"verification_id,omitempty"`
@@ -127,6 +188,11 @@ type Response struct {
 	Logs           []string              `json:"logs,omitempty"`
 	RawLog         string                `json:"raw_log,omitempty"`
 	LogNotice      string                `json:"log_notice,omitempty"`
+	// Artifact reports one completed retention: the managed reference and
+	// its recorded size. ArtifactData carries one bounded range read as
+	// base64 so binary evidence stays transport-safe.
+	Artifact     *ArtifactResult `json:"artifact,omitempty"`
+	ArtifactData []byte          `json:"artifact_data,omitempty"`
 }
 
 var errUnauthorized = errors.New("unauthorized")

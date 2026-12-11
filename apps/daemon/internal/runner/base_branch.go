@@ -15,6 +15,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const baseBranchCorrectionPrompt = "Edit Base Branch in the GitHub Issue (or remove the line to use the repository default), then send /resume."
@@ -119,7 +120,7 @@ func validateTargetBranch(ctx context.Context, task store.Task, branch string) e
 		strings.ContainsFunc(branch, unicode.IsSpace) {
 		return invalidName
 	}
-	if err := exec.CommandContext(ctx, "git", "check-ref-format", "refs/heads/"+branch).Run(); err != nil {
+	if err := gitexec.Command(ctx, "check-ref-format", "refs/heads/"+branch).Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

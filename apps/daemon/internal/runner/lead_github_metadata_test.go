@@ -217,7 +217,7 @@ func TestLeadGitHubMetadataRemoteConflictWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataConflict) {
 		t.Fatalf("remote conflict: got %v", err)
 	}
@@ -251,10 +251,10 @@ func TestLeadGitHubMetadataLostResponseProvenByReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false); err != nil {
+	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false, false); err != nil {
 		t.Fatalf("lost response should be proven by read-back: %v", err)
 	}
-	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false); err != nil {
+	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false, false); err != nil {
 		t.Fatalf("duplicate delivery failed: %v", err)
 	}
 	if host.titleEdits != 1 || host.titleAttempts != 1 || host.titleReads != 2 {
@@ -277,7 +277,7 @@ func TestLeadGitHubMetadataPartialSuccessRecoverySkipsCompletedField(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliverErr := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false)
+	deliverErr := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false, false)
 	if deliverErr == nil || !strings.Contains(deliverErr.Error(), "403") {
 		t.Fatalf("permanent title failure: got %v", deliverErr)
 	}
@@ -329,7 +329,7 @@ func TestLeadGitHubMetadataPartialSuccessRecoverySkipsCompletedField(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, true); err != nil {
+	if err := engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, true, false); err != nil {
 		t.Fatalf("recovery delivery: %v", err)
 	}
 	if host.issueBodyEdits != 1 {
@@ -365,7 +365,7 @@ func TestLeadGitHubMetadataNewerUnresolvedReplySupersedes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(context.Background(), &current, repo, head, false, false)
 	if !errors.Is(err, errInvalidLeadGitHubEdits) {
 		t.Fatalf("newer unresolved attention: got %v", err)
 	}
@@ -442,7 +442,7 @@ func TestLeadGitHubMetadataTakeoverAuthorizationStaysCurrent(t *testing.T) {
 				t.Fatalf("expected metadata authorization rejection, got %v", err)
 			}
 			if scenario == "new identical unbound reply" {
-				err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+				err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false)
 				if !errors.Is(err, errUndeliveredLeadInput) || host.titleEdits != 0 {
 					t.Fatalf("metadata delivery did not defer to the unread reply: writes=%d err=%v", host.titleEdits, err)
 				}
@@ -460,7 +460,7 @@ func TestLeadGitHubMetadataTakeoverAuthorizationStaysCurrent(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				err = engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+				err = engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false)
 				if !errors.Is(err, errInvalidLeadGitHubEdits) || host.titleEdits != 0 || host.prMeta.Title != "old title" {
 					t.Fatalf("stale accepted journal reached write: writes=%d title=%q err=%v",
 						host.titleEdits, host.prMeta.Title, err)
@@ -482,7 +482,7 @@ func TestLeadGitHubMetadataUnsentConflictReturnsToLead(t *testing.T) {
 	edit := &leadGitHubEdits{AttentionID: 1, IssueBody: &githubTextEdit{Expected: "old body", Desired: "new body"}}
 	persistEdits(t, engine.Store, task, edit)
 	host.issue.Body = "newly added maintainer note"
-	cause := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+	cause := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false)
 	if !errors.Is(cause, errLeadMetadataConflict) {
 		t.Fatalf("expected untouched remote conflict, got %v", cause)
 	}
@@ -497,7 +497,7 @@ func TestLeadGitHubMetadataUnsentConflictReturnsToLead(t *testing.T) {
 	edit.IssueBody.Expected = host.issue.Body
 	edit.IssueBody.Desired += "\nnewly added maintainer note"
 	persistEdits(t, engine.Store, task, edit)
-	if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false); err != nil || host.issueBodyEdits != 1 {
+	if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false); err != nil || host.issueBodyEdits != 1 {
 		t.Fatalf("revised authorized edit did not settle: edits=%d err=%v", host.issueBodyEdits, err)
 	}
 }
@@ -515,7 +515,7 @@ func TestMetadataStopBetweenFieldsReadsBackTheIssuedWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+	err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false)
 	if !errors.Is(err, errUndeliveredLeadInput) {
 		t.Fatalf("newer input did not stop the unsent field: %v", err)
 	}
@@ -546,19 +546,224 @@ func TestLeadGitHubMetadataReadBackFailureReconcilesWithoutReplay(t *testing.T) 
 	})
 	host.loseTitle = true
 	host.titleReadFailureAt = 2
-	err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false)
+	err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false)
 	if err == nil || !strings.Contains(err.Error(), "read timeout") || task.PendingEffect != "update_github_metadata:"+head {
 		t.Fatalf("unproven result lost its journal: err=%v effect=%q", err, task.PendingEffect)
 	}
 	if err := dialogueReply(ctx, engine.Store, task.ID, "Please stop here."); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, true); err != nil {
+	if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if host.titleAttempts != 1 || host.titleEdits != 1 || host.titleReads != 3 || host.issueBodyEdits != 0 {
 		t.Fatalf("reconciliation: title attempts=%d writes=%d reads=%d issue writes=%d",
 			host.titleAttempts, host.titleEdits, host.titleReads, host.issueBodyEdits)
+	}
+}
+
+// laggingProjectionHost models a GitHub projection whose narrow PR metadata
+// read may trail the authoritative branch tip right after a push, while
+// counting the branch proofs, narrow reads and delivery reads separately.
+type laggingProjectionHost struct {
+	*metadataHost
+	staleReads    int    // the first reads report this stale head instead
+	stale         string // 40-hex stale head the lagging projection reports
+	branchReads   int
+	deliveryReads int
+	cancelAtRead  int                // cancel the delivery context during this narrow read
+	cancelFunc    context.CancelFunc // installed by the cancellation scenario
+}
+
+func (h *laggingProjectionHost) GetBranchSHA(_ context.Context, _ config.Repo, _ string) (string, bool, error) {
+	h.branchReads++
+	return h.prMeta.HeadSHA, true, nil
+}
+
+func (h *laggingProjectionHost) GetPRMetadata(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	pr, err := h.metadataHost.GetPRMetadata(ctx, repo, number)
+	if err != nil {
+		return pr, err
+	}
+	if h.staleReads > 0 {
+		h.staleReads--
+		pr.HeadSHA = h.stale
+	}
+	if h.cancelAtRead != 0 && h.titleReads == h.cancelAtRead {
+		h.cancelAtRead = 0
+		if h.cancelFunc != nil {
+			h.cancelFunc()
+		}
+	}
+	return pr, nil
+}
+
+func (h *laggingProjectionHost) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	h.deliveryReads++
+	return h.prMeta, nil
+}
+
+// laggingProjectionFixture journals one authorized title edit on the proven
+// push:<head> record, exactly like the afterPush delivery entry point, and
+// swaps in the lagging projection host.
+func laggingProjectionFixture(t *testing.T, reply string) (*Engine, *laggingProjectionHost, store.Task, config.Repo, string) {
+	t.Helper()
+	engine, host, task, repo, head := metadataFixture(t, reply)
+	_, err := engine.Store.UpdateTask(t.Context(), task.ID, store.Running, func(current *store.Task) error {
+		current.PendingEffect = "push:" + head
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	persistEdits(t, engine.Store, task, &leadGitHubEdits{
+		AttentionID: 1, PRTitle: &githubTextEdit{Expected: "old title", Desired: "new title"},
+	})
+	current, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lag := &laggingProjectionHost{metadataHost: host, stale: strings.Repeat("a", 40)}
+	engine.GitHub = lag
+	return engine, lag, current, repo, head
+}
+
+// A lagging first metadata snapshot must converge on the just-confirmed
+// pushed candidate instead of rejecting the authorized title edit: exactly
+// one branch proof (reused from afterPush), one title write proven by the
+// post-write read-back, the journal handed back and the delivery settled.
+func TestAfterPushConvergesStaleFirstMetadataSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		staleReads     int
+		wantTitleReads int
+	}{
+		{name: "current snapshot", staleReads: 0, wantTitleReads: 2},
+		{name: "first snapshot lags", staleReads: 1, wantTitleReads: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, lag, task, repo, head := laggingProjectionFixture(t, "标题改成新的")
+			lag.staleReads = tc.staleReads
+			if err := engine.afterPush(ctx, &task, repo, head); err != nil {
+				t.Fatalf("confirmed candidate did not deliver: %v", err)
+			}
+			if lag.branchReads != 1 || lag.deliveryReads != 1 || lag.titleAttempts != 1 || lag.titleReads != tc.wantTitleReads {
+				t.Fatalf("convergence counts: branch proof=%d delivery reads=%d title writes=%d reads=%d (want 1/1/1/%d)",
+					lag.branchReads, lag.deliveryReads, lag.titleAttempts, lag.titleReads, tc.wantTitleReads)
+			}
+			if lag.prMeta.Title != "new title" {
+				t.Fatalf("title not delivered: %q", lag.prMeta.Title)
+			}
+			persisted, err := engine.Store.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if persisted.State != store.Reviewing || persisted.PendingEffect != "" {
+				t.Fatalf("settled delivery state: state=%s pending=%q", persisted.State, persisted.PendingEffect)
+			}
+			if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+				rows, err := tx.LeadGitHubEdits(task.ID)
+				if err == nil && (len(rows) != 1 || rows[0].State != "done" || rows[0].Candidate != head) {
+					t.Fatalf("journal not settled: %+v", rows)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A definitive identity mismatch on the narrow read stops after one read
+// with zero writes; exhaustion, transient failure and cancellation carry a
+// bounded single-line redacted phase error with the concrete SHA or field
+// and leave the journal untouched for recovery.
+func TestAfterPushStaleMetadataBoundaryFailurePaths(t *testing.T) {
+	const secret = "ghp_laggingProjectionSecret"
+	for _, tc := range []struct {
+		name            string
+		mutate          func(*laggingProjectionHost)
+		cancel          bool
+		wantIn          []string
+		wantTitleReads  int
+		wantTitleWrites int
+	}{
+		{
+			name:           "definitive head branch mismatch",
+			mutate:         func(h *laggingProjectionHost) { h.metadataHost.prMeta.HeadBranch = "retargeted-branch" },
+			wantIn:         []string{"does not match the recorded task identity", "retargeted-branch"},
+			wantTitleReads: 1,
+		},
+		{
+			name:   "stale projection never converges",
+			mutate: func(h *laggingProjectionHost) { h.staleReads = 1 << 30 },
+			wantIn: []string{"did not converge after 3 reads", "head expected", "got aaaaaaa"},
+			// one initial read plus two convergence re-reads
+			wantTitleReads: 3,
+		},
+		{
+			name:           "transient narrow read failure",
+			mutate:         func(h *laggingProjectionHost) { h.titleReadFailureAt = 1 },
+			wantIn:         []string{"GitHub metadata delivery (pr_title): read timeout"},
+			wantTitleReads: 1,
+		},
+		{
+			name:           "cancellation across the metadata reads",
+			mutate:         func(h *laggingProjectionHost) { h.staleReads = 1 },
+			cancel:         true,
+			wantIn:         []string{"context canceled"},
+			wantTitleReads: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, lag, task, repo, head := laggingProjectionFixture(t, "标题改成新的")
+			tc.mutate(lag)
+			ctx, cancelCtx := context.WithCancel(t.Context())
+			defer cancelCtx()
+			if tc.cancel {
+				// Fire the cancellation while the first stale narrow read is
+				// being served, before the convergence loop starts.
+				lag.cancelFunc, lag.cancelAtRead = cancelCtx, 1
+			}
+			err := engine.afterPush(ctx, &task, repo, head)
+			if err == nil {
+				t.Fatalf("%s: delivery unexpectedly succeeded", tc.name)
+			}
+			text := err.Error()
+			if strings.ContainsAny(text, "\r\n") || strings.Contains(text, secret) || len(text) > 400 {
+				t.Fatalf("error not bounded and single-line: %q", text)
+			}
+			for _, want := range tc.wantIn {
+				if !strings.Contains(text, want) {
+					t.Fatalf("error lacks %q: %q", want, text)
+				}
+			}
+			if lag.branchReads != 1 {
+				t.Fatalf("branch proof read %d times, want exactly once", lag.branchReads)
+			}
+			if lag.titleReads != tc.wantTitleReads || lag.titleAttempts != tc.wantTitleWrites {
+				t.Fatalf("boundary counts: reads=%d writes=%d (want %d/%d)",
+					lag.titleReads, lag.titleAttempts, tc.wantTitleReads, tc.wantTitleWrites)
+			}
+			current, readErr := engine.Store.Task(t.Context(), task.ID)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if current.PendingEffect != "push:"+head || current.State != store.Running ||
+				current.PRNumber != task.PRNumber || current.Branch != task.Branch {
+				t.Fatalf("journal disturbed: state=%s pending=%q", current.State, current.PendingEffect)
+			}
+			if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+				rows, err := tx.LeadGitHubEdits(task.ID)
+				if err == nil && (len(rows) != 1 || rows[0].State != "pending" || rows[0].Candidate != "") {
+					t.Fatalf("edit journal changed: %+v", rows)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -588,7 +793,7 @@ func TestLeadGitHubMetadataRejectsEffectRoundTrip(t *testing.T) {
 			}); !errors.Is(err, store.ErrConflict) {
 				t.Fatalf("PR delivery accepted an old generation: %v", err)
 			}
-			if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false); !errors.Is(err, store.ErrConflict) {
+			if err := engine.deliverLeadGitHubEdits(ctx, &task, repo, head, false, false); !errors.Is(err, store.ErrConflict) {
 				t.Fatalf("metadata delivery accepted an old generation: %v", err)
 			}
 			current, err := engine.Store.Task(ctx, task.ID)

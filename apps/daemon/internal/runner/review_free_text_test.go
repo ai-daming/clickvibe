@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -45,32 +46,51 @@ func TestFreeTextVerificationApprovalReadFailure(t *testing.T) {
 	}
 }
 
-func TestFreeTextVerificationBlocksIndependentApproval(t *testing.T) {
+func TestFreeTextVerificationAllowsIndependentApprovalAndLanding(t *testing.T) {
 	engine, task, repo, _, dir := newReviewerFixture(t)
 	bindContractGate(t, engine, freeTextVerification)
 	verdict := approvingVerdict(t)
 	verdict.Verification = []string{"./measure passed"}
-	if err := engine.completeReviewBound(t.Context(), &task, repo, Workspace{Dir: dir},
-		reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, issueReviewDigest(freeTextVerification),
-		verdict, approveVerdictText()); err != nil {
+	report, err := json.Marshal(verdict)
+	if err != nil {
 		t.Fatal(err)
 	}
-	attention, err := engine.Store.OpenAttention(t.Context(), task.ID)
-	if err != nil || task.State != store.NeedsInput || task.ReviewedSHA != "" {
-		t.Fatalf("approval without command evidence: state=%s head=%q attention=%+v err=%v",
-			task.State, task.ReviewedSHA, attention, err)
+	ctx := t.Context()
+	if err := engine.completeReviewBound(ctx, &task, repo, Workspace{Dir: dir},
+		reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, issueReviewDigest(freeTextVerification),
+		verdict, string(report)); err != nil {
+		t.Fatal(err)
 	}
-	detail := attention.ReviewVerification()
-	if detail == nil || len(detail.Requirements) != 1 || detail.Requirements[0].Complete {
-		t.Fatalf("outstanding verification = %+v", detail)
+	if task.State != store.ReadyToMerge || task.ReviewedSHA != reviewCandidateHEAD || task.ApprovedSHA != "" ||
+		task.ReviewReport != string(report) {
+		t.Fatalf("free-text review did not retain its evidence and advance to ordinary merge approval: %+v", task)
+	}
+
+	task, err = engine.Store.UpdateTask(ctx, task.ID, store.ReadyToMerge, func(task *store.Task) error {
+		task.State, task.ApprovedSHA = store.Merging, task.ReviewedSHA
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := engine.GitHub.(*contractGateGitHub).pr
+	if proceed, err := engine.validateLandingReview(ctx, &task, repo, &snapshot, "", false); err != nil || !proceed {
+		t.Fatalf("hosted landing evidence gate: proceed=%v err=%v", proceed, err)
+	}
+	for _, state := range []string{store.MergeQueued, store.MergePublishing} {
+		entry := store.MergeQueueEntry{TaskID: task.ID, Head: reviewCandidateHEAD, Base: reviewFrozenBase, State: state}
+		if err := engine.CheckQueuedReviewIssue(ctx, entry); err != nil {
+			t.Fatalf("queue evidence gate in %s: %v", state, err)
+		}
 	}
 }
 
-func TestFreeTextVerificationBlocksPreviouslyAcceptedLanding(t *testing.T) {
+func TestExplicitVerificationBlocksPreviouslyAcceptedLanding(t *testing.T) {
+	body := freeTextVerification + "\n- Manual: measurement | ./measure"
 	for _, mode := range []string{"hosted approval", "hosted landing", "queue", "queue replay"} {
 		t.Run(mode, func(t *testing.T) {
 			engine, task, repo, _, _ := newReviewerFixture(t)
-			bindContractGate(t, engine, freeTextVerification)
+			bindContractGate(t, engine, body)
 			ctx := t.Context()
 			current, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(t *store.Task) error {
 				t.State = store.Merging
@@ -79,7 +99,7 @@ func TestFreeTextVerificationBlocksPreviouslyAcceptedLanding(t *testing.T) {
 					t.ApprovedSHA = ""
 				}
 				t.ReviewedBaseSHA = reviewFrozenBase
-				t.ReviewedIssueDigest = issueReviewDigest(freeTextVerification)
+				t.ReviewedIssueDigest = issueReviewDigest(body)
 				t.ReviewReport = approveVerdictText()
 				return nil
 			})
@@ -128,7 +148,8 @@ func TestFreeTextVerificationBlocksPreviouslyAcceptedLanding(t *testing.T) {
 					current.State, current.ApprovedSHA, attention, err)
 			}
 			detail := attention.ReviewVerification()
-			if detail == nil || len(detail.Requirements) != 1 || detail.Requirements[0].Complete {
+			if detail == nil || len(detail.Requirements) != 1 || detail.Requirements[0].Name != "measurement" ||
+				detail.Requirements[0].Complete {
 				t.Fatalf("landing deficit = %+v", detail)
 			}
 		})

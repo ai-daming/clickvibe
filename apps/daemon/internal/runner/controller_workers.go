@@ -506,18 +506,23 @@ type workerSnapshot struct {
 }
 
 type workerEventPayload struct {
-	WorkerID        string           `json:"worker_id"`
-	Label           string           `json:"label"`
-	State           string           `json:"state"`
-	WorktreePath    string           `json:"worktree_path"`
-	ChangedFiles    []string         `json:"changed_files"`
-	OutOfScopeFiles []string         `json:"out_of_scope_files,omitempty"`
-	Summary         string           `json:"summary"`
-	LogPath         string           `json:"log_path"`
-	TokensIn        int              `json:"tokens_in"`
-	TokensOut       int              `json:"tokens_out"`
-	DurationMS      int64            `json:"duration_ms"`
-	Workers         []workerSnapshot `json:"workers"`
+	WorkerID        string   `json:"worker_id"`
+	Label           string   `json:"label"`
+	State           string   `json:"state"`
+	WorktreePath    string   `json:"worktree_path"`
+	ChangedFiles    []string `json:"changed_files"`
+	OutOfScopeFiles []string `json:"out_of_scope_files,omitempty"`
+	Summary         string   `json:"summary"`
+	LogPath         string   `json:"log_path"`
+	// RunID is the exact managed run (ActorTurn.ID) the summary and
+	// log_path belong to; it stays zero only for failures recorded before
+	// any turn ran. The Lead reads the full bounded evidence of that run
+	// with cv-worker logs WORKER_ID --run-id RUN_ID.
+	RunID      int64            `json:"run_id,omitempty"`
+	TokensIn   int              `json:"tokens_in"`
+	TokensOut  int              `json:"tokens_out"`
+	DurationMS int64            `json:"duration_ms"`
+	Workers    []workerSnapshot `json:"workers"`
 }
 
 func workerExecutionElapsed(turn store.ActorTurn, now time.Time) int64 {
@@ -536,6 +541,7 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	}
 	ok := event.Err == nil && !event.Aborted
 	var outOfScope []string
+	changesFailed := false
 	if c.config.WorkerChanges != nil {
 		changesStart := time.Now()
 		changed, extra, err := c.config.WorkerChanges(ctx, rt.actor, ok, c.activePeerScopes(rt.actor.ID))
@@ -547,6 +553,7 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		if ok && err != nil {
 			event.Err = err
 			ok = false
+			changesFailed = true
 		}
 	}
 	if !ok {
@@ -565,7 +572,7 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	payload := workerEventPayload{
 		WorkerID: rt.actor.ID, Label: rt.actor.Label, State: state, WorktreePath: rt.actor.WorktreePath,
 		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), OutOfScopeFiles: append([]string{}, outOfScope...),
-		Summary: actorTurnSummary(event), LogPath: turn.LogPath,
+		Summary: workerHandoffSummary(action, changesFailed, event), LogPath: turn.LogPath, RunID: turn.ID,
 		TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
 		DurationMS: workerExecutionElapsed(turn, time.Now()),
 	}
@@ -616,7 +623,7 @@ func (c *TaskController) replacementCouldNotStart(rt *controllerActor, cause err
 		return c.enqueueWorkerResult(tx, "worker_failed", workerEventPayload{
 			WorkerID: actor.ID, Label: actor.Label, State: actor.State, WorktreePath: actor.WorktreePath,
 			ChangedFiles: append([]string{}, actor.ChangedFiles...), Summary: actor.LastSummary, LogPath: previous.LogPath,
-			TokensIn: previous.TokensIn, TokensOut: previous.TokensOut, DurationMS: previous.DurationMS,
+			RunID: previous.ID, TokensIn: previous.TokensIn, TokensOut: previous.TokensOut, DurationMS: previous.DurationMS,
 		})
 	})
 	if err == nil {

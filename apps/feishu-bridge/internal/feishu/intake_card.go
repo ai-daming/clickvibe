@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -572,14 +573,52 @@ func (c *Client) intakeCardCreateAck(op string, res exchangeResult) (SentMessage
 	}
 	var ack struct {
 		Data *struct {
-			MessageID *string `json:"message_id"`
+			MessageID      *string         `json:"message_id"`
+			CreateTimeJSON json.RawMessage `json:"create_time"`
 		} `json:"data"`
 	}
 	if res.truncated || json.Unmarshal(res.body, &ack) != nil || ack.Data == nil ||
 		ack.Data.MessageID == nil || !validMessageID(*ack.Data.MessageID) {
 		return SentMessage{}, fmt.Errorf("%s: missing card message id status=%d code=%s", op, res.status, code)
 	}
-	return SentMessage{MessageID: *ack.Data.MessageID}, nil
+	// The create/reply response carries the message's server creation
+	// timestamp when Feishu includes it; it is the comparable authoritative
+	// creation fact the topic timeline orders the card by (issue #417
+	// review). The field is optional and parsed tolerantly — a string or
+	// number timestamp is accepted, any other JSON shape (object, array,
+	// bool, null, absent, malformed) leaves the receipt timestampless —
+	// so an unexpected type can never reject an otherwise-successful
+	// message id into a delivery replay. The strict code/message-id
+	// validation above is untouched.
+	sent := SentMessage{MessageID: *ack.Data.MessageID}
+	sent.SentAtMS = optionalCreateTimeMS(ack.Data.CreateTimeJSON)
+	return sent, nil
+}
+
+// optionalCreateTimeMS extracts a millisecond timestamp from an optional
+// create_time JSON value: a quoted string or a JSON number parse as the
+// fact; any other shape — including a value that failed to decode — yields
+// zero and the receipt stays timestampless.
+func optionalCreateTimeMS(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return 0
+	}
+	switch v := value.(type) {
+	case string:
+		if ms, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && ms > 0 {
+			return ms
+		}
+	case float64:
+		ms := int64(v)
+		if ms > 0 && float64(ms) == v {
+			return ms
+		}
+	}
+	return 0
 }
 
 // executionCardPatchCheck classifies one execution-progress PATCH response

@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
 )
 
 type Client struct {
@@ -65,13 +66,6 @@ func (e *commandError) Error() string {
 
 func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
-}
-
-// IsTransientPRBodyUpdate reports an uncertain write outcome. The caller
-// must reconcile the PR before attempting another update.
-func IsTransientPRBodyUpdate(err error) bool {
-	var exit *commandError
-	return errors.As(err, &exit) && exit.transientPRBodyUpdate
 }
 
 var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
@@ -172,9 +166,7 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, executable, args...)
-	cmd.Env = c.Environment(repo)
-	cmd.WaitDelay = 2 * time.Second
+	cmd := ghcli.Command(ctx, executable, c.Environment(repo), 2*time.Second, args...)
 	var stdout bytes.Buffer
 	var stderr StderrCapture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -251,6 +243,15 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 // (the initial run plus two retries) with short production backoffs.
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
+// readRetryDelays returns the read-only backoffs shared by runReadOnly and
+// the CI evidence reads; tests point retryDelays at fast delays.
+func (c *Client) readRetryDelays() [2]time.Duration {
+	if c.retryDelays != nil {
+		return *c.retryDelays
+	}
+	return defaultReadRetryDelays
+}
+
 // runReadOnly executes a gh command that is safe to repeat (pure reads) and
 // retries transient CLI failures within the retry budget. Cancellation in any
 // window — at loop entry, in flight, around command completion, or during the
@@ -260,10 +261,7 @@ var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * tim
 // at most once per cancellation. Writes must never run through this wrapper:
 // replaying them could duplicate irreversible side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
-	delays := defaultReadRetryDelays
-	if c.retryDelays != nil {
-		delays = *c.retryDelays
-	}
+	delays := c.readRetryDelays()
 	var last *commandError // latest failed attempt's evidence across the loop
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {

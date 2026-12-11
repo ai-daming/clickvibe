@@ -19,6 +19,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -69,7 +70,7 @@ func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) err
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		return worker.CLI(ctx, args[1:], os.Stdout)
+		return worker.CLIStreams(ctx, args[1:], os.Stdout, os.Stderr)
 	}
 	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -221,7 +222,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	piTurns := runner.NewPiTurns(cfg.MaxConcurrentPiTurns)
 	agent := &runner.CLI{
 		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
-		PiTurns: piTurns, PiInferenceRetry: true,
+		PiTurns: piTurns, PiInferenceRetry: true, ModelConnections: cfg.ModelConnections,
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
@@ -282,7 +283,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		RefreshSlots: func(ctx context.Context) { unattached.refresh(ctx, db) },
 	}).Run
 	hardStop := make(chan struct{}, 1)
-	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, intakeService, func() {
+	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, intakeService, client.CreateIssue, func() {
 		select {
 		case hardStop <- struct{}{}:
 		default:
@@ -301,6 +302,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		intakeService.Run(ctx, intake.WorkerOptions{
 			Agent: newIntakeAgent(cfg), GitHub: client, Scan: runtime.RequestScan,
 			AttachmentDir: intakeAttachmentDir(cfg), DrainMode: runtime.DrainMode,
+			AgentBackend: cfg.IntakeAgent.Backend, AgentProvider: cfg.IntakeAgent.Provider, AgentModel: cfg.IntakeAgent.Model,
 		})
 	}()
 	go func() {
@@ -397,7 +399,10 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 	}
 }
 
-func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) (*controlHTTP, <-chan error, error) {
+// createIssueFunc is the provider-neutral issue-creation port used by the control API.
+type createIssueFunc = func(ctx context.Context, repo config.Repo, title, body string) (codehost.CreatedIssue, error)
+
+func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, createIssue createIssueFunc, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
@@ -415,7 +420,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	}
 	server := &controlHTTP{Server: &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           newControlHandler(cfg, repos, runtime, intakeService, requestShutdown),
+		Handler:           newControlHandler(cfg, repos, runtime, intakeService, createIssue, requestShutdown),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -439,16 +444,14 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	return server, listening, nil
 }
 
-func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, requestShutdown func()) http.Handler {
-	client := github.New(repos.Resolve)
-	client.Proxy = cfg.Proxy
+func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, createIssue createIssueFunc, requestShutdown func()) http.Handler {
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
 		Wake: runtime.RequestWake, ActiveRunners: runtime.ActiveRunners,
 		RequestShutdown: requestShutdown,
 		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
-		CreateIssue:         client.CreateIssue,
+		CreateIssue:         createIssue,
 		Intake:              intakeService,
 		CheckReviewTakeover: runtime.CheckReviewTakeover,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {

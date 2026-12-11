@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -45,6 +44,7 @@ const (
 	reviewAgentEnv   = "CV_TEST_REVIEW_AGENT"
 	reviewRepo       = "fixture/dynamic"
 	reviewBranch     = "clickvibe/issue-1"
+	reviewNode       = "review-hot"
 	reviewToken      = "review-hot-upgrade-token"
 	reviewWaitLimit  = 20 * time.Second
 	reviewPoll       = 25 * time.Millisecond
@@ -166,7 +166,7 @@ func waitGateFile(path string) {
 type reviewFixture struct {
 	root, stateDir, workRoot, configPath, dbPath string
 	binary, fakeBin, logPath                     string
-	baseURL                                      string
+	baseURL, nodeID                              string
 	candidate, base                              string
 	runtimeDir                                   string
 	ghLog, promptLog, startedMarker              string
@@ -266,18 +266,10 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 		t.Fatal(err)
 	}
 
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := probe.Addr().(*net.TCPAddr).Port
-	if err := probe.Close(); err != nil {
-		t.Fatal(err)
-	}
 	fx := &reviewFixture{
 		root: root, stateDir: stateDir, workRoot: filepath.Join(stateDir, "worktrees"),
 		dbPath: filepath.Join(stateDir, "daemon.sqlite"), binary: binary, fakeBin: fakeBin,
-		baseURL:   fmt.Sprintf("http://127.0.0.1:%d", port),
+		nodeID:    newFixtureNodeID(t, reviewNode),
 		candidate: candidate, base: base,
 		runtimeDir:    filepath.Join(stateDir, "runtime"),
 		ghLog:         filepath.Join(root, "gh-calls.log"),
@@ -289,25 +281,7 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 		mergedFlag:    filepath.Join(root, "gh-merged.flag"),
 		exitAfter:     exitAfter,
 	}
-	configData, err := json.Marshal(map[string]any{
-		"node_id": "review-hot", "state_dir": stateDir, "max_concurrent_tasks": 1,
-		"listen": fmt.Sprintf("127.0.0.1:%d", port),
-		"repos": []map[string]any{{
-			"repo": reviewRepo, "enabled": true, "base_branch": "main",
-			"merge_policy": "manual", "max_workers_per_task": 2,
-			"worker_turn_timeout_minutes": 5, "max_review_rounds": 3,
-			"roles": map[string]any{
-				"lead":     map[string]string{"backend": "codex", "model": "fixture-lead"},
-				"worker":   map[string]string{"backend": "pi", "model": "fixture-worker"},
-				"reviewer": map[string]string{"backend": "codex", "model": "fixture-reviewer"},
-			},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	fx.configPath = filepath.Join(root, "config.json")
-	writeFile(t, fx.configPath, string(configData))
 	fx.logPath = filepath.Join(root, "daemon.log")
 
 	// Managed worktree at the exact candidate head, created through the
@@ -356,7 +330,32 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 		}
 		_ = os.WriteFile(fx.gate, nil, 0600)
 	})
+	writeReviewConfig(t, fx)
 	return fx
+}
+
+func writeReviewConfig(t *testing.T, fx *reviewFixture) {
+	t.Helper()
+	address := newFixtureListenAddress(t)
+	fx.baseURL = "http://" + address
+	configData, err := json.Marshal(map[string]any{
+		"node_id": fx.nodeID, "state_dir": fx.stateDir, "max_concurrent_tasks": 1,
+		"listen": address,
+		"repos": []map[string]any{{
+			"repo": reviewRepo, "enabled": true, "base_branch": "main",
+			"merge_policy": "manual", "max_workers_per_task": 2,
+			"worker_turn_timeout_minutes": 5, "max_review_rounds": 3,
+			"roles": map[string]any{
+				"lead":     map[string]string{"backend": "codex", "model": "fixture-lead"},
+				"worker":   map[string]string{"backend": "pi", "model": "fixture-worker"},
+				"reviewer": map[string]string{"backend": "codex", "model": "fixture-reviewer"},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, fx.configPath, string(configData))
 }
 
 func (fx *reviewFixture) seedTask(t *testing.T, state string, approved bool) store.Task {
@@ -521,6 +520,22 @@ type reviewDaemon struct {
 
 func startReviewDaemon(t *testing.T, fx *reviewFixture) *reviewDaemon {
 	t.Helper()
+	for attempt := 1; ; attempt++ {
+		child := launchReviewDaemon(t, fx)
+		err := child.awaitHealthy(t.Context(), fx)
+		if err == nil {
+			return child
+		}
+		if attempt == fixtureStartupAttempts || !fixtureListenerConflict(err.Error()) {
+			t.Fatalf("review daemon startup failed on attempt %d of %d: %v", attempt, fixtureStartupAttempts, err)
+		}
+		t.Logf("review daemon startup attempt %d lost the probe port to a foreign listener; retrying on a fresh port", attempt)
+		writeReviewConfig(t, fx)
+	}
+}
+
+func launchReviewDaemon(t *testing.T, fx *reviewFixture) *reviewDaemon {
+	t.Helper()
 	cmd := exec.Command(fx.binary, "--config", fx.configPath)
 	cmd.Env = fx.env()
 	output, err := os.Create(fx.logPath)
@@ -557,34 +572,28 @@ func startReviewDaemon(t *testing.T, fx *reviewFixture) *reviewDaemon {
 			t.Errorf("review fixture daemon %d did not exit during teardown", cmd.Process.Pid)
 		}
 	})
-	child.awaitHealthy(t, fx)
 	return child
 }
 
-func (d *reviewDaemon) awaitHealthy(t *testing.T, fx *reviewFixture) {
-	t.Helper()
-	deadline := time.Now().Add(reviewWaitLimit)
-	for time.Now().Before(deadline) {
-		req, err := http.NewRequest(http.MethodGet, fx.baseURL+"/api/v1/node/info", nil)
-		if err == nil {
-			req.Header.Set("Authorization", "Bearer "+reviewToken)
-			if response, err := http.DefaultClient.Do(req); err == nil {
-				response.Body.Close()
-				if response.StatusCode == http.StatusOK {
-					return
-				}
-			}
+func (d *reviewDaemon) awaitHealthy(ctx context.Context, fx *reviewFixture) error {
+	ctx, cancel := context.WithTimeout(ctx, reviewWaitLimit)
+	defer cancel()
+	ticker := time.NewTicker(reviewPoll)
+	defer ticker.Stop()
+	for {
+		if fixtureNodeReady(ctx, fx.baseURL, reviewToken, fx.nodeID) {
+			return nil
 		}
 		select {
 		case <-d.done:
 			log, _ := os.ReadFile(d.log)
-			t.Fatalf("daemon exited during startup: %v\n%s", d.err, log)
-		default:
+			return fmt.Errorf("daemon exited during startup: %v\n%s", d.err, log)
+		case <-ctx.Done():
+			log, _ := os.ReadFile(d.log)
+			return fmt.Errorf("daemon never became healthy: %w\n%s", ctx.Err(), log)
+		case <-ticker.C:
 		}
-		time.Sleep(reviewPoll)
 	}
-	log, _ := os.ReadFile(d.log)
-	t.Fatalf("daemon never became healthy\n%s", log)
 }
 
 func (d *reviewDaemon) exited() bool {
@@ -782,7 +791,10 @@ func seedReviewFixture(t *testing.T, state string, approved bool) (*reviewFixtur
 // ---------------------------------------------------------------------------
 
 func TestReviewHotUpgradeLiveTakeover(t *testing.T) {
-	fx, seed, daemon := seedReviewFixture(t, store.Reviewing, false)
+	fx := newReviewFixture(t, false)
+	fx.freeTextVerification = true
+	seed := fx.seedTask(t, store.Reviewing, false)
+	daemon := startReviewDaemon(t, fx)
 
 	// Wait until the detached reviewer turn is anchored: shim meta published,
 	// agent started marker written with its real PID, child verified alive.
@@ -865,6 +877,10 @@ func TestReviewHotUpgradeLiveTakeover(t *testing.T) {
 	}
 	if n := countPrompts(t, fx); n != 1 {
 		t.Fatalf("reviewer prompt count = %d, want 1", n)
+	}
+	prompt, err := os.ReadFile(fx.promptLog)
+	if err != nil || !bytes.Contains(prompt, []byte("运行 ./measure 并保留报告")) || bytes.Contains(prompt, []byte("free-text-verification")) {
+		t.Fatalf("reviewer prompt did not keep the Issue guidance as prose: %v", err)
 	}
 	tasks, _, err := db.Tasks(ctx, store.Filter{})
 	if err != nil {
@@ -969,6 +985,7 @@ func mustTasks(t *testing.T, db *store.Store) []store.Task {
 func TestReviewHotUpgradeMergeCriticalSection(t *testing.T) {
 	fx := newReviewFixture(t, false)
 	seed := fx.seedTask(t, store.Merging, true)
+	blockFixturePortWithForeignListener(t, fx.baseURL, reviewToken, reviewNode)
 	daemon := startReviewDaemon(t, fx)
 
 	// The guarded merge entered its remote-write critical section: the

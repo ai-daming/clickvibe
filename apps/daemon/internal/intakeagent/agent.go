@@ -92,6 +92,9 @@ type Request struct {
 	explicitBranch bool
 	authority      summaryAuthority
 	reportProgress func(agentProgress)
+	// Observe optionally receives backend observations; failures inside
+	// Observe never affect the agent result.
+	Observe func(Observation)
 }
 
 type intakePhase uint8
@@ -164,11 +167,26 @@ type Result struct {
 	PreflightDifference          string `json:"preflight_difference,omitempty"`
 }
 
+type Observation struct {
+	// Stage names the lifecycle phase the observation belongs to
+	// ("clarification", "summary", "dedupe").
+	Stage string
+	// Model is the model the backend actually used.
+	Model string
+	// TokensIn / TokensOut are terminal usage counts; nil when the
+	// backend did not report them.
+	TokensIn  *int
+	TokensOut *int
+}
+
 // DedupeRequest asks the agent to match a draft against known open issues.
 type DedupeRequest struct {
 	Repo       string
 	Draft      Draft
 	Candidates []IssueRef
+	// Observe optionally receives backend observations; failures inside
+	// Observe never affect the agent result.
+	Observe func(Observation)
 }
 
 // DedupeResult names one existing issue (0 = none of them is a duplicate).

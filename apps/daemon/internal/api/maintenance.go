@@ -17,6 +17,7 @@ import (
 
 	"modernc.org/sqlite"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/maintenance"
@@ -230,7 +231,7 @@ func (s *server) maintenanceDraft(w http.ResponseWriter, ctx context.Context, bo
 	return repo, request, draft, err == nil
 }
 
-func (s *server) maintenanceResult(repo config.Repo, input maintenance.Request, draft maintenance.Draft, issue github.CreatedIssue, createErr error) writeResult {
+func (s *server) maintenanceResult(repo config.Repo, input maintenance.Request, draft maintenance.Draft, issue codehost.CreatedIssue, createErr error) writeResult {
 	if createErr != nil {
 		cause := createErr.Error()
 		var needles []string

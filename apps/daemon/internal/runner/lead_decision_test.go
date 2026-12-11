@@ -90,6 +90,7 @@ func TestLeadDecisionDefersToUnseenReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	replies := 0
+	var publicText string
 	for _, event := range events {
 		switch event.Type {
 		case "attention.changed":
@@ -104,14 +105,22 @@ func TestLeadDecisionDefersToUnseenReply(t *testing.T) {
 				reply.Status != "done" || reply.Text == "" {
 				t.Fatalf("invalid reply event: %+v", reply)
 			}
+			publicText = reply.Text
 		}
-		if event.Type != "task.updated" && (strings.Contains(string(event.Payload), newer) ||
-			strings.Contains(string(event.Payload), "opaqueFixtureSecret") || strings.Contains(string(event.Payload), "private plan body")) {
+		if event.Type != "task.updated" && (strings.Contains(string(event.Payload), "opaqueFixtureSecret") ||
+			strings.Contains(string(event.Payload), "private plan body")) {
 			t.Fatalf("private data in %s: %s", event.Type, event.Payload)
 		}
 	}
 	if replies != 1 {
 		t.Fatalf("got %d reply events, want 1", replies)
+	}
+	// Issue #406: the published Lead reply renders the quoted human reply
+	// instead of withholding wholesale, while the credential inside it stays
+	// redacted (by the sweep or the summarizer's marker).
+	if !strings.Contains(publicText, newer) || strings.Contains(publicText, "opaqueFixtureSecret") ||
+		(!strings.Contains(publicText, "[REDACTED]") && !strings.Contains(publicText, "[凭据已省略]")) {
+		t.Fatalf("Lead public reply lost the quoted human reply or its credential redaction: %q", publicText)
 	}
 }
 
@@ -319,7 +328,7 @@ func TestLateReplyStopsUnjournaledLeadDelivery(t *testing.T) {
 	if err := dialogueReply(ctx, db, task.ID, "Keep the current PR body."); err != nil {
 		t.Fatal(err)
 	}
-	err = engine.syncPRBody(actionCtx, &task, repo, pr, pr.HeadSHA)
+	err = engine.syncPRBody(actionCtx, &task, repo, pr, pr.HeadSHA, true)
 	if !errors.Is(err, errUndeliveredLeadInput) || host.bodyEdits != 0 {
 		t.Fatalf("late reply crossed the first write boundary: writes=%d err=%v", host.bodyEdits, err)
 	}
@@ -504,5 +513,41 @@ func TestRunnerReturnsBodyReadbackStopToLead(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+type recordedPRFailureHost struct {
+	fakePRHost
+	lifecycleErr error
+}
+
+func (h *recordedPRFailureHost) GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	return merge.PullRequest{}, h.lifecycleErr
+}
+
+func TestReadRecordedPRFailureRedactsDiagnostic(t *testing.T) {
+	cause := errors.New("HTTP 503\npassword=fixture-password-secret\ntoken fixture-bearer-secret\n" + strings.Repeat("x", 500))
+	engine := &Engine{GitHub: &recordedPRFailureHost{lifecycleErr: cause}}
+	task := &store.Task{Repo: "octo/demo", Branch: "clickvibe/issue-375", PRNumber: 375}
+	_, err := engine.readRecordedPR(t.Context(), task, config.Repo{Repo: "octo/demo", BaseBranch: "main"})
+	if err == nil {
+		t.Fatal("failed recorded-PR recheck returned no error")
+	}
+	detail := err.Error()
+	for _, leaked := range []string{"fixture-password-secret", "fixture-bearer-secret", "\n"} {
+		if strings.Contains(detail, leaked) {
+			t.Fatalf("recorded-PR failure leaked synthetic multiline credential material %q: %s", leaked, detail)
+		}
+	}
+	if len([]rune(detail)) > 361 {
+		t.Fatalf("recorded-PR failure exceeded the execution diagnostic bound: %d runes", len([]rune(detail)))
+	}
+	for _, want := range []string{"recheck recorded PR #375", "HTTP 503"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("recorded-PR failure misses %q: %s", want, detail)
+		}
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("recorded-PR failure lost the original cause identity: %v", err)
 	}
 }

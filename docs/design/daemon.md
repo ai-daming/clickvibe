@@ -116,6 +116,35 @@ apps/daemon/
 }
 ```
 
+`intake_agent` 和执行侧的 `defaults.roles`、`repos[].roles` 分别选择 `backend`（`codex`、`pi` 或 `claude`）、`model` 和可选的 `provider`。省略 `provider` 时沿用该工具原有的连接设置。创建自定义连接时，在 `model_connections` 中声明协议、地址和凭据所在的环境变量，再由角色通过名称引用连接。自定义连接随 Daemon 启动加载，凭据值从部署环境读取。
+
+下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
+
+```json
+{
+  "model_connections": {
+    "zhipu": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://open.bigmodel.cn/api/anthropic",
+      "credential_env": "ZHIPU_CODING_API_KEY"
+    },
+    "deepseek": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "credential_env": "DEEPSEEK_API_KEY"
+    }
+  },
+  "intake_agent": { "backend": "pi", "model": "zai/glm-5.3-flash" },
+  "defaults": {
+    "roles": {
+      "lead": { "backend": "codex", "model": "default" },
+      "worker": { "backend": "claude", "provider": "zhipu", "model": "glm-5.3-flash" },
+      "reviewer": { "backend": "claude", "provider": "deepseek", "model": "deepseek-v4-pro" }
+    }
+  }
+}
+```
+
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
 Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
@@ -134,7 +163,7 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 执行链路中 Pi RPC 的活跃轮次。独立 Pi Reviewer 使用自己的会话目录，并共享此轮次上限。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
 
 `SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
@@ -271,10 +300,12 @@ stateDiagram-v2
 
 - **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
+- **验证指引与机器门禁**。Issue `Verification` 区块中的普通自由文本是给独立 Reviewer 的指引，Reviewer 实际执行的检查与结果写进审查判定的 `verification` 字段，自由文本不产生机器证据门禁。只有显式 `- CI:` 与 `- Manual:` 声明随审查摘要和候选 HEAD 冻结并进入机器核验，`- Manual:` 按契约的 `manual_evidence` 结构提交（详见 [Issue 契约](../issue-contract.md#验收证据)）。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
   - 若已推进（严格模式）：不进入审批或合并，直接打回 `running` 并向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 同步最新基线后重走独立 Review。
 - `CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
+- **审查验收暂停的人工恢复**。显式验收声明的证据核验不完整时，任务暂停在 `needs_input`（恢复状态 `reviewing`）。人工在 Web Console 任务详情查看审查验收项，并以自然语言回复，回复先回到 Lead，由 Lead 核对证据并安排后续验证。单独鉴权的管理接管表单只供 Web Console 管理员在确有审查接手时使用，普通答复不要求该表单。
 - `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead 无条件使用全新会话（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见 §6.5 Lead 会话轮换。
 - **审查阶段 CI 修复**：审查门禁确认当前 PR、HEAD 和冻结基线匹配但检查失败时，Daemon 使用已有快照中的失败检查名称和结论（脱敏并限制长度）。CI 失败转回开发时清除 `reviewed_sha`、`approved_sha` 和冻结的 `reviewed_base_sha`，保留历史审查报告供 Lead、Reviewer 和 Design Reset 使用。原 HEAD 再次提交时仍须经过 Done Gate 和独立审查。无待确认的远端操作且仍有额度时，Daemon 在同一事务中递增 `ci_repair_rounds`、切回 `running` 并投递 `ci_checks_failed` 给原 Lead。Lead 按需在任务环境运行 `cv-worker ci-diagnose --head <候选完整 SHA>`。命令通过已认证的任务 IPC 调用 Daemon，校验当前任务和故障事件，再使用仓库配置的 GitHub 身份（包括 `gh_config_dir`）读取匹配 PR 的检查和候选提交的失败步骤日志。响应限时、限量并脱敏。若 GitHub 无法提供可选日志，Lead 结合已有检查摘要和本地复现继续诊断，再修复代码或测试并本地验证。遇到外部服务、账单、权限、密钥或基础设施阻断时，Lead 立即请求人工处理，说明原因和处理动作。推送及其他远端写入仍由 Daemon 执行。
 - **CI 修复配置与暂停**：`defaults.max_ci_repair_rounds` 默认 `3`，仓库可在 `repos` 中覆盖，`0` 禁用自动修复。额度耗尽或禁用时，任务在开发恢复点暂停，提示失败检查，支持回复，Daemon 控制面也可取消任务。确认匹配候选的 CI 转绿时清零；普通重试保留计数。CI 修复不消耗审查轮次，合并阶段仍执行原有合并守卫。

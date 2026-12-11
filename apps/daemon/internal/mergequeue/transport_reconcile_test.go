@@ -1,0 +1,76 @@
+package mergequeue
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func TestMergeQueueRetriesConfirmationAfterLostPushAcknowledgement(t *testing.T) {
+	git, remote, seed := newFixture(t)
+	head := pushChange(t, seed, "task-a", "a.txt")
+	db, err := store.Open(filepath.Join(t.TempDir(), "queue.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	queue := New(db, *git, 1)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	pushes := filepath.Join(shim, "pushes")
+	readbackFailure := filepath.Join(shim, "readback-failed")
+	t.Setenv("CV_TEST_REAL_GIT", realGit)
+	t.Setenv("CV_TEST_PUSHES", pushes)
+	t.Setenv("CV_TEST_READBACK_FAILURE", readbackFailure)
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(`#!/bin/sh
+subcommand() {
+    while [ "${1-}" = "-c" ]; do shift 2; done
+    printf '%s' "${1-}"
+}
+case "$(subcommand "$@")" in
+    push)
+        printf 'push\n' >> "$CV_TEST_PUSHES"
+        "$CV_TEST_REAL_GIT" "$@" || exit $?
+        printf 'error: connection reset by peer\n' >&2
+        exit 128 ;;
+    ls-remote)
+        if [ -f "$CV_TEST_PUSHES" ] && [ ! -f "$CV_TEST_READBACK_FAILURE" ]; then
+            touch "$CV_TEST_READBACK_FAILURE"
+            printf 'error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding the received TLS packet.\nerror: 29801 bytes of body are still expected\nfatal: early EOF\n' >&2
+            exit 128
+        fi ;;
+esac
+exec "$CV_TEST_REAL_GIT" "$@"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	req := Request{
+		Lane: Lane("local/project", "dev", remote), TaskID: "task-a",
+		Remote: remote, Branch: "dev", Ref: "refs/heads/task-a", Head: head,
+		CheckCommand: "true", BatchSize: 1, ParallelChecks: 1,
+	}
+	result, err := queue.Submit(t.Context(), req)
+	if err != nil {
+		t.Fatalf("a lost push response and transient read failure should reconcile: %v", err)
+	}
+	if _, err := os.Stat(readbackFailure); err != nil {
+		t.Fatalf("confirmation fault was not exercised: %v", err)
+	}
+	if attempts, err := os.ReadFile(pushes); err != nil || string(attempts) != "push\n" {
+		t.Fatalf("push attempts = %q, err = %v", attempts, err)
+	}
+	tip := queueFixtureGit(t, remote, "rev-parse", "refs/heads/dev")
+	entry, err := db.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || result.Candidate != tip || entry.Candidate != tip || entry.State != store.MergeMerged {
+		t.Fatalf("expected the published tip to be confirmed: result=%+v tip=%s entry=%+v err=%v", result, tip, entry, err)
+	}
+}

@@ -1,7 +1,6 @@
 package review
 
 import (
-	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -14,9 +13,14 @@ const (
 )
 
 type Requirement struct {
-	Kind                string `json:"kind"`
-	Name                string `json:"name"`
-	Command             string `json:"command,omitempty"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Command string `json:"command,omitempty"`
+	// DeclarationWithheld distinguishes suppressed text from an empty declaration.
+	DeclarationWithheld bool `json:"-"`
+	// CommandFromEvidence and Description are kept only so requirements
+	// persisted while free-text Verification created synthetic manual
+	// requirements still decode with their original JSON shape.
 	CommandFromEvidence bool   `json:"command_from_evidence,omitempty"`
 	Description         string `json:"description,omitempty"`
 }
@@ -40,13 +44,14 @@ var heading = regexp.MustCompile(`^(#{1,6})[ \t]+`)
 var fenceMarker = regexp.MustCompile("^(?:`{3,}|~{3,})")
 var htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
 
-// Requirements extracts declarations and keeps the remaining Verification text
-// as a manual requirement whose command is supplied with the measured result.
+// Requirements extracts the explicit CI and Manual declarations from the
+// Issue Verification section. Remaining Verification prose is reviewer
+// guidance and creates no requirement. Lines outside the section, inside
+// fences, or inside HTML comments are ignored, and exact duplicate
+// declarations are reported once.
 func Requirements(body string) []Requirement {
 	var requirements []Requirement
-	var prose []string
 	seen := map[Requirement]bool{}
-	usedNames := map[string]bool{}
 	level := 0
 	fence := ""
 	for _, line := range strings.Split(htmlComment.ReplaceAllString(body, ""), "\n") {
@@ -54,8 +59,6 @@ func Requirements(body string) []Requirement {
 		if fence != "" {
 			if marker := fenceMarker.FindString(line); strings.HasPrefix(marker, fence) && strings.TrimSpace(line[len(marker):]) == "" {
 				fence = ""
-			} else if level != 0 && line != "" {
-				prose = append(prose, line)
 			}
 			continue
 		}
@@ -70,8 +73,6 @@ func Requirements(body string) []Requirement {
 			}
 			if len(marks[1]) <= level {
 				level = 0
-			} else if level != 0 {
-				prose = append(prose, line)
 			}
 			continue
 		}
@@ -86,24 +87,12 @@ func Requirements(body string) []Requirement {
 			name, command, _ := strings.Cut(strings.TrimPrefix(line, "- Manual:"), " | ")
 			requirement = Requirement{Kind: Manual, Name: strings.TrimSpace(name), Command: strings.TrimSpace(command)}
 		default:
-			prose = append(prose, line)
 			continue
 		}
 		if !seen[requirement] {
 			seen[requirement] = true
 			requirements = append(requirements, requirement)
-			usedNames[requirement.Name] = true
 		}
-	}
-	if len(prose) > 0 {
-		const baseName = "free-text-verification"
-		name := baseName
-		for suffix := 2; usedNames[name]; suffix++ {
-			name = fmt.Sprintf("%s-%d", baseName, suffix)
-		}
-		requirements = append(requirements, Requirement{
-			Kind: Manual, Name: name, CommandFromEvidence: true, Description: strings.Join(prose, "\n"),
-		})
 	}
 	return requirements
 }
@@ -115,23 +104,20 @@ func EvaluateRequirements(requirements []Requirement, head, checkedHead string, 
 	for _, requirement := range requirements {
 		item := RequirementStatus{Requirement: requirement}
 		switch {
-		case requirement.Name == "" || (requirement.Kind == Manual && requirement.Command == "" && !requirement.CommandFromEvidence):
+		case requirement.DeclarationWithheld:
+			item.Deficit = "Verification declaration was withheld. Use a short plain-text name and, for Manual, a short command without credentials in the Issue."
+		case requirement.Name == "" || (requirement.Kind == Manual && requirement.Command == ""):
 			item.Deficit = "correct the malformed Verification requirement in the Issue"
 		case requirement.Kind == NamedCI:
-			item.Complete = head != "" && checkedHead == head && slices.Contains(successfulJobs, requirement.Name)
-			item.Deficit = "requires a successful matching CI job on this candidate"
-		case requirement.Kind == Manual && requirement.CommandFromEvidence:
-			item.Complete = freeTextEvidenceComplete(requirement.Name, head, evidence)
-			item.Deficit = "requires the actual command, a passing result, and an HTTPS evidence URL covering the free-text Verification on this candidate"
-		case requirement.Kind == Manual:
-			for _, result := range evidence {
-				if result.Name == requirement.Name && result.CandidateSHA == head && head != "" &&
-					result.Command == requirement.Command && result.Result == "pass" && validEvidenceURL(result.EvidenceURL) {
-					item.Complete = true
-					break
-				}
+			if head == "" || checkedHead != head {
+				item.Deficit = "requires a fresh CI snapshot showing a successful matching job on this candidate"
+			} else {
+				item.Complete = slices.Contains(successfulJobs, requirement.Name)
+				item.Deficit = "requires a successful matching CI job on this candidate"
 			}
-			item.Deficit = "requires the specified command, a passing result, and an evidence URL for this candidate"
+		case requirement.Kind == Manual:
+			item.Deficit = manualEvidenceDeficit(requirement, head, evidence)
+			item.Complete = item.Deficit == ""
 		default:
 			item.Deficit = "unknown Verification requirement"
 		}
@@ -143,20 +129,57 @@ func EvaluateRequirements(requirements []Requirement, head, checkedHead string, 
 	return status
 }
 
-func freeTextEvidenceComplete(name, head string, evidence []ManualEvidence) bool {
+// manualEvidenceDeficit returns "" when one record matches the declared manual
+// gate exactly: the declared name and command, a passing result, and a valid
+// HTTPS evidence URL, all on the exact candidate. Invalid unrelated records
+// do not affect the match. Otherwise it names the constant redacted reason
+// for the farthest record that partially matches.
+func manualEvidenceDeficit(requirement Requirement, head string, evidence []ManualEvidence) string {
+	const (
+		stageMissing = iota
+		stageOtherCandidate
+		stageCommand
+		stageResult
+		stageEvidenceURL
+	)
 	if head == "" {
-		return false
+		return "requires manual evidence recorded on the exact reviewed candidate"
 	}
-	matches := 0
-	valid := false
+	stage := stageMissing
 	for _, result := range evidence {
-		if result.Name == name && result.CandidateSHA == head {
-			matches++
-			valid = strings.TrimSpace(result.Command) != "" && !strings.ContainsAny(result.Command, "\r\n\x00") &&
-				result.Result == "pass" && validEvidenceURL(result.EvidenceURL)
+		if result.Name != requirement.Name {
+			continue
 		}
+		if result.CandidateSHA != head {
+			stage = max(stage, stageOtherCandidate)
+			continue
+		}
+		if result.Command != requirement.Command {
+			stage = max(stage, stageCommand)
+			continue
+		}
+		if result.Result != "pass" {
+			stage = max(stage, stageResult)
+			continue
+		}
+		if !validEvidenceURL(result.EvidenceURL) {
+			stage = max(stage, stageEvidenceURL)
+			continue
+		}
+		return ""
 	}
-	return matches == 1 && valid
+	switch stage {
+	case stageOtherCandidate:
+		return "the manual evidence record with the declared name is recorded on a different candidate; rerun it on this candidate"
+	case stageCommand:
+		return "the manual evidence record on this candidate must match the declared command with a passing result and a valid HTTPS evidence URL"
+	case stageResult:
+		return "the manual evidence record on this candidate must report a passing result with a valid HTTPS evidence URL"
+	case stageEvidenceURL:
+		return "the manual evidence record on this candidate requires a valid HTTPS evidence URL"
+	default:
+		return "requires a manual evidence record with the declared name on this candidate"
+	}
 }
 
 func validEvidenceURL(value string) bool {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -37,7 +38,7 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 	if r.Status != statusWriteUnknown || r.Writing || r.Revision != decision.Revision {
 		return Session{}, store.ErrConflict
 	}
-	var issue github.IntakeIssue
+	var issue codehost.IntakeIssue
 	if decision.IssueNumber > 0 {
 		if r.WritePhase != writeIssue || s.LookupIssue == nil {
 			return Session{}, store.ErrConflict
@@ -83,4 +84,4 @@ func (s *Service) Reconcile(ctx context.Context, id string, decision Reconciliat
 }
 
 // IssueLookup is a verified read of one known repository and Issue number.
-type IssueLookup func(context.Context, config.Repo, int) (github.IntakeIssue, error)
+type IssueLookup func(context.Context, config.Repo, int) (codehost.IntakeIssue, error)

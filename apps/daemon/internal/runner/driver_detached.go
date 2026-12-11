@@ -77,6 +77,12 @@ func (s *detachedSessions) attach(ctx context.Context, cfg SessionConfig, meta s
 		return nil, err
 	}
 	d := newStdioDriver(s.cli, cfg, proto)
+	// Best-effort redaction inputs for shim diagnostics: the currently
+	// selected credential and endpoint join the redaction set when they
+	// resolve. A missing profile never blocks reattachment.
+	if _, conn, value, err := s.cli.resolveConnection(cfg.Role); err == nil {
+		d.secrets = []string{value, conn.BaseURL}
+	}
 	d.transport = &detachedTransport{
 		runtimeDir: s.runtimeDir, binary: s.binary,
 		identity: ShimIdentity{TaskID: meta.TaskID, ActorID: meta.ActorID, Role: meta.Role, RunID: meta.RunID},

@@ -69,19 +69,19 @@ func (c ControlAPI) Notify(ctx context.Context, att store.Attention, task store.
 
 // ReconcileCauseEvidence adapts one fresh pause cause into the
 // ControlAPI.ProduceReconcileEvidence seam: inside the transition
-// transaction it renders the cause through the outbound audit envelope
-// (audit.BindPauseCause) and returns the reserved versioned payload bound
-// to the attention's exact revision. A nil cause keeps the legacy
+// transaction it renders the cause through the stateless outbound audit
+// policy (audit.BindPauseCause) and returns the reserved versioned payload
+// bound to the attention's exact revision. A nil cause keeps the legacy
 // metadata-only pause. The same adapter serves the startup recovery and the
 // scheduler reconcile pauses; callers decide which causes carry explicit
 // enough provenance to bind — sharing the adapter never widens what is
 // trusted.
 func ReconcileCauseEvidence(cause error) func(context.Context, *store.Tx, store.Task, store.Attention) (string, error) {
-	return func(ctx context.Context, tx *store.Tx, task store.Task, _ store.Attention) (string, error) {
+	return func(_ context.Context, _ *store.Tx, task store.Task, _ store.Attention) (string, error) {
 		if cause == nil {
 			return "", nil
 		}
-		return audit.BindPauseCause(ctx, tx, task, cause), nil
+		return audit.BindPauseCause(task, cause), nil
 	}
 }
 

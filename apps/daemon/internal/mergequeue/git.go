@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
+
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -238,13 +240,20 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 		if isMissingRemoteRef(err, qual) {
 			return nil, missingTarget(qual)
 		}
-		// Classify a missing or moved task ref without losing the fetch
-		// diagnostic for any other failure.
-		if verr := g.Verify(ctx, remote, changes); verr != nil {
-			var moved *ChangeMovedError
-			if errors.As(verr, &moved) {
-				return nil, verr
+		// Only when the fetch failure explicitly reports one of the
+		// submitted source refs missing, classify it as moved or deleted
+		// without losing the fetch diagnostic for any other failure.
+		for _, c := range changes {
+			if !isMissingRemoteRef(err, c.Ref) {
+				continue
 			}
+			if verr := g.Verify(ctx, remote, changes); verr != nil {
+				var moved *ChangeMovedError
+				if errors.As(verr, &moved) {
+					return nil, verr
+				}
+			}
+			break
 		}
 		return nil, fail(err, "fetch base and changes")
 	}
@@ -319,7 +328,7 @@ func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) err
 	for _, c := range changes {
 		args = append(args, c.Ref)
 	}
-	out, err := g.git(ctx, "", args...)
+	out, err := g.gitRead(ctx, "", args...)
 	if err != nil {
 		return fail(err, "list remote refs")
 	}
@@ -604,7 +613,15 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		safe := redactor.redact(out.completeLines())
 		if cause == "" {
 			exit := redactor.redact(checkProcessCause(runErr))
-			cause = selectCheckSummary(safe, out.full, redactor.redact(early.kept), exit)
+			var streamTails string
+			if out.full && stdout.tail.size > 0 && stderr.tail.size > 0 {
+				// The pipe readers can drain out of order or split a
+				// record. Rank their complete records independently of
+				// which bytes survived in the shared tail.
+				streamTails = redactor.redact(stdout.tail.terminatedLines()) + "\n" +
+					redactor.redact(stderr.tail.terminatedLines())
+			}
+			cause = selectCheckSummary(safe, out.full, redactor.redact(early.kept), exit, streamTails)
 			if cause == "" {
 				cause = redactor.redact(checkProcessCause(runErr) + " (no usable output)")
 			}
@@ -730,6 +747,7 @@ type checkCapture struct {
 type checkOutputStream struct {
 	capture *checkCapture
 	scan    proxyScan
+	tail    checkOutput
 	early   *checkEarlyRecord // stderr only: bounded first-record recovery
 }
 
@@ -743,10 +761,8 @@ func (s *checkOutputStream) Write(p []byte) (int, error) {
 	if s.early != nil && s.early.kept == "" {
 		s.early.scan(p)
 	}
-	if _, err := s.capture.out.Write(p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	_, _ = s.tail.Write(p)
+	return s.capture.out.Write(p)
 }
 
 // proxyDiagMatcher extracts a network failure cause when a proxy is configured.
@@ -896,37 +912,66 @@ func (g Git) newTempRepo(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// fetch runs one bulk fetch and, when the remote turns out to use a
-// SHA-256 object store, re-inits the fresh repo in that format and retries
-// once. It is only valid on freshly created temp repositories.
+// fetch runs one bulk fetch under a bounded read retry. When the remote
+// turns out to use a SHA-256 object store, the fresh repo is re-inited in
+// that format once before the next attempt; transient network failures
+// share the same retry budget. It is only valid on freshly created temp
+// repositories.
 func (g Git) fetch(ctx context.Context, dir, remote string, refspecs []string) (string, error) {
-	out, err := g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
-	if err == nil {
-		return out, nil
+	args := append([]string{"fetch", "--no-tags", remote}, refspecs...)
+	var out string
+	reinited := false
+	pendingReinit := false
+	err := gitexec.RetryRead(ctx, nil, func(attempt int) (bool, error) {
+		if pendingReinit {
+			pendingReinit = false
+			reinited = true
+			if rerr := g.reinitSHA256(ctx, dir); rerr != nil {
+				return false, rerr
+			}
+		}
+		o, ferr := g.git(ctx, dir, args...)
+		if ferr == nil {
+			out = o
+			return false, nil
+		}
+		var ge *gitError
+		if errors.As(ferr, &ge) && !ge.stderrTruncated {
+			if strings.Contains(ge.stderr, "mismatched algorithms") && !reinited {
+				pendingReinit = true
+				return true, ferr
+			}
+			if ge.code > 0 && gitexec.IsTransientReadFailure(ge.stderr) {
+				return true, ferr
+			}
+		}
+		return false, ferr
+	})
+	return out, err
+}
+
+// reinitSHA256 rebuilds a fresh temp repository in SHA-256 object format
+// with the same no-hooks setup as newTempRepo.
+func (g Git) reinitSHA256(ctx context.Context, dir string) error {
+	if rerr := os.RemoveAll(dir); rerr != nil {
+		return fmt.Errorf("mergequeue: re-init for sha256: %w", rerr)
 	}
-	var ge *gitError
-	if errors.As(err, &ge) && strings.Contains(ge.stderr, "mismatched algorithms") {
-		if rerr := os.RemoveAll(dir); rerr != nil {
-			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", rerr)
-		}
-		if merr := os.MkdirAll(dir, 0o700); merr != nil {
-			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", merr)
-		}
-		if _, ierr := g.git(ctx, dir, "init", "--quiet", "--object-format=sha256"); ierr != nil {
-			return "", fail(ierr, "init temp repo as sha256")
-		}
-		if _, herr := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); herr != nil {
-			return "", fail(herr, "disable local hooks")
-		}
-		return g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
+	if merr := os.MkdirAll(dir, 0o700); merr != nil {
+		return fmt.Errorf("mergequeue: re-init for sha256: %w", merr)
 	}
-	return "", err
+	if _, ierr := g.git(ctx, dir, "init", "--quiet", "--object-format=sha256"); ierr != nil {
+		return fail(ierr, "init temp repo as sha256")
+	}
+	if _, herr := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); herr != nil {
+		return fail(herr, "disable local hooks")
+	}
+	return nil
 }
 
 // remoteTip reads the remote branch tip via a read-only ls-remote. An
 // absent branch returns an empty tip.
 func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error) {
-	out, err := g.git(ctx, "", "ls-remote", remote, qual)
+	out, err := g.gitRead(ctx, "", "ls-remote", remote, qual)
 	if err != nil {
 		return "", err
 	}
@@ -943,6 +988,28 @@ func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error)
 // git runs one noninteractive git command without hooks and returns stdout.
 func (g Git) git(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := g.gitEnv(ctx, dir, nil, args)
+	return out, err
+}
+
+// gitRead runs one read-only git command under the shared bounded retry.
+// Only failures with an actual nonzero exit and a complete, untruncated
+// stderr classified as transient by the shared classifier are retried;
+// cancellation and permanent failures surface immediately.
+func (g Git) gitRead(ctx context.Context, dir string, args ...string) (string, error) {
+	var out string
+	err := gitexec.RetryRead(ctx, nil, func(attempt int) (bool, error) {
+		o, ferr := g.git(ctx, dir, args...)
+		if ferr == nil {
+			out = o
+			return false, nil
+		}
+		var ge *gitError
+		if errors.As(ferr, &ge) && ge.code > 0 && !ge.stderrTruncated &&
+			gitexec.IsTransientReadFailure(ge.stderr) {
+			return true, ferr
+		}
+		return false, ferr
+	})
 	return out, err
 }
 
@@ -976,13 +1043,17 @@ func (g Git) gitCodeAll(ctx context.Context, dir string, extraEnv, args []string
 func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, string, error) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	var stderr bytes.Buffer
+	var stderr checkOutput
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if runErr == nil {
 		return 0, stdout.String(), nil
 	}
-	ge := &gitError{stderr: stderr.String(), stdout: stdout.String(), code: -1}
+	// Only complete lines are retained; an overflowed capture is flagged so
+	// an uncertain stderr is never used as retry evidence, and raw output is
+	// never exposed past the bounded, redacted cause below.
+	ge := &gitError{stderr: stderr.completeLines(), stderrTruncated: stderr.full,
+		stdout: stdout.String(), code: -1}
 	if err := ctx.Err(); err != nil {
 		ge.cause = fmt.Errorf("git %s canceled: %w", verb, err)
 		return ge.code, stdout.String(), ge
@@ -1003,28 +1074,36 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 }
 
 func (g Git) command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, name, args...)
+	var cmd *exec.Cmd
+	if name == "git" {
+		// The shared execution layer already owns process-group setup,
+		// bounded wait and cancellation for git children.
+		cmd = gitexec.Command(ctx, args...)
+	} else {
+		cmd = exec.CommandContext(ctx, name, args...)
+		sysproc.SetProcessGroup(cmd)
+		cmd.WaitDelay = 2 * time.Second
+		cmd.Cancel = func() error {
+			err := sysproc.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, sysproc.ErrProcessAbsent) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+	}
 	cmd.Dir = dir
 	cmd.Env = g.Proxy.ApplyEnv(append(checkEnv(), gitIdentEnv()...))
-	sysproc.SetProcessGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Cancel = func() error {
-		err := sysproc.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, sysproc.ErrProcessAbsent) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
 	return cmd
 }
 
 // gitError retains raw captures for Git result classification within the
 // adapter. Its cause is safe to return to callers.
 type gitError struct {
-	cause  error
-	code   int // process exit code, -1 when unavailable
-	stdout string
-	stderr string
+	cause           error
+	code            int // process exit code, -1 when unavailable
+	stdout          string
+	stderr          string // bounded complete lines, adapter-internal only
+	stderrTruncated bool   // capture overflowed: stderr is not trustworthy evidence
 }
 
 func (e *gitError) Error() string { return e.cause.Error() }

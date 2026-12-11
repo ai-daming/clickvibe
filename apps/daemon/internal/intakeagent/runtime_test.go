@@ -1,14 +1,65 @@
 package intakeagent
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
+
+func TestIntakeFetchUsesSeparateBudgetAndHonorsCallerDeadline(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	agent := NewPiAgent(PiOptions{Timeout: time.Nanosecond})
+	const ref = "+refs/heads/dev:refs/heads/dev"
+	if err := agent.fetch(t.Context(), dir, dir, ref); err != nil {
+		t.Fatalf("agent timeout cut off Git fetch: %v", err)
+	}
+
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := agent.fetch(expired, dir, dir, ref); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fetch with expired caller deadline = %v, want deadline exceeded", err)
+	}
+}
+
+func TestIntakeFetchRetriesTransientRPCTLSFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(`#!/bin/sh
+log="${0%/*}/attempts"
+n=0
+[ -e "$log" ] && n=$(cat "$log")
+n=$((n+1))
+printf '%s\n' "$n" > "$log"
+if [ "$n" = 1 ]; then
+	printf '%s\n' 'error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding the received TLS packet.' >&2
+	printf '%s\n' 'error: 29801 bytes of body are still expected' >&2
+	printf '%s\n' 'fatal: early EOF' >&2
+	exit 128
+fi
+exit 0
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewPiAgent(PiOptions{})
+	const ref = "+refs/heads/dev:refs/heads/dev"
+	if err := a.fetch(t.Context(), dir, dir, ref); err != nil {
+		t.Fatalf("transient RPC/TLS failure was not retried to success: %v", err)
+	}
+	attempts, err := os.ReadFile(filepath.Join(dir, "attempts"))
+	if err != nil || string(attempts) != "2\n" {
+		t.Fatalf("attempt log = %q (want final count 2 after one retry), err = %v", attempts, err)
+	}
+}
 
 func TestIntakeProxyReachesGitAndModelWithoutGitHubCredentials(t *testing.T) {
 	dir := t.TempDir()
@@ -55,7 +106,7 @@ exit 1
 	}
 	a := NewPiAgent(PiOptions{})
 	a.bin = path
-	_, err := a.runPi(t.Context(), dir, nil, "fixture", nil, nil, nil)
+	_, err := a.runPi(t.Context(), dir, nil, "fixture", nil, nil, nil, nil)
 	if !errors.Is(err, errPiRateLimit) || !Retryable(err) || strings.Contains(err.Error(), "example-private") {
 		t.Fatalf("unclassified or unsafe model error: %v", err)
 	}

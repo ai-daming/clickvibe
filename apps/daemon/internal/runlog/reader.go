@@ -16,6 +16,63 @@ import (
 
 var ErrNoLog = errors.New("runlog: no raw log for run")
 
+// ErrLogRootUnavailable marks a failed read whose confined log root itself
+// could not be reached. A root-open failure is a root failure even for
+// ENOENT: the run's entry was never inspected, so the condition must not
+// collapse into ErrNoLog, which callers rightly present as an ordinary
+// missing log under an accessible root.
+var ErrLogRootUnavailable = errors.New("runlog: log root is unavailable")
+
+// LogRootUnavailableError carries the bounded, path-free detail of one
+// root-unavailable log read: the concrete errno text of the actual open
+// failure, or the notice that the root is not configured at all. It always
+// unwraps to ErrLogRootUnavailable, so callers classify the condition with
+// errors.Is, and also to the original open failure so callers that still
+// distinguish an absent root (os.ErrNotExist) from every other root-open
+// failure — the generic readers' compatibility adapter — keep the prior
+// distinction. The rendered cause stays one line without local paths,
+// mirroring the ArtifactRootError convention.
+type LogRootUnavailableError struct {
+	// Detail is the bounded, single-line, path-free root failure cause.
+	Detail string
+	// cause is the original open failure, or errLogRootNotConfigured when
+	// no root is configured at all.
+	cause error
+}
+
+func (e *LogRootUnavailableError) Error() string {
+	return ErrLogRootUnavailable.Error() + ": " + e.Detail
+}
+
+func (e *LogRootUnavailableError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrLogRootUnavailable}
+	}
+	return []error{ErrLogRootUnavailable, e.cause}
+}
+
+// errLogRootNotConfigured marks the unconfigured-root condition behind a
+// LogRootUnavailableError; the generic readers previously mapped it to
+// ErrNoLog like any other absent log.
+var errLogRootNotConfigured = errors.New("runlog: log root is not configured")
+
+// compatNoLog preserves the generic runlog readers' established caller
+// contract exactly: Read, Tail and Prompt also serve HTTP and runner
+// callers, and previously an absent or unconfigured log root read as
+// ErrNoLog (the API maps it to a 404; the runner folds it into its bounded
+// reconcile failure) while every other root-open failure propagated its
+// concrete error to mapError. Only that absent-root class folds here; all
+// other classified root failures keep the concrete, path-free cause. The
+// Worker log readers skip this adapter entirely: their failure rendering
+// distinguishes every root failure for recovery guidance.
+func compatNoLog(err error) error {
+	if errors.Is(err, ErrLogRootUnavailable) &&
+		(errors.Is(err, os.ErrNotExist) || errors.Is(err, errLogRootNotConfigured)) {
+		return ErrNoLog
+	}
+	return err
+}
+
 type Page struct {
 	Entries    []json.RawMessage `json:"entries"`
 	NextOffset int               `json:"next_offset"`
@@ -42,7 +99,7 @@ func Read(root string, run store.Run, offset, limit int) (Page, error) {
 		return true
 	})
 	page.NextOffset += len(page.Entries)
-	return page, err
+	return page, compatNoLog(err)
 }
 
 func Tail(root string, run store.Run, limit int) (Page, error) {
@@ -58,13 +115,13 @@ func Tail(root string, run store.Run, limit int) (Page, error) {
 	for i := max(0, total-limit); i < total; i++ {
 		result.Entries = append(result.Entries, buffer[i%limit])
 	}
-	return result, err
+	return result, compatNoLog(err)
 }
 
 func Prompt(root string, run store.Run) ([]byte, error) {
 	f, err := openWithin(root, run.PromptPath)
 	if err != nil {
-		return nil, err
+		return nil, compatNoLog(err)
 	}
 	defer f.Close()
 	return io.ReadAll(f)
@@ -166,7 +223,15 @@ func completeLine(data []byte, atEOF bool) (int, []byte, error) {
 }
 
 func openWithin(root, path string) (*os.File, error) {
-	if root == "" || path == "" {
+	if root == "" {
+		// No confined root is configured: every read stays unreachable
+		// until the root exists, which is a root condition, not a missing
+		// entry.
+		return nil, &LogRootUnavailableError{Detail: "log root is not configured", cause: errLogRootNotConfigured}
+	}
+	if path == "" {
+		// An absent persisted log reference stays an ordinary missing log
+		// per current behavior.
 		return nil, ErrNoLog
 	}
 	root, err := filepath.Abs(root)
@@ -179,10 +244,12 @@ func openWithin(root, path string) (*os.File, error) {
 	}
 	scope, err := os.OpenRoot(root)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrNoLog
-		}
-		return nil, err
+		// The confined root open is the one place both read modes meet, so
+		// the root classification happens exactly here: every open failure
+		// — including ENOENT — means the run's entry was never reached, and
+		// the concrete errno text keeps the cause distinguishable without
+		// leaking local paths (the runlog errno convention).
+		return nil, &LogRootUnavailableError{Detail: artifactErrnoDetail(err), cause: err}
 	}
 	defer scope.Close()
 	// O_NONBLOCK keeps a named pipe in the log root from blocking the open

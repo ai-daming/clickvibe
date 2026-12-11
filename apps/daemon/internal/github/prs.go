@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -307,12 +308,63 @@ func (c *Client) CreatePR(ctx context.Context, repo config.Repo, head, title, bo
 	}, nil
 }
 
+// prBodyReadbackError marks a single-shot PR body edit that failed with the
+// known statusless GraphQL server diagnostic: the write outcome is uncertain,
+// but the failure is not transport-transient, so only an authoritative
+// readback — never an automatic replay — may settle it. It delegates to the
+// untouched commandError so the bounded redacted cause and typed evidence
+// stay identical to every other single-shot failure.
+type prBodyReadbackError struct{ cause *commandError }
+
+func (e *prBodyReadbackError) Error() string { return e.cause.Error() }
+func (e *prBodyReadbackError) Unwrap() error { return e.cause }
+
+// prBodyGraphQLNoStatusPattern matches the known GraphQL server diagnostic at
+// the start of a stderr line, without any explicit HTTP status.
+var prBodyGraphQLNoStatusPattern = regexp.MustCompile(`(?im)^graphql: something went wrong while executing your query\b`)
+
+// prBodyReadbackHTTPStatusPattern vetoes the readback-only class when the
+// complete capture carries an explicit HTTP status token (HTTP 200,
+// HTTP 302, HTTP/2 403, ...). These responses keep their existing
+// classification, including the transport-uncertain 499 and 5xx cases.
+var prBodyReadbackHTTPStatusPattern = regexp.MustCompile(`(?i)\bhttp(?:/[0-9.]+)?[[:space:]]+[1-5][0-9]{2}\b`)
+
+// prBodyRejectionLinePattern conservatively rejects statusless stderr lines
+// that name a definitive client-side rejection (auth, permission, not
+// accessible, validation, rate limit), optionally prefixed with
+// graphql:/gh:. Such lines are permanent failures, never uncertain writes.
+var prBodyRejectionLinePattern = regexp.MustCompile(`(?im)^[[:blank:]]*(?:(?:graphql|gh):[[:blank:]]*)?(?:bad credentials|requires authentication|forbidden|permission denied|resource not accessible|validation failed|api rate limit exceeded)\b`)
+
+// prBodyReadbackUncertain classifies one single-shot PR body edit failure as
+// readback-only. Everything else — missing command evidence, truncated
+// captures, explicit HTTP status tokens, statusless rejection lines, mixed
+// transport or permanent signals — keeps the established classification
+// untouched. Both veto checks run on the complete source, never on a
+// whitespace-folded copy.
+func prBodyReadbackUncertain(err error) *prBodyReadbackError {
+	var exit *commandError
+	if !errors.As(err, &exit) || exit.code != 1 || exit.transientPRBodyUpdate {
+		return nil
+	}
+	source, complete := exit.capture.Source()
+	if !complete || !prBodyGraphQLNoStatusPattern.MatchString(source) {
+		return nil
+	}
+	if prBodyReadbackHTTPStatusPattern.MatchString(source) || prBodyRejectionLinePattern.MatchString(source) {
+		return nil
+	}
+	return &prBodyReadbackError{cause: exit}
+}
+
 func (c *Client) UpdatePRBody(ctx context.Context, repo config.Repo, number int, body string) error {
 	if number <= 0 {
 		return fmt.Errorf("update PR body requires a PR number")
 	}
 	_, err := c.run(ctx, repo, "pr", "edit", strconv.Itoa(number), "--repo", repoSlug(repo), "--body="+body)
 	if err != nil {
+		if readback := prBodyReadbackUncertain(err); readback != nil {
+			return fmt.Errorf("update PR #%d body: %w", number, readback)
+		}
 		return fmt.Errorf("update PR #%d body: %w", number, err)
 	}
 	return nil

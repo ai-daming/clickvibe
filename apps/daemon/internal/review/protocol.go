@@ -149,11 +149,18 @@ func (f reviewFinding) resolveLocation() FindingLocation {
 
 func Parse(raw string) (*Verdict, error) {
 	raw = strings.TrimSpace(raw)
-	if body, ok := strings.CutPrefix(raw, "```json\n"); ok {
-		var closed bool
-		raw, closed = strings.CutSuffix(body, "\n```")
-		if !closed {
-			return nil, errors.New("review verdict has an unclosed code block")
+	// Some reviewers lead with prose before their verdict. Only use a
+	// final JSON block, and keep bare JSON on the strict decoder path.
+	if !strings.HasPrefix(raw, "{") {
+		if _, body, fenced := strings.Cut("\n"+raw, "\n```json\n"); fenced {
+			payload, tail, closed := strings.Cut(body, "\n```")
+			if !closed {
+				return nil, errors.New("review verdict has an unclosed code block")
+			}
+			if tail != "" {
+				return nil, errors.New("review verdict must end with a single JSON code block")
+			}
+			raw = payload
 		}
 	}
 	// Keep the caller-facing Findings as text while checking the structured
