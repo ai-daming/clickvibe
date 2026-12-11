@@ -242,6 +242,27 @@ func piDiagnostic(detail string) string {
 	return failureSummary(summarizeExecutionError(redactFailureDiagnostic(detail)))
 }
 
+// piCooldownReport parses one shim rate-limit report into the affected
+// provider-qualified model and its bounded, secret-redacted single-line
+// cause. Reports carry only locally generated classifier text; arbitrary
+// provider response bytes never reach this channel.
+func piCooldownReport(line string) (ref, cause string, ok bool) {
+	ref, cause, found := strings.Cut(strings.TrimSpace(line), " ")
+	if !found {
+		return "", "", false
+	}
+	provider, model, qualified := strings.Cut(ref, "/")
+	if !qualified || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" ||
+		strings.ContainsFunc(ref, unicode.IsControl) {
+		return "", "", false
+	}
+	cause = piDiagnostic(cause)
+	if cause == "" {
+		cause = "provider rate limit"
+	}
+	return ref, cause, true
+}
+
 // Caller holds d.mu. An output overflow terminates the reader, so retain its
 // cause ahead of earlier diagnostics. Otherwise prefer RPC errors and stderr
 // over a bare exit status.

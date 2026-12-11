@@ -29,7 +29,7 @@ func TestPiRuntimeInference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := piRuntime(path, nil); err != nil {
+	if _, _, err := piRuntime(path, nil, piFallbackPlan{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PI_OFFLINE", "1")
@@ -299,7 +299,7 @@ func TestPiRuntimeDirectFallback(t *testing.T) {
 				writePiTestFile(t, filepath.Join(root, "package.json"),
 					fmt.Sprintf(`{"name":"@earendil-works/pi-coding-agent","version":%q}`, tc.version), 0600)
 				if !tc.incomplete {
-					for _, module := range []string{"main.js", "cli/setup.js", "core/agent-session.js", "core/model-runtime.js", "core/settings-manager.js"} {
+					for _, module := range []string{"main.js", "cli/setup.js", "core/agent-session.js", "core/model-runtime.js", "core/settings-manager.js", "core/virtual-models.js"} {
 						writePiTestFile(t, filepath.Join(root, "dist", module), "", 0600)
 					}
 				}
