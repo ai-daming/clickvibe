@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // PrepareOptions tunes one Prepare call. The zero value keeps the behavior of
@@ -30,12 +31,19 @@ const (
 	prepareSeedLimit  = 1024
 )
 
+// defaultLendCacheTimeout bounds the whole attempt to borrow the cache. It
+// is a budget of its own, taken from the candidate's budget: resolving the
+// cache waits on the repository lock, which a base fetch holds for as long
+// as it runs, and that wait must not shorten the fetch that follows.
+const defaultLendCacheTimeout = 30 * time.Second
+
 // lendCache lets a fresh temporary repository borrow the objects of the
 // repository's bare cache and start from the refs that cache already holds,
 // so the bulk fetch that follows makes the remote send only what is missing.
-// The cache is read, never written. Any doubt about the cache (none
-// configured, another remote, another object format) leaves the temporary
-// repository exactly as it was, and the fetch downloads everything as before.
+// The cache is never written from here. Any doubt about the cache — none
+// configured, another remote, another object format, a cache without a
+// commit, a failed step — leaves the temporary repository exactly as it
+// was, and the fetch downloads everything as before.
 func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 	if g.OpenInspectionCache == nil {
 		return errors.New("mergequeue: no inspection cache resolver is configured")
@@ -58,10 +66,11 @@ func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 		return errors.New("mergequeue: cache object format differs from the temp repository")
 	}
 
-	// The exact remote must resolve identically from inside the cache, so a
-	// repo-local URL rewrite cannot make the cache stand in for another
-	// remote's history. ls-remote --get-url is a local lookup.
-	outside, err := g.git(ctx, "", "ls-remote", "--get-url", "--", remote)
+	// The fetch runs inside the temporary repository, so the remote must
+	// resolve to the same URL there and inside the cache: a repo-local URL
+	// rewrite must not make the cache stand in for another remote's history.
+	// ls-remote --get-url is a local lookup.
+	here, err := g.git(ctx, dir, "ls-remote", "--get-url", "--", remote)
 	if err != nil {
 		return fail(err, "resolve remote URL")
 	}
@@ -69,32 +78,43 @@ func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 	if err != nil {
 		return fail(err, "resolve remote URL in cache")
 	}
-	if strings.TrimSpace(outside) != strings.TrimSpace(inside) {
+	if strings.TrimSpace(here) != strings.TrimSpace(inside) {
 		return errors.New("mergequeue: remote resolves differently inside the cache")
 	}
 
 	// Every commit the cache holds a ref for is a place the negotiation with
-	// the remote can start from. Only commits qualify.
+	// the remote can start from. Only commits qualify. The queue's own refs
+	// come first: each is exactly the tip of a target branch, the commit a
+	// candidate is built on, while the cache gains a task ref for every
+	// issue it ever served.
 	refs, err := g.git(ctx, cacheDir, "for-each-ref",
 		"--format=%(objectname) %(objecttype) %(refname)")
 	if err != nil {
 		return fail(err, "list cache refs")
 	}
-	var seeds []string
+	var preferred, others []string
 	for _, line := range strings.Split(strings.TrimSpace(refs), "\n") {
-		if len(seeds) == prepareSeedLimit {
-			break
-		}
-		oid, rest, ok := strings.Cut(strings.TrimSpace(line), " ")
+		oid, kind, ok := strings.Cut(strings.TrimSpace(line), " ")
 		if !ok {
 			continue
 		}
-		kind, name, ok := strings.Cut(rest, " ")
+		kind, name, ok := strings.Cut(kind, " ")
 		if !ok || kind != "commit" || !validOID(oid) || !strings.HasPrefix(name, "refs/") {
 			continue
 		}
 		// The name stays recognizable, inside a prefix of its own.
-		seeds = append(seeds, "create "+prepareSeedPrefix+strings.TrimPrefix(name, "refs/")+" "+oid+"\n")
+		seed := "create " + prepareSeedPrefix + strings.TrimPrefix(name, "refs/") + " " + oid + "\n"
+		if strings.HasPrefix(name, inspectRefPrefix) {
+			preferred = append(preferred, seed)
+		} else {
+			others = append(others, seed)
+		}
+	}
+	room := max(prepareSeedLimit-len(preferred), 0)
+	seeds := append(preferred, others[:min(len(others), room)]...)
+	// A cache without a single commit has nothing to lend.
+	if len(seeds) == 0 {
+		return errors.New("mergequeue: the cache holds no commit to start from")
 	}
 
 	objects, err := filepath.Abs(filepath.Join(cacheDir, "objects"))
@@ -124,13 +144,11 @@ func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 	// to negotiate with and would take a copy of the whole history. Should
 	// this fail, the repository goes back to borrowing nothing, so what
 	// follows is the ordinary full download.
-	if len(seeds) > 0 {
-		cmd := g.command(ctx, dir, "git", "update-ref", "--stdin")
-		cmd.Stdin = strings.NewReader(strings.Join(seeds, ""))
-		if _, _, err := g.runGit(ctx, cmd, "update-ref"); err != nil {
-			os.Remove(alternates)
-			return fail(err, "seed temp repo from cache")
-		}
+	cmd := g.command(ctx, dir, "git", "update-ref", "--stdin")
+	cmd.Stdin = strings.NewReader(strings.Join(seeds, ""))
+	if _, _, err := g.runGit(ctx, cmd, "update-ref"); err != nil {
+		os.Remove(alternates)
+		return fail(err, "seed temp repo from cache")
 	}
 	return nil
 }

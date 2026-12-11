@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ownObjectCount counts the objects a repository stores itself. Objects that
@@ -62,9 +64,10 @@ func dirExists(path string) bool {
 // it borrows nothing.
 func alternatesOf(t *testing.T, dir string) string {
 	t.Helper()
-	path := strings.TrimSpace(sh(t, dir, "rev-parse", "--git-path", "objects/info/alternates"))
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+	// A candidate is a worktree of its own: its object store is .git/objects.
+	path := filepath.Join(dir, ".git", "objects", "info", "alternates")
+	if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
+		path = filepath.Join(dir, "objects", "info", "alternates")
 	}
 	out, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -135,9 +138,43 @@ func TestPrepareBorrowsCacheObjects(t *testing.T) {
 	}
 }
 
+// primeCache brings the target branch into the repository's cache, the way
+// the queue's own inspection does before it prepares a candidate, so the
+// cache has something to lend.
+func primeCache(t *testing.T, mq *Git, remote, head string) {
+	t.Helper()
+	if _, _, err := mq.Inspect(t.Context(), remote, "dev", head, InspectOptions{Repo: inspectTestRepo}); err != nil {
+		t.Fatalf("inspect into the cache: %v", err)
+	}
+}
+
+// gitShim puts a fake git first on the PATH. It runs the shell snippet for
+// the invocation that matches failCase — the snippet exits nonzero — and
+// delegates every other invocation to the real git. The queue runs every
+// git with a leading -c gc.auto=0, so a failCase matches the tail of the
+// invocation.
+func gitShim(t *testing.T, failCase string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("REAL_GIT", real)
+	// The real git keeps the rest of the PATH: on macOS /usr/bin/git is a
+	// dispatcher that needs it to reach the developer tools.
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := "#!/bin/sh\ncase \"$*\" in\n" + failCase + "\nesac\nexec \"$REAL_GIT\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestPrepareWithoutUsableCacheDownloadsEverything proves the cache is an
-// optimization only. Without a resolver, when the resolver fails, when the
-// cache stands for another remote, and when its object format differs, the
+// optimization only, and that giving it up leaves no trace. Without a
+// resolver, when the resolver fails or outlives its own budget, when the
+// cache stands for another remote, when its object format differs, when it
+// holds no commit yet, and when any step of the borrowing fails, the
 // candidate is still prepared by a full download and the temporary
 // repository borrows nothing.
 func TestPrepareWithoutUsableCacheDownloadsEverything(t *testing.T) {
@@ -150,6 +187,15 @@ func TestPrepareWithoutUsableCacheDownloadsEverything(t *testing.T) {
 		"resolver fails": func(t *testing.T, mq *Git, _, _ string) {
 			mq.OpenInspectionCache = func(context.Context, string, string) (string, error) {
 				return "", errors.New("fixture: cache unavailable")
+			}
+		},
+		"resolver outlives its budget": func(t *testing.T, mq *Git, _, _ string) {
+			// A base fetch holds the repository lock the resolver waits on.
+			// The wait has a budget of its own and never delays the fetch.
+			mq.lendCacheTimeout = 20 * time.Millisecond
+			mq.OpenInspectionCache = func(ctx context.Context, _, _ string) (string, error) {
+				<-ctx.Done()
+				return "", ctx.Err()
 			}
 		},
 		"cache stands for another remote": func(t *testing.T, mq *Git, remote, cacheDir string) {
@@ -167,6 +213,24 @@ func TestPrepareWithoutUsableCacheDownloadsEverything(t *testing.T) {
 			mq.OpenInspectionCache = func(context.Context, string, string) (string, error) {
 				return shaDir, nil
 			}
+		},
+		"cache holds no commit yet": func(t *testing.T, mq *Git, remote, _ string) {
+			// The resolver creates an empty cache where none exists yet.
+			if _, err := mq.OpenInspectionCache(t.Context(), inspectTestRepo, remote); err != nil {
+				t.Fatalf("create the cache: %v", err)
+			}
+		},
+		"listing the cache refs fails": func(t *testing.T, mq *Git, remote, _ string) {
+			primeCache(t, mq, remote, headA)
+			gitShim(t, `*"for-each-ref --format=%(objectname) %(objecttype) %(refname)") echo 'cache unreadable' >&2 ; exit 128 ;;`)
+		},
+		"locating the temp repo object store fails": func(t *testing.T, mq *Git, remote, _ string) {
+			primeCache(t, mq, remote, headA)
+			gitShim(t, `*"rev-parse --git-path objects/info/alternates") echo 'no object store' >&2 ; exit 128 ;;`)
+		},
+		"seeding the temp repo fails": func(t *testing.T, mq *Git, remote, _ string) {
+			primeCache(t, mq, remote, headA)
+			gitShim(t, `"update-ref --stdin") while IFS= read -r line ; do case "$line" in *refs/mergequeue/seed/*) echo 'seed refused' >&2 ; exit 128 ;; esac ; done ; echo 'unexpected update-ref' >&2 ; exit 128 ;;`)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -188,6 +252,9 @@ func TestPrepareWithoutUsableCacheDownloadsEverything(t *testing.T) {
 			if alts := alternatesOf(t, cand.Dir); alts != "" {
 				t.Fatalf("the temporary repository borrows objects from an unusable cache: %q", alts)
 			}
+			if seeds := sh(t, cand.Dir, "for-each-ref", "--format=%(refname)", prepareSeedPrefix); strings.TrimSpace(seeds) != "" {
+				t.Fatalf("a refused borrowing left seeds behind:\n%s", seeds)
+			}
 			if shape, want := candidateShape(t, cand), candidateShape(t, full); shape != want {
 				t.Fatalf("candidate differs from a fully downloaded one:\n got %s\nwant %s", shape, want)
 			}
@@ -195,6 +262,67 @@ func TestPrepareWithoutUsableCacheDownloadsEverything(t *testing.T) {
 				t.Fatalf("temporary repository stores %d objects itself, want the full %d", got, want)
 			}
 		})
+	}
+}
+
+// shIn runs Git in dir with the given standard input and fails the test on
+// a nonzero exit.
+func shIn(t *testing.T, dir, input string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(input)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+// hasRef reports whether the repository in dir holds the ref.
+func hasRef(t *testing.T, dir, ref string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "rev-parse", "--verify", "--quiet", ref)
+	cmd.Dir = dir
+	return cmd.Run() == nil
+}
+
+// TestPrepareKeepsTheQueueRefsPastTheSeedLimit proves the refs the queue
+// keeps for each target survive the seed limit. A cache gains a task ref
+// for every issue it serves, and in refname order refs/heads/ sorts before
+// refs/mergequeue/, so without a preference the first thousand refs would
+// crowd out the exact tip the candidate is built on.
+func TestPrepareKeepsTheQueueRefsPastTheSeedLimit(t *testing.T) {
+	mq, remote, seed, cacheDir := newCacheFixture(t)
+	growBase(t, seed, 4)
+	headA := pushChange(t, seed, "task-a", "a.txt")
+	if _, contains, err := mq.Inspect(t.Context(), remote, "dev", headA, InspectOptions{Repo: inspectTestRepo}); err != nil || contains {
+		t.Fatalf("inspect before prepare: contains=%v err=%v", contains, err)
+	}
+	var crowd strings.Builder
+	for i := 0; i <= prepareSeedLimit; i++ {
+		fmt.Fprintf(&crowd, "create refs/heads/task-%04d %s\n", i, sh(t, seed, "rev-parse", "origin/dev"))
+	}
+	shIn(t, cacheDir, crowd.String(), "update-ref", "--stdin")
+	queueRef := inspectRefPrefix + inspectTargetHash(remote, "refs/heads/dev")
+	refsBefore := sh(t, cacheDir, "for-each-ref", "--format=%(refname)")
+
+	cand, err := mq.Prepare(t.Context(), remote, "dev", "", []GitChange{{Ref: "refs/heads/task-a", Head: headA}},
+		PrepareOptions{Repo: inspectTestRepo})
+	if err != nil {
+		t.Fatalf("prepare with a crowded cache: %v", err)
+	}
+	defer cand.Close()
+
+	if seed := prepareSeedPrefix + strings.TrimPrefix(queueRef, "refs/"); !hasRef(t, cand.Dir, seed) {
+		t.Fatalf("the queue's ref for the target was not seeded as %s", seed)
+	}
+	if alts := alternatesOf(t, cand.Dir); alts != filepath.Join(cacheDir, "objects") {
+		t.Fatalf("alternates = %q; want the cache's object directory %q", alts, filepath.Join(cacheDir, "objects"))
+	}
+	if seeded := strings.Fields(sh(t, cand.Dir, "for-each-ref", "--format=%(refname)", prepareSeedPrefix)); len(seeded) != prepareSeedLimit {
+		t.Fatalf("%d refs seeded, want exactly the limit %d", len(seeded), prepareSeedLimit)
+	}
+	if refsAfter := sh(t, cacheDir, "for-each-ref", "--format=%(refname)"); refsAfter != refsBefore {
+		t.Fatalf("the cache's refs changed while a candidate was prepared")
 	}
 }
 
