@@ -765,14 +765,23 @@ func TestMergeQueueProxy407RecoversOriginalDelivery(t *testing.T) {
 
 // TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair pins the material
 // classification decision for a generic curl connect timeout under a
-// configured proxy: curl 8.18 emits the identical record for a bypassed
-// direct stall and a hung proxy CONNECT, and the check runner cannot
-// observe which route the child took, so without route evidence the change
-// takes the recoverable repair route instead of the proxy pause. The
-// reviewed delivery is preserved for repair, the target never moves, and
-// an explicit resubmission once the same proxy recovers lands through the
-// working tunnel. Before this contract changed, this scenario kept the
-// change queued for resume (a previously accepted recovery path).
+// configured proxy: curl 8.5.0 and 8.18.0 emit the identical route-blind
+// record for a bypassed direct stall and a hung proxy CONNECT, and the
+// check runner cannot observe which route the child took, so without route
+// evidence the change takes the recoverable repair route instead of the
+// proxy pause. The reviewed delivery is preserved for repair, the target
+// never moves, and an explicit resubmission once the same proxy recovers
+// lands through the working tunnel. Before this contract changed, this
+// scenario kept the change queued for resume (a previously accepted
+// recovery path).
+//
+// Older curl releases (verified with 7.88.1 and 8.7.1) name the hung proxy
+// hop in the record itself. That record is route evidence, so those
+// releases take the documented pause route through the same tunnel-failure
+// table, and the same fixture then asserts the queued delivery landing
+// through the recovered proxy on explicit resubmission. Each dialect pins
+// exactly one route; a route without its record, or a record without its
+// route, fails the test.
 func TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair(t *testing.T) {
 	curl, err := exec.LookPath("curl")
 	if err != nil {
@@ -787,7 +796,10 @@ func TestMergeQueueAmbiguousConnectTimeoutRoutesToRepair(t *testing.T) {
 // through the recovered tunnel on explicit resubmission. The check runs
 // without curl's --fail flag on purpose: with --fail the same failure
 // degrades to the unattributed "The requested URL returned error: 504",
-// which keeps the ordinary repair route.
+// which keeps the ordinary repair route. The record itself is identical on
+// every curl release; only the process exit code differs (exit 7 on curl
+// 8.5.0 and 8.18.0, exit 56 on 7.88.1 and 8.7.1), so both framings are
+// accepted and anything else fails.
 func TestMergeQueueProxyGatewayTimeoutPreservesDelivery(t *testing.T) {
 	curl, err := exec.LookPath("curl")
 	if err != nil {
@@ -798,10 +810,34 @@ func TestMergeQueueProxyGatewayTimeoutPreservesDelivery(t *testing.T) {
 
 // checkGenericCurlTimeoutText is the bare timeout text that genuine curl
 // emits identically for a bypassed direct stall, a hung proxy CONNECT, and a
-// proxy endpoint connect timeout (verified with the local curl). The
+// proxy endpoint connect timeout (verified with curl 8.5.0 and 8.18.0). The
 // route-blind repair pair below pins that this text alone never pauses the
 // queue; only route-attributed diagnostics do.
 const checkGenericCurlTimeoutText = "curl: (28) Connection timed out after "
+
+// checkSSLConnectionTimeoutText is the same route-blind repair-route record
+// in the spelling older curl releases print when the connect deadline ends a
+// stalled TLS handshake (verified with curl 7.88.1 and 8.7.1; curl 8.5.0
+// and 8.18.0 print the generic text above instead). It names no route
+// either.
+const checkSSLConnectionTimeoutText = "curl: (28) SSL connection timeout"
+
+// checkProxyConnectAbortedText is the record those same older curl releases
+// print for a hung proxy CONNECT. Unlike the generic timeout text it names
+// the proxy hop, so it is route evidence and takes the pause route through
+// the same tunnel-failure table the newer spellings use.
+const checkProxyConnectAbortedText = "Proxy CONNECT aborted due to timeout"
+
+// containsAnyFraming reports whether s carries any of the accepted cause
+// framings verbatim.
+func containsAnyFraming(s string, framings []string) bool {
+	for _, framing := range framings {
+		if strings.Contains(s, framing) {
+			return true
+		}
+	}
+	return false
+}
 
 // TestMergeQueueDirectOriginTimeoutRoutesToRepair matches the reviewer's
 // route-control fixture with the local curl: the configured proxy endpoint
@@ -810,6 +846,11 @@ const checkGenericCurlTimeoutText = "curl: (28) Connection timed out after "
 // connection through Proxy.ApplyEnv's guaranteed loopback bypass. The
 // generic curl (28) timeout carries no route evidence, so the reviewed
 // delivery takes the ordinary repair route and the target never moves.
+// Curl releases before 8.8 print the same route-blind record for a
+// connect-deadline-ended TLS stall as "curl: (28) SSL connection timeout"
+// (verified with 7.88.1 and 8.7.1; curl 8.5.0 and 8.18.0 print the generic
+// text); both spellings pin the repair route, and any other record fails
+// the test.
 func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
 	curl, err := exec.LookPath("curl")
 	if err != nil {
@@ -864,7 +905,7 @@ func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err = q.Submit(t.Context(), reviewed)
 	if !errors.Is(err, ErrNeedsRepair) ||
-		!strings.Contains(err.Error(), checkGenericCurlTimeoutText) ||
+		!containsAnyFraming(err.Error(), []string{checkGenericCurlTimeoutText, checkSSLConnectionTimeoutText}) ||
 		!strings.Contains(err.Error(), "exited with status 28") ||
 		strings.Contains(err.Error(), proxyFixtureUser) || strings.Contains(err.Error(), proxyFixturePassword) ||
 		strings.ContainsAny(err.Error(), "\r\n") {
@@ -1077,6 +1118,14 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 			expectedExit = "exit status 7"
 		}
 	}
+	// The record a failed CONNECT tunnel leaves is identical on every curl
+	// release and names the proxy hop; only the exit code differs (verified
+	// exit 7 on curl 8.5.0 and 8.18.0, exit 56 on 7.88.1 and 8.7.1). Both
+	// framings name the same recoverable proxy answer.
+	expectedExits := []string{expectedExit}
+	if opts.gatewayTimeout {
+		expectedExits = append(expectedExits, "exit status 56")
+	}
 	if opts.stripNewline {
 		dependencyCheck = `output=$(` + dependencyCheck + ` 2>&1)
 		status=$?
@@ -1091,20 +1140,32 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	initialTip := sh(t, remote, "rev-parse", "refs/heads/dev")
 	_, err := q.Submit(t.Context(), reviewed)
 	ambiguous := opts.curl != "" && !opts.refuseConnection && !opts.gatewayTimeout
+	// The two documented dialects for a hung proxy CONNECT decide the route:
+	// the route-blind generic text takes the repair route, the
+	// proxy-attributed record takes the queued pause. The record that
+	// appeared pins which assertions below must hold.
+	proxyAborted := ambiguous && err != nil && strings.Contains(err.Error(), checkProxyConnectAbortedText)
+	repairRoute := ambiguous && !proxyAborted
 	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
 		strings.Contains(err.Error(), legacySkip) &&
 		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
 		t.Skip("libcurl reports the older direct-endpoint refusal spelling outside this classifier")
 	}
-	if ambiguous {
+	if repairRoute {
 		if !errors.Is(err, ErrNeedsRepair) ||
 			!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
 			strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
 			t.Fatalf("expected the ambiguous connect timeout on the repair route with a redacted cause, got %v (%d requests)", err, requests.Load())
 		}
+	} else if ambiguous {
+		if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
+			!strings.Contains(err.Error(), checkProxyConnectAbortedText) || !strings.Contains(err.Error(), expectedExit) ||
+			strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
+			t.Fatalf("expected the proxy-attributed connect timeout on the queued pause route with a redacted cause, got %v (%d requests)", err, requests.Load())
+		}
 	} else if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrNeedsRepair) ||
 		!(strings.Contains(err.Error(), expectedCause) || legacyCause != "" && strings.Contains(err.Error(), legacyCause)) ||
-		!strings.Contains(err.Error(), expectedExit) ||
+		!containsAnyFraming(err.Error(), expectedExits) ||
 		strings.Contains(err.Error(), "cv-review-") || strings.ContainsAny(err.Error(), "\r\n") {
 		t.Fatalf("expected %s proxy failure with a redacted cause, got %v (%d requests)", opts.scheme, err, requests.Load())
 	}
@@ -1128,7 +1189,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	}
 	paused, err := q.store.MergeQueueEntry(t.Context(), reviewed.Lane, reviewed.TaskID)
 	wantPausedState := store.MergeQueued
-	if ambiguous {
+	if repairRoute {
 		wantPausedState = store.MergeRepair
 	}
 	if err != nil || paused.State != wantPausedState || paused.Head != reviewed.Head ||
@@ -1144,7 +1205,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	} else if tip != initialTip {
 		t.Fatalf("proxy failure moved target from %s to %s", initialTip, tip)
 	}
-	if ambiguous {
+	if repairRoute {
 		// Repair is terminal for the exact reviewed head: an explicit
 		// resubmission replays the stored repair without rerunning the
 		// check (the check is never probed or retried), and the reviewed
