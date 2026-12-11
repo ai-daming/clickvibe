@@ -11,13 +11,25 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// routeLeadAnswer settles the blocker the task temporarily left for dialogue.
+// errLeadTakeOverGate rejects a take_over conclusion aimed at a formal human
+// gate: a merge approval or an independent review takeover is only resolved
+// by its human submission, never by a Lead verdict.
+var errLeadTakeOverGate = errors.New("runner: take_over cannot clear a formal human gate")
+
+// routeLeadAnswer settles the blocker the task temporarily left for dialogue;
+// a plain answer returns the task to that blocker with the original Attention,
+// approval, and resume phase intact. A take_over or continue_work conclusion
+// is the third distinct fact: the Lead explicitly takes the pending ordinary
+// question back into its own processing, so the ask is settled once (no human
+// authorization recorded) and the task keeps running. Dispatch evidence such
+// as a running Worker never consumes an ask on its own, and a merge approval
+// or review takeover ask cannot be taken over at all.
 func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
 		return err
 	}
-	if task.State != store.Running {
+	if task.State != store.Running || task.PendingEffect != "" {
 		return store.ErrConflict
 	}
 	if pending, err := tx.HasPendingLeadReply(task.ID); err != nil || pending {
@@ -47,6 +59,18 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 				}
 			}
 			return store.ErrConflict
+		}
+		if verdict.TakeOver {
+			// The conclusion takes the pending ask back: retire only the
+			// exact ordinary question this reply was linked to, after the
+			// freshness checks above confirmed it is still the live blocker.
+			if attention.Kind != store.NeedsInput {
+				return errLeadTakeOverGate
+			}
+			if attention.Status != "open" {
+				return nil
+			}
+			return tx.RetireLeadBlocker(task.ID)
 		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
 			return tx.RetireLeadBlocker(task.ID)

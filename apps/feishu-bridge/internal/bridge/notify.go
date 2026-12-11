@@ -29,6 +29,60 @@ func notifyKey(issueKey, kind, ref string) string {
 	return outboxKey("notify", issueKey, kind, ref)
 }
 
+// attentionKindSet is the closed set of attention kinds a notify key may
+// carry; ordinary start/rework/merged notify keys never decode to an
+// attention identity.
+var attentionKindSet = map[string]bool{
+	kindNeedsInput: true, kindReadyToMerge: true, kindReconcile: true, kindReviewTakeover: true,
+}
+
+// AttentionNoticeIdentity decodes the attention identity a notify outbox
+// key encodes: notify:<issue key>:<kind>:<attention id>. It is the shared
+// read-side of notifyKey: the attention receipt fence resolves a delivered
+// message's receipt key through it, and only keys whose kind is an actual
+// attention kind with a positive id decode successfully. Legacy
+// notifications (start, rework, merged) and any foreign key shape yield
+// ok=false, so they can never fence a reply.
+func AttentionNoticeIdentity(key string) (issueKey, kind string, attentionID int64, ok bool) {
+	parts := strings.Split(key, ":")
+	if len(parts) != 4 || parts[0] != "notify" || !attentionKindSet[parts[2]] {
+		return "", "", 0, false
+	}
+	issueKey, kind = parts[1], parts[2]
+	id, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || id <= 0 {
+		return "", "", 0, false
+	}
+	return issueKey, kind, id, true
+}
+
+// TaskMatchesBinding and RequiresAttention expose the shared
+// binding/state validation to the app-level delivery workers: the notice
+// freshness gate re-verifies a never-dispatched notice against the live
+// task with exactly the fences the SSE notification path used when it
+// composed the row (issue #440). ValidStateAttention stays internal: the
+// gate must never cancel on a state/attention-kind pairing alone, because
+// the daemon keeps the exact attention projected across transient
+// queued/running windows — a non-waiting state only ever defers there.
+func TaskMatchesBinding(task *daemonclient.Task, binding *store.Binding, route config.Route, node string) bool {
+	return taskMatchesBinding(task, binding, route, node)
+}
+
+// RequiresAttention reports whether a task state must be paired with an
+// open attention before notifying.
+func RequiresAttention(state string) bool { return requiresAttention(state) }
+
+// TaskStateTerminal reports whether a task state is a terminal lifecycle
+// state: terminal tasks accept no further in-thread replies, so a projected
+// attention can no longer make a notice actionable there.
+func TaskStateTerminal(state string) bool { return state == stateMerged || state == stateCancelled }
+
+// ValidStateAttention accepts the open attention kinds supported by a task
+// state.
+func ValidStateAttention(a *daemonclient.Attention, taskID, state string) bool {
+	return validStateAttention(a, taskID, state)
+}
+
 // issueURL renders the GitHub issue link that must survive truncation.
 func issueURL(task daemonclient.Task) string {
 	return "https://github.com/" + task.Repo + "/issues/" + strconv.Itoa(task.IssueNumber)
@@ -377,6 +431,17 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	}
 	payload := composeOutbound(body, link, mentions)
+	// Issue #440: new human-attention notifications deliver as one
+	// actionable text message in the original topic — the intro, the
+	// concrete reason, the phase-valid instructions, the authorized native
+	// mentions and the PR/Issue link footer already live in the composed
+	// body. The card snapshot stays in the payload as the durable journal
+	// anchor the attention delivery checkpoint and the restart parking
+	// guard both require, but fresh rows start at AttentionTextPending, so
+	// deliverAttention posts the text directly and never attempts the card
+	// first. Legacy rows already persisted at AttentionCardPending keep
+	// their exact card-first behavior, fallback text and reconciliation.
+	payload.AttentionDelivery = store.AttentionTextPending
 	payload.AttentionCard = &store.AttentionCard{
 		Phase: cardPhase, Core: cardCore, Appendix: appendix,
 		Instructions: strings.TrimSpace(instructions), Link: link,

@@ -208,6 +208,14 @@ authorization_turn_id in github_edits on done. Verify the current GitHub text,
 preserve unrelated content and keep private replies out of the write.
 If the user reports an external prerequisite was handled, check the current
 evidence before advancing. A plain answer leaves any existing blocker in place.
+When your reply takes the open question back into your own processing — the
+user delegated it to you, or advancing the work you can do already covers it —
+return
+{"status":"answer","summary":"<what you took over and the work now running>","take_over":true}.
+take_over retires only an ordinary pending needs_input question and records no
+human authorization: a merge approval or an independent review verdict always
+requires the formal human submission and can never be taken over. A running
+Worker alone does not retire a question the user must still answer.
 If verified evidence shows the exact recorded candidate is ready for independent re-review, return
 {"status":"review","summary":"<why the recorded candidate is ready>"}.
 The daemon uses the existing review gate for review. Use done after implementation.

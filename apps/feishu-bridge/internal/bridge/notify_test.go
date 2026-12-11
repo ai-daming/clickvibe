@@ -1258,3 +1258,29 @@ func TestLegacyNotificationFormatStillDelivers(t *testing.T) {
 		t.Fatalf("legacy fallback mentions wrong: %.400q", content)
 	}
 }
+
+// TestAttentionNoticeIdentity pins the read side of the notify key: only
+// actual attention kinds with a positive id decode, so ordinary
+// notifications and foreign key shapes can never fence a reply or anchor a
+// freshness check (issue #440).
+func TestAttentionNoticeIdentity(t *testing.T) {
+	if _, kind, id, ok := AttentionNoticeIdentity("notify:octo/demo#7:needs_input:41"); !ok || kind != kindNeedsInput || id != 41 {
+		t.Fatalf("attention key must decode: ok=%v kind=%q id=%d", ok, kind, id)
+	}
+	for _, key := range []string{
+		"notify:octo/demo#7:start",
+		"notify:octo/demo#7:rework:2",
+		"notify:octo/demo#7:merged",
+		"notify:octo/demo#7:needs_input:0",
+		"notify:octo/demo#7:needs_input:notanumber",
+		"notify:octo/demo#7:needs_input:-3",
+		"hint:octo/demo#7:stale-attention:om_1",
+		"notify:octo/demo#7:review:41",
+		"octo/demo#7",
+		"",
+	} {
+		if _, _, _, ok := AttentionNoticeIdentity(key); ok {
+			t.Fatalf("non-attention key %q must not decode", key)
+		}
+	}
+}

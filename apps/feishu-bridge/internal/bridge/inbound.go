@@ -130,6 +130,11 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 		if detail.State == stateQueued && detail.LeadConversation && detail.PendingEffect == "" &&
 			(validStateAttention(detail.Attention, detail.ID, stateNeedsInput) || validAttention(detail.Attention, detail.ID, kindReadyToMerge)) {
 			if _, _, command := slashAttempt(msg.Text); !command && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
+				if stale, err := s.staleAttentionReply(ctx, binding, msg, &detail); err != nil {
+					return err
+				} else if stale {
+					return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
+				}
 				_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
 					Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
 				}, replyDiscussion, detail.Attention.Kind)
@@ -177,11 +182,11 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 	if !validStateAttention(detail.Attention, detail.ID, detail.State) {
 		s.logger().Info("needs_input answer without matching open attention; consuming with stale prompt",
 			"issue_key", binding.IssueKey)
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
+		return s.enqueueStaleAttentionHint(ctx, binding, route, msg, &detail)
 	}
 	payload := msg.Text
-	if explicit, ok := slashPayload(msg.Text, "/reply"); ok {
-		payload = explicit
+	if p, ok := slashPayload(msg.Text, "/reply"); ok {
+		payload = p
 	} else if cmd, _, attempt := slashAttempt(msg.Text); attempt || strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
 		if cmd == "/cancel" {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
@@ -189,7 +194,19 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
+	// A quoted stale notice never answers the newer attention — ordinary
+	// answers and explicit /reply alike; an unquoted reply must additionally
+	// be provably fresh to act on the current attention (issue #440). The
+	// Daemon-side attention CAS stays the binding authority for what passes
+	// this fence.
+	stale, err := s.staleAttentionReply(ctx, binding, msg, &detail)
+	if err != nil {
+		return err
+	}
+	if stale {
+		return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
+	}
+	_, err = s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
 	return err
 }
 
@@ -210,7 +227,12 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 		if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
 			s.logger().Info("ready_to_merge rework command without matching open attention; consuming with stale prompt",
 				"issue_key", binding.IssueKey)
-			return s.enqueueStaleAttentionHint(ctx, binding, msg)
+			return s.enqueueStaleAttentionHint(ctx, binding, route, msg, &detail)
+		}
+		if stale, err := s.staleAttentionReply(ctx, binding, msg, &detail); err != nil {
+			return err
+		} else if stale {
+			return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
 		}
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
 		return err
@@ -223,7 +245,12 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 	if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
 		s.logger().Info("ready_to_merge feedback without matching open attention; consuming with stale prompt",
 			"issue_key", binding.IssueKey)
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
+		return s.enqueueStaleAttentionHint(ctx, binding, route, msg, &detail)
+	}
+	if stale, err := s.staleAttentionReply(ctx, binding, msg, &detail); err != nil {
+		return err
+	} else if stale {
+		return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
 	}
 	_, err := s.dispatchAction(ctx, binding, msg, client, actReply, daemonclient.Command{
 		Text: msg.Text, AttentionID: detail.Attention.ID, Revision: detail.Attention.Revision,
@@ -245,7 +272,16 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 	if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
 		s.logger().Info("approval word without matching open attention; consuming with stale prompt",
 			"issue_key", binding.IssueKey)
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
+		return s.enqueueStaleAttentionHint(ctx, binding, route, msg, &detail)
+	}
+	// A quoted approval names an older approval request: even a fresh
+	// timestamp never lets it authorize the current one (issue #440). The
+	// timestamp freshness gate below keeps its own notice for unquoted
+	// approvals, so both authorization gates stay distinguishable.
+	if quoted, err := s.quotedSupersededNotice(ctx, binding, msg, &detail); err != nil {
+		return err
+	} else if quoted {
+		return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
 	}
 	if approvalStale(msg, detail.Attention) {
 		s.logger().Info("approval word with stale or missing timestamp; prompting instead of approving",
@@ -285,7 +321,16 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 				"核对操作仅限项目管理员。", "not-approver")
 		}
 		if !validAttention(detail.Attention, detail.ID, kindReconcile) {
-			return s.enqueueStaleAttentionHint(ctx, binding, msg)
+			return s.enqueueStaleAttentionHint(ctx, binding, route, msg, &detail)
+		}
+		// A recovery command quoted to a superseded reconcile notice never
+		// authorizes the current journal: the attention CAS would otherwise
+		// bind an authorization to an attention its sender never saw
+		// (issue #440). Unquoted commands keep the existing freshness gate.
+		if quoted, err := s.quotedSupersededNotice(ctx, binding, msg, &detail); err != nil {
+			return err
+		} else if quoted {
+			return s.fenceStaleAttentionReply(ctx, binding, route, msg, &detail)
 		}
 		// Bind explicit recovery — and plain /resume on the journaled delivery
 		// writes (push / create_pr / update_pr_body) — to the attention that
@@ -340,6 +385,84 @@ func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding,
 // approve.
 func approvalStale(msg Message, attention *daemonclient.Attention) bool {
 	return msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt)
+}
+
+// quotedSupersededNotice reports whether msg physically quotes (Feishu
+// parent_id) a previously delivered attention notice whose attention is no
+// longer the task's current open one (issue #440). The identity comes from
+// the durable outbox receipt the Bridge itself completed — never from a
+// second registry — so legacy attention cards, text notices and root
+// notices are all covered identically, and a crash between dispatch and
+// receipt leaves no gap because the receipt write IS the completion.
+// Receipts are scoped to the effective bot and chat, and their issue key
+// must still match the binding. Quoting the CURRENT notice stays a valid
+// in-flight answer; an unknown parent (progress cards, messages the Bridge
+// never delivered) keeps the existing behavior. A transient lookup failure
+// propagates so the inbox redelivers instead of guessing.
+//
+// Quote ambiguity limit (disclosed): in a threaded topic, ordinary replies
+// to the topic itself quote the ROOT message, and for a topic whose root is
+// itself a delivered attention notice that wire fact is indistinguishable
+// from deliberately quoting that old notice. ParentID == RootID is
+// therefore treated as ordinary topic dialogue (the time fence and the
+// Daemon's attention CAS carry it), so a legacy attention-root topic stays
+// usable for its newer waits; only quotes of NON-root notice messages
+// fence. No live Feishu verification was performed (offline worker); this
+// root semantics is pinned by tests and this comment.
+func (s *Service) quotedSupersededNotice(ctx context.Context, binding *store.Binding,
+	msg Message, detail *daemonclient.TaskDetail) (bool, error) {
+	if msg.ParentID == "" || msg.ParentID == msg.MessageID || msg.ParentID == msg.RootID {
+		return false, nil
+	}
+	receipt, err := s.Store.AttentionNoticeReceiptByMessage(ctx, binding.Bot, binding.ChatID, msg.ParentID)
+	if isNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	issueKey, kind, id, ok := AttentionNoticeIdentity(receipt.Key)
+	if !ok || !sameIssueKey(issueKey, binding.IssueKey) {
+		return false, nil // an attention of another topic never fences this thread
+	}
+	current := detail.Attention
+	if current == nil {
+		return true, nil
+	}
+	return current.ID != id || current.Kind != kind, nil
+}
+
+// staleAttentionReply extends quotedSupersededNotice with the time fence
+// for answer and discussion replies: an unquoted reply — or one quoting a
+// message that is not an attention notice — provably predating the current
+// attention cannot be an answer to it (issue #440, the #430 sequence where
+// the Lead already took over while an old prompt was still circulating).
+// Only a nonzero message and attention timestamp can prove staleness, so
+// zero timestamps keep legacy in-flight dialogue compatible; explicit
+// authorization paths (approvals, reconcile commands) keep their own
+// existing freshness gates and are never routed through this helper.
+func (s *Service) staleAttentionReply(ctx context.Context, binding *store.Binding,
+	msg Message, detail *daemonclient.TaskDetail) (bool, error) {
+	stale, err := s.quotedSupersededNotice(ctx, binding, msg, detail)
+	if stale || err != nil {
+		return stale, err
+	}
+	current := detail.Attention
+	return current != nil && !msg.CreatedAt.IsZero() && !current.CreatedAt.IsZero() &&
+		msg.CreatedAt.Before(current.CreatedAt), nil
+}
+
+// fenceStaleAttentionReply consumes a reply that would otherwise act on a
+// different current attention than the one its sender actually answered:
+// nothing is forwarded to the Daemon and the bounded, phase-true notice
+// names the reply as stale plus the actions that are valid right now. When
+// the current attention no longer validates, recovery guidance is empty by
+// construction, so the historical wording stays command-free.
+func (s *Service) fenceStaleAttentionReply(ctx context.Context, binding *store.Binding,
+	route config.Route, msg Message, detail *daemonclient.TaskDetail) error {
+	s.logger().Info("reply answered a superseded attention notice; consuming with stale prompt",
+		"issue_key", binding.IssueKey, "parent", msg.ParentID != "")
+	return s.enqueueStaleAttentionHint(ctx, binding, route, msg, detail)
 }
 
 const staleRecoveryNotice = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行。"
@@ -713,10 +836,14 @@ func uncertainActionHint(kind, cause string) string {
 
 // enqueueStaleAttentionHint tells the group that the prompt they answered has
 // already been resolved or superseded; the message is consumed and nothing
-// is forwarded to the Daemon.
-func (s *Service) enqueueStaleAttentionHint(ctx context.Context, binding *store.Binding, msg Message) error {
-	return s.enqueueHint(ctx, binding, msg,
-		"这个提问已被其他人处理或已过期，请查看最新进展后再回复。", "stale-attention")
+// is forwarded to the Daemon. When the task still carries a valid current
+// attention, the phase-valid recovery actions of that attention follow the
+// notice so the sender knows what is actionable right now (issue #440);
+// without one, recovery guidance is empty and the wording stays unchanged.
+func (s *Service) enqueueStaleAttentionHint(ctx context.Context, binding *store.Binding,
+	route config.Route, msg Message, detail *daemonclient.TaskDetail) error {
+	text := recoveryNotice("这个提问已被其他人处理或已过期，请查看最新进展后再回复。", route, binding, detail, &msg)
+	return s.enqueueHint(ctx, binding, msg, text, "stale-attention")
 }
 
 // enqueueHint queues a plain thread reply in the outbox.
