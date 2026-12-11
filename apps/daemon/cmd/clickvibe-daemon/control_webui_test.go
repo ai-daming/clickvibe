@@ -11,7 +11,7 @@ import (
 )
 
 func TestControlServerWebUI(t *testing.T) {
-	handler := newControlHandler(config.Config{ControlToken: "fixture-token"}, service.Repos{}, &service.Runtime{}, nil, func() {})
+	handler := newControlHandler(config.Config{ControlToken: "fixture-token"}, service.Repos{}, &service.Runtime{}, nil, nil, func() {})
 	const consoleTitle = "<title>ClickVibe Web Console</title>"
 	for _, test := range []struct {
 		target string

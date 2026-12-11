@@ -61,6 +61,12 @@ The daemon owns all remote writes, including pushes, PR changes, and workflow re
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
 
+const leadReplyContinuation = `If you take responsibility for a prior development question and no longer need a person
+to answer it, end the turn with {"status":"answer","summary":"<how work will proceed>","continue_work":true}
+while the work is in progress. This includes dispatching Workers and waiting for their results.
+Use a plain answer for a progress question that leaves the blocker in place, and needs_input
+for any new decision a person still has to make. Review and merge gates keep their own rules.`
+
 func leadReplyRecapPrompt(turnID int64, prompt string) string {
 	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终仍只返回规定的 JSON。\n\n%s", leadReplyRecap, turnID, prompt)
 }
@@ -201,17 +207,16 @@ the confirmed fields, then cite the recorded
 authorization_turn_id in github_edits on done. Verify the current GitHub text,
 preserve unrelated content and keep private replies out of the write.
 If the user reports an external prerequisite was handled, check the current
-evidence before advancing. Use answer for dialogue that leaves the existing
-decision, candidate and acceptance rules intact; plain answer keeps the pending
-question open for the user. When your reply takes the open question back into
-your own processing — the user delegated it to you, or advancing the work you
-can do already covers it — return
+evidence before advancing. A plain answer leaves any existing blocker in place.
+When your reply takes the open question back into your own processing — the
+user delegated it to you, or advancing the work you can do already covers it —
+return
 {"status":"answer","summary":"<what you took over and the work now running>","take_over":true}.
 take_over retires only an ordinary pending needs_input question and records no
 human authorization: a merge approval or an independent review verdict always
 requires the formal human submission and can never be taken over. A running
-Worker alone does not retire a question the user must still answer. If the exact recorded candidate is ready for
-independent re-review based on verified evidence, return
+Worker alone does not retire a question the user must still answer.
+If verified evidence shows the exact recorded candidate is ready for independent re-review, return
 {"status":"review","summary":"<why the recorded candidate is ready>"}.
 The daemon uses the existing review gate for review. Use done after implementation.
 Return

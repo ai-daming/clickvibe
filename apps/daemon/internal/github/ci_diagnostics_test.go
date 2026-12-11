@@ -1,12 +1,14 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +201,159 @@ exit 7
 			}
 			if len([]rune(summary)) > stderrSummaryLimit+len("...") {
 				t.Fatalf("stderr summary exceeds limit: %q", summary)
+			}
+		})
+	}
+}
+
+// TestCIEvidenceCancelledEarly exercises the private read helpers with an
+// already-cancelled context: a bare cancellation error keeps its context
+// identity, and the retry loop stops before any invocation.
+func TestCIEvidenceCancelledEarly(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := readCIEvidence(ctx, os.Environ(), maxCILog, "pr", "view"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read helper error = %v, want context.Canceled", err)
+	}
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	if _, _, err := c.readCIEvidenceRetried(ctx, os.Environ(), maxCILog, "pr", "view"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("retry error = %v, want context.Canceled", err)
+	}
+}
+
+// TestCIEvidenceOpenPipeStopsRetry shows that a nonzero exit whose inherited
+// pipe stays open (WaitDelay force-close leaves the stream undrained) is
+// never treated as retryable, while the safe redacted cause still surfaces.
+func TestCIEvidenceOpenPipeStopsRetry(t *testing.T) {
+	dir := t.TempDir()
+	trace := filepath.Join(dir, "trace")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CI_TRACE", trace)
+	script := `#!/bin/sh
+case "$1 $2" in
+  "pr view") printf '%s\n' "$1 $2" >> "$CI_TRACE" ;;
+esac
+printf 'gh: server unavailable (HTTP 503)\n' >&2
+(sleep 1) &
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := New(func(context.Context, string) (config.Repo, error) {
+		return config.Repo{Repo: "org/repo", BaseBranch: "main"}, nil
+	})
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.CIDiagnostics(t.Context(), "org/repo", 17, "task-1", strings.Repeat("a", 40))
+	var read *ciReadError
+	if !errors.As(err, &read) || read.retryable || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("error = %v, want a non-retryable bounded cause retaining HTTP 503", err)
+	}
+	calls, readErr := os.ReadFile(trace)
+	if readErr != nil {
+		t.Fatalf("trace: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(calls)); got != "pr view" {
+		t.Fatalf("commands = %q, want exactly one invocation", got)
+	}
+}
+
+// TestCIDiagnosticsReadRetry exercises the read retry that wraps only the
+// fixed production CI evidence reads: a transient CLI failure recovers in a
+// bounded number of attempts, permanent statuses and exhausted caps stay
+// one-shot-per-attempt with no further replays, and cancellation or a
+// deadline stops the loop immediately.
+func TestCIDiagnosticsReadRetry(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	goodPR := fmt.Sprintf(`{"number":17,"url":"https://github.com/org/repo/pull/17","state":"OPEN","headRefName":"task-1","headRefOid":%q,"baseRefName":"main","isCrossRepository":false,"statusCheckRollup":[]}`, head)
+	goodRuns := fmt.Sprintf(`[{"databaseId":41,"headSha":%q,"headBranch":"task-1","conclusion":"failure","workflowName":"checks"}]`, head)
+	const transientStderr = "gh: server unavailable (HTTP 503)"
+	for _, tc := range []struct {
+		name      string
+		fails     int // transient failures before each command succeeds; -1 = always
+		stderr    string
+		delays    [2]time.Duration
+		deadline  time.Duration
+		wantErr   string
+		wantErrIs error
+		wantTrace string // expected "$1 $2" trace lines joined by commas
+	}{
+		{name: "transient recovers", fails: 1, delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantTrace: "pr view,pr view,pr view,run list,run view"},
+		{name: "cap bounds attempts", fails: -1, stderr: transientStderr, delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "HTTP 503", wantTrace: "pr view,pr view,pr view"},
+		{name: "permanent stays one shot per attempt", fails: -1, stderr: "gh: Not Found (HTTP 404)", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "HTTP 404", wantTrace: "pr view"},
+		{name: "deadline stops retry", fails: -1, stderr: transientStderr, delays: [2]time.Duration{time.Hour, time.Hour}, deadline: time.Second,
+			wantErr: "HTTP 503", wantErrIs: context.DeadlineExceeded, wantTrace: "pr view"},
+		{name: "HTTP 429 then EOF vetoes retry", fails: -1, stderr: "gh: HTTP 429 Too Many Requests, then EOF", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "HTTP 429", wantTrace: "pr view"},
+		{name: "overflowing transient stderr stays one shot", fails: -1, stderr: transientStderr + strings.Repeat(" pad", 2400), delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "HTTP 503", wantTrace: "pr view"},
+		{name: "hidden 403 behind transient keyword never replays", fails: -1,
+			stderr: "gh: temporary failure, retrying " + strings.Repeat("x", 260) + " HTTP 403", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "temporary failure", wantTrace: "pr view"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			trace := filepath.Join(dir, "trace")
+			failFile := filepath.Join(dir, "fails")
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CI_TRACE", trace)
+			t.Setenv("CI_FAIL_FILE", failFile)
+			t.Setenv("CI_FAIL_STDERR", cmp.Or(tc.stderr, transientStderr))
+			t.Setenv("CI_PR", goodPR)
+			t.Setenv("CI_RUNS", goodRuns)
+			if err := os.WriteFile(failFile, []byte(strconv.Itoa(tc.fails)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/bin/sh
+case "$1 $2" in
+  "pr view"|"run list"|"run view") printf '%s\n' "$1 $2" >> "$CI_TRACE" ;;
+esac
+n=$(cat "$CI_FAIL_FILE")
+if [ "$n" != "0" ]; then
+  printf '%s\n' "$CI_FAIL_STDERR" >&2
+  if [ "$n" != "-1" ]; then printf '%s' $((n-1)) > "$CI_FAIL_FILE"; fi
+  exit 1
+fi
+case "$1 $2 $3 $4 $5" in
+  "pr view 17 --repo github.com/org/repo") printf '%s' "$CI_PR" ;;
+  "run list --repo github.com/org/repo --commit") printf '%s' "$CI_RUNS" ;;
+  "run view 41 --repo github.com/org/repo") [ "$6" = "--log-failed" ] && printf 'compile error\n' || exit 2 ;;
+  *) exit 2 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			c := New(func(context.Context, string) (config.Repo, error) {
+				return config.Repo{Repo: "org/repo", BaseBranch: "main"}, nil
+			})
+			c.retryDelays = &tc.delays
+			ctx := t.Context()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			_, err := c.CIDiagnostics(ctx, "org/repo", 17, "task-1", head)
+			if (err != nil) != (tc.wantErr != "" || tc.wantErrIs != nil) {
+				t.Fatalf("error = %v, wantErr %q", err, tc.wantErr)
+			}
+			if tc.wantErr != "" && tc.wantErrIs == nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %v lost the cause %q", err, tc.wantErr)
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("error %v does not wrap %v", err, tc.wantErrIs)
+			}
+			calls, readErr := os.ReadFile(trace)
+			if readErr != nil {
+				t.Fatalf("trace: %v", readErr)
+			}
+			if got := strings.ReplaceAll(strings.TrimSpace(string(calls)), "\n", ","); got != tc.wantTrace {
+				t.Fatalf("commands = %q, want %q", got, tc.wantTrace)
 			}
 		})
 	}

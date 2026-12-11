@@ -451,6 +451,9 @@ n=$(cat "$STATE/count-$sub" 2>/dev/null)
 n=$((n + 1))
 echo "$n" > "$STATE/count-$sub"
 if [ "$sub" = "fetch" ]; then
+	if [ "$n" = 1 ] && [ "$CV_SHIM_HANG_FIRST_FETCH" = 1 ]; then
+		exec sleep 60
+	fi
 	fails="$CV_SHIM_FETCH_FAILS"
 else
 	fails="$CV_SHIM_PUSH_FAILS"
@@ -537,6 +540,7 @@ func TestFetchBaseRetriesTransientFailuresAndRecovers(t *testing.T) {
 		{"connection reset", "fatal: unable to access 'https://github.com/octo/demo.git/': Connection was reset"},
 		{"connect timeout", "fatal: unable to access 'https://github.com/octo/demo.git/': Failed to connect to github.com port 443 after 30010 ms: Timed out\nerror: RPC failed; curl 28 Operation timed out after 30000 milliseconds with 0 bytes received"},
 		{"early eof", "fatal: early EOF"},
+		{"tls truncation", "error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding the received TLS packet.\nerror: 29801 bytes of body are still expected\nfetch-pack: unexpected disconnect while reading sideband packet\nfatal: early EOF"},
 		{"early eof with permanent marker in URL", "fatal: unable to access 'https://github.com/octo/repository not found.git/': early EOF"},
 		{"http 502", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 502"},
 		{"http 503", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 503"},

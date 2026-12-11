@@ -3,6 +3,7 @@
   "state_dir": "/var/lib/clickvibe",
   "skills_dir": "",
   "listen": "127.0.0.1:7857",
+  "board_enabled": false,
   "max_concurrent_tasks": 3,
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",

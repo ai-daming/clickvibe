@@ -16,14 +16,14 @@ import (
 // by its human submission, never by a Lead verdict.
 var errLeadTakeOverGate = errors.New("runner: take_over cannot clear a formal human gate")
 
-// routeLeadAnswer returns the task to the blocker it temporarily left for
-// dialogue. The original Attention, approval, and resume phase remain valid.
-// A take_over conclusion is the third distinct fact: the Lead explicitly
-// takes the pending ordinary question back into its own processing, so the
-// ask is retired (no human authorization recorded) and the task keeps
-// running. Dispatch evidence such as a running Worker never consumes an ask
-// on its own, and a merge approval or review takeover ask cannot be taken
-// over at all.
+// routeLeadAnswer settles the blocker the task temporarily left for dialogue;
+// a plain answer returns the task to that blocker with the original Attention,
+// approval, and resume phase intact. A take_over or continue_work conclusion
+// is the third distinct fact: the Lead explicitly takes the pending ordinary
+// question back into its own processing, so the ask is settled once (no human
+// authorization recorded) and the task keeps running. Dispatch evidence such
+// as a running Worker never consumes an ask on its own, and a merge approval
+// or review takeover ask cannot be taken over at all.
 func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
@@ -74,6 +74,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
 			return tx.RetireLeadBlocker(task.ID)
+		}
+		if verdict.ContinueWork && attention.Status == "open" && attention.Kind == store.NeedsInput &&
+			(reply.ResumePhase == store.Running || reply.ResumePhase == "") && task.ResumeState == "" &&
+			!attention.HasReviewerCIHandoff() {
+			// The human reply already resumed running. Retire only its own
+			// question, without treating the dialogue as human approval.
+			return tx.ResolveAttention(attention, "", "")
 		}
 		if attention.Status != "open" {
 			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {

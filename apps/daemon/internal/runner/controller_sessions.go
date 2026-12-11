@@ -97,6 +97,7 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
 		cfg.Env = c.workerEnv(rt.actor)
 	}
+	cfg.BoardIdentity = BoardIdentity{TaskID: c.task.ID, Role: rt.actor.Role, ActorID: rt.actor.ID}
 	return cfg
 }
 
@@ -346,6 +347,9 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	if rt.actor.ID == c.leadID && hasHumanReply(messages) {
+		prompt += "\n\n" + leadReplyContinuation
+	}
 	var worker *workerTurnDispatch
 	if rt.actor.Role == "worker" {
 		worker = &workerTurnDispatch{

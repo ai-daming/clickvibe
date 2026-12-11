@@ -165,8 +165,10 @@ func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 		t.Fatalf("legacy body = %q, want %q", body, want)
 	}
 	logs := warnings.String()
-	if strings.Contains(logs, publisherReply) || !strings.Contains(logs, "exit=1") ||
-		!strings.Contains(logs, reasonPrivate) || !strings.Contains(logs, "post comment") {
+	// Issue #406: the quoted stderr prose renders with the typed metadata
+	// instead of a wholesale withhold; the phase and safe status stay.
+	if !strings.Contains(logs, "exit=1") || !strings.Contains(logs, "post comment") ||
+		!strings.Contains(logs, publisherReply) {
 		t.Fatalf("unsafe or incomplete shutdown diagnostic: %q", logs)
 	}
 
@@ -265,7 +267,7 @@ func TestPublisherFoldsOnlySanitizedReviewEvidence(t *testing.T) {
 	if !p.dispatchNext(ctx) {
 		t.Fatal("expected one review attempt")
 	}
-	if request.Event != "COMMENT" || !strings.Contains(request.Body, verdict.DecisionBrief) || !strings.Contains(request.Body, labelPrivate) {
+	if request.Event != "COMMENT" || !strings.Contains(request.Body, verdict.DecisionBrief) {
 		t.Fatalf("unexpected WAIT body: %+v", request)
 	}
 	if len(request.Findings) != 2 {
@@ -277,12 +279,17 @@ func TestPublisherFoldsOnlySanitizedReviewEvidence(t *testing.T) {
 			t.Errorf("review missing %q: %q", want, prose)
 		}
 	}
+	// Issue #406: the resolved historical reply the summary quotes renders
+	// like any other prose instead of a wholesale withhold.
+	if !strings.Contains(prose, historical) {
+		t.Errorf("review lost the quoted historical reply: %q", prose)
+	}
 	marker := "<!-- clickvibe:audit task=task-1 kind=review key=review/run=17 -->"
 	if strings.Contains(prose, MarkerPrefix) || request.Marker != marker ||
 		!strings.Contains(issue, "#pullrequestreview-25") || strings.Contains(issue, verdict.DecisionBrief) {
 		t.Fatalf("unexpected Review marker or Issue status: %+v / %q", request, issue)
 	}
-	for _, forbidden := range []string{credential, historical, "hidden baseline fixture", "hidden breaker fixture", "hidden scope fixture", "hidden severity fixture"} {
+	for _, forbidden := range []string{credential, "hidden baseline fixture", "hidden breaker fixture", "hidden scope fixture", "hidden severity fixture"} {
 		if strings.Contains(stored, forbidden) || strings.Contains(prose, forbidden) || strings.Contains(issue, forbidden) {
 			t.Errorf("SQLite or posted content contains %q", forbidden)
 		}
@@ -345,7 +352,7 @@ func TestPublisherReviewRedactionAndNonblockingEnqueue(t *testing.T) {
 	pending, err := db.AuditEvents(ctx, 10)
 	requirePublisherOK(t, err)
 	if len(pending) != 1 || pending[0].Version != store.AuditEventVersion ||
-		pending[0].Round != 42 || strings.Contains(pending[0].Evidence, publisherReply) ||
+		pending[0].Round != 42 || !strings.Contains(pending[0].Evidence, publisherReply) ||
 		strings.Contains(pending[0].Evidence, "ghp_FixturePassword") {
 		t.Fatalf("expected one sanitized v1 review event: %+v", pending)
 	}
@@ -363,13 +370,13 @@ func TestPublisherReviewRedactionAndNonblockingEnqueue(t *testing.T) {
 		"REQUEST_CHANGES (round 2)",
 		"Reviewed HEAD: " + publisherHead, "Reviewer run: 42",
 		"token [REDACTED]", "&lt;tag&gt;", "&#64;maintainer",
-		labelPrivate, "Fix docs/issue-contract.md", "key=review/run=42 -->",
+		"source repeated " + publisherReply, "Fix docs/issue-contract.md", "key=review/run=42 -->",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q: %s", want, body)
 		}
 	}
-	for _, secret := range []string{publisherReply, "ghp_FixturePassword", "@maintainer", "unrelated"} {
+	for _, secret := range []string{"ghp_FixturePassword", "@maintainer", "unrelated"} {
 		if strings.Contains(body, secret) {
 			t.Errorf("outbound body leaked %q", secret)
 		}
@@ -457,7 +464,7 @@ func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *tes
 		// The fresh pause producer binds the sanitized cause to the reserved
 		// versioned ref inside the same transaction; the stored prompt is
 		// legacy prose that must never render.
-		refs := map[string]string{store.AttentionCauseRef: BindPauseCause(ctx, tx, task,
+		refs := map[string]string{store.AttentionCauseRef: BindPauseCause(task,
 			errors.New("HTTP 503 "+publisherReply))}
 		return tx.NewReconcileAttention(task, "legacy private pause prose", refs)
 	}); err != nil {
@@ -655,7 +662,11 @@ func TestPublisherSkipsRemovedRepositoryAndDrainsNext(t *testing.T) {
 	}
 }
 
-func TestPublisherKeepsEventQueuedWhenHistoryReadFails(t *testing.T) {
+// TestPublisherKeepsEventQueuedWhenTaskReadFails pins the failure path of
+// preparation: a failed local task read (not a missing task) keeps the event
+// queued with one bounded single-line warning, and the same event delivers
+// once the local read recovers.
+func TestPublisherKeepsEventQueuedWhenTaskReadFails(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	task := seedPublisherTask(t, db)
 	ctx := t.Context()
@@ -667,18 +678,18 @@ func TestPublisherKeepsEventQueuedWhenHistoryReadFails(t *testing.T) {
 	}), nil, slog.New(slog.NewTextHandler(&warnings, nil)))
 	requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
-		_, err := tx.Exec(`ALTER TABLE attentions RENAME TO unavailable_attentions`)
+		_, err := tx.Exec(`ALTER TABLE tasks RENAME TO unavailable_tasks`)
 		return err
 	}))
-	if p.dispatchNext(ctx) || posts != 0 || !strings.Contains(warnings.String(), "read reply history") {
-		t.Fatalf("expected failed local history read and zero POSTs, got %d POSTs and %q", posts, warnings.String())
+	if p.dispatchNext(ctx) || posts != 0 || !strings.Contains(warnings.String(), "read task") {
+		t.Fatalf("expected failed local task read and zero POSTs, got %d POSTs and %q", posts, warnings.String())
 	}
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
-		_, err := tx.Exec(`ALTER TABLE unavailable_attentions RENAME TO attentions`)
+		_, err := tx.Exec(`ALTER TABLE unavailable_tasks RENAME TO tasks`)
 		return err
 	}))
 	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) || posts != 1 {
-		t.Fatalf("expected one POST after the local history read recovered, got %d", posts)
+		t.Fatalf("expected one POST after the local task read recovered, got %d", posts)
 	}
 }
 
@@ -707,7 +718,7 @@ func TestPublisherUntrustedEvidenceFallsBackToMetadata(t *testing.T) {
 		event.TaskID, event.Kind, event.Key, event.Round = task.ID, store.AuditReview, "review/run=9", 9
 		event.Decision = store.AuditApprove
 		body = ""
-		p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8, &Privacy{})()
+		p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8)()
 		if !strings.Contains(body, "Reviewer run: 9") || strings.Contains(body, "old body") || strings.Contains(body, "/pull/") {
 			t.Errorf("version %d rendered non-static body: %q", event.Version, body)
 		}
@@ -734,15 +745,17 @@ func TestPauseEvidenceRoundTripsBoundedCause(t *testing.T) {
 
 // TestBindPauseCauseJudgesFreshStartupFacts pins the fresh-provenance verb
 // used by the startup recovery producer: a FreshCause is judged through the
-// same outbound envelope as any free-form field — a quoted transcript
-// withholds wholesale, credential and path shapes redact in one sweep — and
-// the folded, bounded fact stays renderable in the versioned payload. A
-// nil cause renders an empty (phase-only) payload.
+// same stateless outbound policy as any free-form field — credential and
+// path shapes redact in one sweep — and the folded, bounded fact stays
+// renderable in the versioned payload. Quoted human text renders too. A nil
+// cause renders an empty (phase-only) payload.
 func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	ctx := t.Context()
 	task := seedPublisherTask(t, db)
-	const privateReply = "confidential release instructions"
+	const humanReply = "confidential release instructions"
+	// A resolved reply stays durable history; the stateless policy no longer
+	// reads it, so a cause quoting it still renders.
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.NewAttention(task, store.NeedsInput, "fixture question"); err != nil {
 			return err
@@ -751,7 +764,7 @@ func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return tx.ResolveAttention(attention, "control_api", privateReply)
+		return tx.ResolveAttention(attention, "control_api", humanReply)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -768,10 +781,10 @@ func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 			want:   []string{"The daemon stopped during the merge delivery stage.", "Process 4242 from merger is still running."},
 		},
 		{
-			name:     "quoted transcript withholds wholesale",
-			detail:   "Restart note: " + privateReply,
-			want:     []string{"[withheld: quotes a private transcript]"},
-			unwanted: []string{privateReply, "Restart note"},
+			name:     "quoted human text renders",
+			detail:   "Restart note: " + humanReply,
+			want:     []string{"Restart note", humanReply},
+			unwanted: []string{"[withheld:"},
 		},
 		{
 			name:     "paths and credentials redact in one sweep",
@@ -812,7 +825,7 @@ func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 				if err := tx.SaveTask(&current); err != nil {
 					return err
 				}
-				ref = BindPauseCause(ctx, tx, current, FreshCause{Detail: tc.detail})
+				ref = BindPauseCause(current, FreshCause{Detail: tc.detail})
 				return tx.NewReconcileAttention(current, "local prompt stays diagnostic-only",
 					map[string]string{store.AttentionCauseRef: ref})
 			})
@@ -837,7 +850,7 @@ func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 					t.Fatalf("fresh cause lost %q: %q", want, cause.String())
 				}
 			}
-			for _, unwanted := range append(tc.unwanted, privateReply) {
+			for _, unwanted := range tc.unwanted {
 				if strings.Contains(cause.String(), unwanted) {
 					t.Fatalf("fresh cause leaked %q: %q", unwanted, cause.String())
 				}
@@ -1021,7 +1034,7 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return EnqueueReviewTx(ctx, tx, current, 17, 2, 7, publisherHead, verdict)
+		return EnqueueReviewTx(tx, current, 17, 2, 7, publisherHead, verdict)
 	}))
 	pending, err := db.AuditEvents(ctx, 10)
 	requirePublisherOK(t, err)
@@ -1029,18 +1042,15 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 		t.Fatalf("pending rows after the committed review transaction = %+v", pending)
 	}
 	pending[0].ID = 0
-	want, err := func() (store.AuditEvent, error) {
-		// The committed transaction judged the same envelope the replay
-		// entry's latest-row snapshot produces, so the outputs match exactly.
-		privacy, _ := NewPublisher(db, nil, nil, nil).envelopeSnapshot(ctx, task.ID)
-		return buildReviewMilestone(privacy, task, 17, 2, 7, publisherHead, verdict)
-	}()
+	want, err := buildReviewMilestone(task, 17, 2, 7, publisherHead, verdict)
 	requirePublisherOK(t, err)
 	if pending[0] != want {
 		t.Fatalf("durable review milestone = %+v, want the shared builder output %+v", pending[0], want)
 	}
-	if strings.Contains(pending[0].Evidence, publisherReply) || strings.Contains(pending[0].Evidence, "ghp_FixturePassword") {
-		t.Fatalf("durable review evidence leaked private content: %s", pending[0].Evidence)
+	// Issue #406: the quoted human reply renders with the credential
+	// redacted; only the fake token stays withheld.
+	if !strings.Contains(pending[0].Evidence, publisherReply) || strings.Contains(pending[0].Evidence, "ghp_FixturePassword") {
+		t.Fatalf("durable review evidence lost the quoted human context or leaked the token: %s", pending[0].Evidence)
 	}
 	if !strings.Contains(pending[0].Evidence, "Fix docs/issue-contract.md") {
 		t.Fatalf("durable review evidence lost the public finding: %s", pending[0].Evidence)
@@ -1049,25 +1059,25 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 	// A caller rollback discards the milestone together with the rest of the
 	// transaction; metadata validation failures persist nothing.
 	if err := db.Change(ctx, func(tx *store.Tx) error {
-		if err := EnqueueReviewTx(ctx, tx, task, 18, 2, 7, publisherHead, verdict); err != nil {
+		if err := EnqueueReviewTx(tx, task, 18, 2, 7, publisherHead, verdict); err != nil {
 			return err
 		}
-		if err := EnqueueReviewTx(ctx, tx, task, 0, 2, 7, publisherHead, verdict); err == nil {
+		if err := EnqueueReviewTx(tx, task, 0, 2, 7, publisherHead, verdict); err == nil {
 			t.Error("invalid reviewer run metadata was accepted")
 		}
-		if err := EnqueueReviewTx(ctx, tx, task, 19, 0, 7, publisherHead, verdict); err == nil {
+		if err := EnqueueReviewTx(tx, task, 19, 0, 7, publisherHead, verdict); err == nil {
 			t.Error("invalid review round metadata was accepted")
 		}
-		if err := EnqueueReviewTx(ctx, tx, task, 20, 2, 0, publisherHead, verdict); err == nil {
+		if err := EnqueueReviewTx(tx, task, 20, 2, 0, publisherHead, verdict); err == nil {
 			t.Error("invalid review PR metadata was accepted")
 		}
-		if err := EnqueueReviewTx(ctx, tx, task, 21, 2, 7, "short-head", verdict); err == nil {
+		if err := EnqueueReviewTx(tx, task, 21, 2, 7, "short-head", verdict); err == nil {
 			t.Error("invalid review head metadata was accepted")
 		}
-		if err := EnqueueReviewTx(ctx, tx, store.Task{}, 22, 2, 7, publisherHead, verdict); err == nil {
+		if err := EnqueueReviewTx(tx, store.Task{}, 22, 2, 7, publisherHead, verdict); err == nil {
 			t.Error("invalid audit task identity was accepted")
 		}
-		if err := EnqueueReviewTx(ctx, tx, task, 23, 2, 7, publisherHead, review.Verdict{Decision: "UNKNOWN"}); err == nil {
+		if err := EnqueueReviewTx(tx, task, 23, 2, 7, publisherHead, review.Verdict{Decision: "UNKNOWN"}); err == nil {
 			t.Error("unknown decision vocabulary was accepted")
 		}
 		return errors.New("caller rollback")
@@ -1082,7 +1092,7 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 
 	// Re-entering the same committed identity stays idempotent while queued.
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
-		return EnqueueReviewTx(ctx, tx, task, 17, 2, 7, publisherHead, verdict)
+		return EnqueueReviewTx(tx, task, 17, 2, 7, publisherHead, verdict)
 	}))
 	pending, err = db.AuditEvents(ctx, 10)
 	requirePublisherOK(t, err)
@@ -1098,10 +1108,167 @@ func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
 		t.Fatalf("claim = %+v ok=%v, want %s", claimed, ok, want.Key)
 	}
 	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
-		return EnqueueReviewTx(ctx, tx, task, 17, 2, 7, publisherHead, verdict)
+		return EnqueueReviewTx(tx, task, 17, 2, 7, publisherHead, verdict)
 	}))
 	if pending, err = db.AuditEvents(ctx, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("attempted review identity was re-queued: %+v, %v", pending, err)
+	}
+}
+
+// TestOutboundMilestonesKeepQuotedHumanContext is the issue #406 regression
+// through the existing publication entry points: a review milestone whose
+// verdict quotes human text — the current reply, a steering entry, a
+// resolved historical reply, and a short acknowledgement embedded in
+// surrounding prose — must no longer be withheld wholesale, and a fresh HITL
+// pause cause quoting human text must render it too. The shared sweep still
+// surgically redacts fake credentials and private paths, escapes hostile
+// Markdown, and keeps the bounded single-line shape.
+func TestOutboundMilestonesKeepQuotedHumanContext(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	ctx := t.Context()
+	task := seedPublisherTask(t, db)
+	const (
+		current    = "ship it after the fixtures pass"
+		steering   = "hold the rollout until the checkpoint passes"
+		historical = "prior round asked to widen the regression net"
+		shortAck   = "好的"
+		secret     = "ghp_RegressionContextToken123"
+		privateDir = "/home/regression-operator/plan-notes"
+		blockPw    = "SYNTH_MILESTONE_BLOCK_PW"
+	)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(row *store.Task) error {
+		row.ReplyText = current
+		row.Steering = []string{steering}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, store.NeedsInput, "fixture question"); err != nil {
+			return err
+		}
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control_api", historical)
+	}))
+	// The short acknowledgement is actually stored as its own resolved
+	// historical reply — separate from the current reply and steering — so
+	// the excerpt quoted below is evidence-backed, not prose-only.
+	const ackReply = shortAck + " acknowledgement inside prose"
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, store.NeedsInput, "fixture acknowledgement"); err != nil {
+			return err
+		}
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control_api", ackReply)
+	}))
+	var storedAck store.Attention
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		attention, err := tx.LatestAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		storedAck = attention
+		return nil
+	}))
+	if storedAck.Status != "resolved" || storedAck.ResolvedByChannel != "control_api" || storedAck.Response != ackReply {
+		t.Errorf("short acknowledgement not stored as a resolved historical reply: %+v", storedAck)
+	}
+	quoted := fmt.Sprintf("Human said %s; steering %s; history %s; a short %s acknowledgement inside prose; token %s; notes in %s; markup <b>plain</b>; config excerpt:\npassword: |\n  %s\nstill readable after the excerpt",
+		current, steering, historical, shortAck, secret, privateDir, blockPw)
+	verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Wait for the checklist.", Summary: quoted}
+	var request github.PRReviewRequest
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+			return github.Comment{}, nil
+		},
+		review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+			request = req
+			return github.PRReviewResult{ID: 1}, nil
+		},
+	}, nil, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 51, 1, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected one review attempt")
+	}
+	body := request.Body
+	for _, finding := range request.Findings {
+		body += "\n" + finding.Body
+	}
+	// The quoted human context renders instead of a wholesale withhold; the
+	// YAML block-scalar credential excerpt loses its whole body while the
+	// surrounding lines survive.
+	for _, want := range []string{current, steering, historical,
+		shortAck + " acknowledgement inside prose", "markup &lt;b&gt;plain&lt;/b&gt;",
+		"config excerpt:", "password: [REDACTED]", "still readable after the excerpt"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("review milestone lost quoted human context %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "[withheld:") {
+		t.Errorf("review milestone still withholds wholesale: %s", body)
+	}
+	// …while fake credentials, private paths and the block-scalar body stay
+	// surgically redacted.
+	for _, leaked := range []string{secret, privateDir, blockPw} {
+		if strings.Contains(body, leaked) {
+			t.Errorf("review milestone leaked %q: %s", leaked, body)
+		}
+	}
+	if !strings.Contains(body, "[REDACTED]") {
+		t.Errorf("review milestone lost the redaction marker: %s", body)
+	}
+
+	// The HITL pause path keeps the same release: a fresh pause cause quoting
+	// human text renders it with the same surgical redaction, bound to the
+	// reserved versioned ref in the pause transaction.
+	var ref string
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if previous, err := tx.OpenAttention(task.ID); err == nil {
+			if err := tx.ResolveAttention(previous, "control_api", ""); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		row, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		row.State, row.ResumeState = store.Reconcile, store.Reviewing
+		if err := tx.SaveTask(&row); err != nil {
+			return err
+		}
+		ref = BindPauseCause(row, FreshCause{Detail: "paused after the operator said " + current + "; token " + secret + "; excerpt\npassword: |\n  " + blockPw + "\nwork resumes"})
+		return tx.NewReconcileAttention(row, "local prompt stays diagnostic-only",
+			map[string]string{store.AttentionCauseRef: ref})
+	}))
+	attention, err := db.OpenAttention(ctx, task.ID)
+	requirePublisherOK(t, err)
+	_, cause, ok := PauseEvidence(attention)
+	if !ok || cause.String() == "" {
+		t.Fatalf("pause evidence missing: ok=%v", ok)
+	}
+	for _, want := range []string{
+		"paused after the operator said " + current,
+		"excerpt password: [REDACTED] work resumes",
+	} {
+		if !strings.Contains(cause.String(), want) {
+			t.Errorf("pause cause lost the quoted human text %q: %q", want, cause.String())
+		}
+	}
+	for _, leaked := range []string{"[withheld: quotes a private transcript]", secret, blockPw} {
+		if strings.Contains(cause.String(), leaked) {
+			t.Errorf("pause cause carried %q: %q", leaked, cause.String())
+		}
+	}
+	if !strings.Contains(cause.String(), "[REDACTED]") || strings.ContainsAny(cause.String(), "\n\r") {
+		t.Errorf("pause cause lost redaction or its single-line shape: %q", cause.String())
 	}
 }
 
@@ -1122,5 +1289,123 @@ func TestExternalMergeMilestoneKeepsMarkerAndIdentifiesSource(t *testing.T) {
 		!strings.Contains(external, "Merged HEAD: "+publisherHead) || !strings.Contains(external, "Merge commit: "+mergeCommit) ||
 		!strings.Contains(legacy, marker) || !strings.Contains(external, marker) {
 		t.Fatalf("legacy milestone=%q\nexternal milestone=%q", legacy, external)
+	}
+}
+
+// TestReview406YAMLSequencePrivacy is the PR #409 round 3 F2 reviewer
+// probe, moved verbatim from the round's standalone fixture into the
+// assigned publisher suite: a quoted human reply carrying a YAML block
+// sequence under a credential key (an indented literal entry and an
+// indentless folded entry) must lose every multiline body before
+// EnqueueReview persists the evidence and the rendered PublishPRReview
+// payload leaves the daemon, while the following mapping key survives.
+func TestReview406YAMLSequencePrivacy(t *testing.T) {
+	for _, tc := range []struct{ name, key, item, body string }{
+		{"indented literal list", "credentials:", "  - |", "    "},
+		{"indentless folded list", "credentials:", "- >-", "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const fixture = "SYNTHETIC_SEQUENCE_BODY"
+			quoted := tc.key + "\n" + tc.item + "\n" + tc.body + fixture + "\nnext: safe"
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+				if err := tx.NewAttention(task, store.NeedsInput, "fixture"); err != nil {
+					return err
+				}
+				attention, err := tx.OpenAttention(task.ID)
+				if err != nil {
+					return err
+				}
+				return tx.ResolveAttention(attention, "control_api", quoted)
+			}))
+			var request github.PRReviewRequest
+			publisher := NewPublisher(db, reviewEndpoint{
+				commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+					return github.Comment{ID: 1}, nil
+				},
+				review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+					request = req
+					return github.PRReviewResult{ID: 1}, nil
+				},
+			}, nil, nil)
+			verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Read the supplied example", Summary: "Operator quoted:\n" + quoted}
+			requirePublisherOK(t, publisher.EnqueueReview(ctx, task, 51, 1, 7, publisherHead, verdict))
+			pending, err := db.AuditEvents(ctx, 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 1 || !publisher.dispatchNext(ctx) || request.Body == "" {
+				t.Fatal("no rendered review evidence")
+			}
+			if strings.Contains(pending[0].Evidence, fixture) {
+				t.Error("synthetic credential retained in SQLite review evidence")
+			}
+			if strings.Contains(request.Body, fixture) {
+				t.Error("synthetic credential retained in outgoing GitHub review payload")
+			}
+		})
+	}
+}
+
+// TestReview406YAMLSequenceMultiEntry is the round 4 F2 follow-up probe:
+// one credential key owning SEVERAL block bodies must redact every entry —
+// the previous scan proved only the first marker per key, so an indentless
+// sibling after a proven body leaked its body, and a first body bounded by
+// the key swallowed closed sibling entries instead of leaving provably
+// safe sibling text intact. Both the indented and indentless forms, and a
+// closed sibling between two entries, stay clean in the persisted evidence
+// and the outgoing payload.
+func TestReview406YAMLSequenceMultiEntry(t *testing.T) {
+	for _, tc := range []struct{ name, quoted, kept string }{
+		{"indented multi-entry", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - |\n    SYNTH_MULTI_TWO\nnext: safe", "next: safe"},
+		{"indentless multi-entry", "credentials:\n- |\n  SYNTH_MULTI_ONE\n- >-\n  SYNTH_MULTI_TWO\nnext: safe", "next: safe"},
+		{"sibling kept between entries", "credentials:\n  - |\n    SYNTH_MULTI_ONE\n  - keep this sibling\n  - |\n    SYNTH_MULTI_TWO\nbenign after", "keep this sibling"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+				if err := tx.NewAttention(task, store.NeedsInput, "fixture"); err != nil {
+					return err
+				}
+				attention, err := tx.OpenAttention(task.ID)
+				if err != nil {
+					return err
+				}
+				return tx.ResolveAttention(attention, "control_api", tc.quoted)
+			}))
+			var request github.PRReviewRequest
+			publisher := NewPublisher(db, reviewEndpoint{
+				commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+					return github.Comment{ID: 1}, nil
+				},
+				review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+					request = req
+					return github.PRReviewResult{ID: 1}, nil
+				},
+			}, nil, nil)
+			verdict := review.Verdict{Decision: review.Wait, DecisionBrief: "Read the supplied example", Summary: "Operator quoted:\n" + tc.quoted}
+			requirePublisherOK(t, publisher.EnqueueReview(ctx, task, 51, 1, 7, publisherHead, verdict))
+			pending, err := db.AuditEvents(ctx, 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 1 || !publisher.dispatchNext(ctx) || request.Body == "" {
+				t.Fatal("no rendered review evidence")
+			}
+			for _, fixture := range []string{"SYNTH_MULTI_ONE", "SYNTH_MULTI_TWO"} {
+				if strings.Contains(pending[0].Evidence, fixture) {
+					t.Errorf("synthetic credential %s retained in SQLite review evidence", fixture)
+				}
+				if strings.Contains(request.Body, fixture) {
+					t.Errorf("synthetic credential %s retained in outgoing GitHub review payload", fixture)
+				}
+			}
+			if !strings.Contains(request.Body, tc.kept) {
+				t.Errorf("safe neighboring text %q lost from outgoing payload: %q", tc.kept, request.Body)
+			}
+			if !strings.Contains(pending[0].Evidence, tc.kept) {
+				t.Errorf("safe neighboring text %q lost from SQLite review evidence", tc.kept)
+			}
+		})
 	}
 }

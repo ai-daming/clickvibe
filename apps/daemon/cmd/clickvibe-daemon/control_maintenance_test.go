@@ -100,7 +100,9 @@ printf '%s\n' '{"number":23,"html_url":"https://github.com/Acme/Project/issues/2
 	}
 	waitForScan() // The normal initial scan.
 
-	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
+	client := github.New(repos.Resolve)
+	client.Proxy = cfg.Proxy
+	handler := newControlHandler(cfg, repos, runtime, nil, client.CreateIssue, func() {})
 	request := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/issues", strings.NewReader(
 			`{"repo":"acme/project","playbook_id":"prune-code","target_scope":"internal/cache"}`))
@@ -174,7 +176,8 @@ esac
 	runtime := service.NewRuntime(repos)
 	runtime.Interval = time.Hour
 	now := floor
-	scanner := discovery.Scanner{Source: github.New(repos.Resolve), Store: db, Now: func() time.Time { return now }}
+	client := github.New(repos.Resolve)
+	scanner := discovery.Scanner{Source: client, Store: db, Now: func() time.Time { return now }}
 	scanned := make(chan error, 1)
 	runtime.Discover = func(ctx context.Context, repo config.Repo) error {
 		err := scanner.Scan(ctx, repo)
@@ -185,7 +188,7 @@ esac
 		}
 		return err
 	}
-	handler := newControlHandler(cfg, repos, runtime, nil, func() {})
+	handler := newControlHandler(cfg, repos, runtime, nil, client.CreateIssue, func() {})
 	request := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer fixture-token")

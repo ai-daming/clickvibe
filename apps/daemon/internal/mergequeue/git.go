@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
+
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -102,6 +104,19 @@ type Git struct {
 	// Root is the daemon-owned directory that hosts every temp repository.
 	Root  string
 	Proxy config.Proxy
+
+	// OpenInspectionCache, when set, resolves the configured repository
+	// identity (for example "ai-daming/clickvibe") plus the exact remote
+	// to a persistent bare inspection cache directory, creating and
+	// validating it (bare, non-shallow, bound to the exact remote) as the
+	// authoritative owner. It is authoritative for Inspect: any resolver
+	// error fails the inspection closed instead of falling back to a
+	// temporary repository. The adapter never mutates or re-initializes
+	// the cache.
+	OpenInspectionCache func(context.Context, string, string) (string, error)
+
+	// refReadAttemptTimeout overrides the per-attempt deadline in tests.
+	refReadAttemptTimeout time.Duration
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -234,17 +249,27 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 	for i, c := range changes {
 		refspecs = append(refspecs, "+"+c.Ref+":"+fmt.Sprintf("%schange%d", slotPrefix, i))
 	}
-	if _, err := g.fetch(ctx, dir, remote, refspecs); err != nil {
+	fetchCtx, stopFetch := context.WithTimeout(ctx, candidateCheckTimeout)
+	_, err = g.fetch(fetchCtx, dir, remote, refspecs)
+	stopFetch()
+	if err != nil {
 		if isMissingRemoteRef(err, qual) {
 			return nil, missingTarget(qual)
 		}
-		// Classify a missing or moved task ref without losing the fetch
-		// diagnostic for any other failure.
-		if verr := g.Verify(ctx, remote, changes); verr != nil {
-			var moved *ChangeMovedError
-			if errors.As(verr, &moved) {
-				return nil, verr
+		// Only when the fetch failure explicitly reports one of the
+		// submitted source refs missing, classify it as moved or deleted
+		// without losing the fetch diagnostic for any other failure.
+		for _, c := range changes {
+			if !isMissingRemoteRef(err, c.Ref) {
+				continue
 			}
+			if verr := g.Verify(ctx, remote, changes); verr != nil {
+				var moved *ChangeMovedError
+				if errors.As(verr, &moved) {
+					return nil, verr
+				}
+			}
+			break
 		}
 		return nil, fail(err, "fetch base and changes")
 	}
@@ -319,7 +344,9 @@ func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) err
 	for _, c := range changes {
 		args = append(args, c.Ref)
 	}
-	out, err := g.git(ctx, "", args...)
+	readCtx, stopRead := context.WithTimeout(ctx, publishRefReadTimeout)
+	defer stopRead()
+	out, err := g.gitRead(readCtx, g.refAttemptTimeout(), "", args...)
 	if err != nil {
 		return fail(err, "list remote refs")
 	}
@@ -449,7 +476,9 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	// definitive already-published success (no write); a tip differing from
 	// the expected SHA is a proven move (no write). The write's CAS remains
 	// authoritative afterwards.
-	tip, err := g.remoteTip(ctx, remote, qual)
+	readCtx, stopRead := context.WithTimeout(ctx, publishRefReadTimeout)
+	tip, err := g.remoteTip(readCtx, remote, qual)
+	stopRead()
 	if err != nil {
 		return fail(err, "read remote branch")
 	}
@@ -482,11 +511,41 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
 }
 
-// Inspect fetches only the target branch into a fresh temp repo and reports
-// its tip plus whether the candidate head is an actual ancestor (including
-// under later tips). A candidate absent from the fetched history reports
-// contains=false; the candidate object is never fetched from the remote.
-func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) (string, bool, error) {
+// InspectOptions tunes one Inspect call. The zero value keeps the
+// compatibility behavior of an isolated temporary repository.
+type InspectOptions struct {
+	// Repo identifies the configured repository whose bare cache should be
+	// used. The cache resolver verifies the binding to the exact remote.
+	Repo string
+	// FetchTimeout bounds the target fetch including retries. Zero uses
+	// the default; parent cancellation always wins.
+	FetchTimeout time.Duration
+}
+
+const (
+	// Candidate transfer and checks share this budget in the queue.
+	candidateCheckTimeout = 20 * time.Minute
+	// Publish preflight has its own read budget inside the conditional write
+	// phase, leaving time for the push itself.
+	publishRefReadTimeout   = 45 * time.Second
+	remoteRefAttemptTimeout = 15 * time.Second
+
+	// inspectProbeTimeout bounds the initial ls-remote probe including its
+	// internal read retries.
+	inspectProbeTimeout = 120 * time.Second
+	// inspectTransferTimeout is the default bound for the target fetch,
+	// including retries.
+	inspectTransferTimeout = time.Hour
+	// inspectLockPoll is the polling interval for the cross-process
+	// per-target inspection lock.
+	inspectLockPoll = 100 * time.Millisecond
+)
+
+// Inspect reports the current remote tip of branch plus whether the exact
+// candidate is the tip itself or an ancestor of it. Fetches request only the
+// target branch. A configured bare cache supplies the history when its object
+// format matches the remote; incomplete evidence is returned as an error.
+func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string, options ...InspectOptions) (string, bool, error) {
 	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return "", false, err
@@ -494,24 +553,30 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 	if err := validateRemote(remote); err != nil {
 		return "", false, err
 	}
-	if candidateHead == "" {
-		// Tip-only inspection: report the current remote branch tip.
-		tip, err := g.remoteTip(ctx, remote, qual)
-		if err != nil {
-			return "", false, fail(err, "read remote branch")
-		}
-		return tip, false, nil
-	}
-	if !validOID(candidateHead) {
+	if candidateHead != "" && !validOID(candidateHead) {
 		return "", false, fmt.Errorf("mergequeue: candidateHead %q is not a full commit SHA", candidateHead)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", false, fmt.Errorf("mergequeue: inspect canceled: %w", err)
+	}
 
-	// One cheap read first: a tip already at the candidate (or an absent
-	// branch) needs no fetch; only a differing tip justifies fetching for
-	// ancestry.
-	tip, err := g.remoteTip(ctx, remote, qual)
+	// One cheap read first, bounded to its own probe context including the
+	// internal read retries: a tip already at the candidate (or an absent
+	// branch) needs no transfer; only a differing tip justifies fetching
+	// for ancestry.
+	probeCtx, stopProbe := context.WithTimeout(ctx, inspectProbeTimeout)
+	tip, err := g.remoteTip(probeCtx, remote, qual)
+	budgetExhausted := probeCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	stopProbe()
 	if err != nil {
+		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
+			return "", false, fmt.Errorf("mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded)
+		}
 		return "", false, fail(err, "read remote branch")
+	}
+	if candidateHead == "" {
+		// Tip-only inspection: report the current remote branch tip.
+		return tip, false, nil
 	}
 	if strings.EqualFold(tip, candidateHead) {
 		return tip, true, nil
@@ -520,14 +585,34 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 		return tip, false, nil
 	}
 
+	var opts InspectOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	if opts.FetchTimeout <= 0 {
+		opts.FetchTimeout = inspectTransferTimeout
+	}
+	if opts.Repo != "" {
+		return g.inspectWithCache(ctx, opts, remote, qual, tip, candidateHead)
+	}
+	return g.inspectTemporary(ctx, remote, qual, candidateHead, opts.FetchTimeout)
+}
+
+// inspectTemporary is the compatibility path: an isolated temporary repo
+// that is always discarded. SHA-256 re-initialization is safe here because
+// nothing persists.
+func (g Git) inspectTemporary(ctx context.Context, remote, qual, candidateHead string, fetchTimeout time.Duration) (string, bool, error) {
 	dir, err := g.newTempRepo(ctx)
 	if err != nil {
 		return "", false, err
 	}
 	defer os.RemoveAll(dir)
 
-	if _, err := g.fetch(ctx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"}); err != nil {
-		if isMissingRemoteRef(err, qual) {
+	fetchCtx, stopFetch := context.WithTimeout(ctx, fetchTimeout)
+	_, err = g.fetch(fetchCtx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"})
+	stopFetch()
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && isMissingRemoteRef(err, qual) {
 			return "", false, nil
 		}
 		return "", false, fail(err, "fetch inspection target")
@@ -536,7 +621,7 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 	if err = fail(err, "resolve inspected tip"); err != nil {
 		return "", false, err
 	}
-	tip = strings.TrimSpace(localTip)
+	tip := strings.TrimSpace(localTip)
 
 	// Batch-check the candidate head against the locally fetched history;
 	// a missing object means the candidate is not merged and is never
@@ -903,37 +988,66 @@ func (g Git) newTempRepo(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// fetch runs one bulk fetch and, when the remote turns out to use a
-// SHA-256 object store, re-inits the fresh repo in that format and retries
-// once. It is only valid on freshly created temp repositories.
+// fetch runs one bulk fetch under a bounded read retry. When the remote
+// turns out to use a SHA-256 object store, the fresh repo is re-inited in
+// that format once before the next attempt; transient network failures
+// share the same retry budget. It is only valid on freshly created temp
+// repositories.
 func (g Git) fetch(ctx context.Context, dir, remote string, refspecs []string) (string, error) {
-	out, err := g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
-	if err == nil {
-		return out, nil
+	args := append([]string{"fetch", "--no-tags", remote}, refspecs...)
+	var out string
+	reinited := false
+	pendingReinit := false
+	err := gitexec.RetryReadWithAttemptTimeout(ctx, gitexec.TransferAttemptTimeout(ctx), nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		if pendingReinit {
+			pendingReinit = false
+			reinited = true
+			if rerr := g.reinitSHA256(ctx, dir); rerr != nil {
+				return false, rerr
+			}
+		}
+		o, ferr := g.git(attemptCtx, dir, args...)
+		if ferr == nil {
+			out = o
+			return false, nil
+		}
+		var ge *gitError
+		if errors.As(ferr, &ge) && !ge.stderrTruncated {
+			if strings.Contains(ge.stderr, "mismatched algorithms") && !reinited {
+				pendingReinit = true
+				return true, ferr
+			}
+			if ge.code > 0 && gitexec.IsTransientReadFailure(ge.stderr) {
+				return true, ferr
+			}
+		}
+		return false, ferr
+	})
+	return out, err
+}
+
+// reinitSHA256 rebuilds a fresh temp repository in SHA-256 object format
+// with the same no-hooks setup as newTempRepo.
+func (g Git) reinitSHA256(ctx context.Context, dir string) error {
+	if rerr := os.RemoveAll(dir); rerr != nil {
+		return fmt.Errorf("mergequeue: re-init for sha256: %w", rerr)
 	}
-	var ge *gitError
-	if errors.As(err, &ge) && strings.Contains(ge.stderr, "mismatched algorithms") {
-		if rerr := os.RemoveAll(dir); rerr != nil {
-			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", rerr)
-		}
-		if merr := os.MkdirAll(dir, 0o700); merr != nil {
-			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", merr)
-		}
-		if _, ierr := g.git(ctx, dir, "init", "--quiet", "--object-format=sha256"); ierr != nil {
-			return "", fail(ierr, "init temp repo as sha256")
-		}
-		if _, herr := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); herr != nil {
-			return "", fail(herr, "disable local hooks")
-		}
-		return g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
+	if merr := os.MkdirAll(dir, 0o700); merr != nil {
+		return fmt.Errorf("mergequeue: re-init for sha256: %w", merr)
 	}
-	return "", err
+	if _, ierr := g.git(ctx, dir, "init", "--quiet", "--object-format=sha256"); ierr != nil {
+		return fail(ierr, "init temp repo as sha256")
+	}
+	if _, herr := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); herr != nil {
+		return fail(herr, "disable local hooks")
+	}
+	return nil
 }
 
 // remoteTip reads the remote branch tip via a read-only ls-remote. An
 // absent branch returns an empty tip.
 func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error) {
-	out, err := g.git(ctx, "", "ls-remote", remote, qual)
+	out, err := g.gitRead(ctx, g.refAttemptTimeout(), "", "ls-remote", remote, qual)
 	if err != nil {
 		return "", err
 	}
@@ -947,9 +1061,38 @@ func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error)
 	return "", nil
 }
 
+func (g Git) refAttemptTimeout() time.Duration {
+	if g.refReadAttemptTimeout > 0 {
+		return g.refReadAttemptTimeout
+	}
+	return remoteRefAttemptTimeout
+}
+
 // git runs one noninteractive git command without hooks and returns stdout.
 func (g Git) git(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := g.gitEnv(ctx, dir, nil, args)
+	return out, err
+}
+
+// gitRead runs one read-only git command under the shared bounded retry.
+// A per-attempt timeout applies alongside the existing retry of
+// nonzero exits classified as transient from complete, untruncated stderr.
+// Parent cancellation and permanent failures surface immediately.
+func (g Git) gitRead(ctx context.Context, attemptTimeout time.Duration, dir string, args ...string) (string, error) {
+	var out string
+	err := gitexec.RetryReadWithAttemptTimeout(ctx, attemptTimeout, nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		o, ferr := g.git(attemptCtx, dir, args...)
+		if ferr == nil {
+			out = o
+			return false, nil
+		}
+		var ge *gitError
+		if errors.As(ferr, &ge) && ge.code > 0 && !ge.stderrTruncated &&
+			gitexec.IsTransientReadFailure(ge.stderr) {
+			return true, ferr
+		}
+		return false, ferr
+	})
 	return out, err
 }
 
@@ -983,13 +1126,17 @@ func (g Git) gitCodeAll(ctx context.Context, dir string, extraEnv, args []string
 func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, string, error) {
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	var stderr bytes.Buffer
+	var stderr checkOutput
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if runErr == nil {
 		return 0, stdout.String(), nil
 	}
-	ge := &gitError{stderr: stderr.String(), stdout: stdout.String(), code: -1}
+	// Only complete lines are retained; an overflowed capture is flagged so
+	// an uncertain stderr is never used as retry evidence, and raw output is
+	// never exposed past the bounded, redacted cause below.
+	ge := &gitError{stderr: stderr.completeLines(), stderrTruncated: stderr.full,
+		stdout: stdout.String(), code: -1}
 	if err := ctx.Err(); err != nil {
 		ge.cause = fmt.Errorf("git %s canceled: %w", verb, err)
 		return ge.code, stdout.String(), ge
@@ -1010,28 +1157,36 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 }
 
 func (g Git) command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, name, args...)
+	var cmd *exec.Cmd
+	if name == "git" {
+		// The shared execution layer already owns process-group setup,
+		// bounded wait and cancellation for git children.
+		cmd = gitexec.Command(ctx, args...)
+	} else {
+		cmd = exec.CommandContext(ctx, name, args...)
+		sysproc.SetProcessGroup(cmd)
+		cmd.WaitDelay = 2 * time.Second
+		cmd.Cancel = func() error {
+			err := sysproc.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, sysproc.ErrProcessAbsent) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+	}
 	cmd.Dir = dir
 	cmd.Env = g.Proxy.ApplyEnv(append(checkEnv(), gitIdentEnv()...))
-	sysproc.SetProcessGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Cancel = func() error {
-		err := sysproc.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, sysproc.ErrProcessAbsent) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
 	return cmd
 }
 
 // gitError retains raw captures for Git result classification within the
 // adapter. Its cause is safe to return to callers.
 type gitError struct {
-	cause  error
-	code   int // process exit code, -1 when unavailable
-	stdout string
-	stderr string
+	cause           error
+	code            int // process exit code, -1 when unavailable
+	stdout          string
+	stderr          string // bounded complete lines, adapter-internal only
+	stderrTruncated bool   // capture overflowed: stderr is not trustworthy evidence
 }
 
 func (e *gitError) Error() string { return e.cause.Error() }

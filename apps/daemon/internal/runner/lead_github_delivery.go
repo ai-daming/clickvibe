@@ -547,7 +547,7 @@ func (e *Engine) returnUnsentMetadataToLead(ctx context.Context, task *store.Tas
 		if !routed {
 			return nil
 		}
-		message := "GitHub metadata delivery stopped before writing the remaining fields. " + publicLeadReply(ctx, tx, current, cause.Error())
+		message := "GitHub metadata delivery stopped before writing the remaining fields. " + publicLeadReply(cause.Error())
 		if err := enqueueLeadMetadataFact(tx, task.ID, message, "", head); err != nil {
 			return err
 		}

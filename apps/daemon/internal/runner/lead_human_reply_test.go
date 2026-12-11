@@ -16,6 +16,10 @@ func TestParseLeadResultAnswerAndReview(t *testing.T) {
 	if err != nil || res.Status != "answer" || res.Summary != "Human confirmed the current scope" {
 		t.Fatalf("valid answer rejected: %+v (%v)", res, err)
 	}
+	res, err = parseLeadResult(`{"status":"answer","summary":"I will verify this.","continue_work":true}`)
+	if err != nil || res.Status != "answer" || !res.ContinueWork {
+		t.Fatalf("valid continuation rejected: %+v (%v)", res, err)
+	}
 	res, err = parseLeadResult(`{"status":"review","summary":"Recorded candidate is ready for review"}`)
 	if err != nil || res.Status != "review" {
 		t.Fatalf("valid review rejected: %+v (%v)", res, err)
@@ -26,6 +30,8 @@ func TestParseLeadResultAnswerAndReview(t *testing.T) {
 		`{"status":"answer","summary":"ans","question":"still open?"}`,
 		`{"status":"answer","summary":"ans","options":["a"]}`,
 		`{"status":"answer","summary":"ans","pr_body":"# PR"}`,
+		`{"status":"answer","summary":"ans","continue_work":"true"}`,
+		`{"status":"needs_input","question":"which option?","continue_work":true}`,
 		`{"status":"review"}`,
 		`{"status":"review","summary":"   "}`,
 		`{"status":"review","summary":"go","question":"which base?"}`,

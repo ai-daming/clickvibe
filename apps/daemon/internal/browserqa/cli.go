@@ -11,10 +11,11 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 type scenario struct {
@@ -189,7 +190,7 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 }
 
 func gitRead(ctx context.Context, cwd string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks"}, args...)...)
+	cmd := gitexec.Command(ctx, append([]string{"--no-optional-locks"}, args...)...)
 	cmd.Dir = cwd
 	cmd.WaitDelay = time.Second
 	var stdout, stderr clippedBuffer
