@@ -14,8 +14,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-const cleanNoticePrefix = "clean terminal worktrees and run logs: "
-
 // expectCleanNotice receives the next cleanup notice and requires it to name
 // the wanted detail on a single bounded line.
 func expectCleanNotice(t *testing.T, logs <-chan string, want string) {
@@ -59,6 +57,12 @@ func TestCleanFailureReportRemembersRecovery(t *testing.T) {
 	m.reportCleanFailure(context.Background(), &state, nil)
 	m.reportCleanFailure(context.Background(), &state, nil)
 	m.reportCleanFailure(context.Background(), &state, denied)
+	// Two tasks failing in one tick arrive joined with a line break: the
+	// notice stays one line and names both.
+	joined := errors.New("fixture/one#1: runner: remove managed agent temp: permission denied\n" +
+		"fixture/one#2: runner: remove managed agent temp: permission denied")
+	m.reportCleanFailure(context.Background(), &state, joined)
+	m.reportCleanFailure(context.Background(), &state, joined)
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
 	m.reportCleanFailure(done, &state, denied)
@@ -68,6 +72,8 @@ func TestCleanFailureReportRemembersRecovery(t *testing.T) {
 		cleanNoticePrefix + missing.Error(),
 		cleanNoticePrefix + "recovered",
 		cleanNoticePrefix + denied.Error(),
+		cleanNoticePrefix + "fixture/one#1: runner: remove managed agent temp: permission denied; " +
+			"fixture/one#2: runner: remove managed agent temp: permission denied",
 	}
 	if len(logged) != len(want) {
 		t.Fatalf("cleanup notices %q, want %q", logged, want)

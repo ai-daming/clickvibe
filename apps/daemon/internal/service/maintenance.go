@@ -61,12 +61,27 @@ func (m Maintenance) reportCleanFailure(ctx context.Context, state *cleanFailure
 		}
 		return
 	}
-	message := fmt.Sprintf("clean terminal worktrees and run logs: %v", err)
+	message := cleanNoticePrefix + cleanFailureLine(err)
 	if state.failed && state.message == message {
 		return
 	}
 	state.message, state.failed = message, true
 	logf(message)
+}
+
+// cleanNoticePrefix names the terminal cleanup notice in the journal.
+const cleanNoticePrefix = "clean terminal worktrees and run logs: "
+
+// cleanFailureLine renders the per-task failures of one tick as one bounded
+// line. They arrive joined with line breaks and every task's cause is already
+// a phase-named single line; the notice that carries them must be one too,
+// or a journal that reads a line at a time splits it.
+func cleanFailureLine(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	for i, line := range lines {
+		lines[i] = github.SummarizeCause(line)
+	}
+	return strings.Join(lines, "; ")
 }
 
 func (m Maintenance) Run(ctx context.Context) {

@@ -3,12 +3,36 @@ package runner
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// requireRemovalObstacle pins the precondition of the read-only fixtures:
+// this user cannot unlink inside a directory without the owner write bit.
+// Root can, and every read-only case below would then test nothing.
+func requireRemovalObstacle(t *testing.T) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "probe", "web")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "asset.bin"), []byte("asset"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := os.RemoveAll(filepath.Dir(dir)); !errors.Is(err, syscall.EACCES) {
+		_ = os.Chmod(dir, 0o700)
+		t.Fatalf("read-only leftovers are not a removal obstacle for this user (%v); these tests need an unprivileged user", err)
+	}
+}
 
 // plantReadOnlyLeftovers builds the temp layout a coding agent leaves behind
 // in a finished issue's managed temp: directories without the owner write bit
@@ -62,6 +86,7 @@ func assertUntouchedOutsideFile(t *testing.T, path string) {
 // without touching anything outside the entry, and with the stale sweep
 // reporting the same entry as removed.
 func TestCleanupRemovesReadOnlyAgentTemp(t *testing.T) {
+	requireRemovalObstacle(t)
 	state := t.TempDir()
 	w := Worktrees{StateDir: state, Root: filepath.Join(state, "worktrees")}
 	outside := filepath.Join(t.TempDir(), "sentinel.bin")
@@ -107,6 +132,7 @@ func TestCleanupRemovesReadOnlyAgentTemp(t *testing.T) {
 // the managed repository directory itself lost its write bit, so the final
 // unlink of the entry fails no matter what the walk fixes inside the entry.
 func TestRemoveManagedEntryKeepsGenuineObstacle(t *testing.T) {
+	requireRemovalObstacle(t)
 	state := t.TempDir()
 	w := Worktrees{StateDir: state, Root: filepath.Join(state, "worktrees")}
 	repoDir := filepath.Join(state, agentTempRoot, "octo__demo")
@@ -159,6 +185,7 @@ func TestRemoveManagedEntryKeepsGenuineObstacle(t *testing.T) {
 // TestSweepAgentTempReportsReadOnlyRemoval keeps the hourly sweep's per-entry
 // reporting intact when a read-only entry is now removed instead of failing.
 func TestSweepAgentTempReportsReadOnlyRemoval(t *testing.T) {
+	requireRemovalObstacle(t)
 	state := t.TempDir()
 	w := Worktrees{StateDir: state}
 	outside := filepath.Join(t.TempDir(), "sentinel.bin")
@@ -185,5 +212,83 @@ func TestSweepAgentTempReportsReadOnlyRemoval(t *testing.T) {
 	if info, err := os.Lstat(filepath.Join(state, agentTempRoot, "octo__demo")); err != nil ||
 		!info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("managed repository directory left the entry scope: %v %v", info, err)
+	}
+}
+
+// TestRemoveManagedEntryLeavesASiblingLinkTargetAlone plants, inside the
+// removed entry, a link to a sibling issue temp under the same root — the
+// one link a confining root does follow. The walk must not descend through
+// it: the sibling keeps its read-only modes and its content.
+func TestRemoveManagedEntryLeavesASiblingLinkTargetAlone(t *testing.T) {
+	requireRemovalObstacle(t)
+	state := t.TempDir()
+	w := Worktrees{StateDir: state, Root: filepath.Join(state, "worktrees")}
+	repoDir := filepath.Join(state, agentTempRoot, "octo__demo")
+	closed := filepath.Join(repoDir, "issue-11")
+	sibling := filepath.Join(repoDir, "issue-12")
+	plantReadOnlyLeftovers(t, closed, filepath.Join(t.TempDir(), "sentinel.bin"))
+	plantReadOnlyLeftovers(t, sibling, filepath.Join(t.TempDir(), "sentinel.bin"))
+	// A relative link from the removed entry to its sibling: inside the root.
+	if err := os.Chmod(filepath.Join(closed, taskTempName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "issue-12"), filepath.Join(closed, taskTempName, "sibling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(closed, taskTempName), 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.Cleanup(t.Context(), testRepo(""), 11); err != nil {
+		t.Fatalf("cleanup with a link to a sibling: %v", err)
+	}
+	if _, err := os.Lstat(closed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("issue temp with a sibling link survived: %v", err)
+	}
+	for _, dir := range []string{
+		filepath.Join(sibling, taskTempName), filepath.Join(sibling, taskTempName, "fixture"),
+	} {
+		if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0o500 {
+			t.Fatalf("the walk changed the sibling through the link: %v %v", info, err)
+		}
+	}
+	if content, err := os.ReadFile(filepath.Join(sibling, taskTempName, "fixture", "web", "asset.bin")); err != nil || string(content) != "asset" {
+		t.Fatalf("sibling content changed: %q %v", content, err)
+	}
+}
+
+// TestMakeManagedEntryWritableKeepsTheStickyBit pins that the walk only adds
+// the owner bits of a directory and leaves its other mode bits as they were.
+func TestMakeManagedEntryWritableKeepsTheStickyBit(t *testing.T) {
+	state := t.TempDir()
+	entry := filepath.Join(state, "entry", "web", "presets")
+	if err := os.MkdirAll(entry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entry, "preset.bin"), []byte("preset"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	// Sticky and read-only for the owner: os.FileMode names the bit, not
+	// the Unix octal digit.
+	for _, dir := range []string{entry, filepath.Dir(entry), filepath.Join(state, "entry")} {
+		if err := os.Chmod(dir, os.ModeSticky|0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+	root, err := os.OpenRoot(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	makeManagedEntryWritable(root, "entry")
+	for _, dir := range []string{filepath.Join(state, "entry"), filepath.Join(state, "entry", "web"), filepath.Join(state, "entry", "web", "presets")} {
+		if info, err := os.Lstat(dir); err != nil || info.Mode()&(os.ModeSticky|fs.ModePerm) != os.ModeSticky|0o700 {
+			t.Fatalf("directory %s lost a mode bit or missed its owner bits: %v %v", dir, info, err)
+		}
+	}
+	// A file keeps its mode: unlinking needs no write bit on the file.
+	if info, err := os.Lstat(filepath.Join(entry, "preset.bin")); err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("file mode changed: %v %v", info, err)
 	}
 }
