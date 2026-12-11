@@ -46,6 +46,14 @@ type AgentRequest struct {
 
 	// Set by the driver after preparing directories for a fresh launch.
 	managed managedPaths
+
+	// BoardIdentity optionally names the board service consumer for this
+	// session. It is set by the controller (lead/worker) or the reviewer
+	// runner before Start; without a CLI.BoardSession callback it is inert.
+	BoardIdentity BoardIdentity
+
+	// board is set by the driver in Start after the callback succeeded.
+	board *BoardSession
 }
 
 type Usage struct{ In, Out int }
@@ -112,6 +120,11 @@ type CLI struct {
 	// ModelConnections carries the daemon's named provider profiles.
 	// Roles select one by name through Role.Provider.
 	ModelConnections map[string]config.ModelConnection
+
+	// BoardSession, when non-nil, binds one cv-board service handle to a
+	// managed agent session. Errors disable the board for that session
+	// only; they never fail the workflow.
+	BoardSession func(context.Context, string, BoardIdentity) (BoardSession, error)
 }
 
 func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
@@ -183,6 +196,7 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 	if req.managed.goCache != "" {
 		env = append(env, "GOCACHE="+req.managed.goCache, "TMPDIR="+req.managed.tempDir)
 	}
+	env = applyBoardEnv(env, req.board)
 	if cli.BrowserQAExecutable != "" {
 		env = append(env, "CLICKVIBE_BROWSER_QA="+cli.BrowserQAExecutable)
 	}

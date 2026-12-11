@@ -19,6 +19,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/board"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/boardipc"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
@@ -44,6 +46,15 @@ func main() {
 	args := os.Args[1:]
 	if filepath.Base(os.Args[0]) == "cv-worker" {
 		args = append([]string{"worker"}, args...)
+	}
+	if filepath.Base(os.Args[0]) == "cv-board" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := boardipc.Run(ctx, args, os.Stdin, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	if err := run(args); err != nil {
 		log.Print(err)
@@ -224,6 +235,17 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
 		PiTurns: piTurns, PiInferenceRetry: true, ModelConnections: cfg.ModelConnections,
 	}
+	var boardHTTP http.Handler
+	if cfg.BoardEnabled {
+		boardService := board.New(db, func(repo string) bool {
+			_, managed := cfg.FindRepo(repo)
+			return managed
+		})
+		boardFiles := boardipc.NewServer()
+		defer boardFiles.Close()
+		agent.BoardSession = boardSession(boardService, boardFiles, binary)
+		boardHTTP = boardService
+	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
 	// Admission and execution stop first. Cancel any in-flight audit POST
@@ -288,7 +310,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		case hardStop <- struct{}{}:
 		default:
 		}
-	})
+	}, boardHTTP)
 	if err != nil {
 		stopExecutions(runner.ErrHotDetach)
 		for _, execution := range adopted {
@@ -402,7 +424,7 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repo
 // createIssueFunc is the provider-neutral issue-creation port used by the control API.
 type createIssueFunc = func(ctx context.Context, repo config.Repo, title, body string) (codehost.CreatedIssue, error)
 
-func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, createIssue createIssueFunc, requestShutdown func()) (*controlHTTP, <-chan error, error) {
+func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, intakeService *intake.Service, createIssue createIssueFunc, requestShutdown func(), boardHTTP http.Handler) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
@@ -420,7 +442,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	}
 	server := &controlHTTP{Server: &http.Server{
 		Addr:              listener.Addr().String(),
-		Handler:           newControlHandler(cfg, repos, runtime, intakeService, createIssue, requestShutdown),
+		Handler:           withBoardHTTP(newControlHandler(cfg, repos, runtime, intakeService, createIssue, requestShutdown), boardHTTP),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
