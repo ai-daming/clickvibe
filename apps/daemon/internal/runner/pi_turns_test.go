@@ -109,6 +109,13 @@ func TestPiTurnsAcrossDetachedWorkerControllers(t *testing.T) {
 }
 
 func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
+	for _, action := range []string{"reply", "steer"} {
+		t.Run(action, func(t *testing.T) { checkWorkerWaitingForPiSlotAfterHumanInput(t, action) })
+	}
+}
+
+func checkWorkerWaitingForPiSlotAfterHumanInput(t *testing.T, action string) {
+	t.Helper()
 	turns := NewPiTurns(1)
 	resume := turns.PauseAdmission()
 	t.Cleanup(resume)
@@ -117,10 +124,12 @@ func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
 	defer cancel()
 	w := spawnPiWorker(t, c, "slot wait")
 	waitPiWorkerAction(t, c, w.WorkerID, errPiAdmission.Error())
-	if err := dialogueReply(ctx, db, task.ID, "Stop before the Pi slot opens"); err != nil {
-		t.Fatal(err)
+	chat, err := c.Talk(ctx, "", w.WorkerID, "keep-chat", "a separate conversation")
+	if err != nil || chat.Delivery != talkDeliveryQueued {
+		t.Fatalf("talk while waiting for Pi: %+v (%v)", chat, err)
 	}
 	h := &controllerHarness{ctx: ctx, db: db, task: task, c: c}
+	h.apply(t, action, "Stop before the Pi slot opens")
 	h.awaitLeadMailboxEmpty(t)
 	leadTurn := h.lastTurn(t, store.LeadActorID(task.ID))
 	resume()
@@ -133,7 +142,7 @@ func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rows) == 0 {
+		if len(rows) == 1 && rows[0].ID == chat.MessageID {
 			break
 		}
 		nextValue(t, ctx, ticker.C)
@@ -142,8 +151,9 @@ func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
 		t.Fatalf("stale Pi prompts=%d", wire)
 	}
 	rows, err := db.ListActorMessages(ctx, task.ID, 20)
-	if err != nil || len(rows) != 2 || rows[0].ToActorID != w.WorkerID || rows[0].Status != "dropped" || rows[1].Status != "delivered" {
-		t.Fatalf("Pi assignment and receipt: %+v (%v)", rows, err)
+	if err != nil || len(rows) != 3 || rows[0].ToActorID != w.WorkerID || rows[0].Status != "dropped" ||
+		rows[1].ID != chat.MessageID || rows[1].Status != "pending" || rows[2].Status != "delivered" {
+		t.Fatalf("Pi assignment, talk, and human input: %+v (%v)", rows, err)
 	}
 	if got := h.lastTurn(t, w.WorkerID); got.Status != store.TurnAborted {
 		t.Fatalf("unissued Pi turn: %+v", got)
@@ -152,6 +162,11 @@ func TestWorkerWaitingForPiSlotChecksHumanInputAtIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPiWireCount(t, w.WorktreePath, "prompt", 1)
+	wire, err := os.ReadFile(filepath.Join(w.WorktreePath, "mock-agent.log"))
+	if err != nil || !strings.Contains(string(wire), "a separate conversation") ||
+		!strings.Contains(string(wire), "fresh after slot admission") || strings.Contains(string(wire), "slot wait assignment") {
+		t.Fatalf("Pi wire did not retain only the talk and fresh assignment: %s (%v)", wire, err)
+	}
 	if _, err := c.Abort(ctx, w.WorkerID); err != nil {
 		t.Fatal(err)
 	}

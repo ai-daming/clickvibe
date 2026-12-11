@@ -116,6 +116,35 @@ apps/daemon/
 }
 ```
 
+`intake_agent` 和执行侧的 `defaults.roles`、`repos[].roles` 分别选择 `backend`（`codex`、`pi` 或 `claude`）、`model` 和可选的 `provider`。省略 `provider` 时沿用该工具原有的连接设置。创建自定义连接时，在 `model_connections` 中声明协议、地址和凭据所在的环境变量，再由角色通过名称引用连接。自定义连接随 Daemon 启动加载，凭据值从部署环境读取。
+
+下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
+
+```json
+{
+  "model_connections": {
+    "zhipu": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://open.bigmodel.cn/api/anthropic",
+      "credential_env": "ZHIPU_CODING_API_KEY"
+    },
+    "deepseek": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "credential_env": "DEEPSEEK_API_KEY"
+    }
+  },
+  "intake_agent": { "backend": "pi", "model": "zai/glm-5.3-flash" },
+  "defaults": {
+    "roles": {
+      "lead": { "backend": "codex", "model": "default" },
+      "worker": { "backend": "claude", "provider": "zhipu", "model": "glm-5.3-flash" },
+      "reviewer": { "backend": "claude", "provider": "deepseek", "model": "deepseek-v4-pro" }
+    }
+  }
+}
+```
+
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
 Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
@@ -134,7 +163,7 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 执行链路中 Pi RPC 的活跃轮次。独立 Pi Reviewer 使用自己的会话目录，并共享此轮次上限。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
 
 `SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
@@ -259,22 +288,26 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
-| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker` 委派给 Worker。Lead 可自由使用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
+| **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要；可用 `cv-worker talk lead` 或 `talk WORKER_ID` 与同任务对端自由沟通或答复。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行
 
 [Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
 
+团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；`cv-worker team` 可按需读取实时名册 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 每项含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`，并随 Worker 加入、结束或关闭更新。`cv-worker send` 只承载正式派单或纠偏；`cv-worker talk` 允许 Worker 使用 `lead` 或同任务 Worker ID、Lead 使用 Worker ID 进行任意话题的自由沟通（含问候和简短答复），回复可选。`talk` 可唤醒空闲 Lead；运行中 Worker 在当前 turn 内收到，空闲 Worker 保留到下一次执行。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。
+
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
-- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
+- **验证指引与机器门禁**。Issue `Verification` 区块中的普通自由文本是给独立 Reviewer 的指引，Reviewer 实际执行的检查与结果写进审查判定的 `verification` 字段，自由文本不产生机器证据门禁。只有显式 `- CI:` 与 `- Manual:` 声明随审查摘要和候选 HEAD 冻结并进入机器核验，`- Manual:` 按契约的 `manual_evidence` 结构提交（详见 [Issue 契约](../issue-contract.md#验收证据)）。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
   - 若已推进（严格模式）：不进入审批或合并，直接打回 `running` 并向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 同步最新基线后重走独立 Review。
 - `CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
+- **审查验收暂停的人工恢复**。显式验收声明的证据核验不完整时，任务暂停在 `needs_input`（恢复状态 `reviewing`）。人工在 Web Console 任务详情查看审查验收项，并以自然语言回复，回复先回到 Lead，由 Lead 核对证据并安排后续验证。单独鉴权的管理接管表单只供 Web Console 管理员在确有审查接手时使用，普通答复不要求该表单。
 - `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead 无条件使用全新会话（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见 §6.5 Lead 会话轮换。
 - **审查阶段 CI 修复**：审查门禁确认当前 PR、HEAD 和冻结基线匹配但检查失败时，Daemon 使用已有快照中的失败检查名称和结论（脱敏并限制长度）。CI 失败转回开发时清除 `reviewed_sha`、`approved_sha` 和冻结的 `reviewed_base_sha`，保留历史审查报告供 Lead、Reviewer 和 Design Reset 使用。原 HEAD 再次提交时仍须经过 Done Gate 和独立审查。无待确认的远端操作且仍有额度时，Daemon 在同一事务中递增 `ci_repair_rounds`、切回 `running` 并投递 `ci_checks_failed` 给原 Lead。Lead 按需在任务环境运行 `cv-worker ci-diagnose --head <候选完整 SHA>`。命令通过已认证的任务 IPC 调用 Daemon，校验当前任务和故障事件，再使用仓库配置的 GitHub 身份（包括 `gh_config_dir`）读取匹配 PR 的检查和候选提交的失败步骤日志。响应限时、限量并脱敏。若 GitHub 无法提供可选日志，Lead 结合已有检查摘要和本地复现继续诊断，再修复代码或测试并本地验证。遇到外部服务、账单、权限、密钥或基础设施阻断时，Lead 立即请求人工处理，说明原因和处理动作。推送及其他远端写入仍由 Daemon 执行。
 - **CI 修复配置与暂停**：`defaults.max_ci_repair_rounds` 默认 `3`，仓库可在 `repos` 中覆盖，`0` 禁用自动修复。额度耗尽或禁用时，任务在开发恢复点暂停，提示失败检查，支持回复，Daemon 控制面也可取消任务。确认匹配候选的 CI 转绿时清零；普通重试保留计数。CI 修复不消耗审查轮次，合并阶段仍执行原有合并守卫。
@@ -298,6 +331,7 @@ stateDiagram-v2
 - `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
 - `batch_size` 默认 4，`parallel_checks` 默认 2。队列按 `(repo, base_branch, remote)` 分轨（Lane）保存通过独立审查的 Git 提交：**不同 `base_branch` 各自独立排队、独立合批、独立推进，互不阻塞且绝不跨分支合批**；同一轨道内按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，统一限制所有轨道的并行集成检查总数。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
 - 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
+- 发布对账用 `ls-remote` 在 120 秒预算内读取目标分支 SHA。仓库的裸缓存已有该提交时，直接用本地历史验证候选。缺少对象时，增量拉取目标分支到队列专用引用。拉取和重试共用独立的预算，默认 60 分钟，可用该仓库的 `git_merge_queue.fetch_timeout` 覆盖，例如 `"90m"`。对账被取消时保留已记录的发布意图，供后续继续核对。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
 独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
@@ -483,7 +517,7 @@ Reviewer 的 CI handoff 已提交、但本地清理尚未完成时，Store 暂�
 1. **执行内核切换（`Lead Agent + cv-worker`）**：
    - 将 `roles.orchestrator` 收敛为 `roles.lead`，移除/替换静态 Wave JSON 编排路径；
    - 在 `cmd/clickvibe-daemon` 接通 `cv-worker` 的任务级端点。命令和运行中 Worker 的并发规则见 [Actor 编排规格](./actor-orchestration.md)；
-   - Lead 提示词明确「省强模型原则」：除极小改动外优先用 `cv-worker` 派给便宜 Worker 并行干活，逆风时按需查 `cv-worker logs` 纠偏。
+   - Lead 提示词明确「省强模型原则」：所有源码/测试修复（含极小冲突）都通过 `cv-worker` 委派给便宜 Worker，Lead 只做协调、决策、集成与验证；Lead 可自由用 `cv-worker talk` 沟通，只有接口或依赖等实质变化需主动通知受影响 Worker，逆风时按需查 `cv-worker logs` 纠偏。
 2. **双层日志与 Run Tree 可观测性**：
    - `task_runs` 增加 `parent_run_id`、`label`、`prompt_path`、`target_files_json`、`changed_files_json`、`log_path`；
    - Lead / Worker / Reviewer 过程流落盘为规范 NDJSON 文件，并实时发布 `run.started` / `run.progress` / `run.finished` / `run.resumed` SSE 事件；

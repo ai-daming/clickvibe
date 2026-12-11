@@ -100,20 +100,30 @@ type gitQueueRepairEvent struct {
 
 // queueAwareReviewerPrompt replaces the false green-CI premise for queue
 // repos with the honest queue premise, naming the actual pinned merge-base
-// frozen at Done. Legacy prompts stay byte-identical.
+// frozen at Done. The frozen base and head come from the review gate, not
+// the platform PR snapshot (#425); legacy prompts keep their premise.
 func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue, pr merge.PullRequest,
-	runs []reviewRunEvidence, task store.Task, diff, frozen string) string {
-	if repo.GitMergeQueue == nil {
-		return reviewerPrompt(skill, issue, pr, runs, task, diff)
+	runs []reviewRunEvidence, task store.Task, head, frozen string) string {
+	// The single verdict output instruction follows the effective Reviewer
+	// backend on both queue and legacy paths: Claude reviewers get the
+	// structured-output schema instruction, everything else keeps the
+	// exact pre-existing bare-JSON instruction.
+	instruction := legacyVerdictInstruction
+	if repo.Roles.Reviewer.Backend == config.BackendClaude {
+		instruction = claudeVerdictInstruction
 	}
-	pr.BaseSHA = frozen
+	if repo.GitMergeQueue == nil {
+		// #435: a non-queue repo keeps the ordinary CI premise selection, so a
+		// pending hosted snapshot still gets the honest pending premise.
+		return reviewerPrompt(skill, issue, pr, runs, task, frozen, head, instruction)
+	}
 	queuePremise := fmt.Sprintf("This repository uses the native Git merge queue: the final integration\n"+
 		"(merging the candidate into the latest base and running the check command) has NOT run\n"+
 		"yet at review time. The daemon pinned this review at merge-base %s; treat the frozen\n"+
 		"base and head SHAs as the review record and do not wait for platform baseline snapshots\n"+
 		"or required-check rollups. Every other independent review requirement (diff, test\n"+
 		"assertions, acceptance evidence) is unchanged.", shortSHA(frozen))
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, queuePremise)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, frozen, head, queuePremise, instruction)
 }
 
 // queueRequest builds the exact landing intent from the frozen review state
@@ -123,6 +133,7 @@ func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 	q := repo.GitMergeQueue
 	return mergequeue.Request{
 		Managed:         true,
+		Repo:            repo.Repo,
 		Lane:            mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
 		TaskID:          task.ID,
 		Remote:          q.Remote,
@@ -133,6 +144,7 @@ func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 		CheckCommand:    q.CheckCommand,
 		BatchSize:       q.BatchSize,
 		ParallelChecks:  q.ParallelChecks,
+		FetchTimeout:    q.FetchTimeoutDuration(),
 	}
 }
 

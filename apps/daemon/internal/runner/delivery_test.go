@@ -423,6 +423,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 							remote.pr.ChecksGreen = true
 						}
 						if scenario.reviewWait && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, `"lead_coordination":true`) {
+								return Result{}, errors.New("the reviewer blocker was not delegated to the Lead")
+							}
+							return Result{Text: `{"status":"answer","summary":"The external test service still needs human intervention."}`}, nil
+						}
+						if scenario.reviewWait && leadCalls == 3 {
 							if !strings.Contains(req.Prompt, "External test service restored") {
 								return Result{}, errors.New("review WAIT reply did not reach the Lead")
 							}
@@ -568,7 +574,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					attention, err := db.OpenAttention(ctx, final.ID)
 					if err != nil || !strings.Contains(attention.Prompt, "Restore the external test service") ||
 						final.State != store.NeedsInput || final.ReviewRounds != 0 ||
-						leadCalls != 1 || reviews != 1 || remote.merged != 0 {
+						leadCalls != 2 || reviews != 1 || remote.merged != 0 {
 						t.Fatalf("WAIT did not pause for a human reply: %+v, attention: %+v (%v)", final, attention, err)
 					}
 					action, payload = "reply", []byte(`{"text":"External test service restored"}`)
@@ -759,7 +765,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			wantRounds, wantText := 2, "fixed"
 			if scenario.reviewWait {
 				wantRounds, wantText = 1, "draft"
-				if leadCalls != 2 || reviews != 2 {
+				if leadCalls != 3 || reviews != 2 {
 					t.Fatalf("WAIT did not route through the Lead before the second review: %d Lead calls, %d reviews", leadCalls, reviews)
 				}
 			}
@@ -1806,6 +1812,19 @@ func TestResumeDeliveryEffects(t *testing.T) {
 			if stored.ReviewedBaseSHA != frozen {
 				t.Fatalf("frozen baseline changed: %+v", stored)
 			}
+			if tc.effect == "push" || tc.wantCreates > 0 {
+				wantBranchReads, wantFinds := 1, 0
+				if tc.effect == "push" && !tc.remoteBranch {
+					wantBranchReads++ // Check for the old push before replaying it.
+				}
+				if tc.effect == "create_pr" {
+					wantFinds++ // Resolve the previous create before replaying it.
+				}
+				if f.host.branchReads != wantBranchReads || f.host.finds != wantFinds {
+					t.Fatalf("recovery reads: branch=%d discovery=%d, want %d and %d",
+						f.host.branchReads, f.host.finds, wantBranchReads, wantFinds)
+				}
+			}
 			if err != nil || stored.State != store.Reviewing || stored.PRNumber != 17 || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
 				f.host.branchHead(strictIssueBranch) != head {
 				t.Fatalf("did not advance the delivered candidate: %+v, %v", stored, err)
@@ -1866,7 +1885,13 @@ type prBodyTestHost struct {
 	edit func(context.Context, config.Repo, int, string) error
 }
 
-func (h prBodyTestHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+func (h prBodyTestHost) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	// Body reconciliation must use the narrow delivery read; the broad PR
+	// read (with CI gate evidence) is out of scope for this phase.
+	return merge.PullRequest{}, errors.New("broad PR read must not run during body reconciliation")
+}
+
+func (h prBodyTestHost) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	return h.get(ctx, repo, number)
 }
 
@@ -1876,15 +1901,23 @@ func (h prBodyTestHost) UpdatePRBody(ctx context.Context, repo config.Repo, numb
 
 func TestPRBodyWriteReconciliation(t *testing.T) {
 	// Exact evidence stderr: the gh awaiting-headers client timeout that is
-	// uncertain only for the PR body replay path.
+	// uncertain only for the PR body replay path, plus the #423 statusless
+	// GraphQL diagnostic that is readback-only and never replayed.
 	const clientTimeout = `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`
+	const statuslessGraphQL = "GraphQL: Something went wrong while executing your query on 2026-12-10T17:10:31Z. Please include EXAMPLE:REQ when reporting this issue."
 	for _, tc := range []struct {
 		name, failure, events, wantError string
-		succeedAt, landAt                int
-		alterRead                        func(*merge.PullRequest) error
-		cancel                           bool
-		stopDuringRead                   bool
+		// needle, when set, is the bounded substring asserted instead of the
+		// full failure text (long stderr is rune-truncated in error text).
+		needle                string
+		succeedAt, landAt     int
+		lagRead               bool
+		alterRead             func(*merge.PullRequest) error
+		cancel, cancelAtWrite bool
+		stopDuringRead        bool
 	}{
+		{name: "acknowledged write with stale head", events: "write read read", succeedAt: 1, lagRead: true},
+		{name: "lost acknowledgement with stale head", failure: "HTTP 503", events: "write read read", landAt: 1, lagRead: true},
 		{name: "network error and landed write", failure: "connection reset by peer", events: "write read", landAt: 1},
 		{name: "transient 503 verified still needed", failure: "HTTP 503", events: "write read write read", succeedAt: 2},
 		{name: "client timeout and landed write", failure: clientTimeout, events: "write read", landAt: 1},
@@ -1894,10 +1927,10 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 		{name: "403", failure: "HTTP 403", events: "write", wantError: "HTTP 403"},
 		{name: "404", failure: "HTTP 404", events: "write", wantError: "HTTP 404"},
 		{name: "422", failure: "HTTP 422", events: "write", wantError: "HTTP 422"},
-		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "PR read failed: fixture read failure", alterRead: func(_ *merge.PullRequest) error {
+		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "fixture read failure", alterRead: func(_ *merge.PullRequest) error {
 			return errors.New("fixture read failure")
 		}},
-		{name: "stop arrives but readback fails", failure: "HTTP 503", events: "write read", wantError: "PR read failed: fixture read failure",
+		{name: "stop arrives but readback fails", failure: "HTTP 503", events: "write read", wantError: "read delivery PR #17: fixture read failure",
 			stopDuringRead: true, alterRead: func(_ *merge.PullRequest) error {
 				return errors.New("fixture read failure")
 			}},
@@ -1922,6 +1955,25 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			return nil
 		}},
 		{name: "403 with awaiting-headers timeout text", failure: "forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", events: "write", wantError: "HTTP 403"},
+		{name: "statusless GraphQL landed", failure: statuslessGraphQL, events: "write read", landAt: 1},
+		{name: "statusless GraphQL not confirmed", failure: statuslessGraphQL, events: "write read", wantError: "PR body update not confirmed", needle: "GraphQL: Something went wrong while executing your query"},
+		{name: "statusless GraphQL human body", failure: statuslessGraphQL, events: "write read", wantError: "PR body update not confirmed", needle: "GraphQL: Something went wrong while executing your query", alterRead: func(pr *merge.PullRequest) error {
+			pr.Body = "Human edited body"
+			return nil
+		}},
+		{name: "statusless GraphQL read fails", failure: statuslessGraphQL, events: "write read", wantError: "fixture read failure", alterRead: func(_ *merge.PullRequest) error {
+			return errors.New("fixture read failure")
+		}},
+		{name: "statusless GraphQL wrong head", failure: statuslessGraphQL, events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadSHA = "different"
+			return nil
+		}},
+		{name: "statusless GraphQL wrong head branch", failure: statuslessGraphQL, events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadBranch = "different"
+			return nil
+		}},
+		{name: "statusless GraphQL with HTTP 403 mixed permanent", failure: statuslessGraphQL + " (HTTP 403)", events: "write", wantError: "HTTP 403"},
+		{name: "readback cancel at write callback", failure: statuslessGraphQL, events: "write", cancelAtWrite: true, needle: "GraphQL: Something went wrong while executing your query"},
 		{name: "cancellation during retry wait", failure: "HTTP 499", events: "write", cancel: true},
 		{name: "cancellation during client timeout retry wait", failure: clientTimeout, events: "write", cancel: true},
 	} {
@@ -1933,7 +1985,8 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			})
 			task := f.claimQueued()
 			pr := merge.PullRequest{Number: task.PRNumber, URL: "https://github.com/testorg/project/pull/17",
-				HeadSHA: head, HeadBranch: task.Branch, BaseBranch: f.repo.BaseBranch, State: "open", Body: "Old body"}
+				HeadSHA: head, HeadBranch: task.Branch, BaseBranch: f.repo.BaseBranch, State: "open", Body: "Old body",
+				SameRepositoryHead: true}
 			wantBody := buildPRBody(&task)
 			intent := "update_pr_body:" + head
 
@@ -1951,19 +2004,24 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			defer cancel()
 
 			var events []string
-			writes := 0
+			writes, reads := 0, 0
 			f.engine.GitHub = prBodyTestHost{
 				get: func(_ context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 					if repo.Repo != f.repo.Repo || number != task.PRNumber {
 						t.Fatalf("read used wrong PR identity: %s #%d", repo.Repo, number)
 					}
 					events = append(events, "read")
+					reads++
 					if tc.stopDuringRead {
 						if err := dialogueReply(ctx, f.db, task.ID, "Stop editing the PR body."); err != nil {
 							t.Fatal(err)
 						}
 					}
 					actual := pr
+					if tc.lagRead && reads == 1 {
+						actual.HeadSHA = strings.Repeat("a", 40)
+						actual.Body = "Body from the stale candidate"
+					}
 					if tc.alterRead != nil {
 						err := tc.alterRead(&actual)
 						return actual, err
@@ -1985,6 +2043,9 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 						return nil
 					}
 					writeErr := client.UpdatePRBody(ctx, repo, number, body)
+					if tc.cancelAtWrite {
+						cancel()
+					}
 					if tc.cancel {
 						timer := time.AfterFunc(20*time.Millisecond, cancel)
 						t.Cleanup(func() { timer.Stop() })
@@ -1992,19 +2053,32 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 					return writeErr
 				},
 			}
-			err := f.engine.syncPRBody(ctx, &task, f.repo, pr, head)
+			err := f.engine.syncPRBody(ctx, &task, f.repo, pr, head, true)
 			if got := strings.Join(events, " "); got != tc.events {
 				t.Fatalf("calls = %q, want %q (err=%v)", got, tc.events, err)
 			}
 			switch {
-			case tc.cancel:
-				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.failure) ||
-					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") {
+			case tc.cancel || tc.cancelAtWrite:
+				cause := tc.failure
+				if tc.needle != "" {
+					cause = tc.needle
+				}
+				// With a needle (long stderr truncated in the bounded text),
+				// the redaction property is the absence of the secret; the
+				// [REDACTED] marker itself sits beyond the truncation.
+				redacted := tc.needle != "" || strings.Contains(err.Error(), "[REDACTED]")
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), cause) ||
+					!redacted || strings.Contains(err.Error(), "ghp_secretFixture") {
 					t.Fatalf("expected cancellation with the redacted write cause, got %v", err)
 				}
 			case tc.wantError != "":
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), tc.failure) ||
-					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") ||
+				cause := tc.failure
+				if tc.needle != "" {
+					cause = tc.needle
+				}
+				redacted := tc.needle != "" || strings.Contains(err.Error(), "[REDACTED]")
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), cause) ||
+					!redacted || strings.Contains(err.Error(), "ghp_secretFixture") ||
 					strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), strings.Repeat("x", 240)) {
 					t.Fatalf("expected original bounded and redacted failure %q with %q, got %v", tc.failure, tc.wantError, err)
 				}
@@ -2266,4 +2340,40 @@ func TestCommitMergedTaskDurablyEnqueuesMergedMilestone(t *testing.T) {
 			t.Fatal("conflicting transition must not reach the transport")
 		}
 	})
+}
+
+func TestDeliveryReplayFrozenBaseChangeWithAncestry(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	frozen := f.originBase()
+	head := f.commitCandidate("candidate already contains new base")
+	f.seedPR17()
+	f.host.frozenBase = frozen
+	f.git(f.origin, "update-ref", "refs/heads/main", head, frozen)
+	intent := "update_pr_body:" + head
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, f.host.pr.URL
+		task.PRBody, task.ReviewedBaseSHA, task.ReviewRounds = "Body to replay", frozen, 2
+		task.PendingEffect = intent
+	})
+	task := f.claimQueued()
+	task, err := f.db.UpdateTask(f.ctx, task.ID, store.Running, func(t *store.Task) error {
+		t.ReconcileAction = "resume"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.engine.recoverEffect(f.ctx, &task, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.db.Task(f.ctx, task.ID)
+	if err != nil || current.State != store.Running || current.PendingEffect != "" ||
+		current.ReconcileAction != "" || current.ReviewedBaseSHA != "" || current.ReviewRounds != 2 ||
+		current.BaseDriftRounds != 1 || current.PRNumber != 17 || f.host.bodyEdits != 0 {
+		t.Fatalf("replay did not retire the stale frozen intent: task=%+v body edits=%d err=%v", current, f.host.bodyEdits, err)
+	}
+	mail, err := f.db.PendingActorMessages(f.ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(mail) != 1 || mail[0].Kind != store.MailboxBaseBranchStale {
+		t.Fatalf("drift mailbox = %+v, error = %v", mail, err)
+	}
 }

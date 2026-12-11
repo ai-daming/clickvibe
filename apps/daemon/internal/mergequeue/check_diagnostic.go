@@ -28,19 +28,22 @@ type checkFailure struct {
 func (e *checkFailure) Error() string { return ErrCheckFailed.Error() + ": " + e.summary }
 func (e *checkFailure) Unwrap() error { return ErrCheckFailed }
 
-// checkOutput captures the last bytes from the shared stdout/stderr writer.
-// An extra byte tells us whether the retained output begins mid-line.
+// checkOutput captures the last bytes written to a diagnostic tail.
+// An extra byte tells us whether the retained output begins mid-line. The
+// full flag records that at least one byte has scrolled out of the window,
+// so earlier records are no longer part of the tail.
 type checkOutput struct {
 	buf   [checkOutputLimit + 1]byte
 	start int
 	size  int
+	full  bool
 }
 
 func (b *checkOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	if n >= len(b.buf) {
 		copy(b.buf[:], p[n-len(b.buf):])
-		b.start, b.size = 0, len(b.buf)
+		b.start, b.size, b.full = 0, len(b.buf), true
 		return n, nil
 	}
 	end := (b.start + b.size) % len(b.buf)
@@ -49,6 +52,9 @@ func (b *checkOutput) Write(p []byte) (int, error) {
 	overflow := max(0, b.size+n-len(b.buf))
 	b.start = (b.start + overflow) % len(b.buf)
 	b.size += n - overflow
+	if overflow > 0 {
+		b.full = true
+	}
 	return n, nil
 }
 
@@ -69,6 +75,13 @@ func (b *checkOutput) completeLines() string {
 		_, complete, _ = strings.Cut(complete, "\n")
 	}
 	return complete
+}
+
+// terminatedLines drops the last record if the stream never completed it.
+// Overflow recovery must not promote an unfinished fragment as a cause.
+func (b *checkOutput) terminatedLines() string {
+	lines := b.completeLines()
+	return lines[:strings.LastIndexByte(lines, '\n')+1]
 }
 
 var privateKeyBegin = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----`)
@@ -135,11 +148,11 @@ func (r *checkRedactor) add(value string) {
 
 var terminalSequence = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
-func (r checkRedactor) redact(raw string) string {
-	safe := r.redactValues(raw)
-	// Normalize the printable view and check it too. Terminal controls can
-	// split a known value or an assignment key without changing how it looks.
-	printable := strings.Map(func(r rune) rune {
+// printableDiagnostic normalizes terminal escapes and control characters so
+// markers obscured by ANSI sequences still compare equal to their plain
+// form, mirroring how redaction inspects diagnostic text.
+func printableDiagnostic(raw string) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n':
 			return r
@@ -150,7 +163,14 @@ func (r checkRedactor) redact(raw string) string {
 		default:
 			return r
 		}
-	}, terminalSequence.ReplaceAllString(safe, ""))
+	}, terminalSequence.ReplaceAllString(raw, ""))
+}
+
+func (r checkRedactor) redact(raw string) string {
+	safe := r.redactValues(raw)
+	// Normalize the printable view and check it too. Terminal controls can
+	// split a known value or an assignment key without changing how it looks.
+	printable := printableDiagnostic(safe)
 	if printable != safe {
 		return r.redactValues(printable)
 	}
@@ -216,11 +236,31 @@ var genericFailure = regexp.MustCompile(`(?i)^[\s-]*(?:fail(?:ed|ure)?|error)[\s
 // timestamps, and decimal durations.
 var sourceDiagnostic = regexp.MustCompile(`^(?:[A-Za-z]:)?[\\/]?(?:[\w.-]+[\\/])*[A-Za-z0-9_][\w.-]*\.[A-Za-z][\w.-]*:[0-9]+(?::[0-9]+)?:[ \t]\S`)
 
+// checkSummaryTier ranks how a summary line was selected from the tail.
+type checkSummaryTier int
+
+const (
+	// checkSummaryNone means the tail held no usable text at all.
+	checkSummaryNone checkSummaryTier = iota
+	// checkSummaryFallback is the latest ordinary line: unranked chatter.
+	checkSummaryFallback
+	// checkSummaryRanked is an explicit error, aggregate status, failure
+	// word, assertion pair or anchored source diagnostic.
+	checkSummaryRanked
+)
+
 // checkFailureSummary scans the tail in reverse so the latest evidence wins
 // within each tier: explicit strong errors return immediately, then failure
 // words, assertion pairs, and anchored source diagnostics, then aggregate
 // status lines ahead of ordinary text in the fallback.
 func checkFailureSummary(tail string) string {
+	line, _ := checkFailureSummaryTier(tail)
+	return line
+}
+
+// checkFailureSummaryTier is checkFailureSummary with the selection tier, so
+// callers can tell a ranked cause from unranked chatter.
+func checkFailureSummaryTier(tail string) (string, checkSummaryTier) {
 	lines := strings.Split(tail, "\n")
 	var fallback, aggregate, failure string
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -229,7 +269,7 @@ func checkFailureSummary(tail string) string {
 			continue
 		}
 		if explicitFailure.MatchString(line) {
-			return boundCheckSummary(line)
+			return boundCheckSummary(line), checkSummaryRanked
 		}
 		if aggregateStatus.MatchString(line) {
 			if aggregate == "" {
@@ -245,12 +285,36 @@ func checkFailureSummary(tail string) string {
 		}
 	}
 	if failure != "" {
-		return boundCheckSummary(failure)
+		return boundCheckSummary(failure), checkSummaryRanked
 	}
 	if aggregate != "" {
-		return boundCheckSummary(aggregate)
+		return boundCheckSummary(aggregate), checkSummaryRanked
 	}
-	return boundCheckSummary(fallback)
+	if fallback == "" {
+		return "", checkSummaryNone
+	}
+	return boundCheckSummary(fallback), checkSummaryFallback
+}
+
+// selectCheckSummary ranks complete stream records when both streams
+// contributed to an overflowing tail. The shared tail still determines
+// whether the first stderr record was evicted and can serve as a fallback.
+func selectCheckSummary(safe string, overflowed bool, early, exit, streamTails string) string {
+	summaryTail := safe
+	if streamTails != "" {
+		summaryTail = streamTails
+	}
+	summary, tier := checkFailureSummaryTier(summaryTail)
+	if tier == checkSummaryRanked {
+		return summary
+	}
+	if tier == checkSummaryFallback && overflowed && early != "" && !strings.Contains(safe, early) {
+		return early
+	}
+	if summary == "" {
+		return ""
+	}
+	return summary + " (" + exit + ")"
 }
 
 func boundCheckSummary(line string) string {

@@ -49,8 +49,10 @@ func (e leadMetadataDeliveryError) Unwrap() error { return e.cause }
 // markers, and an all-done journal is handed back to the proven push:head
 // record without any new write. recovering marks an admitted recovery of the
 // journaled update_github_metadata effect, where only that exact record may
-// already be pending.
-func (e *Engine) deliverLeadGitHubEdits(ctx context.Context, task *store.Task, repo config.Repo, head string, recovering bool) error {
+// already be pending. branchConfirmed reports that the caller has just
+// proven the remote branch tip at the exact head, so the narrow metadata
+// reads below reuse that proof instead of looking the branch up again.
+func (e *Engine) deliverLeadGitHubEdits(ctx context.Context, task *store.Task, repo config.Repo, head string, recovering, branchConfirmed bool) error {
 	rows, err := e.pendingLeadGitHubEdits(ctx, task.ID)
 	if err != nil {
 		return err
@@ -66,11 +68,53 @@ func (e *Engine) deliverLeadGitHubEdits(ctx context.Context, task *store.Task, r
 		return fmt.Errorf("lead github metadata edits are journaled but the GitHub client does not support metadata delivery")
 	}
 	for _, row := range rows {
-		if err := e.deliverOneLeadEdit(ctx, mc, task, repo, head, row, recovering); err != nil {
+		if err := e.deliverOneLeadEdit(ctx, mc, task, repo, head, row, recovering, branchConfirmed); err != nil {
 			return leadMetadataDeliveryError{field: row.Field, cause: err}
 		}
 	}
 	return e.handBackLeadGitHubEdits(ctx, task, head)
+}
+
+// readCandidatePRMetadata reads the narrow metadata projection of the
+// recorded PR at the pushed-candidate boundary. Positive same-repository
+// proof, the recorded number, URL, head/base branches and open state are
+// definitive identity requirements even on a first matching snapshot; only
+// the head SHA may trail the just-confirmed push as a lagging projection,
+// so a mismatching head converges through convergeOpenPR with this narrow
+// reader while reusing the caller's authoritative branch proof.
+func (e *Engine) readCandidatePRMetadata(ctx context.Context, mc leadMetadataClient, task *store.Task,
+	repo config.Repo, head string, branchConfirmed bool) (merge.PullRequest, error) {
+	pr, err := mc.GetPRMetadata(ctx, repo, task.PRNumber)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if mismatch := narrowPRIdentityMismatch(task, repo, pr); mismatch != "" {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d does not match the recorded task identity (%s)", task.PRNumber, mismatch)
+	}
+	if pr.HeadSHA == head {
+		return pr, nil
+	}
+	return e.convergeOpenPR(ctx, task, repo, pr, head, branchConfirmed, mc.GetPRMetadata)
+}
+
+// narrowPRIdentityMismatch names the first definitively mismatching identity
+// field of a narrow metadata snapshot, with its expected and actual values.
+func narrowPRIdentityMismatch(task *store.Task, repo config.Repo, pr merge.PullRequest) string {
+	switch {
+	case pr.Number != task.PRNumber:
+		return fmt.Sprintf("number expected #%d, got #%d", task.PRNumber, pr.Number)
+	case !pr.SameRepositoryHead:
+		return "same repository head unconfirmed"
+	case pr.HeadBranch != task.Branch:
+		return fmt.Sprintf("head branch expected %s, got %s", task.Branch, pr.HeadBranch)
+	case pr.BaseBranch != repo.BaseBranch:
+		return fmt.Sprintf("base branch expected %s, got %s", repo.BaseBranch, pr.BaseBranch)
+	case pr.URL == "":
+		return "missing URL"
+	case pr.State != "open":
+		return "open state changed to " + snapshotState(pr.State)
+	}
+	return ""
 }
 
 // pendingLeadGitHubEdits reads the task's still-pending journaled edits,
@@ -122,7 +166,7 @@ func (e *Engine) handBackLeadGitHubEdits(ctx context.Context, task *store.Task, 
 // only on proof. An unproven write retains the journal and surfaces the
 // original bounded cause — never a blind replay.
 func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, task *store.Task,
-	repo config.Repo, head string, row store.LeadGitHubEditRow, recovering bool) error {
+	repo config.Repo, head string, row store.LeadGitHubEditRow, recovering, branchConfirmed bool) error {
 	if row.Candidate != "" && row.Candidate != head {
 		return fmt.Errorf("%w: %s edit is bound to a different candidate", store.ErrLeadEditConflict, row.Field)
 	}
@@ -154,13 +198,9 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 			}
 			return issue.Body, nil
 		}
-		pr, err := mc.GetPRMetadata(ctx, repo, row.PRNumber)
+		pr, err := e.readCandidatePRMetadata(ctx, mc, task, repo, head, branchConfirmed)
 		if err != nil {
 			return "", err
-		}
-		if pr.Number != row.PRNumber || !pr.SameRepositoryHead || pr.HeadBranch != task.Branch ||
-			pr.BaseBranch != repo.BaseBranch || pr.URL == "" || pr.State != "open" || pr.HeadSHA != head {
-			return "", fmt.Errorf("PR #%d does not match the recorded task identity and the pushed candidate", row.PRNumber)
 		}
 		return pr.Title, nil
 	}
@@ -181,12 +221,10 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 		return conflict
 	}
 	if row.Field == store.LeadEditIssueBody && row.PRNumber > 0 {
-		pr, err := mc.GetPRMetadata(ctx, repo, row.PRNumber)
-		if err != nil {
+		// The same pushed-candidate boundary as the title read: a lagging
+		// head projection converges instead of rejecting the first snapshot.
+		if _, err := e.readCandidatePRMetadata(ctx, mc, task, repo, head, branchConfirmed); err != nil {
 			return err
-		}
-		if !matchesTaskPR(task, repo, pr, head) || !pr.SameRepositoryHead || pr.State != "open" {
-			return errors.New("the recorded PR no longer identifies the open candidate for the Issue edit")
 		}
 	}
 	if recovering && e.Worktrees != nil {
@@ -509,7 +547,7 @@ func (e *Engine) returnUnsentMetadataToLead(ctx context.Context, task *store.Tas
 		if !routed {
 			return nil
 		}
-		message := "GitHub metadata delivery stopped before writing the remaining fields. " + publicLeadReply(ctx, tx, current, cause.Error())
+		message := "GitHub metadata delivery stopped before writing the remaining fields. " + publicLeadReply(cause.Error())
 		if err := enqueueLeadMetadataFact(tx, task.ID, message, "", head); err != nil {
 			return err
 		}

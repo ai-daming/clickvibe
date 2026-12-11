@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,9 +20,11 @@ type leadDecisionPlan struct {
 	GitHubScope *leadGitHubScope `json:"github_scope,omitempty"`
 }
 
-func publicLeadReply(ctx context.Context, source audit.ReplySource, task store.Task, summary string) string {
-	privacy, _ := audit.LoadPrivacy(ctx, source, task)
-	return summarizeExecutionError(privacy.Text(summary).String())
+// publicLeadReply renders one Lead summary for the public reply surface: the
+// stateless outbound privacy policy redacts credential and path shapes and
+// bounds the text; quoted human text renders like any other field.
+func publicLeadReply(summary string) string {
+	return summarizeExecutionError((audit.Privacy{}).Text(summary).String())
 }
 
 func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEvent, verdict leadResult) error {
@@ -33,7 +34,7 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 	if strings.TrimSpace(summary) == "" {
 		summary = "A human decision is required."
 	}
-	event.Text = publicLeadReply(c.ctx, c.config.Store, c.task, summary)
+	event.Text = publicLeadReply(summary)
 
 	disposition, actorAction := store.LeadDecisionPending, leadDone
 	if verdict.Status == "answer" || verdict.Status == "needs_input" {
@@ -65,6 +66,11 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		}
 		switch verdict.Status {
 		case "answer":
+			if plan.GitHubScope != nil && plan.GitHubScope.reviewHandoff && len(plan.GitHubScope.Fields) > 0 {
+				// Continue the automatic review handoff with the authorization
+				// recorded. The normal nudge starts the edit proposal turn.
+				break
+			}
 			if c.config.Answer == nil {
 				return errors.New("answer callback is unavailable")
 			}
@@ -97,13 +103,13 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 			settledState = current.State
 			accepted.Outcome = settledState
 		}
-		if err := tx.AcceptLeadDecision(accepted, publicLeadReply(c.ctx, tx, task, summary)); err != nil {
+		if err := tx.AcceptLeadDecision(accepted, publicLeadReply(summary)); err != nil {
 			return err
 		}
 		if verdict.Status == "answer" && settledState == store.Running && len(c.runningWorkerIDs()) == 0 {
 			message := "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete."
 			if plan.GitHubScope != nil {
-				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
+				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. For an authorized edit, cite that turn as authorization_turn_id in github_edits on done. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
 			}
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{"message": message})
 		}

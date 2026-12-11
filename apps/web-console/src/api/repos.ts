@@ -1,10 +1,14 @@
 import type { ApiFailure } from '@/lib/api-error'
 import { getJsonResponse, type JsonGetOptions, writeJson } from '@/lib/http'
+import { readBranchName } from '@/lib/wire-fields'
 
 type RepoRequest = Omit<JsonGetOptions, 'path'> & { repo: string }
 
-interface RepoConfig {
-  config: Record<string, unknown>
+export interface RepoConfig {
+  config: Record<string, unknown> & {
+    base_branch?: string | undefined
+    protected_branches?: string[] | undefined
+  }
   etag: string
 }
 
@@ -33,7 +37,19 @@ function configResult(data: unknown, header: string | null, status: number): Rep
     // A proxy can weaken the response header while the JSON ETag stays strong.
     const bodyEtag = 'etag' in data ? data.etag : undefined
     const etag = isStrongEtag(header) ? header : isStrongEtag(bodyEtag) ? bodyEtag : undefined
-    if (etag !== undefined) return { config: data.config as Record<string, unknown>, etag }
+    if (etag !== undefined) {
+      const config = data.config as Record<string, unknown>
+      return {
+        config: {
+          ...config,
+          base_branch: readBranchName(config.base_branch),
+          protected_branches: Array.isArray(config.protected_branches)
+            ? config.protected_branches.filter((rule): rule is string => typeof rule === 'string' && rule.trim() !== '')
+            : undefined,
+        },
+        etag,
+      }
+    }
   }
   throw {
     kind: 'malformed',

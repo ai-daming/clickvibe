@@ -59,7 +59,7 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 	issue := discovery.Issue{Repo: "test/prompts", Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
 	// The prompt is hard-wrapped; match guidance on normalized whitespace.
-	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "diff")), " ")
+	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "base-sha", "head-sha", legacyVerdictInstruction)), " ")
 	for _, want := range []string{
 		// The frozen candidate binding and its rendered passing job stay attached.
 		"Frozen base SHA: base-sha",
@@ -81,12 +81,58 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 }
 
+// Issue #425: the reviewer prompt carries the review gate's authoritative
+// frozen base and candidate head and no patch text: the reviewer reads the
+// committed change on demand through the fixed explicit Git range.
+func TestReviewerPromptUsesGateRangeInsteadOfAttachedDiff(t *testing.T) {
+	const patchLine = "@@ -1,2 +1,900 @@ unique removed hunk content"
+	pr := merge.PullRequest{Number: 42, HeadSHA: "snapshot-head", BaseSHA: "snapshot-base",
+		ChecksGreen: true, Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}}
+	prompt := reviewerPrompt("skill", discovery.Issue{Number: 7}, pr, nil, store.Task{}, "frozen-base", "frozen-head", legacyVerdictInstruction)
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt = strings.Join(strings.Fields(prompt), " ")
+	for _, want := range []string{
+		// The gate's frozen endpoints are authoritative over the PR snapshot SHAs.
+		"Frozen base SHA: frozen-base",
+		"Frozen head SHA: frozen-head",
+		// Full inventory plus bounded traversal, explicit revisions and "--".
+		"git diff --name-status -M frozen-base frozen-head --",
+		"git diff -M --stat frozen-base frozen-head -- <path>",
+		"git diff -M frozen-base frozen-head -- <path>",
+		"git show frozen-head:<path>",
+		// Renames and deletions stay covered by the inventory command.
+		"renames list both the old and new path, deletions",
+		// Two-dot versus the old triple-dot semantics is explained.
+		"the two-dot form above names exactly the same change as the",
+		"old merge-base (triple-dot) range",
+		// Re-review starts from the prior findings.
+		"On re-review, first reproduce every prior finding at frozen-head",
+		// Missing or unreadable Git evidence stays bounded and redacted.
+		"bounded, single-line, redacted cause as MISSING evidence",
+		"never bypass an approval or merge gate",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("reviewer prompt is missing Git range guidance %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"Exact committed diff:", // the eager full-patch attachment (#425)
+		"snapshot-base",         // PR snapshot SHAs never replace the frozen gate values
+		"snapshot-head",
+		patchLine, // no raw patch text may ride along
+	} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("reviewer prompt kept stale diff attachment %q", stale)
+		}
+	}
+}
+
 func TestReviewerPromptExampleParsesAuditEvidence(t *testing.T) {
 	skill, err := review.LoadSkill("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "")
+	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "base-sha", "head-sha", legacyVerdictInstruction)
 	_, example, found := strings.Cut(prompt, "Return one JSON object, with no Markdown fences:\n")
 	if !found {
 		t.Fatal("reviewer prompt omitted the JSON verdict example")
@@ -195,8 +241,9 @@ func TestLeadPromptBaselineSyncAnchors(t *testing.T) {
 		"base_branch_stale mailbox event, confirm no worker is running",
 		"fetch origin/release/326",
 		"merge it into the task branch in the Lead worktree",
-		"targeted conflict or interface fixes",
-		"Resolve conflicts, run targeted integration checks on the merged result against the refreshed base, and report done again",
+		"Delegate any conflict fixes to a Worker",
+		"run targeted integration checks on the merged result against the refreshed base",
+		"report done again",
 		"Sync rounds do not consume review rounds",
 		fmt.Sprintf("after %d consecutive drifts", maxBaseDriftRounds),
 		"Never rewrite published history",
@@ -226,5 +273,245 @@ func TestLeadPromptDesignResetDelegatesRepro(t *testing.T) {
 	}
 	if strings.Contains(prompt, "Verify the original repro") {
 		t.Fatal("design reset prompt still tells Lead to verify the original repro directly")
+	}
+}
+
+// Issue #413: Lead delegates all edits and uses talk for free-form peer
+// conversation distinct from formal send dispatch.
+func TestLeadPromptDocumentsTalkAndDelegatedEdits(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 413, Title: "Fixture", Body: "Fix it.", State: "open"}
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"Delegate all code and test edits, including small interface fixes and baseline or cherry-pick conflict fixes, to Workers",
+		"integrate verified Worker commits and check the integrated result",
+		"send is Lead-only",
+		"cv-worker talk WORKER_ID --message TEXT (or --message-file PATH)",
+		"free-form conversation with a worker on any topic",
+		"Talk proactively or reply when useful",
+		"Proactively notify a Worker when its scope, interfaces, or dependencies change materially",
+		"does not limit ordinary communication",
+		"talk does not replace formal dispatch",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing talk guidance %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Make only targeted conflict or interface fixes") {
+		t.Fatal("lead prompt kept the Lead-side code edit exception")
+	}
+}
+
+// Issue #413: Workers see the controller roster, can query it on demand, and
+// can talk to the Lead or a same-task peer mid-turn without suspending work.
+func TestWorkerAssignmentPromptDocumentsTeamAndTalk(t *testing.T) {
+	spec := WorkerSpec{Label: "talk", Prompt: "Implement the assignment."}
+	prompt := workerAssignmentPrompt(spec, config.Role{Backend: config.BackendPi, Model: "test"})
+	for _, want := range []string{
+		"The controller sends your initial team roster with this assignment",
+		"cv-worker team on demand",
+		"cv-worker talk lead --message TEXT (or --message-file PATH)",
+		"or cv-worker talk WORKER_ID for a same-task peer",
+		"free-form message on any topic (greetings, questions, notes)",
+		"Replies are optional",
+		"Keep working while awaiting a reply",
+		"do not suspend your turn",
+		"talk is ordinary conversation, not formal dispatch",
+		"formal send is Lead-only",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("worker prompt is missing team or talk guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: an ordinary material decision speaks plain Chinese to the
+// decision-maker, leads with progress/blocker/why-human, explains technical
+// identifiers only when they change the decision, and states each option's
+// outcome and trade-off with one explicit recommendation. Recoverable work
+// stays with the Lead instead of being escalated.
+func TestLeadPromptNeedsInputPlainChineseDecisionContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// The existing wire shape stays documented unchanged.
+		`{"status":"needs_input","question":"<question>","options":["<option>"]}`,
+		// Plain-language, decision-oriented question contract.
+		"Write the question and every option in concise plain Chinese",
+		"start with the progress, the concrete blocker, and why you cannot decide or fix it alone",
+		"Avoid low-level jargon",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Options carry outcomes, trade-offs, and one explicit recommendation.
+		"state each option's outcome and concrete trade-off",
+		"recommend one with a one-sentence reason so the human can confirm by reply",
+		// Recoverable work stays with the Lead instead of the human.
+		"Steer or redispatch recoverable work yourself; escalate only when a human must decide or act",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing plain-Chinese needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: needs_input triggered by a human-owned blocker (cherry-pick or
+// baseline merge conflict, failed worker) still names the phase, keeps one
+// bounded redacted cause without credentials or private log content, gives an
+// actionable human request, and offers only options valid for the current
+// state and pending effect.
+func TestLeadPromptNeedsInputHumanOwnedFailureContract(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"cherry-pick or baseline merge conflict or a failed worker reaches a human-owned blocker",
+		"Name the phase",
+		"a bounded specific single-line redacted cause",
+		"specific single-line redacted cause",
+		"an actionable human request",
+		"omit credentials and private log content",
+		"offer only options valid for the current state and pending effect",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing human-owned failure needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: a confirmed external CI blocker escalates immediately with the
+// existing options:[] JSON compatibility and no invented options; the question
+// is concise plain Chinese naming the failed check and the human recovery
+// step, with one bounded redacted cause and the remote-write safeguard kept.
+func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
+	// The brief is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(ciRepairBrief), " ")
+	for _, want := range []string{
+		// Immediate escalation keeps the existing JSON compatibility: confirmed
+		// external blockers go out with empty options.
+		"immediately return",
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+		// The escalation names the CI repair phase and speaks without
+		// low-level jargon so a non-expert can act on it.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
+		// The question is plain Chinese naming the check, the human recovery
+		// step, and why only a person can perform it.
+		"concise plain Chinese",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"name the failed check and the actionable recovery step in the question",
+		"briefly explain a technical identifier only when it changes the decision",
+		// Redaction and remote-write safeguards stay intact.
+		"single-line redacted cause",
+		"omit credential values and private log content",
+		"The daemon owns all remote writes",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("ci repair brief is missing external blocker needs_input guidance %q", want)
+		}
+	}
+}
+
+// Issue #418: for the usual repo config (no Git merge queue) the rendered
+// Lead prompt itself carries the ciRepairBrief escalation wording, so the
+// production inclusion path is covered, not just the standalone constant.
+// #435: the Claude verdict instruction names the provided output schema
+// without prohibiting ordinary prose, and the non-queue path still selects
+// the pending-CI premise when required checks are genuinely pending.
+func TestQueueAwareReviewerPromptClaudePremiseAndSchema(t *testing.T) {
+	issue := discovery.Issue{Repo: "test/prompts", Number: 435, Title: "Fixture", Body: "Fix it.", State: "open"}
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main",
+		Roles: config.Roles{Reviewer: config.Role{Backend: config.BackendClaude, Model: "claude"}}}
+	pending := merge.PullRequest{HeadSHA: "head-sha", ChecksGreen: false, ChecksPending: true,
+		Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "IN_PROGRESS"}}}
+	green := merge.PullRequest{HeadSHA: "head-sha", ChecksGreen: true,
+		Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}}
+
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	// Ordinary non-queue repo with pending required checks: pending premise
+	// plus the structured Claude instruction, never the legacy JSON example.
+	prompt := norm(queueAwareReviewerPrompt(repo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"The required GitHub checks for this exact candidate are still pending",
+		"Deliver the verdict using the provided output schema",
+		"Include breakerState and scopeAudit when reporting an audit",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("Claude pending prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Return one JSON object") {
+		t.Fatal("Claude prompt kept the legacy bare-JSON instruction")
+	}
+	// Legacy green route keeps the Claude schema instruction too.
+	legacy := norm(queueAwareReviewerPrompt(repo, "skill", issue, green, nil, store.Task{}, "head-sha", "base-sha"))
+	if !strings.Contains(legacy, "Deliver the verdict using the provided output schema") ||
+		strings.Contains(legacy, "The required GitHub checks") || strings.Contains(legacy, "Return one JSON object") {
+		t.Fatalf("legacy Claude route lost the schema instruction or gained a wrong premise: %s", legacy)
+	}
+
+	// Legacy backends keep their exact pre-existing premise and instruction.
+	piRepo := repo
+	piRepo.Roles.Reviewer = config.Role{Backend: config.BackendPi, Model: "test-model"}
+	piPending := norm(queueAwareReviewerPrompt(piRepo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"The required GitHub checks for this exact candidate are still pending",
+		"Return one JSON object, with no Markdown fences",
+	} {
+		if !strings.Contains(piPending, want) {
+			t.Fatalf("legacy pending reviewer prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(piPending, "provided output schema") {
+		t.Fatal("legacy backend prompt wrongly received the Claude schema instruction")
+	}
+
+	// Native Git merge queue: the queue premise stays and Claude keeps the
+	// structured instruction; the pending premise never appears.
+	queueRepo := repo
+	queueRepo.GitMergeQueue = &config.GitMergeQueue{}
+	queuePrompt := norm(queueAwareReviewerPrompt(queueRepo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"This repository uses the native Git merge queue",
+		"Deliver the verdict using the provided output schema",
+	} {
+		if !strings.Contains(queuePrompt, want) {
+			t.Fatalf("queue Claude prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(queuePrompt, "The required GitHub checks") {
+		t.Fatal("queue prompt wrongly carried the pending-CI premise")
+	}
+	queuePi := piRepo
+	queuePi.GitMergeQueue = &config.GitMergeQueue{}
+	queuePiPrompt := norm(queueAwareReviewerPrompt(queuePi, "skill", issue, green, nil, store.Task{}, "head-sha", "base-sha"))
+	if !strings.Contains(queuePiPrompt, "This repository uses the native Git merge queue") ||
+		!strings.Contains(queuePiPrompt, "Return one JSON object") {
+		t.Fatalf("queue Pi prompt lost its premise or formatting guidance: %s", queuePiPrompt)
+	}
+}
+
+func TestLeadPromptIncludesCiRepairExternalBlockerWording(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		// Phase naming and plain-Chinese structure survive rendering.
+		"Name the CI repair phase",
+		"Avoid low-level jargon",
+		"the progress so far, the concrete blocked check, and the human recovery action plus why only a person can perform it",
+		"name the failed check and the actionable recovery step in the question",
+		// The escalation JSON keeps empty options for confirmed blockers.
+		`{"status":"needs_input","question":"`,
+		`"options":[]}`,
+		"without inventing options",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("rendered lead prompt is missing ci repair needs_input guidance %q", want)
+		}
 	}
 }

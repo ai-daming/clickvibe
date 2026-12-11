@@ -38,6 +38,7 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 			host.pr.Checks = []merge.CheckEvidence{{Name: "integration", Conclusion: "SUCCESS"}}
 			verdict := approvingVerdict(t)
 			verdict.Decision, verdict.DecisionBrief = tc.decision, "Fixture requires human attention."
+			verdict.Findings = []string{}
 			wantTrips := 0
 			if tc.designTrip {
 				repo.MaxReviewRounds, repo.MaxConsecutiveDesignTrips = 3, 1
@@ -61,7 +62,17 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantRounds := 0
-			if tc.decision != review.Wait {
+			if tc.decision == review.Wait {
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					return engine.routeLeadAnswer(tx, task, leadResult{Status: "answer", Summary: "The remaining blocker needs human input."})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				task, err = engine.Store.Task(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
 				wantRounds = 1
 			}
 			if task.State != store.NeedsInput || task.ResumeState != tc.resume || task.ReviewReport != string(raw) ||
@@ -107,8 +118,8 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 
 			wantItems := slices.Clone(history.Requirements)
 			if tc.head != binding.CandidateSHA {
-				wantItems[1].Complete = false
-				wantItems[1].Deficit = "requires a successful matching CI job on this candidate"
+				wantItems[0].Complete, wantItems[0].Deficit = false, "requires manual evidence recorded on the exact reviewed candidate"
+				wantItems[1].Complete, wantItems[1].Deficit = false, "requires a fresh CI snapshot showing a successful matching job on this candidate"
 			}
 			wantIndependent, wantAcceptance := store.MergeEvidenceMissing, store.MergeEvidenceMissing
 			if tc.decision == review.Approve {

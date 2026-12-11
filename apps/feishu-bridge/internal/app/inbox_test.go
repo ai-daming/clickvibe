@@ -597,3 +597,213 @@ func TestInboxAliasBridgePreservesFailureAndAckOrder(t *testing.T) {
 		t.Fatalf("expected one recorded turn per routed message despite ack retry, got %d: %v", len(turns), err)
 	}
 }
+
+// TestInboxAdmissionRecordsDurableTimelineEvidence is the issue #417 inbox
+// contract: an admitted bound-topic reply records its topic-timeline row at
+// admission — outside inbound_events, so the evidence survives inbox
+// completion (which erases the payload) and retries — while duplicates,
+// other chats and alias-free messages never invent rows.
+func TestInboxAdmissionRecordsDurableTimelineEvidence(t *testing.T) {
+	ctx := t.Context()
+	h := newInboxHarness(t, inboxDaemonTransport(nil))
+
+	msg := baseMessage("reply-event", "om_reply", testRequester, time.Now())
+	msg.RootID, msg.ThreadID, msg.Text = "om_card_topic", "om_card_thread", "用方案A"
+	h.admit(t, ctx, msg)
+
+	rows := func() int {
+		var n int
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=? AND message_id=?", testBotName, msg.MessageID).Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := rows(); n != 1 {
+		t.Fatalf("admission recorded %d timeline rows", n)
+	}
+	var rootID, threadID string
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT root_id, thread_id FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, msg.MessageID).Scan(&rootID, &threadID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rootID != "om_card_topic" || threadID != "om_card_thread" {
+		t.Fatalf("aliases lost: %q %q", rootID, threadID)
+	}
+	// The normalized Feishu CreateTime rides along as the comparable server
+	// creation fact (issue #417 review), beside the local admission instant.
+	var localAt, remoteAt int64
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT created_at, remote_created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, msg.MessageID).Scan(&localAt, &remoteAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if remoteAt != msg.CreatedAt.UnixMilli() {
+		t.Fatalf("inbound server creation fact = %d, want the normalized CreateTime %d", remoteAt, msg.CreatedAt.UnixMilli())
+	}
+	if remoteAt == 0 || localAt == 0 {
+		t.Fatalf("timeline timestamps missing: local=%d remote=%d", localAt, remoteAt)
+	}
+
+	// The evidence outlives inbox completion, which erases inbound payloads.
+	h.pollInbound(t, ctx)
+	var payload []byte
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT payload FROM inbound_events WHERE bot=? AND event_id=?",
+			testBotName, "reply-event").Scan(&payload)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("completed inbound payload not erased: %d bytes", len(payload))
+	}
+	if n := rows(); n != 1 {
+		t.Fatalf("completion lost the timeline row: %d", n)
+	}
+
+	// Redelivery and duplicates stay one row.
+	msg2 := msg
+	msg2.EventID = "reply-event-replay"
+	h.admit(t, ctx, msg2)
+	if n := rows(); n != 1 {
+		t.Fatalf("duplicate message invented evidence: %d", n)
+	}
+
+	// A repeated event ID carrying a different message is a dedup no-op on
+	// both tables: the anomalous message invents no observation.
+	swapped := baseMessage("reply-event", "om_swapped", testRequester, time.Now())
+	swapped.RootID, swapped.ThreadID, swapped.Text = "om_card_topic", "om_card_thread", "冒名消息"
+	h.admit(t, ctx, swapped)
+	if n := rows(); n != 1 {
+		t.Fatalf("reused event ID invented evidence for another message: %d", n)
+	}
+	if pending := h.pendingInbound(t, ctx); pending["om_swapped"] {
+		t.Fatal("reused event ID durably admitted a different message")
+	}
+
+	// Alias-free and foreign-chat messages never match a topic.
+	plain := baseMessage("plain-event", "om_plain", testRequester, time.Now())
+	plain.Text = "闲聊"
+	h.admit(t, ctx, plain)
+	foreign := baseMessage("foreign-event", "om_foreign", testRequester, time.Now())
+	foreign.ChatID = "oc_other"
+	foreign.RootID = "om_card_topic"
+	foreign.Text = "别的群"
+	h.admit(t, ctx, foreign)
+	var total int
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=?", testBotName).Scan(&total)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("alias-free or foreign-chat evidence recorded: %d rows", total)
+	}
+}
+
+// TestInboxAdmissionRedeliveryRepairsLegacyEvidenceWithoutReenqueue covers
+// the legacy repair policy (issue #417 review): a row the prior two-step
+// implementation admitted WITHOUT evidence is healed by the matching
+// redelivery — same bot, event ID and message ID — keeping the original
+// local admission instant, never rewriting an existing observation, never
+// re-enqueuing a completed event, and never matching a different message.
+func TestInboxAdmissionRedeliveryRepairsLegacyEvidenceWithoutReenqueue(t *testing.T) {
+	ctx := t.Context()
+	h := newInboxHarness(t, inboxDaemonTransport(nil))
+	admittedAt := time.Now().Add(-time.Minute)
+
+	legacy := baseMessage("legacy-event", "om_legacy", testRequester, admittedAt)
+	legacy.RootID, legacy.ThreadID, legacy.Text = "om_legacy_topic", "om_legacy_thread", "修复前入场"
+	// The prior implementation: inbox admission only, no evidence row.
+	if _, err := h.db.AdmitInbound(ctx, store.Inbound{
+		Bot: testBotName, EventID: legacy.EventID, MessageID: legacy.MessageID,
+		Payload: mustJSONMsg(t, legacy),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The redelivery through the real callback repairs the evidence once,
+	// keeping the stored admission instant and the redelivery's server fact.
+	callback := h.app.onMessage(testBotName, h.app.Config.Bots[testBotName])
+	if err := callback(ctx, legacy); err != nil {
+		t.Fatalf("legacy redelivery failed: %v", err)
+	}
+	var legacyCount int64
+	var rootID, threadID string
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, legacy.MessageID).Scan(&legacyCount); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT root_id, thread_id FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, legacy.MessageID).Scan(&rootID, &threadID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if legacyCount != 1 {
+		t.Fatalf("legacy repair recorded %d evidence rows, want 1", legacyCount)
+	}
+	var evidenceAt, createdAt, remoteAt int64
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.QueryRow("SELECT created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, legacy.MessageID).Scan(&evidenceAt); err != nil {
+			return err
+		}
+		if err := tx.QueryRow("SELECT created_at FROM inbound_events WHERE bot=? AND event_id=?",
+			testBotName, legacy.EventID).Scan(&createdAt); err != nil {
+			return err
+		}
+		return tx.QueryRow("SELECT remote_created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, legacy.MessageID).Scan(&remoteAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if evidenceAt != createdAt {
+		t.Fatalf("repair lost the original admission instant: evidence=%d stored=%d", evidenceAt, createdAt)
+	}
+	if remoteAt != legacy.CreatedAt.UnixMilli() {
+		t.Fatalf("repair stored inbox server fact = %d, want %d", remoteAt, legacy.CreatedAt.UnixMilli())
+	}
+	if rootID != "om_legacy_topic" || threadID != "om_legacy_thread" {
+		t.Fatalf("repair lost the aliases: %q %q", rootID, threadID)
+	}
+
+	// A completed legacy event gains nothing new once evidence exists: the
+	// redelivery with moved aliases must not re-enqueue the completed row,
+	// must not rewrite the existing observation (first-write-wins) and must
+	// not create a second evidence row.
+	if err := h.db.CompleteInbound(ctx, testBotName, legacy.EventID); err != nil {
+		t.Fatal(err)
+	}
+	completed := legacy
+	completed.RootID = "om_moved_topic"
+	if err := callback(ctx, completed); err != nil {
+		t.Fatalf("completed redelivery failed: %v", err)
+	}
+	if pending := h.pendingInbound(t, ctx); pending[legacy.MessageID] {
+		t.Fatal("repair re-enqueued a completed event")
+	}
+	var total int
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT count(*) FROM topic_messages WHERE bot=?", testBotName).Scan(&total)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 {
+		t.Fatalf("completed redelivery grew the evidence to %d rows", total)
+	}
+	// The repaired observation keeps its original aliases and instant.
+	if err := h.db.Change(ctx, func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT root_id, created_at FROM topic_messages WHERE bot=? AND message_id=?",
+			testBotName, legacy.MessageID).Scan(&rootID, &evidenceAt)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rootID != "om_legacy_topic" || evidenceAt != createdAt {
+		t.Fatalf("first-write-wins observation rewritten: %q at %d, want om_legacy_topic at %d", rootID, evidenceAt, createdAt)
+	}
+}

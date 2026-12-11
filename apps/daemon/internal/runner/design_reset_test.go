@@ -34,7 +34,7 @@ func TestLeadPromptDesignReset(t *testing.T) {
 			t.Fatalf("design reset prompt missing %q", want)
 		}
 	}
-	if strings.Contains(design, "Give parallel workers disjoint file scopes.") ||
+	if strings.Contains(design, "Before dispatching, identify what can make useful progress now") ||
 		strings.Contains(design, "Address actionable findings") {
 		t.Fatalf("design reset prompt kept contradictory instructions")
 	}
@@ -51,7 +51,7 @@ func TestLeadPromptOrdinaryFallback(t *testing.T) {
 		"released": releasedReviewReport, "wait": waitReviewReport, "malformed": "prose only, no verdict",
 	} {
 		prompt := leadPrompt(repo, issue, "base-sha", nil, "", report)
-		if !strings.Contains(prompt, "Give parallel workers disjoint file scopes.") ||
+		if !strings.Contains(prompt, "Before dispatching, identify what can make useful progress now") ||
 			strings.Contains(prompt, "Design Reset") || strings.Contains(prompt, "one active worker") {
 			t.Fatalf("%s rework prompt fell back incorrectly", name)
 		}

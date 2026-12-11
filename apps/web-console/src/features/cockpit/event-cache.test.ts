@@ -123,6 +123,135 @@ beforeEach(() => {
 })
 
 describe('snapshot commit and live updates', () => {
+  it('applies live branch metadata updates and keeps task and attention when later metadata is malformed', () => {
+    commitSnapshot({ tasks: [task({ state: 'ready_to_merge' })], streamCursor: '5' })
+    ingestStreamEvent(
+      event('6', 'task.updated', {
+        ...task({ revision: 6, state: 'ready_to_merge' }),
+        base_branch: 'release/requested',
+        effective_base_branch: 'release/bound',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ base_branch: 'release/requested', effective_base_branch: 'release/bound' })
+    const attention = {
+      id: 1,
+      task_id: 't-abc',
+      kind: 'ready_to_merge',
+      prompt_text: 'Persisted branch approval',
+      revision: 6,
+      status: 'open',
+    }
+    ingestStreamEvent(
+      event('7', 'attention.changed', { ...attention, external_refs: { protected_branch: 'release/[REDACTED]' } }),
+    )
+    expect(getTaskAttention('t-abc')).toMatchObject({
+      ...attention,
+      external_refs: { protected_branch: 'release/[REDACTED]' },
+    })
+
+    ingestStreamEvent(
+      event('8', 'task.updated', {
+        ...task({ revision: 7, state: 'ready_to_merge' }),
+        base_branch: 'release/*',
+        effective_base_branch: 'release/bound',
+      }),
+    )
+    ingestStreamEvent(
+      event('9', 'attention.changed', {
+        ...attention,
+        id: 2,
+        revision: 7,
+        external_refs: { protected_branch: { target: 'release/bound' } },
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7, effective_base_branch: 'release/bound' })
+    expect(cachedTasks()[0]?.base_branch).toBeUndefined()
+    expect(getTaskAttention('t-abc')).toMatchObject({ id: 2, prompt_text: attention.prompt_text, external_refs: {} })
+  })
+
+  it('folds snapshot default projections on the SSE path and never keeps a stale default', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued' })], streamCursor: '5' })
+    // A regular lifecycle frame carries the repo default projected at send time.
+    ingestStreamEvent(event('6', 'task.updated', task({ revision: 6, default_base_branch: 'release/v2' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, default_base_branch: 'release/v2' })
+    // A strictly newer frame carries the authoritative empty projection: the
+    // stale default must not survive for display.
+    ingestStreamEvent(event('7', 'task.updated', task({ revision: 7, default_base_branch: '' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+    // Malformed projections are dropped, not rendered.
+    ingestStreamEvent(event('8', 'task.updated', task({ revision: 8, default_base_branch: 'release/*' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+    // The default rides the revision guard: a same-revision replay with a
+    // different projection never regresses the folded row.
+    ingestStreamEvent(event('9', 'task.updated', task({ revision: 8, default_base_branch: 'release/v2' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8 })
+    expect(cachedTasks()[0]?.default_base_branch).toBeUndefined()
+  })
+
+  it('keeps redacted branch markers and unrelated refs while rejecting glob evidence on the stream', () => {
+    commitSnapshot({ tasks: [task({ state: 'ready_to_merge' })], streamCursor: '5' })
+    const frame = (id: number, refs: Record<string, string>) => ({
+      id,
+      task_id: 't-abc',
+      kind: 'ready_to_merge',
+      prompt_text: 'Persisted branch approval',
+      revision: 5,
+      status: 'open',
+      external_refs: refs,
+    })
+    ingestStreamEvent(
+      event('6', 'attention.changed', frame(1, { protected_branch: 'release/*', pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+    // A genuine producer truncation keeps exactly 240 code points before the
+    // suffix; implausibly short ellipses like 'release/v2...' are dropped.
+    const truncation = 'a'.repeat(229) + '/[REDACTED]...'
+    ingestStreamEvent(
+      event('7', 'attention.changed', frame(2, { protected_branch: truncation, pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({
+      protected_branch: truncation,
+      pause_cause_v2: 'kept',
+    })
+    ingestStreamEvent(
+      event('8', 'attention.changed', frame(3, { protected_branch: 'release/[REDACTED]...', pause_cause_v2: 'kept' })),
+    )
+    expect(getTaskAttention('t-abc')?.external_refs).toEqual({ pause_cause_v2: 'kept' })
+  })
+
+  it('blanks a self-targeting declaration folded from the stream and keeps other declarations (F6)', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued' })], streamCursor: '5' })
+    // A queued task declaring its own deterministic future head is locally
+    // invalid: the row folds without the declaration and keeps the default.
+    ingestStreamEvent(
+      event('6', 'task.updated', {
+        ...task({ revision: 6, branch: '' }),
+        base_branch: 'clickvibe/issue-269',
+        default_base_branch: 'release/v2',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, base_branch: '', default_base_branch: 'release/v2' })
+    // A declaration naming the bound head is equally self-targeted.
+    ingestStreamEvent(
+      event('7', 'task.updated', {
+        ...task({ revision: 7, branch: 'fixture/qa-build' }),
+        base_branch: 'fixture/qa-build',
+        default_base_branch: 'release/v2',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7, branch: 'fixture/qa-build', base_branch: '' })
+    // Different-task and ordinary declarations fold unchanged.
+    ingestStreamEvent(
+      event('8', 'task.updated', {
+        ...task({ revision: 8, branch: 'fixture/qa-build' }),
+        base_branch: 'clickvibe/issue-271',
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 8, base_branch: 'clickvibe/issue-271' })
+  })
+
   it('commits a snapshot (null tasks normalized) and applies newer task events live', () => {
     commitSnapshot({ tasks: [], streamCursor: '5' })
     expect(cachedTasks()).toEqual([])

@@ -775,6 +775,35 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/tasks/{id}/talk-log:
+    get:
+      tags: [tasks]
+      summary: 导出任务完整 Talk 审计日志（NDJSON）
+      description: |
+        只读导出该任务的永久 Talk 日志，供人工审计下载。需控制端点认证（机器 Bearer 或 Web 会话 Cookie）；
+        GET 无需 CSRF 头。按消息 ID 升序导出 kind=talk 的消息，每行一条 application/x-ndjson 记录。
+        不包含非 Talk 邮箱消息、原始请求 ID 或轮次内部输出。导出在首次写入前锁定最大消息 ID，因此是有限快照。
+        text 字段原样保留 markdown 与换行，仅对凭据脱敏。没有任何 Talk 消息的任务返回 200 和空正文。
+      operationId: getTaskTalkLog
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: |
+            Talk 日志 NDJSON，每行一条按消息 ID 升序的记录，无换页参数；没有 Talk 消息时为空正文。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+            Content-Disposition:
+              description: 固定为 attachment; filename="talk-log.ndjson"，使浏览器按文件下载。
+              schema: { type: string, const: 'attachment; filename="talk-log.ndjson"' }
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+              x-line-schema: { $ref: '#/components/schemas/TaskTalkLogEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
   /api/v1/tasks/{id}/runs:
     get:
       tags: [tasks]
@@ -1273,6 +1302,27 @@ components:
         issue_url: { type: string }
         issue_reused: { type: boolean }
         error: { type: string }
+        runs: { type: [array, 'null'], items: { $ref: '#/components/schemas/IntakeRun' } }
+    IntakeRun:
+      type: object
+      required: [phase, status, started_at]
+      description: 一次后台模型尝试的持久化遥测记录；按时间正序追加。
+      properties:
+        phase: { type: string, enum: [clarification, summary, dedupe] }
+        status: { type: string, enum: [running, ok, failed, interrupted] }
+        started_at: { type: integer, format: int64 }
+        finished_at: { type: integer, format: int64 }
+        backend: { type: string }
+        provider: { type: string }
+        model: { type: string, description: 配置的模型。 }
+        actual_model:
+          type: string
+          description: 后端实际回报的模型；未回报时缺省。
+        tokens_in: { type: integer, description: 输入 Token 用量；未回报时缺省。 }
+        tokens_out: { type: integer, description: 输出 Token 用量；未回报时缺省。 }
+        cause:
+          type: string
+          description: 有界的单行脱敏失败原因；不含凭据或原始输出。
     MaintenanceOptions:
       type: array
       maxItems: 10
@@ -1605,6 +1655,21 @@ components:
         status: { type: string, enum: [pending, delivered, dropped] }
         created_at: { type: string, format: date-time }
         delivered_at: { type: string, format: date-time, description: '未投递时为 Go 零值时间 `0001-01-01T00:00:00Z`。' }
+
+    TaskTalkLogEntry:
+      type: object
+      description: |
+        单条 Talk 日志记录，即 NDJSON 的一行。只导出有序 Talk 消息本身，重复读取不会产生原始载荷副本。
+      additionalProperties: false
+      required: [id, from_actor_id, to_actor_id, text, created_at, delivered_at, status]
+      properties:
+        id: { type: integer, format: int64 }
+        from_actor_id: { type: string }
+        to_actor_id: { type: string }
+        text: { type: string, description: 原始 Talk 文本（保留 markdown 与换行），仅脱敏凭据。 }
+        created_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time, description: '未投递时为 Go 零值时间 `0001-01-01T00:00:00Z`。' }
+        status: { type: string, enum: [pending, delivered, dropped] }
 
     Run:
       type: object

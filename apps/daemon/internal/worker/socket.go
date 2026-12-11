@@ -34,7 +34,7 @@ const (
 // needs request-ID deduplication and unknown-outcome reporting.
 func isMutation(op string) bool {
 	switch op {
-	case "spawn", "send", "abort", "close", recordOp:
+	case "spawn", "send", "abort", "close", recordOp, talkOp, artifactPutOp:
 		return true
 	}
 	return false
@@ -173,7 +173,7 @@ func postOnce(ctx context.Context, req Request) (Response, error, bool) {
 		}
 		return Response{}, err, sent
 	}
-	if req.Op == ciDiagnoseOp || req.Op == replyRecapOp || req.Op == recordOp {
+	if req.Op == ciDiagnoseOp || req.Op == replyRecapOp || req.Op == recordOp || req.Op == talkOp || req.Op == teamOp {
 		return postToAttempt(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
 	}
 	resp, err := postTo(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)

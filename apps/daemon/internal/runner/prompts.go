@@ -50,11 +50,22 @@ If optional log details are unavailable, use the check summary and delegate loca
 Delegate the code, test, type, lint, or build fixes and their local checks to a worker,
 and check the reported evidence before reporting done. For a confirmed external service,
 billing, permission, missing secret, or infrastructure blocker, immediately return
-{"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
-Name the check and the human action needed. Omit credential values and private log content.
+{"status":"needs_input","question":"<concise plain-Chinese question>","options":[]}
+without inventing options. Name the CI repair phase, and write the question in concise
+plain Chinese as three short parts: the progress so far, the concrete blocked check, and
+the human recovery action plus why only a person can perform it. Avoid low-level jargon;
+name the failed check and the actionable recovery step in the question, and briefly
+explain a technical identifier only when it changes the decision. Give one bounded
+single-line redacted cause, and omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
+
+const leadReplyContinuation = `If you take responsibility for a prior development question and no longer need a person
+to answer it, end the turn with {"status":"answer","summary":"<how work will proceed>","continue_work":true}
+while the work is in progress. This includes dispatching Workers and waiting for their results.
+Use a plain answer for a progress question that leaves the blocker in place, and needs_input
+for any new decision a person still has to make. Review and merge gates keep their own rules.`
 
 func leadReplyRecapPrompt(turnID int64, prompt string) string {
 	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终仍只返回规定的 JSON。\n\n%s", leadReplyRecap, turnID, prompt)
@@ -64,9 +75,27 @@ func leadReplyRecapPrompt(turnID int64, prompt string) string {
 func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
-		review = "Prior review evidence. Address actionable findings by delegating fixes and verification to workers.\n" + priorReview + "\n"
+		review = `Prior review evidence. Address actionable findings by checking the expected behavior
+and where the candidate implements it before assigning fixes. Keep isolated defects local.
+When the same requirement is handled in multiple paths, trace the shared logic and affected
+entry points before dividing the work. Delegate fixes and targeted verification to Workers.
+Check the original failure and representative affected paths on the integrated candidate
+before resubmitting it for review.
+` + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries."
+	scoping := `Before dispatching, identify what can make useful progress now and what
+requires a prerequisite. Run work in parallel when it helps delivery or
+verification and each Worker has a distinct write scope and a clear,
+verifiable deliverable. Work can proceed against an agreed interface
+before the other side is implemented.
+
+Give each Worker the relevant context, file ownership, and expected
+evidence. Keep changes that must evolve together with one Worker.
+Integrate prerequisite commits before dispatching work that needs them.
+
+Use cv-worker talk to coordinate during execution and cv-worker send
+for formal changes to assignments. The Lead coordinates, decides, and
+integrates. Workers implement and test the changes.`
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -74,10 +103,10 @@ func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []str
 	baselinePolicy := fmt.Sprintf(`Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
 event, confirm no worker is running, then fetch origin/%s and merge it into the task
-branch in the Lead worktree. Resolve conflicts, run targeted integration checks on the
-merged result against the refreshed base, and report done again. Never rewrite published
-history. Once the branch has a PR, the daemon pushes without force. Sync by merging
-the base branch instead of rebasing.
+branch in the Lead worktree. Delegate any conflict fixes to a Worker, run targeted
+integration checks on the merged result against the refreshed base, and report done
+again. Never rewrite published history. Once the branch has a PR, the daemon pushes
+without force. Sync by merging the base branch instead of rebasing.
 Sync rounds do not consume review rounds; after %d consecutive drifts the task
 pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRounds)
 	checkBrief := ciRepairBrief
@@ -90,15 +119,24 @@ pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRou
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
 Read the repository and decide the plan. Delegate substantive code and test changes and
 change-appropriate verification using cv-worker spawn --label LABEL --task-file PATH
---files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. %s
+--files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. You coordinate and
+decide: integrate verified Worker commits and check the integrated result. Delegate all
+code and test edits, including small interface fixes and baseline or cherry-pick conflict
+fixes, to Workers.
+
+%s
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
 of the others. On a wake, use the event to check evidence and integrate verified worker commits,
-spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or continue
-an existing worker, or use abort to stop a turn and close to discard its worktree.
-Use status, list and logs to inspect evidence as needed. If work remains active after
-your decisions, end the turn so the daemon can wake you on the next event.
+spawn additional work, use cv-worker send WORKER_ID --message TEXT for formal instructions
+or to continue an existing worker; send is Lead-only. Use cv-worker talk WORKER_ID
+--message TEXT (or --message-file PATH) for free-form conversation with a worker on any
+topic; talk does not replace formal dispatch. Talk proactively or reply when useful.
+Proactively notify a Worker when its scope, interfaces, or dependencies change materially;
+that does not limit ordinary communication. Use abort to stop a turn and close to discard
+its worktree. Use status, list and logs to inspect evidence as needed. If work remains
+active after your decisions, end the turn so the daemon can wake you on the next event.
 New human input supersedes earlier queued Worker assignments. Check Worker status
 and issue a fresh send or spawn from the current context if that work should continue.
 
@@ -112,8 +150,8 @@ a new worker from the resulting Lead HEAD.
 
 Use base SHA %s as the integration scope reference for the assembled candidate, with
 git diff --check and a changed-file scope summary against that SHA. Run a quick compile
-or smoke check only where warranted. Make only targeted conflict or interface fixes.
-Send substantive issues or evidence gaps back to workers. The independent Reviewer
+or smoke check only where warranted. Delegate any remaining conflict or interface edits
+to a Worker. Send substantive issues or evidence gaps back to workers. The independent Reviewer
 owns comprehensive code review and change-appropriate independent verification. Use
 recorded Worker evidence for equivalent checks when its scope and assertions are adequate.
 
@@ -137,23 +175,40 @@ summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
-Steer or redispatch recoverable work. Use the same needs_input shape when a cherry-pick
-or baseline merge conflict or a failed worker reaches a human-owned blocker. Name the
-phase, give a specific single-line redacted cause and an actionable human request,
-and offer only options valid for the current state.
+Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
+Use the same needs_input shape when a cherry-pick or baseline merge conflict or a failed
+worker reaches a human-owned blocker. Write the question and every option in concise plain
+Chinese for the decision-maker: start with the progress, the concrete blocker, and why you
+cannot decide or fix it alone. Avoid low-level jargon; briefly explain a technical identifier
+only when it changes the decision. When several valid options exist, state each option's
+outcome and concrete trade-off and recommend one with a one-sentence reason so the human can
+confirm by reply. Name the phase, give a bounded specific single-line redacted cause and
+an actionable human request, omit credentials and private log content, and offer only
+options valid for the current state and pending effect.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
 Interpret every natural-language reply in its task context. The daemon mailbox
 identifies the originating phase and, when applicable, the specific attention.
 When a reply requests or authorizes implementation, dispatch Worker work
-and report done once the integrated change is verified. If the user reports an
-external prerequisite was handled, check the current evidence before advancing.
-If the evidence still shows a blocker, explain what remains and return
-{"status":"answer","summary":"<answer and concrete remaining blocker>"}.
-Also use answer for a pure question that leaves the existing decision, candidate
-and acceptance rules intact. If the exact recorded candidate is ready for
-independent re-review based on verified evidence, return
+and report done once the integrated change is verified. On a review_outcome with
+lead_coordination, reconcile the Reviewer's blocker with the user's prior decision
+and current evidence. Own the next action: fix stale GitHub metadata within the
+confirmed scope, obtain available verification evidence, or assign technical work
+to Workers. Use the existing CI repair handoff when the daemon reports failed checks.
+If the current Issue still contradicts a confirmed decision, carry out that edit
+even if a separate check is still pending. Use needs_input for the concrete action
+or decision that still requires a person after advancing the work you can do.
+Record a clear human decision that changes the Issue's acceptance criteria or
+their timing as authorization to update those criteria. A coordination event
+with human_input_id lets you record that authorization from the original reply
+if it is still applicable. Return answer with github_authorization listing
+the confirmed fields, then cite the recorded
+authorization_turn_id in github_edits on done. Verify the current GitHub text,
+preserve unrelated content and keep private replies out of the write.
+If the user reports an external prerequisite was handled, check the current
+evidence before advancing. A plain answer leaves any existing blocker in place.
+If verified evidence shows the exact recorded candidate is ready for independent re-review, return
 {"status":"review","summary":"<why the recorded candidate is ready>"}.
 The daemon uses the existing review gate for review. Use done after implementation.
 Return
@@ -197,8 +252,10 @@ Local Pi sub-execution protocol:
 - If a Pi call times out or is interrupted (for example exit 130 or 124), inspect git status and git diff first to see what is already on disk, then send a smaller incremental pi --continue for the remaining gap instead of restarting the full brief from scratch.
 - Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
 	}
+	prompt += "\n\nTeam communication:\n- The controller sends your initial team roster with this assignment; use cv-worker team on demand for the latest members and states.\n- Use cv-worker talk lead --message TEXT (or --message-file PATH), or cv-worker talk WORKER_ID for a same-task peer, to send a free-form message on any topic (greetings, questions, notes). Replies are optional.\n- talk is ordinary conversation, not formal dispatch; formal send is Lead-only. Keep working while awaiting a reply; do not suspend your turn."
 	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	prompt += "\nFor reusable verification, commit and leave the worktree clean, note the full tested HEAD, run the actual command, then report from that same clean HEAD with cv-worker record --help. Declare all repository paths that the result covers, including material test inputs."
+	prompt += "\nBefore finishing, retain evidence that must outlive this worktree (large logs, reports, traces) with cv-worker artifact-put --path PATH --name NAME and cite the printed managed reference in your finish or failure text, or pass it as record --artifact-index. Retention binds to your exact active turn, so a file retained after finishing is not bound to this run; the Lead reads retained evidence by reference, never from your worktree path."
 	return prompt
 }
 
@@ -230,16 +287,41 @@ satisfy required CI gates, and every independent verification the Issue mandates
 stays required exactly as written. Pending checks alone do not justify duplicating
 their hosted jobs locally.`
 
-func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+// legacyVerdictInstruction is the exact pre-existing bare-JSON verdict
+// instruction; it keeps direct reviewerPrompt calls and legacy prompts
+// byte-compatible with the strict review.Parse decoder path.
+const legacyVerdictInstruction = `Return one JSON object, with no Markdown fences:
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}`
+
+// claudeVerdictInstruction replaces the bare-JSON example for Claude
+// reviewers, which receive the daemon's structured-output schema at the
+// terminal result instead. Ordinary prose stays allowed; the schema fields
+// are the authoritative verdict carrier, and the normal prompt rules —
+// including the APPROVE eligibility conditions — remain in force.
+const claudeVerdictInstruction = `Deliver the verdict using the provided output schema. Keep the two-layer
+Chinese Markdown report in summary and the user-facing brief in decisionBrief.
+Use baseline for the reviewed candidate HEAD. Include breakerState and
+scopeAudit when reporting an audit; APPROVE requires breakerState NORMAL or
+RELEASED and scopeAudit NOT_REQUIRED or COMPLETE. Include any findings and
+verification evidence in their corresponding fields.`
+
+func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, verdictInstruction string) string {
+	// Only a genuinely pending hosted-CI snapshot (#380) replaces the legacy
+	// green premise. Queue repositories override the premise entirely in
+	// queueAwareReviewerPrompt; this selection never returns a queue premise.
+	checksPremise := legacyReviewerChecks
 	if !pr.ChecksGreen && pr.ChecksPending {
-		// #380: only a genuinely pending hosted-CI snapshot replaces the
-		// legacy green premise; the queue premise stays queue-specific.
-		return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, pendingReviewerChecks)
+		checksPremise = pendingReviewerChecks
 	}
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, legacyReviewerChecks)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, checksPremise, verdictInstruction)
 }
 
-func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff, checksPremise string) string {
+// reviewerPromptWithChecks renders the reviewer prompt from the review gate's
+// authoritative frozen base and candidate head. No patch text is attached
+// (#425): the prompt names the exact Git range so the reviewer reads the
+// committed change on demand from its detached worktree, keeping the first
+// turn inside the provider input limit for any diff size.
+func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise, verdictInstruction string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -263,14 +345,16 @@ and results and cite reused records by ID. Required CI and Manual evidence gates
 apply. Pending, failed, missing, or stale CI proves no coverage.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
+No patch text is attached: read the exact committed change on demand with the
+read-only Git commands at the end of this prompt.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
 explicitly check for swallowed error details, unnecessary cross-phase remote reads, unsafe
 retries on write operations, misleading recovery instructions, and missing failure-path tests.
 Use the daemon run records for execution evidence. When a criterion describes a result of
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
-Return one JSON object, with no Markdown fences:
-{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}
+%s
+
 Use APPROVE when the code, verification and acceptance criteria are all confirmed.
 Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
@@ -281,10 +365,9 @@ Give the concrete blocker and available numbers immediately after that. Say
 what happened in the same check on the base or say if the base was not checked.
 State whether the blocker is new, already present, or of unknown origin.
 Explain any necessary jargon.
-End with any useful decision, evidence, or external action still needed.
-If an example reply is helpful, give a short example in Chinese. The Lead
-receives the human reply, verifies the relevant facts, and decides what to do
-before a review can start. Existing review and merge gates still apply.
+End with the unresolved decision, missing evidence, or external action. The Lead
+coordinates follow-up before any human escalation. If a user decision is needed,
+ask for that decision directly. Existing review and merge gates still apply.
 Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
 Use findings objects with a brief summary. For each verified anchor, include the
 repository-relative path and a single positive integer line on the right side
@@ -315,10 +398,41 @@ statusCheckRollup: %s
 Daemon run records before this review: %s
 Prior review evidence (empty for first review): %s
 
-Exact committed diff:
-%s`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
-		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
-		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
+Read the exact committed change on demand with read-only Git commands only,
+always naming both explicit revisions and ending pathspecs with "--"; never
+use branch names or HEAD-relative ranges, and never fetch or discover remotes.
+Full changed-path inventory (renames list both the old and new path, deletions
+show D):
+git diff --name-status -M %s %s --
+Bounded file or module traversal while judging specific paths:
+git diff -M --stat %s %s -- <path>
+git diff -M %s %s -- <path>
+Exact candidate content: git show %s:<path>
+Range semantics: the review gate proved %s is an ancestor of %s, so the
+two-dot form above names exactly the same change as the old merge-base
+(triple-dot) range. With arbitrary endpoints triple-dot follows a different
+merge-base silently, so keep both revisions explicit.
+On re-review, first reproduce every prior finding at %s and diff the files
+of the prior delta before expanding scope.
+If a Git command fails or the evidence is missing or unreadable, report the
+exact command with a bounded, single-line, redacted cause as MISSING evidence
+plus the effective next step. Never fabricate results, never treat missing
+evidence as verified, and never bypass an approval or merge gate because of it.
+`, checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
+		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
+		base, head, base, head, base, head, head, base, head, head)
+}
+
+// reviewerOutputSchema returns the daemon-owned structured-output schema
+// for the reviewer backend. Only Claude consumes the terminal
+// structured_output; every other backend gets an empty schema and keeps the
+// bare-JSON parser instruction.
+func reviewerOutputSchema(backend string) string {
+	if backend == config.BackendClaude {
+		return review.VerdictJSONSchema
+	}
+	return ""
 }
 
 func requirements(issue issue.Issue, steering []string, reply string) string {

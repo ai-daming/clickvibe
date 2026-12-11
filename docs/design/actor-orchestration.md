@@ -21,7 +21,7 @@
 
 实施时以下 6 条为不可违背的既定决策：
 
-1. **废除同步等待原语**：彻底删除 `cv-worker wait`、`cv-worker resume`、`cv-worker run`，只保留 5 个正交原语：`spawn`、`send`、`abort`、`close`、`list/status/logs`。
+1. **废除同步等待原语**：彻底删除 `cv-worker wait`、`cv-worker resume`、`cv-worker run`，只保留以下正交命令：`spawn`、`send`、`talk`、`team`、`abort`、`close`、`list/status/logs`。`send` 只承载 Lead 的正式派单或纠偏指令；`talk` 用于同一 Task 内任意 Actor 之间的自由沟通（Worker 可 `talk lead` 或 `talk` 同任务 Worker）。
 2. **`send` 为一等公民**：统一覆盖“对 `running` Worker 的实时 steering”与“对 `idle` Worker 的唤醒续跑”，消除 `send` 与 `resume` 的割裂及竞态窗口。
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
@@ -110,7 +110,7 @@ CREATE TABLE actor_mailbox (
     task_id         TEXT NOT NULL REFERENCES tasks(id),
     to_actor_id     TEXT NOT NULL REFERENCES task_actors(id),
     from_actor_id   TEXT NOT NULL DEFAULT '',      -- "" 表示 system / human
-    kind            TEXT NOT NULL,                 -- "worker_finished" | "worker_failed" | "worker_stalled" | "steer" | "human_reply" | "system_nudge" | "base_branch_stale"
+    kind            TEXT NOT NULL,                 -- "worker_finished" | "worker_failed" | "worker_stalled" | "steer" | "talk" | "human_reply" | "system_nudge" | "base_branch_stale"
     interrupt       INTEGER NOT NULL DEFAULT 0,    -- 1 表示 --interrupt 硬打断
     payload_json    TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending', -- "pending" | "delivered" | "dropped"
@@ -193,18 +193,22 @@ sequenceDiagram
     Note over D: PR 已合入目标基线 → 直接收敛 merged, 不启动 Lead 会话
     D->>L: Start + Initial Issue Prompt
     L->>D: cv-worker spawn (W1)
-    D->>W1: Start(W1) [running]
+    D->>W1: Start(W1) [running]（含团队名册快照）
     L->>D: cv-worker spawn (W2)
-    D->>W2: Start(W2) [running]
+    D->>W2: Start(W2) [running]（含团队名册快照）
     L-->>D: turn_finished (无 done 声明)
     Note over L: 有 running Worker → Lead 进入 idle 休眠 (0 token)
 
     W1-->>D: turn_finished [W1 -> idle]
     D->>D: 写入 Lead Mailbox (worker_finished: W1 + 快照: W2 running)
     D->>L: Wake Lead (Send 事件消息)
-    L->>D: cv-worker send W2 "W1 改了接口签名，请按新签名适配"
+    L->>D: cv-worker talk W2 "W1 改了接口签名，新签名已合并"
+    D->>W2: talk delivered [W2 running → 当前 turn 内接收]
+    L->>D: cv-worker send W2 "请按新签名适配并补测试"
     D->>W2: driver.Send(steer) [W2 实时纠偏，不杀进程]
     L->>D: cv-worker close W1 (合并完 W1 后回收)
+    L->>D: cv-worker team (按需刷新实时名册)
+    D-->>L: 当前名册 (W2 running)
     L-->>D: turn_finished (无 done 声明)
     Note over L: W2 仍在 running → Lead 再次休眠
 
@@ -232,12 +236,12 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
 2. **Wake-on-Any 事件载荷（投递给 Lead 的标准格式）**：
    每次 Worker 结束 turn（`idle` / `failed` / `stalled`），Daemon 投递给 Lead 的事件必须同时包含：
    - 触发事件的 Worker 详情：`worker_id`, `label`, `state`, `worktree_path`, `changed_files`, `summary`, `log_path`, `tokens_in/out`, `duration_ms`；
-   - **全局 Worker 快照**：当前 Task 下所有未关闭 Worker 的 `(worker_id, label, state, elapsed_ms, last_action)` 列表，让 Lead 一醒来就掌握全局态势，无需再盲目调 `status`。
+   - **全局 Worker 快照**：当前 Task 下所有未关闭 Worker 的 `(worker_id, label, state, elapsed_ms, last_action)` 列表，让 Lead 一醒来就掌握全局态势，无需再盲目调 `status`。团队开启快照在派单开始时发给每个新 Worker（不发给 Lead）；任意时刻可按需用 `cv-worker team` 读取实时名册，它随 Worker 加入、结束和关闭更新。
 3. **Lead `turn_finished` 的 5 种分支判定**：
    - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
      - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
      - 若无 `running` Worker → 先统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，再执行 **Done Gate 严格基线核对**（`git fetch origin <base_branch>`，校验主 worktree 分支已包含最新 `origin/<base_branch>`）：
-       - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线并复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
+       - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线，将冲突代码修复委派给 Worker，并保留集成复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
        - 若基线一致 → Daemon 冻结候选 `reviewed_base_sha`，保存 Lead 提供的 `pr_body`（省略时使用 `summary`），Task 流转到 PR 交付和独立审查阶段。后续在 Review 结束或合并锁内若再次检测到 `origin/<base_branch>` 推进，Daemon 同样以 `base_branch_stale` 唤醒 Lead 同步并重审（详见 [daemon.md](./daemon.md) §6.3–§6.4）；
        - 交付阶段提交候选时若返回 `ErrNoChanges`（Lead worktree 相对 base 无改动，例如改动已在已合并 PR 中）→ 不进入通用 `reconcile` 盲重试：Daemon 以一次只读 `GetPRLifecycle` 重查已知 PR——已合入目标基线 → 按 `merged` 收敛并清理过期 reconcile/pending 元数据；查询成功且无已合并 PR → 暂停 `needs_input` 要求人工给出具体修改请求或显式结单；查询失败 → 无改动诊断与脱敏根因两个诊断都保留，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）（详见 [daemon.md](./daemon.md) §6.6）。
    - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
@@ -263,7 +267,7 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
 
 ---
 
-## 6. `cv-worker` CLI 契约（5 个正交原语）
+## 6. `cv-worker` CLI 契约（正交命令集）
 
 ### 人工输入与 Worker 派单
 
@@ -296,6 +300,8 @@ Usage: cv-worker <command> [arguments]
 
   spawn  --label LABEL --task-file PATH [--files a,b]
   send   WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
+  talk   RECIPIENT (--message TEXT | --message-file PATH)
+  team
   abort  WORKER_ID
   close  WORKER_ID
   list
@@ -314,10 +320,17 @@ Usage: cv-worker <command> [arguments]
   - 仍保留 `--files` 与其他 `running` Worker 的重叠校验（防止并行写冲突）；
   - 校验 `running` Worker 数 `< max_workers_per_task`；
   - 异步启动首轮 turn，**立即返回** `{worker_id, label, state: "running", worktree_path, base_sha, log_path}`。
-- **`send`**：
+- **`send`**：正式指令通道，仅由 Lead 使用，用于派单、纠偏、返工或明确要求 Worker 执行、停止、改变工作。
   - 目标为 `running` → 投递 steering 消息（带 `--interrupt` 则先打断当前工具/推理），返回 `{worker_id, state: "running", delivery: "steered" | "interrupted" | "queued"}`；
   - 目标为 `idle` 或 `failed` → 校验并发槽位后立刻唤醒开启新 turn，返回 `{worker_id, state: "running", delivery: "resumed"}`；
   - 目标为 `closed` → 返回明确错误 `worker is closed; use spawn to start a new worker`。
+- **`talk`**：自由沟通通道，不承载正式派单或纠偏。
+  - `RECIPIENT` 为同一 Task 内的 `lead` 或 Worker ID；Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用目标 Worker ID 联系 Worker。
+  - Lead 和 Worker 均可在工作中就任何话题（问候、提问、说明等）自由发起消息；回复可选。需要对方执行或改变工作时必须改用由 Lead 发出的 `send`。
+  - 目标 Lead 空闲时唤醒进入下一轮；目标 Worker `running` 时在当前 turn 内 steer；目标 Worker 空闲时保留消息，待下一次执行合并投递。
+  - 人工输入等待 Lead 收取时暂停正式派工，运行中的 Worker 仍可收到普通 `talk`。
+  - 任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复；只有接口或依赖等实质变化需要主动通知受影响 Worker，不向无关 Worker 广播。
+- **`team`**：按需返回当前 Task 的实时名册 `{lead, self, worker_count, workers}`。`lead` 与 `self` 含 Actor 标识和状态；`workers` 每项含标识、`label`、`target_files` 和可见状态。名册随 Worker 加入、结束和关闭更新，不提供逐 Worker 的 `elapsed_ms`。团队开启快照在派单开始时发给每个新 Worker，无需反复轮询。
 - **`abort`**：
   - 仅中止当前 `running` turn，保留会话与 worktree（进入 `failed`/`idle`），方便 Lead 决定后续 `send` 或 `close`。
 - **`close`**：
@@ -330,10 +343,12 @@ Usage: cv-worker <command> [arguments]
 
 更新 `apps/daemon/internal/runner/prompts.go`，明确灌输新范式：
 1. **无 `wait` 声明**：明确告知 Lead 调度是事件驱动的；用 `cv-worker spawn` 派完活后，**不要轮询、不要 sleep、不要尝试等待，直接简短说明当前安排并结束本轮输出**，系统会在**任意一个** Worker 结束时自动唤醒你。
-2. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对其他运行中 Worker 实时纠偏、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
-3. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
-4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
-5. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge）、解决冲突并重新运行验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
+2. **协调职责与派单边界**：Lead 负责协调、决策、集成和验证；所有源码与测试修复（包括极小冲突）都通过 `cv-worker send` 委派给 Worker，不自行修改源码或测试。
+3. **沟通与影响通知**：任意 Actor 均可用 `cv-worker talk` 与同任务对端自由沟通（Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用 Worker ID 联系 Worker），话题不限，回复可选；`send` 仅由 Lead 用于正式指令。任何一方都不因等待回复暂停当前工作。Lead 可自由沟通或按需回复；只有接口或依赖等实质变化需要主动通知受影响 Worker，不向无关 Worker 广播。
+4. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对运行中 Worker 实时纠偏、用 `talk` 同步影响或简短沟通、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；可按需用 `cv-worker team` 刷新实时名册。全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
+5. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
+6. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
+7. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge），将冲突代码修复委派给 Worker 并保留集成验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
 
 ---
 
@@ -349,6 +364,7 @@ Usage: cv-worker <command> [arguments]
   - **原子持久化**：创建新轮次时，在同一事务中清空任务和 Lead actor 的旧会话 ID，保留历史轮次。后端返回新会话 ID 后，Daemon 在同一事务中写入两个字段。
 - `lead_session_reset_tokens`（默认 `200000`）经 `defaults` 继承与仓库配置覆写，不纳入 Repo 配置 API 热覆写；显式 `0` 关闭按 token 轮换（Design Reset 重置不受影响），负值在配置加载时明确报错。字段可选，既有 `daemon.json` 无需修改即可加载（内置默认值生效）；复用既有 SQLite 字段，不修改 Schema。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
+- **Reviewer 等待时由 Lead 接手**。首次 `WAIT` 随 `review_outcome` 唤醒 Lead，交接候选与阻塞原因，以及可用的已送达人工决定。Lead 先落实已授权的 Issue 更新或派发可处理的验证与修复，再就仍需人工处理的事项暂停。授权、GitHub 写回核对、独立审查和 CI 门禁继续走原有流程。同一候选和契约再次得到 `WAIT` 时暂停，避免反复自动送审。
 - `max_consecutive_design_trips`（默认 `2`）可让仍处于设计熔断的任务提前暂停。回复架构方向后，Lead 在原分支继续返工并开始新一段连续计数，总审查轮次保留。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
 
@@ -373,7 +389,7 @@ Usage: cv-worker <command> [arguments]
 | `apps/daemon/internal/store/` | 新增/重构 | 新增 `task_actors`、`actor_turns`、`actor_mailbox` 表及事务读写方法；提供 Run Tree 兼容查询供 API 使用 |
 | `apps/daemon/internal/runner/driver_*.go` | 新增 | 实现 `SessionDriver` 接口及 4 个双工驱动：`driver_pi.go`（`--mode rpc`）、`driver_codex.go`（`app-server`）、`driver_claude.go`（`stream-json`）、`driver_acp.go` |
 | `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
-| `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`abort`/`close`/`list`/`status`/`logs` |
+| `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`talk`/`team`/`abort`/`close`/`list`/`status`/`logs` |
 | `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、5 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
 | `apps/daemon/internal/config/` | 更新 | 配置全局任务并发、Worker 并发及独立审查轮次 |
 | `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
@@ -397,3 +413,4 @@ Usage: cv-worker <command> [arguments]
 10. **已合并 PR 启动预检**：`task.PRNumber > 0` 且 PR 已合入 `repo.BaseBranch`（GitHub Issue 仍 `open`，覆盖首次领单、从 `needs_input` / `reconcile` / 重启恢复的新鲜启动路径；热分离接管为阶段延续，不重复预检）→ 不启动 Lead 会话直接转 `merged`，清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`；`task.PRNumber == 0` 时 `GetPRLifecycle` 调用次数为 0；PR `closed` 未合并不误判 `merged`；`GetPRLifecycle` 失败保留单行脱敏原因且不误标终态（沿用既有 reconcile 暂停）。
 11. **`ErrNoChanges` 分流收口**：Lead 正常 `done` 后交付阶段无改动 → 重查已知 PR：已合入转 `merged`；查询成功且无已合并 PR → 暂停 `needs_input`，提示不含当前状态非法的恢复指令（无待确认操作时不出现 `/resolve-unmerged`）；查询失败 → 保留无改动诊断与脱敏根因，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）。
 12. **`no_changes` 显式结单**：人工明确授权后 Lead 输出 `no_changes` → 既有 PR 已合入转 `merged`、否则转 `cancelled`，全程无 PR 交付；存在活跃 Worker 或未消费 Mailbox 消息时控制器经 `system_nudge` 拒绝收单；主 worktree 出现新增改动或 HEAD 前移由 Daemon 只读护栏拒绝（保持状态、走既有失败处理，不是 `system_nudge`）；未知 `status` 仍被严格 JSON 协议拒绝。
+13. **`talk` 与 `team`**：Worker 可用 `talk lead` 或 `talk WORKER_ID` 联系同任务 Worker，Lead 用 Worker ID 联系 Worker；任意话题（含问候、提问、说明）均可，回复可选，不阻塞当前工作。Lead 空闲时被唤醒，运行中 Worker 在当前 turn 接收，空闲 Worker 在下一轮合并接收；`send` 仍只接受 Lead 的正式指令语义；`team` 返回 `{lead, self, worker_count, workers}`，`lead` 与 `self` 含 Actor 标识和状态，`workers` 含标识、`label`、`target_files` 和可见状态，不提供 `elapsed_ms`；团队开启快照在派单开始时发给每个新 Worker；Lead 可自由沟通或按需回复，只有接口或依赖等实质变化需主动通知受影响 Worker。

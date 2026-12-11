@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
 )
 
 const (
@@ -68,7 +71,7 @@ func (c *Client) CIDiagnosticsForBase(ctx context.Context, repository string, nu
 	env := c.Environment(repo)
 	expectedURL := "https://" + repoArg + "/pull/" + strconv.Itoa(number)
 	readPR := func(fields, phase string) (prPayload, error) {
-		out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "pr", "view", strconv.Itoa(number), "--repo", repoArg, "--json", fields)
+		out, _, err := c.readCIEvidenceRetried(ctx, env, maxCIMetadata, "pr", "view", strconv.Itoa(number), "--repo", repoArg, "--json", fields)
 		if err != nil {
 			return prPayload{}, fmt.Errorf("read PR #%d %s: %w", number, phase, err)
 		}
@@ -116,7 +119,7 @@ func (c *Client) CIDiagnosticsForBase(ctx context.Context, repository string, nu
 	if len(pr.Checks) == 0 {
 		result.WriteString("GitHub returned no PR checks.\n")
 	}
-	out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "run", "list", "--repo", repoArg,
+	out, _, err := c.readCIEvidenceRetried(ctx, env, maxCIMetadata, "run", "list", "--repo", repoArg,
 		"--commit", head, "--branch="+branch, "--limit", "20", "--json", "databaseId,headSha,headBranch,conclusion,workflowName")
 	if err != nil {
 		fmt.Fprintf(&result, "GitHub Actions runs unavailable: %s\n", err)
@@ -152,7 +155,7 @@ func (c *Client) CIDiagnosticsForBase(ctx context.Context, repository string, nu
 	var wg sync.WaitGroup
 	for i, run := range failures {
 		wg.Go(func() {
-			out, truncated, err := readCIEvidence(ctx, env, maxCILog, "run", "view",
+			out, truncated, err := c.readCIEvidenceRetried(ctx, env, maxCILog, "run", "view",
 				strconv.FormatInt(run.ID, 10), "--repo", repoArg, "--log-failed")
 			switch {
 			case err != nil:
@@ -182,11 +185,9 @@ func (c *Client) CIDiagnosticsForBase(ctx context.Context, repository string, nu
 // running, and shares the caller's deadline. Interactive commands and direct
 // worker-selected arguments never enter this path.
 func readCIEvidence(ctx context.Context, env []string, limit int, args ...string) ([]byte, bool, error) {
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.Env = env
-	cmd.WaitDelay = 100 * time.Millisecond
-	stdout := ciOutput{limit: limit}
-	stderr := ciOutput{limit: maxCILog}
+	cmd := ghcli.Command(ctx, "gh", env, 100*time.Millisecond, args...)
+	stdout := drainedCIOutput{ciOutput: ciOutput{limit: limit}}
+	stderr := drainedCIOutput{ciOutput: ciOutput{limit: maxCILog}}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		cause := err
@@ -194,18 +195,102 @@ func readCIEvidence(ctx context.Context, env []string, limit int, args ...string
 			cause = ctx.Err()
 		}
 		detail := stderr.buf.String()
-		if stderr.truncated {
+		// WaitDelay can force-close inherited pipes after a nonzero exit, so
+		// an undrained stderr is as untrustworthy as an overflowing one.
+		if stderr.truncated || !stderr.drained {
 			detail = redactTruncatedCIStderr(detail, env)
 		}
-		if detail := SummarizeDiagnostic(redactCIEvidence(detail, env)); detail != "" {
-			return nil, false, fmt.Errorf("GitHub CLI: %s (%w)", detail, cause)
+		full := redactCIEvidence(detail, env)
+		var exit *exec.ExitError
+		folded := strings.Join(strings.Fields(full), " ")
+		return nil, false, &ciReadError{
+			cause: cause,
+			// Classify the full redacted detail once, at the capture boundary,
+			// before the 240-rune presentation cap can hide a permanent status.
+			retryable: ctx.Err() == nil && stdout.drained && stderr.drained &&
+				!stdout.truncated && !stderr.truncated &&
+				errors.As(err, &exit) && exit.ExitCode() > 0 &&
+				!httpClientErrorPattern.MatchString(folded) && isTransientCLIError(folded),
+			summary: SummarizeDiagnostic(full),
 		}
-		return nil, false, fmt.Errorf("GitHub CLI returned no error detail: %w", cause)
 	}
 	if stdout.truncated && limit == maxCIMetadata {
 		return nil, false, errors.New("GitHub CI metadata exceeded the output limit")
 	}
 	return stdout.buf.Bytes(), stdout.truncated, nil
+}
+
+// ciReadError carries one failed CI evidence attempt. The retry decision is
+// made once, here at the capture boundary, from the full redacted detail; the
+// wrapper only exposes the same redacted, bounded, single-line cause as
+// before, and Unwrap preserves the *exec.ExitError or context error.
+type ciReadError struct {
+	cause     error
+	summary   string
+	retryable bool
+}
+
+func (e *ciReadError) Error() string {
+	if e.summary != "" {
+		return "GitHub CLI: " + e.summary + " (" + e.cause.Error() + ")"
+	}
+	return "GitHub CLI returned no error detail: " + e.cause.Error()
+}
+
+func (e *ciReadError) Unwrap() error { return e.cause }
+
+// readCIEvidenceRetried wraps only the fixed production CI evidence reads
+// (`pr view`, `run list`, `run view --log-failed`) in the bounded read-only
+// retry: the same readRetryDelays budget as other pure reads, classified at
+// the capture boundary (see ciReadError). Cancellation at loop entry, in
+// flight or during the backoff returns immediately while preserving the
+// context identity and the latest safe attempt diagnostic; a dead caller
+// context never retries. Every command argument is fixed by this file, never
+// caller or user supplied.
+func (c *Client) readCIEvidenceRetried(ctx context.Context, env []string, limit int, args ...string) ([]byte, bool, error) {
+	delays := c.readRetryDelays()
+	var last *ciReadError // latest failed attempt with a safe diagnostic
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, ciReadCancelled(err, last)
+		}
+		out, truncated, err := readCIEvidence(ctx, env, limit, args...)
+		var read *ciReadError
+		if errors.As(err, &read) && read.summary != "" {
+			last = read
+		}
+		if err == nil || truncated {
+			return out, truncated, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Cancelled in flight: keep the typed error only when it already
+			// carries the context identity and a safe diagnostic; any other
+			// failure must not hide the previous attempt's safe explanation.
+			if read != nil && read.summary != "" && errors.Is(err, ctxErr) {
+				return out, truncated, err
+			}
+			return out, truncated, ciReadCancelled(ctxErr, last)
+		}
+		if attempt >= len(delays) || read == nil || !read.retryable {
+			return out, truncated, err
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false, ciReadCancelled(ctx.Err(), last)
+		case <-timer.C:
+		}
+	}
+}
+
+// ciReadCancelled binds the cancellation identity to the latest failed
+// attempt's redacted single-line diagnostic; both stay unwrappable.
+func ciReadCancelled(ctxErr error, last *ciReadError) error {
+	if last == nil {
+		return ctxErr
+	}
+	return fmt.Errorf("%w (last failed attempt: %w)", ctxErr, last)
 }
 
 type ciOutput struct {
@@ -219,6 +304,20 @@ func (w *ciOutput) Write(p []byte) (int, error) {
 	w.truncated = w.truncated || size < len(p)
 	w.buf.Write(p[:size])
 	return len(p), nil
+}
+
+// drainedCIOutput combines the bounded capture with a positive EOF check:
+// exec can report an ExitError even after WaitDelay force-closes inherited
+// pipes, so a nonzero exit alone never proves an output stream completed.
+type drainedCIOutput struct {
+	ciOutput
+	drained bool
+}
+
+func (c *drainedCIOutput) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(&c.ciOutput, r)
+	c.drained = err == nil
+	return n, err
 }
 
 // The capture cap may cut off bytes needed by the regular redactors, such as

@@ -126,6 +126,30 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 	}
 
+	// A refusal fallback's INITIAL text send picks up the newest eligible
+	// lifecycle state queued since staging (issue #417 review): the re-render
+	// is durable before the send and strictly bounded to rows never
+	// attempted — once dispatch has begun the text is immutable, retries
+	// keep the same payload and UUID, and uncertain sends are never
+	// replayed into a rewrite. A best-effort refresh failure or a lost race
+	// sends the staged text unchanged; that boundary is documented. Derived
+	// closure rows (keys below the update span) never refresh: their staged
+	// text is their final identity, so a newer closure cannot repaint them
+	// into a duplicate of its own bottom text. Both fallback classes first
+	// cross the round fence (issue #417 review F5): a newer resumed round of
+	// the same conversation that has already resolved above this row stops
+	// the staged text from landing below it — before the first send and
+	// before every retry, without touching the stable UUID or the payload,
+	// and without ever claiming the fenced text was delivered.
+	if p.IntakeCard == nil && p.ArchivedExecutionCard != nil &&
+		strings.HasPrefix(item.Key, store.ExecutionFallbackKeyPrefix) {
+		if a.fenceExecutionFallbackBelowNewerRound(ctx, item, &p) {
+			return
+		}
+		if item.FirstAttemptAt.IsZero() && !strings.Contains(item.Key, store.ExecutionCardUpdateInfix) {
+			a.refreshExecutionFallbackBeforeFirstDispatch(ctx, item.Key, &p)
+		}
+	}
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
 	if err != nil {
 		if card := p.IntakeCard; card != nil && strings.HasPrefix(card.Anchor, "notice:intake:") &&
@@ -286,14 +310,24 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// execution row falls back to its effective root (PendingOutbox filled a
 	// blank raw root from the binding).
 	root := store.EffectiveCardPatchRoot(*p, item.RootMessageID, "")
-	complete := func(messageID string) {
-		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
+	// Complete carries the create receipt's server timestamp (and thread)
+	// into the topic timeline when the response included them (issue #417
+	// review): the card row's comparable authoritative creation fact.
+	complete := func(messageID, threadID string, sentAtMS int64) {
+		var err error
+		if messageID != "" && sentAtMS > 0 {
+			err = a.Store.CompleteOutboxCreate(ctx, item.Key, messageID, threadID, sentAtMS)
+		} else {
+			err = a.Store.CompleteOutbox(ctx, item.Key, messageID)
+		}
+		if err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key,
 				"phase", phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
+	completeEmpty := func() { complete("", "", 0) }
 	if card.Heartbeat && (!execution || item.Key == card.Anchor || card.Finished || !card.CardOnly || p.Text != "") {
-		complete("")
+		completeEmpty()
 		return true
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -334,11 +368,62 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
 		switch {
 		case err == nil:
-			complete(sent.MessageID)
+			complete(sent.MessageID, sent.ThreadID, sent.SentAtMS)
 		case errors.Is(err, feishu.ErrIntakeCardRejected):
+			// Feishu definitively processed and refused the create. A refused
+			// reply-card create must not strand the accepted reply's status
+			// (the ordinary acknowledgement was suppressed because this card
+			// owns it), and a refused final create must not strand the
+			// lifecycle state: stage the durable plain-text fallback BEFORE
+			// anything is sent. One transaction completes the refused row
+			// without a receipt (payload kept untouched for inspection; the
+			// sent status alone stops any re-dispatch) and stages the derived
+			// text row outside the projection namespace, so the fallback
+			// never overrides newer queued projections. It delivers on a
+			// later pass under its own deterministic identity; until the
+			// conversion persists the row stays pending and the deterministic
+			// refusal simply repeats. Plain progress creates keep the
+			// established create-retry/park contract and ordinary Intake rows
+			// keep their completion behavior below.
+			if execution && (card.ReplyCard || card.Finished) {
+				// Fold the newest lifecycle snapshot queued for the same
+				// anchor/task into the fallback, so a backlog of newer
+				// running/reviewing/final rows (which can only complete
+				// silently once the anchor is dead) never leaves a stale
+				// "requeued" claim as the last visible status. The store
+				// re-verifies the newest row inside the conversion and
+				// aborts when it changed since this read.
+				latest, latestErr := a.Store.NewestExecutionAnchorUpdate(ctx, card.Anchor, p.ExecutionTaskID, item.ID)
+				if latestErr != nil && !errors.Is(latestErr, store.ErrNotFound) {
+					if ctx.Err() == nil {
+						a.logger().Warn("execution create fallback scope read failed; row stays pending",
+							"key", item.Key, "phase", phase, "error", err,
+							"persist_cause", store.RootReactionPersistenceCause(latestErr))
+					}
+					return true
+				}
+				latestKey := ""
+				if latestErr == nil {
+					latestKey = latest.Key
+				}
+				text := executionCreateFallbackText(card, p, &latest, latestErr == nil)
+				if ferr := a.Store.PrepareExecutionCreateTextFallback(ctx, item.Key, latestKey, text); ferr != nil {
+					if ctx.Err() == nil {
+						a.logger().Warn("execution create text fallback not prepared; row stays pending",
+							"key", item.Key, "phase", phase, "error", err,
+							"persist_cause", store.RootReactionPersistenceCause(ferr))
+					}
+					return true
+				}
+				if ctx.Err() == nil {
+					a.logger().Warn("execution card create refused; durable text fallback staged",
+						"key", item.Key, "phase", phase, "error", err)
+				}
+				return true
+			}
 			a.logger().Warn("intake card unavailable",
 				"key", item.Key, "phase", card.Phase, "error", err)
-			complete("")
+			completeEmpty()
 		default:
 			// Every other safe failure — a pre-dispatch token error with its
 			// HTTP status (e.g. an auth endpoint 503), a typed transport
@@ -435,7 +520,18 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 					"key", item.Key, "phase", card.Phase, "cause", "no eligible anchor delivery receipt")
 			}
 		}
-		complete("")
+		// Issue #417 review F3: a closure/wait update of a definitively
+		// refused anchor must not vanish with the silent completion — the
+		// later terminal state surfaces once at the topic bottom under its
+		// own durable identity. The helper decides fold, supersede or stage
+		// and owns the row's completion; false keeps today's silent contract
+		// (no refusal proof, foreign task, ordinary progress rows).
+		if execution && item.Key != card.Anchor && (card.Finished || card.WaitingForInput) {
+			if a.resolveStrandedExecutionClosure(ctx, item, anchor, card, p, completeEmpty) {
+				return true
+			}
+		}
+		completeEmpty()
 		return true
 	}
 	if execution {
@@ -446,15 +542,173 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			return true
 		}
 		if newer {
-			complete("")
+			completeEmpty()
 			return true
 		}
+		// Issue #417: the below-card race (a visible message arriving after
+		// enqueue) is decided inside the durable first-claim transaction —
+		// see BeginExecutionCardPatch — so auth and gate work cannot open a
+		// window above newer conversation. Merged and final rows keep their
+		// visibility there; already claimed or parked rows park as before.
 	}
 	// Every progress-card update — execution-card phase rows and ordinary
 	// Intake rows alike — goes through the one strict gated PATCH path: the
 	// durable claim runs inside the client's beforeDispatch gate and every
 	// uncertain outcome parks the row instead of ever replaying a write.
-	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases, fallback)
+	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID,
+		func(messageID string) { complete(messageID, "", 0) }, phrases, fallback)
+}
+
+// resolveStrandedExecutionClosure resolves one eligible closure/wait update
+// row whose anchor create was definitively refused (issue #417 review F3):
+// the anchor is dead (sent without a receipt), so the row can never PATCH a
+// card and the plain silent completion made the later terminal state
+// invisible. Proof of the refused chain is the anchor's durable refusal
+// fallback row (execution-fallback:<anchor>) carrying the archived snapshot
+// — never a missing message id alone — and a row naming a different task or
+// pointing at another effective recipient/topic than the proof never folds
+// or stages (the no-anchor-eligibility branch also runs on wrong-topic
+// anchors). The decision, in order:
+//
+//  1. Wait: while the same-scope initial fallback row is still pending —
+//     attempted or not — the closure row stays pending and decides nothing:
+//     a pending fallback is not proof of delivery, its payload can still
+//     change (the first-dispatch refresh), and its send may still be in
+//     flight. Outbox dispatch retries the lower-id initial first on every
+//     poll, so the wait is bounded by its own retry deadline (park).
+//  2. Fold: once the initial fallback resolved durably (a sent receipt or
+//     a parked disposition), its payload text is final. If it already
+//     equals the fold-render of THIS closure (the first-dispatch refresh
+//     folded it as its newest source), the state is visible in that sent
+//     text — or recoverable in the parked terminal record — exactly once;
+//     the row completes silently. A parked payload carrying only the older
+//     state does not swallow the closure: it stages instead.
+//  3. Supersede: a newer eligible closure row of the same anchor/task
+//     exists — the older closure stays silent so an outdated status never
+//     lands below the later one; the newer row carries the state.
+//  4. Stage: convert the row durably (PrepareExecutionClosureTextFallback)
+//     so the closure appears once at the bottom under its own stable
+//     identity, atomically with the undeliverable row's disposition, and
+//     only after the initial text resolved — the terminal can never be
+//     sent first with the older queued text landing below it on a later
+//     retry. The initial sent text row is never rewritten, the frozen card
+//     is never PATCHed, and a failed conversion leaves the closure row
+//     pending for a deterministic insert-or-hit retry — never replayed,
+//     never permanently swallowed.
+//
+// Every read is a bounded point read or update-span walk; no new Feishu
+// phase and no scheduling read is introduced. The helper returns whether it
+// took ownership of the row's completion; false falls back to the ordinary
+// silent completion (no proof, foreign task or topic, ordinary progress
+// rows).
+func (a *App) resolveStrandedExecutionClosure(ctx context.Context, item store.Outbox, anchor store.Outbox, card *store.IntakeCard, p *store.OutboundPayload, completeEmpty func()) bool {
+	phase := cardDeliveryPhase(card, item.Key)
+	fallback, err := a.Store.OutboxItem(ctx, store.ExecutionFallbackKeyPrefix+card.Anchor)
+	if errors.Is(err, store.ErrNotFound) {
+		return false // no durable refusal proof: keep the silent contract
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure proof read failed; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	var fb store.OutboundPayload
+	if json.Unmarshal(fallback.Payload, &fb) != nil || fb.ArchivedExecutionCard == nil ||
+		fb.ArchivedExecutionCard.Anchor != card.Anchor {
+		return false
+	}
+	if p.ExecutionTaskID != "" && fb.ExecutionTaskID != "" && p.ExecutionTaskID != fb.ExecutionTaskID {
+		return false // foreign task on a refused anchor: never fold or stage
+	}
+	// Effective recipient/topic scope: the derived bottom text must land on
+	// the topic the refused chain lived on. The sender's topic rule applies
+	// to both rows (PendingOutbox already filled the binding's blank raw
+	// root); blank legacy bot/chat columns stay compatible.
+	closureRoot := p.ReplyTo
+	if closureRoot == "" {
+		closureRoot = item.RootMessageID
+	}
+	proofRoot := fb.ReplyTo
+	if proofRoot == "" {
+		proofRoot = fallback.RootMessageID
+	}
+	if closureRoot == "" || closureRoot != proofRoot ||
+		(fallback.Bot != "" && item.Bot != "" && fallback.Bot != item.Bot) ||
+		(fallback.ChatID != "" && item.ChatID != "" && fallback.ChatID != item.ChatID) {
+		return false // foreign topic or recipient: keep the silent contract
+	}
+	if fallback.Status == store.OutboxPending {
+		// A pending initial fallback — attempted or not — is not proof of
+		// delivery and its payload can still change: decide nothing yet, the
+		// lower-id initial retries first on every poll.
+		return true
+	}
+	// The initial fallback resolved durably (sent receipt or parked
+	// disposition): its payload text is final. Fold-render exactly what the
+	// first-dispatch refresh would have persisted had it folded this closure
+	// as its newest source; equality proves the state is already visible in
+	// that sent text, or recoverable in the parked terminal record, once —
+	// with no new metadata and regardless of restarts or older rows.
+	closure := item
+	if foldText := executionCreateFallbackText(fb.ArchivedExecutionCard, &fb, &closure, true); foldText == fb.Text {
+		completeEmpty()
+		return true
+	}
+	// Issue #417 review F5: qualifying newer-round evidence — a confirmed
+	// card receipt, or a definitively refused create whose matched durable
+	// refusal fallback took responsibility for the newer state — supersedes
+	// the stranded wait/closure and keeps the silent completion: the derived
+	// row could only land below that receipt or replacement text. A merely
+	// pending round, or a round resolved without any visible or recoverable
+	// replacement (sent-empty plain progress, parked), never erases the
+	// still-current wait here: the closure stages durably and the dispatch
+	// boundary re-decides on the then-current evidence. Heartbeat or
+	// checkpoint activity never qualifies as a round.
+	firstAnchor, _, _ := strings.Cut(card.Anchor, "/resume/")
+	// The cursor is the closure's own round create row id, not the closure
+	// row's id: a newer round can be enqueued before the closure row (the
+	// SSE event order) and must still supersede it (issue #417 review F5).
+	_, roundErr := a.Store.NewerExecutionRoundEvidence(ctx, firstAnchor, p.ExecutionTaskID, anchor.ID, item, closureRoot)
+	if roundErr != nil && !errors.Is(roundErr, store.ErrNotFound) {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure cross-round fence read failed; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(roundErr))
+		}
+		return true
+	}
+	if roundErr == nil {
+		completeEmpty() // the newer round's receipt or replacement orders above anything this row could stage
+		return true
+	}
+	newer, err := a.Store.NewerExecutionClosureExists(ctx, item, card.Anchor, p.ExecutionTaskID)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure supersession read failed; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	if newer {
+		completeEmpty() // the newer closure row carries the state
+		return true
+	}
+	text := executionCreateFallbackText(card, p, nil, false)
+	if err := a.Store.PrepareExecutionClosureTextFallback(ctx, item.Key, text); err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution closure bottom text not staged; row stays pending",
+				"key", item.Key, "phase", phase, "persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	if ctx.Err() == nil {
+		a.logger().Info("refused-anchor closure staged as durable bottom text",
+			"key", item.Key, "phase", phase)
+	}
+	// The conversion completed the row (idempotent re-completion is a no-op).
+	completeEmpty()
+	return true
 }
 
 // cardPatchTextBearing reports whether an ordinary final snapshot must keep
@@ -536,6 +790,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		durableFallback.History = card
 	}
 	textBearing := cardPatchTextBearing(card, p)
+	completeEmpty := func() { complete("") }
 	var supersededFallback store.CardPatchFallback
 	if textBearing {
 		supersededFallback = durableFallback
@@ -599,7 +854,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			p.ArchivedExecutionCard = durableFallback.History
 			return false
 		}
-		complete("")
+		completeEmpty()
 	case errors.Is(err, store.ErrIntakeClosureDeferred):
 		// The other final gets its first attempt before this recovery row.
 		// Keep the recovery available if that attempt definitively fails.
@@ -690,6 +945,231 @@ func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phra
 	}
 	log.Warn(phrases.parked(),
 		"key", item.Key, "phase", phase, "message", target, "cause", cause)
+}
+
+// executionCreateFallbackText renders the durable plain-text status a
+// refused execution-card create must keep visible: the newest applicable
+// lifecycle state of the refused chain plus, only on explicit reply
+// evidence, the accepted reply's acknowledgement — followed by the card's
+// sanitized sections through the same renderer the covered-card fallbacks
+// use. The SOURCE is selected first (the newest lifecycle snapshot queued
+// for the same anchor/task — a pending update alone is no delivery proof,
+// but its daemon-observed state is the only chance to make it visible once
+// the anchor is dead — else the refused row's own snapshot), and the
+// wording is then derived from the source phase on every path: final,
+// active or queued. The reply acknowledgement requires explicit evidence
+// (the refused row or the folded snapshot marked ReplyCard), so a final
+// without an accepted reply never claims one and no active or final state
+// ever presents a stale "requeued". The text stays inside the ordinary
+// outgoing budget so the derived send never clips.
+func executionCreateFallbackText(card *store.IntakeCard, p *store.OutboundPayload, latest *store.Outbox, hasLatest bool) string {
+	source := card
+	text := p.Text
+	if hasLatest && latest != nil {
+		var snapshot store.OutboundPayload
+		if err := json.Unmarshal(latest.Payload, &snapshot); err == nil && snapshot.IntakeCard != nil {
+			source = snapshot.IntakeCard
+			text = snapshot.Text
+		}
+	}
+	// Explicit reply evidence: the refused row carried the accepted reply
+	// (its ordinary acknowledgement was suppressed), or the folded snapshot
+	// marks one. A final clearing the marker keeps only its own status.
+	replyEvidence := card.ReplyCard || source.ReplyCard
+	var intro string
+	switch {
+	case source.Finished || source.WaitingForInput:
+		if replyEvidence {
+			intro = "已收到你的答复。"
+		}
+	case executionFallbackActive(source.Phase):
+		if replyEvidence {
+			intro = "已收到你的答复，任务继续执行中。"
+		} else {
+			intro = "任务继续执行中。"
+		}
+	default:
+		if replyEvidence {
+			intro = "已收到你的答复，任务已重新排队，继续处理。"
+		} else {
+			intro = "以下为当前任务进展。"
+		}
+	}
+	final := text
+	switch {
+	case strings.TrimSpace(final) == "":
+		final = intro
+		if final == "" {
+			final = "以下为当前任务进展。"
+		}
+	case intro != "":
+		final = intro + "\n" + final
+	}
+	return cardFallbackText(source, final, len(p.MentionOpenIDs))
+}
+
+// fenceExecutionFallbackBelowNewerRound is the dispatch-boundary half of
+// the cross-round fence (issue #417 review F5): a staged refusal fallback —
+// a refused create's initial text or a stranded closure's derived bottom
+// text — must never be SENT once a newer resumed round of the same
+// conversation has already resolved above it with qualifying evidence: a
+// confirmed card receipt, or a definitively refused create whose matched
+// durable refusal fallback took responsibility for the newer state. It
+// runs before the first send and before every retry of a pending row,
+// decides on durable row evidence only, and never rewrites the payload or
+// UUID; a fenced row completes without a receipt — an unproven round send
+// never counts as delivered, so a merely pending (including parked
+// pending) round, or a round resolved without any visible or recoverable
+// replacement (sent-empty plain progress), keeps the staged text eligible:
+// id order still lands it above a pending round's own dispatch, and an
+// empty round left nothing above to misorder against. The cursor is the
+// text's own round create row id, not the deciding row's id: rounds
+// enqueued between the stage decision and the derived row's insert (the
+// SSE race), or rows staged by an older binary, still fence. Every fence
+// read failure — anchor probe, evidence walk, completion — keeps the row
+// pending UNSENT with a bounded redacted cause; the check guards this very
+// send, so an undecided fence never releases it. True means the caller
+// must not send: the row was completed, or a persistence failure left it
+// pending for the next poll's deterministic re-fence.
+func (a *App) fenceExecutionFallbackBelowNewerRound(ctx context.Context, item store.Outbox, p *store.OutboundPayload) bool {
+	const phase = "execution:fallback-text"
+	arch := p.ArchivedExecutionCard
+	if arch == nil || !strings.HasPrefix(arch.Anchor, executionCardAnchorPrefix) {
+		return false // no scopeable anchor: never coalesce on a guess
+	}
+	// The cursor is the text's own round create row id, not the deciding
+	// row's id: rounds enqueued between the stage decision and the derived
+	// row's insert (the SSE race), or rows staged by an older binary, still
+	// fence (issue #417 review F5).
+	roundAnchor, err := a.Store.OutboxItem(ctx, arch.Anchor)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution fallback cross-round fence read failed; row stays pending unsent",
+				"key", item.Key, "phase", phase,
+				"persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	firstAnchor, _, _ := strings.Cut(arch.Anchor, "/resume/")
+	root := p.ReplyTo
+	if root == "" {
+		root = item.RootMessageID
+	}
+	round, err := a.Store.NewerExecutionRoundEvidence(ctx, firstAnchor, p.ExecutionTaskID, roundAnchor.ID, item, root)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if ctx.Err() == nil {
+			a.logger().Warn("execution fallback cross-round fence read failed; row stays pending unsent",
+				"key", item.Key, "phase", phase,
+				"persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		return true
+	}
+	if err != nil {
+		return false // no qualifying newer round: the staged text still orders first or lands on an empty topic
+	}
+	if cerr := a.Store.CompleteOutbox(ctx, item.Key, ""); cerr != nil && ctx.Err() == nil {
+		a.logger().Warn("execution fallback cross-round fence completion failed; row stays pending unsent",
+			"key", item.Key, "phase", "execution:fallback-text",
+			"persist_cause", store.RootReactionPersistenceCause(cerr))
+		return true
+	}
+	if ctx.Err() == nil {
+		a.logger().Info("execution fallback resolved without sending; a newer round orders above it",
+			"key", item.Key, "phase", phase, "round", round.Key)
+	}
+	return true
+}
+
+// refreshExecutionFallbackBeforeFirstDispatch re-renders one staged
+// refusal fallback's text from the newest applicable lifecycle snapshot and
+// persists it before the initial send. Best-effort: a scope-read failure, a
+// persistence failure, or a lost consistency race (a newer update row
+// appeared between read and verify — retried once against the new newest
+// row) sends the staged text unchanged. Identical re-renders skip the
+// write. p is updated in place so this dispatch and every later retry of
+// the same attempt carry the folded text.
+func (a *App) refreshExecutionFallbackBeforeFirstDispatch(ctx context.Context, key string, p *store.OutboundPayload) {
+	anchor := ""
+	if p.ArchivedExecutionCard != nil {
+		anchor = p.ArchivedExecutionCard.Anchor
+	}
+	if anchor == "" {
+		return
+	}
+	read := func() (store.Outbox, error) {
+		return a.Store.NewestExecutionAnchorUpdate(ctx, anchor, p.ExecutionTaskID, 0)
+	}
+	latest, err := read()
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			a.logger().Warn("execution fallback re-render read failed; sending staged text",
+				"key", key, "phase", "execution:fallback-text",
+				"persist_cause", store.RootReactionPersistenceCause(err))
+		}
+		// No applicable lifecycle row exists (the conversion itself had none
+		// to fold — update rows of the anchor always carry a higher id): the
+		// staged text already renders the newest applicable state, so reusing
+		// it unchanged never feeds rendered text back through the renderer
+		// (issue #417 review F4).
+		return
+	}
+	latestKey := ""
+	if err == nil {
+		latestKey = latest.Key
+	}
+	text := executionCreateFallbackText(p.ArchivedExecutionCard, p, &latest, err == nil)
+	if text == p.Text {
+		return // the staged text already carries the newest state
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		ferr := a.Store.RefreshExecutionFallbackText(ctx, key, latestKey, text)
+		if ferr == nil {
+			p.Text = text
+			if ctx.Err() == nil {
+				a.logger().Info("execution fallback re-rendered before first dispatch",
+					"key", key, "phase", "execution:fallback-text")
+			}
+			return
+		}
+		if errors.Is(ferr, store.ErrConflict) && attempt == 0 {
+			// A newer lifecycle row appeared since the read: re-read once
+			// so this dispatch folds it instead of the staged claim.
+			latest, err = read()
+			if err != nil {
+				break
+			}
+			latestKey = ""
+			if err == nil {
+				latestKey = latest.Key
+			}
+			text = executionCreateFallbackText(p.ArchivedExecutionCard, p, &latest, err == nil)
+			if text == p.Text {
+				return
+			}
+			continue
+		}
+		if ctx.Err() == nil {
+			a.logger().Warn("execution fallback re-render refused; sending staged text",
+				"key", key, "phase", "execution:fallback-text",
+				"persist_cause", store.RootReactionPersistenceCause(ferr))
+		}
+		return
+	}
+	if ctx.Err() == nil {
+		a.logger().Warn("execution fallback re-render lost twice; sending staged text",
+			"key", key, "phase", "execution:fallback-text")
+	}
+}
+
+// executionFallbackActive reports whether the refused chain's newest
+// snapshot claims an active phase, so the fallback never presents a stale
+// "requeued" status for work that already moved on.
+func executionFallbackActive(phase string) bool {
+	switch phase {
+	case "running", "reviewing", "merging":
+		return true
+	}
+	return false
 }
 
 func cardWorkerSummary(card *store.IntakeCard) []string {

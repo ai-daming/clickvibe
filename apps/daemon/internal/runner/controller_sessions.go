@@ -78,6 +78,10 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 		role.Sandbox = configured.Sandbox
 		role.DelegatePi = configured.DelegatePi
 		role.FallbackModel = configured.FallbackModel
+		// The provider rides with the same backend-match rule: a resumed
+		// session against a changed route is rejected by bindSessionRoute,
+		// never silently rerouted.
+		role.Provider = configured.Provider
 	}
 	return role
 }
@@ -95,6 +99,7 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
 		cfg.Env = c.workerEnv(rt.actor)
 	}
+	cfg.BoardIdentity = BoardIdentity{TaskID: c.task.ID, Role: rt.actor.Role, ActorID: rt.actor.ID}
 	return cfg
 }
 
@@ -192,7 +197,13 @@ func (c *TaskController) attachAdopted() error {
 			errs = errors.Join(errs, fmt.Errorf("adopted shim %q targets a closed actor", id))
 			continue
 		}
-		driver, err := c.config.Detached.Attach(c.ctx, c.sessionConfig(rt), meta, turnAnchor(rt.turn))
+		cfg := c.sessionConfig(rt)
+		// A live adopted shim keeps its established route: the child process
+		// already carries the launch environment.
+		if pinned, err := loadSessionRoute(rt.actor.SessionDir); err == nil && pinned != nil && pinned.Provider != "" {
+			cfg.Role.Provider = pinned.Provider
+		}
+		driver, err := c.config.Detached.Attach(c.ctx, cfg, meta, turnAnchor(rt.turn))
 		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("adopt shim %q: %w", id, err))
 			continue
@@ -308,8 +319,24 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	if rt.actor.Role == "worker" {
 		var err error
 		messages, err = c.prepareWorkerDispatch(rt, messages)
+		if rt.turn != nil && reply == nil &&
+			(errors.Is(err, errUndeliveredLeadInput) || errors.Is(err, errWorkerDispatchSuperseded)) {
+			// The mailbox can deliver ordinary talk while formal commands
+			// are gated. A direct send waiter must still get its own receipt.
+			messages = slices.DeleteFunc(messages, func(message store.ActorMessage) bool {
+				return message.Kind != store.MailboxTalk
+			})
+			if len(messages) > 0 {
+				err = nil
+			}
+		}
 		if err != nil || len(messages) == 0 {
 			return err
+		}
+		if rt.turn == nil && !hasWorkerCommand(messages) {
+			// An idle Worker with only talk has no issue step to start: leave
+			// the rows queued so a later live turn steers or a command opens one.
+			return nil
 		}
 	}
 	var initialPrompt string
@@ -322,9 +349,19 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	if rt.actor.ID == c.leadID && hasHumanReply(messages) {
+		prompt += "\n\n" + leadReplyContinuation
+	}
 	var worker *workerTurnDispatch
 	if rt.actor.Role == "worker" {
-		worker = &workerTurnDispatch{ids: ids, taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal}
+		worker = &workerTurnDispatch{
+			ids: ids, firstCommandID: firstWorkerCommandID(messages), taskID: c.task.ID, actorID: rt.actor.ID, handoff: c.handoffSignal,
+		}
+		for _, message := range messages {
+			if message.Kind == store.MailboxWorkerCommand {
+				worker.commandIDs = append(worker.commandIDs, message.ID)
+			}
+		}
 	}
 	var refreshedDigest *string
 	if rt.actor.ID == c.leadID && !initial && c.config.LeadReplyContext != nil && hasHumanReply(messages) {
@@ -349,7 +386,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if refreshedDigest != nil {
 			digest = *refreshedDigest
 		}
-		prompt += c.workerVerificationWake(messages, digest)
+		prompt += c.leadWorkerHandoff(messages, digest)
 	}
 	if rt.turn == nil {
 		var recap bool
@@ -397,6 +434,32 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	rt.operation.worker = worker
 	rt.operation.issueDigest = refreshedDigest
 	return nil
+}
+
+func hasWorkerCommand(messages []store.ActorMessage) bool {
+	return firstWorkerCommandID(messages) > 0
+}
+
+// leadWorkerHandoff is the one Lead handoff composition and recovery
+// decision, taken at actual dispatch and shared by starts and steers. It
+// first collects every applicable observation — exact-run retained-artifact
+// discovery and each verification record's artifact resolution, including the
+// records of legacy events without a run_id — then takes one recovery
+// decision for the whole wake from the typed root failures those observations
+// already carry, and renders prose once from that decision. No section can
+// reintroduce a log read, artifact listing or fresh evidence rerun once the
+// root is known unavailable, machine-readable evidence and binding stay
+// separate from the recovery prose, and a wake whose events name neither a
+// run nor a managed record keeps the legacy reporting without inventing an
+// exact-run locator. The guidance precedes the per-worker advisories so a
+// failure diagnostic stays the wake's final line.
+func (c *TaskController) leadWorkerHandoff(messages []store.ActorMessage, digest string) string {
+	artifacts := c.collectWorkerArtifactWake(messages)
+	verification := c.collectWorkerVerificationWake(messages, digest)
+	rootUnavailable := artifacts.rootUnavailable || verification.rootUnavailable
+	return workerHandoffGuidanceFor(messages, rootUnavailable) +
+		artifacts.render(rootUnavailable) +
+		verification.render(rootUnavailable)
 }
 
 func hasHumanReply(messages []store.ActorMessage) bool {
@@ -463,6 +526,10 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 	var initialize bool
 	cfg := c.sessionConfig(rt)
 	if rt.driver == nil {
+		if err := c.bindSessionRoute(rt, &cfg); err != nil {
+			rt.blocked = true
+			return c.finishFromEvent(rt, SessionEvent{Err: err})
+		}
 		driver, err := c.newDriver(rt)
 		if err != nil {
 			rt.blocked = true
@@ -526,6 +593,51 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 	}
 	c.startOperation(rt, actorLaunch, ids, nil, work)
 	rt.operation.worker = worker
+	return nil
+}
+
+// bindSessionRoute pins or verifies the model route of a session before a
+// driver launches. Fresh sessions with a named connection pin that route.
+// A resuming session must match its pinned route: a legacy session cannot be pointed
+// at a newly selected custom route, and a pinned route cannot resume after
+// its profile changed or disappeared. The session either resumes exactly
+// or fails diagnostically; there is no covert fallback.
+func (c *TaskController) bindSessionRoute(rt *controllerActor, cfg *SessionConfig) error {
+	var conn *config.ModelConnection
+	if name := strings.TrimSpace(cfg.Role.Provider); name != "" {
+		resolved, ok := c.config.Repo.ModelConnections[name]
+		if !ok {
+			return fmt.Errorf("%s provider %q does not match any configured model connection", cfg.Role.Backend, name)
+		}
+		conn = &resolved
+	}
+	if !cfg.Resume {
+		if conn == nil {
+			return removeSessionRoute(rt.actor.SessionDir)
+		}
+		return saveSessionRoute(rt.actor.SessionDir, cfg.Role, conn)
+	}
+	// A blank session directory can only be a legacy no-provider session:
+	// there is no pinned route to read and nothing to drift against.
+	if cfg.Role.Provider == "" && rt.actor.SessionDir == "" {
+		return nil
+	}
+	pinned, err := loadSessionRoute(rt.actor.SessionDir)
+	if err != nil {
+		return fmt.Errorf("read %s session route: %w", rt.actor.Role, err)
+	}
+	if pinned == nil {
+		if cfg.Role.Provider != "" {
+			return fmt.Errorf("%s session %s predates the selected model route %q; start a fresh session",
+				rt.actor.Role, rt.actor.SessionID, cfg.Role.Provider)
+		}
+		// Legacy generic session without a pinned route keeps resuming.
+		return nil
+	}
+	if fingerprintRoute(cfg.Role, conn) != pinned.Fingerprint {
+		return fmt.Errorf("%s session %s was started on a different model route; start a fresh session",
+			rt.actor.Role, rt.actor.SessionID)
+	}
 	return nil
 }
 
@@ -675,8 +787,8 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 	case actorLaunch:
 		if rt.stop != nil && op.worker != nil && op.worker.piTurnID != 0 && !op.worker.issued {
 			// Stop cancelled this launch before the mailbox issue transaction.
-			// Discard its inputs with the receipt, keeping any newer command.
-			rt.stop.dropInputs = op.ids
+			// Cancel this launch's formal commands, keeping ordinary talk and newer commands.
+			rt.stop.dropInputs = op.worker.commandIDs
 			rt.stop.reason += " before Pi slot admission"
 			return errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
 		}

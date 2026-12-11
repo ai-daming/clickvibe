@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
 )
 
 // ErrIntakeAttachmentRejected means GitHub definitively refused this upload.
@@ -403,19 +403,6 @@ func (c *Client) UploadIntakeAttachment(ctx context.Context, repo config.Repo, r
 	return payload.URL, nil
 }
 
-// intakeAttachmentCapture combines the existing bounded capture with a positive
-// EOF check: exec can report an ExitError even if a pipe hit its WaitDelay.
-type intakeAttachmentCapture struct {
-	ciOutput
-	drained bool
-}
-
-func (c *intakeAttachmentCapture) ReadFrom(r io.Reader) (int64, error) {
-	n, err := io.Copy(&c.ciOutput, r)
-	c.drained = err == nil
-	return n, err
-}
-
 func (c *Client) intakeAttachmentAPI(ctx context.Context, repo config.Repo, operation string, upload bool, args ...string) (string, error) {
 	if !validRepo(repo.Repo) {
 		return "", errors.New("invalid GitHub intake attachment repository")
@@ -425,12 +412,10 @@ func (c *Client) intakeAttachmentAPI(ctx context.Context, repo config.Repo, oper
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gh", append([]string{"api", "--hostname", "github.com", "--include"}, args...)...)
+	cmd := ghcli.Command(ctx, "gh", c.intakeAttachmentEnv(repo), 2*time.Second, append([]string{"api", "--hostname", "github.com", "--include"}, args...)...)
 	cmd.Dir = os.TempDir()
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = c.intakeAttachmentEnv(repo)
-	stdout := intakeAttachmentCapture{ciOutput: ciOutput{limit: intakeAttachmentOutputLimit}}
-	stderr := intakeAttachmentCapture{ciOutput: ciOutput{limit: intakeAttachmentOutputLimit}}
+	stdout := drainedCIOutput{ciOutput: ciOutput{limit: intakeAttachmentOutputLimit}}
+	stderr := drainedCIOutput{ciOutput: ciOutput{limit: intakeAttachmentOutputLimit}}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 

@@ -185,10 +185,19 @@ func retryIngressViolations(filename string, data []byte) []string {
 }
 
 func isRetryIngress(name string) bool {
-	return name == "runReadOnly" || name == "apiGET"
+	return name == "runReadOnly" || name == "apiGET" || name == "readCIEvidenceRetried"
 }
 
 func checkRetryCall(name string, fn *ast.FuncDecl, call *ast.CallExpr) error {
+	if name == "readCIEvidenceRetried" {
+		// The CI evidence retry has its own fixed-argument contract:
+		// (ctx, env, limit, gh command...); env, limit and spread arguments
+		// must never carry caller- or user-controlled retry invocations.
+		if call.Ellipsis.IsValid() {
+			return errors.New("unverified variadic CI read arguments")
+		}
+		return checkCIRetryArgs(call.Args)
+	}
 	if call.Ellipsis.IsValid() {
 		if knownRetryForwarding(name, fn, call) {
 			return nil
@@ -381,6 +390,43 @@ func retryPRNumber(expr ast.Expr) bool {
 	return ok && len(call.Args) == 1 && !call.Ellipsis.IsValid() && retrySyntax(call.Fun) == "strconv.Itoa"
 }
 
+// checkCIRetryArgs validates the fixed CI evidence reads: args are
+// (ctx, env, limit, gh command...). Only the read-only `pr view` (via the
+// existing pr argument helper) and `run list` / `run view --log-failed`
+// subcommands may enter the CI read retry; the general flag grammar and
+// numeric argument recognition stay with the production call sites and the
+// real CI behavior tests.
+func checkCIRetryArgs(args []ast.Expr) error {
+	if len(args) < 5 {
+		return errors.New("missing CI read command")
+	}
+	command, ok := retryLiteral(args[3])
+	if !ok {
+		return fmt.Errorf("unverified CI read command %s", retrySyntax(args[3]))
+	}
+	subcommand, _ := retryLiteral(args[4])
+	switch {
+	case command == "pr" && subcommand == "view":
+		return checkRetryPRArgs(args[4:])
+	case command == "run" && (subcommand == "list" || subcommand == "view"):
+		if subcommand == "view" && !ciHasLogFailed(args[5:]) {
+			return errors.New("run view must carry the literal --log-failed")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unverified or mutating CI read command %q %s", command, retrySyntax(args[4]))
+	}
+}
+
+func ciHasLogFailed(args []ast.Expr) bool {
+	for _, arg := range args {
+		if literal, ok := retryLiteral(arg); ok && literal == "--log-failed" {
+			return true
+		}
+	}
+	return false
+}
+
 func TestReadRetryIngressFixtures(t *testing.T) {
 	const wrapper = `func (c *Client) apiGET(ctx Context, repo Repo, path string, args ...string) {
 		return c.runReadOnly(ctx, repo, append([]string{"api", "--hostname", "github.com", path, "--method", "GET"}, args...)...)
@@ -443,6 +489,15 @@ func TestReadRetryIngressFixtures(t *testing.T) {
 			assertRetryIngressFixture(t, "package github\n"+tc.code, tc.want)
 		})
 	}
+
+	// Legitimate CI reads are exact literals in production and stay covered
+	// by TestReadRetryIngress and the real CI behavior tests; only the
+	// mutation rejection needs a fixture here.
+	t.Run("CI mutating run rejected", func(t *testing.T) {
+		assertRetryIngressFixture(t, "package github\nfunc fixture() {\n"+
+			`c.readCIEvidenceRetried(ctx, env, limit, "run", "delete", "41")`+"\n}",
+			"mutating CI read command")
+	})
 }
 
 func assertRetryIngressFixture(t *testing.T, source, want string) {

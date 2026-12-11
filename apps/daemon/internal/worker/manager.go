@@ -423,7 +423,7 @@ func (m *Manager) taskEnvironment(ctx context.Context, task store.Task, ws runne
 		// serialized back to the Lead.
 		if err != nil {
 			message := redactToken(err.Error(), token)
-			if req.Op == recordOp {
+			if req.Op == recordOp || req.Op == talkOp || req.Op == teamOp {
 				message = github.SummarizeDiagnostic(message)
 			}
 			resp = Response{Error: message}
@@ -573,6 +573,55 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		defer m.requests.Done()
 		recordID, err := recorder.RecordVerification(ctx, actorID, id, *req.Verification)
 		return Response{VerificationID: recordID}, err
+	case talkOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		recipient := req.WorkerID
+		if recipient != "lead" && !strings.HasPrefix(recipient, "w-") {
+			return Response{}, errors.New("talk recipient must be lead or a w-* worker")
+		}
+		if err := validMessage(req.Prompt); err != nil {
+			return Response{}, err
+		}
+		talker, ok := controller.(interface {
+			Talk(context.Context, string, string, string, string) (runner.TalkReceipt, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker talk IPC: talk is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker talk IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		receipt, err := talker.Talk(ctx, actorID, recipient, id, req.Prompt)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Talk: &receipt}, nil
+	case teamOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		team, ok := controller.(interface {
+			Team(context.Context, string) (runner.TeamSnapshot, error)
+		})
+		if !ok {
+			return Response{}, errors.New("Worker team IPC: team is unavailable")
+		}
+		m.mu.Lock()
+		if m.draining || m.closed {
+			m.mu.Unlock()
+			return Response{}, errors.New("Worker team IPC: task endpoint is draining")
+		}
+		m.requests.Add(1)
+		m.mu.Unlock()
+		defer m.requests.Done()
+		snapshot, err := team.Team(ctx, actorID)
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{Team: &snapshot}, nil
 	case ciDiagnoseOp:
 		return m.ciDiagnose(ctx, taskID, token, req)
 	case replyRecapOp:
@@ -583,7 +632,7 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		if req.TurnID <= 0 || req.Prompt == "" {
 			return Response{}, errors.New("invalid reply recap")
 		}
-	case "list", "status", "logs":
+	case "list", "status", "logs", artifactGetOp, artifactsOp:
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)
 	}
@@ -845,6 +894,16 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 	case "list":
 		results, err := controller.List(ctx)
 		return Response{Results: results}, err
+	case artifactPutOp:
+		// The managed artifact store is its own reconciliation boundary:
+		// publication is create-if-absent and the gate above replays the
+		// durable response, so an uncertain completion can never overwrite
+		// a completed reference.
+		return m.artifactPut(ctx, taskID, req)
+	case artifactGetOp:
+		return m.artifactGet(ctx, taskID, req)
+	case artifactsOp:
+		return m.artifacts(ctx, taskID, req)
 	case "status":
 		result, err = controller.Status(ctx, req.WorkerID)
 	case "logs":

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
@@ -14,9 +15,9 @@ import (
 )
 
 type IssueClient interface {
-	CreateIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
-	GetIntakeIssue(context.Context, config.Repo, int) (github.IntakeIssue, error)
-	ListIntakeIssues(context.Context, config.Repo) ([]github.IntakeIssue, error)
+	CreateIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
+	GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error)
+	ListIntakeIssues(context.Context, config.Repo) ([]codehost.IntakeIssue, error)
 }
 
 type WorkerOptions struct {
@@ -25,6 +26,12 @@ type WorkerOptions struct {
 	Scan          func(string)
 	AttachmentDir string
 	DrainMode     func(context.Context) (string, error)
+	// AgentBackend / AgentProvider / AgentModel describe the configured
+	// identity of the backend for attempt telemetry. They are display-only:
+	// admission and auth never depend on them.
+	AgentBackend  string
+	AgentProvider string
+	AgentModel    string
 }
 
 func admitting(ctx context.Context, o WorkerOptions) bool {

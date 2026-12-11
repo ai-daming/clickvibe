@@ -479,14 +479,12 @@ func markAttachFailure(ctx context.Context, db *store.Store, task store.Task, ca
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		// The fresh pause evidence crosses SQLite atomically with the
-		// attention: the privacy envelope loads inside this transaction from
-		// the in-transaction task and reply history, and the bounded Safe
-		// cause is bound to the reserved versioned immutable ref tied to the
-		// attention revision. A privacy read failure fails closed without
-		// aborting the transition; the stored prompt itself stays untrusted
-		// metadata that both HITL modes never render as prose.
-		refs := map[string]string{store.AttentionCauseRef: audit.BindPauseCause(ctx, tx, task, cause)}
+		// The fresh pause cause crosses SQLite atomically with the
+		// attention: the stateless outbound privacy policy renders the
+		// bounded Safe cause, and the reserved versioned immutable ref ties
+		// it to the attention revision. The stored prompt itself stays
+		// untrusted metadata that both HITL modes never render as prose.
+		refs := map[string]string{store.AttentionCauseRef: audit.BindPauseCause(task, cause)}
 		return tx.NewReconcileAttention(task, prompt, refs)
 	})
 }

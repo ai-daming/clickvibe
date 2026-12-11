@@ -93,9 +93,12 @@ type PiDelegate struct {
 	Model    string `json:"model,omitempty"`
 }
 
-// Role selects a backend/model pair for one agent role.
+// Role selects a backend/model pair for one agent role. Provider optionally
+// names a model_connections entry; it is only valid with a native backend
+// (pi/codex/claude) and requires a concrete model.
 type Role struct {
 	Backend    string      `json:"backend"`
+	Provider   string      `json:"provider,omitempty"`
 	Model      string      `json:"model"`
 	Sandbox    string      `json:"sandbox,omitempty"`
 	DelegatePi *PiDelegate `json:"delegate_pi,omitempty"`
@@ -114,12 +117,50 @@ type Roles struct {
 	Reviewer Role `json:"reviewer"`
 }
 
+// gitQueueFetchTimeout is an optional positive Go duration string (e.g.
+// "90m") for queue tuning fields. Its zero value means "unset": the consumer
+// applies its own default. UnmarshalJSON rejects null, non-strings, empty,
+// zero, negative, and malformed values with a bounded, single-line error
+// that names the field without echoing the input.
+type gitQueueFetchTimeout time.Duration
+
+func (d *gitQueueFetchTimeout) UnmarshalJSON(b []byte) error {
+	const field = "git_merge_queue.fetch_timeout"
+	var text string
+	if err := json.Unmarshal(b, &text); err != nil {
+		return fmt.Errorf("config: %s must be a JSON string holding a positive Go duration like \"90m\"", field)
+	}
+	v, err := time.ParseDuration(text)
+	if err != nil || v <= 0 {
+		return fmt.Errorf("config: %s must be a positive duration string like \"90m\"", field)
+	}
+	*d = gitQueueFetchTimeout(v)
+	return nil
+}
+
+// MarshalJSON serializes an explicit duration as its canonical Go duration
+// string. No zero branch is needed: the containing field is omitempty, and
+// the zero value has numeric kind, so it never reaches the marshaller.
+func (d gitQueueFetchTimeout) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
 // GitMergeQueue opts a repository into ClickVibe's Git-native delivery.
 type GitMergeQueue struct {
-	Remote         string `json:"remote"`
-	CheckCommand   string `json:"check_command"`
-	BatchSize      int    `json:"batch_size,omitempty"`
-	ParallelChecks int    `json:"parallel_checks,omitempty"`
+	Remote         string               `json:"remote"`
+	CheckCommand   string               `json:"check_command"`
+	BatchSize      int                  `json:"batch_size,omitempty"`
+	ParallelChecks int                  `json:"parallel_checks,omitempty"`
+	FetchTimeout   gitQueueFetchTimeout `json:"fetch_timeout,omitempty"`
+}
+
+// FetchTimeoutDuration exposes the resolved fetch timeout; the zero value
+// conveys "unset" so the queue applies its own default.
+func (q *GitMergeQueue) FetchTimeoutDuration() time.Duration {
+	if q == nil || q.FetchTimeout <= 0 {
+		return 0
+	}
+	return time.Duration(q.FetchTimeout)
 }
 
 // Repo is the fully-resolved per-repository configuration. Defaults are
@@ -146,6 +187,11 @@ type Repo struct {
 	AuthorizedResponders      []string `json:"authorized_responders"`
 	Roles                     Roles    `json:"roles"`
 
+	// ModelConnections carries the daemon-wide named provider profiles
+	// (top-level "model_connections") into per-repo role validation. It is
+	// resolved once at parse time and never serialized.
+	ModelConnections map[string]ModelConnection `json:"-"`
+
 	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
 }
 
@@ -160,20 +206,22 @@ func (c Config) ValidateStartup() error {
 
 // Config is the top-level daemon configuration.
 type Config struct {
-	NodeID               string      `json:"node_id"`
-	StateDir             string      `json:"state_dir"`
-	Database             string      `json:"-"`
-	WorkRoot             string      `json:"-"`
-	LogRoot              string      `json:"-"`
-	SkillsDir            string      `json:"skills_dir,omitempty"`
-	Listen               string      `json:"listen"`
-	ControlToken         string      `json:"-"`
-	Proxy                Proxy       `json:"-"`
-	IntakeAgent          IntakeAgent `json:"-"`
-	LoginProxy           *LoginProxy `json:"-"`
-	MaxConcurrentTasks   int         `json:"max_concurrent_tasks"`
-	MaxConcurrentPiTurns int         `json:"max_concurrent_pi_turns"`
-	Repos                []Repo      `json:"repos"`
+	NodeID               string                     `json:"node_id"`
+	StateDir             string                     `json:"state_dir"`
+	Database             string                     `json:"-"`
+	WorkRoot             string                     `json:"-"`
+	LogRoot              string                     `json:"-"`
+	SkillsDir            string                     `json:"skills_dir,omitempty"`
+	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
+	ControlToken         string                     `json:"-"`
+	Proxy                Proxy                      `json:"-"`
+	IntakeAgent          IntakeAgent                `json:"-"`
+	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
+	LoginProxy           *LoginProxy                `json:"-"`
+	MaxConcurrentTasks   int                        `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns int                        `json:"max_concurrent_pi_turns"`
+	Repos                []Repo                     `json:"repos"`
 
 	GitMergeQueueMaxChecks int `json:"git_merge_queue_max_checks"`
 }
@@ -248,17 +296,19 @@ type hotOverrideDoc struct {
 
 // rawDoc is the raw JSON document shape used during parsing.
 type rawDoc struct {
-	NodeID               string            `json:"node_id"`
-	StateDir             string            `json:"state_dir"`
-	SkillsDir            string            `json:"skills_dir"`
-	Listen               string            `json:"listen"`
-	Proxy                json.RawMessage   `json:"proxy,omitempty"`
-	IntakeAgent          IntakeAgent       `json:"intake_agent,omitempty"`
-	LoginProxy           *LoginProxy       `json:"login_proxy,omitempty"`
-	MaxConcurrentTasks   *int              `json:"max_concurrent_tasks"`
-	MaxConcurrentPiTurns json.RawMessage   `json:"max_concurrent_pi_turns"`
-	Defaults             *defaultsDoc      `json:"defaults"`
-	Repos                []json.RawMessage `json:"repos"`
+	NodeID               string                     `json:"node_id"`
+	StateDir             string                     `json:"state_dir"`
+	SkillsDir            string                     `json:"skills_dir"`
+	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
+	Proxy                json.RawMessage            `json:"proxy,omitempty"`
+	IntakeAgent          IntakeAgent                `json:"intake_agent,omitempty"`
+	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
+	LoginProxy           *LoginProxy                `json:"login_proxy,omitempty"`
+	MaxConcurrentTasks   *int                       `json:"max_concurrent_tasks"`
+	MaxConcurrentPiTurns json.RawMessage            `json:"max_concurrent_pi_turns"`
+	Defaults             *defaultsDoc               `json:"defaults"`
+	Repos                []json.RawMessage          `json:"repos"`
 
 	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
 }
@@ -393,9 +443,10 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:    strings.TrimSpace(raw.NodeID),
-		StateDir:  strings.TrimSpace(raw.StateDir),
-		SkillsDir: strings.TrimSpace(raw.SkillsDir),
+		NodeID:       strings.TrimSpace(raw.NodeID),
+		StateDir:     strings.TrimSpace(raw.StateDir),
+		SkillsDir:    strings.TrimSpace(raw.SkillsDir),
+		BoardEnabled: raw.BoardEnabled,
 	}
 	if cfg.NodeID == "" {
 		return Config{}, fmt.Errorf("config: node_id is required")
@@ -439,7 +490,12 @@ func Parse(data []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.IntakeAgent, err = normalizeIntakeAgent(raw.IntakeAgent)
+	conns, err := parseModelConnections(raw.ModelConnections)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ModelConnections = conns
+	cfg.IntakeAgent, err = normalizeIntakeAgent(raw.IntakeAgent, cfg.ModelConnections)
 	if err != nil {
 		return Config{}, err
 	}
@@ -456,6 +512,9 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("config: declare git_merge_queue separately for each repository")
 	}
 	def := resolveDefaults(raw.Defaults)
+	// Per-repo copies share the read-only connection map so role validation
+	// can resolve named providers without a second lookup path.
+	def.ModelConnections = cfg.ModelConnections
 
 	// Validate defaults even if every repo supplies an override.
 	if err := validateProtectedPaths(def.ProtectedPaths); err != nil {
@@ -624,13 +683,32 @@ func applyRolesOverlay(dst *Roles, ov *Roles) {
 	applyRoleOverlay(&dst.Reviewer, ov.Reviewer)
 }
 
-// applyRoleOverlay sparsely merges one role.
+// applyRoleOverlay sparsely merges one role. A tool (backend) change clears
+// a stale inherited provider and model unless the override carries its own,
+// and a provider change clears a stale inherited model: a model selected for
+// one tool or provider must never silently serve the next combination.
 func applyRoleOverlay(dst *Role, ov Role) {
 	backendChanged := false
 	if strings.TrimSpace(ov.Backend) != "" {
 		next := strings.TrimSpace(ov.Backend)
 		backendChanged = next != dst.Backend
 		dst.Backend = next
+	}
+	providerChanged := false
+	if strings.TrimSpace(ov.Provider) != "" {
+		next := strings.TrimSpace(ov.Provider)
+		providerChanged = next != dst.Provider
+		dst.Provider = next
+	}
+	if backendChanged {
+		if strings.TrimSpace(ov.Provider) == "" {
+			dst.Provider = ""
+		}
+		if strings.TrimSpace(ov.Model) == "" {
+			dst.Model = ""
+		}
+	} else if providerChanged && strings.TrimSpace(ov.Model) == "" {
+		dst.Model = ""
 	}
 	if strings.TrimSpace(ov.Model) != "" {
 		dst.Model = strings.TrimSpace(ov.Model)
@@ -794,6 +872,21 @@ func validateRepo(r Repo) error {
 	} {
 		if !validBackends[entry.role.Backend] {
 			return fmt.Errorf("roles.%s.backend %q must be one of pi/codex/claude/acp", entry.name, entry.role.Backend)
+		}
+		if entry.role.Provider != "" {
+			if entry.role.Backend == BackendACP {
+				return fmt.Errorf("roles.%s.provider is not supported with the acp backend", entry.name)
+			}
+			conn, ok := r.ModelConnections[entry.role.Provider]
+			if !ok {
+				return fmt.Errorf("roles.%s.provider %q does not match any model_connections entry", entry.name, entry.role.Provider)
+			}
+			if err := validateConnectionProtocol(fmt.Sprintf("roles.%s.provider %q", entry.name, entry.role.Provider), entry.role.Backend, conn.Protocol); err != nil {
+				return err
+			}
+			if !validConcreteModel(entry.role.Model) {
+				return fmt.Errorf("roles.%s.model must name a concrete model when provider %q is selected", entry.name, entry.role.Provider)
+			}
 		}
 		if entry.role.Sandbox != "" && !validSandboxes[entry.role.Sandbox] {
 			return fmt.Errorf("roles.%s.sandbox %q must be one of workspace-write/danger-full-access/read-only", entry.name, entry.role.Sandbox)

@@ -23,10 +23,21 @@ func (a taskAuthorization) workerCredential(actorID string) string {
 }
 
 func recordContext(credential string, req Request) string {
-	if req.Op != recordOp {
+	if (req.Op == recordOp || req.Op == artifactPutOp) && !strings.HasPrefix(credential, "w-") {
+		// Record and artifact retention keep their original Worker-only
+		// context path, so a Lead token is never forwarded as evidence or
+		// used to write into a Worker's managed slot.
+		return ""
+	}
+	if !workerBoundOp(req.Op) {
+		// Worker credentials never unlock Lead commands such as send and spawn.
 		if strings.HasPrefix(credential, "w-") {
 			return ""
 		}
+		return credential
+	}
+	if !strings.HasPrefix(credential, "w-") {
+		// Lead talk and team requests forward the normal task token.
 		return credential
 	}
 	actorID, key, ok := strings.Cut(credential, ".")
@@ -43,9 +54,21 @@ func signRecord(key, value string) string {
 }
 
 func (a taskAuthorization) authenticate(ctx context.Context, env requestEnvelope, id string) (context.Context, bool) {
-	if env.Request.Op != recordOp {
-		return ctx, a.lead != "" && subtle.ConstantTimeCompare([]byte(env.Context), []byte(a.lead)) == 1
+	if workerBoundOp(env.Request.Op) {
+		if actorCtx, ok := a.authenticateWorker(ctx, env, id); ok {
+			return actorCtx, true
+		}
+		if env.Request.Op == recordOp {
+			return ctx, false
+		}
 	}
+	return ctx, a.lead != "" && subtle.ConstantTimeCompare([]byte(env.Context), []byte(a.lead)) == 1
+}
+
+// authenticateWorker binds the request ID and exact payload to the Worker
+// identity embedded in the credential, so neither another Worker nor a
+// replayed request can reuse an authenticated signature.
+func (a taskAuthorization) authenticateWorker(ctx context.Context, env requestEnvelope, id string) (context.Context, bool) {
 	actorID, signature, ok := strings.Cut(env.Context, ".")
 	if a.signingKey == "" || !ok || !strings.HasPrefix(actorID, "w-") || !isRequestID(strings.TrimPrefix(actorID, "w-")) ||
 		!isRequestID(id) || id != env.Request.RequestID {

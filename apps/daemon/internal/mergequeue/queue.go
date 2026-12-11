@@ -33,6 +33,8 @@ type Request struct {
 	Lane, TaskID, Remote, Branch, Ref, Head, CheckCommand string
 	BatchSize, ParallelChecks                             int
 	Managed, RequireApproval                              bool
+	Repo                                                  string
+	FetchTimeout                                          time.Duration
 }
 
 type Result struct {
@@ -49,7 +51,9 @@ type repository interface {
 	Check(context.Context, *Candidate, string) error
 	Verify(context.Context, string, []GitChange) error
 	Publish(context.Context, string, string, *Candidate) error
-	Inspect(context.Context, string, string, string) (string, bool, error)
+	Inspect(context.Context, string, string, string, ...InspectOptions) (string, bool, error)
+	validateBranchContext(context.Context, string) (string, error)
+	validateChange(context.Context, GitChange, int) error
 }
 
 type repairError struct {
@@ -94,10 +98,10 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		req.Ref == "" || req.Head == "" || strings.TrimSpace(req.CheckCommand) == "" {
 		return Result{}, errors.New("Git merge queue requires a target, change, reviewed head and check command")
 	}
-	if _, err := (Git{}).validateBranch(req.Branch); err != nil {
+	if _, err := q.git.validateBranchContext(ctx, req.Branch); err != nil {
 		return Result{}, err
 	}
-	if err := validateChange(GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
+	if err := q.git.validateChange(ctx, GitChange{Ref: req.Ref, Head: req.Head}, 0); err != nil {
 		return Result{}, err
 	}
 	if req.BatchSize < 1 || req.BatchSize > 128 || req.ParallelChecks < 1 || req.ParallelChecks > 32 {
@@ -279,7 +283,7 @@ func (q *Queue) prepare(ctx context.Context, req Request, base string, prefix []
 		return checkResult{err: ctx.Err()}
 	}
 
-	ctx, stop := context.WithTimeout(ctx, 20*time.Minute)
+	ctx, stop := context.WithTimeout(ctx, candidateCheckTimeout)
 	defer stop()
 	candidate, err := q.git.Prepare(ctx, req.Remote, req.Branch, base, changesOf(prefix))
 	if err == nil {
@@ -326,6 +330,11 @@ func (q *Queue) process(ctx context.Context, req Request, base string, ready []s
 				_ = outcome.candidate.Close()
 			}
 			stopChecks()
+			if errors.Is(outcome.err, errCheckProxy) {
+				// Proxy failures leave the current batch queued, including
+				// when an earlier prefix has already landed.
+				return q.handleFailedCheck(ctx, req, previous, current, outcome.err)
+			}
 			if start > 0 {
 				// A cumulative prefix may have failed on a source ref
 				// that has since landed. Test only these entries on the
@@ -415,7 +424,7 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 }
 
 func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQueueEntry, candidate *Candidate, claim bool) error {
-	verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
+	verifyCtx, stopVerify := context.WithTimeout(ctx, publishRefReadTimeout)
 	err := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
 	stopVerify()
 	if err != nil {
@@ -424,12 +433,15 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		}
 		return err
 	}
+	readCtx := ctx
+	releasePublish := func() {}
 	if q.BeginPublish != nil {
 		publishCtx, leave, err := q.BeginPublish(ctx)
 		if err != nil {
 			return err
 		}
-		defer leave()
+		releasePublish = sync.OnceFunc(leave)
+		defer releasePublish()
 		ctx = publishCtx
 	}
 	base, head := candidate.Base, candidate.Head
@@ -468,6 +480,10 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 	publishCtx, stopPublish := context.WithTimeout(ctx, 2*time.Minute)
 	err = q.git.Publish(publishCtx, req.Remote, req.Branch, candidate)
 	stopPublish()
+	// A canceled read leaves the durable publishing intent for reconciliation.
+	// End the write barrier before starting the potentially long readback.
+	releasePublish()
+	ctx = readCtx
 	if err != nil {
 		if !claim && (errors.Is(err, ErrTargetMissing) || errors.Is(err, ErrBaseMoved)) {
 			return fmt.Errorf("%w: %w", ErrPublishUnknown, err)
@@ -505,9 +521,9 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 }
 
 func (q *Queue) inspect(ctx context.Context, req Request, candidate string) (string, bool, error) {
-	readCtx, stop := context.WithTimeout(ctx, 45*time.Second)
-	defer stop()
-	return q.git.Inspect(readCtx, req.Remote, req.Branch, candidate)
+	return q.git.Inspect(ctx, req.Remote, req.Branch, candidate, InspectOptions{
+		Repo: req.Repo, FetchTimeout: req.FetchTimeout,
+	})
 }
 
 func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) (bool, error) {

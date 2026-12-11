@@ -1078,7 +1078,7 @@ func (s *Service) resumeExecutionHeartbeat(ctx context.Context, st *nodeState, r
 	if err := json.Unmarshal(latest.Payload, &snapshot); err != nil {
 		return false, err
 	}
-	proven, err := s.proveBoundExecutionCard(ctx, ref, latest, snapshot, usage.Role)
+	proven, err := s.proveBoundExecutionCard(ctx, ref, latest, snapshot)
 	if err != nil || !proven {
 		if err == nil && hasUsageEvidence(usage.RunUsage) {
 			// The ordinary reconnect path preserves usage locally even when

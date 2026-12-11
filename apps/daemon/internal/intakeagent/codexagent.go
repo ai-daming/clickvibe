@@ -40,10 +40,67 @@ type CodexAgent struct {
 	attachmentDir string
 	model         string
 	bin           string
+	conn          *ModelConnection
+	env           map[string]string
 }
 
 func NewCodexAgent(opts PiOptions, attachmentDir string) *CodexAgent {
-	return &CodexAgent{snapshots: NewPiAgent(opts), attachmentDir: attachmentDir, model: opts.Model, bin: "codex"}
+	return &CodexAgent{snapshots: NewPiAgent(opts), attachmentDir: attachmentDir, model: opts.Model, bin: "codex", conn: opts.Connection, env: opts.Env}
+}
+
+// resolveConnection validates the explicit connection before any process
+// launch: Codex strictly requires the openai-responses wire protocol, plus
+// the endpoint, a concrete model, credential name, and a resolvable key.
+// Failure is unconditional even when ambient OPENAI_API_KEY / CODEX_API_KEY
+// are present.
+func (a *CodexAgent) resolveConnection() (key string, err error) {
+	get := func(name string) string {
+		if a.env != nil {
+			return a.env[name]
+		}
+		return os.Getenv(name)
+	}
+	c := a.conn
+	if c.Protocol != "openai-responses" {
+		return "", fmt.Errorf("unsupported protocol %q for codex", c.Protocol)
+	}
+	if c.BaseURL == "" {
+		return "", errors.New("endpoint required")
+	}
+	if a.model == "" || a.model == "default" {
+		return "", errors.New("model required")
+	}
+	if credentialEnvForbidden(c.CredentialEnv) {
+		return "", errors.New("credential env forbidden")
+	}
+	if c.CredentialEnv == "" {
+		return "", errors.New("credential env required")
+	}
+	key = get(c.CredentialEnv)
+	if key == "" {
+		return "", fmt.Errorf("credential %s unavailable", c.CredentialEnv)
+	}
+	return key, nil
+}
+
+// codexProviderTOML is appended to the private config when an explicit
+// connection is active; model_provider is inserted before the first table
+// declaration by codexConnectionConfig.
+const codexProviderTOML = `
+[model_providers.clickvibe-intake]
+name = "clickvibe-intake"
+base_url = %s
+env_key = "CLICKVIBE_INTAKE_PROVIDER_KEY"
+wire_api = "responses"
+`
+
+// codexConnectionConfig returns the private safety-policy config with the
+// explicit provider wired in: a top-level model_provider selector ahead of
+// any table declaration and the provider table at the end.
+func codexConnectionConfig(baseURL string) string {
+	return strings.Replace(codexConfig, `approval_policy = "never"`,
+		`approval_policy = "never"`+"\nmodel_provider = \"clickvibe-intake\"", 1) +
+		fmt.Sprintf(codexProviderTOML, strconv.Quote(baseURL))
 }
 
 func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
@@ -80,7 +137,7 @@ func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	defer cleanup()
 
-	out, err := a.invoke(ctx, phase, snap, req.reportProgress, func(scope *codexScope) []codexInput {
+	out, err := a.invoke(ctx, phase, snap, req.reportProgress, observeWithStage(req.Observe, phase), func(scope *codexScope) []codexInput {
 		scoped, skipped, images := scope.attachments(req, a.attachmentDir)
 		prompt := buildIntakePrompt(scoped, skipped, protocols)
 		prompt += "\n只能使用 read（UTF-8 文本）和 ls（目录条目）。仓库路径相对于快照；附件使用列出的 attachment:N 标识（省略 @），截图作为图像直接提供。"
@@ -111,7 +168,7 @@ func (a *CodexAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResul
 		return DedupeResult{}, codexFailure(phase, "temporary scope unavailable")
 	}
 	defer cleanup()
-	out, err := a.invoke(ctx, phase, snap, nil, func(*codexScope) []codexInput {
+	out, err := a.invoke(ctx, phase, snap, nil, observeWithStage(req.Observe, phase), func(*codexScope) []codexInput {
 		return []codexInput{{Type: "text", Text: buildDedupePrompt(req)}}
 	})
 	if err != nil {
@@ -467,7 +524,7 @@ memories = false
 shell_snapshot = false
 `
 
-func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func(agentProgress), input func(*codexScope) []codexInput) ([]byte, error) {
+func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func(agentProgress), observe func(Observation), input func(*codexScope) []codexInput) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.snapshots.timeout)
 	defer cancel()
 	contextFailure := func() error {
@@ -513,7 +570,17 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 	if err := os.Mkdir(home, 0700); err != nil {
 		return nil, codexFailure(phase, "private CLI home unavailable")
 	}
-	config := codexConfig + "\n[projects." + strconv.Quote(snap) + "]\ntrust_level = \"untrusted\"\n"
+	connKey := ""
+	config := codexConfig
+	if a.conn != nil {
+		key, err := a.resolveConnection()
+		if err != nil {
+			return nil, codexFailure(phase, "explicit connection misconfigured: "+err.Error())
+		}
+		connKey = key
+		config = codexConnectionConfig(a.conn.BaseURL)
+	}
+	config += "\n[projects." + strconv.Quote(snap) + "]\ntrust_level = \"untrusted\"\n"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 		return nil, codexFailure(phase, "read-only CLI policy unavailable")
 	}
@@ -552,14 +619,21 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		return nil, codexFailure(phase, "unsupported CLI version for the read-only policy")
 	}
 	// Use the pinned CLI's API-key login format with its built-in provider.
-	// The key stays out of subprocess arguments and environment.
-	key := firstEnv("OPENAI_API_KEY", "CODEX_API_KEY")
-	if key == "" {
-		return nil, codexFailure(phase, "Codex service API key unavailable")
-	}
-	auth, _ := json.Marshal(map[string]string{"auth_mode": "apikey", "OPENAI_API_KEY": key})
-	if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
-		return nil, codexFailure(phase, "private CLI credentials unavailable")
+	// The key stays out of subprocess arguments and environment. With an
+	// explicit connection, legacy auth.json is skipped entirely: the only
+	// credential reaching the process is the selected connection key via its
+	// dedicated env_key variable.
+	if a.conn != nil {
+		env = append(env, "CLICKVIBE_INTAKE_PROVIDER_KEY="+connKey)
+	} else {
+		key := firstEnv("OPENAI_API_KEY", "CODEX_API_KEY")
+		if key == "" {
+			return nil, codexFailure(phase, "Codex service API key unavailable")
+		}
+		auth, _ := json.Marshal(map[string]string{"auth_mode": "apikey", "OPENAI_API_KEY": key})
+		if err := os.WriteFile(filepath.Join(home, "auth.json"), auth, 0600); err != nil {
+			return nil, codexFailure(phase, "private CLI credentials unavailable")
+		}
 	}
 	inputs := input(scope)
 	if err := contextFailure(); err != nil {
@@ -619,7 +693,7 @@ func (a *CodexAgent) invoke(ctx context.Context, phase, snap string, report func
 		out: bufio.NewScanner(outR),
 	}
 	wire.out.Buffer(make([]byte, 4096), codexEventLimit+1)
-	out, turnErr := wire.turn(scope, a.model, phase != "dedupe", inputs, report)
+	out, turnErr := wire.turn(scope, a.model, phase != "dedupe", inputs, report, observe)
 	if err := contextFailure(); err != nil {
 		return nil, err
 	}
@@ -721,7 +795,7 @@ func (w *codexWire) request(id int, method string, params any, result any) strin
 	}
 }
 
-func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []codexInput, report func(agentProgress)) ([]byte, error) {
+func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []codexInput, report func(agentProgress), observe func(Observation)) ([]byte, error) {
 	var initialized struct{ CodexHome string }
 	if cause := w.request(1, "initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "clickvibe-feishu-intake", "version": "1"},
@@ -752,7 +826,10 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 		}
 	}
 	var thread struct {
-		Thread                  struct{ ID string }
+		Thread struct {
+			ID    string
+			Model string
+		}
 		Cwd                     string
 		ApprovalPolicy          string
 		ActivePermissionProfile struct{ ID, Extends string }
@@ -773,6 +850,7 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 	if report != nil {
 		report(progressAnalyzing)
 	}
+	observedModel := thread.Thread.Model
 	var start struct{ Turn struct{ ID string } }
 	if cause := w.request(3, "turn/start", map[string]any{"threadId": thread.Thread.ID, "input": input}, &start); cause != "" {
 		return nil, errors.New(cause)
@@ -780,7 +858,7 @@ func (w *codexWire) turn(scope *codexScope, model string, tools bool, input []co
 	if start.Turn.ID == "" {
 		return nil, errors.New("CLI omitted the turn identity")
 	}
-	return w.finish(scope, thread.Thread.ID, start.Turn.ID, tools, report)
+	return w.finish(scope, thread.Thread.ID, start.Turn.ID, tools, report, observe, observedModel)
 }
 
 func (w *codexWire) verifyPolicy(cwd string) string {
@@ -881,9 +959,11 @@ func codexProviderFailure(turnError json.RawMessage, terminal bool) error {
 	return nil
 }
 
-func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress)) ([]byte, error) {
+func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools bool, report func(agentProgress), observe func(Observation), observedModel string) ([]byte, error) {
 	var output string
 	calls := 0
+	var observedTokensIn, observedTokensOut int
+	var sawTokensIn, sawTokensOut bool
 	for {
 		frame, cause := w.read()
 		if cause != "" {
@@ -928,6 +1008,39 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 			}) != nil {
 				return nil, errors.New("CLI event stream ended")
 			}
+		case "thread/tokenUsage/updated":
+			// Observation telemetry: the event carries a top-level threadId,
+			// turnId and tokenUsage.total. Only events matching the current
+			// thread and turn are consumed; everything else is skipped. Input
+			// and output counts are tracked independently so a missing field
+			// stays nil while a reported zero takes effect. The model stays the
+			// one reported by the thread/start response.
+			var event struct {
+				ThreadID   string `json:"threadId"`
+				TurnID     string `json:"turnId"`
+				TokenUsage *struct {
+					Total *struct {
+						InputTokens  *int `json:"inputTokens"`
+						OutputTokens *int `json:"outputTokens"`
+					} `json:"total"`
+				} `json:"tokenUsage"`
+			}
+			if json.Unmarshal(frame.Params, &event) != nil {
+				continue
+			}
+			if event.ThreadID != threadID || event.TurnID != turnID {
+				continue
+			}
+			if tu := event.TokenUsage; tu != nil && tu.Total != nil {
+				if tu.Total.InputTokens != nil {
+					observedTokensIn = *tu.Total.InputTokens
+					sawTokensIn = true
+				}
+				if tu.Total.OutputTokens != nil {
+					observedTokensOut = *tu.Total.OutputTokens
+					sawTokensOut = true
+				}
+			}
 		case "item/completed", "turn/completed":
 			var event struct {
 				ThreadID, TurnID string
@@ -948,6 +1061,18 @@ func (w *codexWire) finish(scope *codexScope, threadID, turnID string, tools boo
 				}
 				if event.Turn.ID != turnID || event.Turn.Status != "completed" {
 					return nil, errors.New("CLI turn failed")
+				}
+				if observe != nil {
+					obs := Observation{Model: observedModel}
+					if sawTokensIn {
+						in := observedTokensIn
+						obs.TokensIn = &in
+					}
+					if sawTokensOut {
+						out := observedTokensOut
+						obs.TokensOut = &out
+					}
+					observe(obs)
 				}
 				return []byte(output), nil
 			}

@@ -2,6 +2,38 @@ import { describe, expect, it } from 'vitest'
 import { normalizeLogLine } from './log-normalizer'
 
 describe('run log normalization', () => {
+  it('distinguishes the selected model from the model the backend reported', () => {
+    const raw = JSON.stringify({
+      type: 'agent_selection',
+      detail: {
+        backend: 'claude',
+        provider: 'deepseek',
+        configured_model: 'deepseek-pro',
+        reported_model: 'deepseek-v4-pro',
+      },
+    })
+    expect(normalizeLogLine(raw, 'claude')).toMatchObject({
+      kind: 'turn',
+      label: 'Agent selection',
+      text: 'Tool claude · Connection deepseek · Configured model deepseek-pro · Reported model deepseek-v4-pro',
+    })
+  })
+
+  it('renders reported model observations from the run trace', () => {
+    const log = normalizeLogLine(
+      JSON.stringify({
+        type: 'model_observation',
+        detail: { configured_model: 'haiku', reported_model: 'claude-haiku-fixture' },
+      }),
+      'claude',
+    )
+    expect(log).toMatchObject({
+      kind: 'turn',
+      label: 'Agent model',
+      text: 'Configured model haiku · Reported model claude-haiku-fixture',
+    })
+  })
+
   it.each([
     [
       'pi',
