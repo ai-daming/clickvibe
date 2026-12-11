@@ -12,13 +12,15 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func newGitMergeQueue(db *store.Store, cfg config.Config) *mergequeue.Queue {
+func newGitMergeQueue(db *store.Store, cfg config.Config, cache *runner.Worktrees) *mergequeue.Queue {
 	return mergequeue.New(db, mergequeue.Git{
-		Root:  filepath.Join(cfg.StateDir, "git-integrations"),
-		Proxy: cfg.Proxy,
+		Root:                filepath.Join(cfg.StateDir, "git-integrations"),
+		Proxy:               cfg.Proxy,
+		OpenInspectionCache: cache.OpenInspectionCache,
 	}, cfg.GitMergeQueueMaxChecks)
 }
 
@@ -59,11 +61,16 @@ func runGitDeliver(ctx context.Context, args []string, out, diagnostics io.Write
 			return err
 		}
 		defer db.Close()
-		queue := newGitMergeQueue(db, cfg)
+		// Local-only worktree scope for the shared inspection cache: same
+		// WorkRoot/StateDir as the daemon, no per-repo environment hook.
+		cache := &runner.Worktrees{Root: cfg.WorkRoot, StateDir: cfg.StateDir, Proxy: cfg.Proxy}
+		queue := newGitMergeQueue(db, cfg, cache)
 		result, err := queue.Submit(ctx, mergequeue.Request{
+			Repo: repo.Repo,
 			Lane: mergequeue.Lane(repo.Repo, repo.BaseBranch, opt.Remote), TaskID: "standalone:" + *taskID,
 			Remote: opt.Remote, Branch: repo.BaseBranch, Ref: *ref, Head: *head,
 			CheckCommand: opt.CheckCommand, BatchSize: opt.BatchSize, ParallelChecks: opt.ParallelChecks,
+			FetchTimeout: opt.FetchTimeoutDuration(),
 		})
 		if err != nil {
 			return err

@@ -402,6 +402,55 @@ func TestConcurrentPrepare(t *testing.T) {
 	}
 }
 
+func TestOpenInspectionCache(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+	cache, err := w.OpenInspectionCache(ctx, "octo/demo", origin)
+	if err != nil {
+		t.Fatalf("OpenInspectionCache: %v", err)
+	}
+	// Same path on a second call; remote mismatch is rejected.
+	again, err := w.OpenInspectionCache(ctx, "Octo/Demo", origin)
+	if err != nil || again != cache {
+		t.Fatalf("second open: %q, %v", again, err)
+	}
+	if _, err := w.OpenInspectionCache(ctx, "octo/demo", "https://github.com/evil/other.git"); err == nil ||
+		!strings.Contains(err.Error(), "origin mismatch") {
+		t.Fatalf("want origin mismatch rejection, got %v", err)
+	}
+	// Malformed repo names and remotes are rejected without touching disk.
+	for _, tc := range []struct{ repo, remote string }{
+		{"octo", origin},
+		{"octo/deep/name", origin},
+		{"octo/../escape", origin},
+		{"octo/demo", ""},
+		{"octo/demo", "-evil"},
+		{"octo/demo", " remote"},
+	} {
+		if _, err := w.OpenInspectionCache(ctx, tc.repo, tc.remote); err == nil {
+			t.Fatalf("want rejection for %q %q", tc.repo, tc.remote)
+		}
+	}
+	// A non-bare folder at the cache path is never trusted.
+	root, err := w.root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A tampered cache (HEAD present, matching origin, but core.bare=false)
+	// is never trusted as a proof input.
+	tampered := filepath.Join(root, "octo__nonbare")
+	if err := os.MkdirAll(tampered, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, tampered, "clone", "--bare", "--quiet", origin, "repo.git")
+	gitT(t, filepath.Join(tampered, "repo.git"), "config", "core.bare", "false")
+	if _, err := w.OpenInspectionCache(ctx, "octo/nonbare", origin); err == nil ||
+		!strings.Contains(err.Error(), "bare, non-shallow repository") {
+		t.Fatalf("want non-bare rejection, got %v", err)
+	}
+}
+
 func TestPathTraversalRejected(t *testing.T) {
 	origin := newOriginRepo(t)
 	w := newWorktrees(t, origin)

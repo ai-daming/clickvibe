@@ -247,7 +247,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
-	gitQueue := newGitMergeQueue(db, cfg)
+	gitQueue := newGitMergeQueue(db, cfg, worktrees)
 	gitQueue.LogRoot = cfg.LogRoot
 	gitQueue.BeginPublish = engine.BeginGitQueuePublish
 	gitQueue.BeforeManagedPublish = engine.CheckQueuedReviewIssue
