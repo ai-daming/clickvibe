@@ -142,14 +142,19 @@ func mapControlsToSpace(detail string) string {
 }
 
 // Command runs one executable invocation, single-shot. Cancellation (parent
-// context or the command's own 60s budget) and exit failures surface as typed
-// Diagnostic values (see diagnostic.go) that keep the context/exit identity
-// and the latest bounded redacted stderr; the raw source never rides the
-// error text. Spawn failures stay untyped local errors without an egress
+// context or the command's own two-minute budget) and exit failures surface as
+// typed Diagnostic values (see diagnostic.go) that keep the context/exit
+// identity and the latest bounded redacted stderr; the raw source never rides
+// the error text. Spawn failures stay untyped local errors without an egress
 // diagnostic: no gh process ran, so there is no CLI evidence to hand off.
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
 	return c.commandWithResult(ctx, repo, ModeSingle, 1, nil, executable, args...)
 }
+
+// commandTimeout bounds one invocation. A slow but healthy route takes tens of
+// seconds per request, and cutting off a write that was about to complete
+// leaves its outcome unknown, so the budget keeps two minutes.
+const commandTimeout = 2 * time.Minute
 
 // commandWithResult lets an operation consume an expected nonzero result
 // before it is reported as a diagnostic.
@@ -163,7 +168,7 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
 	cmd := ghcli.Command(ctx, executable, c.Environment(repo), 2*time.Second, args...)
@@ -258,8 +263,10 @@ func (c *Client) readRetryDelays() [2]time.Duration {
 // backoff wait — surfaces exactly one typed abort carrying the context
 // identity and the latest failed attempt's evidence (exit status, bounded
 // redacted stderr, intact source when captured); the abort event is reported
-// at most once per cancellation. Writes must never run through this wrapper:
-// replaying them could duplicate irreversible side effects.
+// at most once per cancellation. Each attempt keeps the command budget, so on
+// a slow route one read can hold for up to three of them; the caller's
+// context still bounds the whole loop. Writes must never run through this
+// wrapper: replaying them could duplicate irreversible side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	delays := c.readRetryDelays()
 	var last *commandError // latest failed attempt's evidence across the loop

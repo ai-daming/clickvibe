@@ -494,6 +494,8 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 
 	// One conditional write: explicit expected old branch SHA plus the exact
 	// candidate head; no force, so a non-ancestor update is refused remotely.
+	// The push runs on the remaining publish budget, never less than
+	// publishWriteTimeout.
 	_, err = g.git(ctx, candidate.Dir,
 		"-c", "commit.gpgsign=false",
 		"push", "--porcelain", "--force-with-lease="+qual+":"+candidate.Base,
@@ -525,14 +527,35 @@ type InspectOptions struct {
 const (
 	// Candidate transfer and checks share this budget in the queue.
 	candidateCheckTimeout = 20 * time.Minute
-	// Publish preflight has its own read budget inside the conditional write
-	// phase, leaving time for the push itself.
-	publishRefReadTimeout   = 45 * time.Second
-	remoteRefAttemptTimeout = 15 * time.Second
+	// One remote ref read (ls-remote) keeps a two-minute attempt: a slow but
+	// healthy route answers in tens of seconds, and a shorter attempt cut off
+	// requests that were about to succeed.
+	remoteRefAttemptTimeout = 2 * time.Minute
+	// remoteRefReadBudget fits the whole bounded read ladder, three attempts,
+	// with the default backoff and the pipe wait after each canceled attempt.
+	// A budget equal to one attempt makes both deadlines coincide, so the
+	// timeout retry can never fire.
+	remoteRefReadBudget = 3*remoteRefAttemptTimeout + 10*time.Second
+	// Each publish preflight read, source ref verification and the tip check
+	// before the conditional write, gets a budget of its own.
+	publishRefReadTimeout = remoteRefReadBudget
+	// publishWriteTimeout is what publishTimeout reserves for the conditional
+	// push after the pre-write tip read. It is a floor, not a bound: the push
+	// runs on whatever the publish budget has left, so it always gets a full
+	// attempt and, where the read was quick, may take longer. A write that is
+	// still progressing is not cut off at the reservation, only when the
+	// whole publish budget runs out, because its killed outcome is unknown
+	// and has to be reconciled.
+	publishWriteTimeout = remoteRefAttemptTimeout
+	// publishTimeout holds the pre-write tip read, the short local reads
+	// around it, and the push's reserved attempt.
+	publishTimeout = remoteRefReadBudget + publishWriteTimeout + 2*time.Second
 
 	// inspectProbeTimeout bounds the initial ls-remote probe including its
-	// internal read retries.
-	inspectProbeTimeout = 120 * time.Second
+	// internal read retries. It matches the read budget, which already covers
+	// the whole ladder, so a ladder that times out three times reports its
+	// last attempt; the budget path stays for a ladder that overruns it.
+	inspectProbeTimeout = remoteRefReadBudget
 	// inspectTransferTimeout is the default bound for the target fetch,
 	// including retries.
 	inspectTransferTimeout = time.Hour
