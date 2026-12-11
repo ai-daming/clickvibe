@@ -365,12 +365,26 @@ func TestCLIRejectsLooseEndpointWithoutChmod(t *testing.T) {
 	if err := os.Mkdir(endpoint, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// os.Mkdir masks the mode with the process umask: under umask 077 the
+	// call above lands at 0700, so the CLI would accept the endpoint (and
+	// time out waiting for a reply) instead of rejecting it. Chmod sets the
+	// exact mode without mutating the process-wide umask, keeping the
+	// fixture loose under any caller umask.
+	if err := os.Chmod(endpoint, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(EnvEndpoint, endpoint)
 	t.Setenv(EnvToken, testToken)
 	var stdout, stderr bytes.Buffer
 	err = Run(context.Background(), []string{"read", "--repo", "x"}, strings.NewReader(""), &stdout, &stderr)
 	if err == nil {
 		t.Fatal("expected the CLI to reject a non-0700 endpoint")
+	}
+	// Pin the specific rejection: any other error (for example a connect
+	// timeout after the CLI accepted a umask-tightened 0700 endpoint) must
+	// fail here.
+	if !strings.Contains(err.Error(), "private 0700") {
+		t.Fatalf("expected the private-0700 rejection, got: %q", err.Error())
 	}
 	if strings.Contains(err.Error(), testToken) {
 		t.Fatalf("error leaked the token: %q", err.Error())
@@ -381,6 +395,15 @@ func TestCLIRejectsLooseEndpointWithoutChmod(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o755 {
 		t.Fatalf("CLI changed endpoint permissions: %v", fi.Mode().Perm())
+	}
+	// No endpoint mutation: the rejection fires before any request file is
+	// published, so the rejected directory must still be empty.
+	entries, err := os.ReadDir(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("CLI wrote into the rejected endpoint: %v", entries)
 	}
 }
 

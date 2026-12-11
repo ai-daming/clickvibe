@@ -201,7 +201,7 @@ describe('TasksPage markup', () => {
     expect(markup).toContain('aria-pressed="true"')
     expect(markup).toContain('data-testid="tasks-board"')
     expect(markup).toContain('grid-cols-1') // single column below 640px
-    expect(markup).toContain('sm:grid-cols-3')
+    expect(markup).toContain('sm:grid-cols-4')
     expect(markup).toContain('board-attention')
     expect(markup).toContain('task-item-t-done')
 
@@ -209,6 +209,77 @@ describe('TasksPage markup', () => {
     expect(markup).toContain('data-testid="node-card"')
     expect(markup).toContain('data-testid="node-id"')
     expect(markup).toContain('data-testid="node-slots-usage"')
+  })
+
+  it('splits in flight into working and queued board columns with exact groups, order, counts and unique placement', () => {
+    // One distinct fixture per known TASK_STATES entry plus an unknown state
+    // exercising the conditional Other fallback: nothing may be lost or
+    // duplicated across the board columns (issue #438).
+    const tasks = [
+      { ...task({ id: 't-waiting', state: 'waiting_deps' }) },
+      { ...task({ id: 't-queued', state: 'queued' }) },
+      { ...task({ id: 't-running', state: 'running' }) },
+      { ...task({ id: 't-needs-input', state: 'needs_input' }) },
+      { ...task({ id: 't-reviewing', state: 'reviewing' }) },
+      { ...task({ id: 't-ready', state: 'ready_to_merge' }) },
+      { ...task({ id: 't-merging', state: 'merging' }) },
+      { ...task({ id: 't-merged', state: 'merged' }) },
+      { ...task({ id: 't-reconcile', state: 'reconcile' }) },
+      { ...task({ id: 't-cancelled', state: 'cancelled' }) },
+      { ...task({ id: 't-unknown-state', state: 'mystery_state' }) },
+    ]
+    seed(tasks)
+    const markup = render(<TasksPage />)
+    // Scope to the board: attention-queue rows repeat attention-state tasks
+    // and must not confound placement or count assertions.
+    const board = markup.slice(markup.indexOf('data-testid="tasks-board"'))
+    const boardGrid = classAttr(markup, 'tasks-board')
+    expect(boardGrid).toContain('grid-cols-1') // single column below 640px
+    expect(boardGrid).toContain('sm:grid-cols-4')
+
+    const headings = [...board.matchAll(/id="board-([a-z-]+)"/g)].map((match) => match[1])
+    expect(headings).toEqual(['attention', 'active', 'queued', 'closed', 'other'])
+
+    const allIds = tasks.map((entry) => entry.id)
+    const columns: ReadonlyArray<readonly [string, string | null, string, readonly string[]]> = [
+      ['attention', 'active', 'Needs attention', ['t-needs-input', 't-ready', 't-reconcile']],
+      ['active', 'queued', '正在干活', ['t-running', 't-reviewing', 't-merging']],
+      ['queued', 'closed', '正在排队', ['t-waiting', 't-queued']],
+      ['closed', 'other', 'Closed', ['t-merged', 't-cancelled']],
+      ['other', null, 'Other', ['t-unknown-state']],
+    ]
+    for (const [key, next, heading, ids] of columns) {
+      const start = board.indexOf(`id="board-${key}"`)
+      const column = board.slice(start, next === null ? board.length : board.indexOf(`id="board-${next}"`))
+      // Heading and its exact count render together in the column.
+      expect(column).toMatch(
+        new RegExp(`>${heading}(?:\\s|<!-- -->)*<span class="tabular-nums">\\(${ids.length}\\)</span>`),
+      )
+      for (const id of ids) {
+        expect(column.match(new RegExp(`data-testid="task-item-${id}"`, 'g'))).toHaveLength(1)
+      }
+      for (const foreign of allIds.filter((id) => !ids.includes(id))) {
+        expect(column).not.toContain(`data-testid="task-item-${foreign}"`)
+      }
+    }
+    // Every task is placed somewhere on the board exactly once.
+    for (const id of allIds) {
+      expect(board.split(`data-testid="task-item-${id}"`)).toHaveLength(2)
+    }
+  })
+
+  it('renders empty board columns and omits the Other fallback when every state is covered', () => {
+    seed([task({ id: 't-running', state: 'running' }), task({ id: 't-queued', state: 'queued' })])
+    const markup = render(<TasksPage />)
+    const board = markup.slice(markup.indexOf('data-testid="tasks-board"'))
+    const headings = [...board.matchAll(/id="board-([a-z-]+)"/g)].map((match) => match[1])
+    expect(headings).toEqual(['attention', 'active', 'queued', 'closed'])
+    const attention = board.slice(board.indexOf('id="board-attention"'), board.indexOf('id="board-active"'))
+    expect(attention).toContain('(0)</span>')
+    expect(attention).toContain('>Empty</p>')
+    expect(attention).not.toContain('task-item-t-running')
+    expect(board).toContain('task-item-t-running')
+    expect(board).toContain('task-item-t-queued')
   })
 
   it('shows empty and loading copy', () => {
