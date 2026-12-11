@@ -31,10 +31,10 @@ func failFixture(t *testing.T, cause error) (store.Task, store.Attention) {
 }
 
 // TestEngineFailBindsFailureClassEvidence pins the pause evidence of the
-// runner reconcile gate: a cause carrying a failure class stores that class
-// beside the unchanged pause prompt and cause text, and an unclassified cause
-// stores no class at all. The stored document keeps validating through the
-// single durable reader (PauseEvidence).
+// runner reconcile gate: a cause carrying any of the three failure classes
+// stores that class beside the unchanged pause prompt and cause text, and an
+// unclassified cause stores no class at all. The stored document keeps
+// validating through the single durable reader (PauseEvidence).
 func TestEngineFailBindsFailureClassEvidence(t *testing.T) {
 	t.Run("waitable deadline keeps the prompt and stores the class", func(t *testing.T) {
 		bare, _ := failFixture(t, context.DeadlineExceeded)
@@ -64,6 +64,17 @@ func TestEngineFailBindsFailureClassEvidence(t *testing.T) {
 		}
 		if class, ok := audit.PauseFailureClass(attention); !ok || class != gitexec.FailureNeedsHuman {
 			t.Fatalf("PauseFailureClass = %q ok=%v, want needs_human", class, ok)
+		}
+	})
+
+	t.Run("deterministic cause stores deterministic", func(t *testing.T) {
+		current, attention := failFixture(t,
+			gitexec.WithFailureClass(errors.New("fixture couldn't find remote ref"), gitexec.FailureDeterministic))
+		if !strings.Contains(current.ReconcileReason, "fixture couldn't find remote ref") {
+			t.Fatalf("pause prompt lost the cause: %q", current.ReconcileReason)
+		}
+		if class, ok := audit.PauseFailureClass(attention); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("PauseFailureClass = %q ok=%v, want deterministic", class, ok)
 		}
 	})
 

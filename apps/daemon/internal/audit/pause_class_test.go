@@ -49,12 +49,12 @@ func bindClassFixture(t *testing.T, db *store.Store, task store.Task, cause erro
 }
 
 // TestBindPauseCauseCarriesFailureClass pins the durable failure-class field
-// of the versioned pause cause document: a classified cause stores its class
-// beside the unchanged safe cause text, an unclassified cause stores no class
-// at all, and the class reads back from the stored attention. A stored
-// document whose class is not one of the three known values is unparseable
-// evidence — every consumer renders metadata-only, exactly like any other
-// validation failure.
+// of the versioned pause cause document: a cause carrying any of the three
+// classes stores it beside the unchanged safe cause text, an unclassified
+// cause stores no class at all, and the class reads back from the stored
+// attention. A stored document whose class is not one of the three known
+// values is unparseable evidence — every consumer renders metadata-only,
+// exactly like any other validation failure.
 func TestBindPauseCauseCarriesFailureClass(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	task := seedPublisherTask(t, db)
@@ -79,6 +79,17 @@ func TestBindPauseCauseCarriesFailureClass(t *testing.T) {
 		}
 		if class, ok := PauseFailureClass(attention); !ok || class != gitexec.FailureNeedsHuman {
 			t.Fatalf("PauseFailureClass = %q ok=%v, want needs_human", class, ok)
+		}
+	})
+
+	t.Run("deterministic cause carries deterministic", func(t *testing.T) {
+		attention := bindClassFixture(t, db, task,
+			gitexec.WithFailureClass(errors.New("fixture failure"), gitexec.FailureDeterministic))
+		if _, cause, ok := PauseEvidence(attention); !ok || cause.String() == "" {
+			t.Fatalf("classified payload must still validate: %q ok=%v", cause.String(), ok)
+		}
+		if class, ok := PauseFailureClass(attention); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("PauseFailureClass = %q ok=%v, want deterministic", class, ok)
 		}
 	})
 

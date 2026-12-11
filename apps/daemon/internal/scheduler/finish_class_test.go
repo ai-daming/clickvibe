@@ -78,6 +78,15 @@ func TestFinishTaskBindsFailureClassEvidence(t *testing.T) {
 		}
 	})
 
+	t.Run("deterministic cause stores deterministic", func(t *testing.T) {
+		current, attention := pauseFinalizationFixture(t,
+			gitexec.WithFailureClass(errors.New("git: couldn't find remote ref"), gitexec.FailureDeterministic))
+		pausedWithCause(t, current, "git: couldn't find remote ref")
+		if class, ok := audit.PauseFailureClass(attention); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("PauseFailureClass = %q ok=%v, want deterministic", class, ok)
+		}
+	})
+
 	t.Run("unclassified plain error stays metadata-only", func(t *testing.T) {
 		current, attention := pauseFinalizationFixture(t, errors.New("fixture plain failure"))
 		pausedWithCause(t, current, "fixture plain failure")
