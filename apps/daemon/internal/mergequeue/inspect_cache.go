@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // inspectRefPrefix hosts the stable per-branch private refs inside the
@@ -107,7 +108,7 @@ func (g Git) inspectWithCache(ctx context.Context, opts InspectOptions, remote, 
 		remote, "+" + qual + ":" + ref,
 	}
 	fetchCtx, stopFetch := context.WithTimeout(ctx, opts.FetchTimeout)
-	_, ferr := g.gitRead(fetchCtx, 0, cacheDir, args...)
+	_, ferr := g.gitRead(fetchCtx, gitexec.TransferAttemptTimeout(fetchCtx), cacheDir, args...)
 	stopFetch()
 	if ferr != nil {
 		if !errors.Is(ferr, context.Canceled) && !errors.Is(ferr, context.DeadlineExceeded) && isMissingRemoteRef(ferr, qual) {

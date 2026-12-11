@@ -100,6 +100,19 @@ func RetryReadWithAttemptTimeout(ctx context.Context, timeout time.Duration, del
 	})
 }
 
+// TransferAttemptTimeout allocates half of the remaining transfer budget to
+// one attempt so a stalled fetch leaves room for a retry. With very short
+// parent budgets, the one-second floor avoids cutting an otherwise healthy
+// transfer into fragments too small for the default backoff. The parent
+// deadline still wins. The caller supplies the transfer's total deadline.
+func TransferAttemptTimeout(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return max(time.Second, time.Until(deadline)/2)
+}
+
 var (
 	quotedOperandRe = regexp.MustCompile(`'[^'\r\n]*'`)
 	// Unquoted URL tokens are masked whole, not only their userinfo, so a

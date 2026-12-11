@@ -605,12 +605,12 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 	env := append(p.proxy.ApplyEnv(gitEnv(ghConfigDir)), "LC_ALL=C")
 	var lastDiagnostic string
 	interruptedInAttempt := false
-	fetchErr := gitexec.RetryRead(ctx, nil, func(_ int) (bool, error) {
-		stderr, err := runIntakeGit(ctx, env, args...)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			interruptedInAttempt = true
+	fetchErr := gitexec.RetryReadWithAttemptTimeout(ctx, gitexec.TransferAttemptTimeout(ctx), nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		stderr, err := runIntakeGit(attemptCtx, env, args...)
+		if ctxErr := attemptCtx.Err(); ctxErr != nil {
+			interruptedInAttempt = ctx.Err() != nil
 			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
-				return false, fmt.Errorf("%w: %s", ctxErr, detail)
+				lastDiagnostic = detail
 			}
 			if lastDiagnostic != "" {
 				return false, fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)

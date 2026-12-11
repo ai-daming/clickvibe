@@ -11,8 +11,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func TestMergeQueueRetriesTimedOutTargetRead(t *testing.T) {
-	for _, fault := range []string{"before checks", "after push timeout"} {
+func TestMergeQueueRetriesTimedOutRemoteRead(t *testing.T) {
+	for _, fault := range []string{"before checks", "source verification", "publish preflight", "after push timeout"} {
 		t.Run(fault, func(t *testing.T) {
 			git, remote, seed := newFixture(t)
 			head := pushChange(t, seed, "task-a", "a.txt")
@@ -21,7 +21,7 @@ func TestMergeQueueRetriesTimedOutTargetRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			git.inspectProbeAttemptTimeout = 750 * time.Millisecond
+			git.refReadAttemptTimeout = 750 * time.Millisecond
 			queue := New(db, *git, 1)
 			if fault == "after push timeout" {
 				queue.BeginPublish = func(ctx context.Context) (context.Context, func(), error) {
@@ -55,10 +55,20 @@ case "$(verb "$@")" in
         exit 0 ;;
     ls-remote)
         for ref do :; done
-        if [ "$ref" = "refs/heads/dev" ] && [ ! -f "$CV_TEST_PROBE_HANG" ]; then
-            if [ "$CV_TEST_FAULT" = "before checks" ] || [ -f "$CV_TEST_PUSHES" ]; then
+        if [ ! -f "$CV_TEST_PROBE_HANG" ]; then
+            if [ "$CV_TEST_FAULT" = "source verification" ] && [ "$ref" = "refs/heads/task-a" ]; then
                 touch "$CV_TEST_PROBE_HANG"
                 exec sleep 60
+            fi
+            if [ "$ref" = "refs/heads/dev" ]; then
+                first="${CV_TEST_PROBE_HANG}-first-target-read"
+                if [ "$CV_TEST_FAULT" = "before checks" ] ||
+                   { [ "$CV_TEST_FAULT" = "publish preflight" ] && [ -f "$first" ]; } ||
+                   [ -f "$CV_TEST_PUSHES" ]; then
+                    touch "$CV_TEST_PROBE_HANG"
+                    exec sleep 60
+                fi
+                touch "$first"
             fi
         fi ;;
 esac

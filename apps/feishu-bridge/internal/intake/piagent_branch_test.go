@@ -277,6 +277,19 @@ func TestPrepareFetchRetryReproduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("fetch hangs", func(t *testing.T) {
+		runRetryScenario(t, bare, `#!/bin/sh
+if [ "$7" = fetch ]; then
+	log="${0%/*}/attempts"
+	if [ ! -e "$log" ]; then
+		printf 'fetch\n' >> "$log"
+		exec sleep 60
+	fi
+	printf 'fetch\n' >> "$log"
+fi
+exec "${0%/*}/real-git" "$@"
+`)
+	})
 	t.Run("http 503", func(t *testing.T) {
 		runRetryScenario(t, bare, `#!/bin/sh
 if [ "$7" = fetch ]; then
@@ -316,7 +329,7 @@ func runRetryScenario(t *testing.T, bare, script string) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "real-git"), []byte("#!/bin/sh\nexec "+shellQuoteCodex(git)+" \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
@@ -325,7 +338,9 @@ func runRetryScenario(t *testing.T, bare, script string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
 	p.githubRepo = func(string) string { return bare }
-	snap, cleanup, err := p.prepare(t.Context(), "acme/app", "v2", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	snap, cleanup, err := p.prepare(ctx, "acme/app", "v2", "")
 	attempts, logErr := os.ReadFile(filepath.Join(dir, "attempts"))
 	if err != nil || logErr != nil || string(attempts) != "fetch\nfetch\n" {
 		t.Fatalf("prepare err=%v, attempts=%q, log err=%v", err, attempts, logErr)
