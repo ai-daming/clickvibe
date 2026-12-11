@@ -263,8 +263,10 @@ func (c *Client) readRetryDelays() [2]time.Duration {
 // backoff wait — surfaces exactly one typed abort carrying the context
 // identity and the latest failed attempt's evidence (exit status, bounded
 // redacted stderr, intact source when captured); the abort event is reported
-// at most once per cancellation. Writes must never run through this wrapper:
-// replaying them could duplicate irreversible side effects.
+// at most once per cancellation. Each attempt keeps the command budget, so on
+// a slow route one read can hold for up to three of them; the caller's
+// context still bounds the whole loop. Writes must never run through this
+// wrapper: replaying them could duplicate irreversible side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	delays := c.readRetryDelays()
 	var last *commandError // latest failed attempt's evidence across the loop

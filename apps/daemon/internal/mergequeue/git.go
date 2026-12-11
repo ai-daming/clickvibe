@@ -529,13 +529,19 @@ const (
 	// healthy route answers in tens of seconds, and a shorter attempt cut off
 	// requests that were about to succeed.
 	remoteRefAttemptTimeout = 2 * time.Minute
-	// A remote ref read budget holds a full first attempt and one retry after
-	// it, plus the default read backoff. A budget equal to one attempt makes
-	// both deadlines coincide, so the timeout retry can never fire.
-	remoteRefReadBudget = 2*remoteRefAttemptTimeout + 2*time.Second
-	// The publish preflight reads, source ref verification and the tip check
-	// before the conditional write, share this budget.
+	// remoteRefReadBudget fits the whole bounded read ladder, three attempts,
+	// with the default backoff and the pipe wait after each canceled attempt.
+	// A budget equal to one attempt makes both deadlines coincide, so the
+	// timeout retry can never fire.
+	remoteRefReadBudget = 3*remoteRefAttemptTimeout + 10*time.Second
+	// Each publish preflight read, source ref verification and the tip check
+	// before the conditional write, gets a budget of its own.
 	publishRefReadTimeout = remoteRefReadBudget
+	// publishWriteTimeout bounds the conditional push itself.
+	publishWriteTimeout = remoteRefAttemptTimeout
+	// publishTimeout holds the pre-write tip read and then the push, so a
+	// slow read never leaves the write without time of its own.
+	publishTimeout = remoteRefReadBudget + publishWriteTimeout + 2*time.Second
 
 	// inspectProbeTimeout bounds the initial ls-remote probe including its
 	// internal read retries.
