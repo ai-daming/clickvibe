@@ -1,0 +1,309 @@
+package gitexec
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// productionConnectFailures are the exact Git records seen in production that
+// v1.11.1 did not recognize (#453): the bounded read retry never fired for
+// any of them. Every record is the full stderr line, not a trimmed excerpt.
+var productionConnectFailures = map[string]string{
+	"could not connect":             "fatal: unable to access 'https://github.com': Failed to connect to github.com port 443 after 134567 ms: Could not connect to server\n",
+	"could not connect, older curl": "fatal: unable to access 'https://github.com': Failed to connect to github.com port 443 after 133927 ms: Couldn't connect to server\n",
+	"connection refused":            "fatal: unable to access 'https://github.com': Failed to connect to github.com port 443 after 21 ms: Connection refused\n",
+	"empty reply":                   "fatal: unable to access 'https://github.com': Empty reply from server\n",
+	"openssl eof":                   "fatal: unable to access 'https://github.com': OpenSSL SSL_read: Unexpected EOF reading, errno 0\n",
+}
+
+func TestIsTransientReadFailureRecognizesProductionConnectFailures(t *testing.T) {
+	for name, stderr := range productionConnectFailures {
+		t.Run(name, func(t *testing.T) {
+			if !IsTransientReadFailure(stderr) {
+				t.Fatalf("IsTransientReadFailure(%q) = false, want true: the bounded read retry would never fire", stderr)
+			}
+		})
+	}
+}
+
+func TestClassifyEvidenceWaitableForProductionConnectFailures(t *testing.T) {
+	for name, stderr := range productionConnectFailures {
+		t.Run(name, func(t *testing.T) {
+			if got := ClassifyEvidence(stderr); got != FailureWaitable {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", stderr, got, FailureWaitable)
+			}
+		})
+	}
+}
+
+func TestClassifyEvidenceThreeClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         FailureClass
+	}{
+		// Waiting resolves these on their own.
+		{"http 5xx", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 502\n", FailureWaitable},
+		{"http 429", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 429\n", FailureWaitable},
+		{"proxy gateway 5xx", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': CONNECT tunnel failed, response 504\n", FailureWaitable},
+		{"name resolution", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Could not resolve host: github.com\n", FailureWaitable},
+		{"mid-transfer disconnect", "fetch-pack: unexpected disconnect while reading sideband packet\n", FailureWaitable},
+		{"gnutls truncation", "error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding a received TLS packet.\n", FailureWaitable},
+		// The port number in a refused connection is not proxy authentication
+		// evidence.
+		{"connect refused on port 407", "Failed to connect to proxy.invalid port 407 after 10 ms: Connection refused\n", FailureWaitable},
+		{"connect timed out", "Failed to connect to proxy.invalid port 8080 after 30001 ms: Connection timed out\n", FailureWaitable},
+
+		// Only a human can repair these.
+		{"missing credentials", "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n", FailureNeedsHuman},
+		{"rejected credentials", "fatal: Authentication failed for 'https://github.com/ai-daming/clickvibe.git/'\n", FailureNeedsHuman},
+		{"http 401", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 401\n", FailureNeedsHuman},
+		{"http 403", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 403\n", FailureNeedsHuman},
+		{"ssh permission", "git@github.com: Permission denied (publickey).\n", FailureNeedsHuman},
+		{"proxy authentication", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': CONNECT tunnel failed, response 407\n", FailureNeedsHuman},
+		{"certificate", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none\n", FailureNeedsHuman},
+
+		// Everything else keeps its existing handling.
+		{"missing ref", "fatal: couldn't find remote ref refs/heads/missing\n", FailureDeterministic},
+		{"missing repository", "fatal: repository ai-daming/missing/ not found\n", FailureDeterministic},
+		{"http 404", "fatal: unable to access 'https://github.com/ai-daming/missing.git/': The requested URL returned error: 404\n", FailureDeterministic},
+		{"invalid refspec", "error: invalid refspec 'refs/heads/a:b:c'\n", FailureDeterministic},
+		{"unrecognized output", "error: pathspec 'nope' did not match any file(s) known to git\n", FailureDeterministic},
+		{"empty output", "", FailureDeterministic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyEvidence(tc.stderr); got != tc.want {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+// One output carrying several kinds of evidence resolves to the class that
+// needs the most specific handling: a human, then a deterministic failure,
+// and only then waiting.
+func TestClassifyEvidenceStrongerEvidenceWins(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         FailureClass
+	}{
+		{
+			"deterministic beats waitable",
+			"fatal: couldn't find remote ref refs/heads/missing\nfatal: early EOF\n",
+			FailureDeterministic,
+		},
+		{
+			"needs human beats waitable",
+			"fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 403\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Empty reply from server\n",
+			FailureNeedsHuman,
+		},
+		{
+			"needs human beats deterministic",
+			"fatal: couldn't find remote ref refs/heads/missing\nfatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+			FailureNeedsHuman,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyEvidence(tc.stderr); got != tc.want {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+// Hint wording inside a payload (a URL, a quoted operand, or trailing prose)
+// is data, not evidence: it must never make an output waitable.
+func TestClassifyEvidenceIgnoresHintWordingInPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+	}{
+		{
+			"hint wording in a quoted URL",
+			"fatal: unable to access 'https://github.com/Empty-reply-from-server-OpenSSL-SSL_read-Unexpected-EOF': The requested URL returned error: 404\n",
+		},
+		{
+			"curl sentence in a quoted operand",
+			"error: refname 'Failed to connect to github.com port 443 after 21 ms: Connection refused' is ambiguous\n",
+		},
+		{
+			"hint wording inside an unquoted URL token",
+			"fatal: unable to access https://github.com/Empty-reply-from-server: The requested URL returned error: 404\n",
+		},
+		{
+			"connect sentence is only part of the line",
+			"error: refspec Failed to connect to github.com port 443 after 21 ms: Connection refused is not valid\n",
+		},
+		{
+			"empty reply is only part of the line",
+			"error: Empty reply from server was recorded for this ref\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyEvidence(tc.stderr); got != FailureWaitable && got != FailureDeterministic {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want a non-waitable class", tc.stderr, got)
+			}
+			if ClassifyEvidence(tc.stderr) == FailureWaitable {
+				t.Fatalf("ClassifyEvidence(%q) = waitable: payload wording forged transient evidence", tc.stderr)
+			}
+		})
+	}
+}
+
+func TestWithFailureClassKeepsMessageAndChain(t *testing.T) {
+	sentinel := errors.New("fetch: exit status 128")
+	err := WithFailureClass(fmt.Errorf("mergequeue: %w", sentinel), FailureWaitable)
+
+	if err.Error() != "mergequeue: fetch: exit status 128" {
+		t.Fatalf("message changed: %q", err.Error())
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatal("the wrapped cause is no longer reachable")
+	}
+	wrapped := fmt.Errorf("runner: %w", err)
+	class, ok := FailureClassOf(wrapped)
+	if !ok || class != FailureWaitable {
+		t.Fatalf("FailureClassOf() = %q, %t; want %q, true through any wrapping", class, ok, FailureWaitable)
+	}
+	if WithFailureClass(nil, FailureWaitable) != nil {
+		t.Fatal("a nil error must stay nil")
+	}
+}
+
+func TestClassifyFailureAttachesTheEvidenceClass(t *testing.T) {
+	for name, stderr := range productionConnectFailures {
+		err := ClassifyFailure(errors.New("x"), stderr)
+		if class, _ := FailureClassOf(err); class != FailureWaitable {
+			t.Fatalf("%s: class = %q, want %q", name, class, FailureWaitable)
+		}
+	}
+	err := ClassifyFailure(errors.New("x"), "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n")
+	if class, ok := FailureClassOf(err); !ok || class != FailureNeedsHuman {
+		t.Fatalf("class = %q, %t; want %q, true", class, ok, FailureNeedsHuman)
+	}
+	err = ClassifyFailure(errors.New("x"), "error: pathspec 'nope' did not match any file(s) known to git\n")
+	if class, ok := FailureClassOf(err); !ok || class != FailureDeterministic {
+		t.Fatalf("class = %q, %t; want %q, true: unrecognized output is a deterministic failure", class, ok, FailureDeterministic)
+	}
+	if ClassifyFailure(nil, "fatal: early EOF") != nil {
+		t.Fatal("a nil error must stay nil")
+	}
+}
+
+func TestFailureClassOfUnclassifiedError(t *testing.T) {
+	class, ok := FailureClassOf(errors.New("context deadline exceeded"))
+	if ok || class != FailureDeterministic {
+		t.Fatalf("FailureClassOf() = %q, %t; want %q, false for an unclassified error", class, ok, FailureDeterministic)
+	}
+}
+
+// A deadline that fires while a remote read is in flight is a network
+// timeout: it must carry the waitable class instead of surfacing as a bare
+// context error. Cancellation is not a failure class.
+func TestRetryReadDeadlineDuringReadIsWaitable(t *testing.T) {
+	t.Run("attempt deadline exhausts the budget", func(t *testing.T) {
+		err := RetryReadWithAttemptTimeout(t.Context(), 30*time.Millisecond, nil, func(attemptCtx context.Context, _ int) (bool, error) {
+			<-attemptCtx.Done()
+			return false, attemptCtx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want a deadline", err)
+		}
+		if class, ok := FailureClassOf(err); !ok || class != FailureWaitable {
+			t.Fatalf("class = %q, %t; want %q, true for a read that timed out", class, ok, FailureWaitable)
+		}
+	})
+
+	t.Run("parent deadline arrives during the attempt", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		err := RetryRead(ctx, nil, func(int) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v, want a deadline", err)
+		}
+		if class, ok := FailureClassOf(err); !ok || class != FailureWaitable {
+			t.Fatalf("class = %q, %t; want %q, true for a read that timed out", class, ok, FailureWaitable)
+		}
+	})
+
+	t.Run("cancellation stays unclassified", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := RetryRead(ctx, nil, func(int) (bool, error) { return false, nil })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want cancellation", err)
+		}
+		if _, ok := FailureClassOf(err); ok {
+			t.Fatalf("a cancellation must not carry a failure class: %v", err)
+		}
+	})
+}
+
+// A failure that reached its read budget through retryable evidence keeps
+// the diagnostic single-line, like before.
+func TestRetryReadExhaustionStaysSingleLine(t *testing.T) {
+	stderr := productionConnectFailures["could not connect"]
+	err := ClassifyFailure(errors.New("git fetch: "+strings.TrimSpace(stderr)), stderr)
+	if strings.ContainsAny(err.Error(), "\n\r") {
+		t.Fatalf("diagnostic is not a single line: %q", err.Error())
+	}
+}
+
+func TestClassifyCLIEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         FailureClass
+	}{
+		// Waiting resolves these on their own.
+		{"secondary rate limit 429", "gh: You have exceeded a secondary rate limit. (HTTP 429)\n", FailureWaitable},
+		{"secondary rate limit 403", "gh: You have exceeded a secondary rate limit. (HTTP 403)\n", FailureWaitable},
+		{"primary rate limit 403", "gh: API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.) (HTTP 403)\n", FailureWaitable},
+		{"http 500", "gh: server error (HTTP 500)\n", FailureWaitable},
+		{"http 502", "gh: server error (HTTP 502)\n", FailureWaitable},
+		{"http 503", "gh: server error (HTTP 503)\n", FailureWaitable},
+		{"http 504", "gh: server error (HTTP 504)\n", FailureWaitable},
+		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer\n", FailureWaitable},
+		{"io timeout", `Get "https://api.github.com/": i/o timeout` + "\n", FailureWaitable},
+		{"tls handshake timeout", "dial tcp: TLS handshake timeout\n", FailureWaitable},
+		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)\n", FailureWaitable},
+
+		// Only a human can repair these.
+		{"bad credentials", "gh: Bad credentials (HTTP 401)\n", FailureNeedsHuman},
+		{"forbidden without rate limit", "gh: Resource not accessible by integration (HTTP 403)\n", FailureNeedsHuman},
+		{"proxy authentication", "CONNECT tunnel failed, response 407\n", FailureNeedsHuman},
+		{"unknown authority", `gh: Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: certificate signed by unknown authority` + "\n", FailureNeedsHuman},
+
+		// Everything else keeps its existing handling.
+		{"not found", "gh: Not Found (HTTP 404)\n", FailureDeterministic},
+		{"validation", "gh: Unprocessable Entity (HTTP 422)\n", FailureDeterministic},
+		{"graphql beside another 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query\n", FailureDeterministic},
+		{"credentials win over reset", "Bad credentials (HTTP 401) after connection reset\n", FailureNeedsHuman},
+		{"status that is not an outage", "gh: server error (HTTP 5020)\n", FailureDeterministic},
+		{"awaiting headers", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, FailureDeterministic},
+		{"plain exit", "repository is not writable\n", FailureDeterministic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyCLIEvidence(tc.stderr); got != tc.want {
+				t.Fatalf("ClassifyCLIEvidence(%q) = %q, want %q", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+// The first class met in a wrapped chain is not always the strongest: a
+// deadline that ended a read must not hide a credentials failure the same
+// error carries.
+func TestFailureClassOfTakesTheStrongestClassInTheChain(t *testing.T) {
+	err := WithFailureClass(
+		ClassifyFailure(errors.New("x"), "fatal: Authentication failed for 'https://github.com/ai-daming/clickvibe.git/'\n"),
+		FailureWaitable,
+	)
+	if class, ok := FailureClassOf(fmt.Errorf("runner: %w", err)); !ok || class != FailureNeedsHuman {
+		t.Fatalf("FailureClassOf() = %q, %t; want %q, true", class, ok, FailureNeedsHuman)
+	}
+}
