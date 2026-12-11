@@ -1174,6 +1174,30 @@ func TestReviewerCIHandoffCleanupSkipsManagedTempForInjectedWorktrees(t *testing
 	}
 }
 
+// newShortStateWorktrees is newManagedWorktrees with a short canonical
+// state root. The bounded single-line hold reason carries the absolute
+// managed temp target, and macOS canonical temp roots (/private/var/
+// folders/... plus the test-name directory) alone overflow the summary
+// budget and truncate the errno out of the cause. Production state roots
+// are short (e.g. /var/lib/clickvibe), so emulate their length.
+func newShortStateWorktrees(t *testing.T) *Worktrees {
+	t.Helper()
+	state, err := os.MkdirTemp("/tmp", "cv-review-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	state, err = filepath.EvalSymlinks(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := newOriginRepo(t)
+	return &Worktrees{
+		StateDir: state, Root: filepath.Join(state, "worktrees"),
+		resolveURL: func(config.Repo) string { return origin },
+	}
+}
+
 // TestReviewerCIHandoffSettleTempFailureDefersThenRetries is the real-Git
 // regression for a committed settle whose interrupted-removal temp cleanup
 // fails deterministically: the deferred settle must retain the continuation
@@ -1182,7 +1206,7 @@ func TestReviewerCIHandoffCleanupSkipsManagedTempForInjectedWorktrees(t *testing
 // and deleting the continuation only after the temp cleanup succeeds — while
 // sibling review temps and the task TMPDIR survive.
 func TestReviewerCIHandoffSettleTempFailureDefersThenRetries(t *testing.T) {
-	w := newManagedWorktrees(t)
+	w := newShortStateWorktrees(t)
 	ctx := t.Context()
 	lead := mustPrepare(t, w, 12)
 	sibling := prepareManagedReview(t, w, lead)
