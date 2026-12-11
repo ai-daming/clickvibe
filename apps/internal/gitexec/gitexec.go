@@ -6,6 +6,7 @@ package gitexec
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -78,6 +79,38 @@ func RetryRead(ctx context.Context, delays []time.Duration, attempt func(attempt
 		}
 	}
 	return lastErr
+}
+
+// RetryReadWithAttemptTimeout gives each read its own deadline inside ctx's
+// total budget. Only expiration of that attempt's deadline is retryable by
+// itself. The callback still classifies ordinary failures and must bind its
+// subprocess to the attempt context. A nonpositive timeout uses ctx directly.
+func RetryReadWithAttemptTimeout(ctx context.Context, timeout time.Duration, delays []time.Duration, attempt func(context.Context, int) (bool, error)) error {
+	return RetryRead(ctx, delays, func(number int) (bool, error) {
+		if timeout <= 0 {
+			return attempt(ctx, number)
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		retry, err := attempt(attemptCtx, number)
+		if ctx.Err() == nil && attemptCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+			return true, fmt.Errorf("%w (attempt %d timed out after %s)", err, number, timeout)
+		}
+		return retry, err
+	})
+}
+
+// TransferAttemptTimeout allocates half of the remaining transfer budget to
+// one attempt so a stalled fetch leaves room for a retry. With very short
+// parent budgets, the one-second floor avoids cutting an otherwise healthy
+// transfer into fragments too small for the default backoff. The parent
+// deadline still wins. The caller supplies the transfer's total deadline.
+func TransferAttemptTimeout(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return max(time.Second, time.Until(deadline)/2)
 }
 
 var (

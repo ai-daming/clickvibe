@@ -23,6 +23,59 @@ type startupFetchWorktrees struct {
 	failFetch bool
 }
 
+func TestLeadStartsAfterTimedOutBaseFetch(t *testing.T) {
+	origin := newOriginRepo(t)
+	want := originTip(t, origin)
+	worktrees := newWorktrees(t, origin)
+	worktrees.fetchAttemptTimeout = 750 * time.Millisecond
+	useRetryDelays(worktrees, time.Millisecond, time.Millisecond)
+	state := installCountedGitShim(t)
+	t.Setenv("CV_SHIM_HANG_FIRST_FETCH", "1")
+
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	repo.Roles.Lead.Backend = config.BackendCodex
+	task := newResumeTask(t, db, repo.Repo, "clickvibe/issue-25", 25)
+	task.EffectiveBaseBranch, err = db.BindBaseBranch(t.Context(), task.ID, repo.BaseBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := newMockDetached()
+	engine := &Engine{
+		Store: db, LogRoot: logs, GitHub: &reconHost{t: t}, Worktrees: worktrees,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached:    &DetachedSessions{New: func(ShimIdentity) DetachableSession { return lead }},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- engine.Run(ctx, task); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-lead.initial:
+	case err := <-done:
+		current, readErr := db.Task(t.Context(), task.ID)
+		t.Fatalf("execution exited before Lead started: %v; task read: %v, pause: %s", err, readErr, current.ReconcileReason)
+	case <-ctx.Done():
+		t.Fatalf("Lead did not start after retry: %v", ctx.Err())
+	}
+	actor, err := db.Actor(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || actor.BaseSHA != want {
+		t.Fatalf("Lead base = %s, err = %v, want %s", actor.BaseSHA, err, want)
+	}
+	if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no open attention after automatic retry, got %v", err)
+	}
+	if n := shimAttempts(t, state, "fetch"); n != 2 {
+		t.Fatalf("fetch attempts = %d, want 2", n)
+	}
+}
+
 func (w *startupFetchWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
 	// Prepare fetches the base ref before opening or reusing the worktree.
 	if w.failFetch {

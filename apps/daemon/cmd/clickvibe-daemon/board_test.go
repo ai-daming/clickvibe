@@ -25,8 +25,19 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	first := boardTestActor(t, db, "test/first", 17)
-	second := boardTestActor(t, db, "test/second", 32)
+	first := boardTestActor(t, db, "test/first", 17, "signal-protection")
+	second := boardTestActor(t, db, "test/second", 32, "signal-capacity")
+	type boardRead struct {
+		Posts []struct {
+			Body          string `json:"body"`
+			Repo          string `json:"repo"`
+			Issue         int    `json:"issue"`
+			TaskID        string `json:"task_id"`
+			AuthorID      string `json:"author_id"`
+			AuthorLabel   string `json:"author_label"`
+			AuthorDisplay string `json:"author_display"`
+		}
+	}
 	service := board.New(db, func(repo string) bool { return repo == "test/first" || repo == "test/second" })
 	executable, err := os.Executable()
 	if err != nil {
@@ -76,8 +87,14 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	if err := boardipc.Run(ctx, args, strings.NewReader(""), &stdout, &stderr); err != nil {
 		t.Fatalf("cross-project read: %v (%s)", err, &stderr)
 	}
-	if !strings.Contains(stdout.String(), "端口占用") {
-		t.Fatalf("cross-project read returned %s", &stdout)
+	var cross boardRead
+	if err := json.Unmarshal(stdout.Bytes(), &cross); err != nil || len(cross.Posts) != 1 {
+		t.Fatalf("cross-project read returned %s, error = %v", &stdout, err)
+	}
+	otherPost := cross.Posts[0]
+	if !strings.Contains(otherPost.Body, "端口占用") || otherPost.AuthorID != second.ActorID ||
+		otherPost.AuthorLabel != "signal-capacity" || otherPost.AuthorDisplay != "signal-capacity" {
+		t.Fatalf("cross-project post = %+v", otherPost)
 	}
 
 	body := "第一行\n\n  最后一行\n"
@@ -86,21 +103,21 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	if err := boardipc.Run(ctx, []string{"post"}, strings.NewReader(body), &stdout, &stderr); err != nil {
 		t.Fatalf("session post: %v (%s)", err, &stderr)
 	}
-	res := request(http.MethodGet, session.Env[boardipc.EnvToken], "")
-	var got struct {
-		Posts []struct {
-			Body     string `json:"body"`
-			Repo     string `json:"repo"`
-			Issue    int    `json:"issue"`
-			TaskID   string `json:"task_id"`
-			AuthorID string `json:"author_id"`
-		}
+	// Change the source record after publication. The stored post must keep the original label.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`UPDATE task_actors SET label=? WHERE task_id=? AND id=?`, "later-label", first.TaskID, first.ActorID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
+	res := request(http.MethodGet, session.Env[boardipc.EnvToken], "")
+	var got boardRead
 	if err := json.Unmarshal(res.Body.Bytes(), &got); res.Code != http.StatusOK || err != nil || len(got.Posts) != 1 {
 		t.Fatalf("HTTP read status = %d, error = %v, body = %s", res.Code, err, res.Body)
 	}
 	post := got.Posts[0]
-	if post.Body != body || post.Repo != "test/first" || post.Issue != 17 || post.TaskID != first.TaskID || post.AuthorID != first.ActorID {
+	if post.Body != body || post.Repo != "test/first" || post.Issue != 17 || post.TaskID != first.TaskID || post.AuthorID != first.ActorID ||
+		post.AuthorLabel != "signal-protection" || post.AuthorDisplay != "signal-protection" {
 		t.Fatalf("post after cross-project read = %+v", post)
 	}
 
@@ -132,7 +149,7 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	}
 }
 
-func boardTestActor(t *testing.T, db *store.Store, repo string, issue int) runner.BoardIdentity {
+func boardTestActor(t *testing.T, db *store.Store, repo string, issue int, label string) runner.BoardIdentity {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -149,7 +166,7 @@ func boardTestActor(t *testing.T, db *store.Store, repo string, issue int) runne
 	if err != nil || !ok {
 		t.Fatalf("claim %s: ok = %t, error = %v", repo, ok, err)
 	}
-	actor := store.Actor{ID: fmt.Sprintf("w-board-%d", issue), TaskID: task.ID, Role: "worker"}
+	actor := store.Actor{ID: fmt.Sprintf("w-board-%d", issue), TaskID: task.ID, Role: "worker", Label: label}
 	if err := db.Change(ctx, func(tx *store.Tx) error { return tx.CreateActor(&actor) }); err != nil {
 		t.Fatal(err)
 	}

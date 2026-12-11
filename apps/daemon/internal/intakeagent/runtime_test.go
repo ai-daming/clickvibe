@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,63 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
+
+func TestIntakeSnapshotRetriesTimedOutFetch(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(origin, "README.md"), []byte("from origin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main"},
+		{"add", "README.md"},
+		{"-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "seed"},
+	} {
+		cmd := exec.CommandContext(t.Context(), realGit, args...)
+		cmd.Dir = origin
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	shim := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shim, "real-git-path"), []byte(realGit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(`#!/bin/sh
+if [ "$7" = fetch ]; then
+    marker="${0%/*}/attempts"
+    if [ ! -f "$marker" ]; then
+        printf 'fetch\n' >> "$marker"
+        exec sleep 60
+    fi
+    printf 'fetch\n' >> "$marker"
+fi
+exec "$(cat "${0%/*}/real-git-path")" "$@"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir()})
+	p.githubRepo = func(string) string { return origin }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	snapshot, cleanup, err := p.prepare(ctx, "test/project", "main", "")
+	if err != nil {
+		t.Fatalf("prepare after hung fetch: %v", err)
+	}
+	defer cleanup()
+	content, err := os.ReadFile(filepath.Join(snapshot, "README.md"))
+	if err != nil || string(content) != "from origin\n" {
+		t.Fatalf("snapshot content = %q, err = %v", content, err)
+	}
+	attempts, err := os.ReadFile(filepath.Join(shim, "attempts"))
+	if err != nil || string(attempts) != "fetch\nfetch\n" {
+		t.Fatalf("fetch attempts = %q, err = %v", attempts, err)
+	}
+}
 
 func TestIntakeFetchUsesSeparateBudgetAndHonorsCallerDeadline(t *testing.T) {
 	dir := t.TempDir()

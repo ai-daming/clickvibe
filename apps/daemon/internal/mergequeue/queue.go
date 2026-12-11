@@ -536,7 +536,7 @@ func (q *Queue) prepare(ctx context.Context, req Request, base string, prefix []
 	}
 	defer release()
 
-	ctx, stop := context.WithTimeout(ctx, 20*time.Minute)
+	ctx, stop := context.WithTimeout(ctx, candidateCheckTimeout)
 	defer stop()
 	// The command is read at admission, so a check that waited for capacity
 	// starts under the command current when its turn comes.
@@ -706,7 +706,7 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQueueEntry, candidate *Candidate, claim bool, checkCommand string) error {
 	// checkCommand is the command the candidate was last validated with;
 	// admission compares it against the command current under the guard.
-	verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
+	verifyCtx, stopVerify := context.WithTimeout(ctx, publishRefReadTimeout)
 	err := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
 	stopVerify()
 	if err != nil {
@@ -767,7 +767,7 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 			}
 			return errSettingsChurn
 		}
-		checkCtx, stopCheck := context.WithTimeout(ctx, 20*time.Minute)
+		checkCtx, stopCheck := context.WithTimeout(ctx, candidateCheckTimeout)
 		checkErr := q.git.Check(checkCtx, candidate, live)
 		stopCheck()
 		if checkErr != nil {
@@ -776,7 +776,7 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 			}
 			return checkErr
 		}
-		verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
+		verifyCtx, stopVerify := context.WithTimeout(ctx, publishRefReadTimeout)
 		verr := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
 		stopVerify()
 		if verr != nil {
@@ -893,7 +893,7 @@ func (q *Queue) revalidatedOutcome(ctx context.Context, req Request, outcome che
 	if err := q.resetCandidate(ctx, outcome.candidate); err != nil {
 		return checkResult{candidate: outcome.candidate, err: err, command: outcome.command}
 	}
-	checkCtx, stop := context.WithTimeout(ctx, 20*time.Minute)
+	checkCtx, stop := context.WithTimeout(ctx, candidateCheckTimeout)
 	defer stop()
 	if err := q.git.Check(checkCtx, outcome.candidate, live); err != nil {
 		return checkResult{candidate: outcome.candidate, err: err, command: live}

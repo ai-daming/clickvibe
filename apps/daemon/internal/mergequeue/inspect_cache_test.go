@@ -80,7 +80,11 @@ func writeFetchShim(t *testing.T, dir string) string {
 	script := fmt.Sprintf(`#!/bin/sh
 while [ "$1" = "-c" ]; do shift 2; done
 if [ "$1" = "fetch" ]; then
-  echo fetch >> "%s"
+  marker="%s"
+  first=
+  if [ ! -f "$marker" ]; then first=yes; fi
+  echo fetch >> "$marker"
+  if [ "$first" = yes ] && [ "$CV_TEST_HANG_FIRST_TRANSFER" = 1 ]; then exec sleep 60; fi
 fi
 exec "%s" "$@"
 `, marker, realGit)
@@ -100,6 +104,45 @@ func fetchCount(t *testing.T, marker string) int {
 		t.Fatal(err)
 	}
 	return strings.Count(string(data), "fetch")
+}
+
+func TestMergeQueueRetriesTimedOutTransfer(t *testing.T) {
+	for _, phase := range []string{"candidate", "persistent inspection cache", "temporary inspection cache"} {
+		t.Run(phase, func(t *testing.T) {
+			mq, remote, seed, _ := newCacheFixture(t)
+			head, tip := publishAndAdvance(t, mq, remote, seed)
+			change := pushChange(t, seed, "task-b", "b.txt")
+			shim := t.TempDir()
+			marker := writeFetchShim(t, shim)
+			t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CV_TEST_HANG_FIRST_TRANSFER", "1")
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if phase == "candidate" {
+				cand, err := mq.Prepare(ctx, remote, "dev", tip, []GitChange{{Ref: "refs/heads/task-b", Head: change}})
+				if err != nil {
+					t.Fatalf("prepare after hung bulk fetch: %v", err)
+				}
+				defer cand.Close()
+				if err := mq.Check(ctx, cand, "true"); err != nil {
+					t.Fatalf("check recovered candidate: %v", err)
+				}
+			} else {
+				var opts InspectOptions
+				if phase == "persistent inspection cache" {
+					opts.Repo = inspectTestRepo
+				}
+				gotTip, contains, err := mq.Inspect(ctx, remote, "dev", head, opts)
+				if err != nil || !contains || gotTip != tip {
+					t.Fatalf("inspect after hung fetch: tip=%s contains=%v err=%v, want tip=%s contains=true", gotTip, contains, err, tip)
+				}
+			}
+			if got := fetchCount(t, marker); got != 2 {
+				t.Fatalf("fetch attempts = %d, want 2", got)
+			}
+		})
+	}
 }
 
 // TestInspectCacheWarmFastPathAvoidsFetch proves the warm fast path needs no

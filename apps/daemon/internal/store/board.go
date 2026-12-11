@@ -17,6 +17,7 @@ type BoardPost struct {
 	Issue       int       `json:"issue"`
 	TaskID      string    `json:"task_id"`
 	AuthorRole  string    `json:"author_role"`
+	AuthorLabel string    `json:"author_label,omitempty"`
 	AuthorID    string    `json:"author_id"`
 	PublishedAt time.Time `json:"published_at"`
 }
@@ -36,9 +37,9 @@ type BoardQuery struct {
 func (s *Store) InsertBoardPost(ctx context.Context, post BoardPost) (BoardPost, error) {
 	err := s.Change(ctx, func(tx *Tx) error {
 		post.PublishedAt = time.Now().UTC()
-		res, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,published_at)
-			VALUES(?,?,?,?,?,?,?)`,
-			post.Body, post.Repo, post.Issue, post.TaskID, post.AuthorRole, post.AuthorID, ns(post.PublishedAt))
+		res, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,author_label,published_at)
+			VALUES(?,?,?,?,?,?,?,?)`,
+			post.Body, post.Repo, post.Issue, post.TaskID, post.AuthorRole, post.AuthorID, post.AuthorLabel, ns(post.PublishedAt))
 		if err != nil {
 			return err
 		}
@@ -51,33 +52,36 @@ func (s *Store) InsertBoardPost(ctx context.Context, post BoardPost) (BoardPost,
 	return post, nil
 }
 
-// BoardOrigin resolves the trusted origin (repo, issue) of a still-active
-// board identity in one projected query. Lead/worker identities require an
-// existing task_actors row in idle/running state; reviewer identities require
-// an active reviewer task_runs row.
-func (s *Store) BoardOrigin(ctx context.Context, taskID, role, actorID string, runID int64) (string, int, error) {
+// BoardOrigin is the project, issue and optional worker label resolved for a
+// current board session.
+type BoardOrigin struct {
+	Repo        string
+	Issue       int
+	AuthorLabel string
+}
+
+// BoardOrigin checks the live identity and resolves its origin in one query.
+func (s *Store) BoardOrigin(ctx context.Context, taskID, role, actorID string, runID int64) (BoardOrigin, error) {
 	var query string
 	var args []any
 	switch role {
 	case "lead", "worker":
-		query = `SELECT t.repo,t.issue_number FROM tasks t
+		query = `SELECT t.repo,t.issue_number,CASE WHEN a.role='worker' THEN a.label ELSE '' END
+			FROM tasks t
 			JOIN task_actors a ON a.task_id=t.id
 			WHERE t.id=? AND a.id=? AND a.role=? AND a.state IN (?,?)`
 		args = []any{taskID, actorID, role, ActorIdle, ActorRunning}
 	case "reviewer":
-		query = `SELECT t.repo,t.issue_number FROM tasks t
+		query = `SELECT t.repo,t.issue_number,'' FROM tasks t
 			JOIN task_runs r ON r.task_id=t.id
 			WHERE t.id=? AND r.id=? AND r.role='reviewer' AND r.status IN ('starting','running')`
 		args = []any{taskID, runID}
 	default:
-		return "", 0, fmt.Errorf("board: unknown role %q", role)
+		return BoardOrigin{}, fmt.Errorf("board: unknown role %q", role)
 	}
-	var repo string
-	var issue int
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&repo, &issue); err != nil {
-		return "", 0, err
-	}
-	return repo, issue, nil
+	var origin BoardOrigin
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&origin.Repo, &origin.Issue, &origin.AuthorLabel)
+	return origin, err
 }
 
 // BoardPosts returns matching posts, newest first by published_at then id.
@@ -96,7 +100,7 @@ func (s *Store) BoardPosts(ctx context.Context, q BoardQuery) ([]BoardPost, erro
 		conditions = append(conditions, `(published_at,id) < (SELECT published_at,id FROM board_posts WHERE id=?)`)
 		args = append(args, q.Before)
 	}
-	query := `SELECT id,body,repo,issue,task_id,author_role,author_id,published_at FROM board_posts
+	query := `SELECT id,body,repo,issue,task_id,author_role,author_id,author_label,published_at FROM board_posts
 		WHERE ` + strings.Join(conditions, " AND ") + `
 		ORDER BY published_at DESC, id DESC LIMIT ?`
 	args = append(args, q.Limit)
@@ -109,7 +113,7 @@ func (s *Store) BoardPosts(ctx context.Context, q BoardQuery) ([]BoardPost, erro
 	for rows.Next() {
 		var p BoardPost
 		var published int64
-		if err := rows.Scan(&p.ID, &p.Body, &p.Repo, &p.Issue, &p.TaskID, &p.AuthorRole, &p.AuthorID, &published); err != nil {
+		if err := rows.Scan(&p.ID, &p.Body, &p.Repo, &p.Issue, &p.TaskID, &p.AuthorRole, &p.AuthorID, &p.AuthorLabel, &published); err != nil {
 			return nil, err
 		}
 		p.PublishedAt = fromNS(published)
