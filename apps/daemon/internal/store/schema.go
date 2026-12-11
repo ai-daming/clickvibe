@@ -1050,8 +1050,15 @@ CREATE INDEX IF NOT EXISTS board_posts_repo_idx ON board_posts(repo,published_at
 }
 
 // migrateV27 adds the author label snapshot and preserves labels in databases
-// that already have the column at an earlier schema version.
+// that already have the column at an earlier schema version. Databases from
+// the previously published issue-420 v26 candidate lineage carry the journal
+// proof/digest columns but no board table at version 26; rerunning the
+// idempotent migrateV26 board step first converges them onto the upstream
+// shape before the label is added.
 func migrateV27(tx *Tx) error {
+	if err := migrateV26(tx); err != nil {
+		return err
+	}
 	var hasLabel bool
 	if err := tx.QueryRow(`SELECT EXISTS (
 		SELECT 1 FROM pragma_table_info('board_posts') WHERE name='author_label'
