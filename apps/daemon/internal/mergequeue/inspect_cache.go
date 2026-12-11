@@ -107,7 +107,7 @@ func (g Git) inspectWithCache(ctx context.Context, opts InspectOptions, remote, 
 		remote, "+" + qual + ":" + ref,
 	}
 	fetchCtx, stopFetch := context.WithTimeout(ctx, opts.FetchTimeout)
-	_, ferr := g.gitRead(fetchCtx, cacheDir, args...)
+	_, ferr := g.gitRead(fetchCtx, 0, cacheDir, args...)
 	stopFetch()
 	if ferr != nil {
 		if !errors.Is(ferr, context.Canceled) && !errors.Is(ferr, context.DeadlineExceeded) && isMissingRemoteRef(ferr, qual) {

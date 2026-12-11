@@ -114,6 +114,9 @@ type Git struct {
 	// temporary repository. The adapter never mutates or re-initializes
 	// the cache.
 	OpenInspectionCache func(context.Context, string, string) (string, error)
+
+	// inspectProbeAttemptTimeout overrides the per-attempt deadline in tests.
+	inspectProbeAttemptTimeout time.Duration
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -338,7 +341,7 @@ func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) err
 	for _, c := range changes {
 		args = append(args, c.Ref)
 	}
-	out, err := g.gitRead(ctx, "", args...)
+	out, err := g.gitRead(ctx, 0, "", args...)
 	if err != nil {
 		return fail(err, "list remote refs")
 	}
@@ -468,7 +471,7 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	// definitive already-published success (no write); a tip differing from
 	// the expected SHA is a proven move (no write). The write's CAS remains
 	// authoritative afterwards.
-	tip, err := g.remoteTip(ctx, remote, qual)
+	tip, err := g.remoteTip(ctx, remote, qual, 0)
 	if err != nil {
 		return fail(err, "read remote branch")
 	}
@@ -516,6 +519,9 @@ const (
 	// inspectProbeTimeout bounds the initial ls-remote probe including its
 	// internal read retries.
 	inspectProbeTimeout = 120 * time.Second
+	// inspectAttemptTimeout bounds one target tip query, which transfers no
+	// history, so a hung query leaves time for another attempt.
+	inspectAttemptTimeout = 15 * time.Second
 	// inspectTransferTimeout is the default bound for the target fetch,
 	// including retries.
 	inspectTransferTimeout = time.Hour
@@ -547,10 +553,18 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string, 
 	// internal read retries: a tip already at the candidate (or an absent
 	// branch) needs no transfer; only a differing tip justifies fetching
 	// for ancestry.
+	attemptTimeout := g.inspectProbeAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = inspectAttemptTimeout
+	}
 	probeCtx, stopProbe := context.WithTimeout(ctx, inspectProbeTimeout)
-	tip, err := g.remoteTip(probeCtx, remote, qual)
+	tip, err := g.remoteTip(probeCtx, remote, qual, attemptTimeout)
+	budgetExhausted := probeCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
 	stopProbe()
 	if err != nil {
+		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
+			return "", false, fmt.Errorf("mergequeue: read remote branch: total budget %s exhausted: %w", inspectProbeTimeout, context.DeadlineExceeded)
+		}
 		return "", false, fail(err, "read remote branch")
 	}
 	if candidateHead == "" {
@@ -1025,8 +1039,8 @@ func (g Git) reinitSHA256(ctx context.Context, dir string) error {
 
 // remoteTip reads the remote branch tip via a read-only ls-remote. An
 // absent branch returns an empty tip.
-func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error) {
-	out, err := g.gitRead(ctx, "", "ls-remote", remote, qual)
+func (g Git) remoteTip(ctx context.Context, remote, qual string, attemptTimeout time.Duration) (string, error) {
+	out, err := g.gitRead(ctx, attemptTimeout, "", "ls-remote", remote, qual)
 	if err != nil {
 		return "", err
 	}
@@ -1047,13 +1061,13 @@ func (g Git) git(ctx context.Context, dir string, args ...string) (string, error
 }
 
 // gitRead runs one read-only git command under the shared bounded retry.
-// Only failures with an actual nonzero exit and a complete, untruncated
-// stderr classified as transient by the shared classifier are retried;
-// cancellation and permanent failures surface immediately.
-func (g Git) gitRead(ctx context.Context, dir string, args ...string) (string, error) {
+// An optional per-attempt timeout applies alongside the existing retry of
+// nonzero exits classified as transient from complete, untruncated stderr.
+// Parent cancellation and permanent failures surface immediately.
+func (g Git) gitRead(ctx context.Context, attemptTimeout time.Duration, dir string, args ...string) (string, error) {
 	var out string
-	err := gitexec.RetryRead(ctx, nil, func(attempt int) (bool, error) {
-		o, ferr := g.git(ctx, dir, args...)
+	err := gitexec.RetryReadWithAttemptTimeout(ctx, attemptTimeout, nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		o, ferr := g.git(attemptCtx, dir, args...)
 		if ferr == nil {
 			out = o
 			return false, nil
