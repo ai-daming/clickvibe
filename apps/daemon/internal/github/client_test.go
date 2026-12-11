@@ -1705,34 +1705,46 @@ func (c *windowContext) expire() {
 	}
 }
 
-// waitForFile polls until path exists or the bounded limit elapses.
-func waitForFile(t *testing.T, path string, limit time.Duration) bool {
-	t.Helper()
-	deadline := time.Now().Add(limit)
-	for {
-		if _, err := os.Stat(path); err == nil {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 // fireWhenFileAppears lands a triggered deadline deterministically once the
-// fake gh process signals it is in place (its ready marker file exists),
-// instead of racing a fixed sub-second timeout against process spawn latency
-// — macOS spawn latency regularly outlasts those budgets and leaves the fake
-// process killed before it recorded the invocation or wrote its stderr. The
-// wait is bounded and names the missing signal when it expires.
-func fireWhenFileAppears(t *testing.T, signal string, fire func()) {
+// fake gh process signals it is in place: its ready marker file exists. A
+// fixed sub-second timeout instead races process spawn latency, which on
+// macOS regularly outlasts those budgets and leaves the fake process killed
+// before it recorded the invocation or wrote its stderr. The wait is
+// bounded, names the missing signal when it expires, and ends with the test,
+// so it never reports after the test has completed.
+func fireWhenFileAppears(t *testing.T, path string, fire func()) {
 	t.Helper()
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) })
 	go func() {
-		if !waitForFile(t, signal, 10*time.Second) {
-			t.Errorf("fake gh never signaled readiness at %s; landing the deadline anyway", signal)
+		deadline := time.After(10 * time.Second)
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-over:
+				return
+			default:
+			}
+			if _, err := os.Stat(path); err == nil {
+				fire()
+				return
+			}
+			select {
+			case <-over:
+				return
+			case <-deadline:
+				select {
+				case <-over:
+					return
+				default:
+				}
+				t.Errorf("fake gh never signaled readiness at %s; landing the deadline anyway", path)
+				fire()
+				return
+			case <-tick.C:
+			}
 		}
-		fire()
 	}()
 }
 
