@@ -50,8 +50,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 | 应包含（高杠杆约束） | 不应包含（留给 Lead 读最新代码决定） |
 | :--- | :--- |
 | **Design / Module Anchors**：关联的已拍板设计文档与章节（如 `docs/design/daemon.md` §6.3），以及必须复用的已有模块、表或字段 | 具体局部变量名、函数内部怎么拆、逐行代码修改步骤 |
-| **Architecture Invariants**：绝不能破坏的工程红线（如“Worker 保持不可变 `base_sha`，不提供 `cv-worker sync`”“外部基线漂移不消耗 `max_review_rounds`”“外部副作用不明必须进 `reconcile`”） | 可通过 `rg` / 读代码直接查到的冗长现状复述 |
-| **External I/O & Failure Contract**：外部调用所属生命周期阶段（调度准入 vs 执行热路径，禁止跨阶段耦合）、只读可短退避重试 / 写副作用严禁自动重试红线、以及失败时的可观测性与 Failure UX（保留脱敏截断后的根因，仅展示当前阶段合法操作指令） | 具体重试循环写法或逐字日志模板 |
+| **Architecture Invariants**：绝不能破坏的工程红线（如“Worker 保持不可变 `base_sha`，不提供 `cv-worker sync`”“外部基线漂移不消耗 `max_review_rounds`”“远端写入结果不明时先对账再补做，证据缺失或冲突才进 `reconcile`”） | 可通过 `rg` / 读代码直接查到的冗长现状复述 |
+| **External I/O & Failure Contract**：外部调用所属生命周期阶段（调度准入 vs 执行热路径，禁止跨阶段耦合）、可等待的外部失败（读写）按退避自动等待与恢复、不转人工暂停 / 远端写入每次只执行一次，结果不明先对账再补做且不盲目重放、以及失败时的可观测性与 Failure UX（保留脱敏截断后的根因，仅展示当前阶段合法操作指令） | 具体重试循环写法或逐字日志模板 |
 | **Contract & Compatibility Impact**：Schema 迁移兼容策略、API/CLI/配置字段增删及向后兼容要求 | 内部辅助结构体的字段排布 |
 | **Verification**：必跑验证命令（如 `go test ./...`）及必须覆盖的关键边界测试场景（含失败路径断言） | 冗长的手工操作流水账 |
 
