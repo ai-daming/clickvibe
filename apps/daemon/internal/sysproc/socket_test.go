@@ -13,10 +13,13 @@ import (
 )
 
 // shortRoot keeps the normal (non-fallback) socket path branch reachable
-// even on darwin, where the default temp dir can be very long.
+// whatever TMPDIR is: agents run with managed task temp dirs long enough
+// that a socket under them needs the fallback, and on darwin the default
+// temp dir is already long. /tmp is the short root the product fallback
+// itself uses.
 func shortRoot(t *testing.T) string {
 	t.Helper()
-	root, err := os.MkdirTemp("", "cvsock")
+	root, err := os.MkdirTemp("/tmp", "cvsock")
 	if err != nil {
 		t.Fatalf("mkdir root: %v", err)
 	}
