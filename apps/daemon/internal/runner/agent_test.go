@@ -302,10 +302,9 @@ func TestManagedLaunchFailsBeforeStartingAgent(t *testing.T) {
 		started = true
 		return nil
 	}})
-	// The diagnostic names the invalid cache in its bounded form: over the
-	// target budget the middle is elided so the cause keeps its share of
-	// the single line.
-	if started || err == nil || !strings.Contains(err.Error(), boundDiagnosticTarget(cache)) || !strings.Contains(err.Error(), "not a directory") {
+	// The diagnostic names the invalid cache — whole, or by its head and
+	// leaf once it exceeds the target budget — and keeps the cause.
+	if started || err == nil || !namesBoundedTarget(err.Error(), cache) || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatalf("launch fell back after invalid cache: started=%v err=%v", started, err)
 	}
 }

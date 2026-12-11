@@ -311,10 +311,10 @@ func TestManagedPathsRejectInvalidParents(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _, err = (CLI{StateDir: w.StateDir}).prepareManagedPaths(t.Context(), lead.Dir)
-			// The diagnostic names the offending directory in its bounded
-			// form: over the target budget the middle is elided so the
-			// following cause keeps its share of the single line.
-			if err == nil || !strings.Contains(err.Error(), boundDiagnosticTarget(target)) || !strings.Contains(err.Error(), cause) {
+			// The diagnostic names the offending directory — whole, or by
+			// its head and leaf once it exceeds the target budget — and
+			// keeps the cause that follows it.
+			if err == nil || !namesBoundedTarget(err.Error(), target) || !strings.Contains(err.Error(), cause) {
 				t.Fatalf("expected contextual directory error, got %v", err)
 			}
 			entries, err := os.ReadDir(outside)
@@ -418,6 +418,20 @@ func TestCleanupStaleIssueTempRechecksUnderLaunchLock(t *testing.T) {
 	if removed || checked || err != nil {
 		t.Fatalf("fresh scope reached the sweep guard: removed=%v checked=%v err=%v", removed, checked, err)
 	}
+}
+
+// namesBoundedTarget reports whether a diagnostic names target the way an
+// operator needs: a target inside the budget is spelled out whole, and a
+// longer one keeps its head and its leaf. It does not call the bounding
+// function, so the assertions that use it cannot follow that function into a
+// regression.
+func namesBoundedTarget(diagnostic, target string) bool {
+	runes := []rune(target)
+	if len(runes) <= 120 {
+		return strings.Contains(diagnostic, target)
+	}
+	return strings.Contains(diagnostic, string(runes[:40])) &&
+		strings.Contains(diagnostic, string(runes[len(runes)-20:]))
 }
 
 // TestManagedPathErrorKeepsCausePastLongTargets pins the failure path the
