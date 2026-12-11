@@ -29,7 +29,7 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 	if err != nil {
 		return err
 	}
-	if task.State != store.Running {
+	if task.State != store.Running || task.PendingEffect != "" {
 		return store.ErrConflict
 	}
 	if pending, err := tx.HasPendingLeadReply(task.ID); err != nil || pending {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // seedNeedsInputTask parks a task in needs_input with one open ordinary
@@ -495,5 +496,276 @@ func TestTaskControllerTakeOverGateRejectionNudges(t *testing.T) {
 	lead.finish(t, `{"status":"done","summary":"continued"}`)
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {
 		t.Fatalf("recovery after rejection: %+v (%v)", exit.outcome, exit.err)
+	}
+}
+
+// TestRouteLeadAnswerTakeOverWithoutQualifyingReply pins that a take_over
+// conclusion only consumes an ask with a live reply provenance: without any
+// delivered reply it is a pure no-op, and a stale reply whose ask was
+// superseded by a newer open ask is a competing transition.
+func TestRouteLeadAnswerTakeOverWithoutQualifyingReply(t *testing.T) {
+	t.Run("no_delivered_reply_no_op", func(t *testing.T) {
+		db := openRunnerStore(t)
+		task, err := claimRunnerTask(t, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var askID int64
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.State, current.ResumeState = store.NeedsInput, store.Running
+			if err := tx.SaveLeadWait(&current); err != nil {
+				return err
+			}
+			if err := tx.NewAttention(current, store.NeedsInput, "待补充场景"); err != nil {
+				return err
+			}
+			ask, err := tx.LatestAttention(task.ID)
+			askID = ask.ID
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// No human reply was ever delivered to this task.
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.State, current.ResumeState = store.Running, ""
+			return tx.SaveTask(&current)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := db.Task(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			return (&Engine{}).routeLeadAnswer(tx, current, leadResult{Status: "answer", Summary: "no origin take_over", TakeOver: true})
+		}); err != nil {
+			t.Fatalf("take_over without any delivered reply conflicted: %v", err)
+		}
+		open, err := db.OpenAttention(t.Context(), task.ID)
+		if err != nil || open.ID != askID {
+			t.Fatalf("take_over without a reply consumed the ask: %d (%v)", open.ID, err)
+		}
+		after, err := db.Task(t.Context(), task.ID)
+		if err != nil || after.Revision != current.Revision {
+			t.Fatalf("take_over without a reply mutated the task: %+v (%v)", after, err)
+		}
+	})
+	t.Run("stale_reply_newer_ask_conflicts", func(t *testing.T) {
+		db := openRunnerStore(t)
+		task, ask := seedNeedsInputTask(t, db)
+		// A newer ordinary question supersedes the replied ask.
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			return leadNeedsInput(tx, task.ID, leadResult{Status: "needs_input", Question: "更新的问题"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		newer, err := db.OpenAttention(t.Context(), task.ID)
+		if err != nil || newer.ID == ask {
+			t.Fatalf("newer ask missing: %+v (%v)", newer, err)
+		}
+		if err = db.Change(t.Context(), func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.State, current.ResumeState = store.Running, ""
+			return tx.SaveTask(&current)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := db.Task(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			return (&Engine{}).routeLeadAnswer(tx, current, leadResult{Status: "answer", Summary: "stale take_over", TakeOver: true})
+		}); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale take_over over a newer ask must conflict, got %v", err)
+		}
+		open, err := db.OpenAttention(t.Context(), task.ID)
+		if err != nil || open.ID != newer.ID {
+			t.Fatalf("the newer live ask changed: %+v (%v)", open, err)
+		}
+	})
+}
+
+// TestRouteLeadAnswerTakeOverPendingEffect keeps a recorded pending effect out
+// of reply routing: the durable boundary refuses before consuming any ask.
+func TestRouteLeadAnswerTakeOverPendingEffect(t *testing.T) {
+	db := openRunnerStore(t)
+	task, ask := seedNeedsInputTask(t, db)
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.PendingEffect = string(reconcile.VerifyMerge)
+		return tx.SaveTask(&current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, verdict := range []leadResult{
+		{Status: "answer", Summary: "take over with pending effect", TakeOver: true},
+		{Status: "answer", Summary: "dialogue with pending effect"},
+	} {
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			return (&Engine{}).routeLeadAnswer(tx, current, verdict)
+		}); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("routing with a pending effect must conflict, got %v", err)
+		}
+	}
+	open, err := db.OpenAttention(t.Context(), task.ID)
+	if err != nil || open.ID != ask {
+		t.Fatalf("pending-effect routing touched the ask: %d (%v)", open.ID, err)
+	}
+}
+
+// TestRouteLeadAnswerTakeOverReviewResume covers the ordinary review-wait ask
+// resumed by a reply: take_over retires the stale ask and keeps processing,
+// while the review gate evidence stays untouched for the fresh round.
+func TestRouteLeadAnswerTakeOverReviewResume(t *testing.T) {
+	db := openRunnerStore(t)
+	if db == nil {
+		t.Fatal("store missing")
+	}
+	task, err := claimRunnerTask(t, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const waitReport = "{\"decision\":\"WAIT\",\"baseline\":\"abc\",\"summary\":\"等待决定\",\"decisionBrief\":\"需要人工决定。\"}"
+	var attentionID int64
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.ReviewReport = waitReport
+		current.State, current.ResumeState = store.NeedsInput, store.Reviewing
+		if err := tx.SaveLeadWait(&current); err != nil {
+			return err
+		}
+		if err := tx.NewAttention(current, store.NeedsInput, "请决定审查结论"); err != nil {
+			return err
+		}
+		ask, err := tx.LatestAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		attentionID = ask.ID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The reply resumes from the review wait: the payload carries the review
+	// resume phase, the task resumes Running.
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.State, current.ResumeState = store.Running, ""
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(store.LeadReply{
+			Message: "审查你自行推进", Phase: store.NeedsInput, ResumePhase: store.Reviewing, AttentionID: &attentionID,
+		})
+		if err != nil {
+			return err
+		}
+		message, err := tx.EnqueueActorMessage(store.ActorMessage{
+			TaskID: task.ID, ToActorID: store.LeadActorID(task.ID), Kind: store.MailboxHumanReply, Payload: payload,
+		})
+		if err != nil {
+			return err
+		}
+		return tx.MarkActorMessagesDelivered(task.ID, store.LeadActorID(task.ID), []int64{message.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		return (&Engine{}).routeLeadAnswer(tx, current, leadResult{Status: "answer", Summary: "已接手推进验证", TakeOver: true})
+	}); err != nil {
+		t.Fatalf("review-resume take_over refused: %v", err)
+	}
+	after, err := db.Task(t.Context(), task.ID)
+	if err != nil || after.State != store.Running {
+		t.Fatalf("review-resume take_over did not keep processing: %+v (%v)", after, err)
+	}
+	// No review evidence may be fabricated: the fresh round still runs the
+	// independent review gate.
+	if after.ApprovedSHA != "" || after.ReviewReport != waitReport || after.ReviewRounds != current.ReviewRounds {
+		t.Fatalf("take_over fabricated review evidence: %+v", after)
+	}
+	if _, err := db.OpenAttention(t.Context(), task.ID); err == nil {
+		t.Fatal("review-resume take_over left the stale ask open")
+	}
+	retired := attentionByID(t, db, task.ID, attentionID)
+	if retired.Status != "resolved" || retired.ResolvedByChannel != "" || retired.Response != "" {
+		t.Fatalf("review-wait ask was not retired without authorization: %+v", retired)
+	}
+}
+
+// TestTaskControllerDeferredReplyWakeTakeOver pins the retained-blocker
+// continuation: the reply was delivered to an earlier turn that ended without
+// a verdict; the wake turn carries no reply input, and the take_over
+// conclusion still retires the still-open ask durably.
+func TestTaskControllerDeferredReplyWakeTakeOver(t *testing.T) {
+	var h *controllerHarness
+	h = newControllerHarness(t, 0, func(h *controllerHarness) {
+		h.c.config.Answer = func(tx *store.Tx, verdict leadResult) error {
+			return (&Engine{}).routeLeadAnswer(tx, h.task, verdict)
+		}
+	})
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	_, driver := h.startWorker(t, "verify", "a.txt")
+	lead.finish(t, `{"status":"needs_input","question":"请补充需要修复的场景"}`)
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	h.apply(t, "reply", "请自行核对")
+	if prompt := nextValue(t, h.ctx, lead.initial); !strings.Contains(prompt, "请自行核对") {
+		t.Fatalf("reply did not reach the turn: %.60s", prompt)
+	}
+	h.awaitLeadMailboxEmpty(t)
+	// The turn ends without a verdict: the ask stays open behind the worker.
+	lead.finish(t, "Still verifying, no verdict yet")
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	if _, err := h.db.OpenAttention(h.ctx, h.task.ID); err != nil {
+		t.Fatalf("verdict-less turn lost the ask: %v", err)
+	}
+	// The worker finishes; the wake turn carries no reply input.
+	driver.finish(t, "worker done")
+	h.awaitActor(t, workerActorByID(t, h, "verify"), store.ActorIdle)
+	if prompt := nextValue(t, h.ctx, lead.initial); !strings.Contains(prompt, "worker_finished") {
+		t.Fatalf("wake missing the worker event: %.60s", prompt)
+	}
+	lead.finish(t, `{"status":"answer","summary":"已接手收尾","take_over":true}`)
+	// No Worker runs any more, so the recorded running outcome nudges a fresh
+	// Lead turn: that nudge commits only after the durable take_over boundary.
+	if prompt := nextValue(t, h.ctx, lead.initial); !strings.Contains(prompt, "Continue the work") {
+		t.Fatalf("deferred take_over did not nudge continued processing: %.80s", prompt)
+	}
+	current, err := h.db.Task(h.ctx, h.task.ID)
+	if err != nil || current.State != store.Running {
+		t.Fatalf("deferred take_over did not keep processing: %+v (%v)", current, err)
+	}
+	if _, err := h.db.OpenAttention(h.ctx, h.task.ID); err == nil {
+		t.Fatal("deferred take_over left an ask open")
 	}
 }
