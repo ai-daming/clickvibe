@@ -787,7 +787,7 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		}
 		checkCommand = live
 	}
-	publishCtx, stopPublish := context.WithTimeout(ctx, 2*time.Minute)
+	publishCtx, stopPublish := context.WithTimeout(ctx, publishTimeout)
 	err = q.git.Publish(publishCtx, req.Remote, req.Branch, candidate)
 	stopPublish()
 	// A canceled read leaves the durable publishing intent for reconciliation.
