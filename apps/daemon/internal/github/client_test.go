@@ -1627,6 +1627,54 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 	})
 }
 
+// TestSummarizeCauseKeepsTrailingCausePastLongPaths pins the hold-reason
+// failure path: the head of a composed local cause carries the phase and the
+// absolute managed path, which together fill the summary budget at
+// production path lengths, so the middle is elided while the trailing cause
+// recovery matches on survives.
+func TestSummarizeCauseKeepsTrailingCausePastLongPaths(t *testing.T) {
+	wrapper := "committed detached Reviewer CI handoff cleanup deferred: "
+	t.Run("verbatim under the budget", func(t *testing.T) {
+		in := wrapper + "runner: inspect managed agent temp /var/lib/clickvibe/state/agent-tmp/octo__demo/issue-431: not a directory"
+		if got := SummarizeCause(in); got != in {
+			t.Fatalf("short cause changed: %q", got)
+		}
+	})
+	t.Run("elides the path middle, keeps phase and errno", func(t *testing.T) {
+		head := wrapper + "runner: remove managed agent temp /var/lib/clickvibe/state"
+		in := head + strings.Repeat("/segment", 40) + "/issue-431/issue-431-1738014756/task: not a directory"
+		got := SummarizeCause(in)
+		runes := []rune(got)
+		if len(runes) > stderrSummaryLimit {
+			t.Fatalf("summary has %d runes, over the %d budget", len(runes), stderrSummaryLimit)
+		}
+		if strings.ContainsAny(got, "\n\r\t") {
+			t.Fatalf("summary kept raw line breaks: %q", got)
+		}
+		if !strings.HasPrefix(got, head) {
+			t.Fatalf("summary lost the phase and path head: %q", got)
+		}
+		if !strings.HasSuffix(got, "not a directory") {
+			t.Fatalf("summary dropped the trailing cause: %q", got)
+		}
+		if !strings.Contains(got, "…") {
+			t.Fatalf("summary hides the elision: %q", got)
+		}
+	})
+	t.Run("redacts credentials kept in the surviving tail", func(t *testing.T) {
+		secret := "opaque-secret-value-8341"
+		in := wrapper + "runner: remove managed agent temp " + strings.Repeat("/segment", 40) +
+			"/issue-431: not a directory deployment_token=" + secret
+		got := SummarizeCause(in)
+		if strings.Contains(got, secret) {
+			t.Fatalf("summary leaked the credential: %q", got)
+		}
+		if !strings.Contains(got, "deployment_token=[REDACTED]") {
+			t.Fatalf("summary lost the redacted assignment: %q", got)
+		}
+	})
+}
+
 // TestExitFailureRedactsChainedAndOpaqueCredentials pins the issue #224
 // follow-up failure path for a single-shot write: a typed gh exit failure
 // whose stderr carries punctuated, Unicode and chained-header credentials

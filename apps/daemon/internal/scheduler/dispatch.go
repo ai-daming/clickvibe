@@ -179,8 +179,10 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 		// committed, so the row is preserved untouched and the Store-owned
 		// synchronized task hold keeps exactly this task out of admissions
 		// (including slot counts and merge priority) until the restart settle
-		// path verifies the cleanup. Unrelated tasks stay claimable.
-		cause := github.SummarizeDiagnostic(err.Error())
+		// path verifies the cleanup. The hold reason keeps its trailing
+		// cause whatever the managed path lengths ahead of it are.
+		// Unrelated tasks stay claimable.
+		cause := github.SummarizeCause(err.Error())
 		db.HoldTask(task.ID, cause)
 		log.Printf("task %s: %s. To recover the committed Reviewer CI handoff, restart the daemon to settle the deferred teardown.",
 			task.ID, cause)

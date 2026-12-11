@@ -164,15 +164,34 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 	}, filepath.Join(workRoot, rel), nil
 }
 
+// diagnosticTargetBudget bounds the managed path a single-line diagnostic
+// embeds. The absolute state root, agent-tmp segments and issue leaf
+// together fill a whole summary budget at production path lengths, evicting
+// the cause that follows the path, so the middle is elided instead: the
+// state root head and the issue leaf stay visible to operators while the
+// cause keeps its share of the line.
+const diagnosticTargetBudget = 120
+
+// boundDiagnosticTarget keeps target inside diagnosticTargetBudget runes by
+// eliding its middle.
+func boundDiagnosticTarget(target string) string {
+	runes := []rune(target)
+	if len(runes) <= diagnosticTargetBudget {
+		return target
+	}
+	head := diagnosticTargetBudget * 2 / 3
+	tail := diagnosticTargetBudget - head - 1 // the elision marker rune
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
+}
+
 func managedPathError(proxy config.Proxy, action, target string, err error) error {
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
 		err = pathErr.Err
 	}
-	safe := func(s string) string {
-		return summarizeExecutionError(proxy.RedactURLCredentials(s))
-	}
-	return fmt.Errorf("runner: %s %s: %s", action, safe(target), safe(err.Error()))
+	return fmt.Errorf("runner: %s %s: %s", action,
+		summarizeExecutionError(proxy.RedactURLCredentials(boundDiagnosticTarget(target))),
+		summarizeExecutionError(proxy.RedactURLCredentials(err.Error())))
 }
 
 func openManagedState(stateDir string, proxy config.Proxy) (*os.Root, error) {

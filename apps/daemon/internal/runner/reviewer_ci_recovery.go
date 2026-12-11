@@ -314,11 +314,12 @@ func (e *Engine) deferReviewerCleanup(taskID string, err error) error {
 }
 
 // holdReviewerCIHandoff records the common Store hold under the redacted,
-// bounded, single-line local cause. It runs before the route commit can
+// bounded, single-line local cause, keeping the trailing errno whatever the
+// managed path lengths ahead of it are. It runs before the route commit can
 // expose a reply successor and stays across every failure and ErrHotDetach
 // until the verified cleanup releases it.
 func (e *Engine) holdReviewerCIHandoff(taskID string, cause error) {
-	e.Store.HoldTask(taskID, github.SummarizeDiagnostic(cause.Error()))
+	e.Store.HoldTask(taskID, github.SummarizeCause(cause.Error()))
 }
 
 // closeAndCleanupReviewerCIHandoff is the exact committed-CI teardown shared

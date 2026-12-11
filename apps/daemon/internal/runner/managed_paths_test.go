@@ -311,7 +311,10 @@ func TestManagedPathsRejectInvalidParents(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _, err = (CLI{StateDir: w.StateDir}).prepareManagedPaths(t.Context(), lead.Dir)
-			if err == nil || !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), cause) {
+			// The diagnostic names the offending directory in its bounded
+			// form: over the target budget the middle is elided so the
+			// following cause keeps its share of the single line.
+			if err == nil || !strings.Contains(err.Error(), boundDiagnosticTarget(target)) || !strings.Contains(err.Error(), cause) {
 				t.Fatalf("expected contextual directory error, got %v", err)
 			}
 			entries, err := os.ReadDir(outside)
@@ -414,5 +417,36 @@ func TestCleanupStaleIssueTempRechecksUnderLaunchLock(t *testing.T) {
 	})
 	if removed || checked || err != nil {
 		t.Fatalf("fresh scope reached the sweep guard: removed=%v checked=%v err=%v", removed, checked, err)
+	}
+}
+
+// TestManagedPathErrorKeepsCausePastLongTargets pins the failure path the
+// hold reason and sweep reports share: the absolute managed temp target
+// fills a whole summary budget at production path lengths, so the middle is
+// elided — the state root head and the issue leaf stay visible — while the
+// cause that follows keeps its share of the line.
+func TestManagedPathErrorKeepsCausePastLongTargets(t *testing.T) {
+	leaf := "issue-431-1738014756"
+	root := "/var/lib/clickvibe/state"
+	shortTarget := filepath.Join(root, "agent-tmp", "octo__demo", "issue-12")
+	if got := boundDiagnosticTarget(shortTarget); got != shortTarget {
+		t.Fatalf("short target changed: %q", got)
+	}
+	longTarget := filepath.Join(root, strings.Repeat("segment", 30), "agent-tmp", "octo__demo", "issue-431", leaf)
+	bounded := boundDiagnosticTarget(longTarget)
+	if len([]rune(bounded)) > diagnosticTargetBudget {
+		t.Fatalf("bounded target has %d runes, over the %d budget", len([]rune(bounded)), diagnosticTargetBudget)
+	}
+	if !strings.HasPrefix(bounded, root) || !strings.HasSuffix(bounded, leaf) {
+		t.Fatalf("bounded target lost its head or issue leaf: %q", bounded)
+	}
+	err := managedPathError(config.Proxy{}, "inspect managed agent temp", longTarget,
+		&os.PathError{Op: "remove", Path: "ignored", Err: errors.New("not a directory")})
+	msg := err.Error()
+	if want := "runner: inspect managed agent temp " + bounded + ": not a directory"; msg != want {
+		t.Fatalf("diagnostic = %q, want %q", msg, want)
+	}
+	if strings.ContainsAny(msg, "\r\n") {
+		t.Fatalf("diagnostic kept raw line breaks: %q", msg)
 	}
 }
