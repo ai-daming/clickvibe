@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -195,6 +196,69 @@ func TestRetryRead(t *testing.T) {
 	if n != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-cancelled attempts=%d err=%v", n, err)
 	}
+}
+
+func TestRetryReadWithAttemptTimeout(t *testing.T) {
+	delays := []time.Duration{time.Second, time.Second}
+	t.Run("first attempt times out and second succeeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			attempts := 0
+			err := RetryReadWithAttemptTimeout(ctx, 10*time.Second, delays, func(attemptCtx context.Context, attempt int) (bool, error) {
+				attempts++
+				if attempt == 1 {
+					<-attemptCtx.Done()
+					return false, fmt.Errorf("fetch: %w", attemptCtx.Err())
+				}
+				return false, attemptCtx.Err()
+			})
+			if err != nil || attempts != 2 {
+				t.Fatalf("attempts = %d, err = %v, want two attempts and success", attempts, err)
+			}
+		})
+	})
+	t.Run("persistent hang stops at the attempt limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			attempts := 0
+			err := RetryReadWithAttemptTimeout(t.Context(), 10*time.Second, delays, func(ctx context.Context, _ int) (bool, error) {
+				attempts++
+				<-ctx.Done()
+				return false, ctx.Err()
+			})
+			if attempts != 3 || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "attempt 3 timed out after 10s") {
+				t.Fatalf("attempts = %d, err = %v, want three attempts and the last timeout", attempts, err)
+			}
+		})
+	})
+	t.Run("total budget interrupts the second attempt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			attempts := 0
+			err := RetryReadWithAttemptTimeout(ctx, 10*time.Second, delays, func(ctx context.Context, _ int) (bool, error) {
+				attempts++
+				<-ctx.Done()
+				return false, ctx.Err()
+			})
+			if attempts != 2 || err != context.DeadlineExceeded {
+				t.Fatalf("attempts = %d, err = %v, want two attempts and the parent deadline", attempts, err)
+			}
+		})
+	})
+	t.Run("parent cancellation stops immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		attempts := 0
+		err := RetryReadWithAttemptTimeout(ctx, time.Minute, delays, func(ctx context.Context, _ int) (bool, error) {
+			attempts++
+			cancel()
+			return false, ctx.Err()
+		})
+		if attempts != 1 || err != context.Canceled {
+			t.Fatalf("attempts = %d, err = %v, want one attempt and cancellation", attempts, err)
+		}
+	})
 }
 
 func TestIsTransientReadFailureEvidence(t *testing.T) {

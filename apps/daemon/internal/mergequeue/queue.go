@@ -283,7 +283,7 @@ func (q *Queue) prepare(ctx context.Context, req Request, base string, prefix []
 		return checkResult{err: ctx.Err()}
 	}
 
-	ctx, stop := context.WithTimeout(ctx, 20*time.Minute)
+	ctx, stop := context.WithTimeout(ctx, candidateCheckTimeout)
 	defer stop()
 	candidate, err := q.git.Prepare(ctx, req.Remote, req.Branch, base, changesOf(prefix))
 	if err == nil {
@@ -424,7 +424,7 @@ func (q *Queue) handleFailedCheck(ctx context.Context, req Request, base string,
 }
 
 func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQueueEntry, candidate *Candidate, claim bool) error {
-	verifyCtx, stopVerify := context.WithTimeout(ctx, 45*time.Second)
+	verifyCtx, stopVerify := context.WithTimeout(ctx, publishRefReadTimeout)
 	err := q.git.Verify(verifyCtx, req.Remote, changesOf(entries))
 	stopVerify()
 	if err != nil {
