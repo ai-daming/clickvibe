@@ -11,10 +11,10 @@ import (
 // Extent discovery is a Linux lseek facility: SEEK_DATA (3) and SEEK_HOLE
 // (4) locate the next data extent and the next hole from a start offset,
 // and unsupported filesystems report the request as an error the caller can
-// classify. The whences must stay behind this build tag: other platforms
-// either lack them or silently reinterpret them — darwin treats whence 3 as
-// SEEK_END and whence 4 as SEEK_SET — so a probe there reports a sparse
-// source as all holes and a retention would publish a file of pure holes.
+// classify. The whences must stay behind this build tag: their numbers are
+// not portable. darwin names them the other way round (SEEK_HOLE 3,
+// SEEK_DATA 4), so this probe there asked for a hole first, copied nothing,
+// and a retention published a file of pure zeros.
 const (
 	seekData = 3 // lseek whence: next data extent
 	seekHole = 4 // lseek whence: next hole extent

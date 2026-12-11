@@ -106,9 +106,10 @@ const (
 
 // errArtifactCloneUnavailable marks a refused whole-file clone attempt: the
 // platform offers no clone facility (the fast path is darwin APFS CoW via
-// clonefile(2)), the source and destination live on different volumes, or
-// the clone was refused for any other reason. Callers must fall back to the
-// streaming copy, never fail the retention because the fast path is gone.
+// fclonefileat(2)), the source is not a plain unflagged regular file, the
+// clone was refused for any other reason, or its result does not hold the
+// recorded size. Callers must fall back to the streaming copy, never fail
+// the retention because the fast path is gone.
 var errArtifactCloneUnavailable = errors.New("runlog: whole-file clone is unavailable")
 
 // cloneArtifactFn is the whole-file clone attempt of one retention, a seam
@@ -307,9 +308,9 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 	// platform without the facility, a different volume, any other error —
 	// falls back to the streaming copy below, so a clone failure can never
 	// fail a retention that the streaming copy can complete. The temp file
-	// never survives a failed attempt: clonefile(2) creates its destination
-	// atomically or not at all, and the remove covers the finalize steps.
-	if err := cloneArtifactFn(scope, root, tmpRel, src, size); err != nil {
+	// never survives a failed attempt: the clone is created atomically or
+	// not at all, and the remove covers the finalize steps.
+	if err := cloneArtifactFn(scope, tmpRel, src, size); err != nil {
 		_ = scope.Remove(tmpRel)
 		dst, err := scope.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
@@ -449,11 +450,10 @@ func artifactContentMatches(scope *os.Root, finalRel string, src *os.File, size 
 // copyArtifactContent produces exactly size bytes at the destination,
 // skipping holes when the filesystem can report extents so a GB-scale
 // sparse fixture stays sparse on disk. Platforms without extent discovery
-// (the SEEK_DATA/SEEK_HOLE lseek whences are Linux-only) take one dense
-// pass; their lseek implementations must not be probed with those whences
-// because macOS reinterprets them silently — whence 3 as SEEK_END and
-// whence 4 as SEEK_SET — which once produced retained files of pure holes
-// reported as a successful publication.
+// take one dense pass. They must not be probed with the Linux whences:
+// darwin numbers them the other way round (SEEK_HOLE 3, SEEK_DATA 4 against
+// Linux's SEEK_DATA 3, SEEK_HOLE 4), so the probe asked for a hole first,
+// copied nothing, and retentions published files of pure zeros.
 func copyArtifactContent(dst, src *os.File, size int64) error {
 	_, holeErr := copyDataExtents(dst, src, size)
 	if holeErr == nil {

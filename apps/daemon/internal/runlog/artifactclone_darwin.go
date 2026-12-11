@@ -8,65 +8,77 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// darwinMaxPathLen is MAXPATHLEN of the darwin kernel, the bound of one
-// F_GETPATH result.
-const darwinMaxPathLen = 1024
-
-// cloneArtifact fast-path of one retention on darwin: clonefile(2) makes an
-// APFS copy-on-write clone of the whole source at the temp path, so a
-// GB-scale sparse source stays sparse on the log volume and the bytes are
-// faithful without streaming. The clone binds itself to the recorded size
-// and mode before returning nil, so a success means the temp file is the
-// complete publication candidate. Every refusal — a non-APFS volume, a
-// destination on another volume, an unresolvable source path — wraps
-// errArtifactCloneUnavailable and the caller falls back to the streaming
-// copy. clonefile(2) creates its destination atomically or not at all, so a
-// refused attempt never leaves the temp file behind.
-func cloneArtifact(scope *os.Root, root, tmpRel string, src *os.File, size int64) error {
-	srcPath, err := darwinFdPath(int(src.Fd()))
+// cloneArtifact is the fast path of one retention on darwin: fclonefileat(2)
+// makes an APFS copy-on-write clone of the open source, so a GB-scale sparse
+// source stays sparse on the log volume and the bytes are faithful without
+// streaming. The source is named by its descriptor and the destination by
+// the directory the root resolves, so the clone is a snapshot of exactly the
+// file that was opened and is created exactly where the retention puts its
+// temp file, whatever now lives at the source path.
+//
+// A clone carries every attribute of its source, so the fast path is taken
+// only for a plain regular file without file flags: an inherited immutable
+// or append-only flag would put the temp file beyond the reach of the step
+// that normalizes it and of the removal a failed attempt needs. Every other
+// refusal — another volume, a volume without clones, any other error — is
+// reported the same way, with errArtifactCloneUnavailable, and the caller
+// falls back to the streaming copy. A success means the temp file holds
+// exactly the recorded size and reads like a streamed copy.
+func cloneArtifact(scope *os.Root, tmpRel string, src *os.File, size int64) error {
+	unavailable := func(cause error) error {
+		return fmt.Errorf("%w: %s", errArtifactCloneUnavailable, artifactCauseLine(cause.Error()))
+	}
+	info, err := src.Stat()
 	if err != nil {
-		return fmt.Errorf("%w: %s", errArtifactCloneUnavailable, artifactCauseLine(err.Error()))
+		return unavailable(err)
 	}
-	if err := unix.Clonefile(srcPath, filepath.Join(root, tmpRel), 0); err != nil {
-		return fmt.Errorf("%w: %s", errArtifactCloneUnavailable, artifactCauseLine(err.Error()))
+	if !info.Mode().IsRegular() {
+		return unavailable(errors.New("source is not a regular file"))
 	}
-	dst, err := scope.OpenFile(tmpRel, os.O_WRONLY, 0o600)
+	if flags := darwinFileFlags(info); flags != 0 {
+		return unavailable(fmt.Errorf("source carries file flags %#x", flags))
+	}
+	// The directory is resolved inside the root; the clone is then created
+	// in it under the leaf name, which must not exist yet.
+	dir, err := scope.Open(filepath.Dir(tmpRel))
+	if err != nil {
+		return unavailable(err)
+	}
+	defer dir.Close()
+	if err := unix.Fclonefileat(int(src.Fd()), int(dir.Fd()), filepath.Base(tmpRel), unix.CLONE_NOOWNERCOPY); err != nil {
+		return unavailable(err)
+	}
+	dst, err := scope.OpenFile(tmpRel, os.O_RDONLY, 0)
 	if err != nil {
 		return fmt.Errorf("runlog: open cloned artifact temp file: %w", err)
 	}
-	if err := finalizeArtifactCopy(dst, src, size); err != nil {
+	// A clone is a whole-file snapshot: it holds exactly the recorded size
+	// or the source moved under the retention. There is no trailing hole to
+	// materialize and nothing is padded.
+	if stored, err := dst.Stat(); err != nil || stored.Size() != size {
 		_ = dst.Close()
-		return err
+		return unavailable(errors.New("clone does not hold the recorded size"))
 	}
-	if chmodErr := dst.Chmod(0o600); chmodErr != nil {
+	if err := dst.Chmod(0o600); err != nil {
 		_ = dst.Close()
-		return chmodErr
+		return fmt.Errorf("runlog: set cloned artifact mode: %w", err)
 	}
-	if syncErr := errors.Join(dst.Sync(), dst.Close()); syncErr != nil {
-		return fmt.Errorf("runlog: persist cloned artifact temp file: %w", syncErr)
+	if err := errors.Join(dst.Sync(), dst.Close()); err != nil {
+		return fmt.Errorf("runlog: persist cloned artifact temp file: %w", err)
 	}
 	return nil
 }
 
-// darwinFdPath resolves the kernel path of one open file descriptor with
-// fcntl(F_GETPATH). The clone syscall takes paths, not descriptors, so the
-// path of the already-opened and already-validated source descriptor is the
-// only identity clonefile can consume.
-func darwinFdPath(fd int) (string, error) {
-	var buf [darwinMaxPathLen]byte
-	_, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(fd), uintptr(unix.F_GETPATH), uintptr(unsafe.Pointer(&buf[0])))
-	if errno != 0 {
-		return "", errno
+// darwinFileFlags reports the file flags (chflags(2)) of a source. A stat
+// result that does not carry them reads as flagged, so the fast path stays
+// off wherever it cannot be judged.
+func darwinFileFlags(info os.FileInfo) uint32 {
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+		return sys.Flags
 	}
-	for i, b := range buf {
-		if b == 0 {
-			return string(buf[:i]), nil
-		}
-	}
-	return "", syscall.EINVAL
+	return ^uint32(0)
 }

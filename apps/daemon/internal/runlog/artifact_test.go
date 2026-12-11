@@ -350,7 +350,7 @@ func TestRetainArtifactCloneFallbackKeepsExactContent(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "logs")
 	task := artifactTask()
 	previous := cloneArtifactFn
-	cloneArtifactFn = func(*os.Root, string, string, *os.File, int64) error {
+	cloneArtifactFn = func(*os.Root, string, *os.File, int64) error {
 		return fmt.Errorf("%w: clone refused by the test", errArtifactCloneUnavailable)
 	}
 	t.Cleanup(func() { cloneArtifactFn = previous })
@@ -410,6 +410,68 @@ func TestRetainArtifactCloneFallbackKeepsExactContent(t *testing.T) {
 	}
 	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusOK {
 		t.Fatalf("dense fallback entry: %+v", resolved)
+	}
+}
+
+// TestRetainArtifactCopiesTheOpenedFileNotItsPath pins the identity of a
+// retention: the evidence is the file that was opened, not whatever later
+// lives at its path. The path is replaced by another file of the same size
+// after the open, and the published entry still holds the opened bytes on
+// every copy path, streaming and whole-file clone alike.
+func TestRetainArtifactCopiesTheOpenedFileNotItsPath(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	path := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(path, []byte("opened-evidence!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := openArtifactSource(t, path)
+	// Another inode with as many bytes: a size check cannot tell them apart.
+	replacement := filepath.Join(filepath.Dir(path), "replacement.log")
+	if err := os.WriteFile(replacement, []byte("swapped-evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := RetainArtifact(root, task, "w-abc", 6, "evidence.log", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := ReadArtifactRange(root, task, ref, 0, ref.Size); err != nil || string(data) != "opened-evidence!" {
+		t.Fatalf("retained %q, want the opened file's bytes (%v)", data, err)
+	}
+}
+
+// TestRetainArtifactSourceThatShrankIsNotPublished pins the size check of a
+// retention: a source that loses bytes after its size was recorded is not
+// the validated evidence. No copy path publishes it, padded or otherwise,
+// and no temp file is left behind. The loss is injected at the clone seam,
+// which runs after the recording and before any copy.
+func TestRetainArtifactSourceThatShrankIsNotPublished(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	path := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := openArtifactSource(t, path)
+	previous := cloneArtifactFn
+	cloneArtifactFn = func(scope *os.Root, tmpRel string, file *os.File, size int64) error {
+		if err := os.Truncate(path, 4); err != nil {
+			t.Fatal(err)
+		}
+		return cloneArtifact(scope, tmpRel, file, size)
+	}
+	t.Cleanup(func() { cloneArtifactFn = previous })
+
+	if _, err := RetainArtifact(root, task, "w-abc", 7, "evidence.log", src); err == nil {
+		t.Fatal("a source that lost bytes under the retention was retained")
+	}
+	turn := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7")
+	if entries, err := os.ReadDir(turn); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused retention left entries behind: %+v (%v)", entries, err)
 	}
 }
 
