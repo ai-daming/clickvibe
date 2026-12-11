@@ -74,7 +74,7 @@ func TestLeadGitHubMetadataCredentialOnlyDriftStaysConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataConflict) {
 		t.Fatalf("credential-only drift must stay a conflict: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestLeadGitHubMetadataLegacyRedactedPlanReturnsToLead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataConflict) || !errors.Is(err, errLeadMetadataAmbiguous) {
 		t.Fatalf("legacy redacted plan must fail closed as ambiguous: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestLeadGitHubMetadataRedactedTitleRestoresExactText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err != nil {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err != nil {
 		t.Fatalf("redacted title delivery failed: %v", err)
 	}
 	if host.titleEdits != 1 || host.prMeta.Title != metadataRawTitle+" (local runs only)" {
@@ -167,7 +167,7 @@ func TestLeadGitHubMetadataRecoveredUncertainWriteProvesResolvedContent(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err == nil || current.PendingEffect == "" {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err == nil || current.PendingEffect == "" {
 		t.Fatalf("unproven write must retain the pending effect: err=%v effect=%q", err, current.PendingEffect)
 	}
 	// The bound write durably records the digest of its exact resolved
@@ -194,7 +194,7 @@ func TestLeadGitHubMetadataRecoveredUncertainWriteProvesResolvedContent(t *testi
 	// The recovery read proves the write had landed despite the lost
 	// responses: recovery proves the exact reconstructed content and
 	// records completion without a replay.
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true); err != nil {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true, false); err != nil {
 		t.Fatalf("recovery could not prove the resolved content: %v", err)
 	}
 	if host.titleAttempts != 1 || host.titleEdits != 1 {
@@ -213,7 +213,7 @@ func TestLeadGitHubMetadataRejectsPrivateReplyPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataAmbiguous) || !errors.Is(err, errLeadMetadataConflict) {
 		t.Fatalf("private reply payload must be refused: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestLeadGitHubMetadataRejectsNewCredentialMaterial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataAmbiguous) {
 		t.Fatalf("newly introduced credential material must be refused: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestLeadGitHubMetadataRebasedExpectedConflictsWithoutWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errLeadMetadataAmbiguous) {
 		t.Fatalf("rebased expected text must stay a plain conflict: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestLeadGitHubMetadataRecoveryRejectsRebasedDesired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err == nil || current.PendingEffect == "" {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err == nil || current.PendingEffect == "" {
 		t.Fatalf("unproven write must retain the pending effect: err=%v effect=%q", err, current.PendingEffect)
 	}
 	if host.issueBodyEdits != 1 {
@@ -319,7 +319,7 @@ func TestLeadGitHubMetadataRecoveryRejectsRebasedDesired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true, false)
 	if !errors.Is(err, errLeadMetadataConflict) || errors.Is(err, errLeadMetadataAmbiguous) {
 		t.Fatalf("recovery over a moved field must stay a plain conflict: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestLeadGitHubMetadataCredentialOnlyDriftBeforeClaimConflicts(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false)
+	err = engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false)
 	if !errors.Is(err, errLeadMetadataConflict) {
 		t.Fatalf("credential-only drift before the claim must conflict: %v", err)
 	}
@@ -360,16 +360,13 @@ func TestLeadGitHubMetadataCredentialOnlyDriftBeforeClaimConflicts(t *testing.T)
 	}
 }
 
-// A privacy envelope that cannot be loaded (history unavailable) defers the
-// write with its own diagnosis, distinct from a confirmed transcript quote.
-func TestLeadGitHubMetadataPrivacyScreenDefersWithoutHistory(t *testing.T) {
+// The private-context write screen is independent of any history read: a
+// payload that does not quote the task's carried reply or steering context
+// delivers normally, while an echoing payload is refused by the dedicated
+// rejection tests above.
+func TestLeadGitHubMetadataPrivacyScreenLetsOrdinaryPayloadDeliver(t *testing.T) {
 	engine, host, task, repo, head := metadataFixture(t, "改成新的描述")
 	ctx := t.Context()
-	// Resolve no replies into the history: LoadPrivacy fails closed with a
-	// suspect envelope only when the source errors, so simulate the
-	// confirmed-quote case instead through an echoing payload and assert
-	// the ordinary screen path separately. Here: a healthy envelope with a
-	// non-echoing payload must deliver.
 	persistEdits(t, engine.Store, task, &leadGitHubEdits{
 		AttentionID: 1,
 		IssueBody:   &githubTextEdit{Expected: "old body", Desired: "old body\n\nMaintainer note added by the authorized update."},
@@ -378,7 +375,7 @@ func TestLeadGitHubMetadataPrivacyScreenDefersWithoutHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err != nil {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err != nil {
 		t.Fatalf("healthy payload must deliver: %v", err)
 	}
 	if host.issueBodyEdits != 1 {
@@ -434,7 +431,7 @@ func TestLeadGitHubMetadataExactPathRecoveryReplaysResolvedTarget(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false); err == nil || current.PendingEffect == "" {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, false, false); err == nil || current.PendingEffect == "" {
 		t.Fatalf("unproven exact-path write must retain the pending effect: err=%v effect=%q", err, current.PendingEffect)
 	}
 	if host.issueBodyEdits != 0 {
@@ -462,7 +459,7 @@ func TestLeadGitHubMetadataExactPathRecoveryReplaysResolvedTarget(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true); err != nil {
+	if err := engine.deliverLeadGitHubEdits(ctx, &current, repo, head, true, false); err != nil {
 		t.Fatalf("exact-path recovery: %v", err)
 	}
 	if host.issueBodyEdits != 1 || host.issue.Body != desired {

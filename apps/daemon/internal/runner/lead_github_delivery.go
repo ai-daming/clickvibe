@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -44,6 +43,38 @@ func leadMetadataConflictError(detail string) error {
 // diagnosis. The cause stays single-line and credential-free.
 func leadMetadataAmbiguousError(detail string) error {
 	return fmt.Errorf("%w: %s: %w", errLeadMetadataAmbiguous, detail, errLeadMetadataConflict)
+}
+
+// leadQuotesPrivateContext reports whether the resolved payload quotes the
+// task's private reply or steering context. Whitespace runs fold to single
+// spaces on both sides so a reflowed quote cannot slip through, matching the
+// whitespace-flexible matching of the retired transcript envelope. The
+// upstream outbound privacy judge is stateless and carries no per-task
+// transcript envelope, so this write-authorization screen lives at the
+// delivery boundary, bounded to the private texts the task itself carries.
+func leadQuotesPrivateContext(payload string, task *store.Task) bool {
+	folded := foldPrivateSpaces(payload)
+	if folded == "" {
+		return false
+	}
+	private := make([]string, 0, 1+len(task.Steering))
+	if task.ReplyText != "" {
+		private = append(private, task.ReplyText)
+	}
+	private = append(private, task.Steering...)
+	for _, text := range private {
+		pattern := foldPrivateSpaces(text)
+		if pattern != "" && strings.Contains(folded, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldPrivateSpaces collapses whitespace runs so verbatim private text stays
+// recognizable across ordinary reflowing.
+func foldPrivateSpaces(text string) string {
+	return strings.Join(strings.Fields(text), " ")
 }
 
 type leadMetadataDeliveryError struct {
@@ -244,24 +275,21 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 		return e.markLeadEditDone(ctx, task, row, head)
 	}
 	// The exact payload is about to be written to the public field: refuse
-	// anything that quotes the task's private reply transcript. The
-	// credential inventory was already screened against the authoritative
-	// text inside the resolver. A privacy envelope that failed to load is
-	// a different failure than a confirmed transcript quote: the write is
-	// deferred either way, but the cause and recovery differ.
-	if guard, loadErr := audit.LoadPrivacy(ctx, e.Store, *task); guard != nil {
-		if safe := guard.Text(desired); safe.Reason() != "" {
-			if loadErr != nil {
-				return errors.New("the outbound privacy envelope is unavailable, so the write could not be screened; retry the metadata delivery")
-			}
-			ambiguous := leadMetadataAmbiguousError(
-				"the authorized text quotes private reply material that must never be written to GitHub")
-			if recovering && row.Candidate != "" {
-				return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
-					"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
-			}
-			return ambiguous
+	// anything that quotes the task's private reply or steering context.
+	// The credential inventory was already screened against the
+	// authoritative text inside the resolver; the stateless outbound privacy
+	// judge carries no per-task transcript envelope, so the private-context
+	// screen runs here against the task's carried texts. A confirmed quote
+	// defers the write fail-closed with the same ambiguous cause as before:
+	// the journal is retained and nothing is written.
+	if leadQuotesPrivateContext(desired, task) {
+		ambiguous := leadMetadataAmbiguousError(
+			"the authorized text quotes private reply material that must never be written to GitHub")
+		if recovering && row.Candidate != "" {
+			return errors.Join(ambiguous, e.retireReadBackLeadEdit(ctx, task, row,
+				"GitHub metadata recovery stopped before rewriting private reply material. Propose the edit without quoting the reply."))
 		}
+		return ambiguous
 	}
 	if row.Field == store.LeadEditIssueBody && row.PRNumber > 0 {
 		// The same pushed-candidate boundary as the title read: a lagging
