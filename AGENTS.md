@@ -14,7 +14,9 @@ Repository-level guardrails for all coding and review agents working in `ai-dami
 - Add failure-path tests when changing external I/O, error wrapping, retry logic, or user-facing failure notifications.
 - Baseline failures are failures. A test that already fails before a change, on any platform the suite runs on, is a defect to fix: reproduce it, find the root cause, and fix the code, the fixture, or the synchronization. Do not excuse it as environmental or pre-existing, do not rely on another platform's green CI, and never make it pass by skipping or loosening an assertion.
 - Hold on both platforms. The suite is developed on macOS and runs in production on Linux (Ubuntu). Platform-specific code sits behind a build tag, and a change specific to one platform leaves the other's behaviour unchanged unless the defect exists on both. Failure wording (curl, git) is matched against the production host's wording, not only the CI image's.
+- An agent runs under a managed `TMPDIR` about 103 bytes long, and the suite is run by agents. A test never hosts a Unix socket under `t.TempDir()`: it takes a short root (`shimtest.ShortSocketRoot`) or the product's own socket path. A diagnostic keeps its trailing cause when a managed path fills the line.
 
 ## Verification Commands
-- Daemon: `cd apps/daemon && go test ./...`
+- Daemon, the full suite: run it the way CI does, in parallel lanes under a production-length `TMPDIR`. A single-process `go test ./...` outruns the default per-package timeout of `internal/runner` on a development machine: `python3 .github/scripts/daemon-test-shards.py --fixture "$(mktemp -d)/clickvibe-daemon-fixture"`
+- Daemon, one package while iterating: `cd apps/daemon && go test ./internal/<package>/`
 - Feishu bridge: `cd apps/feishu-bridge && go test ./...`
