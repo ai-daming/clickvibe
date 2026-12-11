@@ -1,0 +1,139 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
+)
+
+// TestTransientCLIErrorAddsRateLimitStatuses covers the rate-limit
+// vocabularies the shared classifier adds to the GET transiency decision:
+// HTTP 429 and a rate-limited HTTP 403 resolve by waiting, unlike a plain
+// forbidden 403, which only a human can repair.
+func TestTransientCLIErrorAddsRateLimitStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         bool
+	}{
+		{"secondary rate limit 429", "gh: You have exceeded a secondary rate limit. (HTTP 429)", true},
+		{"secondary rate limit 403", "gh: You have exceeded a secondary rate limit. (HTTP 403)", true},
+		{"primary rate limit 403", "gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)", true},
+		{"forbidden without a rate limit stays permanent", "gh: Resource not accessible by integration (HTTP 403)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientCLIError(tc.stderr); got != tc.want {
+				t.Fatalf("isTransientCLIError(%q) = %v, want %v", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+// failingGH installs a fake gh that always fails with the given stderr.
+func failingGH(t *testing.T, stderr string) {
+	t.Helper()
+	fakeGH(t, `printf '%s\n' "$FIXTURE_STDERR" >&2
+exit 1
+`)
+	t.Setenv("FIXTURE_STDERR", stderr)
+}
+
+// hangingGH installs a fake gh that never finishes on its own.
+func hangingGH(t *testing.T) {
+	t.Helper()
+	fakeGH(t, "exec sleep 20\n")
+}
+
+// TestCommandFailureCarriesItsClass reads the failure class of a failed
+// Client.command invocation, straight from the typed exit failure and through
+// any wrapping, so every layer between the call and a pause sees one
+// classification instead of re-deriving its own from the stderr.
+func TestCommandFailureCarriesItsClass(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         gitexec.FailureClass
+	}{
+		// Waiting resolves these on their own.
+		{"secondary rate limit 429", "gh: You have exceeded a secondary rate limit. (HTTP 429)", gitexec.FailureWaitable},
+		{"secondary rate limit 403", "gh: You have exceeded a secondary rate limit. (HTTP 403)", gitexec.FailureWaitable},
+		{"http 500", "gh: server error (HTTP 500)", gitexec.FailureWaitable},
+		{"http 502", "gh: server error (HTTP 502)", gitexec.FailureWaitable},
+		{"http 503", "gh: server error (HTTP 503)", gitexec.FailureWaitable},
+		{"http 504", "gh: server error (HTTP 504)", gitexec.FailureWaitable},
+		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer", gitexec.FailureWaitable},
+		{"io timeout", `Get "https://api.github.com/": i/o timeout`, gitexec.FailureWaitable},
+		{"tls handshake timeout", "dial tcp: TLS handshake timeout", gitexec.FailureWaitable},
+		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)", gitexec.FailureWaitable},
+
+		// Only a human can repair these.
+		{"bad credentials", "gh: Bad credentials (HTTP 401)", gitexec.FailureNeedsHuman},
+		{"integration forbidden", "gh: Resource not accessible by integration (HTTP 403)", gitexec.FailureNeedsHuman},
+		{"proxy authentication", "CONNECT tunnel failed, response 407", gitexec.FailureNeedsHuman},
+		{"unknown certificate authority", `gh: Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: certificate signed by unknown authority`, gitexec.FailureNeedsHuman},
+
+		// Everything else keeps its existing handling.
+		{"not found", "gh: Not Found (HTTP 404)", gitexec.FailureDeterministic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failingGH(t, tc.stderr)
+			c := New(nil)
+			_, err := c.Command(t.Context(), config.Repo{Repo: "testorg/project"}, "gh", "api", "user")
+			if err == nil {
+				t.Fatal("the failed command must surface an error")
+			}
+			var failure *commandError
+			if !errors.As(err, &failure) {
+				t.Fatalf("want a typed command failure, got %T: %v", err, err)
+			}
+			wrapped := fmt.Errorf("repos: %w", err)
+			for _, candidate := range []error{failure, err, wrapped} {
+				class, ok := gitexec.FailureClassOf(candidate)
+				if !ok || class != tc.want {
+					t.Fatalf("FailureClassOf(%v) = %q, %t; want %q, true — the class must survive wrapping", candidate, class, ok, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// A call a caller deadline ended is a remote call that ran out of time: it
+// must carry the waitable class, like any read that resolves by waiting.
+func TestDeadlineEndedCommandIsWaitable(t *testing.T) {
+	hangingGH(t)
+	c := New(nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	_, err := c.Command(ctx, config.Repo{Repo: "testorg/project"}, "gh", "api", "user")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want a deadline, got %v", err)
+	}
+	var failure *cliFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("want a typed cancellation diagnostic, got %T: %v", err, err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; want %q, true for a call that ran out of time", err, class, ok, gitexec.FailureWaitable)
+	}
+}
+
+// An explicitly canceled call carries no failure class: cancellation is a
+// decision, not evidence of an external failure.
+func TestCanceledCommandCarriesNoClass(t *testing.T) {
+	hangingGH(t)
+	c := New(nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	timer := time.AfterFunc(100*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+	_, err := c.Command(ctx, config.Repo{Repo: "testorg/project"}, "gh", "api", "user")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want cancellation, got %v", err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); ok {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; a cancellation must carry no failure class", err, class, ok)
+	}
+}

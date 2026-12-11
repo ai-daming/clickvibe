@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 type Client struct {
@@ -88,21 +89,20 @@ func isTransientPRBodyStderr(message string) bool {
 
 const stderrSummaryLimit = 240
 
-var transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+var (
+	// transientStderrPattern is the PR-body reconciliation vocabulary, a
+	// separate eligibility question from the shared failure class below.
+	transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+	// httpClientErrorPattern also serves the CI evidence retry gate in
+	// ci_diagnostics.go.
+	httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
+)
 
-// Permanent statuses must never be replayed, even when the same stderr also
-// carries a transient-looking keyword.
-var permanentStderrPattern = regexp.MustCompile(`(?i)\bhttp 4(?:00|01|03|04|22)\b`)
-
-var graphQLServerErrorPattern = regexp.MustCompile(`(?i)\bgraphql: something went wrong while executing your query\b`)
-var httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
-
+// isTransientCLIError reads the GET transiency of one gh stderr through the
+// shared classifier, so every layer classifies the same evidence the same
+// way, including rate limits (HTTP 429 and a rate-limited 403).
 func isTransientCLIError(stderr string) bool {
-	message := strings.Join(strings.Fields(stderr), " ")
-	if graphQLServerErrorPattern.MatchString(message) {
-		return !httpClientErrorPattern.MatchString(message)
-	}
-	return !permanentStderrPattern.MatchString(message) && transientStderrPattern.MatchString(message)
+	return gitexec.ClassifyCLIEvidence(stderr) == gitexec.FailureWaitable
 }
 
 // sanitizeCLIError folds a gh stderr into a single-line summary safe to embed
