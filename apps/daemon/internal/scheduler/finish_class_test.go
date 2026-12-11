@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -95,6 +96,19 @@ func TestFinishTaskBindsFailureClassEvidence(t *testing.T) {
 		}
 		if _, ok := audit.PauseFailureClass(attention); ok {
 			t.Fatal("unclassified exit must not carry a failure class")
+		}
+	})
+
+	// A cause can hold several wrapped errors at once. The class must come
+	// through that chain to the record, and a cancellation beside it must
+	// neither hide the class nor be mistaken for evidence of its own.
+	t.Run("class inside a joined chain reaches the record", func(t *testing.T) {
+		cause := fmt.Errorf("push: %w: %w",
+			gitexec.WithFailureClass(errors.New("couldn't find remote ref"), gitexec.FailureDeterministic), context.Canceled)
+		current, attention := pauseFinalizationFixture(t, cause)
+		pausedWithCause(t, current, cause.Error())
+		if class, ok := audit.PauseFailureClass(attention); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("PauseFailureClass = %q ok=%v, want deterministic", class, ok)
 		}
 	})
 
