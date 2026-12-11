@@ -1049,6 +1049,15 @@ func TestDaemonSIGHUPTightensQueueProtectionBeforePublish(t *testing.T) {
 		t.Fatalf("the landing is not the single reviewed candidate: tip %s parents %s/%s commits %s content %q",
 			tip, firstParent, secondParent, commits, content)
 	}
+	// The remote ref becomes visible while Submit is still settling: the
+	// published-candidate readback and the durable MergeMerged row both
+	// precede the runner's landing observation log, so the tip await above
+	// can win that race. Synchronize with the daemon's asynchronous
+	// settlement observation before counting; the exactly-once assertion
+	// below stays the negative control against duplicate landings.
+	liveAwait(t, child, "the daemon observes the queue landing", liveSettleLimit, func() bool {
+		return alive() && liveLogCount(t, child, "queue_landing_observed") >= 1
+	})
 	if landings := liveLogCount(t, child, "queue_landing_observed"); landings != 1 {
 		t.Fatalf("the daemon observed %d queue landings, want exactly one", landings)
 	}
