@@ -16,11 +16,8 @@ import { useTasks } from '@/features/cockpit/use-tasks'
 
 const BOARD_GROUPS: ReadonlyArray<{ key: string; heading: string; states: readonly string[] }> = [
   { key: 'attention', heading: 'Needs attention', states: ['needs_input', 'ready_to_merge', 'reconcile'] },
-  {
-    key: 'active',
-    heading: 'In flight',
-    states: ['waiting_deps', 'queued', 'running', 'reviewing', 'merging'],
-  },
+  { key: 'active', heading: '正在干活', states: ['running', 'reviewing', 'merging'] },
+  { key: 'queued', heading: '正在排队', states: ['queued', 'waiting_deps'] },
   { key: 'closed', heading: 'Closed', states: ['merged', 'cancelled'] },
 ]
 
@@ -193,7 +190,7 @@ export function TasksPage() {
   )
 }
 
-/** Accessible three-column board (single column below 640px). */
+/** Accessible four-column board (single column below 640px). */
 function Board({
   tasks,
   attentions,
@@ -210,15 +207,16 @@ function Board({
   const columns = other.length > 0 ? [...grouped, { key: 'other', heading: 'Other', items: other }] : grouped
 
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-4" data-testid="tasks-board">
       {columns.map((column) => (
         <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
+          {/* Inline flow (not a nowrap flex row) so narrow columns near the sm
+              breakpoint wrap the heading instead of clipping it. */}
           <h3
             id={`board-${column.key}`}
-            className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+            className="mb-2 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
           >
-            {column.heading}
-            <span className="tabular-nums">({column.items.length})</span>
+            {column.heading} <span className="tabular-nums">({column.items.length})</span>
           </h3>
           {column.items.length === 0 ? (
             <p className="text-xs text-muted-foreground">Empty</p>
