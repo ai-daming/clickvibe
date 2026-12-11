@@ -365,12 +365,24 @@ func TestCLIRejectsLooseEndpointWithoutChmod(t *testing.T) {
 	if err := os.Mkdir(endpoint, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// os.Mkdir filters its mode through the process umask: under a
+	// restrictive umask such as 077 the directory would start at 0700, the
+	// CLI would skip its mode rejection and stall into the 5s call timeout
+	// instead. Force the loose 0755 mode the test is about, umask or not.
+	if err := os.Chmod(endpoint, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(EnvEndpoint, endpoint)
 	t.Setenv(EnvToken, testToken)
 	var stdout, stderr bytes.Buffer
 	err = Run(context.Background(), []string{"read", "--repo", "x"}, strings.NewReader(""), &stdout, &stderr)
 	if err == nil {
 		t.Fatal("expected the CLI to reject a non-0700 endpoint")
+	}
+	// The sanitized error must name the rejection cause as one bounded,
+	// token-free line.
+	if want := "boardipc connect: endpoint must be a private 0700 directory"; err.Error() != want {
+		t.Fatalf("rejection cause mismatch: got %q, want %q", err.Error(), want)
 	}
 	if strings.Contains(err.Error(), testToken) {
 		t.Fatalf("error leaked the token: %q", err.Error())
