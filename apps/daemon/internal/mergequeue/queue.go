@@ -47,7 +47,7 @@ func Lane(repo, branch, remote string) string {
 }
 
 type repository interface {
-	Prepare(context.Context, string, string, string, []GitChange) (*Candidate, error)
+	Prepare(context.Context, string, string, string, []GitChange, ...PrepareOptions) (*Candidate, error)
 	Check(context.Context, *Candidate, string) error
 	Verify(context.Context, string, []GitChange) error
 	Publish(context.Context, string, string, *Candidate) error
@@ -285,7 +285,7 @@ func (q *Queue) prepare(ctx context.Context, req Request, base string, prefix []
 
 	ctx, stop := context.WithTimeout(ctx, candidateCheckTimeout)
 	defer stop()
-	candidate, err := q.git.Prepare(ctx, req.Remote, req.Branch, base, changesOf(prefix))
+	candidate, err := q.git.Prepare(ctx, req.Remote, req.Branch, base, changesOf(prefix), PrepareOptions{Repo: req.Repo})
 	if err == nil {
 		err = q.git.Check(ctx, candidate, req.CheckCommand)
 	}

@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -117,6 +118,10 @@ type Git struct {
 
 	// refReadAttemptTimeout overrides the per-attempt deadline in tests.
 	refReadAttemptTimeout time.Duration
+	// lendCacheTimeout overrides the budget of one attempt to borrow the
+	// repository's bare cache while a candidate is prepared. Zero means
+	// defaultLendCacheTimeout.
+	lendCacheTimeout time.Duration
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -216,7 +221,11 @@ func (g Git) validateChange(ctx context.Context, change GitChange, index int) er
 // must match the fetched base or Prepare returns ErrBaseMoved. Unrelated
 // histories fail without force. On any failure the temp repository is
 // removed.
-func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange) (*Candidate, error) {
+//
+// With a repository named in the options, the temp repository first borrows
+// the objects of that repository's bare cache, so the bulk fetch makes the
+// remote send only what the cache lacks (see lendCache).
+func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange, options ...PrepareOptions) (*Candidate, error) {
 	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return nil, err
@@ -232,6 +241,10 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			return nil, err
 		}
 	}
+	var opts PrepareOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 
 	dir, err := g.newTempRepo(ctx)
 	if err != nil {
@@ -243,6 +256,27 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			os.RemoveAll(dir)
 		}
 	}()
+
+	if opts.Repo != "" && g.OpenInspectionCache != nil {
+		// The cache is an optimization on a budget of its own. Resolving it
+		// waits on the repository lock, which a base fetch may hold for as
+		// long as it runs, and that wait must not come out of the fetch
+		// budget below. When the cache cannot be used in time the repository
+		// is left as it was, the cause is logged, and the fetch downloads
+		// everything, exactly as it would have without a cache.
+		budget := g.lendCacheTimeout
+		if budget <= 0 {
+			budget = defaultLendCacheTimeout
+		}
+		lendCtx, cancel := context.WithTimeout(ctx, budget)
+		// A cancelled candidate is not a missed cache: the fetch that follows
+		// is about to fail for the same reason, and that failure is reported.
+		if err := g.lendCache(lendCtx, opts.Repo, remote, dir); err != nil && ctx.Err() == nil {
+			log.Printf("mergequeue: candidate prepared without the repository cache for %s: %s",
+				github.SummarizeDiagnostic(opts.Repo), github.SummarizeDiagnostic(err.Error()))
+		}
+		cancel()
+	}
 
 	// One bulk fetch: the base plus every task ref into private slots.
 	refspecs := []string{"+" + qual + ":" + slotPrefix + "base"}
@@ -1381,7 +1415,8 @@ func checkEnv() []string {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-			"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES":
+			"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES":
 			continue
 		}
 		filtered = append(filtered, kv)
