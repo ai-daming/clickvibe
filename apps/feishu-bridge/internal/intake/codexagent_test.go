@@ -41,8 +41,22 @@ func newFakeCodex(t *testing.T, mode, output string) (*CodexAgent, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + codexVersion + "'; exit; fi\n" +
-		fmt.Sprintf("GORACE=atexit_sleep_ms=0 exec %s -test.run='^TestCodexCLIHelper$' -- %s \"$@\"\n", shellQuoteCodex(exe), shellQuoteCodex(string(data)))
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + codexVersion + "'; exit; fi\n"
+	if mode == "hang" {
+		// A wedged CLI must be torn down together with its process group
+		// without ever speaking the app-server protocol. Spawn the escape
+		// probe descendant first, mark readiness on disk once it runs, then
+		// hang until the bounded invocation kills the whole group. The probe
+		// sleeps longer than the hang deadline below, so the group kill must
+		// land first or the escaped marker betrays a surviving descendant.
+		// Relaunching this test binary here would put a startup race of
+		// hundreds of milliseconds inside the hang budget, so the fixture
+		// could be killed before it reported readiness on a loaded machine.
+		script += fmt.Sprintf("/bin/sh -c 'sleep 6; printf alive > \"$1\"' helper %s &\nprintf '' > %s\nexec sleep 30\n",
+			shellQuoteCodex(filepath.Join(dir, "escaped")), shellQuoteCodex(filepath.Join(dir, "ready")))
+	} else {
+		script += fmt.Sprintf("GORACE=atexit_sleep_ms=0 exec %s -test.run='^TestCodexCLIHelper$' -- %s \"$@\"\n", shellQuoteCodex(exe), shellQuoteCodex(string(data)))
+	}
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -363,10 +377,17 @@ func TestCodexFailures(t *testing.T) {
 			case "missing":
 				agent.bin = filepath.Join(dir, "missing")
 			case "hang":
-				agent.snapshots.timeout = 350 * time.Millisecond
+				// The deadline must leave room for the fixture subprocesses to
+				// start at all: two script launches (version probe plus app
+				// server) can each take seconds on a loaded machine. The escape
+				// probe below sleeps past this deadline, so the group kill
+				// still lands before any escape.
+				agent.snapshots.timeout = 5 * time.Second
 			case "cancel":
 				go func() {
-					for i := 0; i < 250 && !exists(filepath.Join(dir, "ready")); i++ {
+					// Poll long enough to cancel only after the fixture
+					// reported readiness even on a loaded machine.
+					for i := 0; i < 1000 && !exists(filepath.Join(dir, "ready")); i++ {
 						time.Sleep(5 * time.Millisecond)
 					}
 					cancel()
@@ -388,9 +409,17 @@ func TestCodexFailures(t *testing.T) {
 			}
 			if mode == "hang" || mode == "exit" || mode == "descendant" {
 				if !exists(filepath.Join(dir, "ready")) {
-					t.Fatal("descendant wasn't started")
+					t.Fatalf("descendant wasn't started; err=%v", err)
 				}
-				time.Sleep(1100 * time.Millisecond)
+				// The wait must outlast the escape probe: the helper probe
+				// writes after 1s, the hang fixture after 6s (its deadline
+				// leaves room for subprocess startup under load). A surviving
+				// descendant betrays itself inside this window.
+				wait := 1100 * time.Millisecond
+				if tc.mode == "hang" || tc.mode == "cancel" {
+					wait = 6500 * time.Millisecond
+				}
+				time.Sleep(wait)
 				if exists(filepath.Join(dir, "escaped")) {
 					t.Fatal("descendant survived invocation cleanup")
 				}
