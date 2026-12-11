@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -15,6 +14,14 @@ import (
 )
 
 func (s *Service) executeIntake(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record) error {
+	if r.Status == statusWriteUnknown {
+		// The only autonomous step of an unknown create outcome is the single
+		// bounded marker lookup; everything else waits for the operator.
+		if !r.Writing && r.WritePhase == writeIssue && !r.LookedUp && validCreateJournal(r) {
+			return s.lookupCreateOutcome(ctx, o, row, r)
+		}
+		return nil
+	}
 	repo, err := s.Resolve(ctx, r.Repo)
 	if err != nil || !repo.Enabled {
 		if err == nil {
@@ -37,7 +44,36 @@ func (s *Service) executeIntake(ctx context.Context, o WorkerOptions, row store.
 	if r.Pending != pendingSummary {
 		return nil
 	}
+	if hasCreateJournal(r) {
+		if createJournalMatchesApproval(r) {
+			// An approved operation already carries its exact persisted
+			// payload, bound to this very approval: resume it instead of
+			// regenerating a possibly changed draft.
+			return s.resumeCreate(ctx, o, row, r)
+		}
+		// The approval moved on (scope change and re-approval on the same
+		// target): the journaled payload lost its authorizing approval, so
+		// drop it and summarize the newly approved scope fresh. No POST can
+		// carry the old draft.
+		row, err = s.discardCreateJournal(ctx, row)
+		if err != nil {
+			return err
+		}
+		r, err = unpack(row)
+		if err != nil {
+			return err
+		}
+	}
 	return s.runSummary(ctx, o, row, r, repo)
+}
+
+// discardCreateJournal drops a dispatchable payload whose originating
+// approval no longer matches the session's current approval.
+func (s *Service) discardCreateJournal(ctx context.Context, row store.IntakeRow) (store.IntakeRow, error) {
+	return s.mutate(ctx, row, func(_ *store.IntakeRow, r *record) error {
+		clearCreateJournal(r)
+		return nil
+	})
 }
 
 func (r record) validApproval() bool {
@@ -55,7 +91,8 @@ func (r record) validApproval() bool {
 func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch string) error {
 	_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		clearApproval(r)
-		r.Branch, r.Pending = branch, pendingDiscussion
+		clearCreateJournal(r)
+		r.Branch, r.ExplicitBranch, r.Pending = branch, false, pendingDiscussion
 		r.Status, r.Error = statusProcessing, ""
 		r.Preflight, r.PreflightAt = false, 0
 		r.clearOffer()
@@ -274,7 +311,7 @@ func (s *Service) createIssue(ctx context.Context, o WorkerOptions, row store.In
 	if !r.ExplicitBranch && currentRepo.BaseBranch != r.Branch {
 		return s.resetTarget(ctx, row, currentRepo.BaseBranch)
 	}
-	if len(renderAttachments(body, files, r.Assets)) > issueBodyLimit {
+	if len(renderAttachments(body, files, r.Assets))+createPayloadOverhead > issueBodyLimit {
 		return s.failRead(ctx, row, "建单摘要", errors.New("Issue 正文超过长度限制，请精简需求或附件说明"), false)
 	}
 	row, ready, err := s.publishAttachments(ctx, o, row, r, currentRepo, files)
@@ -286,44 +323,7 @@ func (s *Service) createIssue(ctx context.Context, o WorkerOptions, row store.In
 		return err
 	}
 	body = renderAttachments(body, files, r.Assets)
-	if len(body) > issueBodyLimit {
-		return s.failRead(ctx, row, "建单摘要", errors.New("Issue 正文超过长度限制，请精简需求或附件说明"), false)
-	}
-	if !admitting(ctx, o) {
-		return nil
-	}
-	writing, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
-		if !r.validApproval() || r.Writing || r.Pending != pendingSummary {
-			return store.ErrConflict
-		}
-		r.Writing, r.WritePhase = true, writeIssue
-		row.NextAt = nowMilli()
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if !admitting(ctx, o) {
-		return s.clearUnsentWrite(ctx, writing)
-	}
-	issue, writeErr := o.GitHub.CreateIssue(ctx, currentRepo, title, body)
-	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if writeErr != nil || issue.Number <= 0 || issue.URL == "" {
-		_, err := s.mutate(settle, writing, func(row *store.IntakeRow, r *record) error {
-			setWriteUnknown(row, r, writeErr)
-			return nil
-		})
-		return err
-	}
-	_, err = s.mutate(settle, writing, func(row *store.IntakeRow, r *record) error {
-		finishIssue(row, r, issue.Number, issue.URL)
-		return nil
-	})
-	if err == nil && o.Scan != nil && r.Origin.Connector == "web" {
-		o.Scan(repo.Repo)
-	}
-	return err
+	return s.beginCreate(ctx, o, row, r, currentRepo, title, body)
 }
 
 func setWriteUnknown(row *store.IntakeRow, r *record, err error) {
@@ -336,6 +336,11 @@ func setWriteUnknown(row *store.IntakeRow, r *record, err error) {
 		r.Error += "（" + github.SummarizeDiagnostic(err.Error()) + "）"
 	}
 	row.NextAt = 0
+	// A trustworthy create journal grounds exactly one bounded automated
+	// reconciliation read; anything else waits for the operator.
+	if r.WritePhase == writeIssue && !r.LookedUp && validCreateJournal(*r) {
+		row.NextAt = nowMilli() + createLookupDelay.Milliseconds()
+	}
 }
 
 func finishIssue(row *store.IntakeRow, r *record, number int, url string) {
@@ -343,5 +348,6 @@ func finishIssue(row *store.IntakeRow, r *record, number int, url string) {
 	r.Status, r.Error, r.Pending, r.Writing = statusCompleted, "", "", false
 	r.WritePhase, r.UploadKey = "", ""
 	r.DeliveryID, r.DeliveredAt, r.OfferAt = "", 0, 0
+	clearCreateJournal(r)
 	row.NextAt = 0
 }

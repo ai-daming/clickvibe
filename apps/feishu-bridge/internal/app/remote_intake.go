@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
@@ -110,7 +113,7 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 	if strings.TrimSpace(msg.Text) == "" && len(attachments) == 0 {
 		return nil
 	}
-	input := daemonclient.IntakeInput{ID: msg.MessageID, Kind: "message", Actor: msg.SenderOpenID, Text: msg.Text, Attachments: attachments}
+	input := daemonclient.IntakeInput{ID: msg.MessageID, Kind: "message", Actor: msg.SenderOpenID, Text: msg.Text, Attachments: attachments, ParentMessageID: remoteIntakeParentEvidence(msg.ParentID, root)}
 	if !msg.CreatedAt.IsZero() {
 		input.SentAt = msg.CreatedAt.UnixMilli()
 	}
@@ -178,6 +181,20 @@ func (a *App) remoteIntakeAttachments(ctx context.Context, bot string, msg feish
 
 func remoteIntakeKey(session, id string) string {
 	return store.RemoteIntakeReplyPrefix + fmt.Sprintf("%x", sha256.Sum256([]byte(session+"\x00"+id)))
+}
+
+// remoteIntakeParentEvidence forwards the Feishu parent id as platform-side
+// quote evidence for the Daemon. An ordinary thread reply answers the routed
+// topic root itself, so a parent equal to the routed root is normalized to
+// empty: the topic root must never be misread as quoting an earlier message.
+// Only a distinct quote target travels as evidence, which lets the Daemon
+// tell a reply to the freshly delivered scope apart from a quote of an old
+// message. Feishu events without a parent stay free of invented evidence.
+func remoteIntakeParentEvidence(parent, root string) string {
+	if parent == root {
+		return ""
+	}
+	return parent
 }
 func remoteIntakeMatches(s daemonclient.IntakeSession, route config.Route, root string) bool {
 	return s.ID != "" && s.Origin != nil && s.Origin.Connector == "feishu:"+route.Bot && s.Origin.Conversation == route.ChatID+"/"+root && strings.EqualFold(s.Repo, route.Repo)
@@ -263,9 +280,9 @@ func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, r
 	}
 	switch s.Status {
 	case "retrying", "paused", "write_unknown":
-		note := map[string]string{"retrying": "遇到临时故障，稍后自动重试。", "paused": "处理已暂停，故障修复后可回复「继续处理」。", "write_unknown": "请联系管理员核对，避免重复写入。"}[s.Status]
+		note := remoteIntakeStatusNote(s)
 		if s.Error != "" {
-			note += " " + store.RootReactionPersistenceCause(errors.New(s.Error))
+			note += " " + remoteIntakeCauseLine(s.Error)
 		}
 		return a.queueRemoteIntakeText(ctx, remoteIntakeKey(s.ID, "status/"+s.Status+"/"+strconv.FormatInt(s.Revision, 10)), route.Bot, route.ChatID, root, note)
 	case "completed":
@@ -346,9 +363,51 @@ func (a *App) reportRemoteIntakeDelivery(ctx context.Context, node *daemonclient
 	}
 	for _, m := range s.Messages {
 		if m.ID == s.DeliveryID && m.Role == "assistant" && m.Text == payload.Text {
-			_, err = node.SubmitIntake(ctx, s.ID, daemonclient.IntakeInput{ID: remoteIntakeKey(s.ID, "delivered/"+s.DeliveryID), Kind: "delivered", Actor: s.Origin.Requester, DeliveryID: s.DeliveryID, SentAt: payload.RemoteIntakeSentAt})
+			_, err = node.SubmitIntake(ctx, s.ID, daemonclient.IntakeInput{ID: remoteIntakeKey(s.ID, "delivered/"+s.DeliveryID), Kind: "delivered", Actor: s.Origin.Requester, DeliveryID: s.DeliveryID, DeliveredMessageID: item.MessageID, SentAt: payload.RemoteIntakeSentAt})
 			return err
 		}
 	}
 	return errors.New("intake delivery receipt does not match the prompt")
+}
+
+// remoteIntakeStatusNote renders the user-facing notice for a stuck intake
+// session. It offers only actions the Daemon reports as valid for the current
+// state: write_unknown asks for administrator verification only — no user
+// reply can authorize a replay of an effect with unknown outcome — and
+// retrying promises nothing beyond the Daemon's scheduled safe retry.
+func remoteIntakeStatusNote(s daemonclient.IntakeSession) string {
+	switch s.Status {
+	case "retrying":
+		return "遇到临时故障，稍后自动重试。"
+	case "paused":
+		if slices.Contains(s.Actions, "resume") {
+			return "处理已暂停，故障修复后可回复「继续处理」。"
+		}
+		return "处理已暂停。"
+	case "write_unknown":
+		return "请联系管理员核对，避免重复写入。"
+	}
+	return ""
+}
+
+// remoteIntakeCauseBudget bounds a daemon-supplied diagnostic line before it
+// is embedded into a Feishu notice.
+const remoteIntakeCauseBudget = 240
+
+// remoteIntakeCauseLine keeps the actual failure phase and diagnostic the
+// Daemon stored on the session readable at the Bridge boundary. The Daemon
+// already redacts and bounds session errors, but the Bridge defends against
+// an unsanitized value anyway: control and format runes become spaces,
+// credential patterns are redacted, and the result folds into one bounded
+// line. A remote cause like "TLS handshake timeout" therefore survives
+// verbatim; the local persistence classifier (RootReactionPersistenceCause)
+// would wrongly degrade any daemon text to "unknown persistence failure".
+func remoteIntakeCauseLine(text string) string {
+	flat := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, text)
+	return bridge.SanitizeSummary(flat, remoteIntakeCauseBudget)
 }

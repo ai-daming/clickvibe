@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -48,8 +49,14 @@ func (a *observeAgent) Dedupe(ctx context.Context, req intakeagent.DedupeRequest
 
 type observeGitHub struct{ issues []github.IntakeIssue }
 
-func (g *observeGitHub) CreateIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
+func (g *observeGitHub) CreateIntakeIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
 	return github.CreatedIssue{Number: 7, URL: "https://github.com/acme/app/issues/7"}, nil
+}
+
+// FindIntakeIssuesForReconciliation is never reached here: these tests never
+// enter write_unknown recovery.
+func (g *observeGitHub) FindIntakeIssuesForReconciliation(context.Context, config.Repo, string, time.Time) ([]github.IntakeIssue, error) {
+	return nil, nil
 }
 
 func (g *observeGitHub) GetIntakeIssue(context.Context, config.Repo, int) (github.IntakeIssue, error) {

@@ -38,14 +38,23 @@ type Attachment struct {
 
 // Input is an inbound message from a connector.
 type Input struct {
-	ID          string       `json:"id"`
-	Kind        string       `json:"kind"`
-	Actor       string       `json:"actor"`
-	Text        string       `json:"text"`
-	DeliveryID  string       `json:"delivery_id"`
-	Revision    int64        `json:"revision"`
-	SentAt      int64        `json:"sent_at"`
-	Attachments []Attachment `json:"attachments"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Actor      string `json:"actor"`
+	Text       string `json:"text"`
+	DeliveryID string `json:"delivery_id"`
+	Revision   int64  `json:"revision"`
+	SentAt     int64  `json:"sent_at"`
+	// ParentMessageID is the Feishu message the inbound reply explicitly
+	// quotes or answers; it stays empty for an ordinary same-thread reply.
+	// The Feishu bridge supplies it from the verified platform event.
+	ParentMessageID string `json:"parent_message_id,omitempty"`
+	// DeliveredMessageID is the platform message ID of the prompt that a
+	// delivered callback confirms, reported by the Feishu bridge from its
+	// own send receipt. Both anchor fields are optional and omitted when
+	// empty so digests of legacy bridge payloads stay stable.
+	DeliveredMessageID string       `json:"delivered_message_id,omitempty"`
+	Attachments        []Attachment `json:"attachments"`
 }
 
 // Create is the intake request envelope.
@@ -120,25 +129,58 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 type record struct {
 	Session `json:",inline"`
 
-	Seen             map[string]string `json:"seen"`
-	DeliveredAt      int64             `json:"delivered_at"`
-	ApprovedID       string            `json:"approved_id"`
-	ApprovedRevision int64             `json:"approved_revision"`
-	Branch           string            `json:"branch"`
-	ExplicitBranch   bool              `json:"explicit_branch"`
-	Attempts         int               `json:"attempts"`
-	Writing          bool              `json:"writing"`
-	WritePhase       string            `json:"write_phase,omitempty"`
-	UploadKey        string            `json:"upload_key,omitempty"`
-	Assets           map[string]string `json:"assets,omitempty"`
-	Bound            bool              `json:"bound"`
-	BindingConflict  bool              `json:"binding_conflict"`
-	DuplicateNumber  int               `json:"duplicate_number"`
-	DuplicateChoice  string            `json:"duplicate_choice"`
-	Pending          string            `json:"pending"`
-	OfferAt          int64             `json:"offer_at"`
-	Preflight        bool              `json:"preflight"`
-	PreflightAt      int64             `json:"preflight_at"`
+	Seen        map[string]string `json:"seen"`
+	DeliveredAt int64             `json:"delivered_at"`
+	// DeliveredMessageID is the platform anchor of the prompt currently
+	// offered, as reported on its delivered callback. It lets an explicit
+	// reply be tied to that prompt; superseded or unknown anchors cannot
+	// authorize.
+	DeliveredMessageID string            `json:"delivered_message_id,omitempty"`
+	ApprovedID         string            `json:"approved_id"`
+	ApprovedRevision   int64             `json:"approved_revision"`
+	Branch             string            `json:"branch"`
+	ExplicitBranch     bool              `json:"explicit_branch"`
+	Attempts           int               `json:"attempts"`
+	Writing            bool              `json:"writing"`
+	WritePhase         string            `json:"write_phase,omitempty"`
+	UploadKey          string            `json:"upload_key,omitempty"`
+	Assets             map[string]string `json:"assets,omitempty"`
+	Bound              bool              `json:"bound"`
+	BindingConflict    bool              `json:"binding_conflict"`
+	// Pending Issue-create journal. Every field below is persisted before
+	// the create POST and kept until the outcome is durably settled, so a
+	// resume can never regenerate a changed draft and an unknown outcome can
+	// be reconciled with the exact recorded evidence. CreateApprovedID and
+	// CreateApprovedRevision bind the dispatchable payload to the exact
+	// originating approval: a later approval (scope change) can never send
+	// the old body under its authority.
+	CreateMarker       string `json:"create_marker,omitempty"`
+	CreateTitle        string `json:"create_title,omitempty"`
+	CreateBody         string `json:"create_body,omitempty"`
+	CreateRepo         string `json:"create_repo,omitempty"`
+	CreateBranch       string `json:"create_branch,omitempty"`
+	CreateDispatchedAt int64  `json:"create_dispatched_at,omitempty"`
+	CreateApprovedID   string `json:"create_approved_id,omitempty"`
+	// CreateApprovedRevision pairs with CreateApprovedID; the administrator
+	// verified same-scope reopen carries both forward atomically.
+	CreateApprovedRevision int64 `json:"create_approved_revision,omitempty"`
+	// CreateAttempts counts automatic dispatch attempts consumed by this
+	// operation. CreateUnsent is the nothing-has-been-sent guard: it is set
+	// only when a dispatch positively never began — the adapter's typed
+	// pre-send failure, or an admission stop before the POST — and a journal
+	// with a recorded dispatch time but no unsent proof can never dispatch
+	// again; it must reconcile as unknown. LookedUp records that the
+	// automated bounded marker reconciliation read already completed for
+	// this unknown outcome, so restarts never loop the read.
+	CreateAttempts  int    `json:"create_attempts,omitempty"`
+	CreateUnsent    bool   `json:"create_unsent,omitempty"`
+	LookedUp        bool   `json:"create_looked_up,omitempty"`
+	DuplicateNumber int    `json:"duplicate_number"`
+	DuplicateChoice string `json:"duplicate_choice"`
+	Pending         string `json:"pending"`
+	OfferAt         int64  `json:"offer_at"`
+	Preflight       bool   `json:"preflight"`
+	PreflightAt     int64  `json:"preflight_at"`
 }
 
 // Pending kind values.
