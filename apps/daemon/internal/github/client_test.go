@@ -1775,6 +1775,11 @@ func fireWhenFileAppears(t *testing.T, path string, fire func()) {
 			default:
 			}
 			if _, err := os.Stat(path); err == nil {
+				select {
+				case <-over:
+					return
+				default:
+				}
 				fire()
 				return
 			}

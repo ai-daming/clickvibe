@@ -85,7 +85,8 @@ if [ "$3" = POST ]; then
     [ "$#" -eq 8 ] && [ "$6" = 'Content-Type: application/json' ] && [ "$8" != "" ] || exit 32
     [ "$1 $2 $3 $4 $5 $6 $7" = "$expected" ] || exit 33
     cat "$8" > "$step.payload" || exit 34
-    printf '%s' "$8" > "$step.input"
+    printf '%s' "$8" > "$step.input.tmp" && mv "$step.input.tmp" "$step.input" || exit 34
+    : > "$step.ready"
 else
     [ "$*" = "$expected" ] || exit 35
 fi
@@ -457,7 +458,10 @@ func TestPublishPRReviewReconcilesUncertainWrites(t *testing.T) {
 				// on macOS regularly outlasted it and left no payload behind.
 				wkc := newWriteKillContext()
 				client.OnDiagnostic = func(_ context.Context, _ Diagnostic) { wkc.revive() }
-				fireWhenFileAppears(t, filepath.Join(os.Getenv("REVIEW_TEST_DATA"), "2.input"),
+				// The marker is written after the input file is complete, so a
+				// kill that lands on it can never leave the input half written
+				// and turn the payload cleanup check below into a vacuum.
+				fireWhenFileAppears(t, filepath.Join(os.Getenv("REVIEW_TEST_DATA"), "2.ready"),
 					func() { wkc.fire(context.DeadlineExceeded) })
 				ctx = wkc
 			}

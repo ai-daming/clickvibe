@@ -911,8 +911,11 @@ func TestMergeQueueDirectOriginTimeoutRoutesToRepair(t *testing.T) {
 		strings.ContainsAny(err.Error(), "\r\n") {
 		t.Fatalf("expected the bypassed direct timeout on the repair route with a redacted cause, got %v", err)
 	}
-	// Settle the accept counters after the check process has exited.
-	time.Sleep(50 * time.Millisecond)
+	// The accept counter is raised by a goroutine that may run after the
+	// kernel completed the connection, so wait for it instead of sleeping.
+	for deadline := time.Now().Add(10 * time.Second); stallAccepts.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if stallAccepts.Load() < 1 {
 		t.Fatal("the direct endpoint received no TCP connection")
 	}

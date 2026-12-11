@@ -120,10 +120,12 @@ func TestCIEvidenceLimits(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 case "$1" in
-  slow) printf 'upstream stalled\n' >&2; exec sleep 20 ;;
-  slow-large) printf 'request started\n\nupstream stalled: %09000d' 0 >&2; exec sleep 20 ;;
-  *) head -c 300000 /dev/zero ;;
+  slow) printf 'upstream stalled\n' >&2 ;;
+  slow-large) printf 'request started\n\nupstream stalled: %09000d' 0 >&2 ;;
+  *) head -c 300000 /dev/zero; exit 0 ;;
 esac
+[ -z "$CI_DEADLINE_READY" ] || : > "$CI_DEADLINE_READY"
+exec sleep 20
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -137,9 +139,17 @@ esac
 	}
 	for _, command := range []string{"slow", "slow-large"} {
 		t.Run(command, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-			defer cancel()
-			if _, _, err := readCIEvidence(ctx, os.Environ(), maxCILog, command); !errors.Is(err, context.DeadlineExceeded) ||
+			// Land the deadline only once the fake gh has put its stall on
+			// record: a fixed budget raced process spawn latency and could
+			// expire before the stderr that names the stall was written.
+			ready := filepath.Join(dir, command+".ready")
+			t.Setenv("CI_DEADLINE_READY", ready)
+			wc := newWindowContext()
+			fireWhenFileAppears(t, ready, func() {
+				time.Sleep(50 * time.Millisecond) // let the reader take the stderr in
+				wc.expire()
+			})
+			if _, _, err := readCIEvidence(wc, os.Environ(), maxCILog, command); !errors.Is(err, context.DeadlineExceeded) ||
 				!strings.Contains(err.Error(), "upstream stalled") {
 				t.Fatalf("deadline error = %v", err)
 			}
