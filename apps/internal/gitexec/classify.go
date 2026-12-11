@@ -57,6 +57,8 @@ var (
 		regexp.MustCompile(`(?i)ssl certificate`),
 		regexp.MustCompile(`(?i)certificate (?:problem|verify)`),
 		regexp.MustCompile(`(?i)\bcertificate verification failed\b`),
+		// A SOCKS5 proxy that rejects the user is asking for credentials.
+		regexp.MustCompile(`(?i)^user was rejected by the socks5 server \([0-9]{1,3} [0-9]{1,3}\)\.$`),
 	}
 
 	// Waiting never resolves these.
@@ -90,6 +92,13 @@ var (
 		// curl's connect record: the connection never opened, in either
 		// wording and with or without the elapsed time.
 		regexp.MustCompile(`(?i)^failed to connect to \S+ port \d+(?: after \d+ ms)?: (?:could not connect to server|couldn't connect to server|connection refused|timeout was reached|connection timed out)$`),
+		// The same refusal when curl names the proxy it went through.
+		regexp.MustCompile(`(?i)^failed to connect to \S+ port \d+ via \S+(?: after \d+ ms)?: (?:could not connect to server|couldn't connect to server|connection refused|timeout was reached|connection timed out)$`),
+		// The proxy hop itself: a tunnel the proxy cut, a gateway answer
+		// behind it, and a proxy name that did not resolve.
+		regexp.MustCompile(`(?i)^proxy connect aborted(?: due to timeout)?$`),
+		regexp.MustCompile(`(?i)^received http code 5\d\d from proxy after connect$`),
+		regexp.MustCompile(`(?i)^could not resolve proxy: \S+$`),
 		// The peer answered with nothing, or dropped the transfer mid-read.
 		regexp.MustCompile(`(?i)^empty reply from server$`),
 		regexp.MustCompile(`(?i)^openssl ssl_read: unexpected eof reading, errno \d+$`),
@@ -110,6 +119,9 @@ var (
 		regexp.MustCompile(`(?i)\beof\b`),
 		regexp.MustCompile(`(?i)\bi/o timeout\b`),
 		regexp.MustCompile(`(?i)\btls handshake timeout\b`),
+		// gh's own client timeout. A cancellation is left out on purpose:
+		// it says that someone stopped the call, not what the network did.
+		regexp.MustCompile(`(?i)\bclient\.timeout exceeded\b`),
 		regexp.MustCompile(`(?i)\btemporary failure\b`),
 		regexp.MustCompile(`(?i)\bcould not resolve host\b`),
 	}
@@ -281,7 +293,9 @@ func WaitableDeadline(err error) error {
 
 // IsRemoteVerb reports whether a Git subcommand talks to a remote. A
 // deadline that ends such a command is a network timeout; the same deadline
-// on a local command says nothing about the network.
+// on a local command says nothing about the network. The list is exhaustive
+// on purpose: a remote Git verb that is not listed here yields a deadline
+// without a class.
 func IsRemoteVerb(verb string) bool {
 	switch verb {
 	case "fetch", "ls-remote", "push":

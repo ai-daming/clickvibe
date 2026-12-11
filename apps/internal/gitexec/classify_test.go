@@ -56,6 +56,13 @@ func TestClassifyEvidenceThreeClasses(t *testing.T) {
 		// evidence.
 		{"connect refused on port 407", "Failed to connect to proxy.invalid port 407 after 10 ms: Connection refused\n", FailureWaitable},
 		{"connect timed out", "Failed to connect to proxy.invalid port 8080 after 30001 ms: Connection timed out\n", FailureWaitable},
+		// The proxy hop itself: a refusal seen through the proxy, a tunnel the
+		// proxy cut, a gateway answer behind it, and a proxy name that did
+		// not resolve.
+		{"connect refused via proxy", "Failed to connect to github.com port 443 via proxy.invalid after 3 ms: Could not connect to server\n", FailureWaitable},
+		{"proxy tunnel cut", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Proxy CONNECT aborted due to timeout\n", FailureWaitable},
+		{"proxy gateway code", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Received HTTP code 502 from proxy after CONNECT\n", FailureWaitable},
+		{"proxy name resolution", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Could not resolve proxy: proxy.invalid\n", FailureWaitable},
 
 		// Only a human can repair these.
 		{"missing credentials", "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n", FailureNeedsHuman},
@@ -64,6 +71,8 @@ func TestClassifyEvidenceThreeClasses(t *testing.T) {
 		{"http 403", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 403\n", FailureNeedsHuman},
 		{"ssh permission", "git@github.com: Permission denied (publickey).\n", FailureNeedsHuman},
 		{"proxy authentication", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': CONNECT tunnel failed, response 407\n", FailureNeedsHuman},
+		{"proxy authentication code", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Received HTTP code 407 from proxy after CONNECT\n", FailureNeedsHuman},
+		{"socks rejection", "User was rejected by the SOCKS5 server (0 5).\n", FailureNeedsHuman},
 		{"certificate", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none\n", FailureNeedsHuman},
 
 		// Everything else keeps its existing handling.
@@ -142,11 +151,8 @@ func TestClassifyEvidenceIgnoresHintWordingInPayloads(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ClassifyEvidence(tc.stderr); got != FailureWaitable && got != FailureDeterministic {
-				t.Fatalf("ClassifyEvidence(%q) = %q, want a non-waitable class", tc.stderr, got)
-			}
-			if ClassifyEvidence(tc.stderr) == FailureWaitable {
-				t.Fatalf("ClassifyEvidence(%q) = waitable: payload wording forged transient evidence", tc.stderr)
+			if got := ClassifyEvidence(tc.stderr); got != FailureDeterministic {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want deterministic: payload wording must neither forge waitable evidence nor change the record's own class", tc.stderr, got)
 			}
 		})
 	}
@@ -270,6 +276,9 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer\n", FailureWaitable},
 		{"io timeout", `Get "https://api.github.com/": i/o timeout` + "\n", FailureWaitable},
 		{"tls handshake timeout", "dial tcp: TLS handshake timeout\n", FailureWaitable},
+		// gh's own client timeout is a network timeout like any other; the
+		// URL beside it is masked before the evidence is read.
+		{"client timeout", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, FailureWaitable},
 		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)\n", FailureWaitable},
 
 		// Only a human can repair these.
@@ -283,8 +292,10 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		{"validation", "gh: Unprocessable Entity (HTTP 422)\n", FailureDeterministic},
 		{"graphql beside another 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query\n", FailureDeterministic},
 		{"credentials win over reset", "Bad credentials (HTTP 401) after connection reset\n", FailureNeedsHuman},
+		{"credentials win over client timeout", "Bad credentials (HTTP 401) after Client.Timeout exceeded while awaiting headers\n", FailureNeedsHuman},
 		{"status that is not an outage", "gh: server error (HTTP 5020)\n", FailureDeterministic},
-		{"awaiting headers", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, FailureDeterministic},
+		// A cancellation is a decision, not evidence of what the network did.
+		{"canceled", `Get "https://api.github.com/": context canceled`, FailureDeterministic},
 		{"plain exit", "repository is not writable\n", FailureDeterministic},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
