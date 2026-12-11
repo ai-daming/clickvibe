@@ -763,6 +763,9 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 			// reports for the same record: proxy authentication needs a
 			// human, while a refused connection, a cut tunnel or a gateway
 			// answer resolves by waiting. The route is the same for all.
+			// A record proxyDiagMatcher accepts must therefore be one the
+			// classifier knows: an unknown one would leave the change queued
+			// and still report the deterministic class.
 			return gitexec.ClassifyFailure(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), detail)
 		}
 		return failed("")

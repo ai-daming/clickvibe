@@ -339,28 +339,31 @@ func TestFailKeepsFailureClass(t *testing.T) {
 	}
 }
 
-// TestCheckProxyFailureCarriesTheSharedClass proves a recognized proxy
-// failure takes the queued-delivery route carrying the class the shared
-// classifier gives the same record: proxy authentication needs a human, and
-// everything else that leaves the change queued resolves by waiting. The
-// route is the same for all of them.
+// TestCheckProxyFailureCarriesTheSharedClass proves every record the check
+// recognizes as a proxy failure takes the queued-delivery route carrying the
+// class the shared classifier gives the same record: proxy authentication
+// needs a human, and everything else that leaves the change queued resolves
+// by waiting. The route is the same for all of them.
 func TestCheckProxyFailureCarriesTheSharedClass(t *testing.T) {
-	t.Setenv("https_proxy", "")
-	g := Git{Proxy: config.Proxy{URL: "http://proxy.invalid:3128"}}
+	const httpProxy = "http://proxy.invalid:3128"
 	c := &Candidate{Dir: t.TempDir(), remote: "origin", branch: "refs/heads/dev", Head: strings.Repeat("a", 40)}
 	for _, tc := range []struct {
-		name, detail string
-		want         gitexec.FailureClass
+		name, proxy, detail string
+		want                gitexec.FailureClass
 	}{
-		{"older curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", gitexec.FailureWaitable},
-		{"newer curl wording", "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server", gitexec.FailureWaitable},
-		{"proxy gateway answer", "curl: (7) CONNECT tunnel failed, response 504", gitexec.FailureWaitable},
-		{"proxy tunnel cut", "curl: (56) Proxy CONNECT aborted due to timeout", gitexec.FailureWaitable},
-		{"proxy name unresolved", "curl: (5) Could not resolve proxy: proxy.invalid", gitexec.FailureWaitable},
-		{"proxy authentication", "curl: (56) CONNECT tunnel failed, response 407", gitexec.FailureNeedsHuman},
-		{"proxy authentication code", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Received HTTP code 407 from proxy after CONNECT", gitexec.FailureNeedsHuman},
+		{"older curl wording", httpProxy, "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", gitexec.FailureWaitable},
+		{"newer curl wording", httpProxy, "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Couldn't connect to server", gitexec.FailureWaitable},
+		{"refusal through the proxy", httpProxy, "curl: (7) Failed to connect to github.com port 443 via proxy.invalid after 3 ms: Could not connect to server", gitexec.FailureWaitable},
+		{"proxy gateway answer", httpProxy, "curl: (7) CONNECT tunnel failed, response 504", gitexec.FailureWaitable},
+		{"proxy tunnel cut", httpProxy, "curl: (56) Proxy CONNECT aborted due to timeout", gitexec.FailureWaitable},
+		{"proxy name unresolved", httpProxy, "curl: (5) Could not resolve proxy: proxy.invalid", gitexec.FailureWaitable},
+		{"proxy authentication", httpProxy, "curl: (56) CONNECT tunnel failed, response 407", gitexec.FailureNeedsHuman},
+		{"proxy authentication code", httpProxy, "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Received HTTP code 407 from proxy after CONNECT", gitexec.FailureNeedsHuman},
+		{"socks rejection", "socks5://proxy.invalid:1080", "curl: (97) User was rejected by the SOCKS5 server (0 5).", gitexec.FailureNeedsHuman},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("https_proxy", "")
+			g := Git{Proxy: config.Proxy{URL: tc.proxy}}
 			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.detail)
 			err := g.Check(t.Context(), c, `printf '%s\n' "$QUEUE_TEST_DIAGNOSTIC" >&2; exit 19`)
 			if !errors.Is(err, errCheckProxy) || errors.Is(err, ErrCheckFailed) {
