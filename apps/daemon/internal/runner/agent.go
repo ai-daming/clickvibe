@@ -35,8 +35,25 @@ type AgentRequest struct {
 	// Env supplies daemon-owned overrides such as the active worker context.
 	Env map[string]string
 
+	// credentialEnv carries the explicitly selected provider connection's
+	// variables. It is computed by the driver from the validated
+	// model_connections profile at start time; callers cannot set it.
+	credentialEnv  map[string]string
+	claudeSettings string
+
+	// Optional daemon-owned schema for the Claude terminal result.
+	claudeOutputSchema string
+
 	// Set by the driver after preparing directories for a fresh launch.
 	managed managedPaths
+
+	// BoardIdentity optionally names the board service consumer for this
+	// session. It is set by the controller (lead/worker) or the reviewer
+	// runner before Start; without a CLI.BoardSession callback it is inert.
+	BoardIdentity BoardIdentity
+
+	// board is set by the driver in Start after the callback succeeded.
+	board *BoardSession
 }
 
 type Usage struct{ In, Out int }
@@ -100,23 +117,65 @@ type CLI struct {
 	Proxy               config.Proxy
 	BrowserQAExecutable string
 	StateDir            string
+	// ModelConnections carries the daemon's named provider profiles.
+	// Roles select one by name through Role.Provider.
+	ModelConnections map[string]config.ModelConnection
+
+	// BoardSession, when non-nil, binds one cv-board service handle to a
+	// managed agent session. Errors disable the board for that session
+	// only; they never fail the workflow.
+	BoardSession func(context.Context, string, BoardIdentity) (BoardSession, error)
 }
 
 func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
 	return cli.RunSession(ctx, req, hooks)
 }
 
-// childEnv never inherits task-scoped state from another Lead.
+// childEnv never inherits task-scoped state from another Lead. Every
+// configured model-connection credential is stripped from the inherited
+// environment; only the profile a role explicitly selected is added back,
+// under variables computed by applyConnection.
 func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 	parent := os.Environ()
-	env := make([]string, 0, len(parent)+len(req.Env))
+	credentials := cli.credentialEnvNames()
+	stripped := make(map[string]bool, len(credentials)+len(req.credentialEnv)+4)
+	for key := range credentials {
+		stripped[key] = true
+	}
+	explicit := make([]string, 0, len(req.credentialEnv))
+	selected := make(map[string]bool, len(req.credentialEnv))
+	if len(req.credentialEnv) != 0 {
+		for key, value := range req.credentialEnv {
+			stripped[key] = true
+			selected[key] = true
+			explicit = append(explicit, key+"="+value)
+		}
+		switch req.Role.Backend {
+		case "claude":
+			for _, key := range claudeRouteEnv {
+				stripped[key] = true
+			}
+		case "codex":
+			for _, key := range codexRouteEnv {
+				stripped[key] = true
+			}
+		case "pi":
+			for _, key := range piRouteEnv {
+				stripped[key] = true
+			}
+		}
+	}
+	env := make([]string, 0, len(parent)+len(req.Env)+len(explicit))
 	for _, entry := range parent {
 		key, _, _ := strings.Cut(entry, "=")
 		_, overridden := req.Env[key]
-		if !overridden && !req.managed.ownsEnv(key) && !blockedChildEnv[key] && key != cli.ControlTokenEnv && !strings.HasPrefix(key, "CLICKVIBE_") {
-			env = append(env, entry)
+		if overridden || req.managed.ownsEnv(key) || blockedChildEnv[key] || stripped[key] ||
+			key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") {
+			continue
 		}
+		env = append(env, entry)
 	}
+	env = append(env, explicit...)
 	for key, value := range req.Env {
 		if key == "" || strings.ContainsAny(key, "=\x00") {
 			return nil, fmt.Errorf("invalid child env key")
@@ -124,14 +183,20 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 		if req.managed.ownsEnv(key) {
 			continue
 		}
-		if blockedChildEnv[key] || key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
+		if blockedChildEnv[key] || credentials[key] || key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
 			return nil, fmt.Errorf("refusing protected child env override %q", key)
+		}
+		if selected[key] {
+			// The selected connection owns this route variable; a task-supplied
+			// rival value must fail loudly, not silently win by append order.
+			return nil, fmt.Errorf("refusing competing child env override %q of the selected model connection", key)
 		}
 		env = append(env, key+"="+value)
 	}
 	if req.managed.goCache != "" {
 		env = append(env, "GOCACHE="+req.managed.goCache, "TMPDIR="+req.managed.tempDir)
 	}
+	env = applyBoardEnv(env, req.board)
 	if cli.BrowserQAExecutable != "" {
 		env = append(env, "CLICKVIBE_BROWSER_QA="+cli.BrowserQAExecutable)
 	}

@@ -272,6 +272,9 @@ type strictFixture struct {
 	prompts   []string
 	leadDir   string
 	taskID    string
+	// Most fixture tests leave WAIT blockers to a human. Tests exercising
+	// automatic coordination can handle the intermediate Lead turn themselves.
+	handleReviewWait bool
 	// leadLaunches records the session contract of every fake Lead call so
 	// flows can pin rotation expectations explicitly.
 	leadLaunches []leadLaunch
@@ -566,8 +569,14 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 			return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 		})}
 	f.engine.NewDriver = func(config.Role) (SessionDriver, error) {
+		lead := fakeRole(func(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+			if !f.handleReviewWait && strings.Contains(req.Prompt, `"lead_coordination":true`) {
+				return jsonLeadVerdict(map[string]any{"status": "answer", "summary": "The reviewer blocker still needs a human."})
+			}
+			return f.engine.Agent.Run(ctx, req, hooks)
+		})
 		return &sessionRotatingDriver{
-			fixtureLeadDriver: fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)},
+			fixtureLeadDriver: fixtureLeadDriver{fake: lead, sessionID: leadSession, events: make(chan SessionEvent, 4)},
 			mint:              f.mintLeadSession,
 		}, nil
 	}

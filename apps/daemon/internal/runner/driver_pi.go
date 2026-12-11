@@ -48,8 +48,12 @@ func piArgs(cfg SessionConfig) ([]string, error) {
 		args = append(args, "--tools", "read,grep,find,ls")
 	}
 	if model := sessionModel(cfg); model != "" {
-		// Stored selections may be legacy explicit values. Preserve their spelling
-		// and any existing qualification independently of the current repo default.
+		if cfg.Role.Provider != "" {
+			// The model resolves inside the isolated agent configuration,
+			// namespaced by profile so it cannot collide with a built-in
+			// provider catalog entry.
+			model = profileKey(cfg.Role.Provider) + "/" + model
+		}
 		args = append(args, "--model", model)
 	}
 	if cfg.SessionID != "" {
@@ -236,6 +240,27 @@ func sessionModel(cfg SessionConfig) string {
 
 func piDiagnostic(detail string) string {
 	return failureSummary(summarizeExecutionError(redactFailureDiagnostic(detail)))
+}
+
+// piCooldownReport parses one shim rate-limit report into the affected
+// provider-qualified model and its bounded, secret-redacted single-line
+// cause. Reports carry only locally generated classifier text; arbitrary
+// provider response bytes never reach this channel.
+func piCooldownReport(line string) (ref, cause string, ok bool) {
+	ref, cause, found := strings.Cut(strings.TrimSpace(line), " ")
+	if !found {
+		return "", "", false
+	}
+	provider, model, qualified := strings.Cut(ref, "/")
+	if !qualified || strings.TrimSpace(provider) == "" || strings.TrimSpace(model) == "" ||
+		strings.ContainsFunc(ref, unicode.IsControl) {
+		return "", "", false
+	}
+	cause = piDiagnostic(cause)
+	if cause == "" {
+		cause = "provider rate limit"
+	}
+	return ref, cause, true
 }
 
 // Caller holds d.mu. An output overflow terminates the reader, so retain its

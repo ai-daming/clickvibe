@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -861,4 +864,543 @@ func TestRootAttentionReplyEligibility(t *testing.T) {
 	if !reflect.DeepEqual(writes, []string{"create:interactive", "reply:interactive"}) {
 		t.Fatalf("writes=%v", writes)
 	}
+}
+
+// TestAttentionNoticeFreshnessGate covers the pre-dispatch freshness gate
+// for attention replies in already bound topics (issue #440): a notice that
+// a live detail read proves stale is cancelled locally — pending→sent under
+// its semantic key with a blank receipt, never a deletion and never an
+// uncertain remote effect — and the cancelled key keeps deduping a replayed
+// re-enqueue. An indeterminate detail read never posts: the row stays
+// pending with a bounded redacted cause, and the gate re-verifies on every
+// later pass, including the restart after a crash between BeginOutbox
+// (which stamps the attempt clock ahead of HTTP) and the dispatch
+// checkpoint — eligibility keys on the non-dispatching checkpoint, not on
+// the attempt clock. A fresh notice delivers exactly once, and root rows
+// keep the external reservation flow untouched (never left unresolvable by
+// an unanswerable check).
+func TestAttentionNoticeFreshnessGate(t *testing.T) {
+	const (
+		token    = "private-gate-tenant-token"
+		rawCause = "private-gate-daemon-explosion?token=secret"
+	)
+	const issue = testRepo + "#239"
+	const noticeKey = "notify:" + issue + ":needs_input:41"
+	var (
+		mu     sync.Mutex
+		writes []string
+	)
+	var liveDB atomic.Pointer[store.Store]
+	var (
+		runningDetail = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"running","revision":9,"issue_number":239}`
+		freshDetail   = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"needs_input","revision":9,"issue_number":239,` +
+			`"attention":{"id":41,"task_id":"t1","kind":"needs_input","revision":3,"status":"open"}}`
+		supersededDetail = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"needs_input","revision":10,"issue_number":239,` +
+			`"attention":{"id":42,"task_id":"t1","kind":"needs_input","revision":4,"status":"open"}}`
+	)
+	var detailBody atomic.Pointer[string]
+	var detailDown atomic.Bool
+	var taskReads atomic.Int32
+	detailBody.Store(&runningDetail)
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/tasks/t1" || r.Method != http.MethodGet {
+			w.WriteHeader(404)
+			return
+		}
+		taskReads.Add(1)
+		if detailDown.Load() {
+			w.WriteHeader(503)
+			fmt.Fprintf(w, `{"error":{"message":%q}}`, rawCause)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, *detailBody.Load())
+	}))
+	defer daemon.Close()
+	var feishuWrites atomic.Int32
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			fmt.Fprintf(w, `{"code":0,"tenant_access_token":%q,"expire":7200}`, token)
+		case "/open-apis/im/v1/messages":
+			var create struct {
+				ReceiveID string `json:"receive_id"`
+				MsgType   string `json:"msg_type"`
+				UUID      string `json:"uuid"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&create); err != nil || create.UUID == "" ||
+				create.MsgType != "text" || create.ReceiveID != testChatID ||
+				r.URL.Query().Get("receive_id_type") != "chat_id" {
+				t.Error("invalid gate root create envelope")
+			}
+			feishuWrites.Add(1)
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_gate_root","thread_id":"omt_gate"}}`)
+		case "/open-apis/im/v1/messages/" + "om_gate_topic" + "/reply":
+			var reply struct {
+				MsgType string `json:"msg_type"`
+				UUID    string `json:"uuid"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&reply); err != nil || reply.UUID == "" || reply.MsgType != "text" {
+				t.Error("invalid gate text reply envelope")
+			}
+			// The dispatch checkpoint must be journaled before the POST.
+			if item, err := liveDB.Load().OutboxItem(r.Context(), noticeKey); err != nil {
+				t.Errorf("gate row unreadable: %v", err)
+			} else if item.Status != store.OutboxPending {
+				t.Errorf("gate row left pending during dispatch: %s", item.Status)
+			}
+			feishuWrites.Add(1)
+			mu.Lock()
+			writes = append(writes, "text")
+			mu.Unlock()
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_gate_reply","root_id":"om_gate_topic","thread_id":"omt_gate"}}`)
+		default:
+			t.Errorf("unexpected Feishu endpoint %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer feishuSrv.Close()
+	resetWrites := func() { t.Helper(); feishuWrites.Store(0); taskReads.Store(0) }
+	ctx := t.Context()
+
+	newApp := func(t *testing.T, cfg config.Config, db *store.Store, logs *bytes.Buffer) *App {
+		t.Helper()
+		return &App{
+			Store: db, Config: &cfg, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+			Bridge: &bridge.Service{
+				Config: &cfg, Store: db, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+				Owners: map[string]*daemonclient.Client{testRepo: daemonclient.New(testNodeID, daemon.URL, "t", nil)},
+			},
+			Bots: map[string]*feishu.Client{testBotName: feishu.New(feishu.Options{
+				AppID: "cli_test", AppSecret: "private-app-secret", Domain: feishuSrv.URL,
+			})},
+		}
+	}
+	enqueue := func(t *testing.T, db *store.Store, key string, root bool, delivery store.AttentionDelivery) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text: "待办文本", MentionOpenIDs: []string{"ou_0123456789abcdef0123456789abcdef"},
+			AttentionCard:     &store.AttentionCard{Phase: "needs_input", Core: "问题", Instructions: "请在此话题回复。"},
+			AttentionDelivery: delivery,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := db.EnqueueOutbox(ctx, store.Outbox{
+			Key: key, Bot: testBotName, ChatID: testChatID, IssueKey: issue,
+			RootMessageID: map[bool]string{true: "", false: "om_gate_topic"}[root],
+			Root:          root, Payload: payload,
+		}); err != nil || !queued {
+			t.Fatalf("enqueue %s: queued=%v err=%v", key, queued, err)
+		}
+	}
+	seedTopic := func(t *testing.T, db *store.Store) {
+		t.Helper()
+		if _, err := db.ReserveExternalBinding(t.Context(), store.Binding{
+			IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+		}, store.Outbox{Key: "root:gate", Payload: []byte(`{"text":"Topic"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteOutbox(t.Context(), "root:gate", "om_gate_topic", "omt_gate"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateBindingTask(t.Context(), issue, testNodeID, "t1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stale notice cancels locally and keeps deduping", func(t *testing.T) {
+		resetWrites()
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		seedTopic(t, db)
+		enqueue(t, db, noticeKey, false, store.AttentionTextPending)
+		logs := &bytes.Buffer{}
+		a := newApp(t, cfg, db, logs)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("stale notice posted %d writes", got)
+		}
+		item, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID != "" {
+			t.Fatalf("stale notice must cancel to sent with a blank receipt: %+v, %v", item, err)
+		}
+		if out := logs.String(); !strings.Contains(out, "cancelled before dispatch") ||
+			strings.Contains(out, token) || strings.Contains(out, rawCause) || strings.Contains(out, "private-app-secret") {
+			t.Fatalf("cancellation log lost its bounded cause or leaked private data: %s", out)
+		}
+		// The semantic key survives: a replayed re-enqueue stays deduped.
+		payload, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload.Payload = nil
+		if queued, err := db.EnqueueOutbox(ctx, payload); err != nil || queued {
+			t.Fatalf("cancelled key must keep deduping: queued=%v err=%v", queued, err)
+		}
+		// A second pass is inert: no writes, no re-evaluation.
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("cancelled notice re-posted: %d writes", got)
+		}
+	})
+
+	t.Run("superseded attention cancels", func(t *testing.T) {
+		resetWrites()
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		seedTopic(t, db)
+		enqueue(t, db, noticeKey, false, store.AttentionTextPending)
+		fresh := freshDetail
+		detailBody.Store(&supersededDetail)
+		defer detailBody.Store(&fresh)
+		logs := &bytes.Buffer{}
+		a := newApp(t, cfg, db, logs)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("superseded notice posted %d writes", got)
+		}
+		item, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID != "" {
+			t.Fatalf("superseded notice must cancel: %+v, %v", item, err)
+		}
+	})
+
+	t.Run("indeterminate read keeps pending until the answer, across a restart", func(t *testing.T) {
+		resetWrites()
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveDB.Store(db)
+		seedTopic(t, db)
+		enqueue(t, db, noticeKey, false, store.AttentionTextPending)
+		detailDown.Store(true)
+		logs := &bytes.Buffer{}
+		a := newApp(t, cfg, db, logs)
+		// First pass: BeginOutbox stamps the attempt clock, then the gate
+		// hits an indeterminate read and must NOT post.
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("indeterminate check posted %d writes", got)
+		}
+		item, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxPending || item.FirstAttemptAt.IsZero() {
+			t.Fatalf("row must stay pending with its attempt clock stamped: %+v, %v", item, err)
+		}
+		if out := logs.String(); !strings.Contains(out, "freshness check failed; kept pending") ||
+			strings.Contains(out, rawCause) || strings.Contains(out, token) {
+			t.Fatalf("undecided log lost its bounded redacted cause: %s", out)
+		}
+		// Simulate the restart after a crash between BeginOutbox and the
+		// dispatch checkpoint: close and reopen the durable database. The
+		// attempt clock is set, the checkpoint is still non-dispatching, so
+		// the gate must re-verify instead of posting blindly.
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveDB.Store(db)
+		feishuWrites.Store(0)
+		// Still down: the restarted sender must still not post.
+		a = newApp(t, cfg, db, logs)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("restarted indeterminate check posted %d writes", got)
+		}
+		// Recovery: the same live attention makes the notice deliverable.
+		detailDown.Store(false)
+		detailBody.Store(&freshDetail)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 1 {
+			t.Fatalf("recovered notice wrote %d times, want exactly one", got)
+		}
+		item, err = db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID != "om_gate_reply" {
+			t.Fatalf("recovered notice must complete with its receipt: %+v, %v", item, err)
+		}
+	})
+
+	t.Run("fresh notice delivers once", func(t *testing.T) {
+		resetWrites()
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		seedTopic(t, db)
+		enqueue(t, db, noticeKey, false, store.AttentionTextPending)
+		detailBody.Store(&freshDetail)
+		logs := &bytes.Buffer{}
+		a := newApp(t, cfg, db, logs)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 1 {
+			item, _ := db.OutboxItem(ctx, noticeKey)
+			t.Fatalf("fresh notice wrote %d times, want exactly one (item=%+v logs=%s)", got, item, logs.String())
+		}
+	})
+
+	t.Run("root rows keep the reservation flow without the gate", func(t *testing.T) {
+		resetWrites()
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		const rootKey = "notify:" + issue + ":needs_input:77"
+		// The real reservation flow enqueues the actual notice as the
+		// topic-creating root row (stream.go externalRootOutbox).
+		rootPayload, err := json.Marshal(store.OutboundPayload{
+			Text: "待办文本", MentionOpenIDs: []string{"ou_0123456789abcdef0123456789abcdef"},
+			AttentionCard:     &store.AttentionCard{Phase: "needs_input", Core: "问题"},
+			AttentionDelivery: store.AttentionTextPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ReserveExternalBinding(ctx, store.Binding{
+			IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+		}, store.Outbox{Key: rootKey, Bot: testBotName, ChatID: testChatID, IssueKey: issue, Payload: rootPayload}); err != nil {
+			t.Fatal(err)
+		}
+		detailDown.Store(true) // an unanswerable check must never block a root row
+		logs := &bytes.Buffer{}
+		a := newApp(t, cfg, db, logs)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		item, err := db.OutboxItem(ctx, rootKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID == "" {
+			t.Fatalf("root notice must deliver without the gate: %+v, %v logs=%s", item, err, logs.String())
+		}
+		binding, err := db.BindingByIssue(ctx, issue)
+		if err != nil || binding.RootMessageID == "" {
+			t.Fatalf("reserved root must stay resolvable: %+v, %v", binding, err)
+		}
+	})
+}
+
+// TestAttentionNoticeFreshnessGateTransientWaits proves the two lifecycle
+// corrections to the gate (issue #440 follow-up): a non-waiting state with
+// the exact notice attention still open (Lead reply → queued, SaveLeadWait
+// restoring the same id) DEFERS the row instead of cancelling it, and the
+// restored same-id wait is able to deliver exactly once; a terminal state
+// with a stale open projection still cancels, because terminal tasks accept
+// no further in-thread replies.
+func TestAttentionNoticeFreshnessGateTransientWaits(t *testing.T) {
+	const issue = testRepo + "#239"
+	const noticeKey = "notify:" + issue + ":needs_input:41"
+	var (
+		mu     sync.Mutex
+		writes []string
+	)
+	var liveDB atomic.Pointer[store.Store]
+	var (
+		freshDetail = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"needs_input","revision":9,"issue_number":239,` +
+			`"attention":{"id":41,"task_id":"t1","kind":"needs_input","revision":3,"status":"open"}}`
+		queuedSameAttention = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"queued","revision":10,"issue_number":239,` +
+			`"attention":{"id":41,"task_id":"t1","kind":"needs_input","revision":3,"status":"open"}}`
+		mergedOpenAttention = `{"id":"t1","issue_key":"` + issue + `","repo":"` + testRepo + `","state":"merged","revision":11,"issue_number":239,` +
+			`"attention":{"id":41,"task_id":"t1","kind":"needs_input","revision":3,"status":"open"}}`
+	)
+	var detailBody atomic.Pointer[string]
+	detailBody.Store(&queuedSameAttention)
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/tasks/t1" || r.Method != http.MethodGet {
+			w.WriteHeader(404)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, *detailBody.Load())
+	}))
+	defer daemon.Close()
+	var feishuWrites atomic.Int32
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			fmt.Fprintf(w, `{"code":0,"tenant_access_token":"private-wait-tenant-token","expire":7200}`)
+		case "/open-apis/im/v1/messages/om_gate_topic/reply":
+			feishuWrites.Add(1)
+			mu.Lock()
+			writes = append(writes, "text")
+			mu.Unlock()
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_gate_reply","root_id":"om_gate_topic","thread_id":"omt_gate"}}`)
+		default:
+			t.Errorf("unexpected Feishu endpoint %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer feishuSrv.Close()
+	ctx := t.Context()
+
+	t.Run("deferred transient wait delivers once after the same-id restore", func(t *testing.T) {
+		feishuWrites.Store(0)
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		if _, err := db.ReserveExternalBinding(ctx, store.Binding{
+			IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+		}, store.Outbox{Key: "root:wait", Payload: []byte(`{"text":"Topic"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteOutbox(ctx, "root:wait", "om_gate_topic", "omt_gate"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateBindingTask(ctx, issue, testNodeID, "t1"); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text: "待办文本", MentionOpenIDs: []string{"ou_0123456789abcdef0123456789abcdef"},
+			AttentionCard:     &store.AttentionCard{Phase: "needs_input", Core: "问题", Instructions: "请在此话题回复。"},
+			AttentionDelivery: store.AttentionTextPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := db.EnqueueOutbox(ctx, store.Outbox{
+			Key: noticeKey, Bot: testBotName, ChatID: testChatID, IssueKey: issue,
+			RootMessageID: "om_gate_topic", Payload: payload,
+		}); err != nil || !queued {
+			t.Fatalf("enqueue: queued=%v err=%v", queued, err)
+		}
+		logs := &bytes.Buffer{}
+		a := &App{
+			Store: db, Config: &cfg, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+			Bridge: &bridge.Service{
+				Config: &cfg, Store: db, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+				Owners: map[string]*daemonclient.Client{testRepo: daemonclient.New(testNodeID, daemon.URL, "t", nil)},
+			},
+			Bots: map[string]*feishu.Client{testBotName: feishu.New(feishu.Options{
+				AppID: "cli_test", AppSecret: "private-app-secret", Domain: feishuSrv.URL,
+			})},
+		}
+		// Pass 1: the transient queued projection with the SAME attention id
+		// must not cancel the row and must not post into the dialogue.
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("transient window posted %d writes", got)
+		}
+		item, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxPending || item.MessageID != "" {
+			t.Fatalf("deferred row must stay pending with a blank receipt: %+v, %v", item, err)
+		}
+		if out := logs.String(); !strings.Contains(out, "deferred while the task is not waiting") ||
+			!strings.Contains(out, "state queued") {
+			t.Fatalf("deferral log lost its cause: %s", out)
+		}
+		// The wait restores with the SAME attention id: the real notice
+		// delivers exactly once.
+		detailBody.Store(&freshDetail)
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 1 {
+			t.Fatalf("restored wait wrote %d times, want exactly one", got)
+		}
+		item, err = db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID != "om_gate_reply" {
+			t.Fatalf("restored wait must complete with its receipt: %+v, %v", item, err)
+		}
+	})
+
+	t.Run("terminal state with a projected open attention cancels", func(t *testing.T) {
+		feishuWrites.Store(0)
+		cfg := testConfig(t, feishuSrv.URL, daemon.URL)
+		db, err := store.Open(cfg.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		liveDB.Store(db)
+		if _, err := db.ReserveExternalBinding(ctx, store.Binding{
+			IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+		}, store.Outbox{Key: "root:term", Payload: []byte(`{"text":"Topic"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteOutbox(ctx, "root:term", "om_gate_topic", "omt_gate"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateBindingTask(ctx, issue, testNodeID, "t1"); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text:              "待办文本",
+			AttentionCard:     &store.AttentionCard{Phase: "needs_input", Core: "问题"},
+			AttentionDelivery: store.AttentionTextPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queued, err := db.EnqueueOutbox(ctx, store.Outbox{
+			Key: noticeKey, Bot: testBotName, ChatID: testChatID, IssueKey: issue,
+			RootMessageID: "om_gate_topic", Payload: payload,
+		}); err != nil || !queued {
+			t.Fatalf("enqueue: queued=%v err=%v", queued, err)
+		}
+		detailBody.Store(&mergedOpenAttention)
+		logs := &bytes.Buffer{}
+		a := &App{
+			Store: db, Config: &cfg, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+			Bridge: &bridge.Service{
+				Config: &cfg, Store: db, Logger: slog.New(slog.NewTextHandler(logs, nil)),
+				Owners: map[string]*daemonclient.Client{testRepo: daemonclient.New(testNodeID, daemon.URL, "t", nil)},
+			},
+			Bots: map[string]*feishu.Client{testBotName: feishu.New(feishu.Options{
+				AppID: "cli_test", AppSecret: "private-app-secret", Domain: feishuSrv.URL,
+			})},
+		}
+		if err := a.pollOutbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := feishuWrites.Load(); got != 0 {
+			t.Fatalf("terminal projection posted %d writes", got)
+		}
+		item, err := db.OutboxItem(ctx, noticeKey)
+		if err != nil || item.Status != store.OutboxSent || item.MessageID != "" {
+			t.Fatalf("terminal projection must cancel with a blank receipt: %+v, %v", item, err)
+		}
+		if out := logs.String(); !strings.Contains(out, "terminal state") {
+			t.Fatalf("cancellation log lost its cause: %s", out)
+		}
+	})
 }

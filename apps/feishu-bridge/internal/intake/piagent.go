@@ -20,6 +20,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // PiOptions configures the runtime Pi coding agent.
@@ -32,7 +33,7 @@ type PiOptions struct {
 	// SkillsDir optionally overrides the embedded intake protocols.
 	SkillsDir string
 	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
-	// Fetch attempts and backoffs share a ceiling of 30 seconds.
+	// Fetch attempts and backoffs share a ceiling of two minutes.
 	Timeout time.Duration
 	// FetchMinInterval throttles ordinary `git fetch` per repo and branch (default 60s).
 	FetchMinInterval time.Duration
@@ -418,7 +419,7 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 	// fully buffered and symlink/hardlink entries are skipped entirely.
 	ectx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ectx, "git", "-C", bare, "archive", "--format=tar", "--", "refs/heads/"+branch)
+	cmd := gitexec.Command(ectx, "-C", bare, "archive", "--format=tar", "--", "refs/heads/"+branch)
 	cmd.Env = gitEnv(ghConfigDir)
 	cmd.WaitDelay = piWaitDelay
 	stderr := limitedBuffer{limit: 16 << 10}
@@ -493,7 +494,7 @@ func validateBranch(ctx context.Context, branch string) error {
 	}
 	gitCtx, cancel := context.WithTimeout(ctx, refFormatTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git", "check-ref-format", "--branch", branch)
+	cmd := gitexec.Command(gitCtx, "check-ref-format", "--branch", branch)
 	cmd.Env = append(gitEnv(""), "LC_ALL=C")
 	stderr := limitedBuffer{limit: 16 << 10}
 	cmd.Stderr = &stderr
@@ -540,7 +541,9 @@ func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) e
 	return errors.New(gitCommandCause(stderr, err))
 }
 
-const gitFetchTimeout = 30 * time.Second
+// A snapshot fetch on a slow but healthy route takes tens of seconds, so the
+// budget keeps two minutes; a shorter one cut off requests about to succeed.
+const gitFetchTimeout = 2 * time.Minute
 
 func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) error {
 	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
@@ -548,56 +551,77 @@ func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) erro
 	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
 	// Failure classification matches Git's C-locale diagnostics.
 	env := append(gitEnv(ghConfigDir), "LC_ALL=C")
-	backoff := [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 	var lastDiagnostic string
-	for attempt := 0; ; attempt++ {
-		stderr, err := runIntakeGit(ctx, env, args...)
-		if ctxErr := ctx.Err(); ctxErr != nil {
+	interruptedInAttempt := false
+	fetchErr := gitexec.RetryReadWithAttemptTimeout(ctx, gitexec.TransferAttemptTimeout(ctx), nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		stderr, err := runIntakeGit(attemptCtx, env, args...)
+		if ctxErr := attemptCtx.Err(); ctxErr != nil {
+			interruptedInAttempt = ctx.Err() != nil
 			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
-				return fmt.Errorf("%w: %s", ctxErr, detail)
+				lastDiagnostic = detail
 			}
 			if lastDiagnostic != "" {
-				return fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
+				return false, fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
 			}
-			return ctxErr
+			return false, ctxErr
 		}
 		if err == nil {
-			return nil
+			return false, nil
 		}
-		if attempt == len(backoff) || !transientGitFetchFailure(stderr, err) {
-			return classifyGitFetchFailure(stderr, err, ref)
+		retry := transientGitFetchFailure(stderr, err)
+		if retry {
+			lastDiagnostic = gitStderrDiagnostic(stderr, false)
 		}
-		lastDiagnostic = gitStderrDiagnostic(stderr, false)
-		timer := time.NewTimer(backoff[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			if lastDiagnostic != "" {
-				return fmt.Errorf("retry backoff: %w: %s", ctx.Err(), lastDiagnostic)
-			}
-			return fmt.Errorf("retry backoff: %w", ctx.Err())
-		case <-timer.C:
-		}
+		return retry, classifyGitFetchFailure(stderr, err, ref)
+	})
+	if ctx.Err() != nil && fetchErr != nil && !interruptedInAttempt && lastDiagnostic != "" {
+		// Wrap the retry loop's error, not the bare context error: the
+		// rendered message is unchanged, and the class the loop attached to
+		// the expired budget stays on the returned failure.
+		return fmt.Errorf("retry backoff: %w: %s", fetchErr, lastDiagnostic)
 	}
+	return fetchErr
 }
 
 var (
-	gitProxyAuth        = regexp.MustCompile(`(?m)^fatal: unable to access .*?: CONNECT tunnel failed, response 407\r?$`)
-	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$)|fatal: unable to access .*?: CONNECT tunnel failed, response 50[234]\r?$)`)
-	gitTransientNetwork = regexp.MustCompile(`(?mi)^fatal: unable to access .*?: (?:connection reset by peer|recv failure: connection reset by peer|temporary failure in name resolution|(?:operation|connection) timed out\b[^\r\n]*)$`)
-	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b|CONNECT tunnel failed, response (?:401|403|404|407)\b`)
+	gitProxyAuth = regexp.MustCompile(`(?m)^fatal: unable to access .*?: CONNECT tunnel failed, response 407\r?$`)
 )
 
 type gitFetchFailure struct {
 	diagnostic string
 	reason     error
+	// class is the external-failure class the captured stderr proved;
+	// evidenced is false when that evidence was not usable.
+	class     gitexec.FailureClass
+	evidenced bool
 }
 
 func (e *gitFetchFailure) Error() string { return e.diagnostic }
 func (e *gitFetchFailure) Unwrap() error { return e.reason }
 
+// FailureClass reports the class the sanitized stderr proved, so every
+// reader between the fetch and a pause gate reads one classification
+// instead of re-deriving it.
+func (e *gitFetchFailure) FailureClass() (gitexec.FailureClass, bool) {
+	return e.class, e.evidenced
+}
+
+var _ gitexec.Classified = (*gitFetchFailure)(nil)
+
+// gitFetchEvidenceClass classifies the sanitized stderr once, under the same
+// usability gate as the retry decision: a buffer truncated mid-line and a
+// process that never reported an exit code carry no evidence.
+func gitFetchEvidenceClass(stderr limitedBuffer, err error) (gitexec.FailureClass, bool) {
+	var exit *exec.ExitError
+	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return "", false
+	}
+	return gitexec.ClassifyEvidence(SanitizeSecrets(stderr.String())), true
+}
+
 func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) error {
 	failure := &gitFetchFailure{diagnostic: gitCommandCause(stderr, err)}
+	failure.class, failure.evidenced = gitFetchEvidenceClass(stderr, err)
 	var exit *exec.ExitError
 	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() != 128 {
 		return failure
@@ -613,17 +637,12 @@ func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) er
 }
 
 func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
-	var exit *exec.ExitError
-	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
-		return false
-	}
-	detail := SanitizeSecrets(stderr.String())
-	return !gitPermanentFetch.MatchString(detail) &&
-		(gitTransientHTTP.MatchString(detail) || gitTransientNetwork.MatchString(detail))
+	class, ok := gitFetchEvidenceClass(stderr, err)
+	return ok && class == gitexec.FailureWaitable
 }
 
 func runIntakeGit(ctx context.Context, env []string, args ...string) (limitedBuffer, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := gitexec.Command(ctx, args...)
 	cmd.Env = env
 	cmd.WaitDelay = piWaitDelay
 	stderr := limitedBuffer{limit: 16 << 10}

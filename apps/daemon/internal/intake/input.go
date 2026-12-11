@@ -152,6 +152,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		}
 	}
 	r.Messages = append(r.Messages, inputMessage(in))
+	// A replacement input supersedes any in-flight attempt durably before the
+	// revision increments, keeping its recorded interruption timestamps stable.
+	r.closeRunningRuns(runInterrupted, "已收到新的需求输入，上次尝试未完成")
 	// A new discussion turn is a scope change: the previously approved
 	// create operation loses its dispatchable journal together with its
 	// approval, so no later approval can ever send the old persisted body.

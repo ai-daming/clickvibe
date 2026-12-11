@@ -61,6 +61,12 @@ The daemon owns all remote writes, including pushes, PR changes, and workflow re
 
 const leadReplyRecap = `本轮从人工答复恢复。第一项操作是提交一条用户可见的进度，用 1–2 句白话概括你对最新答复的理解和接下来的工作边界。省略私密细节和凭据。`
 
+const leadReplyContinuation = `If you take responsibility for a prior development question and no longer need a person
+to answer it, end the turn with {"status":"answer","summary":"<how work will proceed>","continue_work":true}
+while the work is in progress. This includes dispatching Workers and waiting for their results.
+Use a plain answer for a progress question that leaves the blocker in place, and needs_input
+for any new decision a person still has to make. Review and merge gates keep their own rules.`
+
 func leadReplyRecapPrompt(turnID int64, prompt string) string {
 	return fmt.Sprintf("%s\n用文件写入工具将复述保存到 $CLICKVIBE_WORKER_ROOT 中的临时文本文件，然后运行 cv-worker reply-recap --turn %d --message-file PATH。只传文件路径，避免在 shell 命令中写出复述正文。\n提交一次后立即继续正常工作，即使提交失败也继续。无需再次确认，也不要为此返回 needs_input。最终仍只返回规定的 JSON。\n\n%s", leadReplyRecap, turnID, prompt)
 }
@@ -185,13 +191,32 @@ input; you will receive their queued events together with the reply.
 Interpret every natural-language reply in its task context. The daemon mailbox
 identifies the originating phase and, when applicable, the specific attention.
 When a reply requests or authorizes implementation, dispatch Worker work
-and report done once the integrated change is verified. If the user reports an
-external prerequisite was handled, check the current evidence before advancing.
-If the evidence still shows a blocker, explain what remains and return
-{"status":"answer","summary":"<answer and concrete remaining blocker>"}.
-Also use answer for a pure question that leaves the existing decision, candidate
-and acceptance rules intact. If the exact recorded candidate is ready for
-independent re-review based on verified evidence, return
+and report done once the integrated change is verified. On a review_outcome with
+lead_coordination, reconcile the Reviewer's blocker with the user's prior decision
+and current evidence. Own the next action: fix stale GitHub metadata within the
+confirmed scope, obtain available verification evidence, or assign technical work
+to Workers. Use the existing CI repair handoff when the daemon reports failed checks.
+If the current Issue still contradicts a confirmed decision, carry out that edit
+even if a separate check is still pending. Use needs_input for the concrete action
+or decision that still requires a person after advancing the work you can do.
+Record a clear human decision that changes the Issue's acceptance criteria or
+their timing as authorization to update those criteria. A coordination event
+with human_input_id lets you record that authorization from the original reply
+if it is still applicable. Return answer with github_authorization listing
+the confirmed fields, then cite the recorded
+authorization_turn_id in github_edits on done. Verify the current GitHub text,
+preserve unrelated content and keep private replies out of the write.
+If the user reports an external prerequisite was handled, check the current
+evidence before advancing. A plain answer leaves any existing blocker in place.
+When your reply takes the open question back into your own processing — the
+user delegated it to you, or advancing the work you can do already covers it —
+return
+{"status":"answer","summary":"<what you took over and the work now running>","take_over":true}.
+take_over retires only an ordinary pending needs_input question and records no
+human authorization: a merge approval or an independent review verdict always
+requires the formal human submission and can never be taken over. A running
+Worker alone does not retire a question the user must still answer.
+If verified evidence shows the exact recorded candidate is ready for independent re-review, return
 {"status":"review","summary":"<why the recorded candidate is ready>"}.
 The daemon uses the existing review gate for review. Use done after implementation.
 Return
@@ -270,13 +295,33 @@ satisfy required CI gates, and every independent verification the Issue mandates
 stays required exactly as written. Pending checks alone do not justify duplicating
 their hosted jobs locally.`
 
-func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head string) string {
+// legacyVerdictInstruction is the exact pre-existing bare-JSON verdict
+// instruction; it keeps direct reviewerPrompt calls and legacy prompts
+// byte-compatible with the strict review.Parse decoder path.
+const legacyVerdictInstruction = `Return one JSON object, with no Markdown fences:
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}`
+
+// claudeVerdictInstruction replaces the bare-JSON example for Claude
+// reviewers, which receive the daemon's structured-output schema at the
+// terminal result instead. Ordinary prose stays allowed; the schema fields
+// are the authoritative verdict carrier, and the normal prompt rules —
+// including the APPROVE eligibility conditions — remain in force.
+const claudeVerdictInstruction = `Deliver the verdict using the provided output schema. Keep the two-layer
+Chinese Markdown report in summary and the user-facing brief in decisionBrief.
+Use baseline for the reviewed candidate HEAD. Include breakerState and
+scopeAudit when reporting an audit; APPROVE requires breakerState NORMAL or
+RELEASED and scopeAudit NOT_REQUIRED or COMPLETE. Include any findings and
+verification evidence in their corresponding fields.`
+
+func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, verdictInstruction string) string {
+	// Only a genuinely pending hosted-CI snapshot (#380) replaces the legacy
+	// green premise. Queue repositories override the premise entirely in
+	// queueAwareReviewerPrompt; this selection never returns a queue premise.
+	checksPremise := legacyReviewerChecks
 	if !pr.ChecksGreen && pr.ChecksPending {
-		// #380: only a genuinely pending hosted-CI snapshot replaces the
-		// legacy green premise; the queue premise stays queue-specific.
-		return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, pendingReviewerChecks)
+		checksPremise = pendingReviewerChecks
 	}
-	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, legacyReviewerChecks)
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, base, head, checksPremise, verdictInstruction)
 }
 
 // reviewerPromptWithChecks renders the reviewer prompt from the review gate's
@@ -284,7 +329,7 @@ func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs 
 // (#425): the prompt names the exact Git range so the reviewer reads the
 // committed change on demand from its detached worktree, keeping the first
 // turn inside the provider input limit for any diff size.
-func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise string) string {
+func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, base, head, checksPremise, verdictInstruction string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -316,8 +361,8 @@ retries on write operations, misleading recovery instructions, and missing failu
 Use the daemon run records for execution evidence. When a criterion describes a result of
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
-Return one JSON object, with no Markdown fences:
-{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[{"summary":"...","path":"internal/example.go","line":42}],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}],"verification":["go test ./internal/example — failed"]}
+%s
+
 Use APPROVE when the code, verification and acceptance criteria are all confirmed.
 Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
@@ -328,10 +373,9 @@ Give the concrete blocker and available numbers immediately after that. Say
 what happened in the same check on the base or say if the base was not checked.
 State whether the blocker is new, already present, or of unknown origin.
 Explain any necessary jargon.
-End with any useful decision, evidence, or external action still needed.
-If an example reply is helpful, give a short example in Chinese. The Lead
-receives the human reply, verifies the relevant facts, and decides what to do
-before a review can start. Existing review and merge gates still apply.
+End with the unresolved decision, missing evidence, or external action. The Lead
+coordinates follow-up before any human escalation. If a user decision is needed,
+ask for that decision directly. Existing review and merge gates still apply.
 Keep exact SHAs, run identifiers, and detailed logs in the full summary evidence.
 Use findings objects with a brief summary. For each verified anchor, include the
 repository-relative path and a single positive integer line on the right side
@@ -382,10 +426,21 @@ If a Git command fails or the evidence is missing or unreadable, report the
 exact command with a bounded, single-line, redacted cause as MISSING evidence
 plus the effective next step. Never fabricate results, never treat missing
 evidence as verified, and never bypass an approval or merge gate because of it.
-`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+`, checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
 		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
 		base, head, base, head, base, head, head, base, head, head)
+}
+
+// reviewerOutputSchema returns the daemon-owned structured-output schema
+// for the reviewer backend. Only Claude consumes the terminal
+// structured_output; every other backend gets an empty schema and keeps the
+// bare-JSON parser instruction.
+func reviewerOutputSchema(backend string) string {
+	if backend == config.BackendClaude {
+		return review.VerdictJSONSchema
+	}
+	return ""
 }
 
 func requirements(issue issue.Issue, steering []string, reply string) string {

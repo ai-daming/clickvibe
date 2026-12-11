@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
@@ -18,13 +19,13 @@ type IssueClient interface {
 	// creation. errors.Is(err, github.ErrIntakeIssueUnsent) positively proves
 	// the request never began and is the only typed basis for one automatic
 	// retry; every other outcome is ambiguous and must reconcile first.
-	CreateIntakeIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
+	CreateIntakeIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
 	// FindIntakeIssuesForReconciliation is the bounded pure marker lookup for
 	// unknown create outcomes. It is only ever called from unknown-create
 	// recovery with the exact recorded repository, marker and dispatch time.
-	FindIntakeIssuesForReconciliation(context.Context, config.Repo, string, time.Time) ([]github.IntakeIssue, error)
-	GetIntakeIssue(context.Context, config.Repo, int) (github.IntakeIssue, error)
-	ListIntakeIssues(context.Context, config.Repo) ([]github.IntakeIssue, error)
+	FindIntakeIssuesForReconciliation(context.Context, config.Repo, string, time.Time) ([]codehost.IntakeIssue, error)
+	GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error)
+	ListIntakeIssues(context.Context, config.Repo) ([]codehost.IntakeIssue, error)
 }
 
 type WorkerOptions struct {
@@ -33,6 +34,12 @@ type WorkerOptions struct {
 	Scan          func(string)
 	AttachmentDir string
 	DrainMode     func(context.Context) (string, error)
+	// AgentBackend / AgentProvider / AgentModel describe the configured
+	// identity of the backend for attempt telemetry. They are display-only:
+	// admission and auth never depend on them.
+	AgentBackend  string
+	AgentProvider string
+	AgentModel    string
 }
 
 func admitting(ctx context.Context, o WorkerOptions) bool {

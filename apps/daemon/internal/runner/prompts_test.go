@@ -59,7 +59,7 @@ func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	}
 	issue := discovery.Issue{Repo: "test/prompts", Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
 	// The prompt is hard-wrapped; match guidance on normalized whitespace.
-	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "base-sha", "head-sha")), " ")
+	prompt := strings.Join(strings.Fields(reviewerPrompt("skill", issue, pr, nil, store.Task{}, "base-sha", "head-sha", legacyVerdictInstruction)), " ")
 	for _, want := range []string{
 		// The frozen candidate binding and its rendered passing job stay attached.
 		"Frozen base SHA: base-sha",
@@ -88,7 +88,7 @@ func TestReviewerPromptUsesGateRangeInsteadOfAttachedDiff(t *testing.T) {
 	const patchLine = "@@ -1,2 +1,900 @@ unique removed hunk content"
 	pr := merge.PullRequest{Number: 42, HeadSHA: "snapshot-head", BaseSHA: "snapshot-base",
 		ChecksGreen: true, Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}}
-	prompt := reviewerPrompt("skill", discovery.Issue{Number: 7}, pr, nil, store.Task{}, "frozen-base", "frozen-head")
+	prompt := reviewerPrompt("skill", discovery.Issue{Number: 7}, pr, nil, store.Task{}, "frozen-base", "frozen-head", legacyVerdictInstruction)
 	// The prompt is hard-wrapped; match guidance on normalized whitespace.
 	prompt = strings.Join(strings.Fields(prompt), " ")
 	for _, want := range []string{
@@ -132,7 +132,7 @@ func TestReviewerPromptExampleParsesAuditEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "base-sha", "head-sha")
+	prompt := reviewerPrompt(skill, discovery.Issue{}, merge.PullRequest{}, nil, store.Task{}, "base-sha", "head-sha", legacyVerdictInstruction)
 	_, example, found := strings.Cut(prompt, "Return one JSON object, with no Markdown fences:\n")
 	if !found {
 		t.Fatal("reviewer prompt omitted the JSON verdict example")
@@ -418,6 +418,82 @@ func TestCiRepairBriefExternalBlockerNeedsInputContract(t *testing.T) {
 // Issue #418: for the usual repo config (no Git merge queue) the rendered
 // Lead prompt itself carries the ciRepairBrief escalation wording, so the
 // production inclusion path is covered, not just the standalone constant.
+// #435: the Claude verdict instruction names the provided output schema
+// without prohibiting ordinary prose, and the non-queue path still selects
+// the pending-CI premise when required checks are genuinely pending.
+func TestQueueAwareReviewerPromptClaudePremiseAndSchema(t *testing.T) {
+	issue := discovery.Issue{Repo: "test/prompts", Number: 435, Title: "Fixture", Body: "Fix it.", State: "open"}
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main",
+		Roles: config.Roles{Reviewer: config.Role{Backend: config.BackendClaude, Model: "claude"}}}
+	pending := merge.PullRequest{HeadSHA: "head-sha", ChecksGreen: false, ChecksPending: true,
+		Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "IN_PROGRESS"}}}
+	green := merge.PullRequest{HeadSHA: "head-sha", ChecksGreen: true,
+		Checks: []merge.CheckEvidence{{Name: "apps-daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}}
+
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+	// Ordinary non-queue repo with pending required checks: pending premise
+	// plus the structured Claude instruction, never the legacy JSON example.
+	prompt := norm(queueAwareReviewerPrompt(repo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"The required GitHub checks for this exact candidate are still pending",
+		"Deliver the verdict using the provided output schema",
+		"Include breakerState and scopeAudit when reporting an audit",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("Claude pending prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Return one JSON object") {
+		t.Fatal("Claude prompt kept the legacy bare-JSON instruction")
+	}
+	// Legacy green route keeps the Claude schema instruction too.
+	legacy := norm(queueAwareReviewerPrompt(repo, "skill", issue, green, nil, store.Task{}, "head-sha", "base-sha"))
+	if !strings.Contains(legacy, "Deliver the verdict using the provided output schema") ||
+		strings.Contains(legacy, "The required GitHub checks") || strings.Contains(legacy, "Return one JSON object") {
+		t.Fatalf("legacy Claude route lost the schema instruction or gained a wrong premise: %s", legacy)
+	}
+
+	// Legacy backends keep their exact pre-existing premise and instruction.
+	piRepo := repo
+	piRepo.Roles.Reviewer = config.Role{Backend: config.BackendPi, Model: "test-model"}
+	piPending := norm(queueAwareReviewerPrompt(piRepo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"The required GitHub checks for this exact candidate are still pending",
+		"Return one JSON object, with no Markdown fences",
+	} {
+		if !strings.Contains(piPending, want) {
+			t.Fatalf("legacy pending reviewer prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(piPending, "provided output schema") {
+		t.Fatal("legacy backend prompt wrongly received the Claude schema instruction")
+	}
+
+	// Native Git merge queue: the queue premise stays and Claude keeps the
+	// structured instruction; the pending premise never appears.
+	queueRepo := repo
+	queueRepo.GitMergeQueue = &config.GitMergeQueue{}
+	queuePrompt := norm(queueAwareReviewerPrompt(queueRepo, "skill", issue, pending, nil, store.Task{}, "head-sha", "base-sha"))
+	for _, want := range []string{
+		"This repository uses the native Git merge queue",
+		"Deliver the verdict using the provided output schema",
+	} {
+		if !strings.Contains(queuePrompt, want) {
+			t.Fatalf("queue Claude prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(queuePrompt, "The required GitHub checks") {
+		t.Fatal("queue prompt wrongly carried the pending-CI premise")
+	}
+	queuePi := piRepo
+	queuePi.GitMergeQueue = &config.GitMergeQueue{}
+	queuePiPrompt := norm(queueAwareReviewerPrompt(queuePi, "skill", issue, green, nil, store.Task{}, "head-sha", "base-sha"))
+	if !strings.Contains(queuePiPrompt, "This repository uses the native Git merge queue") ||
+		!strings.Contains(queuePiPrompt, "Return one JSON object") {
+		t.Fatalf("queue Pi prompt lost its premise or formatting guidance: %s", queuePiPrompt)
+	}
+}
+
 func TestLeadPromptIncludesCiRepairExternalBlockerWording(t *testing.T) {
 	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
 	issue := discovery.Issue{Repo: repo.Repo, Number: 418, Title: "Fixture", Body: "Fix it.", State: "open"}

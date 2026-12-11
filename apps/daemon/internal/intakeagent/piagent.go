@@ -20,11 +20,14 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // PiOptions configures the runtime Pi coding agent.
 type PiOptions struct {
-	// Model is the provider-qualified model id; empty uses DefaultPiModel.
+	// Model is the provider-qualified model id. Empty falls back to
+	// DefaultPiModel only for the legacy (Connection == nil) path; an
+	// explicit connection requires a concrete, non-"default" model.
 	Model string
 	// WorkCacheDir hosts per-repo bare git caches
 	// (<work_cache_dir>/<owner>__<repo>/repo.git). Required.
@@ -32,7 +35,7 @@ type PiOptions struct {
 	// SkillsDir optionally overrides the embedded intake protocols.
 	SkillsDir string
 	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
-	// Fetch attempts and backoffs share a ceiling of 30 seconds.
+	// Fetch attempts and backoffs share the bounded retry ceiling of gitFetchTimeout.
 	Timeout time.Duration
 	// FetchMinInterval throttles ordinary `git fetch` per repo and branch (default 60s).
 	FetchMinInterval time.Duration
@@ -42,7 +45,44 @@ type PiOptions struct {
 	// credential variables are never passed.
 	PassEnv []string
 	Proxy   config.Proxy
+	// Connection optionally selects a non-native model provider endpoint
+	// for backends that support one (Claude). Nil uses the backend's
+	// native provider credentials from the ambient environment.
+	Connection *ModelConnection
+	// Env is the explicit environment map used to resolve connection
+	// credentials; nil falls back to the daemon's native environment.
+	Env map[string]string
 }
+
+// ModelConnection selects one remote model provider endpoint. Protocol is
+// one of the canonical wire protocols accepted by the target backend
+// (Pi: openai-completions, openai-responses, anthropic-messages; Codex:
+// openai-responses; Claude: anthropic-messages); BaseURL overrides the
+// provider endpoint and CredentialEnv names the environment variable
+// (resolved from the explicit env map given to the backend constructor)
+// holding the provider key. GitHub credential variables and daemon-namespaced
+// names are rejected as CredentialEnv.
+type ModelConnection struct {
+	Protocol      string
+	BaseURL       string
+	CredentialEnv string
+}
+
+// Supported explicit-connection protocols for Pi. Only the canonical Pi
+// wire-protocol ids are accepted; legacy aliases were removed.
+var piConnectionProtocols = map[string]string{
+	"openai-completions": "openai-completions",
+	"openai-responses":   "openai-responses",
+	"anthropic-messages": "anthropic-messages",
+}
+
+// piConnectionCredentialEnv is the only variable carrying the selected
+// provider key into the Pi process when an explicit connection is used.
+const piConnectionCredentialEnv = "CLICKVIBE_INTAKE_PROVIDER_KEY"
+
+// piConnectionProvider is the models.json provider id for the explicit
+// intake connection.
+const piConnectionProvider = "clickvibe-intake"
 
 // Attachment reading bounds.
 const (
@@ -66,6 +106,8 @@ type PiAgent struct {
 	fetchMin   time.Duration
 	passEnv    []string
 	proxy      config.Proxy
+	conn       *ModelConnection
+	env        map[string]string
 	bin        string // overridable for tests
 	githubRepo func(repo string) string
 
@@ -87,7 +129,9 @@ type fetchKey struct {
 // NewPiAgent returns a Pi-backed Agent.
 func NewPiAgent(opts PiOptions) *PiAgent {
 	model := opts.Model
-	if model == "" {
+	if model == "" && opts.Connection == nil {
+		// Legacy default applies only without an explicit connection; an
+		// explicit connection must carry a concrete model and fails closed.
 		model = DefaultPiModel
 	}
 	timeout := opts.Timeout
@@ -104,6 +148,8 @@ func NewPiAgent(opts PiOptions) *PiAgent {
 		skillsDir:  opts.SkillsDir,
 		timeout:    timeout,
 		fetchMin:   fetchMin,
+		conn:       opts.Connection,
+		env:        opts.Env,
 		passEnv:    append([]string(nil), opts.PassEnv...),
 		proxy:      opts.Proxy,
 		bin:        "pi",
@@ -176,7 +222,11 @@ func (p *PiAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	prompt := buildIntakePrompt(req, skipped, protocols)
 	args := piIntakeArgs(p.model, guardPath(snap))
-	out, err := p.runPi(ctx, snap, args, prompt, fileArgs, rootsEnv(roots), req.reportProgress)
+	stage := "clarification"
+	if req.phase == phaseSummary {
+		stage = "summary"
+	}
+	out, err := p.runPi(ctx, snap, args, prompt, fileArgs, rootsEnv(roots), req.reportProgress, observeWithStage(req.Observe, stage))
 	if err != nil {
 		return Result{}, err
 	}
@@ -235,7 +285,7 @@ func (p *PiAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, 
 	defer os.RemoveAll(tmp)
 	_ = os.Chmod(tmp, 0o700)
 
-	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), buildDedupePrompt(req), nil, nil, nil)
+	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), buildDedupePrompt(req), nil, nil, nil, observeWithStage(req.Observe, "dedupe"))
 	if err != nil {
 		return DedupeResult{}, err
 	}
@@ -332,7 +382,9 @@ type snapshotStageError struct {
 func (e *snapshotStageError) Error() string { return "pi: " + e.stage + ": " + e.cause.Error() }
 func (e *snapshotStageError) Unwrap() error { return e.cause }
 
-const explicitBranchPrepareTimeout = 30 * time.Second
+// An explicitly selected branch also needs time for validation and snapshot
+// preparation around the fetch.
+const explicitBranchPrepareTimeout = gitFetchTimeout + 30*time.Second
 
 func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir string, explicit bool) (snap string, cleanup func(), err error) {
 	var checkedBranch string
@@ -421,7 +473,7 @@ func (p *PiAgent) prepareBranch(ctx context.Context, repo, branch, ghConfigDir s
 	// fully buffered and symlink/hardlink entries are skipped entirely.
 	ectx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ectx, "git", "-C", bare, "archive", "--format=tar", "--", "refs/heads/"+branch)
+	cmd := gitexec.Command(ectx, "-C", bare, "archive", "--format=tar", "--", "refs/heads/"+branch)
 	cmd.Env = p.proxy.ApplyEnv(gitEnv(ghConfigDir))
 	cmd.WaitDelay = piWaitDelay
 	stderr := limitedBuffer{limit: 16 << 10}
@@ -496,7 +548,7 @@ func validateBranch(ctx context.Context, branch string) error {
 	}
 	gitCtx, cancel := context.WithTimeout(ctx, refFormatTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git", "check-ref-format", "--branch", branch)
+	cmd := gitexec.Command(gitCtx, "check-ref-format", "--branch", branch)
 	cmd.Env = append(gitEnv(""), "LC_ALL=C")
 	stderr := limitedBuffer{limit: 16 << 10}
 	cmd.Stderr = &stderr
@@ -543,64 +595,85 @@ func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) e
 	return errors.New(gitCommandCause(stderr, err))
 }
 
-const gitFetchTimeout = 30 * time.Second
+const gitFetchTimeout = 10 * time.Minute
 
 func (p *PiAgent) fetch(ctx context.Context, ghConfigDir, bare, ref string) error {
-	ctx, cancel := context.WithTimeout(ctx, min(p.timeout, gitFetchTimeout))
+	ctx, cancel := context.WithTimeout(ctx, gitFetchTimeout)
 	defer cancel()
 	args := append(gitAuthArgs(), "-C", bare, "fetch", "--no-tags", "--prune", "origin", ref)
 	// Failure classification matches Git's C-locale diagnostics.
 	env := append(p.proxy.ApplyEnv(gitEnv(ghConfigDir)), "LC_ALL=C")
-	backoff := [...]time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 	var lastDiagnostic string
-	for attempt := 0; ; attempt++ {
-		stderr, err := runIntakeGit(ctx, env, args...)
-		if ctxErr := ctx.Err(); ctxErr != nil {
+	interruptedInAttempt := false
+	fetchErr := gitexec.RetryReadWithAttemptTimeout(ctx, gitexec.TransferAttemptTimeout(ctx), nil, func(attemptCtx context.Context, _ int) (bool, error) {
+		stderr, err := runIntakeGit(attemptCtx, env, args...)
+		if ctxErr := attemptCtx.Err(); ctxErr != nil {
+			interruptedInAttempt = ctx.Err() != nil
 			if detail := gitStderrDiagnostic(stderr, true); detail != "" {
-				return fmt.Errorf("%w: %s", ctxErr, detail)
+				lastDiagnostic = detail
 			}
 			if lastDiagnostic != "" {
-				return fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
+				return false, fmt.Errorf("%w: %s", ctxErr, lastDiagnostic)
 			}
-			return ctxErr
+			return false, ctxErr
 		}
 		if err == nil {
-			return nil
+			return false, nil
 		}
-		if attempt == len(backoff) || !transientGitFetchFailure(stderr, err) {
-			return classifyGitFetchFailure(stderr, err, ref)
+		retry := transientGitFetchFailure(stderr, err)
+		if retry {
+			lastDiagnostic = gitStderrDiagnostic(stderr, false)
 		}
-		lastDiagnostic = gitStderrDiagnostic(stderr, false)
-		timer := time.NewTimer(backoff[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			if lastDiagnostic != "" {
-				return fmt.Errorf("retry backoff: %w: %s", ctx.Err(), lastDiagnostic)
-			}
-			return fmt.Errorf("retry backoff: %w", ctx.Err())
-		case <-timer.C:
-		}
+		return retry, classifyGitFetchFailure(stderr, err, ref)
+	})
+	if ctx.Err() != nil && fetchErr != nil && !interruptedInAttempt && lastDiagnostic != "" {
+		// Wrap the retry loop's error, not the bare context error: the
+		// rendered message is unchanged, and the class the loop attached to
+		// the expired budget stays on the returned failure.
+		return fmt.Errorf("retry backoff: %w: %s", fetchErr, lastDiagnostic)
 	}
+	return fetchErr
 }
 
 var (
-	gitProxyAuth        = regexp.MustCompile(`(?m)^fatal: unable to access .*?: CONNECT tunnel failed, response 407\r?$`)
-	gitTransientHTTP    = regexp.MustCompile(`(?m)^(?:(?:fatal: unable to access .*?: )?The requested URL returned error: 50[234]\r?$|error: RPC failed; HTTP 50[234](?:[[:blank:]\r]|$)|fatal: unable to access .*?: CONNECT tunnel failed, response 50[234]\r?$)`)
-	gitTransientNetwork = regexp.MustCompile(`(?mi)^fatal: unable to access .*?: (?:connection reset by peer|recv failure: connection reset by peer|temporary failure in name resolution|(?:operation|connection) timed out\b[^\r\n]*)$`)
-	gitPermanentFetch   = regexp.MustCompile(`(?i)authentication|authorization failed|could not read (?:username|password)|access denied|permission denied|repository not found|couldn't find remote ref|certificate|returned error: (?:401|403|404|407)\b|HTTP (?:401|403|404|407)\b|CONNECT tunnel failed, response (?:401|403|404|407)\b`)
+	gitProxyAuth = regexp.MustCompile(`(?m)^fatal: unable to access .*?: CONNECT tunnel failed, response 407\r?$`)
 )
 
 type gitFetchFailure struct {
 	diagnostic string
 	reason     error
+	// class is the external-failure class the captured stderr proved;
+	// evidenced is false when that evidence was not usable.
+	class     gitexec.FailureClass
+	evidenced bool
 }
 
 func (e *gitFetchFailure) Error() string { return e.diagnostic }
 func (e *gitFetchFailure) Unwrap() error { return e.reason }
 
+// FailureClass reports the class the sanitized stderr proved, so every
+// reader between the fetch and a pause gate reads one classification
+// instead of re-deriving it.
+func (e *gitFetchFailure) FailureClass() (gitexec.FailureClass, bool) {
+	return e.class, e.evidenced
+}
+
+var _ gitexec.Classified = (*gitFetchFailure)(nil)
+
+// gitFetchEvidenceClass classifies the sanitized stderr once, under the same
+// usability gate as the retry decision: a buffer truncated mid-line and a
+// process that never reported an exit code carry no evidence.
+func gitFetchEvidenceClass(stderr limitedBuffer, err error) (gitexec.FailureClass, bool) {
+	var exit *exec.ExitError
+	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return "", false
+	}
+	return gitexec.ClassifyEvidence(SanitizeSecrets(stderr.String())), true
+}
+
 func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) error {
 	failure := &gitFetchFailure{diagnostic: gitCommandCause(stderr, err)}
+	failure.class, failure.evidenced = gitFetchEvidenceClass(stderr, err)
 	var exit *exec.ExitError
 	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() != 128 {
 		return failure
@@ -618,17 +691,12 @@ func classifyGitFetchFailure(stderr limitedBuffer, err error, refspec string) er
 }
 
 func transientGitFetchFailure(stderr limitedBuffer, err error) bool {
-	var exit *exec.ExitError
-	if stderr.limitExceeded || !errors.As(err, &exit) || exit.ExitCode() < 0 {
-		return false
-	}
-	detail := SanitizeSecrets(stderr.String())
-	return !gitPermanentFetch.MatchString(detail) &&
-		(gitTransientHTTP.MatchString(detail) || gitTransientNetwork.MatchString(detail))
+	class, ok := gitFetchEvidenceClass(stderr, err)
+	return ok && class == gitexec.FailureWaitable
 }
 
 func runIntakeGit(ctx context.Context, env []string, args ...string) (limitedBuffer, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := gitexec.Command(ctx, args...)
 	cmd.Env = env
 	cmd.WaitDelay = piWaitDelay
 	stderr := limitedBuffer{limit: 16 << 10}
@@ -770,9 +838,13 @@ func (p *PiAgent) piEnv(extra [][2]string) []string {
 	}
 	var out []string
 	for _, name := range p.passEnv {
-		if v, ok := os.LookupEnv(name); ok && !allowed[name] {
-			allowed[name] = true
-			out = append(out, name+"="+v)
+		// With an explicit connection only the selected credential is
+		// injected; unrelated provider keys must never reach the process.
+		if p.conn == nil {
+			if v, ok := os.LookupEnv(name); ok && !allowed[name] {
+				allowed[name] = true
+				out = append(out, name+"="+v)
+			}
 		}
 	}
 	for _, kv := range os.Environ() {
@@ -825,13 +897,103 @@ func piDedupeArgs(model string) []string {
 	}
 }
 
+// resolveConnection validates the explicit connection before any process
+// launch: supported protocol, endpoint, concrete model, credential name,
+// and a resolvable key. It returns the protocol API id and the selected
+// key. Failure is unconditional even when ambient provider keys are present.
+func (p *PiAgent) resolveConnection() (api, key string, err error) {
+	get := func(name string) string {
+		if p.env != nil {
+			return p.env[name]
+		}
+		return os.Getenv(name)
+	}
+	c := p.conn
+	api, ok := piConnectionProtocols[c.Protocol]
+	if !ok {
+		return "", "", fmt.Errorf("unsupported protocol %q", c.Protocol)
+	}
+	if c.BaseURL == "" {
+		return "", "", errors.New("endpoint required")
+	}
+	if p.model == "" || p.model == "default" {
+		return "", "", errors.New("model required")
+	}
+	if credentialEnvForbidden(c.CredentialEnv) {
+		return "", "", errors.New("credential env forbidden")
+	}
+	if c.CredentialEnv == "" {
+		return "", "", errors.New("credential env required")
+	}
+	key = get(c.CredentialEnv)
+	if key == "" {
+		return "", "", fmt.Errorf("credential %s unavailable", c.CredentialEnv)
+	}
+	return api, key, nil
+}
+
+// piConnectionAgentDir writes a private agent directory holding a 0600
+// models.json that declares the explicit intake provider. The key itself is
+// never written to disk: models.json references the env variable.
+func (p *PiAgent) piConnectionAgentDir(api string) (dir string, err error) {
+	dir, err = os.MkdirTemp("", "clickvibe-pi-agent-")
+	if err != nil {
+		return "", err
+	}
+	// Capture the actual created directory: the empty-string error returns
+	// below overwrite the named result, so the deferred cleanup must remove
+	// the real path, not the blanked one.
+	created := dir
+	defer func() {
+		if err != nil {
+			os.RemoveAll(created)
+		}
+	}()
+	type modelEntry struct {
+		ID string `json:"id"`
+	}
+	c := p.conn
+	cfg := map[string]any{
+		"providers": map[string]any{
+			piConnectionProvider: map[string]any{
+				"baseUrl": c.BaseURL,
+				"apiKey":  "$" + piConnectionCredentialEnv,
+				"api":     api,
+				"models":  []modelEntry{{ID: p.model}},
+			},
+		},
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models.json"), data, 0o600); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// observeWithStage binds an observation lifecycle stage to the caller's
+// Observe callback; nil stays nil so no event stream is requested.
+func observeWithStage(observe func(Observation), stage string) func(Observation) {
+	if observe == nil {
+		return nil
+	}
+	return func(o Observation) {
+		o.Stage = stage
+		observe(o)
+	}
+}
+
 // runPi executes one bounded Pi invocation. Input order is exactly the CLI
 // contract: options, then `--`, then the @file inputs as the final argv
 // elements. The prompt itself is delivered via stdin (Pi's initial-message
 // handling combines stdin with @file inputs), so arbitrarily long intake
 // history can never hit the per-argv size limit and chat content can never
-// parse as option flags. Stdout/stderr are bounded.
-func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string, report func(agentProgress)) ([]byte, error) {
+// parse as option flags. Stdout/stderr are bounded. The JSON event stream is
+// used only when progress reporting or observations are requested; without
+// either callback the plain print output is preserved.
+func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string, report func(agentProgress), observe func(Observation)) ([]byte, error) {
 	bin := p.bin
 	if bin == "" {
 		bin = "pi"
@@ -839,10 +1001,35 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	if len(prompt) > maxPromptBytes {
 		return nil, fmt.Errorf("pi: prompt exceeds %d bytes", maxPromptBytes)
 	}
+	if p.conn != nil {
+		api, key, err := p.resolveConnection()
+		if err != nil {
+			return nil, fmt.Errorf("pi: explicit connection misconfigured: %v", err)
+		}
+		dir, err := p.piConnectionAgentDir(api)
+		if err != nil {
+			return nil, fmt.Errorf("pi: private agent directory unavailable")
+		}
+		defer os.RemoveAll(dir)
+		extraEnv = append(append([][2]string(nil), extraEnv...),
+			[2]string{"PI_CODING_AGENT_DIR", dir},
+			[2]string{piConnectionCredentialEnv, key},
+		)
+	}
 	argv := make([]string, 0, len(base)+len(fileArgs)+1)
 	argv = append(argv, base...)
-	if report != nil {
+	streaming := report != nil || observe != nil
+	if streaming {
 		argv = append(argv, "--mode", "json")
+	}
+	// The explicit connection reroutes the model selector to the private
+	// clickvibe-intake provider declared in models.json.
+	if p.conn != nil {
+		for i := 1; i < len(argv); i++ {
+			if argv[i-1] == "--model" {
+				argv[i] = piConnectionProvider + "/" + p.model
+			}
+		}
 	}
 	argv = append(argv, "--")
 	argv = append(argv, fileArgs...)
@@ -868,17 +1055,20 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	cmd.Stderr = &stderr
 	var runErr error
 	var streamErr error
-	if report == nil {
+	if !streaming {
 		cmd.Stdout = &stdout
 		runErr = cmd.Run()
 	} else {
+		if report == nil {
+			report = func(agentProgress) {}
+		}
 		stream, err := cmd.StdoutPipe()
 		if err != nil {
 			return nil, fmt.Errorf("pi: open event stream: %w", err)
 		}
 		defer stream.Close()
 		if runErr = cmd.Start(); runErr == nil {
-			streamErr = readPiEvents(stream, &stdout, report)
+			streamErr = readPiEvents(stream, &stdout, report, observe)
 			if streamErr != nil {
 				_ = stream.Close()
 			}
@@ -924,12 +1114,19 @@ const piWaitDelay = time.Second
 // Pi emits newline-delimited events. Limit buffering even for a large tool
 // result or an end-of-run event containing all earlier turns. Only the last
 // assistant message supplies the text passed to the intake JSON validator.
-func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProgress)) error {
+// Assistant message_end events also carry observation telemetry: the model
+// id and usage counts, summed across assistant turns and reported once at
+// end of stream (only when an observation callback was requested). The
+// model is never claimed from configuration alone.
+func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProgress), observe func(Observation)) error {
 	reader := bufio.NewReaderSize(stream, 2<<20)
+	var model string
+	var tokensIn, tokensOut int
+	var sawIn, sawOut bool
 	for {
 		line, partial, err := reader.ReadLine()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
@@ -956,7 +1153,12 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 			Message struct {
 				Role       string `json:"role"`
 				StopReason string `json:"stopReason"`
-				Content    []struct {
+				Model      string `json:"model"`
+				Usage      struct {
+					Input  *int `json:"input"`
+					Output *int `json:"output"`
+				} `json:"usage"`
+				Content []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"content"`
@@ -985,6 +1187,17 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 			if event.Message.Role != "assistant" {
 				continue
 			}
+			if event.Message.Model != "" {
+				model = event.Message.Model
+			}
+			if u := event.Message.Usage; u.Input != nil {
+				tokensIn += *u.Input
+				sawIn = true
+			}
+			if u := event.Message.Usage; u.Output != nil {
+				tokensOut += *u.Output
+				sawOut = true
+			}
 			*output = limitedBuffer{limit: output.limit}
 			for _, content := range event.Message.Content {
 				if content.Type == "text" {
@@ -1000,6 +1213,22 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 			}
 		}
 	}
+	// Emit once at end of stream. The terminal agent_end event is not used:
+	// it repeats every earlier turn (often exceeding the read limit when
+	// images were involved), and end-of-stream already implies the run ended.
+	if observe != nil {
+		obs := Observation{Model: model}
+		if sawIn {
+			in := tokensIn
+			obs.TokensIn = &in
+		}
+		if sawOut {
+			out := tokensOut
+			obs.TokensOut = &out
+		}
+		observe(obs)
+	}
+	return nil
 }
 
 func toolProgress(name, path string, finished, failed bool) agentProgress {

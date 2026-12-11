@@ -56,8 +56,13 @@ func unpack(row store.IntakeRow) (record, error) {
 }
 
 // pack encodes a session record into the row, keeping the indexed status
-// column in sync with the record.
+// column in sync with the record. Leaving the states where a backend call
+// can be in flight settles any running attempt exactly once, right in the
+// same persisted write.
 func pack(row *store.IntakeRow, r record) error {
+	if r.Session.Status != statusProcessing && r.Session.Status != statusRetrying {
+		r.closeRunningRuns(runInterrupted, "会话已离开处理状态，未收到该尝试的完成结果")
+	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("encode intake session %s: %w", row.ID, err)

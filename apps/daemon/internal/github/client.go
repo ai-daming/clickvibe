@@ -15,6 +15,8 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 type Client struct {
@@ -73,13 +75,6 @@ func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
 }
 
-// IsTransientPRBodyUpdate reports an uncertain write outcome. The caller
-// must reconcile the PR before attempting another update.
-func IsTransientPRBodyUpdate(err error) bool {
-	var exit *commandError
-	return errors.As(err, &exit) && exit.transientPRBodyUpdate
-}
-
 var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
 
 // prBodyAwaitingHeadersPattern recognizes HTTP client timeouts that fired
@@ -100,21 +95,20 @@ func isTransientPRBodyStderr(message string) bool {
 
 const stderrSummaryLimit = 240
 
-var transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+var (
+	// transientStderrPattern is the PR-body reconciliation vocabulary, a
+	// separate eligibility question from the shared failure class below.
+	transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+	// httpClientErrorPattern also serves the CI evidence retry gate in
+	// ci_diagnostics.go.
+	httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
+)
 
-// Permanent statuses must never be replayed, even when the same stderr also
-// carries a transient-looking keyword.
-var permanentStderrPattern = regexp.MustCompile(`(?i)\bhttp 4(?:00|01|03|04|22)\b`)
-
-var graphQLServerErrorPattern = regexp.MustCompile(`(?i)\bgraphql: something went wrong while executing your query\b`)
-var httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
-
+// isTransientCLIError reads the GET transiency of one gh stderr through the
+// shared classifier, so every layer classifies the same evidence the same
+// way, including rate limits (HTTP 429 and a rate-limited 403).
 func isTransientCLIError(stderr string) bool {
-	message := strings.Join(strings.Fields(stderr), " ")
-	if graphQLServerErrorPattern.MatchString(message) {
-		return !httpClientErrorPattern.MatchString(message)
-	}
-	return !permanentStderrPattern.MatchString(message) && transientStderrPattern.MatchString(message)
+	return gitexec.ClassifyCLIEvidence(stderr) == gitexec.FailureWaitable
 }
 
 // sanitizeCLIError folds a gh stderr into a single-line summary safe to embed
@@ -154,14 +148,19 @@ func mapControlsToSpace(detail string) string {
 }
 
 // Command runs one executable invocation, single-shot. Cancellation (parent
-// context or the command's own 60s budget) and exit failures surface as typed
-// Diagnostic values (see diagnostic.go) that keep the context/exit identity
-// and the latest bounded redacted stderr; the raw source never rides the
-// error text. Spawn failures stay untyped local errors without an egress
+// context or the command's own two-minute budget) and exit failures surface as
+// typed Diagnostic values (see diagnostic.go) that keep the context/exit
+// identity and the latest bounded redacted stderr; the raw source never rides
+// the error text. Spawn failures stay untyped local errors without an egress
 // diagnostic: no gh process ran, so there is no CLI evidence to hand off.
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
 	return c.commandWithResult(ctx, repo, ModeSingle, 1, nil, executable, args...)
 }
+
+// commandTimeout bounds one invocation. A slow but healthy route takes tens of
+// seconds per request, and cutting off a write that was about to complete
+// leaves its outcome unknown, so the budget keeps two minutes.
+const commandTimeout = 2 * time.Minute
 
 // commandWithResult lets an operation consume an expected nonzero result
 // before it is reported as a diagnostic.
@@ -175,12 +174,10 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, executable, args...)
-	cmd.Env = c.Environment(repo)
-	cmd.WaitDelay = 2 * time.Second
+	cmd := ghcli.Command(ctx, executable, c.Environment(repo), 2*time.Second, args...)
 	var stdout bytes.Buffer
 	var stderr StderrCapture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -257,19 +254,27 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 // (the initial run plus two retries) with short production backoffs.
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
+// readRetryDelays returns the read-only backoffs shared by runReadOnly and
+// the CI evidence reads; tests point retryDelays at fast delays.
+func (c *Client) readRetryDelays() [2]time.Duration {
+	if c.retryDelays != nil {
+		return *c.retryDelays
+	}
+	return defaultReadRetryDelays
+}
+
 // runReadOnly executes a gh command that is safe to repeat (pure reads) and
 // retries transient CLI failures within the retry budget. Cancellation in any
 // window — at loop entry, in flight, around command completion, or during the
 // backoff wait — surfaces exactly one typed abort carrying the context
 // identity and the latest failed attempt's evidence (exit status, bounded
 // redacted stderr, intact source when captured); the abort event is reported
-// at most once per cancellation. Writes must never run through this wrapper:
-// replaying them could duplicate irreversible side effects.
+// at most once per cancellation. Each attempt keeps the command budget, so on
+// a slow route one read can hold for up to three of them; the caller's
+// context still bounds the whole loop. Writes must never run through this
+// wrapper: replaying them could duplicate irreversible side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
-	delays := defaultReadRetryDelays
-	if c.retryDelays != nil {
-		delays = *c.retryDelays
-	}
+	delays := c.readRetryDelays()
 	var last *commandError // latest failed attempt's evidence across the loop
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {

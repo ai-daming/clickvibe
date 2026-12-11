@@ -17,10 +17,27 @@ type PiTurns struct {
 	active  int
 	paused  bool
 	changed chan struct{}
+
+	// fbMu guards the lazily created daemon-wide rate-limit cooldown shared
+	// by every opted-in Pi Worker, including detached Pi processes.
+	fbMu     sync.Mutex
+	cooldown *PiCooldown
 }
 
 func NewPiTurns(limit int) *PiTurns {
 	return &PiTurns{limit: limit, changed: make(chan struct{})}
+}
+
+// piCooldown returns the daemon-wide Pi rate-limit cooldown shared by all
+// sessions. The first caller fixes the persistence location; daemons pass
+// their state directory, tests may pass "" for memory-only sharing.
+func (p *PiTurns) piCooldown(stateDir string) *PiCooldown {
+	p.fbMu.Lock()
+	defer p.fbMu.Unlock()
+	if p.cooldown == nil {
+		p.cooldown = newPiCooldown(piCooldownPath(stateDir))
+	}
+	return p.cooldown
 }
 
 // SetLimit resizes the shared cap in place; config validation guarantees a

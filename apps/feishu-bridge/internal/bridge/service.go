@@ -63,6 +63,13 @@ type Message struct {
 	MentionsOthers bool
 	HasAttachments bool
 	CreatedAt      time.Time
+	// ParentID is the Feishu parent message id when this message physically
+	// quotes another message of the topic (empty for ordinary topic posts).
+	// The inbound fence resolves it against the durable attention notice
+	// receipts so a superseded notice's reply can never answer a newer
+	// attention (issue #440); unknown parents keep ordinary topic-root
+	// semantics unchanged.
+	ParentID string
 }
 
 // Service wires the bridge behaviour. All fields are required unless

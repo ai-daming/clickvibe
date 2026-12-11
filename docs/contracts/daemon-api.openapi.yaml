@@ -1302,6 +1302,27 @@ components:
         issue_url: { type: string }
         issue_reused: { type: boolean }
         error: { type: string }
+        runs: { type: [array, 'null'], items: { $ref: '#/components/schemas/IntakeRun' } }
+    IntakeRun:
+      type: object
+      required: [phase, status, started_at]
+      description: 一次后台模型尝试的持久化遥测记录；按时间正序追加。
+      properties:
+        phase: { type: string, enum: [clarification, summary, dedupe] }
+        status: { type: string, enum: [running, ok, failed, interrupted] }
+        started_at: { type: integer, format: int64 }
+        finished_at: { type: integer, format: int64 }
+        backend: { type: string }
+        provider: { type: string }
+        model: { type: string, description: 配置的模型。 }
+        actual_model:
+          type: string
+          description: 后端实际回报的模型；未回报时缺省。
+        tokens_in: { type: integer, description: 输入 Token 用量；未回报时缺省。 }
+        tokens_out: { type: integer, description: 输出 Token 用量；未回报时缺省。 }
+        cause:
+          type: string
+          description: 有界的单行脱敏失败原因；不含凭据或原始输出。
     MaintenanceOptions:
       type: array
       maxItems: 10

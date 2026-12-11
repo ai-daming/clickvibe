@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const (
@@ -200,7 +202,7 @@ func (git gitReader) command(ctx context.Context, args ...string) *exec.Cmd {
 		"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
 		"-c", "core.ignoreStat=false", "-c", "core.fileMode=true",
 		"-c", "core.trustctime=true", "-c", "core.checkStat=default"}
-	cmd := exec.CommandContext(ctx, "git", append(flags, args...)...)
+	cmd := gitexec.Command(ctx, append(flags, args...)...)
 	cmd.Dir = git.dir
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",

@@ -123,31 +123,15 @@ const resolvedRepliesQuery = `SELECT reply FROM (
 	)
 	ORDER BY ts DESC, id DESC, mbox DESC LIMIT ?`
 
-// ResolvedReplies is the transaction-scoped read backing the outbound audit
-// privacy envelope: a pause producer loads the latest task and this reply
-// history INSIDE its own transaction, so the sanitized pause evidence is
-// bound in the same atomic commit as the attention (issue #224). Same
-// contract as Store.ResolvedReplies — a pure local read, newest first,
-// bounded to limit; never returns open attention prompts, never mutates.
-func (tx *Tx) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	// The context is part of the envelope's ReplySource signature; the
-	// transaction's own lifetime governs the statement.
-	_ = ctx
-	return scanResolvedReplies(tx.Query(resolvedRepliesQuery, taskID, taskID, limit))
-}
-
-// ResolvedReplies returns the response texts recorded on the task's resolved
-// attentions, newest first, bounded to limit entries. These are the earlier
-// human replies and merge-queue feedback that hitl.Apply overwrote on the
-// task row but that stay durable here; the outbound audit privacy envelope
-// reads them so a historical reply quoted back by a later reviewer report
-// cannot reach GitHub. A pure local read of existing rows — no scheduling
-// semantics, no remote calls — it never returns open attention prompts and
-// never mutates anything. The caller bounds usage: a result of exactly limit
-// entries says nothing about older rows beyond the cut.
+// ResolvedReplies returns the private human reply texts recorded on the
+// task's resolved attentions plus the retained Lead-mailbox human replies,
+// newest first, bounded to limit entries. This is the narrowly scoped local
+// read backing the metadata write-authorization screen: a historical reply
+// quoted back by a later proposed edit must never be written to GitHub.
+// A pure local read of existing rows — no scheduling semantics, no remote
+// calls — it never returns open attention prompts and never mutates
+// anything. The caller bounds usage: a result of exactly limit entries says
+// nothing about older rows beyond the cut.
 func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
 	if limit <= 0 {
 		return nil, nil

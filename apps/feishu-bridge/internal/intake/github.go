@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/ai-daming/clickvibe/apps/internal/ghcli"
 )
 
 // IssueRef identifies one GitHub issue.
@@ -199,10 +201,8 @@ func (g *GH) runCapture(ctx context.Context, env []string, stdin []byte, args ..
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, args...)
-	cmd.Env = env
+	cmd := ghcli.Command(cctx, bin, env, 2*time.Second, args...)
 	cmd.Dir = safeDir()
-	cmd.WaitDelay = 2 * time.Second
 	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.limit = max
 	stderrBuf.limit = max

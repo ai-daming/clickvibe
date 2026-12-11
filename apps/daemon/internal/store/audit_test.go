@@ -151,61 +151,6 @@ func TestReservedCauseRefImmutable(t *testing.T) {
 	}
 }
 
-// TestTxResolvedRepliesSharesEnvelopeRead pins the transaction-scoped read
-// the pause producers use: the reply history is visible to the envelope
-// INSIDE the caller's transaction (satisfying the audit ReplySource), so the
-// sanitized pause evidence can be bound atomically with the attention.
-func TestTxResolvedRepliesSharesEnvelopeRead(t *testing.T) {
-	ctx := t.Context()
-	db := openTestStore(t, 10)
-	seedAuditTask(t, db, "t-history")
-	if err := db.Change(ctx, func(tx *Tx) error {
-		task, err := tx.Task("t-history")
-		if err != nil {
-			return err
-		}
-		for _, reply := range []string{"older private reply", "newer private reply"} {
-			if err := tx.NewAttention(task, NeedsInput, "question"); err != nil {
-				return err
-			}
-			attention, err := tx.OpenAttention("t-history")
-			if err != nil {
-				return err
-			}
-			if err := tx.ResolveAttention(attention, "control_api", reply); err != nil {
-				return err
-			}
-		}
-		replies, err := tx.ResolvedReplies(ctx, "t-history", 10)
-		if err != nil || len(replies) != 2 || replies[0] != "newer private reply" || replies[1] != "older private reply" {
-			t.Fatalf("in-transaction replies = %v, %v", replies, err)
-		}
-		bounded, err := tx.ResolvedReplies(ctx, "t-history", 1)
-		if err != nil || len(bounded) != 1 || bounded[0] != "newer private reply" {
-			t.Fatalf("bounded in-transaction replies = %v, %v", bounded, err)
-		}
-		if open, err := tx.ResolvedReplies(ctx, "t-history", 0); open != nil || err != nil {
-			t.Fatalf("zero limit = %v, %v", open, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// An open attention's prompt is never part of the reply history.
-	if err := db.SetAttention(ctx, "t-history", Reviewing, Reconcile, AttentionReconcile, "open prompt text"); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Change(ctx, func(tx *Tx) error {
-		replies, err := tx.ResolvedReplies(ctx, "t-history", 10)
-		if err != nil || len(replies) != 2 || strings.Contains(strings.Join(replies, " "), "open prompt") {
-			t.Fatalf("resolved replies after open attention = %v, %v", replies, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestAuditEnqueueClaimFIFO(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t, 25)

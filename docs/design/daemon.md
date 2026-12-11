@@ -90,7 +90,7 @@ apps/daemon/
     "authorized_responders": ["ai-daming"],
     "roles": {
       "lead": { "backend": "codex", "model": "default" },
-      "worker": { "backend": "pi", "model": "zai/glm-5.3-flash" },
+      "worker": { "backend": "pi", "model": "zai/glm-5.3-flash", "fallback_model": "deepseek/deepseek-flash" },
       "reviewer": { "backend": "codex", "model": "default" }
     }
   },
@@ -116,6 +116,35 @@ apps/daemon/
 }
 ```
 
+`intake_agent` 和执行侧的 `defaults.roles`、`repos[].roles` 分别选择 `backend`（`codex`、`pi` 或 `claude`）、`model` 和可选的 `provider`。省略 `provider` 时沿用该工具原有的连接设置。创建自定义连接时，在 `model_connections` 中声明协议、地址和凭据所在的环境变量，再由角色通过名称引用连接。自定义连接随 Daemon 启动加载，凭据值从部署环境读取。
+
+下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
+
+```json
+{
+  "model_connections": {
+    "zhipu": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://open.bigmodel.cn/api/anthropic",
+      "credential_env": "ZHIPU_CODING_API_KEY"
+    },
+    "deepseek": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "credential_env": "DEEPSEEK_API_KEY"
+    }
+  },
+  "intake_agent": { "backend": "pi", "model": "zai/glm-5.3-flash" },
+  "defaults": {
+    "roles": {
+      "lead": { "backend": "codex", "model": "default" },
+      "worker": { "backend": "claude", "provider": "zhipu", "model": "glm-5.3-flash" },
+      "reviewer": { "backend": "claude", "provider": "deepseek", "model": "deepseek-v4-pro" }
+    }
+  }
+}
+```
+
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
 Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
@@ -134,11 +163,13 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 执行链路中 Pi RPC 的活跃轮次。独立 Pi Reviewer 使用自己的会话目录，并共享此轮次上限。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
 
 `SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
 纯 Pi Worker 和 Lead 的 daemon 托管重试需要 Node 版 `@earendil-works/pi-coding-agent` 1.7.0（需要 Node ≥22.19），依赖该版本的 `agent_settled`、HTTP provider fetch 接口和运行时模块布局。如果版本或布局不支持，或者找不到 Node，daemon 会记录能力降级原因，并使用原 Pi 可执行文件直接启动 RPC。该模式仍计入轮次上限，重试由 Pi 自身处理。模型 HTTP 请求收到明确限流后最多尝试四次，三次等待分别为 250–499、500–999 和 1000–1999 毫秒。取消或超时会停止等待。认证失败、模型缺失和上下文溢出会立即失败。使用其他传输或未采用该 fetch 接口的 provider 没有这一层重试。已运行的旧会话接管后沿用原进程的重试行为。Codex 的 `delegate_pi` 继续使用原有配置和启动路径。
+
+**Worker 可选备份模型（`roles.worker.fallback_model`）**：仅 Worker 角色、仅 `pi` 后端可配置，取值必须为 provider 限定的实体模型（如 Pi 1.7.0 自带目录中的 `deepseek/deepseek-flash`，官方接口为 `https://api.deepseek.com`，凭据沿用既有 Pi auth，由操作者在 daemon 环境提供 `DEEPSEEK_API_KEY`）。省略该字段时保持既有单模型重试行为不变；Lead、Reviewer、Intake 与 Codex 委托不受影响。启用后 daemon 通过 Pi 1.7.0 虚拟模型路由托管该 Worker：会话选择稳定命名虚拟路由，响应仍报告实际服务的实体模型。仅当既有分类器在通过认证、模型、上下文、配额与参数守卫后给出明确限流判定（HTTP 429 或结构化智谱 `1302`）时，才在**同一 Worker 身份、工作树、Pi 会话与轮次内**把这次失败的推理切换到备份一次：原轮次历史与工具结果对备份模型可见，失败的尝试按 Pi 原生恢复语义从投影中省略，已执行的副作用不重放。取消、中止或超时之后不切换；限流退避与等待期间取消照常停止并释放轮次名额。两条路由都有限流证据时，通过既有 Lead 结果信箱只投递一次失败，携带两个模型引用和两条单行、限长、已脱敏的原因。切换受 daemon 全局共享冷却约束：冷却按实体模型键控，TTL 10 分钟、可感知过期，由本 daemon 所有启用备份的 Pi Worker 跨任务共享，并通过 `<state_dir>/pi-cooldown.json` 提供给独立的分离 Pi 进程；并发更新只延长不缩短生效中的冷却， cooled 模型在发起推理前即被跳过；冷却全部生效时立即以两个已知原因停止；无在健康模型间轮询的行为，恢复后的新轮次优先回到主模型。降级兼容：托管启动器不可用、备份模型不在目录或备份 provider 无凭据时记录一条降级说明并保持单模型行为；会话持久化仍记录实体模型选择，移除该配置后旧会话可直接在原 Pi 上恢复，旧版本 Pi 的直接 RPC 路径不受影响。
 
 `repos[]` 可选字段 `max_active_tasks` 接受非负整数。正数为该 Repo 的任务并发上限，设为 `0` 或省略时，该 Repo 仍受全局 `max_concurrent_tasks` 约束，且无独立上限。
 
@@ -298,8 +329,11 @@ stateDiagram-v2
 仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy`（以及 `protected_paths`、受保护分支等人工门禁规则）仍控制任务在**入队/发布前**是否需要经 `ready_to_merge` 人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
 
 - `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
+- 构造候选的临时仓库借用该仓库裸缓存的对象：缓存已有的引用作为与远端协商的起点，队列为各目标分支维护的引用优先，远端只发送缓存缺少的部分，大仓库不必每次整包下载。准备候选不向缓存写入引用或对象，队列在缓存中的引用按目标分支稳定维护，不会在候选使用期间被删除。
+- 借用有独立的 30 秒预算，等待仓库锁的时间不从拉取预算里扣。任何无法确认缓存可用的情况——未配置、解析超时或失败、对应另一个远端、对象格式不一致、尚无提交、任一步失败——都照旧完整下载，并记一行有界原因。缓存对象损坏不在回退范围内：候选会在检出时失败，处理方式是清理该缓存。
 - `batch_size` 默认 4，`parallel_checks` 默认 2。队列按 `(repo, base_branch, remote)` 分轨（Lane）保存通过独立审查的 Git 提交：**不同 `base_branch` 各自独立排队、独立合批、独立推进，互不阻塞且绝不跨分支合批**；同一轨道内按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，统一限制所有轨道的并行集成检查总数。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
 - 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
+- 发布对账用 `ls-remote` 读取目标分支 SHA：单次尝试 2 分钟，预算覆盖完整的三次尝试。仓库的裸缓存已有该提交时，直接用本地历史验证候选。缺少对象时，增量拉取目标分支到队列专用引用。拉取和重试共用独立的预算，默认 60 分钟，可用该仓库的 `git_merge_queue.fetch_timeout` 覆盖，例如 `"90m"`。对账被取消时保留已记录的发布意图，供后续继续核对。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
 独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
@@ -364,7 +398,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
   - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
-  - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
+  - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略；目前只记录，不改变暂停与恢复的处理方式。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
   - 对 `push`、`create_pr` 和 `update_pr_body`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
   - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文再次回复 `/resume`。

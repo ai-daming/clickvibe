@@ -11,14 +11,25 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// routeLeadAnswer returns the task to the blocker it temporarily left for
-// dialogue. The original Attention, approval, and resume phase remain valid.
+// errLeadTakeOverGate rejects a take_over conclusion aimed at a formal human
+// gate: a merge approval or an independent review takeover is only resolved
+// by its human submission, never by a Lead verdict.
+var errLeadTakeOverGate = errors.New("runner: take_over cannot clear a formal human gate")
+
+// routeLeadAnswer settles the blocker the task temporarily left for dialogue;
+// a plain answer returns the task to that blocker with the original Attention,
+// approval, and resume phase intact. A take_over or continue_work conclusion
+// is the third distinct fact: the Lead explicitly takes the pending ordinary
+// question back into its own processing, so the ask is settled once (no human
+// authorization recorded) and the task keeps running. Dispatch evidence such
+// as a running Worker never consumes an ask on its own, and a merge approval
+// or review takeover ask cannot be taken over at all.
 func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadResult) error {
 	task, err := tx.Task(origin.ID)
 	if err != nil {
 		return err
 	}
-	if task.State != store.Running {
+	if task.State != store.Running || task.PendingEffect != "" {
 		return store.ErrConflict
 	}
 	if pending, err := tx.HasPendingLeadReply(task.ID); err != nil || pending {
@@ -49,8 +60,27 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 			}
 			return store.ErrConflict
 		}
+		if verdict.TakeOver {
+			// The conclusion takes the pending ask back: retire only the
+			// exact ordinary question this reply was linked to, after the
+			// freshness checks above confirmed it is still the live blocker.
+			if attention.Kind != store.NeedsInput {
+				return errLeadTakeOverGate
+			}
+			if attention.Status != "open" {
+				return nil
+			}
+			return tx.RetireLeadBlocker(task.ID)
+		}
 		if reply.Phase == store.ReadyToMerge && task.ReviewedSHA == "" {
 			return tx.RetireLeadBlocker(task.ID)
+		}
+		if verdict.ContinueWork && attention.Status == "open" && attention.Kind == store.NeedsInput &&
+			(reply.ResumePhase == store.Running || reply.ResumePhase == "") && task.ResumeState == "" &&
+			!attention.HasReviewerCIHandoff() {
+			// The human reply already resumed running. Retire only its own
+			// question, without treating the dialogue as human approval.
+			return tx.ResolveAttention(attention, "", "")
 		}
 		if attention.Status != "open" {
 			if err := tx.ReopenLeadReplyAttention(attention, reply); err != nil {
@@ -76,14 +106,13 @@ func (e *Engine) routeLeadAnswer(tx *store.Tx, origin store.Task, verdict leadRe
 		task.State, task.ResumeState = store.Reviewing, ""
 		return tx.SaveTask(&task)
 	}
-	if prompt := waitBlockerSummary(task.ReviewReport); prompt != "" {
-		// A verdict committed while a reply was pending may never have
-		// published its WAIT. This is the first Attention for that decision.
+	if prior, err := review.Parse(task.ReviewReport); err == nil && prior.Decision == review.Wait {
+		// The Lead completed a dialogue without clearing the review blocker.
 		task.State, task.ResumeState = store.NeedsInput, store.Reviewing
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		return tx.NewAttention(task, store.NeedsInput, prompt)
+		return tx.NewAttention(task, store.NeedsInput, reviewWaitAttention(prior, &task))
 	}
 	return nil
 }
@@ -141,17 +170,6 @@ func reviewPriorApproved(task store.Task) bool {
 	verdict, err := review.Parse(task.ReviewReport)
 	return err == nil && verdict != nil && verdict.Decision == review.Approve &&
 		task.ReviewedSHA != "" && verdict.Baseline == task.ReviewedSHA
-}
-
-// waitBlockerSummary derives a bounded, safe blocker text from a recorded
-// review report: the WAIT decision brief when the report parses as a WAIT
-// verdict, an empty string otherwise.
-func waitBlockerSummary(report string) string {
-	verdict, err := review.Parse(report)
-	if err != nil || verdict == nil || verdict.Decision != review.Wait {
-		return ""
-	}
-	return safeAttentionReport(verdict.DecisionBrief)
 }
 
 // enterExplicitReview hands a recorded, unchanged candidate to the review

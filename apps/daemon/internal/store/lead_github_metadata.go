@@ -22,11 +22,15 @@ const (
 )
 
 // LeadGitHubEdit is one durable write intent without its completion state:
-// the full expected/desired data stays private to the store.
+// the full expected/desired data stays private to the store. BaselineProof
+// is the opaque exact baseline proof captured from the identity-checked
+// snapshot the Lead context delivered; it stays empty for legacy rows,
+// which keep the exact-match delivery contract.
 type LeadGitHubEdit struct {
-	Field    string
-	Expected string
-	Desired  string
+	Field         string
+	Expected      string
+	Desired       string
+	BaselineProof string
 }
 
 // LeadGitHubPlan is the typed durable edit plan persisted when a Lead
@@ -54,6 +58,14 @@ type LeadGitHubEditRow struct {
 	PRNumber            int
 	IssueNumber         int
 	State               string // "pending", "done" or "superseded"
+	// ResolvedTargetDigest durably records the digest of the exact
+	// reconstructed write payload bound immediately before the single
+	// write: the read-back proves the landed write by digest comparison
+	// alone, and an explicit recovery reconstructs the payload from the
+	// proven baseline and compares digests before writing. No cleartext
+	// copy of restored credential-like spans is persisted. Empty on rows
+	// that were never bound to a write.
+	ResolvedTargetDigest string
 }
 
 // PutLeadGitHubEdits journals the accepted plan inside the caller's
@@ -80,17 +92,17 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 			candidate                        string
 			prNumber, issueNumber            int
 			expected, desired                string
-			state                            string
+			state, baselineProof             string
 		)
-		err := tx.QueryRow(`SELECT attention_id,candidate,pr_number,issue_number,expected,desired,state,authorization_turn_id,repo
+		err := tx.QueryRow(`SELECT attention_id,candidate,pr_number,issue_number,expected,desired,state,authorization_turn_id,repo,baseline_proof
 			FROM lead_github_edits WHERE task_id=? AND field=?`, plan.TaskID, edit.Field).
-			Scan(&attentionID, &candidate, &prNumber, &issueNumber, &expected, &desired, &state, &authorizationTurnID, &repo)
+			Scan(&attentionID, &candidate, &prNumber, &issueNumber, &expected, &desired, &state, &authorizationTurnID, &repo, &baselineProof)
 		if errors.Is(err, sql.ErrNoRows) {
 			if _, err := tx.Exec(`INSERT INTO lead_github_edits
-				(task_id,attention_id,field,expected,desired,candidate,pr_number,issue_number,state,created_at,updated_at,authorization_turn_id,repo)
-				VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?)`,
+				(task_id,attention_id,field,expected,desired,candidate,pr_number,issue_number,state,created_at,updated_at,authorization_turn_id,repo,baseline_proof)
+				VALUES (?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)`,
 				plan.TaskID, plan.AttentionID, edit.Field, edit.Expected, edit.Desired,
-				plan.Candidate, plan.PRNumber, plan.IssueNumber, now, now, plan.AuthorizationTurnID, plan.Repo); err != nil {
+				plan.Candidate, plan.PRNumber, plan.IssueNumber, now, now, plan.AuthorizationTurnID, plan.Repo, edit.BaselineProof); err != nil {
 				return err
 			}
 			continue
@@ -98,11 +110,15 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 		if err != nil {
 			return err
 		}
-		// The stored candidate is bound separately at execution time, so it
-		// never participates in the acceptance idempotency comparison.
+		// The stored candidate is bound separately at execution time. The
+		// baseline proof is content-derived from the same snapshot the plan
+		// was interpreted against, so it joins the acceptance idempotency
+		// comparison: re-accepting identical content against a moved remote
+		// baseline fails closed instead of silently rebinding the proof.
 		same := attentionID == plan.AttentionID && prNumber == plan.PRNumber &&
 			issueNumber == plan.IssueNumber && expected == edit.Expected && desired == edit.Desired &&
-			authorizationTurnID == plan.AuthorizationTurnID && (repo == "" || repo == plan.Repo)
+			authorizationTurnID == plan.AuthorizationTurnID && (repo == "" || repo == plan.Repo) &&
+			baselineProof == edit.BaselineProof
 		newer := plan.AttentionID > attentionID || plan.AuthorizationTurnID > authorizationTurnID
 		sameAuthority := plan.AttentionID == attentionID && plan.AuthorizationTurnID == authorizationTurnID
 		switch {
@@ -115,9 +131,9 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 			// within the same authorization. A delivered edit needs a
 			// newer authorization before the field can be edited again.
 			if _, err := tx.Exec(`UPDATE lead_github_edits SET attention_id=?,expected=?,desired=?,candidate='',
-				pr_number=?,issue_number=?,authorization_turn_id=?,repo=?,state='pending',updated_at=? WHERE task_id=? AND field=?`,
+				pr_number=?,issue_number=?,authorization_turn_id=?,repo=?,baseline_proof=?,resolved_target_digest='',state='pending',updated_at=? WHERE task_id=? AND field=?`,
 				plan.AttentionID, edit.Expected, edit.Desired,
-				plan.PRNumber, plan.IssueNumber, plan.AuthorizationTurnID, plan.Repo, now, plan.TaskID, edit.Field); err != nil {
+				plan.PRNumber, plan.IssueNumber, plan.AuthorizationTurnID, plan.Repo, edit.BaselineProof, now, plan.TaskID, edit.Field); err != nil {
 				return err
 			}
 		case state == "pending" && same:
@@ -139,7 +155,7 @@ func (tx *Tx) PutLeadGitHubEdits(plan LeadGitHubPlan) error {
 // LeadGitHubEdits returns the task's journaled metadata edits, oldest id
 // first. A task without a journal returns an empty slice, not an error.
 func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
-	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state,authorization_turn_id,repo
+	rows, err := tx.Query(`SELECT field,expected,desired,attention_id,candidate,pr_number,issue_number,state,authorization_turn_id,repo,baseline_proof,resolved_target_digest
 		FROM lead_github_edits WHERE task_id=? ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
@@ -149,7 +165,8 @@ func (tx *Tx) LeadGitHubEdits(taskID string) ([]LeadGitHubEditRow, error) {
 	for rows.Next() {
 		var row LeadGitHubEditRow
 		if err := rows.Scan(&row.Field, &row.Expected, &row.Desired, &row.AttentionID,
-			&row.Candidate, &row.PRNumber, &row.IssueNumber, &row.State, &row.AuthorizationTurnID, &row.Repo); err != nil {
+			&row.Candidate, &row.PRNumber, &row.IssueNumber, &row.State, &row.AuthorizationTurnID, &row.Repo,
+			&row.BaselineProof, &row.ResolvedTargetDigest); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -185,6 +202,22 @@ func (tx *Tx) BindLeadGitHubEditCandidate(taskID, field, candidate string) error
 		return err
 	}
 	return nil
+}
+
+// ResolveLeadGitHubEditTarget durably records the digest of the exact
+// reconstructed write payload for a pending edit immediately before its
+// single write: the read-back proves the landed write by digest comparison,
+// and an uncertain-write recovery reconstructs the payload from the proven
+// baseline and compares digests before writing. No cleartext copy of the
+// payload is persisted. The row must still be pending; the resolution never
+// touches the authorization or completion state.
+func (tx *Tx) ResolveLeadGitHubEditTarget(taskID, field, digest string) error {
+	result, err := tx.Exec(`UPDATE lead_github_edits SET resolved_target_digest=?, updated_at=?
+		WHERE task_id=? AND field=? AND state='pending'`, digest, ns(time.Now().UTC()), taskID, field)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
 }
 
 // MarkLeadGitHubEditDone records the durable completion marker for one

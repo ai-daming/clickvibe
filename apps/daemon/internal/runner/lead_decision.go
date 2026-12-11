@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,15 +14,21 @@ var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an a
 
 // leadDecisionPlan is the private payload of the accepted actor turn. Before
 // is the workspace HEAD recorded at controller entry, including on takeover.
+// Baselines records the per-field snapshot proofs accepted with the plan, so
+// the journal can re-verify the exact authorization baseline at delivery
+// even from a later daemon process.
 type leadDecisionPlan struct {
-	Verdict     leadResult       `json:"verdict"`
-	Before      string           `json:"before,omitempty"`
-	GitHubScope *leadGitHubScope `json:"github_scope,omitempty"`
+	Verdict     leadResult        `json:"verdict"`
+	Before      string            `json:"before,omitempty"`
+	GitHubScope *leadGitHubScope  `json:"github_scope,omitempty"`
+	Baselines   map[string]string `json:"baselines,omitempty"`
 }
 
-func publicLeadReply(ctx context.Context, source audit.ReplySource, task store.Task, summary string) string {
-	privacy, _ := audit.LoadPrivacy(ctx, source, task)
-	return summarizeExecutionError(privacy.Text(summary).String())
+// publicLeadReply renders one Lead summary for the public reply surface: the
+// stateless outbound privacy policy redacts credential and path shapes and
+// bounds the text; quoted human text renders like any other field.
+func publicLeadReply(summary string) string {
+	return summarizeExecutionError((audit.Privacy{}).Text(summary).String())
 }
 
 func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEvent, verdict leadResult) error {
@@ -33,11 +38,19 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 	if strings.TrimSpace(summary) == "" {
 		summary = "A human decision is required."
 	}
-	event.Text = publicLeadReply(c.ctx, c.config.Store, c.task, summary)
+	event.Text = publicLeadReply(summary)
 
 	disposition, actorAction := store.LeadDecisionPending, leadDone
 	if verdict.Status == "answer" || verdict.Status == "needs_input" {
 		disposition, actorAction = store.LeadDecisionCompleted, leadWaiting
+	}
+	if verdict.Status == "done" && verdict.GitHubEdits != nil {
+		baselines, err := corroborateLeadSnapshotBaselines(c.task.ID, verdict.GitHubEdits)
+		if err != nil {
+			return c.rejectLeadDecision(rt, event, err, "GitHub metadata delivery was rejected. "+
+				summarizeExecutionError(err.Error())+" Cite the snapshot proof delivered with the current GitHub text, or explain the specific decision needed.")
+		}
+		plan.Baselines = baselines
 	}
 	var settledState string
 	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, actorAction, func(tx *store.Tx) error {
@@ -65,6 +78,11 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 		}
 		switch verdict.Status {
 		case "answer":
+			if plan.GitHubScope != nil && plan.GitHubScope.reviewHandoff && len(plan.GitHubScope.Fields) > 0 {
+				// Continue the automatic review handoff with the authorization
+				// recorded. The normal nudge starts the edit proposal turn.
+				break
+			}
 			if c.config.Answer == nil {
 				return errors.New("answer callback is unavailable")
 			}
@@ -75,7 +93,7 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 			}
 			err = c.config.NeedsInput(tx, verdict)
 		case "done":
-			err = checkLeadGitHubEdits(tx, task, verdict.GitHubEdits, verdict.turnID, false)
+			err = checkLeadGitHubEdits(tx, task, verdict.GitHubEdits, verdict.turnID, false, plan.Baselines)
 		case "no_changes":
 			err = authorizeNoChanges(tx, task, verdict.turnID)
 		}
@@ -97,13 +115,13 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 			settledState = current.State
 			accepted.Outcome = settledState
 		}
-		if err := tx.AcceptLeadDecision(accepted, publicLeadReply(c.ctx, tx, task, summary)); err != nil {
+		if err := tx.AcceptLeadDecision(accepted, publicLeadReply(summary)); err != nil {
 			return err
 		}
 		if verdict.Status == "answer" && settledState == store.Running && len(c.runningWorkerIDs()) == 0 {
 			message := "The answer was recorded. Continue the work: spawn or steer workers, integrate and verify, then report done when the issue is complete."
 			if plan.GitHubScope != nil {
-				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
+				message = fmt.Sprintf("GitHub authorization interpretation was recorded in turn %d. For an authorized edit, cite that turn as authorization_turn_id in github_edits on done. Continue within the human direction, or report needs_input if a human decision is needed.", verdict.turnID)
 			}
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{"message": message})
 		}
@@ -112,6 +130,10 @@ func (c *TaskController) acceptLeadDecision(rt *controllerActor, event SessionEv
 	switch {
 	case errors.Is(err, errUndeliveredLeadInput):
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	case errors.Is(err, errLeadTakeOverGate):
+		return c.rejectLeadDecision(rt, event, errors.New("take_over cannot clear a formal human gate"),
+			"The take_over verdict was rejected: this ask is a merge approval or an independent review submission "+
+				"that only a human can resolve. Use answer without take_over for dialogue, or wait for the formal human decision.")
 	case errors.Is(err, errInvalidLeadGitHubEdits):
 		return c.rejectLeadDecision(rt, event, err, "GitHub metadata delivery was rejected. "+
 			summarizeExecutionError(err.Error())+" Adjust the proposal to the confirmed scope or explain the specific decision needed.")
@@ -160,6 +182,61 @@ func (c *TaskController) rejectLeadDecision(rt *controllerActor, event SessionEv
 		return terminal
 	}
 	return err
+}
+
+// corroborateLeadSnapshotBaselines validates each cited baseline proof
+// against the latest proof this process's eligible context reads delivered
+// for the field — that in-process set is the only authoritative context for
+// a citation. A daemon restart clears it: a proof cited from an earlier
+// process cannot be corroborated by anything on record and fails closed,
+// with a usable re-propose path (the next turn whose context read delivers
+// the current GitHub text re-publishes a fresh proof). An uncited plan
+// keeps the exact-match contract and needs no proof.
+func corroborateLeadSnapshotBaselines(taskID string, edits *leadGitHubEdits) (map[string]string, error) {
+	baselines := make(map[string]string)
+	cite := func(field string, edit *githubTextEdit) error {
+		if edit == nil || edit.Baseline == "" {
+			return nil
+		}
+		if !isLeadBaselineProof(edit.Baseline) {
+			return fmt.Errorf("%w: the %s edit cites a malformed snapshot proof", errInvalidLeadGitHubEdits, field)
+		}
+		latest := latestLeadSnapshotProof(taskID, field)
+		if latest == "" {
+			return fmt.Errorf("%w: no %s snapshot proof was delivered in this session; propose the edit again on a turn whose context read delivers the current GitHub text, or submit the exact current text uncited",
+				errInvalidLeadGitHubEdits, field)
+		}
+		if latest != edit.Baseline {
+			return fmt.Errorf("%w: the %s edit cites a stale snapshot proof; cite the proof delivered with the current GitHub text",
+				errInvalidLeadGitHubEdits, field)
+		}
+		baselines[field] = edit.Baseline
+		return nil
+	}
+	if err := cite(store.LeadEditIssueBody, edits.IssueBody); err != nil {
+		return nil, err
+	}
+	if err := cite(store.LeadEditPRTitle, edits.PRTitle); err != nil {
+		return nil, err
+	}
+	if len(baselines) == 0 {
+		return nil, nil
+	}
+	return baselines, nil
+}
+
+// isLeadBaselineProof reports whether value looks like a snapshot proof:
+// 64 lowercase hexadecimal digits (a SHA-256 digest).
+func isLeadBaselineProof(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 var errLeadDecisionNotClaimed = errors.New("Lead decision is no longer available to claim")

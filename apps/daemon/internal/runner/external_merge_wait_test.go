@@ -38,6 +38,7 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 			host.pr.Checks = []merge.CheckEvidence{{Name: "integration", Conclusion: "SUCCESS"}}
 			verdict := approvingVerdict(t)
 			verdict.Decision, verdict.DecisionBrief = tc.decision, "Fixture requires human attention."
+			verdict.Findings = []string{}
 			wantTrips := 0
 			if tc.designTrip {
 				repo.MaxReviewRounds, repo.MaxConsecutiveDesignTrips = 3, 1
@@ -61,7 +62,17 @@ func TestExternalMergeFromReviewerHumanWait(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantRounds := 0
-			if tc.decision != review.Wait {
+			if tc.decision == review.Wait {
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					return engine.routeLeadAnswer(tx, task, leadResult{Status: "answer", Summary: "The remaining blocker needs human input."})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				task, err = engine.Store.Task(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
 				wantRounds = 1
 			}
 			if task.State != store.NeedsInput || task.ResumeState != tc.resume || task.ReviewReport != string(raw) ||

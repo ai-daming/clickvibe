@@ -13,11 +13,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const (
@@ -38,7 +39,7 @@ var (
 // GitHub is the issue comment write surface used by Publisher. Native
 // reviews use the PR review capability of the same transport.
 type GitHub interface {
-	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+	PostComment(context.Context, config.Repo, int, string) (codehost.Comment, error)
 }
 
 // Publisher writes safe milestones to SQLite and dispatches them from one
@@ -76,20 +77,10 @@ func validateTarget(task store.Task) error {
 }
 
 // EnqueueReview saves a milestone identified by the actual reviewer run.
-// The outbound envelope is judged against the LATEST persisted task row and
-// its resolved reply history, read in ONE local SQLite snapshot, so a stale
-// runner task snapshot can never leak steering or replies stored after the
-// snapshot was taken. A snapshot read failure fails closed and the dynamic
-// fields are withheld; typed review metadata stays available.
+// The outbound prose is judged by the stateless privacy policy before
+// serialization; no task snapshot or reply history is read.
 func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID int64, round, pr int, head string, verdict review.Verdict) error {
-	privacy, err := p.envelopeSnapshot(ctx, task.ID)
-	if err != nil {
-		// Any snapshot failure — including a commit failure after an already
-		// loaded envelope — fails closed with the unreadable provenance; the
-		// typed review metadata stays available.
-		privacy = &Privacy{suspect: reasonUnreadable}
-	}
-	event, err := buildReviewMilestone(privacy, task, runID, round, pr, head, verdict)
+	event, err := buildReviewMilestone(task, runID, round, pr, head, verdict)
 	if err != nil {
 		return err
 	}
@@ -102,49 +93,18 @@ func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID in
 // a package function on purpose: persistence depends only on SQLite, with
 // no Publisher state, no transport, and no dispatcher wake — the producer
 // wakes Run only after its transaction has committed, and the poll timer
-// still drains rows written without a wake. The privacy envelope is loaded
-// INSIDE the transaction from the post-mutation task row and its resolved
-// reply history before any evidence is serialized. A local enqueue failure
+// still drains rows written without a wake. A local enqueue failure
 // is undone behind a savepoint and returned for the caller's best-effort
 // handling. An identity the claim journal already holds, or a pending
 // duplicate, is silently skipped, so a recovered or replayed verdict can
 // never re-queue an attempted or already queued milestone.
-func EnqueueReviewTx(ctx context.Context, tx *store.Tx, task store.Task, runID int64, round, pr int,
+func EnqueueReviewTx(tx *store.Tx, task store.Task, runID int64, round, pr int,
 	head string, verdict review.Verdict) error {
-	privacy, err := LoadPrivacy(ctx, tx, task)
-	if err != nil {
-		// The same unreadable envelope the replay entry uses on any privacy
-		// read failure, so evidence redaction stays consistent between paths.
-		privacy = &Privacy{suspect: reasonUnreadable}
-	}
-	event, err := buildReviewMilestone(privacy, task, runID, round, pr, head, verdict)
+	event, err := buildReviewMilestone(task, runID, round, pr, head, verdict)
 	if err != nil {
 		return err
 	}
 	return tx.EnqueueAuditEventIsolated(event)
-}
-
-// envelopeSnapshot loads the latest persisted task and its resolved reply
-// history in ONE local SQLite transaction, so the outbound envelope is
-// judged against exactly the state a concurrent steering write can no longer
-// race ahead of.
-func (p *Publisher) envelopeSnapshot(ctx context.Context, taskID string) (*Privacy, error) {
-	var privacy *Privacy
-	err := p.store.Change(ctx, func(tx *store.Tx) error {
-		current, err := tx.Task(taskID)
-		if err != nil {
-			return err
-		}
-		privacy, err = LoadPrivacy(ctx, tx, current)
-		return err
-	})
-	if err != nil {
-		if privacy == nil {
-			privacy = &Privacy{suspect: reasonUnreadable}
-		}
-		return privacy, err
-	}
-	return privacy, nil
 }
 
 // mergeMilestone builds the metadata-only merged milestone identity shared
@@ -304,7 +264,7 @@ func (p *Publisher) Run(ctx context.Context) {
 func (p *Publisher) dispatchNext(ctx context.Context) bool {
 	pending, err := p.store.AuditEvents(ctx, 1)
 	if err != nil {
-		p.warn("read queue", 0, &Privacy{suspect: reasonUnreadable}, err)
+		p.warn("read queue", 0, err)
 		return false
 	}
 	if len(pending) == 0 {
@@ -332,7 +292,7 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 			continue
 		}
 		if err != nil {
-			p.warn("claim", event.ID, &Privacy{suspect: reasonUnreadable}, err)
+			p.warn("claim", event.ID, err)
 			return false
 		}
 		if ok && post != nil && ctx.Err() == nil {
@@ -348,17 +308,12 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post func(), ready bool) {
 	task, err := p.store.Task(ctx, event.TaskID)
 	if err != nil {
-		p.warn("read task", event.ID, &Privacy{suspect: reasonUnreadable}, err)
+		p.warn("read task", event.ID, err)
 		return nil, errors.Is(err, store.ErrNotFound)
 	}
 	if err := validateTarget(task); err != nil {
 		p.logger.Warn("audit delivery skipped: invalid task or issue identity", "event", event.ID)
 		return nil, true
-	}
-	privacy, err := LoadPrivacy(ctx, p.store, task)
-	if err != nil && privacy.suspect == reasonUnreadable {
-		p.warn("read reply history", event.ID, privacy, err)
-		return nil, false
 	}
 
 	repo := config.Repo{Repo: task.Repo}
@@ -369,7 +324,7 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post f
 				p.logger.Warn("audit delivery skipped: repository is not configured", "event", event.ID)
 				return nil, true
 			}
-			p.warn("resolve repository", event.ID, privacy, err)
+			p.warn("resolve repository", event.ID, err)
 			return nil, false
 		}
 	}
@@ -378,27 +333,27 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post f
 		return nil, true
 	}
 	if event.Kind == store.AuditReview {
-		return p.prepareReview(ctx, event, repo, task.IssueNumber, privacy), true
+		return p.prepareReview(ctx, event, repo, task.IssueNumber), true
 	}
 	body := renderEvent(event, task, repo.Repo)
 	if body == "" {
 		return nil, true
 	}
 	return func() {
-		p.postIssue(ctx, event.ID, repo, task.IssueNumber, body, privacy, "post comment")
+		p.postIssue(ctx, event.ID, repo, task.IssueNumber, body, "post comment")
 	}, true
 }
 
-func (p *Publisher) postIssue(ctx context.Context, id int64, repo config.Repo, issue int, body string, privacy *Privacy, phase string) {
+func (p *Publisher) postIssue(ctx context.Context, id int64, repo config.Repo, issue int, body string, phase string) {
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
 	defer cancel()
 	if _, err := p.github.PostComment(postCtx, repo, issue, body); err != nil {
-		p.warn(phase, id, privacy, err)
+		p.warn(phase, id, err)
 	}
 }
 
-func (p *Publisher) warn(phase string, id int64, privacy *Privacy, err error) {
-	cause := privacy.Diagnostic(err)
+func (p *Publisher) warn(phase string, id int64, err error) {
+	cause := Privacy{}.Diagnostic(err)
 	p.logger.Warn("audit delivery failed", "phase", phase, "event", id, "cause", cause.String(), "withheld", cause.Reason())
 }
 
@@ -483,9 +438,8 @@ func phaseLabel(phase string) string {
 }
 
 // ReconcileCause judges a fresh diagnostic or a provenance-less legacy error.
-func ReconcileCause(ctx context.Context, db ReplySource, task store.Task, cause error) Safe {
-	privacy, _ := LoadPrivacy(ctx, db, task)
-	return privacy.Diagnostic(cause)
+func ReconcileCause(cause error) Safe {
+	return Privacy{}.Diagnostic(cause)
 }
 
 // pauseCauseVersion versions the payload bound into the reserved attention
@@ -501,32 +455,38 @@ const maxPauseCauseRefRunes = 1024
 // pauseCausePayload is the versioned document bound under the reserved
 // attention cause ref (store.AttentionCauseRef) in the same transaction
 // that creates the attention: the exact task/revision identity, the
-// execution phase the pause replays, and the bounded already-safe cause
-// rendered by the outbound privacy envelope.
+// execution phase the pause replays, the bounded already-safe cause
+// rendered by the outbound privacy envelope, and — when the cause carries
+// external-failure evidence (gitexec.FailureClassOf) — the failure class
+// that says what has to change before the same external call can succeed.
 type pauseCausePayload struct {
-	Version  int    `json:"v"`
-	TaskID   string `json:"task"`
-	Revision int64  `json:"rev"`
-	Phase    string `json:"phase"`
-	Cause    string `json:"cause,omitempty"`
+	Version  int                  `json:"v"`
+	TaskID   string               `json:"task"`
+	Revision int64                `json:"rev"`
+	Phase    string               `json:"phase"`
+	Cause    string               `json:"cause,omitempty"`
+	Class    gitexec.FailureClass `json:"class,omitempty"`
 }
 
-// BindPauseCause renders one fresh pause cause through the outbound privacy
-// envelope and returns the value for the reserved attention cause ref. The
-// envelope is loaded INSIDE the caller's transaction from the latest task
-// row (post-mutation, so its resume phase is bound) and the resolved reply
-// history, making the pause evidence atomic with the attention row. It never
-// fails: a privacy read failure fails the envelope closed without aborting
-// the transition, and the ref then carries the typed metadata-only label.
-func BindPauseCause(ctx context.Context, tx ReplySource, task store.Task, cause error) string {
-	privacy, _ := LoadPrivacy(ctx, tx, task)
-	return encodePauseCause(pauseCausePayload{
+// BindPauseCause renders one fresh pause cause through the stateless
+// outbound privacy policy and returns the value for the reserved attention
+// cause ref. Callers bind it INSIDE their transition transaction, so the
+// pause evidence stays atomic with the attention row (the payload is bound
+// to the task row's current revision and resume phase). It never fails: the
+// rendering is stateless and the ref then carries the typed cause, or the
+// empty metadata-only payload for a nil cause.
+func BindPauseCause(task store.Task, cause error) string {
+	payload := pauseCausePayload{
 		Version:  pauseCauseVersion,
 		TaskID:   task.ID,
 		Revision: task.Revision,
 		Phase:    ReconcilePhase(task),
-		Cause:    bound(privacy.Diagnostic(cause).String(), maxCauseRunes),
-	})
+		Cause:    bound(Privacy{}.Diagnostic(cause).String(), maxCauseRunes),
+	}
+	if class, ok := gitexec.FailureClassOf(cause); ok {
+		payload.Class = class
+	}
+	return encodePauseCause(payload)
 }
 
 func encodePauseCause(payload pauseCausePayload) string {
@@ -548,28 +508,64 @@ func encodePauseCause(payload pauseCausePayload) string {
 // must then render metadata-only — otherwise. Prose trust is never inferred
 // from the stored prompt or its labels.
 func PauseEvidence(attention store.Attention) (phase string, cause Safe, ok bool) {
+	payload, ok := parsePauseCause(attention)
+	if !ok {
+		return "", Safe{}, false
+	}
+	return payload.Phase, Safe{text: payload.Cause}, true
+}
+
+// PauseFailureClass reads the durable external failure class bound beside the
+// pause cause (gitexec.FailureClassOf at bind time): what has to change before
+// the same external call can succeed again. ok is false when the stored
+// document carries no class — an unclassified cause, or any payload that
+// fails validation, including an unknown class value, which renders
+// metadata-only like every other unparseable document. The phase and cause
+// evidence keeps flowing through PauseEvidence.
+func PauseFailureClass(attention store.Attention) (gitexec.FailureClass, bool) {
+	payload, ok := parsePauseCause(attention)
+	if !ok || payload.Class == "" {
+		return "", false
+	}
+	return payload.Class, true
+}
+
+// parsePauseCause is the single validator behind PauseEvidence and
+// PauseFailureClass: one bounded, single-line, complete, current-version JSON
+// document whose task/revision identity matches the attention exactly and
+// whose class, when present, is one of the known failure classes.
+func parsePauseCause(attention store.Attention) (pauseCausePayload, bool) {
 	raw := attention.ExternalRefs[store.AttentionCauseRef]
 	if raw == "" || utf8.RuneCountInString(raw) > maxPauseCauseRefRunes ||
 		strings.ContainsAny(raw, "\n\r") {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	var payload pauseCausePayload
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&payload); err != nil {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	// Complete: exactly one document, no trailing bytes.
 	if decoder.Decode(&struct{}{}) != io.EOF {
-		return "", Safe{}, false
+		return pauseCausePayload{}, false
 	}
 	if payload.Version != pauseCauseVersion || payload.TaskID != attention.TaskID ||
 		payload.Revision != attention.Revision || payload.Revision <= 0 ||
 		phaseLabel(payload.Phase) == "" || utf8.RuneCountInString(payload.Cause) > maxCauseRunes+len("...") ||
-		strings.ContainsAny(payload.Cause, "\n\r") {
-		return "", Safe{}, false
+		strings.ContainsAny(payload.Cause, "\n\r") ||
+		payload.Class != "" && !validPauseFailureClass(payload.Class) {
+		return pauseCausePayload{}, false
 	}
-	return payload.Phase, Safe{text: payload.Cause}, true
+	return payload, true
+}
+
+func validPauseFailureClass(class gitexec.FailureClass) bool {
+	switch class {
+	case gitexec.FailureDeterministic, gitexec.FailureWaitable, gitexec.FailureNeedsHuman:
+		return true
+	}
+	return false
 }
 
 // AttentionReconcileEvidence is the centralized pause-evidence reader shared

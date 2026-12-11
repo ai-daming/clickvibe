@@ -273,3 +273,188 @@ func TestRootAttentionJournalAndEligibility(t *testing.T) {
 		})
 	}
 }
+
+// TestAttentionNoticeReceiptLookup pins the sole identity source of the
+// superseded-notice reply fence (issue #440): the confirmed outbox receipt.
+// Only a sent attention row resolves; scope, status, payload and key-shape
+// filters keep every other row class invisible, and legacy attention cards
+// sent before this feature resolve identically because their receipts were
+// always recorded the same way.
+func TestAttentionNoticeReceiptLookup(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	noticePayload, err := json.Marshal(OutboundPayload{
+		Text: "旧待办", AttentionCard: &AttentionCard{Phase: "needs_input", Core: "旧问题"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCardPayload, err := json.Marshal(OutboundPayload{
+		Text: "历史卡片回退", AttentionCard: &AttentionCard{Phase: "reconcile_required", Core: "旧对账"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainNotifyPayload, err := json.Marshal(OutboundPayload{Text: "开始处理"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(item Outbox) {
+		t.Helper()
+		if queued, err := db.EnqueueOutbox(ctx, item); err != nil || !queued {
+			t.Fatalf("enqueue %s: queued=%v err=%v", item.Key, queued, err)
+		}
+	}
+	seed(Outbox{Key: "notify:octo/demo#9:needs_input:41", Bot: "bot1", ChatID: "oc1",
+		IssueKey: "octo/demo#9", Payload: noticePayload})
+	seed(Outbox{Key: "notify:octo/demo#9:reconcile_required:7", Bot: "bot1", ChatID: "oc1",
+		IssueKey: "octo/demo#9", Payload: legacyCardPayload}) // legacy card, still pending
+	seed(Outbox{Key: "notify:octo/demo#9:start", Bot: "bot1", ChatID: "oc1",
+		IssueKey: "octo/demo#9", Payload: plainNotifyPayload})
+	seed(Outbox{Key: "notify:octo/demo#9:needs_input:42", Bot: "bot2", ChatID: "oc1",
+		IssueKey: "octo/demo#9", Payload: noticePayload}) // other chat's notice
+	if err := db.CompleteOutbox(ctx, "notify:octo/demo#9:needs_input:41", "om_notice_current", "ot_9"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, "notify:octo/demo#9:start", "om_start_ping"); err != nil {
+		t.Fatal(err)
+	}
+
+	receipt, err := db.AttentionNoticeReceiptByMessage(ctx, "bot1", "oc1", "om_notice_current")
+	if err != nil {
+		t.Fatalf("confirmed receipt must resolve: %v", err)
+	}
+	if receipt.Key != "notify:octo/demo#9:needs_input:41" || receipt.IssueKey != "octo/demo#9" ||
+		receipt.MessageID != "om_notice_current" || receipt.Bot != "bot1" || receipt.ChatID != "oc1" {
+		t.Fatalf("receipt lost its identity: %+v", receipt)
+	}
+
+	for _, tc := range []struct {
+		name              string
+		bot, chat, parent string
+	}{
+		{"unknown parent", "bot1", "oc1", "om_progress_card"},
+		{"other chat's notice", "bot1", "oc1", "om_notice_current_missing"},
+		{"wrong bot scope", "bot2", "oc1", "om_notice_current"},
+		{"wrong chat scope", "bot1", "oc2", "om_notice_current"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.AttentionNoticeReceiptByMessage(ctx, tc.bot, tc.chat, tc.parent); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("lookup must be not-found, got %v", err)
+			}
+		})
+	}
+	t.Run("empty parent is a caller error, not a fence hit", func(t *testing.T) {
+		if _, err := db.AttentionNoticeReceiptByMessage(ctx, "bot1", "oc1", ""); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("empty parent must be rejected, got %v", err)
+		}
+	})
+	t.Run("dispatching checkpoint and plain notify never resolve", func(t *testing.T) {
+		// The legacy card is still pending (checkpoint row): never a fence.
+		// The start ping completed with a receipt but carries no attention
+		// journal: the payload filter must exclude it. Complete a second
+		// sent non-attention row under a resolvable message id.
+		if err := db.CompleteOutbox(ctx, "notify:octo/demo#9:reconcile_required:7", "om_legacy_card"); err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := db.AttentionNoticeReceiptByMessage(ctx, "bot1", "oc1", "om_legacy_card")
+		if err != nil {
+			t.Fatalf("legacy attention card receipt must resolve: %v", err)
+		}
+		if receipt.Key != "notify:octo/demo#9:reconcile_required:7" {
+			t.Fatalf("legacy receipt identity wrong: %+v", receipt)
+		}
+		if _, err := db.AttentionNoticeReceiptByMessage(ctx, "bot1", "oc1", "om_start_ping"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("plain notify receipt must never fence: %v", err)
+		}
+	})
+}
+
+// TestCancelStaleAttentionNoticeGuards pins the local cancellation of a
+// proven-stale notice: atomic pending→sent under the semantic key with a
+// blank receipt, exact expected checkpoint guards, and refusal for every
+// row that entered dispatch or already carries a receipt.
+func TestCancelStaleAttentionNoticeGuards(t *testing.T) {
+	db := openTestStore(t)
+	ctx := t.Context()
+	textFirst, err := json.Marshal(OutboundPayload{
+		Text: "待办文本", AttentionCard: &AttentionCard{Phase: "needs_input", Core: "问题"},
+		AttentionDelivery: AttentionTextPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardFirst, err := json.Marshal(OutboundPayload{
+		Text: "待办回退", AttentionCard: &AttentionCard{Phase: "needs_input", Core: "问题"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatching, err := json.Marshal(OutboundPayload{
+		Text: "待办文本", AttentionCard: &AttentionCard{Phase: "needs_input", Core: "问题"},
+		AttentionDelivery: AttentionTextDispatching,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []Outbox{
+		{Key: "notify:octo/demo#1:needs_input:5", Bot: "b", ChatID: "c", IssueKey: "octo/demo#1", Payload: textFirst},
+		{Key: "notify:octo/demo#1:needs_input:6", Bot: "b", ChatID: "c", IssueKey: "octo/demo#1", Payload: cardFirst},
+		{Key: "notify:octo/demo#1:needs_input:7", Bot: "b", ChatID: "c", IssueKey: "octo/demo#1", Payload: dispatching},
+	} {
+		if queued, err := db.EnqueueOutbox(ctx, row); err != nil || !queued {
+			t.Fatalf("enqueue %s: queued=%v err=%v", row.Key, queued, err)
+		}
+	}
+
+	if err := db.CancelStaleAttentionNotice(ctx, "notify:octo/demo#1:needs_input:5", AttentionTextPending, 0); err != nil {
+		t.Fatalf("text-first cancellation: %v", err)
+	}
+	item, err := db.OutboxItem(ctx, "notify:octo/demo#1:needs_input:5")
+	if err != nil || item.Status != OutboxSent || item.MessageID != "" {
+		t.Fatalf("cancellation must leave the semantic key with a blank receipt: %+v, %v", item, err)
+	}
+	// The cancelled key keeps deduping a replayed re-enqueue of the same
+	// notification.
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: "notify:octo/demo#1:needs_input:5", Bot: "b", ChatID: "c",
+		IssueKey: "octo/demo#1", Payload: textFirst}); err != nil || queued {
+		t.Fatalf("cancelled key must still dedup: queued=%v err=%v", queued, err)
+	}
+	if _, err := db.AttentionNoticeReceiptByMessage(ctx, "b", "c", ""); err == nil {
+		t.Fatal("blank parent must not resolve")
+	}
+
+	// Legacy card-pending rows cancel under their own checkpoint.
+	if err := db.CancelStaleAttentionNotice(ctx, "notify:octo/demo#1:needs_input:6", AttentionCardPending, 0); err != nil {
+		t.Fatalf("card-pending cancellation: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		key       string
+		expected  AttentionDelivery
+		wantErrIs error
+	}{
+		{"checkpoint mismatch", "notify:octo/demo#1:needs_input:5", AttentionTextDispatching, ErrConflict},
+		{"dispatching checkpoint", "notify:octo/demo#1:needs_input:7", AttentionTextDispatching, ErrConflict},
+		{"unknown row", "notify:octo/demo#1:needs_input:99", AttentionTextPending, ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := db.CancelStaleAttentionNotice(ctx, tc.key, tc.expected, 0)
+			if !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("cancellation must be refused with %v: %v", tc.wantErrIs, err)
+			}
+		})
+	}
+
+	// A row with a recorded receipt can never be cancelled as unsent.
+	if _, err := db.BeginOutbox(ctx, "notify:octo/demo#1:needs_input:7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ParkAttentionDelivery(ctx, "notify:octo/demo#1:needs_input:7", AttentionTextDispatching, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CancelStaleAttentionNotice(ctx, "notify:octo/demo#1:needs_input:7", AttentionTextDispatching, 0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-pending row must refuse cancellation: %v", err)
+	}
+}

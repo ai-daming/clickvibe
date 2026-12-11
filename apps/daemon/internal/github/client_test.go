@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
@@ -1056,7 +1057,9 @@ exec sleep 20
 }
 
 func TestViewPRGraphQLHTTP4xxDoesNotRetry(t *testing.T) {
-	for _, status := range []string{"401", "403", "422", "429", "499"} {
+	// A 429 is a rate limit now: the shared classifier calls it waitable, so
+	// this pure read retries it within the budget (see the 429 test below).
+	for _, status := range []string{"401", "403", "422", "499"} {
 		t.Run(status, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
 			t.Setenv("GRAPHQL_HTTP_STATUS", status)
@@ -1070,6 +1073,23 @@ exit 1
 				t.Fatalf("HTTP %s after %d calls: %v, want an error after one call", status, calls, err)
 			}
 		})
+	}
+}
+
+// A GraphQL record carrying HTTP 429 is a rate limit: the shared classifier
+// proves it waitable, so the pure read retries within its bounded budget
+// before surfacing the exhaustion error.
+func TestViewPRGraphQLHTTP429RetriesWithinBudget(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("GRAPHQL_HTTP_STATUS", "429")
+	countingGH(t, counter, `printf 'GraphQL: Something went wrong while executing your query\n(HTTP\t%s)\n' "$GRAPHQL_HTTP_STATUS" >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 3 || err == nil || !strings.Contains(err.Error(), "HTTP 429") {
+		t.Fatalf("HTTP 429 after %d calls: %v, want an error after the three-attempt budget", calls, err)
 	}
 }
 
@@ -1303,7 +1323,9 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"GraphQL near match", "GraphQL: Something went wrong while executing your queryPlan", false},
 		{"GraphQL and network signals yield to other 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query", false},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
-		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
+		// gh's own client timeout is a network timeout like i/o timeout: a
+		// pure read retries it within its budget (issue #453).
+		{"client timeout while awaiting headers is waitable", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
 		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
 		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
 		{"http 403", "gh: Forbidden (HTTP 403)", false},
@@ -1854,25 +1876,38 @@ func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
 	for _, tc := range []struct {
 		stderr    string
 		transient bool
+		readback  bool
 	}{
-		{"connection reset by peer", true},
-		{"server unavailable (HTTP 499)", true},
-		{"upstream failure (HTTP 520)", true},
-		{`Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
-		{`Post "https://api.github.com/graphql": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, true},
-		{`Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, true},
-		{"server unavailable (HTTP 499) with Client.Timeout exceeded while awaiting headers", true},
-		{"deadline without awaiting-headers qualifier: context deadline exceeded", false},
-		{"generic client timeout outside the header phase: Client.Timeout exceeded", false},
-		{"forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", false},
-		{"bad credentials (HTTP 401) then context deadline exceeded (Client.Timeout exceeded while awaiting headers)", false},
-		{"forbidden (HTTP 403): connection reset", false},
-		{"not found (HTTP 404)", false},
-		{"unprocessable (HTTP 422)", false},
-		{"rate limited (HTTP 429) after EOF", false},
-		{"GraphQL: Something went wrong while executing your query", false},
-		{"GraphQL: Something went wrong while executing your query (HTTP 499)", true},
-		{"GraphQL: Something went wrong while executing your query (HTTP 499) (HTTP 429)", false},
+		{"connection reset by peer", true, false},
+		{"server unavailable (HTTP 499)", true, false},
+		{"upstream failure (HTTP 520)", true, false},
+		{`Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true, false},
+		{`Post "https://api.github.com/graphql": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, true, false},
+		{`Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, true, false},
+		{"server unavailable (HTTP 499) with Client.Timeout exceeded while awaiting headers", true, false},
+		{"deadline without awaiting-headers qualifier: context deadline exceeded", false, false},
+		{"generic client timeout outside the header phase: Client.Timeout exceeded", false, false},
+		{"forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", false, false},
+		{"bad credentials (HTTP 401) then context deadline exceeded (Client.Timeout exceeded while awaiting headers)", false, false},
+		{"forbidden (HTTP 403): connection reset", false, false},
+		{"not found (HTTP 404)", false, false},
+		{"unprocessable (HTTP 422)", false, false},
+		{"rate limited (HTTP 429) after EOF", false, false},
+		{"GraphQL: Something went wrong while executing your query", false, true},
+		{"GraphQL: Something went wrong while executing your query\nHTTP 200", false, false},
+		{"GraphQL: Something went wrong while executing your query\nHTTP 302", false, false},
+		{"GraphQL: Something went wrong while executing your query\nHTTP/2 403", false, false},
+		{"GraphQL: Something went wrong while executing your query\nBad credentials", false, false},
+		{"GraphQL: Something went wrong while executing your query\nGraphQL: Resource not accessible by integration", false, false},
+		{"GraphQL: Something went wrong while executing your query (HTTP 499)", true, false},
+		{"GraphQL: Something went wrong while executing your query (HTTP 499) (HTTP 429)", false, false},
+		{"GraphQL: Something went wrong while executing your query on 2026-12-10T17:10:31Z. Please include EXAMPLE:REQ when reporting this issue.", false, true},
+		{"GraphQL: Something went wrong while executing your query (HTTP 503)", true, false},
+		{"note: the server replied: GraphQL: Something went wrong while executing your query", false, false},
+		{"GraphQL: Something went wrong while executing your query, then connection reset", true, false},
+		{"GraphQL: Something went wrong while executing your query (HTTP 403)", false, false},
+		{"GraphQL: Something went wrong while executing your query (HTTP 429)", false, false},
+		{"GraphQL: Something went wrong while executing your query on 2026-12-10T17:10:31Z. Please include EXAMPLE:REQ when reporting this issue.\nforbidden (HTTP 403)", false, false},
 	} {
 		t.Run(tc.stderr, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "count")
@@ -1880,7 +1915,11 @@ func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
 `)
 			t.Setenv("CV_PR_BODY_STDERR", tc.stderr)
 			err := New(nil).UpdatePRBody(t.Context(), config.Repo{Repo: "testorg/project"}, 17, "body")
-			if err == nil || IsTransientPRBodyUpdate(err) != tc.transient || !strings.Contains(err.Error(), tc.stderr) {
+			folded := strings.Join(strings.Fields(tc.stderr), " ")
+			recovery := codehost.BodyWriteRecoveryFor(err)
+			if err == nil || (recovery == codehost.BodyWriteReconcileAndRetry) != tc.transient ||
+				(recovery == codehost.BodyWriteReadbackOnly) != tc.readback ||
+				!strings.Contains(err.Error(), folded) {
 				t.Fatalf("unexpected classification for %q: %v", tc.stderr, err)
 			}
 			if calls := callCount(t, counter); calls != 1 {

@@ -13,10 +13,15 @@ import (
 // githubTextEdit is one field-level Lead metadata edit: the expected remote
 // content the Lead's authorization was interpreted against, and the desired
 // replacement. Both are private delivery data and never leave the daemon
-// except as the exact GitHub write payload.
+// except as the exact GitHub write payload. Baseline optionally cites the
+// opaque snapshot proof the Lead context delivered next to that text; the
+// citation lets delivery restore credential-like redactions from the
+// authoritative field and re-verify the exact baseline. Older plans without
+// a citation keep the exact-match contract.
 type githubTextEdit struct {
 	Expected string `json:"expected"`
 	Desired  string `json:"desired"`
+	Baseline string `json:"baseline,omitempty"`
 }
 
 // leadGitHubEdits cites either a previously accepted scope or the linked
@@ -68,10 +73,14 @@ func validateLeadGitHubAuthorization(tx *store.Tx, attention store.Attention, ta
 // persistLeadGitHubEdits is the v14 journal entry point for an already
 // resolved reply. Current decisions supply their accepting turn.
 func persistLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits) error {
-	return checkLeadGitHubEdits(tx, task, edits, 0, true)
+	return checkLeadGitHubEdits(tx, task, edits, 0, true, nil)
 }
 
-func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits, turnID int64, persist bool) error {
+// checkLeadGitHubEdits validates the plan and, when persist is set, journals
+// it. baselines carries the accepted per-field snapshot proofs recorded with
+// the decision (empty on validation-only and legacy entry points).
+func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits, turnID int64, persist bool,
+	baselines map[string]string) error {
 	if edits == nil {
 		return nil
 	}
@@ -84,6 +93,9 @@ func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits,
 		}
 		if strings.TrimSpace(edit.Desired) == "" {
 			return fmt.Errorf("%w: %s edit has an empty desired value", errInvalidLeadGitHubEdits, name)
+		}
+		if edit.Baseline != "" && !isLeadBaselineProof(edit.Baseline) {
+			return fmt.Errorf("%w: %s cites a malformed snapshot proof", errInvalidLeadGitHubEdits, name)
 		}
 	}
 	if edits.PRTitle != nil && task.PRNumber <= 0 {
@@ -126,11 +138,13 @@ func checkLeadGitHubEdits(tx *store.Tx, task store.Task, edits *leadGitHubEdits,
 	if edits.IssueBody != nil {
 		plan.Edits = append(plan.Edits, store.LeadGitHubEdit{
 			Field: store.LeadEditIssueBody, Expected: edits.IssueBody.Expected, Desired: edits.IssueBody.Desired,
+			BaselineProof: baselines[store.LeadEditIssueBody],
 		})
 	}
 	if edits.PRTitle != nil {
 		plan.Edits = append(plan.Edits, store.LeadGitHubEdit{
 			Field: store.LeadEditPRTitle, Expected: edits.PRTitle.Expected, Desired: edits.PRTitle.Desired,
+			BaselineProof: baselines[store.LeadEditPRTitle],
 		})
 	}
 	return tx.PutLeadGitHubEdits(plan)

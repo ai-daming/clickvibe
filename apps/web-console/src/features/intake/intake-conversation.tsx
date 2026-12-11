@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button'
 import { redactSecrets, toSingleLine } from '@/lib/api-error'
-import type { Session } from './intake-api'
+import type { Run, Session } from './intake-api'
 
 const ACTION_LABELS: Record<string, string> = {
   confirm: '确认建单',
@@ -27,6 +27,40 @@ const STATUS_LABELS: Record<string, string> = {
 function statusText(status: string): string {
   if (Object.hasOwn(STATUS_LABELS, status)) return STATUS_LABELS[status] ?? status
   return `状态：${status}`
+}
+
+const RUN_PHASE_LABELS: Record<string, string> = {
+  clarification: '需求澄清',
+  summary: '建单摘要',
+  dedupe: '查重核对',
+}
+
+const RUN_STATUS_LABELS: Record<string, string> = {
+  running: '进行中',
+  ok: '完成',
+  failed: '失败',
+  interrupted: '已中断',
+}
+
+function runLine(run: Run): string {
+  const phase = RUN_PHASE_LABELS[run.phase] ?? run.phase
+  const status = RUN_STATUS_LABELS[run.status] ?? run.status
+  const parts = [`${phase} ${status}`]
+  const tool = [run.backend, run.provider].filter(Boolean).join('/')
+  if (tool) parts.push(tool)
+  if (run.model && run.actual_model && run.actual_model !== run.model) {
+    parts.push(`配置 ${run.model}`, `实际 ${run.actual_model}`)
+  } else if (run.model && !run.actual_model) {
+    parts.push(`配置 ${run.model}`, '实际 未报告')
+  } else if (run.actual_model) {
+    parts.push(`实际 ${run.actual_model}`)
+  }
+  parts.push(`输入 Token ${run.tokens_in ?? '未报告'}`, `输出 Token ${run.tokens_out ?? '未报告'}`)
+  if (run.started_at && run.finished_at && run.finished_at >= run.started_at) {
+    parts.push(`${Math.round((run.finished_at - run.started_at) / 1000)}s`)
+  }
+  if (run.cause) parts.push(redactSecrets(toSingleLine(run.cause)).slice(0, 300))
+  return parts.join(' · ')
 }
 
 function safeIssueUrl(raw: unknown): string | null {
@@ -102,6 +136,16 @@ export function IntakeConversation({
         >
           查看 Issue
         </a>
+      ) : null}
+
+      {Array.isArray(session.runs) && session.runs.length > 0 ? (
+        <ul className="flex flex-col gap-1 rounded border border-border bg-muted p-2">
+          {session.runs.map((run, i) => (
+            <li key={`${run.phase}:${run.started_at ?? i}`} className="text-xs break-all text-muted-foreground">
+              {runLine(run)}
+            </li>
+          ))}
+        </ul>
       ) : null}
 
       {actions.length > 0 ? (

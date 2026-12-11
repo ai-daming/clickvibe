@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1733,51 +1734,31 @@ func divLines(t *testing.T, raw json.RawMessage) []string {
 	return strings.Split(div.Text.Content, "\n")
 }
 
-func TestIntakeCardRendersGroupDivs(t *testing.T) {
+func TestIntakeCardRendersUnifiedTimelineDiv(t *testing.T) {
 	card := IntakeCardContent{
-		Groups: []IntakeCardGroup{
-			{Title: "🧑‍✈️ Lead", Lines: []string{"12:00:01 · 正在思考", "12:00:02 · 运行测试 · go test ./..."}},
-			{Title: "🛠️ 组件接入", Lines: []string{"12:00:03 · 已派发"}},
-			{Title: "   ", Lines: []string{"12:00:04 · 无标题的活动"}},
-			{Title: "🛠️ 空窗口", Lines: nil},
-			{Title: "🛠️ 空行组", Lines: []string{"  ", ""}},
+		Timeline: []string{
+			"12:00:01 · 🧑‍✈️ Lead · 已开始",
+			"12:00:02 · 🛠️ 组件接入 · 已派发",
+			"12:00:02–12:00:03 · 🛠️ 组件接入 · 运行测试 · go test ./... ×2",
 		},
-		Timeline: []string{"Lead · 连接重试中（2/5）"},
 	}
 	env := decodeCard(t, card)
 	elements := panelElements(t, env)
-	if len(elements) != 3 {
-		t.Fatalf("panel elements = %d, want 2 groups + legacy timeline: %s", len(elements), joinedElements(env))
+	if len(elements) != 1 {
+		t.Fatalf("panel elements = %d, want the single unified timeline div: %s", len(elements), joinedElements(env))
 	}
-	lead := divLines(t, elements[0])
-	if len(lead) != 3 || lead[0] != "🧑‍✈️ Lead" || lead[1] != "12:00:01 · 正在思考" ||
-		lead[2] != "12:00:02 · 运行测试 · go test ./..." {
-		t.Fatalf("lead group div lines = %q", lead)
-	}
-	worker := divLines(t, elements[1])
-	if len(worker) != 2 || worker[0] != "🛠️ 组件接入" || worker[1] != "12:00:03 · 已派发" {
-		t.Fatalf("worker group div lines = %q", worker)
-	}
-	// The legacy timeline div still renders after the groups.
-	timeline := divLines(t, elements[2])
-	if len(timeline) != 1 || timeline[0] != "Lead · 连接重试中（2/5）" {
-		t.Fatalf("legacy timeline div = %q", timeline)
-	}
-	// Blank-header and activity-less groups are dropped whole: neither the
-	// headerless activity nor the bare 空窗口 header may appear anywhere.
-	for _, orphan := range []string{"无标题的活动", "空窗口", "空行组"} {
-		if strings.Contains(joinedElements(env), orphan) {
-			t.Fatalf("orphaned group content %q rendered: %s", orphan, joinedElements(env))
-		}
+	lines := divLines(t, elements[0])
+	if len(lines) != 3 || lines[0] != "12:00:01 · 🧑‍✈️ Lead · 已开始" ||
+		lines[2] != "12:00:02–12:00:03 · 🛠️ 组件接入 · 运行测试 · go test ./... ×2" {
+		t.Fatalf("unified timeline div = %q", lines)
 	}
 }
 
-func TestMergedDetailPanelIncludesGroups(t *testing.T) {
+func TestMergedDetailPanelSections(t *testing.T) {
 	panel := mergedDetailPanel(IntakeCardContent{
 		Summary:  []string{"本轮已派发 1 个 Worker"},
 		Result:   "交付完成，可验收。",
-		Groups:   []IntakeCardGroup{{Title: "🛠️ 组件接入", Lines: []string{"12:00:03 · 已完成 · 交付"}}},
-		Timeline: []string{"Lead · 连接重试中（2/5）"},
+		Timeline: []string{"12:00:03 · 🛠️ 组件接入 · 已完成 · 交付", "Lead · 连接重试中（2/5）"},
 	})
 	if panel == nil {
 		t.Fatal("merged detail panel = nil")
@@ -1791,7 +1772,7 @@ func TestMergedDetailPanelIncludesGroups(t *testing.T) {
 	}
 	data, _ := json.Marshal(panel)
 	_ = data
-	// Order: summary, result detail, groups, legacy timeline.
+	// Order: summary, result detail, unified timeline.
 	var elements struct {
 		Elements []json.RawMessage `json:"elements"`
 	}
@@ -1805,8 +1786,7 @@ func TestMergedDetailPanelIncludesGroups(t *testing.T) {
 	want := []string{
 		"本轮已派发 1 个 Worker",
 		"交付完成，可验收。",
-		"🛠️ 组件接入\n12:00:03 · 已完成 · 交付",
-		"Lead · 连接重试中（2/5）",
+		"12:00:03 · 🛠️ 组件接入 · 已完成 · 交付\nLead · 连接重试中（2/5）",
 	}
 	if len(divs) != len(want) {
 		t.Fatalf("merged panel divs = %q, want %q", divs, want)
@@ -1823,75 +1803,66 @@ func mustJSON(v any) []byte {
 	return data
 }
 
-func TestIntakeCardJSONCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
+func TestIntakeCardJSONCapsTimelineUnder30KBDoublyEncoded(t *testing.T) {
 	bigLine := strings.Repeat("字<&", 110)
-	var groups []IntakeCardGroup
-	for i := range 12 {
-		var lines []string
-		for j := range 3 {
-			lines = append(lines, "activity-"+strconv.Itoa(i)+"-"+strconv.Itoa(j)+" "+bigLine)
-		}
-		groups = append(groups, IntakeCardGroup{Title: "🛠️ 大组" + strconv.Itoa(i), Lines: lines})
+	var timeline []string
+	for i := range 24 {
+		timeline = append(timeline, fmt.Sprintf("12:00:%02d · 🛠️ 大组%d · 活动-%d ", i%60, i, i)+bigLine)
 	}
-	card := IntakeCardContent{Groups: groups, Phase: "running"}
+	card := IntakeCardContent{Timeline: timeline, Phase: "running", Execution: true}
 	out := intakeCardJSON(card)
 	size := CardWireBytes(out)
 	if size > MaxCardWireBytes-CardWireHeadroom {
 		t.Fatalf("twice-encoded card exceeds wire budget: %d bytes", size)
 	}
 	elements := panelElements(t, decodeCard(t, card))
-	if len(elements) != len(groups) {
-		t.Fatalf("panel has %d groups, want %d", len(elements), len(groups))
+	if len(elements) != 1 {
+		t.Fatalf("panel has %d elements, want the single timeline div", len(elements))
 	}
-	var shortened bool
-	for i, raw := range elements {
-		lines := divLines(t, raw)
-		if len(lines) < 2 || !strings.HasPrefix(lines[len(lines)-1], "activity-"+strconv.Itoa(i)+"-2 ") {
-			t.Fatalf("group %d lost its latest activity", i)
-		}
-		shortened = shortened || len(lines) < 4
+	lines := divLines(t, elements[0])
+	if len(lines) == 0 || len(lines) >= len(timeline) {
+		t.Fatalf("timeline lines = %d, want a strict subset of %d", len(lines), len(timeline))
 	}
-	if !shortened {
-		t.Fatal("fixture did not exercise dropping older activities")
+	// Trimming drops the oldest end, keeping the latest activity.
+	if !strings.Contains(lines[len(lines)-1], "活动-23 ") {
+		t.Fatalf("latest timeline line lost: %q", lines[len(lines)-1])
+	}
+	if strings.Contains(out, "活动-0 ") {
+		t.Fatal("oldest timeline line survived the wire trim")
 	}
 }
 
-func TestIntakeCardExactBudgetPrefersStableAndRunningGroups(t *testing.T) {
+func TestIntakeCardExactBudgetTrimsTimelineThenSummary(t *testing.T) {
 	for _, phase := range []string{"running", "merged"} {
 		t.Run(phase, func(t *testing.T) {
-			card := IntakeCardContent{Phase: phase, Groups: []IntakeCardGroup{
-				{Title: "Quiet Lead", Priority: 2, Lines: []string{"lead latest"}},
-				{Title: "Quiet Reviewer", Priority: 2, Lines: []string{"review latest"}},
-				{Title: "Running worker", Priority: 1, Lines: []string{`active "latest" <&\`}},
-			}}
+			card := IntakeCardContent{Phase: phase, Execution: true,
+				Timeline: []string{"12:00:01 · 🧑‍✈️ Lead · 已开始", `active "latest" <&\`},
+				Summary:  []string{"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0"},
+			}
 			budget := MaxCardWireBytes - CardWireHeadroom
-			exact := card.Groups[2].Lines[0] + strings.Repeat("x", budget-CardWireBytes(renderIntakeCard(card)))
-			card.Groups[2].Lines = []string{"older running detail", exact}
-			card.Groups = append(card.Groups, IntakeCardGroup{Title: "Completed worker", Lines: []string{"completed latest"}})
+			exact := card.Timeline[1] + strings.Repeat("x", budget-CardWireBytes(renderIntakeCard(card)))
+			card.Timeline[1] = exact
+			card.Timeline = append(card.Timeline, "12:00:02 · 🛠️ Completed worker · 已完成")
 
 			out := intakeCardJSON(card)
-			wire, err := json.Marshal(map[string]string{"content": out})
-			if err != nil {
-				t.Fatal(err)
+			if size := CardWireBytes(out); size > budget {
+				t.Fatalf("wire size = %d, want within %d", size, budget)
 			}
-			if len(wire) != budget || CardWireBytes(out) != len(wire) {
-				t.Fatalf("wire size = %d, want exactly %d", len(wire), budget)
-			}
-			for _, want := range []string{"lead latest", "review latest", "active"} {
+			// The oversized older line trims before the latest activity and
+			// before the Worker summary.
+			for _, want := range []string{"12:00:02 · 🛠️ Completed worker · 已完成", "本轮已派发 1 个 Worker"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("wire is missing %q", want)
 				}
 			}
-			for _, forbidden := range []string{"older running detail", "Completed worker"} {
-				if strings.Contains(out, forbidden) {
-					t.Errorf("wire unexpectedly contains %q", forbidden)
-				}
+			if strings.Contains(out, "active") {
+				t.Errorf("wire unexpectedly contains the oversized line")
 			}
 		})
 	}
 }
 
-func TestIntakeCardJSONWithoutGroupsKeepsLegacyLayout(t *testing.T) {
+func TestIntakeCardJSONWithoutTimelineKeepsLegacyLayout(t *testing.T) {
 	card := IntakeCardContent{Timeline: []string{"步骤一", "步骤二"}, Phase: "running"}
 	env := decodeCard(t, card)
 	elements := panelElements(t, env)
