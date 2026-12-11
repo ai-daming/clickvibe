@@ -1323,7 +1323,9 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"GraphQL near match", "GraphQL: Something went wrong while executing your queryPlan", false},
 		{"GraphQL and network signals yield to other 4xx", "(HTTP 408) EOF; GraphQL: Something went wrong while executing your query", false},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
-		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
+		// gh's own client timeout is a network timeout like i/o timeout: a
+		// pure read retries it within its budget (issue #453).
+		{"client timeout while awaiting headers is waitable", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
 		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
 		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
 		{"http 403", "gh: Forbidden (HTTP 403)", false},

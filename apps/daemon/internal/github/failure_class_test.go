@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,9 +13,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
-// TestTransientCLIErrorAddsRateLimitStatuses covers the rate-limit
-// vocabularies the shared classifier adds to the GET transiency decision:
-// HTTP 429 and a rate-limited HTTP 403 resolve by waiting, unlike a plain
+// TestTransientCLIErrorAddsRateLimitStatuses covers the waitable records the
+// shared classifier adds to the GET transiency decision: HTTP 429, a
+// rate-limited HTTP 403 and gh's own client timeout, unlike a plain
 // forbidden 403, which only a human can repair.
 func TestTransientCLIErrorAddsRateLimitStatuses(t *testing.T) {
 	for _, tc := range []struct {
@@ -23,13 +25,33 @@ func TestTransientCLIErrorAddsRateLimitStatuses(t *testing.T) {
 		{"secondary rate limit 429", "gh: You have exceeded a secondary rate limit. (HTTP 429)", true},
 		{"secondary rate limit 403", "gh: You have exceeded a secondary rate limit. (HTTP 403)", true},
 		{"primary rate limit 403", "gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)", true},
+		{"client timeout", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
 		{"forbidden without a rate limit stays permanent", "gh: Resource not accessible by integration (HTTP 403)", false},
+		{"canceled call stays permanent", `Get "https://api.github.com/": context canceled`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isTransientCLIError(tc.stderr); got != tc.want {
 				t.Fatalf("isTransientCLIError(%q) = %v, want %v", tc.stderr, got, tc.want)
 			}
 		})
+	}
+}
+
+// gh's own client timeout on a pure read is waitable evidence: the read
+// retries within its bounded budget and the exhausted error keeps the class.
+func TestReadOnlyClientTimeoutRetriesWithinBudget(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)\n' >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 3 || err == nil || !strings.Contains(err.Error(), "Client.Timeout exceeded") {
+		t.Fatalf("client timeout after %d calls: %v, want an error after the three-attempt budget", calls, err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; want waitable", err, class, ok)
 	}
 }
 
@@ -66,6 +88,7 @@ func TestCommandFailureCarriesItsClass(t *testing.T) {
 		{"http 504", "gh: server error (HTTP 504)", gitexec.FailureWaitable},
 		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer", gitexec.FailureWaitable},
 		{"io timeout", `Get "https://api.github.com/": i/o timeout`, gitexec.FailureWaitable},
+		{"client timeout", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, gitexec.FailureWaitable},
 		{"tls handshake timeout", "dial tcp: TLS handshake timeout", gitexec.FailureWaitable},
 		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)", gitexec.FailureWaitable},
 
