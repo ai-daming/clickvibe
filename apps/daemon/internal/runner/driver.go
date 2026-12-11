@@ -137,8 +137,20 @@ type stdioDriver struct {
 	lastStderr   string
 	// secrets carries the selected provider credential values so CLI
 	// diagnostics can be redacted before they are recorded. Set once at
-	// launch, before any reader goroutine observes it.
-	secrets         []string
+	// launch, before any reader goroutine observes it. The board token
+	// joins it without displacing any provider secret.
+	secrets []string
+	// boardHintSent marks that the one neutral cv-board help line has
+	// already been appended to a delivered prompt.
+	boardHintSent bool
+	// boardActive marks that a board session handle was acquired and its
+	// cleanup registered; it gates the one-time prompt hint.
+	boardActive bool
+	// boardMu guards the board cleanup registration; boardCleanup is the
+	// release callback and boardClosed marks the session released.
+	boardMu         sync.Mutex
+	boardCleanup    func()
+	boardClosed     bool
 	terminal        bool
 	terminalCause   error
 	cancelAdmission context.CancelFunc
@@ -239,6 +251,31 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		// already replaced.
 		d.secrets = []string{credValue, conn.BaseURL}
 	}
+	// The board handle is fail-open: any failure here disables the board
+	// for this session only. It is acquired after the provider setup so a
+	// board token joins the redaction list without being displaced by the
+	// provider secret assignment above.
+	boardStarted := true
+	if board := acquireBoardSession(ctx, d.cli, cfg); board != nil {
+		closeFn := board.Close
+		if closeFn == nil {
+			closeFn = func() {}
+		}
+		if d.installBoardCleanup(closeFn) {
+			cfg.board = board
+			d.config = cfg
+			d.boardActive = true
+			if token := strings.TrimSpace(board.Env[boardTokenEnv]); token != "" {
+				d.secrets = append(d.secrets, token)
+			}
+			boardStarted = false
+			defer func() {
+				if !boardStarted {
+					d.closeBoard()
+				}
+			}()
+		}
+	}
 	spec, protocol, err := d.cli.sessionProtocol(ctx, cfg)
 	if err != nil {
 		return err
@@ -268,6 +305,7 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		if err := d.launchDetached(ctx, child, spec, env); err != nil {
 			return err
 		}
+		boardStarted = true
 		d.emitAgentSelection(connName)
 		return nil
 	}
@@ -277,8 +315,40 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	if err := d.launch(ctx, cmd); err != nil {
 		return err
 	}
+	boardStarted = true
 	d.emitAgentSelection(connName)
 	return nil
+}
+
+// installBoardCleanup registers fn as the board release callback. When
+// the session was already closed the callback runs instead (outside the
+// lock) and false is returned; otherwise it is stored and true returned.
+func (d *stdioDriver) installBoardCleanup(fn func()) bool {
+	d.boardMu.Lock()
+	if d.boardClosed {
+		d.boardMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return false
+	}
+	d.boardCleanup = fn
+	d.boardMu.Unlock()
+	return true
+}
+
+// closeBoard releases the board session handle exactly once. It is safe
+// to call from every terminal path: Start failure, raw process exit,
+// detached finalization, Detach and Close.
+func (d *stdioDriver) closeBoard() {
+	d.boardMu.Lock()
+	d.boardClosed = true
+	fn := d.boardCleanup
+	d.boardCleanup = nil
+	d.boardMu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // emitAgentSelection records the selected provider profile and configured
@@ -656,6 +726,18 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 			}
 		}()
 	}
+	// The one neutral board hint rides only the first prompt that is
+	// actually delivered; boardHintSent is set only after a successful
+	// dispatch so a failed dispatch retries it with the next one.
+	var addedHint bool
+	if d.boardActive {
+		d.mu.Lock()
+		if !d.boardHintSent {
+			addedHint = true
+			content += boardHintLine
+		}
+		d.mu.Unlock()
+	}
 	turn := &driverTurn{releasePi: release, done: make(chan struct{}), parse: parseState{
 		backend: d.config.Role.Backend, workDir: d.config.WorkDir,
 	}}
@@ -687,6 +769,8 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	if err := d.proto.prompt(ctx, d, turn, content); err != nil {
 		d.mu.Lock()
 		d.anchorArmed = false
+		// The addedHint content was never delivered, so boardHintSent stays
+		// unset and the hint retries with the next prompt.
 		var rejected *driverProtocolError
 		if d.turn == turn && (release == nil || errors.As(err, &rejected)) {
 			d.releasePiTurn()
@@ -707,6 +791,9 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	}
 	d.mu.Lock()
 	d.anchorArmed = false
+	if addedHint {
+		d.boardHintSent = true
+	}
 	if d.turn == turn {
 		d.markStarted(turn)
 	}
@@ -837,6 +924,7 @@ func (d *stdioDriver) stopRelay() {
 
 func (d *stdioDriver) Close() error {
 	d.closeOnce.Do(func() {
+		defer d.closeBoard()
 		if d.transport != nil {
 			d.closeDetached()
 			return
@@ -900,6 +988,7 @@ func (d *stdioDriver) readProcess() {
 	for _, file := range []*os.File{d.input, d.output, d.stderr} {
 		_ = file.Close()
 	}
+	d.closeBoard()
 	reason := readErr
 	if reason == nil {
 		reason = exitErr

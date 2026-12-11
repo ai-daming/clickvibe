@@ -330,6 +330,8 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 	cfg := SessionConfig{Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, Prompt: prompt,
 		SessionDir: reviewerSessionDir(e.LogRoot, task.ID)}
 	cfg.claudeOutputSchema = reviewerOutputSchema(repo.Roles.Reviewer.Backend)
+	// Bind the board to this reviewer run.
+	cfg.BoardIdentity = BoardIdentity{TaskID: task.ID, Role: roleReview, RunID: run.ID}
 	// The frozen binding must be on disk before the reviewer launches so any
 	// restart can resume the exact turn. The persisted structured flag is
 	// derived from the actual session schema configuration.
