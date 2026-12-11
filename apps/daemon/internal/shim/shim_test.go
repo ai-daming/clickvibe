@@ -675,7 +675,7 @@ func TestOwnershipLossStopsDetachedShim(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := testTimeout(t)
-			spec := LaunchSpec{ShimID: "ownership-loss", Kind: KindDuplex, Path: "/bin/true"}
+			spec := LaunchSpec{ShimID: "ownership-loss", Kind: KindDuplex, Path: "/usr/bin/true"}
 			if tc.live {
 				spec.Path = "/bin/sleep"
 				spec.Args = []string{"9"} // self-terminates even when testing a broken shim
