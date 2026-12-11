@@ -465,8 +465,9 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 }
 
 // baseFetchBudget allows three two-minute attempts plus the default backoff
-// and cleanup, while bounding time spent on the network under the cache lock.
-const baseFetchBudget = 3*gitCommandTimeout + 5*time.Second
+// and the pipe wait after each canceled attempt, while bounding time spent on
+// the network under the cache lock.
+const baseFetchBudget = 3*gitCommandTimeout + 10*time.Second
 
 // fetchBaseRef fetches the exact branch into the cache's FETCH_HEAD, then
 // refreshes the tracking ref shared by the managed worktrees. The caller

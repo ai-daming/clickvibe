@@ -33,7 +33,7 @@ type PiOptions struct {
 	// SkillsDir optionally overrides the embedded intake protocols.
 	SkillsDir string
 	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
-	// Fetch attempts and backoffs share a ceiling of 30 seconds.
+	// Fetch attempts and backoffs share a ceiling of two minutes.
 	Timeout time.Duration
 	// FetchMinInterval throttles ordinary `git fetch` per repo and branch (default 60s).
 	FetchMinInterval time.Duration
