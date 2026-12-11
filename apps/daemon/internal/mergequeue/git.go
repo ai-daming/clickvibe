@@ -174,7 +174,7 @@ var (
 	// "!\t<old>:<new>\t[rejected] (stale info)"
 	staleInfoPattern  = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
 	checkCurlError    = regexp.MustCompile(`^curl: \([0-9]+\) `)
-	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
+	checkConnectError = regexp.MustCompile(`^Failed to connect to (\S+) port ([0-9]+)(?: after [0-9]+ ms)?: (?:Could not connect to server|Couldn't connect to server|Connection refused|Timeout was reached|Connection timed out)$`)
 	// The via route identifies the proxy host. checkCurlViaRefusal is the
 	// same refusal with the curl tool prefix; the prefix pins curl exit 7
 	// (CURLE_COULDNT_CONNECT) so no other curl code can impersonate it.
@@ -720,7 +720,10 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		detail := capture.detail
 		capture.mu.Unlock()
 		if detail != "" {
-			return fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail))
+			// A recognized proxy refusal is a network failure by definition:
+			// it carries the waitable class so the queued delivery resumes
+			// on its own once the endpoint answers again.
+			return gitexec.WithFailureClass(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), gitexec.FailureWaitable)
 		}
 		return failed("")
 	}
@@ -1136,9 +1139,10 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 	// an uncertain stderr is never used as retry evidence, and raw output is
 	// never exposed past the bounded, redacted cause below.
 	ge := &gitError{stderr: stderr.completeLines(), stderrTruncated: stderr.full,
-		stdout: stdout.String(), code: -1}
+		stdout: stdout.String(), code: -1, verb: verb}
 	if err := ctx.Err(); err != nil {
 		ge.cause = fmt.Errorf("git %s canceled: %w", verb, err)
+		ge.endedByDeadline = errors.Is(err, context.DeadlineExceeded)
 		return ge.code, stdout.String(), ge
 	}
 	var exit *exec.ExitError
@@ -1153,6 +1157,7 @@ func (g Git) runGit(ctx context.Context, cmd *exec.Cmd, verb string) (int, strin
 		output = ge.stdout
 	}
 	ge.cause = fmt.Errorf("git %s: %s", verb, g.commandCause(runErr.Error(), output))
+	ge.evidence = output
 	return ge.code, stdout.String(), ge
 }
 
@@ -1187,22 +1192,53 @@ type gitError struct {
 	stdout          string
 	stderr          string // bounded complete lines, adapter-internal only
 	stderrTruncated bool   // capture overflowed: stderr is not trustworthy evidence
+	verb            string // Git subcommand the failure belongs to
+	endedByDeadline bool   // the context deadline ended the command
+	evidence        string // the same record the cause was built from
 }
 
 func (e *gitError) Error() string { return e.cause.Error() }
 
 func (e *gitError) Unwrap() error { return e.cause }
 
+// FailureClass reports the external-failure class the command's own
+// record proves. A remote command a deadline ended resolves by waiting;
+// cancellation carries no evidence. An exit failure with an untruncated
+// capture reads the same evidence the cause was built from, so the class
+// can never contradict the reported cause; a truncated capture proves
+// nothing.
+func (e *gitError) FailureClass() (gitexec.FailureClass, bool) {
+	if e.endedByDeadline {
+		switch e.verb {
+		case "fetch", "ls-remote", "push":
+			return gitexec.FailureWaitable, true
+		}
+		return gitexec.FailureDeterministic, false
+	}
+	if e.code > 0 && !e.stderrTruncated {
+		return gitexec.ClassifyEvidence(e.evidence), true
+	}
+	return gitexec.FailureDeterministic, false
+}
+
 // fail adds the operation context and keeps raw command captures in the
-// adapter, preserving cancellation and other error identities.
+// adapter, preserving cancellation and other error identities. The
+// external-failure class the command proved rides on the returned error.
 func fail(err error, format string, args ...any) error {
 	if err == nil {
 		return nil
 	}
+	var class gitexec.FailureClass
+	var classified bool
 	if ge, ok := err.(*gitError); ok {
+		class, classified = ge.FailureClass()
 		err = ge.cause
 	}
-	return fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
+	wrapped := fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
+	if classified {
+		return gitexec.WithFailureClass(wrapped, class)
+	}
+	return wrapped
 }
 
 func (g Git) diagnostic(detail string) string {
