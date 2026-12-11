@@ -193,10 +193,18 @@ func TestSocketPathRejectsUnsafeDirectories(t *testing.T) {
 	}
 }
 
+// The listener tests bind inside the runtime directory itself, the branch a
+// short managed TMPDIR takes. A long TMPDIR would move every one of them
+// onto the fallback root, where they still pass while the branch stops
+// being covered, so the runtime root is short whatever TMPDIR is.
 func TestListenUnixPrivateSocket(t *testing.T) {
-	path, err := SocketPath(t.TempDir(), "shims", "sock-1")
+	root := shortRoot(t)
+	path, err := SocketPath(root, "shims", "sock-1")
 	if err != nil {
 		t.Fatalf("SocketPath: %v", err)
+	}
+	if !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+		t.Fatalf("socket %q left its runtime root for the fallback", path)
 	}
 	listener, err := ListenUnix(path)
 	if err != nil {
@@ -227,7 +235,7 @@ func TestListenUnixPrivateSocket(t *testing.T) {
 }
 
 func TestListenUnixRefusesActiveSocket(t *testing.T) {
-	path, err := SocketPath(t.TempDir(), "shims", "sock-2")
+	path, err := SocketPath(shortRoot(t), "shims", "sock-2")
 	if err != nil {
 		t.Fatalf("SocketPath: %v", err)
 	}
@@ -248,7 +256,7 @@ func TestListenUnixRefusesActiveSocket(t *testing.T) {
 }
 
 func TestListenUnixReclaimsStaleSocket(t *testing.T) {
-	path, err := SocketPath(t.TempDir(), "shims", "sock-3")
+	path, err := SocketPath(shortRoot(t), "shims", "sock-3")
 	if err != nil {
 		t.Fatalf("SocketPath: %v", err)
 	}
@@ -277,7 +285,7 @@ func TestListenUnixReclaimsStaleSocket(t *testing.T) {
 }
 
 func TestListenUnixRefusesNonSocketNode(t *testing.T) {
-	path, err := SocketPath(t.TempDir(), "shims", "sock-4")
+	path, err := SocketPath(shortRoot(t), "shims", "sock-4")
 	if err != nil {
 		t.Fatalf("SocketPath: %v", err)
 	}
