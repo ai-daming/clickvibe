@@ -12,7 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 )
 
-func boardSession(service *board.Service, executable string) func(context.Context, string, runner.BoardIdentity) (runner.BoardSession, error) {
+func boardSession(service *board.Service, files *boardipc.Server, executable string) func(context.Context, string, runner.BoardIdentity) (runner.BoardSession, error) {
 	return func(ctx context.Context, dir string, identity runner.BoardIdentity) (runner.BoardSession, error) {
 		token, release, err := service.Register(ctx, board.Identity{
 			TaskID: identity.TaskID, Role: identity.Role, ActorID: identity.ActorID, RunID: identity.RunID,
@@ -20,7 +20,7 @@ func boardSession(service *board.Service, executable string) func(context.Contex
 		if err != nil {
 			return runner.BoardSession{}, fmt.Errorf("register board session: %w", err)
 		}
-		endpoint, closeEndpoint, err := boardipc.Open(dir, service.Handle)
+		endpoint, closeEndpoint, err := files.Open(dir, token, service.Handle)
 		if err != nil {
 			release()
 			return runner.BoardSession{}, fmt.Errorf("open board session: %w", err)

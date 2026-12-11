@@ -1,12 +1,21 @@
 // Package boardipc implements the local file IPC transport and the cv-board
-// CLI for ClickVibe issue #447. The daemon side (Open) owns a private
+// CLI for ClickVibe issue #447. The daemon side (Server.Open) owns a private
 // endpoint directory; the CLI side (Run) exchanges JSON envelopes through
 // request and reply files under an os.Root, so no path ever escapes the
 // endpoint and symlinks, FIFOs and hardlinks are rejected.
+//
+// The request file omits the session token. Each request carries an
+// HMAC-SHA256 proof over the request ID and exact payload, so a proof
+// cannot authorize another call. Replay suppression is memory-only and
+// bounded: only the most recent 64 accepted request IDs per endpoint
+// suppress duplicate replays.
 package boardipc
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -51,11 +60,17 @@ type rawRequest struct {
 	Before int64  `json:"before,omitempty"`
 }
 
-// envelope wraps one raw request with the caller credential on the wire.
+// envelope wraps the plain request with its per-request proof.
 type envelope struct {
-	Token   string          `json:"token"`
+	Proof   string          `json:"proof"`
 	Request json.RawMessage `json:"request"`
 }
+
+// replayWindow bounds the recent accepted request IDs kept per endpoint to
+// reject simple duplicate replays. IDs are in-memory only.
+const replayWindow = 64
+
+var errBadProof = errors.New("request proof is not valid")
 
 // reply is the wire envelope for one answer: exactly one of result/error.
 // Result stays raw so numeric values keep full precision end to end.
@@ -68,12 +83,208 @@ func names(id string) (request, claim, response string) {
 	return "req-" + id + ".json", "claimed-" + id + ".json", "res-" + id + ".json"
 }
 
-// Open creates a private 0700 endpoint directory inside dir and serves
-// requests there until cleanup. Each request file is consumed exactly once
-// by renaming it to a claim name before dispatch; replies use per-request
-// UUID names so concurrent calls never cross. cleanup is idempotent and
-// removes only that endpoint (including any cv-board alias placed inside).
-func Open(dir string, handler func(context.Context, string, json.RawMessage) (any, error)) (endpoint string, cleanup func(), err error) {
+// Server owns one shared polling loop for all board endpoints. The server
+// lock guards only the endpoint registrations; each endpoint serializes its
+// own batches so a slow handler on one endpoint cannot block another.
+type Server struct {
+	mu        sync.Mutex
+	endpoints map[string]*boardEndpoint // nil after shutdown starts
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+// boardEndpoint is one private 0700 request directory plus its in-memory state.
+type boardEndpoint struct {
+	path    string
+	root    *os.Root
+	token   string
+	handler func(context.Context, string, json.RawMessage) (any, error)
+	ctx     context.Context
+	cancel  context.CancelFunc
+
+	closeOnce sync.Once
+	mu        sync.Mutex
+	closed    bool
+	done      chan struct{} // non-nil while a batch is in flight
+	seen      []string      // recent accepted request IDs, bounded by replayWindow
+
+	// Idle gating: lastMod is the directory mtime sampled before the last
+	// successful scan's ReadDir; a batch only starts when it changed, or the
+	// bounded fallback elapsed since the last scan started.
+	lastMod  time.Time
+	lastScan time.Time
+}
+
+// idleRescan bounds how long an endpoint with an unchanged directory mtime
+// may skip rescanning. It is a safety net for filesystems or corner cases
+// where mtime does not move; requests may then wait up to this long.
+const idleRescan = time.Second
+
+// NewServer starts the shared polling loop that discovers requests in every
+// registered endpoint until Close.
+func NewServer() *Server {
+	s := &Server{endpoints: make(map[string]*boardEndpoint), stop: make(chan struct{}), done: make(chan struct{})}
+	go s.serve()
+	return s
+}
+
+// serve polls all registered endpoints. It snapshots the registrations so
+// endpoint work never runs under the server lock.
+func (s *Server) serve() {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	defer close(s.done)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-ticker.C:
+		}
+		s.mu.Lock()
+		snapshot := make([]*boardEndpoint, 0, len(s.endpoints))
+		for _, ep := range s.endpoints {
+			snapshot = append(snapshot, ep)
+		}
+		s.mu.Unlock()
+		for _, ep := range snapshot {
+			ep.scan()
+		}
+	}
+}
+
+// scan dispatches one batch for the endpoint unless it is closed or already
+// has an active batch. At most one batch runs per endpoint at any time.
+func (ep *boardEndpoint) scan() {
+	ep.mu.Lock()
+	if ep.closed || ep.done != nil {
+		ep.mu.Unlock()
+		return
+	}
+	info, err := ep.root.Stat(".")
+	if err != nil {
+		ep.mu.Unlock()
+		return
+	}
+	mod := info.ModTime()
+	if mod.Equal(ep.lastMod) && time.Since(ep.lastScan) < idleRescan {
+		ep.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	ep.done = done
+	ep.mu.Unlock()
+	go ep.batch(done, mod)
+}
+
+// batch claims pending request files via an atomic
+// rename. ctx cancellation (through Close) stops further dispatch. The mod
+// timestamp was sampled before the ReadDir below; it is recorded only after a
+// successful directory read, so mtime changes racing the scan still trigger a
+// rescan on the next tick.
+func (ep *boardEndpoint) batch(done chan struct{}, mod time.Time) {
+	defer func() {
+		ep.mu.Lock()
+		ep.done = nil
+		ep.mu.Unlock()
+		close(done)
+	}()
+	entries, err := fs.ReadDir(ep.root.FS(), ".")
+	if err != nil {
+		return // leave lastMod stale so the next tick retries the scan
+	}
+	ep.mu.Lock()
+	ep.lastMod = mod
+	ep.lastScan = time.Now()
+	ep.mu.Unlock()
+	for _, entry := range entries {
+		id, ok := requestID(entry.Name())
+		if !ok || ep.ctx.Err() != nil {
+			continue
+		}
+		request, claim, response := names(id)
+		if err := ep.root.Rename(request, claim); err != nil {
+			continue // someone else claimed it
+		}
+		ep.handle(ep.ctx, id, claim, response)
+	}
+}
+
+// requestProof signs the canonical request ID and exact JSON payload.
+func requestProof(token, id string, payload json.RawMessage) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(id))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// accept records the request ID and reports whether it is a duplicate of a
+// recent accepted request. The window is bounded and memory-only.
+func (ep *boardEndpoint) accept(id string) bool {
+	for _, seen := range ep.seen {
+		if seen == id {
+			return false
+		}
+	}
+	ep.seen = append(ep.seen, id)
+	if len(ep.seen) > replayWindow {
+		ep.seen = ep.seen[len(ep.seen)-replayWindow:]
+	}
+	return true
+}
+
+// handle verifies the proof before the callback, then dispatches to the
+// handler with the token from daemon memory. The reply is sanitized so the
+// session token cannot leak back through a handler failure.
+func (ep *boardEndpoint) handle(ctx context.Context, id, claim, response string) {
+	defer ep.root.Remove(claim)
+	data, err := readRegular(ep.root, claim, requestMax)
+	var env envelope
+	if err == nil {
+		if err = json.Unmarshal(data, &env); err != nil {
+			err = errors.New("request is not valid JSON")
+		}
+	}
+	var result any
+	if err == nil {
+		if !hmac.Equal([]byte(env.Proof), []byte(requestProof(ep.token, id, env.Request))) {
+			err = errBadProof
+		} else if !ep.accept(id) {
+			err = errors.New("request is a duplicate replay")
+		}
+	}
+	if err == nil && ctx.Err() == nil {
+		requestCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		result, err = ep.handler(requestCtx, ep.token, env.Request)
+		cancel()
+	}
+	resp := reply{}
+	if err != nil {
+		// Sanitize before the reply ever reaches the wire so the caller's
+		// session token cannot leak back through a handler failure.
+		resp = reply{Error: github.SummarizeDiagnostic(redact(err.Error(), ep.token))}
+	} else {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			resp = reply{Error: marshalErr.Error()}
+		} else {
+			resp = reply{Result: encoded}
+		}
+	}
+	data, err = json.Marshal(resp)
+	if err != nil || len(data) > replyMax {
+		data = []byte(`{"error":"reply exceeds the transport limit"}`)
+	}
+	writeAtomic(ep.root, response, data)
+}
+
+// Open creates a private 0700 endpoint directory inside dir and registers it
+// with the server's shared polling loop. Requests authenticate with
+// their per-request HMAC proof. The returned
+// cleanup is idempotent and removes only that endpoint (including any
+// cv-board alias placed inside).
+func (s *Server) Open(dir, token string, handler func(context.Context, string, json.RawMessage) (any, error)) (endpoint string, cleanup func(), err error) {
 	base, err := filepath.Abs(dir)
 	if err != nil {
 		return "", nil, fmt.Errorf("boardipc endpoint create: %w", err)
@@ -90,84 +301,65 @@ func Open(dir string, handler func(context.Context, string, json.RawMessage) (an
 		_ = os.Remove(endpoint)
 		return "", nil, fmt.Errorf("boardipc endpoint open: %w", err)
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		serve(ctx, root, handler)
-	}()
-	var once sync.Once
+	ctx, cancel := context.WithCancel(context.Background())
+	ep := &boardEndpoint{
+		path:    endpoint,
+		root:    root,
+		token:   token,
+		handler: handler,
+		ctx:     ctx,
+		cancel:  cancel,
+	}
+	s.mu.Lock()
+	if s.endpoints == nil {
+		s.mu.Unlock()
+		ep.close()
+		return "", nil, errors.New("boardipc endpoint create: server is closed")
+	}
+	s.endpoints[endpoint] = ep
+	s.mu.Unlock()
 	cleanup = func() {
-		once.Do(func() {
-			stop()
-			<-done
-			_ = root.Close()
-			_ = os.RemoveAll(endpoint)
-		})
+		ep.close()
+		s.mu.Lock()
+		delete(s.endpoints, endpoint)
+		s.mu.Unlock()
 	}
 	return endpoint, cleanup, nil
 }
 
-// serve polls the endpoint until ctx is done, claiming each request exactly
-// once via an atomic rename and handling claimed requests sequentially.
-func serve(ctx context.Context, root *os.Root, handler func(context.Context, string, json.RawMessage) (any, error)) {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+// close cancels the endpoint context outside its lock, waits for any active
+// handler batch, then closes the root and removes the private path. The
+// sync.Once joins simultaneous callers (Server.Close and the per-endpoint
+// cleanup) onto one actual teardown. Idempotent.
+func (ep *boardEndpoint) close() {
+	ep.closeOnce.Do(func() {
+		ep.mu.Lock()
+		ep.closed = true
+		done := ep.done
+		ep.mu.Unlock()
+		ep.cancel()
+		if done != nil {
+			<-done
 		}
-		entries, err := fs.ReadDir(root.FS(), ".")
-		if err != nil {
-			return
-		}
-		for _, entry := range entries {
-			id, ok := requestID(entry.Name())
-			if !ok || ctx.Err() != nil {
-				continue
-			}
-			request, claim, response := names(id)
-			if err := root.Rename(request, claim); err != nil {
-				continue // someone else claimed it
-			}
-			handle(ctx, root, claim, response, handler)
-		}
-	}
+		_ = ep.root.Close()
+		_ = os.RemoveAll(ep.path)
+	})
 }
 
-func handle(ctx context.Context, root *os.Root, claim, response string, handler func(context.Context, string, json.RawMessage) (any, error)) {
-	defer root.Remove(claim)
-	data, err := readRegular(root, claim, requestMax)
-	var env envelope
-	if err == nil {
-		if err = json.Unmarshal(data, &env); err != nil {
-			err = errors.New("request is not valid JSON")
+// Close stops new registrations, stops the polling loop, then cleans every
+// current endpoint. Idempotent.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		endpoints := s.endpoints
+		s.endpoints = nil
+		close(s.stop)
+		s.mu.Unlock()
+		<-s.done
+		for _, ep := range endpoints {
+			ep.close()
 		}
-	}
-	var result any
-	if err == nil && ctx.Err() == nil {
-		result, err = handler(ctx, env.Token, env.Request)
-	}
-	resp := reply{}
-	if err != nil {
-		// Sanitize before the reply ever reaches the wire so the caller's
-		// session token cannot leak back through a handler failure.
-		resp = reply{Error: github.SummarizeDiagnostic(redact(err.Error(), env.Token))}
-	} else {
-		encoded, marshalErr := json.Marshal(result)
-		if marshalErr != nil {
-			resp = reply{Error: marshalErr.Error()}
-		} else {
-			resp = reply{Result: encoded}
-		}
-	}
-	data, err = json.Marshal(resp)
-	if err != nil || len(data) > replyMax {
-		data = []byte(`{"error":"reply exceeds the transport limit"}`)
-	}
-	writeAtomic(root, response, data)
+	})
 }
 
 func requestID(name string) (string, bool) {
@@ -367,7 +559,11 @@ func call(ctx context.Context, endpoint, token string, req rawRequest, stdout io
 	if err != nil {
 		return fmt.Errorf("boardipc request: %w", err)
 	}
-	wire, err := json.Marshal(envelope{Token: token, Request: data})
+	// The request ID is generated before the envelope so the proof can bind
+	// the canonical UUID to the exact payload. The token never enters the
+	// envelope: it only keys the per-request HMAC proof.
+	id := uuid.NewString()
+	wire, err := json.Marshal(envelope{Proof: requestProof(token, id, data), Request: data})
 	if err != nil {
 		return fmt.Errorf("boardipc request: %w", err)
 	}
@@ -377,7 +573,6 @@ func call(ctx context.Context, endpoint, token string, req rawRequest, stdout io
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("boardipc request: %w", err)
 	}
-	id := uuid.NewString()
 	request, _, response := names(id)
 	if err := writeAtomic(root, request, wire); err != nil {
 		return fmt.Errorf("boardipc request: %w", err)

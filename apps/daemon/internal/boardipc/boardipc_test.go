@@ -3,15 +3,21 @@ package boardipc
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const testToken = "board-secret-token"
@@ -19,7 +25,9 @@ const testToken = "board-secret-token"
 func start(t *testing.T, handler func(context.Context, string, json.RawMessage) (any, error)) string {
 	t.Helper()
 	dir := t.TempDir()
-	endpoint, cleanup, err := Open(dir, handler)
+	server := NewServer()
+	t.Cleanup(server.Close)
+	endpoint, cleanup, err := server.Open(dir, testToken, handler)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -325,7 +333,7 @@ func TestCleanupIsIdempotentAndScoped(t *testing.T) {
 	if err := os.Mkdir(keeper, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	endpoint, cleanup, err := Open(base, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+	endpoint, cleanup, err := NewServer().Open(base, testToken, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
 		return info(t, op, string(raw))
 	})
 	if err != nil {
@@ -397,4 +405,258 @@ type readTrap struct{ t *testing.T }
 func (r readTrap) Read(p []byte) (int, error) {
 	r.t.Error("stdin was read")
 	return 0, errors.New("stdin is closed")
+}
+
+// signProof mirrors the CLI-side proof construction for crafted requests.
+func signProof(token, id string, payload json.RawMessage) string {
+	mac := hmac.New(sha256.New, []byte(token))
+	_, _ = mac.Write([]byte(id))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestEnvelopeCarriesProofNotToken(t *testing.T) {
+	// Private 0700 temp endpoint with no daemon running: nothing renames the
+	// request away while the test inspects it.
+	endpoint, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(endpoint, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- call(ctx, endpoint, testToken, rawRequest{Op: "read", Repo: "x"}, io.Discard)
+	}()
+	var wire []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for wire == nil && time.Now().Before(deadline) {
+		entries, err := os.ReadDir(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if _, ok := requestID(entry.Name()); ok {
+				wire, err = os.ReadFile(filepath.Join(endpoint, entry.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if wire == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	cancel()
+	<-done // join the caller; inspection below no longer races it
+	if wire == nil {
+		t.Fatal("request envelope never appeared")
+	}
+	if strings.Contains(string(wire), testToken) {
+		t.Fatalf("envelope serialized the session token: %s", wire)
+	}
+	var env envelope
+	if err := json.Unmarshal(wire, &env); err != nil {
+		t.Fatalf("envelope is not valid JSON: %v (%s)", err, wire)
+	}
+	if env.Proof == "" || len(env.Request) == 0 {
+		t.Fatalf("envelope missing proof or request: %s", wire)
+	}
+}
+
+func TestProofBindsIDAndPayload(t *testing.T) {
+	calls := make(chan struct{}, 1)
+	endpoint := start(t, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		calls <- struct{}{}
+		return "ok", nil
+	})
+	writeRequest := func(id string, payload json.RawMessage, proof string) {
+		t.Helper()
+		request, _, _ := names(id)
+		wire, err := json.Marshal(envelope{Proof: proof, Request: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(endpoint, request), wire, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitReply := func(id string) string {
+		t.Helper()
+		_, _, response := names(id)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			data, err := os.ReadFile(filepath.Join(endpoint, response))
+			if err == nil {
+				// Consume the reply so a later waitReply for the same ID
+				// cannot read this stale response (duplicate-replay case).
+				_ = os.Remove(filepath.Join(endpoint, response))
+				return string(data)
+			}
+			if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("no reply arrived")
+		return ""
+	}
+	payload := json.RawMessage(`{"op":"read","repo":"x"}`)
+	t.Run("id mismatch", func(t *testing.T) {
+		id := uuid.NewString()
+		writeRequest(id, payload, signProof(testToken, uuid.NewString(), payload))
+		reply := waitReply(id)
+		if strings.Contains(reply, `"result"`) {
+			t.Fatalf("wrong-ID proof accepted: %s", reply)
+		}
+	})
+	t.Run("payload mismatch", func(t *testing.T) {
+		id := uuid.NewString()
+		writeRequest(id, payload, signProof(testToken, id, json.RawMessage(`{"op":"read","repo":"y"}`)))
+		reply := waitReply(id)
+		if strings.Contains(reply, `"result"`) {
+			t.Fatalf("wrong-payload proof accepted: %s", reply)
+		}
+	})
+	t.Run("wrong session token", func(t *testing.T) {
+		id := uuid.NewString()
+		writeRequest(id, payload, signProof("other-session", id, payload))
+		reply := waitReply(id)
+		if strings.Contains(reply, `"result"`) {
+			t.Fatalf("foreign-session proof accepted: %s", reply)
+		}
+	})
+	t.Run("duplicate replay", func(t *testing.T) {
+		id := uuid.NewString()
+		writeRequest(id, payload, signProof(testToken, id, payload))
+		first := waitReply(id)
+		if !strings.Contains(first, `"result"`) {
+			t.Fatalf("valid signed request rejected: %s", first)
+		}
+		<-calls
+		writeRequest(id, payload, signProof(testToken, id, payload))
+		second := waitReply(id)
+		if strings.Contains(second, `"result"`) {
+			t.Fatalf("replayed request accepted: %s", second)
+		}
+	})
+	t.Run("correctly signed", func(t *testing.T) {
+		id := uuid.NewString()
+		writeRequest(id, payload, signProof(testToken, id, payload))
+		reply := waitReply(id)
+		if !strings.Contains(reply, `"result":"ok"`) {
+			t.Fatalf("correctly signed request failed: %s", reply)
+		}
+	})
+	select {
+	case <-calls:
+	default:
+	}
+	if len(calls) != 0 {
+		t.Fatal("handler ran for a rejected request")
+	}
+}
+
+func TestSlowEndpointDoesNotBlockOthers(t *testing.T) {
+	server := NewServer()
+	t.Cleanup(server.Close)
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	slowEndpoint, slowCleanup, err := server.Open(t.TempDir(), testToken, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return "slow", nil
+	})
+	if err != nil {
+		t.Fatalf("Open slow: %v", err)
+	}
+	t.Cleanup(slowCleanup)
+	var closeRelease sync.Once
+	t.Cleanup(func() { closeRelease.Do(func() { close(release) }) })
+	fastEndpoint, fastCleanup, err := server.Open(t.TempDir(), testToken, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		return "fast", nil
+	})
+	if err != nil {
+		t.Fatalf("Open fast: %v", err)
+	}
+	t.Cleanup(fastCleanup)
+	slowDone := make(chan error, 1)
+	go func() {
+		slowDone <- call(context.Background(), slowEndpoint, testToken, rawRequest{Op: "read"}, io.Discard)
+	}()
+	// Only once the slow handler is truly stuck may the fast endpoint be
+	// exercised: while the slow endpoint holds its batch, the fast endpoint
+	// must still make progress through the same shared polling loop.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow handler never started")
+	}
+	fastDone := make(chan error, 1)
+	go func() {
+		fastDone <- call(context.Background(), fastEndpoint, testToken, rawRequest{Op: "read"}, io.Discard)
+	}()
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			t.Fatalf("fast endpoint failed while slow handler blocked: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow endpoint blocked the shared loop")
+	}
+	// Drain the slow call so its goroutine never outlives the test.
+	closeRelease.Do(func() { close(release) })
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow call: %v", err)
+	}
+}
+
+func TestBoundedSlowCallOnSameEndpoint(t *testing.T) {
+	release := make(chan struct{})
+	endpoint := start(t, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		<-release
+		return "late", nil
+	})
+	t.Cleanup(func() { close(release) })
+	// While the first batch is stuck, the shared loop never starts a second
+	// batch for this endpoint; the CLI call must fail bounded, not hang.
+	t.Setenv(EnvEndpoint, endpoint)
+	t.Setenv(EnvToken, testToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	err := Run(ctx, []string{"read", "--repo", "x"}, strings.NewReader(""), &stdout, &stderr)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a bounded timeout, got %v", err)
+	}
+}
+
+func TestServerCloseIsIdempotent(t *testing.T) {
+	server := NewServer()
+	dir := t.TempDir()
+	endpoint, cleanup, err := server.Open(dir, testToken, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	server.Close()
+	server.Close() // idempotent
+	cleanup()
+	cleanup() // idempotent
+	if _, err := os.Stat(endpoint); !os.IsNotExist(err) {
+		t.Fatalf("endpoint survived server close: %v", err)
+	}
+	if _, _, err := server.Open(dir, testToken, func(ctx context.Context, op string, raw json.RawMessage) (any, error) {
+		return nil, nil
+	}); err == nil {
+		t.Fatal("Open succeeded after server close")
+	}
 }

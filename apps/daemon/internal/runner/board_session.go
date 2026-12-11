@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // BoardIdentity names the agent session that requests a board service
@@ -38,31 +39,53 @@ const (
 // load or delivery on its own.
 const boardHintLine = "\n\n留言板可用。用 `cv-board read --help` 和 `cv-board post --help` 查看读写用法。"
 
-// acquireBoardSession obtains the board handle for a managed session.
-// It is fail-open: without a callback, an identity, a managed temp dir,
-// or on any callback error the session simply runs without a board and
-// the workflow never fails because of it.
+// boardAcquireTimeout caps the wait for optional board setup at startup.
+const boardAcquireTimeout = 225 * time.Millisecond
+
+// acquireBoardSession falls back to startup without a board if setup fails
+// or takes too long. The callback owns a late result until it hands it off.
 func acquireBoardSession(ctx context.Context, cli CLI, cfg SessionConfig) *BoardSession {
-	if cli.BoardSession == nil || cfg.BoardIdentity.TaskID == "" || cfg.managed.tempDir == "" {
+	if cli.BoardSession == nil || cfg.BoardIdentity.TaskID == "" || cfg.managed.tempDir == "" || ctx.Err() != nil {
 		return nil
 	}
-	board, err := cli.BoardSession(ctx, cfg.managed.tempDir, cfg.BoardIdentity)
-	if err != nil {
-		// The callback error may embed untrusted credential material, so
-		// only the bounded, generic cause is logged, never the raw error.
-		if board.Close != nil {
-			board.Close()
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*boardAcquireTimeout {
+		return nil
+	}
+
+	setupCtx, cancel := context.WithTimeout(ctx, boardAcquireTimeout)
+	defer cancel()
+	result := make(chan *BoardSession)
+	go func() {
+		session, err := cli.BoardSession(setupCtx, cfg.managed.tempDir, cfg.BoardIdentity)
+		var acquired *BoardSession
+		if err != nil {
+			slog.Warn("runner: board session unavailable; continuing without board")
+		} else if session.Command != "" {
+			acquired = &session
 		}
-		slog.Warn("runner: board session unavailable; continuing without board")
-		return nil
-	}
-	if board.Command == "" {
-		if board.Close != nil {
-			board.Close()
+		select {
+		case result <- acquired:
+			if acquired != nil {
+				return
+			}
+		case <-setupCtx.Done():
 		}
-		return nil
+		if session.Close != nil {
+			session.Close()
+		}
+	}()
+
+	select {
+	case session := <-result:
+		if setupCtx.Err() == nil {
+			return session
+		}
+		if session != nil && session.Close != nil {
+			go session.Close()
+		}
+	case <-setupCtx.Done():
 	}
-	return &board
+	return nil
 }
 
 // applyBoardEnv clones the board-specific child environment onto env:

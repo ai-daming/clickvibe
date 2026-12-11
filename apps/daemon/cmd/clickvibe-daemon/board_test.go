@@ -32,7 +32,10 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err := boardSession(service, executable)(ctx, t.TempDir(), first)
+	files := boardipc.NewServer()
+	defer files.Close()
+	openSession := boardSession(service, files, executable)
+	session, err := openSession(ctx, t.TempDir(), first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +47,12 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 		t.Fatalf("cv-board alias target = %q, error = %v", target, err)
 	}
 
-	otherToken, closeOther, err := service.Register(ctx, board.Identity(second))
+	other, err := openSession(ctx, t.TempDir(), second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeOther()
+	defer other.Close()
+	otherToken := other.Env[boardipc.EnvToken]
 	const postsPath = "/api/v1/board/posts"
 	handler := withBoardHTTP(http.NotFoundHandler(), service)
 	request := func(method, token, body string) *httptest.ResponseRecorder {
@@ -98,6 +102,33 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	post := got.Posts[0]
 	if post.Body != body || post.Repo != "test/first" || post.Issue != 17 || post.TaskID != first.TaskID || post.AuthorID != first.ActorID {
 		t.Fatalf("post after cross-project read = %+v", post)
+	}
+
+	session.Close()
+	if _, err := os.Lstat(session.Command); !os.IsNotExist(err) {
+		t.Fatalf("old cv-board alias still available after release: %v", err)
+	}
+	if _, err := os.Stat(session.Env[boardipc.EnvEndpoint]); !os.IsNotExist(err) {
+		t.Fatalf("old request endpoint still available after release: %v", err)
+	}
+	if res := request(http.MethodGet, session.Env[boardipc.EnvToken], ""); res.Code != http.StatusUnauthorized {
+		t.Fatalf("released session still authorized over HTTP: %d", res.Code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := boardipc.Run(ctx, []string{"read"}, strings.NewReader(""), &stdout, &stderr); err == nil {
+		t.Fatal("the old environment still allows a board read")
+	}
+	for key, value := range other.Env {
+		t.Setenv(key, value)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := boardipc.Run(ctx, []string{"read"}, strings.NewReader(""), &stdout, &stderr); err != nil {
+		t.Fatalf("the other endpoint stopped after release: %v (%s)", err, &stderr)
+	}
+	if !strings.Contains(stdout.String(), "端口占用") {
+		t.Fatalf("second session read returned %s", &stdout)
 	}
 }
 

@@ -241,7 +241,9 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			_, managed := cfg.FindRepo(repo)
 			return managed
 		})
-		agent.BoardSession = boardSession(boardService, binary)
+		boardFiles := boardipc.NewServer()
+		defer boardFiles.Close()
+		agent.BoardSession = boardSession(boardService, boardFiles, binary)
 		boardHTTP = boardService
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")

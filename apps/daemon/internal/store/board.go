@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -48,6 +49,35 @@ func (s *Store) InsertBoardPost(ctx context.Context, post BoardPost) (BoardPost,
 		return BoardPost{}, err
 	}
 	return post, nil
+}
+
+// BoardOrigin resolves the trusted origin (repo, issue) of a still-active
+// board identity in one projected query. Lead/worker identities require an
+// existing task_actors row in idle/running state; reviewer identities require
+// an active reviewer task_runs row.
+func (s *Store) BoardOrigin(ctx context.Context, taskID, role, actorID string, runID int64) (string, int, error) {
+	var query string
+	var args []any
+	switch role {
+	case "lead", "worker":
+		query = `SELECT t.repo,t.issue_number FROM tasks t
+			JOIN task_actors a ON a.task_id=t.id
+			WHERE t.id=? AND a.id=? AND a.role=? AND a.state IN (?,?)`
+		args = []any{taskID, actorID, role, ActorIdle, ActorRunning}
+	case "reviewer":
+		query = `SELECT t.repo,t.issue_number FROM tasks t
+			JOIN task_runs r ON r.task_id=t.id
+			WHERE t.id=? AND r.id=? AND r.role='reviewer' AND r.status IN ('starting','running')`
+		args = []any{taskID, runID}
+	default:
+		return "", 0, fmt.Errorf("board: unknown role %q", role)
+	}
+	var repo string
+	var issue int
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&repo, &issue); err != nil {
+		return "", 0, err
+	}
+	return repo, issue, nil
 }
 
 // BoardPosts returns matching posts, newest first by published_at then id.

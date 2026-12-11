@@ -7,10 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 )
 
 func TestBoardEnvPrependsCommandDirAndKeepsRolePath(t *testing.T) {
@@ -273,5 +277,168 @@ func TestBoardCloseOnStartFailureDirect(t *testing.T) {
 	}
 	if len(d.secrets) != 1 || d.secrets[0] != "tok-123" {
 		t.Fatalf("board token not redacted: %v", d.secrets)
+	}
+}
+
+// TestBoardStuckCallbackCannotBlockStartOrHint is the PR #449 regression:
+// an intentionally stuck board callback must not delay Start beyond the
+// parent deadline, must inject no board hint into the next prompt, and
+// must release the late handle exactly once once it finally returns.
+func TestBoardStuckCallbackCannotBlockStartOrHint(t *testing.T) {
+	ws := newManagedWorktrees(t)
+	work := mustPrepare(t, ws, 449)
+	bin := t.TempDir()
+	promptLog := filepath.Join(t.TempDir(), "prompts.log")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, bin, "pi", `#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"id":"1","success":true,"data":{"sessionId":"pr449-stuck"}}' ;;
+    *'"type":"prompt"'*) printf '%s\n' "$line" >> "$CV_PROMPT_LOG"
+        printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}' '{"id":"2","success":true,"data":{"disposition":"handled"}}' ;;
+    esac
+done
+`)
+	unblock := make(chan struct{})
+	releaseCallback := sync.OnceFunc(func() { close(unblock) })
+	t.Cleanup(releaseCallback)
+	lateClosed := make(chan struct{}, 2)
+	cli := CLI{StateDir: ws.StateDir, BoardSession: func(context.Context, string, BoardIdentity) (BoardSession, error) {
+		// Stuck service: ignores the local cancellation entirely, but a
+		// bounded timer releases it so a regression cannot wedge the test.
+		select {
+		case <-unblock:
+		case <-time.After(3 * time.Second):
+		}
+		return BoardSession{Command: "/opt/cv-board/bin/cv-board", Close: func() { lateClosed <- struct{}{} }}, nil
+	}}
+	cfg := SessionConfig{
+		Role: config.Role{Backend: "pi"}, WorkDir: work.Dir, SessionDir: t.TempDir(),
+		Env:           map[string]string{"CV_PROMPT_LOG": promptLog},
+		BoardIdentity: BoardIdentity{TaskID: "t-449", Role: "lead", ActorID: "t-449:lead"},
+	}
+	d := newStdioDriver(cli, cfg, nil)
+	t.Cleanup(func() { _ = d.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := d.Start(ctx, cfg); err != nil {
+		t.Fatalf("stuck board callback made healthy startup fail: %v", err)
+	}
+	if err := d.Send(t.Context(), "SETTLE pr449", SendSteer); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	prompts, err := os.ReadFile(promptLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(prompts), "cv-board read --help") {
+		t.Fatalf("board hint present without a timely board: %s", prompts)
+	}
+	releaseCallback()
+	select {
+	case <-lateClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late board handle was never released")
+	}
+	select {
+	case <-lateClosed:
+		t.Fatal("late board handle released more than once")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// TestBoardEnabledToDisabledSamePIDDetachAttach is the PR #449 handoff
+// regression: detach from an enabled owner invokes the board cleanup,
+// and a disabled owner can send the next turn to the same Agent PID
+// without adding a fresh hint.
+func TestBoardEnabledToDisabledSamePIDDetachAttach(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
+	defer cancel()
+	ws := newManagedWorktrees(t)
+	work := mustPrepare(t, ws, 449)
+	bin := t.TempDir()
+	capture := filepath.Join(t.TempDir(), "capture")
+	runtime := t.TempDir()
+	shimtest.RegisterRuntime(t, runtime)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, bin, "pi", `#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+        *'"type":"get_state"'*) kind=get_state ;;
+        *'"type":"prompt"'*) kind=prompt ;;
+        *) continue ;;
+    esac
+    id=$(printf '%s\n' "$line" | sed -nE 's/.*"id":"([0-9]+)".*/\1/p')
+    case "$kind" in
+        get_state) printf '{"id":"%s","success":true,"data":{"sessionId":"pr449-handoff"}}\n' "$id" ;;
+        prompt)
+            printf '%s\n' "$line" >> "$CV_CAPTURE"
+            printf '{"id":"%s","success":true,"data":{"disposition":"handled"}}\n' "$id"
+            ;;
+    esac
+done
+`)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases atomic.Int32
+	onCLI := CLI{StateDir: ws.StateDir, BoardSession: func(_ context.Context, dir string, _ BoardIdentity) (BoardSession, error) {
+		return BoardSession{
+			Command: filepath.Join(dir, "cv-board"),
+			Env:     map[string]string{boardTokenEnv: "test-only-fixture", boardEndpointEnv: dir},
+			Close:   func() { releases.Add(1) },
+		}, nil
+	}}
+	cfg := SessionConfig{
+		Role: config.Role{Backend: "pi"}, WorkDir: work.Dir, SessionDir: t.TempDir(),
+		Env:           map[string]string{"CV_CAPTURE": capture},
+		BoardIdentity: BoardIdentity{TaskID: "t-449", Role: "lead", ActorID: "t-449:lead"},
+	}
+	first := NewDetachedSessions(onCLI, runtime, binary).New(ShimIdentity{TaskID: "t-449", Role: "lead", ActorID: "t-449:lead", RunID: "1"}).(*stdioDriver)
+	t.Cleanup(func() { _ = first.Close() })
+	if err := first.Start(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	first.SetTurnAnchor("1")
+	if err := first.Send(ctx, "before disable", SendSteer); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := first.ProcessInfo()
+	if pid <= 0 {
+		t.Fatalf("expected a live process, got PID=%d", pid)
+	}
+	if err := first.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	if releases.Load() != 1 {
+		t.Fatalf("detach did not invoke board cleanup, releases=%d", releases.Load())
+	}
+
+	// This is the restarted owner's disabled configuration. The same shim is adopted.
+	off := NewDetachedSessions(CLI{StateDir: ws.StateDir}, runtime, binary)
+	attached, err := off.Attach(ctx, cfg, first.transport.meta, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = attached.Close() })
+	afterPID, _ := attached.ProcessInfo()
+	if afterPID != pid {
+		t.Fatalf("adopted PID=%d, want %d", afterPID, pid)
+	}
+	attached.SetTurnAnchor("2")
+	if err := attached.Send(ctx, "after disable", SendSteer); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "cv-board read --help") {
+		t.Fatalf("expected one previously delivered hint in two captured prompts: %s", data)
+	}
+	if strings.Contains(lines[1], "cv-board read --help") {
+		t.Fatal("disabled owner unexpectedly injected a fresh hint")
 	}
 }

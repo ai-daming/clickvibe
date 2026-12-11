@@ -3,6 +3,7 @@ package board
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
@@ -141,25 +142,118 @@ func TestRegisterLeadWorkerAndReadOwnRepo(t *testing.T) {
 	}
 }
 
-func TestRegisterRejectsBadIdentities(t *testing.T) {
+func TestRegisterStructuralOnly(t *testing.T) {
+	// Register performs no store I/O, so a nil store is safe for valid
+	// structural identities.
+	svc := New(nil, nil)
+	ctx := context.Background()
+	_, release, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "lead", ActorID: "t-1:lead"})
+	if err != nil {
+		t.Fatalf("structural lead register: %v", err)
+	}
+	release()
+	_, releaseRev, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "reviewer", RunID: 5})
+	if err != nil {
+		t.Fatalf("structural reviewer register: %v", err)
+	}
+	releaseRev()
+	// A cancelled context is honored without touching the store.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := svc.Register(cctx, Identity{TaskID: "t-1", Role: "worker", ActorID: "w"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	// Structurally invalid identities are rejected by Register itself.
+	bad := []Identity{
+		{Role: "lead", ActorID: "a"},                            // empty task
+		{TaskID: "t", Role: "worker"},                           // empty actor
+		{TaskID: "t", Role: "lead", ActorID: "a", RunID: 3},     // lead with run
+		{TaskID: "t", Role: "reviewer", ActorID: "a", RunID: 3}, // reviewer with actor
+		{TaskID: "t", Role: "reviewer"},                         // zero run
+		{TaskID: "t", Role: "reviewer", RunID: -1},              // negative run
+		{TaskID: "t", Role: "other", ActorID: "a"},              // unknown role
+	}
+	for _, id := range bad {
+		if _, _, err := svc.Register(ctx, id); !errors.Is(err, ErrIdentityGone) {
+			t.Fatalf("expected ErrIdentityGone for %+v, got %v", id, err)
+		}
+	}
+}
+
+func TestIdentityGoneDeniedAtHandle(t *testing.T) {
 	db := openStore(t)
 	ctx := context.Background()
 	seedTask(t, db, "t-1", "acme/widget", 7)
+	seedTask(t, db, "t-2", "acme/other", 9)
 	createActor(t, db, "w1", "t-1", "worker")
-	svc := New(db, func(string) bool { return true })
-	if _, _, err := svc.Register(ctx, Identity{TaskID: "missing", Role: "lead", ActorID: "x"}); err == nil {
-		t.Fatal("expected missing task to fail")
-	}
-	if _, _, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "lead", ActorID: "w1"}); err == nil {
-		t.Fatal("expected role mismatch to fail")
-	}
-	_, release, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "worker", ActorID: "w1"})
+	workerRun, err := db.StartRun(ctx, store.Run{TaskID: "t-1", Role: "worker", Stage: "work", SessionID: "s2", Backend: "b", Model: "m"})
 	if err != nil {
-		t.Fatalf("expected idle worker to register: %v", err)
+		t.Fatal(err)
 	}
-	defer release()
-	if _, _, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "reviewer", ActorID: "w1", RunID: 99}); err == nil {
-		t.Fatal("expected reviewer with missing run to fail")
+	reviewRun, err := db.StartRun(ctx, store.Run{TaskID: "t-1", Role: "reviewer", Stage: "review", SessionID: "s3", Backend: "b", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, func(string) bool { return true })
+
+	cases := []struct {
+		name string
+		id   Identity
+	}{
+		{"missing task", Identity{TaskID: "missing", Role: "lead", ActorID: "x"}},
+		{"missing actor", Identity{TaskID: "t-1", Role: "worker", ActorID: "ghost"}},
+		{"wrong role", Identity{TaskID: "t-1", Role: "lead", ActorID: "w1"}},
+		{"missing run", Identity{TaskID: "t-1", Role: "reviewer", RunID: 999}},
+		{"wrong run role", Identity{TaskID: "t-1", Role: "reviewer", RunID: workerRun.ID}},
+		{"actor from other task", Identity{TaskID: "t-2", Role: "worker", ActorID: "w1"}},
+		{"run from other task", Identity{TaskID: "t-2", Role: "reviewer", RunID: reviewRun.ID}},
+	}
+	for _, tc := range cases {
+		token, release, err := svc.Register(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("%s: register: %v", tc.name, err)
+		}
+		if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"read"}`)); !errors.Is(err, ErrIdentityGone) {
+			t.Fatalf("%s: read: got %v", tc.name, err)
+		}
+		if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"post","body":"hi"}`)); !errors.Is(err, ErrIdentityGone) {
+			t.Fatalf("%s: post: got %v", tc.name, err)
+		}
+		// HTTP path hits the real store command and denies too.
+		req := httptest.NewRequest("GET", "/board", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != 401 {
+			t.Fatalf("%s: GET: got %d", tc.name, rec.Code)
+		}
+		release()
+	}
+
+	// Closed worker with an old valid token: denied on read and post.
+	closedToken, releaseClosed, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "worker", ActorID: "w1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseClosed()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`UPDATE task_actors SET state=? WHERE task_id=? AND id=?`, store.ActorClosed, "t-1", "w1")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Handle(ctx, closedToken, json.RawMessage(`{"op":"read"}`)); !errors.Is(err, ErrIdentityGone) {
+		t.Fatalf("closed worker read: got %v", err)
+	}
+	if _, err := svc.Handle(ctx, closedToken, json.RawMessage(`{"op":"post","body":"late"}`)); !errors.Is(err, ErrIdentityGone) {
+		t.Fatalf("closed worker post: got %v", err)
+	}
+	req := httptest.NewRequest("POST", "/board", strings.NewReader("late"))
+	req.Header.Set("Authorization", "Bearer "+closedToken)
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("closed worker POST: got %d", rec.Code)
 	}
 }
 
@@ -192,13 +286,16 @@ func TestReviewerRunIdentity(t *testing.T) {
 	if post.AuthorRole != "reviewer" || post.AuthorID != strconv.FormatInt(run.ID, 10) || post.TaskID != "t-1" {
 		t.Fatalf("reviewer attribution wrong: %+v", post)
 	}
-	// Finished run no longer registers.
 	run.Status = "done"
 	if err := db.FinishRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "reviewer", RunID: run.ID}); err == nil {
-		t.Fatal("expected finished run reviewer to fail")
+	// Existing token for the finished run is denied on read and post.
+	if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"read"}`)); !errors.Is(err, ErrIdentityGone) {
+		t.Fatalf("finished reviewer read: got %v", err)
+	}
+	if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"post","body":"late note"}`)); !errors.Is(err, ErrIdentityGone) {
+		t.Fatalf("finished reviewer post: got %v", err)
 	}
 }
 

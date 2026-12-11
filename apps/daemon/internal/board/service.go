@@ -82,11 +82,24 @@ func New(db *store.Store, managed func(string) bool) *Service {
 	return &Service{db: db, managed: managed, tokens: make(map[string]Identity)}
 }
 
-// Register verifies the identity against trusted store state and returns an
-// in-memory bearer credential. The returned release deletes the credential.
+// Register records a structurally valid, trusted server-provided session
+// identity in memory without store I/O, returning a bearer credential;
+// release revokes the credential.
 func (s *Service) Register(ctx context.Context, id Identity) (string, func(), error) {
-	if err := s.verify(ctx, id); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", nil, err
+	}
+	switch id.Role {
+	case "lead", "worker":
+		if id.TaskID == "" || id.ActorID == "" || id.RunID != 0 {
+			return "", nil, ErrIdentityGone
+		}
+	case "reviewer":
+		if id.TaskID == "" || id.ActorID != "" || id.RunID <= 0 {
+			return "", nil, ErrIdentityGone
+		}
+	default:
+		return "", nil, ErrIdentityGone
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
@@ -104,54 +117,20 @@ func (s *Service) Register(ctx context.Context, id Identity) (string, func(), er
 	return token, release, nil
 }
 
-// verify re-confirms the identity from the store, so permissions track the
-// current task/actor/run state rather than registration-time state.
-func (s *Service) verify(ctx context.Context, id Identity) error {
-	switch id.Role {
-	case "lead", "worker":
-		actor, err := s.db.Actor(ctx, id.TaskID, id.ActorID)
-		if err != nil || actor.TaskID != id.TaskID || actor.Role != id.Role {
-			return ErrIdentityGone
-		}
-		if actor.State != store.ActorIdle && actor.State != store.ActorRunning {
-			return ErrIdentityGone
-		}
-	case "reviewer":
-		run, err := s.db.Run(ctx, id.TaskID, id.RunID)
-		if err != nil || run.TaskID != id.TaskID || run.Role != "reviewer" {
-			return ErrIdentityGone
-		}
-		if run.Status != "starting" && run.Status != "running" {
-			return ErrIdentityGone
-		}
-	default:
-		return ErrIdentityGone
-	}
-	return nil
-}
-
-// authenticated resolves a token to a still-valid identity.
-func (s *Service) authenticated(ctx context.Context, token string) (Identity, error) {
+// authenticated resolves a token to a still-valid identity plus the
+// trusted origin (repo, issue) of its task, via a single projected lookup.
+func (s *Service) authenticated(ctx context.Context, token string) (Identity, string, int, error) {
 	s.mu.Lock()
 	id, ok := s.tokens[token]
 	s.mu.Unlock()
 	if !ok {
-		return Identity{}, ErrInvalidToken
+		return Identity{}, "", 0, ErrInvalidToken
 	}
-	if err := s.verify(ctx, id); err != nil {
-		return Identity{}, err
-	}
-	return id, nil
-}
-
-// attribution derives trusted post fields from the task; authentication has
-// already verified the actor/run.
-func (s *Service) attribution(ctx context.Context, id Identity) (repo string, issue int, err error) {
-	task, err := s.db.Task(ctx, id.TaskID)
+	repo, issue, err := s.db.BoardOrigin(ctx, id.TaskID, id.Role, id.ActorID, id.RunID)
 	if err != nil {
-		return "", 0, ErrIdentityGone
+		return Identity{}, "", 0, ErrIdentityGone
 	}
-	return task.Repo, task.IssueNumber, nil
+	return id, repo, issue, nil
 }
 
 // postResult carries only the assigned post ID, matching the HTTP response.
@@ -162,7 +141,7 @@ type postResult struct {
 // Handle authenticates the token, then dispatches the shared read/post logic.
 // The raw payload is a JSON-encoded request.
 func (s *Service) Handle(ctx context.Context, token string, raw json.RawMessage) (any, error) {
-	id, err := s.authenticated(ctx, token)
+	id, repo, issue, err := s.authenticated(ctx, token)
 	if err != nil {
 		return nil, err
 	}
@@ -172,10 +151,6 @@ func (s *Service) Handle(ctx context.Context, token string, raw json.RawMessage)
 	var req request
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("%w: payload", ErrBadRequest)
-	}
-	repo, issue, err := s.attribution(ctx, id)
-	if err != nil {
-		return nil, err
 	}
 	switch req.Op {
 	case "post":
@@ -254,12 +229,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	id, err := s.authenticated(ctx, token)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return
-	}
-	repo, issue, err := s.attribution(ctx, id)
+	id, repo, issue, err := s.authenticated(ctx, token)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
