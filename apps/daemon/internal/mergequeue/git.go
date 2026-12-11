@@ -543,7 +543,8 @@ const (
 	// push after the pre-write tip read. It is a floor, not a bound: the push
 	// runs on whatever the publish budget has left, so it always gets a full
 	// attempt and, where the read was quick, may take longer. A write that is
-	// still progressing is not cut off, because its killed outcome is unknown
+	// still progressing is not cut off at the reservation, only when the
+	// whole publish budget runs out, because its killed outcome is unknown
 	// and has to be reconciled.
 	publishWriteTimeout = remoteRefAttemptTimeout
 	// publishTimeout holds the pre-write tip read, the short local reads
@@ -551,9 +552,9 @@ const (
 	publishTimeout = remoteRefReadBudget + publishWriteTimeout + 2*time.Second
 
 	// inspectProbeTimeout bounds the initial ls-remote probe including its
-	// internal read retries. It equals the ladder's own budget, so a ladder
-	// that times out three times reports its last attempt; the budget path
-	// stays for a ladder that overruns it.
+	// internal read retries. It matches the read budget, which already covers
+	// the whole ladder, so a ladder that times out three times reports its
+	// last attempt; the budget path stays for a ladder that overruns it.
 	inspectProbeTimeout = remoteRefReadBudget
 	// inspectTransferTimeout is the default bound for the target fetch,
 	// including retries.
