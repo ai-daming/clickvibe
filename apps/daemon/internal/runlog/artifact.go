@@ -104,10 +104,16 @@ const (
 	artifactCompareChunk = 64 << 10
 )
 
-const (
-	seekData = 3 // lseek whence: next data extent
-	seekHole = 4 // lseek whence: next hole extent
-)
+// errArtifactCloneUnavailable marks a refused whole-file clone attempt: the
+// platform offers no clone facility (the fast path is darwin APFS CoW via
+// clonefile(2)), the source and destination live on different volumes, or
+// the clone was refused for any other reason. Callers must fall back to the
+// streaming copy, never fail the retention because the fast path is gone.
+var errArtifactCloneUnavailable = errors.New("runlog: whole-file clone is unavailable")
+
+// cloneArtifactFn is the whole-file clone attempt of one retention, a seam
+// for exercising the streaming fallback directly.
+var cloneArtifactFn = cloneArtifact
 
 // ArtifactRef is a parsed managed artifact reference.
 type ArtifactRef struct {
@@ -245,8 +251,10 @@ func artifactCauseLine(detail string) string {
 // idempotently with the completed reference, and different content fails
 // with ErrArtifactNameRetained while naming the existing entry so the
 // caller can rename or keep citing it. The copy preserves sparseness where
-// the filesystem offers extent discovery and never reads the source twice
-// beyond one collision comparison.
+// the platform offers a whole-file clone (APFS CoW) or filesystem extent
+// discovery (Linux SEEK_DATA/SEEK_HOLE), falls back to one dense pass
+// elsewhere, and never reads the source twice beyond one collision
+// comparison.
 func RetainArtifact(root string, task store.Task, workerID string, turnID int64, name string, src *os.File) (ArtifactRef, error) {
 	if root == "" {
 		return ArtifactRef{}, errors.New("runlog: artifact log root is unavailable")
@@ -294,19 +302,29 @@ func RetainArtifact(root string, task store.Task, workerID string, turnID int64,
 		return ref, nil
 	}
 	tmpRel := filepath.Join(relDir, ".retain-"+uuid.NewString()+".tmp")
-	dst, err := scope.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return ArtifactRef{}, fmt.Errorf("runlog: create artifact temp file: %w", err)
-	}
-	copyErr := copyArtifactContent(dst, src, size)
-	syncErr := errors.Join(dst.Sync(), dst.Close())
-	if copyErr != nil {
+	// Best-effort whole-file clone first (APFS CoW on darwin): it preserves
+	// the source sparseness and bytes without streaming. Every refusal — a
+	// platform without the facility, a different volume, any other error —
+	// falls back to the streaming copy below, so a clone failure can never
+	// fail a retention that the streaming copy can complete. The temp file
+	// never survives a failed attempt: clonefile(2) creates its destination
+	// atomically or not at all, and the remove covers the finalize steps.
+	if err := cloneArtifactFn(scope, root, tmpRel, src, size); err != nil {
 		_ = scope.Remove(tmpRel)
-		return ArtifactRef{}, errors.Join(copyErr, syncErr)
-	}
-	if syncErr != nil {
-		_ = scope.Remove(tmpRel)
-		return ArtifactRef{}, fmt.Errorf("runlog: persist artifact temp file: %w", syncErr)
+		dst, err := scope.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return ArtifactRef{}, fmt.Errorf("runlog: create artifact temp file: %w", err)
+		}
+		copyErr := copyArtifactContent(dst, src, size)
+		syncErr := errors.Join(dst.Sync(), dst.Close())
+		if copyErr != nil {
+			_ = scope.Remove(tmpRel)
+			return ArtifactRef{}, errors.Join(copyErr, syncErr)
+		}
+		if syncErr != nil {
+			_ = scope.Remove(tmpRel)
+			return ArtifactRef{}, fmt.Errorf("runlog: persist artifact temp file: %w", syncErr)
+		}
 	}
 	// Create-if-absent publication: link(2) fails with EEXIST when another
 	// publisher completed this slot first, so no path ever overwrites a
@@ -430,26 +448,18 @@ func artifactContentMatches(scope *os.Root, finalRel string, src *os.File, size 
 
 // copyArtifactContent produces exactly size bytes at the destination,
 // skipping holes when the filesystem can report extents so a GB-scale
-// sparse fixture stays sparse on disk.
+// sparse fixture stays sparse on disk. Platforms without extent discovery
+// (the SEEK_DATA/SEEK_HOLE lseek whences are Linux-only) take one dense
+// pass; their lseek implementations must not be probed with those whences
+// because macOS reinterprets them silently — whence 3 as SEEK_END and
+// whence 4 as SEEK_SET — which once produced retained files of pure holes
+// reported as a successful publication.
 func copyArtifactContent(dst, src *os.File, size int64) error {
 	_, holeErr := copyDataExtents(dst, src, size)
 	if holeErr == nil {
-		// Materialize a trailing hole and verify the resulting size.
-		if info, err := dst.Stat(); err != nil {
-			return holeErr
-		} else if info.Size() > size {
-			return errors.New("runlog: artifact destination grew beyond the recorded size")
-		} else if info.Size() < size {
-			if err := dst.Truncate(size); err != nil {
-				return holeErr
-			}
-		}
-		if info, err := src.Stat(); err != nil || info.Size() != size {
-			return errors.New("runlog: artifact source changed during retention")
-		}
-		return nil
+		return finalizeArtifactCopy(dst, src, size)
 	}
-	// Extent discovery is unsupported here: fall back to one dense pass.
+	// Extent discovery is unsupported or failed here: fall back to one dense pass.
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return holeErr
 	}
@@ -465,42 +475,25 @@ func copyArtifactContent(dst, src *os.File, size int64) error {
 	return nil
 }
 
-// copyDataExtents copies the data extents of the first size bytes and
-// reports the total written. Any seek error means extent discovery is not
-// available and the caller must fall back to a dense copy.
-func copyDataExtents(dst, src *os.File, size int64) (int64, error) {
-	srcFD := int(src.Fd())
-	dstFD := int(dst.Fd())
-	var written int64
-	for pos := int64(0); pos < size; {
-		dataStart, err := syscall.Seek(srcFD, pos, seekData)
-		if err != nil {
-			return written, err
+// finalizeArtifactCopy materializes a trailing hole and verifies that the
+// destination holds exactly the recorded size of an unchanged source. Every
+// deviation is an error: a destination past the recorded size or a source
+// that moved under the copy must fail the retention, never publish short or
+// padded evidence.
+func finalizeArtifactCopy(dst, src *os.File, size int64) error {
+	if info, err := dst.Stat(); err != nil {
+		return err
+	} else if info.Size() > size {
+		return errors.New("runlog: artifact destination grew beyond the recorded size")
+	} else if info.Size() < size {
+		if err := dst.Truncate(size); err != nil {
+			return err
 		}
-		if dataStart >= size {
-			break // only holes remain
-		}
-		holeEnd, err := syscall.Seek(srcFD, dataStart, seekHole)
-		if err != nil {
-			return written, err
-		}
-		if holeEnd > size {
-			holeEnd = size
-		}
-		if _, err := src.Seek(dataStart, io.SeekStart); err != nil {
-			return written, err
-		}
-		if _, err := syscall.Seek(dstFD, dataStart, io.SeekStart); err != nil {
-			return written, err
-		}
-		n, err := io.CopyN(dst, src, holeEnd-dataStart)
-		written += n
-		if err != nil {
-			return written, err
-		}
-		pos = holeEnd
 	}
-	return written, nil
+	if info, err := src.Stat(); err != nil || info.Size() != size {
+		return errors.New("runlog: artifact source changed during retention")
+	}
+	return nil
 }
 
 func syncArtifactDir(scope *os.Root, relDir string) error {

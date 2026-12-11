@@ -1,7 +1,9 @@
 package runlog
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -336,6 +338,79 @@ func allocatedBlocks(t *testing.T, path string) int64 {
 		blocks = sys.Blocks
 	}
 	return blocks
+}
+
+// TestRetainArtifactCloneFallbackKeepsExactContent pins the failure path of
+// the whole-file clone fast path: a refused clone attempt is a publication
+// detail, never a retention failure — the streaming copy publishes the
+// exact bytes (dense and hole-spanning alike), no failed attempt leaves a
+// temp file behind, and the published entry reads back through the bounded
+// range read.
+func TestRetainArtifactCloneFallbackKeepsExactContent(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	previous := cloneArtifactFn
+	cloneArtifactFn = func(*os.Root, string, string, *os.File, int64) error {
+		return fmt.Errorf("%w: clone refused by the test", errArtifactCloneUnavailable)
+	}
+	t.Cleanup(func() { cloneArtifactFn = previous })
+
+	dir := t.TempDir()
+	dense := filepath.Join(dir, "dense.txt")
+	if err := os.WriteFile(dense, []byte("original evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sparse := filepath.Join(dir, "sparse.bin")
+	file, err := os.OpenFile(sparse, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, tail := "sparse-head\n", "sparse-tail\n"
+	if _, err := file.WriteAt([]byte(head), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte(tail), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := RetainArtifact(root, task, "w-abc", 5, "dense.txt", openArtifactSource(t, dense))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sparseRef, err := RetainArtifact(root, task, "w-abc", 5, "sparse.bin", openArtifactSource(t, sparse))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "5")
+	stored, err := os.ReadFile(filepath.Join(turn, "dense.txt"))
+	if err != nil || string(stored) != "original evidence\n" {
+		t.Fatalf("dense fallback copy mismatch: %q (%v)", stored, err)
+	}
+	stored, err = os.ReadFile(filepath.Join(turn, "sparse.bin"))
+	want := make([]byte, 4096+int64(len(tail)))
+	copy(want, head)
+	copy(want[4096:], tail)
+	if err != nil || !bytes.Equal(stored, want) {
+		t.Fatalf("hole-spanning fallback copy mismatch: %d bytes (%v)", len(stored), err)
+	}
+	// A refused fast path leaves no temp behind: the turn slot holds only
+	// the two published entries.
+	entries, err := os.ReadDir(turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("failed clone attempt left entries behind: %+v", entries)
+	}
+	data, more, err := ReadArtifactRange(root, task, sparseRef, int64(len(head)), 8)
+	if err != nil || !bytes.Equal(data, make([]byte, 8)) || !more {
+		t.Fatalf("hole range read: %q more=%t (%v)", data, more, err)
+	}
+	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusOK {
+		t.Fatalf("dense fallback entry: %+v", resolved)
+	}
 }
 
 func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
