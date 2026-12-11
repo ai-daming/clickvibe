@@ -45,6 +45,19 @@ func pushBranchContent(t *testing.T, bare, branch, content string, create bool) 
 	run("-C", work, "push", "-q", "origin", branch)
 }
 
+// writeRealGitWrapper drops a pass-through launcher that execs the real git
+// binary by absolute path. A bare symlink cannot serve here: macOS /usr/bin/git
+// is a dispatcher that resolves the tool from the invoked name, so a link
+// named "real-git" makes the Apple shim fail with exit 72 before any
+// subcommand runs, and every pass-through probe (check-ref-format) fails.
+func writeRealGitWrapper(t *testing.T, dir, git string) {
+	t.Helper()
+	script := "#!/bin/sh\nexec " + shellQuoteCodex(git) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "real-git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func readSnapshotFile(t *testing.T, snap, name string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(snap, name))
@@ -213,9 +226,7 @@ func TestPrepareExplicitBranchDiagnosticsBoundedSanitized(t *testing.T) {
 			t.Fatal(err)
 		}
 		dir := t.TempDir()
-		if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
-			t.Fatal(err)
-		}
+		writeRealGitWrapper(t, dir, git)
 		script := `#!/bin/sh
 for a in "$@"; do
 	if [ "$a" = fetch ]; then
@@ -329,9 +340,7 @@ func runRetryScenario(t *testing.T, bare, script string) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "real-git"), []byte("#!/bin/sh\nexec "+shellQuoteCodex(git)+" \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	writeRealGitWrapper(t, dir, git)
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -446,9 +455,7 @@ func TestPrepareFetchFailureKeepsCacheClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink(git, filepath.Join(root, "real-git")); err != nil {
-				t.Fatal(err)
-			}
+			writeRealGitWrapper(t, root, git)
 			finish := "exit 128"
 			if tc.contextErr == context.DeadlineExceeded {
 				p.timeout = time.Second
