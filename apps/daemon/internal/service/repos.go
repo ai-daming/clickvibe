@@ -15,9 +15,18 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// reloadState is shared by every copy of a reloadable Repos. The mutex
-// orders reloads against claims. Readers use the atomic baseline directly.
+// reloadState is shared by every copy of a reloadable Repos. hotMu guards
+// hot configuration reads that must stay consistent across a final write
+// admission; admissionMu keeps the scheduler's existing ordering against the
+// single SQLite connection. Readers use the atomic baseline directly.
 type reloadState struct {
+	// hotMu is the hot read/write guard. Publishers take the write lock;
+	// consumers settling a final write admission or a feedback decision take
+	// the read lock before resolving or entering SQLite, never from inside a
+	// store transaction, and never across an actual remote write.
+	hotMu sync.RWMutex
+	// admissionMu serializes publications and scheduler claims around the
+	// single SQLite connection.
 	admissionMu sync.Mutex
 	baseline    atomic.Pointer[config.Config]
 }
@@ -34,20 +43,33 @@ func NewRepos(cfg config.Config, db *store.Store) Repos {
 }
 
 // PublishFileCaps replaces the baseline caps of the startup-managed repos.
-// Repos constructed as literals retain their static configuration.
+// Repos constructed as literals retain their static configuration. The swap
+// builds on the current effective baseline, so an earlier hot snapshot's
+// protection lists and queue tuning survive.
 func (r Repos) PublishFileCaps(caps map[string]int) {
 	if r.reload == nil {
 		return
 	}
+	// Lock order matches ApplyHotSettings: hot write guard first, then the
+	// scheduler admission mutex, preserving the historical ordering in which
+	// claims never interleave with a caps publication.
+	r.reload.hotMu.Lock()
+	defer r.reload.hotMu.Unlock()
 	r.reload.admissionMu.Lock()
 	defer r.reload.admissionMu.Unlock()
 	r.publishFileCaps(caps)
 }
 
-// publishFileCaps performs the baseline swap. The caller holds admissionMu.
+// publishFileCaps performs the baseline swap. The caller holds the hot
+// write guard (hotMu); the exported entries also hold admissionMu so the
+// publication keeps its historical ordering against scheduler claims.
+// The swap builds on the current effective baseline, so protected lists and
+// queue tuning published by an earlier hot snapshot survive a later
+// caps-only publication.
 func (r Repos) publishFileCaps(caps map[string]int) {
-	next := r.Config
-	next.Repos = append([]config.Repo(nil), r.Config.Repos...)
+	current := r.fileConfig()
+	next := current
+	next.Repos = append([]config.Repo(nil), current.Repos...)
 	for i := range next.Repos {
 		next.Repos[i].MaxActiveTasks = caps[strings.ToLower(strings.TrimSpace(next.Repos[i].Repo))]
 	}
@@ -55,19 +77,75 @@ func (r Repos) publishFileCaps(caps map[string]int) {
 }
 
 // ApplyHotSettings applies validated settings to a reloadable Repos. Claims
-// see the node capacity and file caps change together after a successful commit.
+// see the node capacity, file caps, protection lists and queue tuning change
+// together after a successful commit; a persistence failure publishes
+// nothing, so the prior full in-memory effective configuration survives; a
+// settings.Baseline snapshot, when present, is published as-is before the
+// guards are released.
+//
+// Lock order: hot write guard first, then the scheduler admission mutex, and
+// only then the single SQLite connection. Consumers hold the hot read guard
+// alone before SQLite, and claims hold the admission mutex alone, so no path
+// ever acquires the two guards in the opposite order.
 func (r Repos) ApplyHotSettings(ctx context.Context, settings config.HotSettings) error {
 	if r.reload == nil {
 		return errors.New("hot settings require Repos created by NewRepos")
 	}
+	r.reload.hotMu.Lock()
+	defer r.reload.hotMu.Unlock()
 	// Both reloads and claims take admissionMu before entering SQLite.
 	r.reload.admissionMu.Lock()
 	defer r.reload.admissionMu.Unlock()
 	if err := r.Store.Change(ctx, func(tx *store.Tx) error { return tx.SetNodeCapacity(settings.Capacity) }); err != nil {
 		return err
 	}
+	if settings.Baseline != nil {
+		r.reload.baseline.Store(settings.Baseline)
+		return nil
+	}
 	r.publishFileCaps(settings.RepoCaps)
 	return nil
+}
+
+// Baseline returns the effective configuration snapshot that hot reloads
+// resolve against and ApplyHotSettings publishes atomically. The value must
+// be treated as immutable.
+func (r Repos) Baseline() config.Config {
+	return r.fileConfig()
+}
+
+// MergeQueueSettings reports the node-level merge-queue check budget and the
+// repo's queue tuning from one immutable baseline read. It never queries the
+// database or remotes, so it is safe to call while a hot guard is held or a
+// store transaction is open. The returned queue is a private copy; a repo
+// without a pinned queue reports nil. Callers that need the values to stay
+// fixed across further reads or through a final write admission take
+// LockHotSettings first.
+func (r Repos) MergeQueueSettings(repo string) (int, *config.GitMergeQueue) {
+	cfg := r.fileConfig()
+	base, ok := cfg.FindRepo(repo)
+	if !ok || base.GitMergeQueue == nil {
+		return cfg.GitMergeQueueMaxChecks, nil
+	}
+	queue := *base.GitMergeQueue
+	return cfg.GitMergeQueueMaxChecks, &queue
+}
+
+// LockHotSettings locks the hot configuration against concurrent reloads and
+// returns the unlock function. It shares the hot read guard that publishers
+// exclude with their write lock, so several consumers may settle final write
+// admissions or feedback decisions concurrently while a reload waits. Take
+// the guard before resolving repositories or entering SQLite, never from
+// inside a store transaction (the single connection must stay
+// deadlock-free), and release it before admitting an actual remote write —
+// scheduler claims do not take this guard, so holding it never blocks or
+// serializes admissions. Repos without reload state return a no-op.
+func (r Repos) LockHotSettings() func() {
+	if r.reload == nil {
+		return func() {}
+	}
+	r.reload.hotMu.RLock()
+	return r.reload.hotMu.RUnlock
 }
 
 func (r Repos) fileConfig() config.Config {

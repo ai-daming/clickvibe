@@ -75,11 +75,18 @@ type Engine struct {
 	Guard     *merge.Guard
 	// MergeQueue, when non-nil together with repo.GitMergeQueue, owns the
 	// native Git merge queue lane for that opt-in repo.
-	MergeQueue     MergeQueue
-	SkillsDir      string
-	ResolveRepo    func(context.Context, string) (config.Repo, error)
-	CIPollInterval time.Duration
-	CIWaitLimit    time.Duration
+	MergeQueue  MergeQueue
+	SkillsDir   string
+	ResolveRepo func(context.Context, string) (config.Repo, error)
+	// LockHotSettings, when set, takes the service hot-config read guard and
+	// returns its release. Final admission resolves the repo under it so the
+	// effective path and branch protection rules come from one config
+	// snapshot that stays effective until the intent journal commits — the
+	// release happens immediately before the remote write, and the guard is
+	// never held across the write or its readback.
+	LockHotSettings func() func()
+	CIPollInterval  time.Duration
+	CIWaitLimit     time.Duration
 
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
 	LogRoot         string
