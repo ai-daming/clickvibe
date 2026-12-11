@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
@@ -32,7 +33,7 @@ const (
 )
 
 type prReviewPublisher interface {
-	PublishPRReview(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error)
+	PublishPRReview(context.Context, config.Repo, int, codehost.ChangeReviewRequest) (codehost.ChangeReviewResult, error)
 }
 
 var _ prReviewPublisher = (*github.Client)(nil)
@@ -184,23 +185,23 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 	}
 }
 
-func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.Repo, pr int, request github.PRReviewRequest) github.PRReviewResult {
+func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.Repo, pr int, request codehost.ChangeReviewRequest) codehost.ChangeReviewResult {
 	const phase = "publish PR review"
 	transport, ok := p.github.(prReviewPublisher)
 	if !ok {
 		p.warn(phase, id, FreshCause{Detail: "PR review transport is unavailable"})
-		return github.PRReviewResult{}
+		return codehost.ChangeReviewResult{}
 	}
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	result, err := transport.PublishPRReview(reviewCtx, repo, pr, request)
 	if err != nil {
 		p.warnPRReview(phase, id, err)
-		return github.PRReviewResult{}
+		return codehost.ChangeReviewResult{}
 	}
 	if result.ID <= 0 {
 		p.warn(phase, id, FreshCause{Detail: "PR review response is missing a positive ID"})
-		return github.PRReviewResult{}
+		return codehost.ChangeReviewResult{}
 	}
 	if result.Note != nil {
 		p.warn("publish PR review with fallback or reconciliation", id, result.Note)
@@ -229,7 +230,7 @@ func (p *Publisher) warnPRReview(phase string, id int64, err error) {
 		"withheld", cause.Reason(), "reconciliation", detail, "reconciliation_withheld", withheld)
 }
 
-func (e reviewEvidence) request(runID int64, decision, marker string) github.PRReviewRequest {
+func (e reviewEvidence) request(runID int64, decision, marker string) codehost.ChangeReviewRequest {
 	var body strings.Builder
 	fmt.Fprintf(&body, "🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nReviewed HEAD: %s\nReviewer run: %d\n",
 		decision, e.Round, e.Head, runID)
@@ -256,7 +257,7 @@ func (e reviewEvidence) request(runID int64, decision, marker string) github.PRR
 	if decision == "WAIT" {
 		action = "COMMENT"
 	}
-	request := github.PRReviewRequest{
+	request := codehost.ChangeReviewRequest{
 		Head: strings.ToLower(e.Head), Event: action, Body: body.String(), Marker: marker,
 	}
 	for i, finding := range e.Findings {
@@ -264,7 +265,7 @@ func (e reviewEvidence) request(runID int64, decision, marker string) github.PRR
 		if rendered == "" {
 			continue
 		}
-		out := github.PRReviewFinding{Body: "**Finding:** " + rendered}
+		out := codehost.ChangeReviewFinding{Body: "**Finding:** " + rendered}
 		if i < len(e.Anchors) && e.Anchors[i] != nil {
 			out.Path, out.Line = e.Anchors[i].Path, e.Anchors[i].Line
 		}

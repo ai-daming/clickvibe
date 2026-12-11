@@ -662,8 +662,9 @@ func TestWorkerArtifactRetentionSurvivesWorktreeRemoval(t *testing.T) {
 	}
 
 	// Bounded range equality on the retained artifact after the worker
-	// worktree is gone: only bounded, read-only operations run.
-	task, err := h.db.Task(h.ctx, h.task.ID)
+	// worktree is gone. These checks use the test context because candidate
+	// verification can outlive the controller harness deadline.
+	task, err := h.db.Task(ctx, h.task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

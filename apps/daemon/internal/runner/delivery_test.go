@@ -1885,7 +1885,13 @@ type prBodyTestHost struct {
 	edit func(context.Context, config.Repo, int, string) error
 }
 
-func (h prBodyTestHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+func (h prBodyTestHost) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	// Body reconciliation must use the narrow delivery read; the broad PR
+	// read (with CI gate evidence) is out of scope for this phase.
+	return merge.PullRequest{}, errors.New("broad PR read must not run during body reconciliation")
+}
+
+func (h prBodyTestHost) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	return h.get(ctx, repo, number)
 }
 
@@ -1895,15 +1901,20 @@ func (h prBodyTestHost) UpdatePRBody(ctx context.Context, repo config.Repo, numb
 
 func TestPRBodyWriteReconciliation(t *testing.T) {
 	// Exact evidence stderr: the gh awaiting-headers client timeout that is
-	// uncertain only for the PR body replay path.
+	// uncertain only for the PR body replay path, plus the #423 statusless
+	// GraphQL diagnostic that is readback-only and never replayed.
 	const clientTimeout = `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`
+	const statuslessGraphQL = "GraphQL: Something went wrong while executing your query on 2026-12-10T17:10:31Z. Please include EXAMPLE:REQ when reporting this issue."
 	for _, tc := range []struct {
 		name, failure, events, wantError string
-		succeedAt, landAt                int
-		lagRead                          bool
-		alterRead                        func(*merge.PullRequest) error
-		cancel                           bool
-		stopDuringRead                   bool
+		// needle, when set, is the bounded substring asserted instead of the
+		// full failure text (long stderr is rune-truncated in error text).
+		needle                string
+		succeedAt, landAt     int
+		lagRead               bool
+		alterRead             func(*merge.PullRequest) error
+		cancel, cancelAtWrite bool
+		stopDuringRead        bool
 	}{
 		{name: "acknowledged write with stale head", events: "write read read", succeedAt: 1, lagRead: true},
 		{name: "lost acknowledgement with stale head", failure: "HTTP 503", events: "write read read", landAt: 1, lagRead: true},
@@ -1944,6 +1955,25 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			return nil
 		}},
 		{name: "403 with awaiting-headers timeout text", failure: "forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", events: "write", wantError: "HTTP 403"},
+		{name: "statusless GraphQL landed", failure: statuslessGraphQL, events: "write read", landAt: 1},
+		{name: "statusless GraphQL not confirmed", failure: statuslessGraphQL, events: "write read", wantError: "PR body update not confirmed", needle: "GraphQL: Something went wrong while executing your query"},
+		{name: "statusless GraphQL human body", failure: statuslessGraphQL, events: "write read", wantError: "PR body update not confirmed", needle: "GraphQL: Something went wrong while executing your query", alterRead: func(pr *merge.PullRequest) error {
+			pr.Body = "Human edited body"
+			return nil
+		}},
+		{name: "statusless GraphQL read fails", failure: statuslessGraphQL, events: "write read", wantError: "fixture read failure", alterRead: func(_ *merge.PullRequest) error {
+			return errors.New("fixture read failure")
+		}},
+		{name: "statusless GraphQL wrong head", failure: statuslessGraphQL, events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadSHA = "different"
+			return nil
+		}},
+		{name: "statusless GraphQL wrong head branch", failure: statuslessGraphQL, events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadBranch = "different"
+			return nil
+		}},
+		{name: "statusless GraphQL with HTTP 403 mixed permanent", failure: statuslessGraphQL + " (HTTP 403)", events: "write", wantError: "HTTP 403"},
+		{name: "readback cancel at write callback", failure: statuslessGraphQL, events: "write", cancelAtWrite: true, needle: "GraphQL: Something went wrong while executing your query"},
 		{name: "cancellation during retry wait", failure: "HTTP 499", events: "write", cancel: true},
 		{name: "cancellation during client timeout retry wait", failure: clientTimeout, events: "write", cancel: true},
 	} {
@@ -2013,6 +2043,9 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 						return nil
 					}
 					writeErr := client.UpdatePRBody(ctx, repo, number, body)
+					if tc.cancelAtWrite {
+						cancel()
+					}
 					if tc.cancel {
 						timer := time.AfterFunc(20*time.Millisecond, cancel)
 						t.Cleanup(func() { timer.Stop() })
@@ -2025,14 +2058,27 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 				t.Fatalf("calls = %q, want %q (err=%v)", got, tc.events, err)
 			}
 			switch {
-			case tc.cancel:
-				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.failure) ||
-					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") {
+			case tc.cancel || tc.cancelAtWrite:
+				cause := tc.failure
+				if tc.needle != "" {
+					cause = tc.needle
+				}
+				// With a needle (long stderr truncated in the bounded text),
+				// the redaction property is the absence of the secret; the
+				// [REDACTED] marker itself sits beyond the truncation.
+				redacted := tc.needle != "" || strings.Contains(err.Error(), "[REDACTED]")
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), cause) ||
+					!redacted || strings.Contains(err.Error(), "ghp_secretFixture") {
 					t.Fatalf("expected cancellation with the redacted write cause, got %v", err)
 				}
 			case tc.wantError != "":
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), tc.failure) ||
-					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") ||
+				cause := tc.failure
+				if tc.needle != "" {
+					cause = tc.needle
+				}
+				redacted := tc.needle != "" || strings.Contains(err.Error(), "[REDACTED]")
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), cause) ||
+					!redacted || strings.Contains(err.Error(), "ghp_secretFixture") ||
 					strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), strings.Repeat("x", 240)) {
 					t.Fatalf("expected original bounded and redacted failure %q with %q, got %v", tc.failure, tc.wantError, err)
 				}
