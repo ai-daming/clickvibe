@@ -1081,7 +1081,7 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	reviewed.Remote, reviewed.Branch = remote, "dev"
 	reviewed.BatchSize, reviewed.ParallelChecks = 1, 2
 	dependencyCheck := `git -c http.sslVerify=false ls-remote https://dependency.invalid/`
-	var legacyCause, legacySkip string
+	var legacyCause string
 	if opts.gatewayTimeout {
 		// Without --fail a failed CONNECT keeps the proxy-attributed
 		// diagnostic; with --fail it degrades to the unattributed
@@ -1103,16 +1103,10 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 		if !opts.requireViaRefusal {
 			// Without a detected libcurl 8.18.x the strict via-refusal spelling
 			// is not required (this is not an <8.18 version check). A
-			// recognized direct-endpoint refusal keeps only its detail, so
-			// legacyCause stays detail-only; the unrecognized contraction lands
-			// on the repair route with the full tool framing, which only the
-			// guarded skip matches through legacySkip.
+			// recognized direct-endpoint refusal keeps only its detail, in
+			// every real refusal tail: "Could not connect to server",
+			// "Couldn't connect to server" and "Connection refused".
 			legacyCause = "Failed to connect to " + host + " port " + port + " "
-			if opts.gitCheck {
-				legacySkip = "exit status 128 fatal: unable to access 'https://" + proxyFixtureHost + "/': " + legacyCause
-			} else {
-				legacySkip = "exit status 7 curl: (7) " + legacyCause
-			}
 		}
 		if opts.curl != "" {
 			expectedExit = "exit status 7"
@@ -1146,11 +1140,6 @@ func testMergeQueueProxyRecovery(t *testing.T, opts proxyRecoveryOptions) {
 	// appeared pins which assertions below must hold.
 	proxyAborted := ambiguous && err != nil && strings.Contains(err.Error(), checkProxyConnectAbortedText)
 	repairRoute := ambiguous && !proxyAborted
-	if legacyCause != "" && errors.Is(err, ErrNeedsRepair) &&
-		strings.Contains(err.Error(), legacySkip) &&
-		strings.HasSuffix(err.Error(), ": Couldn't connect to server") {
-		t.Skip("libcurl reports the older direct-endpoint refusal spelling outside this classifier")
-	}
 	if repairRoute {
 		if !errors.Is(err, ErrNeedsRepair) ||
 			!strings.Contains(err.Error(), expectedCause) || !strings.Contains(err.Error(), expectedExit) ||
