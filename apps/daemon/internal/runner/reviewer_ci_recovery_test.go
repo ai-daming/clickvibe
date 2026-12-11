@@ -1191,11 +1191,7 @@ func newShortStateWorktrees(t *testing.T) *Worktrees {
 	if err != nil {
 		t.Fatal(err)
 	}
-	origin := newOriginRepo(t)
-	return &Worktrees{
-		StateDir: state, Root: filepath.Join(state, "worktrees"),
-		resolveURL: func(config.Repo) string { return origin },
-	}
+	return newManagedWorktreesIn(t, state)
 }
 
 // TestReviewerCIHandoffSettleTempFailureDefersThenRetries is the real-Git

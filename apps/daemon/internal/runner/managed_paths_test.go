@@ -11,17 +11,24 @@ import (
 	"time"
 )
 
+// newManagedWorktreesIn is a managed workspace set whose state directory is
+// state, resolving every configured repository to one local origin.
+func newManagedWorktreesIn(t *testing.T, state string) *Worktrees {
+	t.Helper()
+	origin := newOriginRepo(t)
+	return &Worktrees{
+		StateDir: state, Root: filepath.Join(state, "worktrees"),
+		resolveURL: func(config.Repo) string { return origin },
+	}
+}
+
 func newManagedWorktrees(t *testing.T) *Worktrees {
 	t.Helper()
 	state, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	origin := newOriginRepo(t)
-	return &Worktrees{
-		StateDir: state, Root: filepath.Join(state, "worktrees"),
-		resolveURL: func(config.Repo) string { return origin },
-	}
+	return newManagedWorktreesIn(t, state)
 }
 
 func prepareManagedReview(t *testing.T, w *Worktrees, task Workspace) Workspace {
