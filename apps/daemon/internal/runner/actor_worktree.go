@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 func actorWorktree(target Workspace, actor store.Actor) (Workspace, error) {
@@ -110,7 +110,7 @@ func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace,
 		{"diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", ws.BaseSHA, "--"},
 		{"ls-files", "--others", "--exclude-standard", "-z"},
 	} {
-		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd := gitexec.Command(ctx, args...)
 		cmd.Dir, cmd.Env = ws.Dir, w.operationEnv(nil)
 		out, err := cmd.Output()
 		if err != nil {

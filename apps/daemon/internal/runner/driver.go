@@ -114,25 +114,43 @@ type driverProtocol interface {
 }
 
 type stdioDriver struct {
-	cli             CLI
-	config          SessionConfig
-	proto           driverProtocol
-	cmd             *exec.Cmd
-	input           *os.File
-	output          *os.File
-	stderr          *os.File
-	pid             int
-	marker          string
-	opMu            sync.Mutex
-	lifecycleMu     sync.Mutex
-	writeMu         sync.Mutex
-	mu              sync.Mutex
-	turn            *driverTurn
-	session         string
-	model           string
-	waiting         map[string]chan driverFrame
-	startupError    string
-	lastStderr      string
+	cli           CLI
+	config        SessionConfig
+	proto         driverProtocol
+	cmd           *exec.Cmd
+	input         *os.File
+	output        *os.File
+	stderr        *os.File
+	pid           int
+	marker        string
+	opMu          sync.Mutex
+	lifecycleMu   sync.Mutex
+	writeMu       sync.Mutex
+	mu            sync.Mutex
+	turn          *driverTurn
+	session       string
+	model         string
+	modelObserved bool
+	waiting       map[string]chan driverFrame
+	// startupError carries a bounded, redacted startup stderr diagnostic.
+	startupError string
+	lastStderr   string
+	// secrets carries the selected provider credential values so CLI
+	// diagnostics can be redacted before they are recorded. Set once at
+	// launch, before any reader goroutine observes it. The board token
+	// joins it without displacing any provider secret.
+	secrets []string
+	// boardHintSent marks that the one neutral cv-board help line has
+	// already been appended to a delivered prompt.
+	boardHintSent bool
+	// boardActive marks that a board session handle was acquired and its
+	// cleanup registered; it gates the one-time prompt hint.
+	boardActive bool
+	// boardMu guards the board cleanup registration; boardCleanup is the
+	// release callback and boardClosed marks the session released.
+	boardMu         sync.Mutex
+	boardCleanup    func()
+	boardClosed     bool
 	terminal        bool
 	terminalCause   error
 	cancelAdmission context.CancelFunc
@@ -218,6 +236,46 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		cfg.managed, cfg.WorkDir = paths, workDir
 	}
 	d.config = cfg
+	connName, conn, credValue, err := d.cli.resolveConnection(cfg.Role)
+	if err != nil {
+		return err
+	}
+	if connName != "" {
+		credentialEnv, err := d.cli.applyConnection(&cfg, connName, conn, credValue)
+		if err != nil {
+			return err
+		}
+		cfg.credentialEnv = credentialEnv
+		// The endpoint joins the credential as a redaction input: provider
+		// diagnostics may embed the private route even when the key is
+		// already replaced.
+		d.secrets = []string{credValue, conn.BaseURL}
+	}
+	// The board handle is fail-open: any failure here disables the board
+	// for this session only. It is acquired after the provider setup so a
+	// board token joins the redaction list without being displaced by the
+	// provider secret assignment above.
+	boardStarted := true
+	if board := acquireBoardSession(ctx, d.cli, cfg); board != nil {
+		closeFn := board.Close
+		if closeFn == nil {
+			closeFn = func() {}
+		}
+		if d.installBoardCleanup(closeFn) {
+			cfg.board = board
+			d.config = cfg
+			d.boardActive = true
+			if token := strings.TrimSpace(board.Env[boardTokenEnv]); token != "" {
+				d.secrets = append(d.secrets, token)
+			}
+			boardStarted = false
+			defer func() {
+				if !boardStarted {
+					d.closeBoard()
+				}
+			}()
+		}
+	}
 	spec, protocol, err := d.cli.sessionProtocol(ctx, cfg)
 	if err != nil {
 		return err
@@ -244,12 +302,103 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		}
 	}
 	if d.transport != nil {
-		return d.launchDetached(ctx, child, spec, env)
+		if err := d.launchDetached(ctx, child, spec, env); err != nil {
+			return err
+		}
+		boardStarted = true
+		d.emitAgentSelection(connName)
+		return nil
 	}
 	cmd := exec.Command(child, spec...)
 	cmd.Dir, cmd.Env = cfg.WorkDir, env
 	sysproc.SetProcessGroup(cmd)
-	return d.launch(ctx, cmd)
+	if err := d.launch(ctx, cmd); err != nil {
+		return err
+	}
+	boardStarted = true
+	d.emitAgentSelection(connName)
+	return nil
+}
+
+// installBoardCleanup registers fn as the board release callback. When
+// the session was already closed the callback runs instead (outside the
+// lock) and false is returned; otherwise it is stored and true returned.
+func (d *stdioDriver) installBoardCleanup(fn func()) bool {
+	d.boardMu.Lock()
+	if d.boardClosed {
+		d.boardMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return false
+	}
+	d.boardCleanup = fn
+	d.boardMu.Unlock()
+	return true
+}
+
+// closeBoard releases the board session handle exactly once. It is safe
+// to call from every terminal path: Start failure, raw process exit,
+// detached finalization, Detach and Close.
+func (d *stdioDriver) closeBoard() {
+	d.boardMu.Lock()
+	d.boardClosed = true
+	fn := d.boardCleanup
+	d.boardCleanup = nil
+	d.boardMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// emitAgentSelection records the selected provider profile and configured
+// model as one sanitized trace entry. Only explicit selections are logged;
+// legacy roles keep their original traces. The Detail map survives the
+// runlog JSON (Action does not); it names the route, never its values.
+func (d *stdioDriver) emitAgentSelection(provider string) {
+	if provider == "" {
+		return
+	}
+	detail := map[string]string{
+		"backend":          d.config.Role.Backend,
+		"provider":         provider,
+		"configured_model": strings.TrimSpace(d.config.Role.Model),
+	}
+	if reported := strings.TrimSpace(reportedSessionModel(d)); reported != "" {
+		detail["reported_model"] = reported
+	}
+	d.emitLocal(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
+		TS: time.Now(), Type: "agent_selection", Detail: detail,
+		Action: fmt.Sprintf("provider=%s backend=%s model=%s", provider, d.config.Role.Backend, strings.TrimSpace(d.config.Role.Model)),
+	}})
+}
+
+// observeReportedModel records a sanitized correction when a named
+// connection reports a model that differs from the configured alias. The configured
+// alias is preserved; the observation is bounded to the two names and
+// never carries endpoint or credential material. Callers hold d.mu.
+func (d *stdioDriver) observeReportedModel(model string) {
+	reported := strings.TrimSpace(model)
+	configured := strings.TrimSpace(d.config.Role.Model)
+	if d.config.Role.Provider == "" || reported == "" || reported == configured || d.modelObserved {
+		return
+	}
+	d.modelObserved = true
+	d.emitLocal(SessionEvent{Kind: SessionActivity, SessionID: d.session, Model: reported, Trace: runlog.Entry{
+		TS: time.Now(), Type: "model_observation",
+		Detail: map[string]string{"configured_model": configured, "reported_model": reported},
+	}})
+}
+
+// redactSecrets replaces selected credential values in diagnostics before
+// they are recorded anywhere.
+func (d *stdioDriver) redactSecrets(text string) string {
+	for _, secret := range d.secrets {
+		if strings.TrimSpace(secret) != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return text
 }
 
 func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
@@ -577,6 +726,18 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 			}
 		}()
 	}
+	// The one neutral board hint rides only the first prompt that is
+	// actually delivered; boardHintSent is set only after a successful
+	// dispatch so a failed dispatch retries it with the next one.
+	var addedHint bool
+	if d.boardActive {
+		d.mu.Lock()
+		if !d.boardHintSent {
+			addedHint = true
+			content += boardHintLine
+		}
+		d.mu.Unlock()
+	}
 	turn := &driverTurn{releasePi: release, done: make(chan struct{}), parse: parseState{
 		backend: d.config.Role.Backend, workDir: d.config.WorkDir,
 	}}
@@ -608,6 +769,8 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	if err := d.proto.prompt(ctx, d, turn, content); err != nil {
 		d.mu.Lock()
 		d.anchorArmed = false
+		// The addedHint content was never delivered, so boardHintSent stays
+		// unset and the hint retries with the next prompt.
 		var rejected *driverProtocolError
 		if d.turn == turn && (release == nil || errors.As(err, &rejected)) {
 			d.releasePiTurn()
@@ -628,6 +791,9 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 	}
 	d.mu.Lock()
 	d.anchorArmed = false
+	if addedHint {
+		d.boardHintSent = true
+	}
 	if d.turn == turn {
 		d.markStarted(turn)
 	}
@@ -727,6 +893,7 @@ func reportedSessionModel(driver SessionDriver) string {
 func (d *stdioDriver) markStarted(turn *driverTurn) {
 	if !turn.started {
 		turn.started = true
+		d.observeReportedModel(d.turnModel(turn))
 		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef})
 	}
 }
@@ -736,6 +903,7 @@ func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
 		return
 	}
 	d.markStarted(turn)
+	d.observeReportedModel(d.turnModel(turn))
 	d.emit(SessionEvent{
 		Kind: SessionTurnFinished, Text: turn.parse.text, Usage: turn.parse.usage,
 		SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef, Err: err, Aborted: aborted,
@@ -756,6 +924,7 @@ func (d *stdioDriver) stopRelay() {
 
 func (d *stdioDriver) Close() error {
 	d.closeOnce.Do(func() {
+		defer d.closeBoard()
 		if d.transport != nil {
 			d.closeDetached()
 			return
@@ -819,6 +988,7 @@ func (d *stdioDriver) readProcess() {
 	for _, file := range []*os.File{d.input, d.output, d.stderr} {
 		_ = file.Close()
 	}
+	d.closeBoard()
 	reason := readErr
 	if reason == nil {
 		reason = exitErr
@@ -858,7 +1028,7 @@ func (d *stdioDriver) scan(stream string, file *os.File, consume func([]byte)) e
 }
 
 func (d *stdioDriver) onStderr(line []byte) {
-	detail := d.cli.Proxy.RedactURLCredentials(string(line))
+	detail := d.redactSecrets(d.cli.Proxy.RedactURLCredentials(string(line)))
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.config.Role.Backend == "pi" {

@@ -3,8 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"net/url"
-	"regexp"
 	"strings"
 	"unicode"
 )
@@ -17,14 +17,12 @@ type Proxy struct {
 
 func (p Proxy) Enabled() bool { return p.URL != "" }
 
-var proxyURLUserinfo = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
-
 // RedactURLCredentials strips userinfo from proxy URLs echoed by child tools.
 func (p Proxy) RedactURLCredentials(output string) string {
 	if !p.Enabled() {
 		return output
 	}
-	return proxyURLUserinfo.ReplaceAllString(output, "${1}[REDACTED]@")
+	return gitexec.RedactProxyCredentials(output)
 }
 
 func parseProxy(raw json.RawMessage) (Proxy, error) {
@@ -79,40 +77,5 @@ func parseProxy(raw json.RawMessage) (Proxy, error) {
 
 // ApplyEnv installs the proxy and merges bypass rules without modifying base.
 func (p Proxy) ApplyEnv(base []string) []string {
-	if !p.Enabled() {
-		return base
-	}
-	bypass := []string{"127.0.0.1", "localhost", "::1"}
-	seen := map[string]bool{"127.0.0.1": true, "localhost": true, "::1": true}
-	addBypass := func(value string) {
-		for item := range strings.SplitSeq(value, ",") {
-			item = strings.TrimSpace(item)
-			if item != "" && !seen[item] {
-				bypass = append(bypass, item)
-				seen[item] = true
-			}
-		}
-	}
-	env := make([]string, 0, len(base)+8)
-	for _, entry := range base {
-		key, value, _ := strings.Cut(entry, "=")
-		switch key {
-		case "NO_PROXY", "no_proxy":
-			addBypass(value)
-		case "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy":
-			// The configured proxy takes precedence.
-		default:
-			env = append(env, entry)
-		}
-	}
-	for _, item := range p.NoProxy {
-		addBypass(item)
-	}
-	noProxy := strings.Join(bypass, ",")
-	return append(env,
-		"HTTP_PROXY="+p.URL, "http_proxy="+p.URL,
-		"HTTPS_PROXY="+p.URL, "https_proxy="+p.URL,
-		"ALL_PROXY="+p.URL, "all_proxy="+p.URL,
-		"NO_PROXY="+noProxy, "no_proxy="+noProxy,
-	)
+	return gitexec.ProxyEnv(base, p.URL, p.NoProxy)
 }

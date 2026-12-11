@@ -141,6 +141,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		}
 	}
 	r.Messages = append(r.Messages, inputMessage(in))
+	// A replacement input supersedes any in-flight attempt durably before the
+	// revision increments, keeping its recorded interruption timestamps stable.
+	r.closeRunningRuns(runInterrupted, "已收到新的需求输入，上次尝试未完成")
 	r.Revision++
 	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
 	r.ApprovedID, r.ApprovedRevision = "", 0

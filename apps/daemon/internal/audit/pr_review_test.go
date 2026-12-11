@@ -133,24 +133,22 @@ esac
 			!strings.Contains(issue, fmt.Sprintf("round %d", number)) {
 			t.Fatalf("issue status %d = %q", number, issue)
 		}
-		for _, private := range []string{publisherReply, round.head, "verdict", "finding", "go test", "wrong.example"} {
+		for _, private := range []string{round.head, "verdict", "finding", "go test", "wrong.example"} {
 			if strings.Contains(issue, private) {
 				t.Errorf("Issue carried %q: %s", private, issue)
 			}
-		}
-		if strings.Contains(string(payloadFile), publisherReply) {
-			t.Fatalf("review exposed private prose: %s", payloadFile)
 		}
 		if i == 0 {
 			if len(payload.Comments) != 0 || strings.Count(payload.Body, "Historical finding") != 1 ||
 				!strings.Contains(payload.Body, "head has changed") || strings.Contains(payload.Body, "Verification") {
 				t.Fatalf("historical Review payload = %s", payloadFile)
 			}
-		} else if len(payload.Comments) != 1 || payload.Comments[0].Path != "src/example.go" ||
+		} else if len(payload.Comments) != 2 || payload.Comments[0].Path != "src/example.go" ||
 			payload.Comments[0].Line != 4 || payload.Comments[0].Side != "RIGHT" ||
+			payload.Comments[1].Path != "src/example.go" || payload.Comments[1].Line != 4 ||
 			!strings.Contains(payload.Comments[0].Body, "Check escaped &lt;input&gt; and &#64;someone") ||
 			strings.Contains(payload.Body, "Check escaped") || !strings.Contains(payload.Body, "go test ./... passed") ||
-			!strings.Contains(payload.Body, labelPrivate) {
+			!strings.Contains(payload.Body, "Observed "+publisherReply) {
 			t.Fatalf("anchored Review payload = %s", payloadFile)
 		}
 	}
@@ -181,7 +179,7 @@ func TestReviewAuditPersistsOnlySafeAnchorsAndPrefersNativeFinding(t *testing.T)
 		Findings: []string{"Use atomic commits", "Quoted " + publisherReply, "Check the token", "Check spacing"},
 		FindingLocations: []review.FindingLocation{
 			{Path: "src/safe.go", Line: 4},
-			{Path: "src/withheld.go", Line: 6},
+			{Path: "/abs/escape.go", Line: 6},
 			{Path: credentialPath, Line: 7},
 			{Path: normalizedPath, Line: 8},
 		},
@@ -208,18 +206,24 @@ func TestReviewAuditPersistsOnlySafeAnchorsAndPrefersNativeFinding(t *testing.T)
 		t.Fatalf("pending reviews = %+v", pending)
 	}
 	stored := pending[0].Evidence
-	for _, forbidden := range []string{publisherReply, "src/withheld.go", credentialPath, normalizedPath} {
+	for _, forbidden := range []string{"/abs/escape.go", credentialPath, normalizedPath} {
 		if strings.Contains(stored, forbidden) {
 			t.Errorf("stored review contains %q: %s", forbidden, stored)
 		}
 	}
-	if safeReviewPath(&Privacy{}, overlongPath) {
+	// Issue #406: the finding quoting the task's own reply text renders
+	// instead of being withheld wholesale; only genuinely unsafe paths stay
+	// unanchored.
+	if !strings.Contains(stored, "Quoted "+publisherReply) {
+		t.Errorf("stored review lost the quoted human context: %s", stored)
+	}
+	if safeReviewPath(overlongPath) {
 		t.Fatal("accepted an overlong path")
 	}
 	if !p.dispatchNext(ctx) || len(request.Findings) != 4 ||
 		request.Findings[0].Path != "src/safe.go" || request.Findings[0].Line != 4 ||
 		!strings.Contains(request.Findings[0].Body, "Use atomic commits") ||
-		!strings.Contains(request.Findings[1].Body, labelPrivate) {
+		!strings.Contains(request.Findings[1].Body, "Quoted "+publisherReply) {
 		t.Fatalf("unexpected review findings: %+v", request.Findings)
 	}
 	for _, finding := range request.Findings[1:] {

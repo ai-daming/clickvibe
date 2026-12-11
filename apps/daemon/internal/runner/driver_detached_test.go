@@ -754,6 +754,34 @@ func TestDetachedUnitClaudeReconstruction(t *testing.T) {
 	}
 }
 
+func TestDetachedUnitClaudeStructuredVerdictReconstruction(t *testing.T) {
+	d := feedReplayDriver(t, "claude", &claudeProtocol{}, 3)
+	d.config.claudeOutputSchema = `{"type":"object"}`
+	const verdict = `{"decision":"WAIT","baseline":"head","summary":"## 验收\n\n仍缺试点记录。"}`
+	if err := d.feedReplay([]shim.Frame{
+		stdinFrame(1, `{"type":"user","session_id":"cl-1","uuid":"u-1","message":{"role":"user","content":"review"}}`),
+		outFrame(2, `{"type":"assistant","session_id":"cl-1","message":{"content":[{"type":"text","text":"我先核对验收材料。"}]}}`),
+		outFrame(3, `{"type":"result","session_id":"cl-1","result":"报告见上方。","user_message_uuid":"u-1","structured_output":`+verdict+`}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	var terminals int
+	for _, event := range d.queue {
+		if event.Kind != SessionTurnFinished {
+			continue
+		}
+		terminals++
+		if event.Err != nil || event.Aborted || event.Text != verdict || event.SourceSeq != 3 {
+			t.Fatalf("unexpected replayed Claude verdict: %+v", event)
+		}
+	}
+	if terminals != 1 {
+		t.Fatalf("got %d terminal events, want one", terminals)
+	}
+}
+
 // waitRelayClosed asserts the local event relay was unwound: the events
 // channel closes without delivering further events.
 func waitRelayClosed(t *testing.T, d *stdioDriver) {

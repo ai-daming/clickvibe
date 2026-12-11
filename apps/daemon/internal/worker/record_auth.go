@@ -23,9 +23,10 @@ func (a taskAuthorization) workerCredential(actorID string) string {
 }
 
 func recordContext(credential string, req Request) string {
-	if req.Op == recordOp && !strings.HasPrefix(credential, "w-") {
-		// Record keeps its original Worker-only context path, so a Lead
-		// token is never forwarded as record evidence.
+	if (req.Op == recordOp || req.Op == artifactPutOp) && !strings.HasPrefix(credential, "w-") {
+		// Record and artifact retention keep their original Worker-only
+		// context path, so a Lead token is never forwarded as evidence or
+		// used to write into a Worker's managed slot.
 		return ""
 	}
 	if !workerBoundOp(req.Op) {

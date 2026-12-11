@@ -77,6 +77,12 @@ func (s *detachedSessions) attach(ctx context.Context, cfg SessionConfig, meta s
 		return nil, err
 	}
 	d := newStdioDriver(s.cli, cfg, proto)
+	// Best-effort redaction inputs for shim diagnostics: the currently
+	// selected credential and endpoint join the redaction set when they
+	// resolve. A missing profile never blocks reattachment.
+	if _, conn, value, err := s.cli.resolveConnection(cfg.Role); err == nil {
+		d.secrets = []string{value, conn.BaseURL}
+	}
 	d.transport = &detachedTransport{
 		runtimeDir: s.runtimeDir, binary: s.binary,
 		identity: ShimIdentity{TaskID: meta.TaskID, ActorID: meta.ActorID, Role: meta.Role, RunID: meta.RunID},
@@ -856,6 +862,7 @@ func (d *stdioDriver) protocolErrorLocked(method, detail string) error {
 // transport: flush carried partial lines, synthesize a terminal turn
 // event only when the turn was still unfinished, and emit the exit.
 func (d *stdioDriver) finalizeDetached(exit shim.Exit, err error) {
+	d.closeBoard()
 	d.flushCarries()
 	reason := exitReason(d.config.Role.Backend, exit, err)
 	d.srcSeq.Store(0)
@@ -929,6 +936,7 @@ func (d *stdioDriver) Detach() error {
 	if t := d.transport; t != nil && t.client != nil {
 		_ = t.client.Close()
 	}
+	d.closeBoard()
 	d.stopRelay()
 	d.mu.Lock()
 	d.releasePiTurn()

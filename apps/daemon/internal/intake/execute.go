@@ -72,7 +72,14 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		return s.failRead(ctx, row, "准备需求材料", err, false)
 	}
 	defer cleanup()
+	row, err = s.beginRun(ctx, row, runPhaseClarify, o)
+	if err != nil {
+		return err
+	}
+	obs := newRunObserver()
+	req.Observe = obs.receive
 	result, err := intakeagent.Discuss(ctx, o.Agent, req)
+	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
 	}
@@ -155,7 +162,14 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	if r.DuplicateChoice == intakeagent.DupChoiceNew {
 		duplicateNumber = 0
 	}
+	row, err = s.beginRun(ctx, row, runPhaseSummary, o)
+	if err != nil {
+		return err
+	}
+	obs := newRunObserver()
+	req.Observe = obs.receive
 	result, err := intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return s.failRead(ctx, row, "建单摘要", err, intakeagent.Retryable(err))
 	}
@@ -174,10 +188,11 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 		return err
 	}
 	if r.DuplicateChoice != intakeagent.DupChoiceNew {
-		blocked, err := s.checkDuplicate(ctx, o, row, repo, result.Draft)
+		blocked, updated, err := s.checkDuplicate(ctx, o, row, repo, result.Draft)
 		if blocked || err != nil {
 			return err
 		}
+		row = updated
 	}
 	var override string
 	if r.ExplicitBranch && r.Branch != repo.BaseBranch {
@@ -186,24 +201,30 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), publishFiles(req))
 }
 
-func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, error) {
+func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, store.IntakeRow, error) {
 	issues, err := o.GitHub.ListIntakeIssues(ctx, repo)
 	if err != nil {
-		return true, s.failRead(ctx, row, "查找相似 Issue", err, github.RetryableIntakeRead(err))
+		return true, row, s.failRead(ctx, row, "查找相似 Issue", err, github.RetryableIntakeRead(err))
 	}
 	if len(issues) == 0 {
-		return false, nil
+		return false, row, nil
 	}
 	candidates := make([]intakeagent.IssueRef, 0, len(issues))
 	for _, ref := range issues {
 		candidates = append(candidates, intakeagent.IssueRef{Number: ref.Number, Title: ref.Title, URL: ref.URL, Body: ref.Body, State: ref.State})
 	}
-	result, err := o.Agent.Dedupe(ctx, intakeagent.DedupeRequest{Repo: repo.Repo, Draft: *draft, Candidates: candidates})
+	row, err = s.beginRun(ctx, row, runPhaseDedupe, o)
 	if err != nil {
-		return true, s.failRead(ctx, row, "核对相似 Issue", err, intakeagent.Retryable(err))
+		return true, row, err
+	}
+	obs := newRunObserver()
+	result, err := o.Agent.Dedupe(ctx, intakeagent.DedupeRequest{Repo: repo.Repo, Draft: *draft, Candidates: candidates, Observe: obs.receive})
+	row = s.finishRun(ctx, row, obs, err)
+	if err != nil {
+		return true, row, s.failRead(ctx, row, "核对相似 Issue", err, intakeagent.Retryable(err))
 	}
 	if result.DuplicateIssue == 0 {
-		return false, nil
+		return false, row, nil
 	}
 	for _, candidate := range candidates {
 		if candidate.Number == result.DuplicateIssue {
@@ -214,10 +235,10 @@ func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store
 				row.NextAt = 0
 				return nil
 			})
-			return true, err
+			return true, row, err
 		}
 	}
-	return true, s.failRead(ctx, row, "核对相似 Issue", errors.New("模型给出的候选 Issue 不在查询结果中"), false)
+	return true, row, s.failRead(ctx, row, "核对相似 Issue", errors.New("模型给出的候选 Issue 不在查询结果中"), false)
 }
 
 func (s *Service) reuseIssue(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {

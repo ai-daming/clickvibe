@@ -144,15 +144,18 @@ func (tx *Tx) MatchesLatestLeadReply(attention Attention) (bool, error) {
 	return matches, err
 }
 
-// RoutePendingLeadReply promotes a Reviewing task whose Lead has an undelivered
-// human reply: the task moves back to Running with Reviewing as the resume
-// phase so the Lead turn runs and routes the reply. The caller must save the
-// task when this returns true.
+// RoutePendingLeadReply promotes a Reviewing task with a reply or a review
+// coordination event still owed to Lead (for example after a stage drain).
+// The caller must save the task when this returns true.
 func (tx *Tx) RoutePendingLeadReply(task *Task) (bool, error) {
 	if task.State != Reviewing {
 		return false, nil
 	}
-	pending, err := tx.HasPendingLeadReply(task.ID)
+	var pending bool
+	err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM actor_mailbox WHERE task_id=? AND to_actor_id=? AND status='pending'
+		AND (kind=? OR (kind=? AND json_extract(payload_json,'$.lead_coordination')=1))
+	)`, task.ID, LeadActorID(task.ID), MailboxHumanReply, MailboxReviewOutcome).Scan(&pending)
 	if err != nil || !pending {
 		return false, err
 	}
@@ -173,6 +176,26 @@ func (tx *Tx) LatestLeadReply(taskID string) (LeadReply, error) {
 // for the task's Lead actor, or ErrNotFound when none has been delivered.
 func (tx *Tx) LastDeliveredLeadReply(taskID string) (LeadReply, error) {
 	return tx.latestLeadReply(taskID, " AND status='delivered'")
+}
+
+// DeliveredLeadInput reads an original reply already delivered to a recorded
+// Lead turn. A review handoff may reference it but does not deliver it again.
+func (tx *Tx) DeliveredLeadInput(taskID string, id int64) (ActorMessage, error) {
+	rows, err := tx.Query("SELECT "+actorMessageFields+` FROM actor_mailbox
+		WHERE id=? AND task_id=? AND to_actor_id=? AND kind=? AND status='delivered'
+		AND EXISTS (SELECT 1 FROM lead_turn_inputs WHERE message_id=actor_mailbox.id)`,
+		id, taskID, LeadActorID(taskID), MailboxHumanReply)
+	if err != nil {
+		return ActorMessage{}, err
+	}
+	messages, err := collectActorMessages(rows)
+	if err != nil {
+		return ActorMessage{}, err
+	}
+	if len(messages) == 0 {
+		return ActorMessage{}, ErrNotFound
+	}
+	return messages[0], nil
 }
 
 func (tx *Tx) latestLeadReply(taskID, filter string) (LeadReply, error) {

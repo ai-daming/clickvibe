@@ -39,6 +39,32 @@ type queueTestGit struct {
 	lostReadback   bool
 	publishCalls   int
 	largestPublish int
+
+	inspectCalls        int
+	lastInspectOpts     InspectOptions
+	failInspectOnCancel bool
+}
+
+// gateProbeGit observes the caller context around the write gate without
+// adding shared hook state to the base fixture.
+type gateProbeGit struct {
+	*queueTestGit
+	onPublish func(context.Context)
+	onInspect func(context.Context)
+}
+
+func (g *gateProbeGit) Publish(ctx context.Context, remote, branch string, candidate *Candidate) error {
+	if g.onPublish != nil {
+		g.onPublish(ctx)
+	}
+	return g.queueTestGit.Publish(ctx, remote, branch, candidate)
+}
+
+func (g *gateProbeGit) Inspect(ctx context.Context, remote, branch, head string, opts ...InspectOptions) (string, bool, error) {
+	if g.onInspect != nil {
+		g.onInspect(ctx)
+	}
+	return g.queueTestGit.Inspect(ctx, remote, branch, head, opts...)
 }
 
 func (g *queueTestGit) Prepare(_ context.Context, _, _, base string, changes []GitChange) (*Candidate, error) {
@@ -96,7 +122,17 @@ func (g *queueTestGit) Publish(_ context.Context, _, _ string, candidate *Candid
 	return nil
 }
 
-func (g *queueTestGit) Inspect(_ context.Context, _, _, head string) (string, bool, error) {
+func (g *queueTestGit) Inspect(ctx context.Context, _, _ string, head string, opts ...InspectOptions) (string, bool, error) {
+	g.mu.Lock()
+	g.inspectCalls++
+	g.lastInspectOpts = InspectOptions{}
+	if len(opts) > 0 {
+		g.lastInspectOpts = opts[0]
+	}
+	g.mu.Unlock()
+	if g.failInspectOnCancel && ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.lostReadback && head != "" {
@@ -1326,5 +1362,139 @@ func TestSubmitParkedEntryDoesNotBlockEligibleLaneWork(t *testing.T) {
 	defer cancel()
 	if _, err := q.Submit(ctx, parked); !errors.Is(err, ErrApprovalRequired) {
 		t.Fatalf("parked submitter must still stop with the approval requirement: %v", err)
+	}
+}
+
+type publishGateKey struct{}
+
+func TestMergeQueueInspectForwardsRequestSettingsAndParentContext(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req := testRequest(0)
+	req.Repo = "ai-daming/clickvibe"
+	req.FetchTimeout = 7 * time.Minute
+	insertQueueRequests(t, q, 1)
+	probe := &gateProbeGit{queueTestGit: git}
+	var sawCanceled atomic.Bool
+	probe.onInspect = func(ctx context.Context) { sawCanceled.Store(ctx.Err() != nil) }
+	q.git = probe
+	if _, err := q.Submit(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if git.lastInspectOpts != (InspectOptions{Repo: req.Repo, FetchTimeout: req.FetchTimeout}) {
+		t.Fatalf("inspect options not forwarded: %+v", git.lastInspectOpts)
+	}
+	if sawCanceled.Load() {
+		t.Fatal("inspect saw a cancelled context on a healthy caller context")
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	sawCanceled.Store(false)
+	if _, _, err := q.inspect(canceled, req, ""); err != nil {
+		t.Fatalf("inspect should run, not fail, on a cancelled parent: %v", err)
+	}
+	if !sawCanceled.Load() {
+		t.Fatal("inspect context was shielded from parent cancellation; a hidden cutoff remains")
+	}
+}
+
+func TestMergeQueuePublishGateReleasesBeforePostWriteInspect(t *testing.T) {
+	q, git, _ := testQueue(t)
+	var gateOpens, gateCloses atomic.Int32
+	q.BeginPublish = func(ctx context.Context) (context.Context, func(), error) {
+		gateOpens.Add(1)
+		return context.WithValue(ctx, publishGateKey{}, true), func() { gateCloses.Add(1) }, nil
+	}
+	var gateHeldDuringPublish, gateHeldDuringInspect atomic.Bool
+	probe := &gateProbeGit{queueTestGit: git}
+	probe.onPublish = func(ctx context.Context) {
+		gateHeldDuringPublish.Store(ctx.Value(publishGateKey{}) == nil)
+	}
+	probe.onInspect = func(context.Context) {
+		gateHeldDuringInspect.Store(gateOpens.Load() != gateCloses.Load())
+	}
+	q.git = probe
+	req := testRequest(0)
+	if _, err := q.Submit(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if gateHeldDuringPublish.Load() {
+		t.Fatal("write phase ran outside the publish gate")
+	}
+	if gateHeldDuringInspect.Load() || gateOpens.Load() != 1 || gateCloses.Load() != 1 {
+		t.Fatalf("gate accounting: opens=%d closes=%d heldDuringInspect=%v", gateOpens.Load(), gateCloses.Load(), gateHeldDuringInspect.Load())
+	}
+}
+
+func TestMergeQueuePublishGateReleasesOnValidationFailure(t *testing.T) {
+	q, git, _ := testQueue(t)
+	var gateOpens, gateCloses atomic.Int32
+	q.BeginPublish = func(ctx context.Context) (context.Context, func(), error) {
+		gateOpens.Add(1)
+		return ctx, func() { gateCloses.Add(1) }, nil
+	}
+	q.BeforeManagedPublish = func(context.Context, store.MergeQueueEntry) error {
+		return ErrBaseMoved
+	}
+	entry := store.MergeQueueEntry{Lane: "repo:main", TaskID: "task-0000", Managed: true}
+	req := testRequest(0)
+	candidate := &Candidate{Base: git.tip, Head: hexHead("unpublished")}
+	if err := q.publish(t.Context(), req, []store.MergeQueueEntry{entry}, candidate, true, req.CheckCommand); !errors.Is(err, ErrBaseMoved) {
+		t.Fatalf("expected the validation failure to surface directly: %v", err)
+	}
+	if git.inspectCalls != 0 {
+		t.Fatalf("validation failure must not reach the post-write inspect: %d calls", git.inspectCalls)
+	}
+	if git.publishCalls != 0 {
+		t.Fatalf("validation failure must not reach the remote write: %d publishes", git.publishCalls)
+	}
+	if gateOpens.Load() != 1 || gateCloses.Load() != 1 {
+		t.Fatalf("gate leaked across validation failure: opens=%d closes=%d", gateOpens.Load(), gateCloses.Load())
+	}
+}
+
+func TestMergeQueueCancelledPostWriteReadResumesWithoutRepublish(t *testing.T) {
+	q, git, path := testQueue(t)
+	git.lostResponse = true
+	git.failInspectOnCancel = true
+	parent, cancel := context.WithCancel(t.Context())
+	probe := &gateProbeGit{queueTestGit: git}
+	var probeInspects atomic.Int32
+	probe.onInspect = func(context.Context) {
+		// Cancel only on the post-write readback, not the earlier base inspect.
+		if probeInspects.Add(1) == 2 {
+			cancel()
+		}
+	}
+	q.git = probe
+	req := testRequest(0)
+	if _, err := q.Submit(parent, req); !errors.Is(err, ErrPublishUnknown) {
+		t.Fatalf("expected uncertain publish: %v", err)
+	}
+	entry, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || entry.State != store.MergePublishing {
+		t.Fatalf("journal must stay publishing after a cancelled readback: %+v, %v", entry, err)
+	}
+	if git.publishCalls != 1 {
+		t.Fatalf("expected exactly one publish attempt, got %d", git.publishCalls)
+	}
+	cancel()
+	if err := q.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resumed := &Queue{store: db, git: probe, checkSlots: make(chan struct{}, 1)}
+	result, err := resumed.Submit(t.Context(), req)
+	if err != nil || result.Candidate != git.tip || git.publishCalls != 1 {
+		t.Fatalf("resume result=%+v err=%v publishCalls=%d", result, err, git.publishCalls)
+	}
+	entry, err = db.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || entry.State != store.MergeMerged {
+		t.Fatalf("resume did not settle the journal: %+v, %v", entry, err)
 	}
 }

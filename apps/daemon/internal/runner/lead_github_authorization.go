@@ -17,30 +17,57 @@ type leadGitHubScope struct {
 	Issue   int      `json:"issue"`
 	PR      int      `json:"pr"`
 	Fields  []string `json:"fields"`
+
+	reviewHandoff bool
 }
 
-func latestScopedHumanInput(tx *store.Tx, taskID string, turnID int64) (store.ActorMessage, error) {
+func scopedHumanInput(tx *store.Tx, taskID string, turnID int64) (store.ActorMessage, bool, error) {
 	inputs, err := tx.LeadTurnInputs(taskID, turnID)
 	if err != nil {
-		return store.ActorMessage{}, err
+		return store.ActorMessage{}, false, err
 	}
+	var reviewInputID int64
 	for i := len(inputs) - 1; i >= 0; i-- {
 		input := inputs[i]
+		if input.Kind == store.MailboxReviewOutcome && input.Status == "delivered" && input.FromActorID == "" {
+			var outcome struct {
+				Coordinate   bool  `json:"lead_coordination"`
+				HumanInputID int64 `json:"human_input_id"`
+			}
+			if err := json.Unmarshal(input.Payload, &outcome); err != nil {
+				return store.ActorMessage{}, false, err
+			}
+			if outcome.Coordinate && reviewInputID == 0 {
+				reviewInputID = outcome.HumanInputID
+			}
+		}
 		if input.Kind != store.MailboxHumanReply && input.Kind != "steer" {
 			continue
 		}
-		var reply store.LeadReply
-		if err := json.Unmarshal(input.Payload, &reply); err != nil {
-			return store.ActorMessage{}, err
+		if trustedLeadReply(input) {
+			return input, false, nil
 		}
-		if input.Kind == store.MailboxHumanReply && input.FromActorID == "" && input.Status == "delivered" &&
-			(reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment) &&
-			strings.TrimSpace(reply.Message) != "" {
-			return input, nil
-		}
-		break
+		return store.ActorMessage{}, false, errMissingScopedInput
 	}
-	return store.ActorMessage{}, fmt.Errorf("%w: scope requires a human reply delivered to its accepting turn", errInvalidLeadGitHubEdits)
+	if reviewInputID != 0 {
+		input, err := tx.DeliveredLeadInput(taskID, reviewInputID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return store.ActorMessage{}, false, err
+		}
+		if trustedLeadReply(input) {
+			return input, true, nil
+		}
+	}
+	return store.ActorMessage{}, false, errMissingScopedInput
+}
+
+var errMissingScopedInput = fmt.Errorf("%w: scope requires a delivered human reply bound to the Lead turn", errInvalidLeadGitHubEdits)
+
+func trustedLeadReply(input store.ActorMessage) bool {
+	var reply store.LeadReply
+	return input.Kind == store.MailboxHumanReply && input.FromActorID == "" && input.Status == "delivered" &&
+		json.Unmarshal(input.Payload, &reply) == nil && strings.TrimSpace(reply.Message) != "" &&
+		(reply.Channel == hitl.ChannelControlAPI || reply.Channel == hitl.ChannelGitHubComment)
 }
 
 // The Lead interprets intent. The daemon binds that interpretation to the
@@ -49,11 +76,23 @@ func captureGitHubScope(tx *store.Tx, task store.Task, verdict leadResult) (*lea
 	if verdict.Status != "answer" || task.Repo == "" {
 		return nil, fmt.Errorf("%w: GitHub authorization belongs on an answer to human input", errInvalidLeadGitHubEdits)
 	}
-	input, err := latestScopedHumanInput(tx, task.ID, verdict.turnID)
+	input, historical, err := scopedHumanInput(tx, task.ID, verdict.turnID)
 	if err != nil {
 		return nil, err
 	}
-	scope := &leadGitHubScope{InputID: input.ID, Repo: task.Repo, Fields: *verdict.GitHubAuthorization}
+	if historical {
+		if task.ResumeState != store.Reviewing {
+			return nil, fmt.Errorf("%w: the review handoff is no longer active", errInvalidLeadGitHubEdits)
+		}
+		latest, _, err := tx.WorkerInputBoundary(task.ID)
+		if err != nil {
+			return nil, err
+		}
+		if latest != input.ID {
+			return nil, fmt.Errorf("%w: newer human input supersedes the review handoff", errInvalidLeadGitHubEdits)
+		}
+	}
+	scope := &leadGitHubScope{InputID: input.ID, Repo: task.Repo, Fields: *verdict.GitHubAuthorization, reviewHandoff: historical}
 	for _, field := range scope.Fields {
 		switch {
 		case field == store.LeadEditIssueBody && task.IssueNumber > 0:
@@ -85,7 +124,7 @@ func carriedGitHubScope(tx *store.Tx, task store.Task, turnID int64, field strin
 		(field == store.LeadEditPRTitle && scope.PR != task.PRNumber) {
 		return fmt.Errorf("%w: the field or target is outside the cited scope", errInvalidLeadGitHubEdits)
 	}
-	input, err := latestScopedHumanInput(tx, task.ID, turnID)
+	input, _, err := scopedHumanInput(tx, task.ID, turnID)
 	if err != nil {
 		return err
 	}

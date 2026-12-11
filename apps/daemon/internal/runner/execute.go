@@ -43,7 +43,6 @@ type WorktreeManager interface {
 	PrepareReview(context.Context, Workspace, string) (Workspace, error)
 	CleanupReview(context.Context, Workspace, Workspace) error
 	Head(context.Context, Workspace) (string, error)
-	Diff(context.Context, Workspace) (string, error)
 	Commit(context.Context, Workspace) (string, error)
 	LeadChangedFiles(context.Context, Workspace, string, string) ([]string, error)
 	PushSHA(context.Context, config.Repo, Workspace, string) error
@@ -310,7 +309,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		if !errors.As(cause, &metadataErr) {
 			return false, nil
 		}
-		return false, enqueueLeadMetadataFact(tx, task.ID, publicLeadReply(ctx, tx, *task, metadataErr.Error()), metadataErr.field,
+		return false, enqueueLeadMetadataFact(tx, task.ID, publicLeadReply(metadataErr.Error()), metadataErr.field,
 			reconcile.Parse(task.PendingEffect).Identity)
 	})
 	if err != nil {
@@ -321,7 +320,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			Diagnostic: prompt + ". Persist reconcile pause: " + store.FinalizationDiagnostic(err)}
 	}
 	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
-		e.enqueueAudit(ctx, task, "reconcile", func(ctx context.Context) error {
+		e.enqueueAudit(ctx, "reconcile", func(ctx context.Context) error {
 			repo, err := e.ResolveRepo(ctx, task.Repo)
 			if err != nil {
 				return err
@@ -339,11 +338,11 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 
 // enqueueAudit bounds the local outbox work after a committed state change.
 // Shutdown can interrupt the producer without discarding its committed milestone.
-func (e *Engine) enqueueAudit(ctx context.Context, task store.Task, milestone string, enqueue func(context.Context) error) {
+func (e *Engine) enqueueAudit(ctx context.Context, milestone string, enqueue func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	if err := enqueue(ctx); err != nil {
-		cause := audit.ReconcileCause(ctx, e.Store, task, err)
+		cause := audit.ReconcileCause(err)
 		slog.Warn("audit enqueue failed", "milestone", milestone, "cause", cause.String(), "withheld", cause.Reason())
 	}
 }
@@ -383,14 +382,12 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 
 // setAttentionWithCause commits the state transition, the attention and —
 // for a fresh pause with a typed cause — its durable evidence in ONE
-// transaction: the outbound privacy envelope is loaded INSIDE the
-// transaction from the latest task row and the resolved reply history
-// (tx.ResolvedReplies), the bounded Safe cause is bound to the reserved
-// versioned immutable ref (store.AttentionCauseRef) tied to the attention
-// revision. A privacy read failure fails the envelope closed WITHOUT
-// aborting the transition. The single durable reader (audit.PauseEvidence)
-// then serves the Publisher and both HITL modes across restarts and mode
-// changes; the stored prompt text itself is never trusted as prose.
+// transaction: the stateless outbound privacy policy renders the bounded
+// Safe cause into the reserved versioned immutable ref
+// (store.AttentionCauseRef) tied to the attention revision. The single
+// durable reader (audit.PauseEvidence) then serves the Publisher and both
+// HITL modes across restarts and mode changes; the stored prompt text
+// itself is never trusted as prose.
 func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, state, kind, text string,
 	cause error, update func(*store.Task)) error {
 	return e.commitTaskTx(ctx, task, state, kind, text, cause, update, nil, nil)
@@ -485,7 +482,7 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 				refs[store.AttentionBaseBranchCorrectionRef] = "1"
 			}
 			if cause != nil {
-				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
+				refs[store.AttentionCauseRef] = audit.BindPauseCause(current, cause)
 			}
 			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
 				return err
@@ -527,6 +524,8 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 		return err
 	}
 	run := writer.Run
+	// Bind the board to this reviewer run.
+	req.BoardIdentity = BoardIdentity{TaskID: task.ID, Role: roleReview, RunID: run.ID}
 
 	saveSession := func(id string) error {
 		if id == "" {

@@ -28,7 +28,7 @@ type checkFailure struct {
 func (e *checkFailure) Error() string { return ErrCheckFailed.Error() + ": " + e.summary }
 func (e *checkFailure) Unwrap() error { return ErrCheckFailed }
 
-// checkOutput captures the last bytes from the shared stdout/stderr writer.
+// checkOutput captures the last bytes written to a diagnostic tail.
 // An extra byte tells us whether the retained output begins mid-line. The
 // full flag records that at least one byte has scrolled out of the window,
 // so earlier records are no longer part of the tail.
@@ -75,6 +75,13 @@ func (b *checkOutput) completeLines() string {
 		_, complete, _ = strings.Cut(complete, "\n")
 	}
 	return complete
+}
+
+// terminatedLines drops the last record if the stream never completed it.
+// Overflow recovery must not promote an unfinished fragment as a cause.
+func (b *checkOutput) terminatedLines() string {
+	lines := b.completeLines()
+	return lines[:strings.LastIndexByte(lines, '\n')+1]
 }
 
 var privateKeyBegin = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----`)
@@ -289,21 +296,19 @@ func checkFailureSummaryTier(tail string) (string, checkSummaryTier) {
 	return boundCheckSummary(fallback), checkSummaryFallback
 }
 
-// selectCheckSummary chooses the summary of an ordinary check failure from
-// the sanitized tail, the first bounded stderr record captured before the
-// tail window overflowed, and the redacted process cause. Ranked tail
-// selections keep precedence over earlier evidence. When the tail kept only
-// generic or unranked chatter and the window overflowed, that early record
-// recovers the actionable stderr cause, provided the sanitized tail no
-// longer shows it. A withheld or empty tail keeps the caller's existing
-// phase-and-exit phrase, and an unranked tail line keeps the bounded
-// redacted exit context.
-func selectCheckSummary(safe string, overflowed bool, early, exit string) string {
-	summary, tier := checkFailureSummaryTier(safe)
+// selectCheckSummary ranks complete stream records when both streams
+// contributed to an overflowing tail. The shared tail still determines
+// whether the first stderr record was evicted and can serve as a fallback.
+func selectCheckSummary(safe string, overflowed bool, early, exit, streamTails string) string {
+	summaryTail := safe
+	if streamTails != "" {
+		summaryTail = streamTails
+	}
+	summary, tier := checkFailureSummaryTier(summaryTail)
 	if tier == checkSummaryRanked {
 		return summary
 	}
-	if tier == checkSummaryFallback && early != "" && overflowed && !strings.Contains(safe, early) {
+	if tier == checkSummaryFallback && overflowed && early != "" && !strings.Contains(safe, early) {
 		return early
 	}
 	if summary == "" {

@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -32,8 +33,8 @@ var githubRepoSlug = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z
 
 // GHClient is the GitHub issue comment surface used by the poller.
 type GHClient interface {
-	Comments(context.Context, config.Repo, int) ([]github.Comment, error)
-	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+	Comments(context.Context, config.Repo, int) ([]codehost.Comment, error)
+	PostComment(context.Context, config.Repo, int, string) (codehost.Comment, error)
 	Actor(context.Context, config.Repo) (string, error)
 }
 
@@ -82,7 +83,7 @@ func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {
 	for _, task := range active {
 		response, err := p.pollActiveTask(ctx, task)
 		if err != nil {
-			errs = append(errs, p.feedbackError(ctx, task, "GitHub active task feedback", err))
+			errs = append(errs, p.feedbackError("GitHub active task feedback", err))
 		} else if response != nil {
 			responses = append(responses, *response)
 		}
@@ -121,7 +122,7 @@ func (p *Poller) pollActiveTask(ctx context.Context, task store.Task) (*HumanRes
 		// Authorization is re-derived from the current settings during the
 		// settlement phase; the comment list itself stays the polled one.
 		response.reauth = &pendingReauth{
-			repo: task.Repo, task: task, gated: true, comments: candidates,
+			repo: task.Repo, gated: true, comments: candidates,
 			selectResponse: func(fresh config.Repo, comments []github.Comment) *HumanResponse {
 				return activeTaskResponse(task, bot, fresh, comments)
 			},
@@ -159,14 +160,14 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	}
 	bot, err := p.GitHub.Actor(ctx, repo)
 	if err != nil {
-		return nil, p.pollError(ctx, attention, task, "resolve GitHub comment actor", err)
+		return nil, p.pollError(ctx, attention, "resolve GitHub comment actor", err)
 	}
 	if bot == "" {
 		return nil, errors.New("GitHub comment actor is not known")
 	}
 	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return nil, p.pollError(ctx, attention, task, "read GitHub issue comments", err)
+		return nil, p.pollError(ctx, attention, "read GitHub issue comments", err)
 	}
 	marker := attentionMarker(attention)
 	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
@@ -192,7 +193,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		}
 		receipts, err := p.commentReceipts(ctx, task, repo, bot, comments)
 		if err != nil {
-			return nil, p.feedbackError(ctx, task, "recover GitHub attention comment receipts", err)
+			return nil, p.feedbackError("recover GitHub attention comment receipts", err)
 		}
 		var candidates []github.Comment
 		for _, comment := range comments[i+1:] {
@@ -205,7 +206,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 			// settlement phase re-derives the authorization before any
 			// receipt or apply transaction.
 			response.reauth = &pendingReauth{
-				repo: task.Repo, task: task, comments: candidates,
+				repo: task.Repo, comments: candidates,
 				selectResponse: func(fresh config.Repo, comments []github.Comment) *HumanResponse {
 					return firstResponse(attention, fresh, bot, marker, comments, task.PendingEffect)
 				},
@@ -225,7 +226,6 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 // under the current authorized_responders without any new remote read.
 type pendingReauth struct {
 	repo string
-	task store.Task
 	// gated mirrors the active-task poll gate: when set, a repository that
 	// became disabled, closed comment feedback, or was renamed before
 	// settlement drops the response exactly as the poll would.
@@ -263,7 +263,7 @@ func (p *Poller) reauthorize(ctx context.Context, response HumanResponse) (Human
 	}
 	repo, err := p.Resolve(ctx, reauth.repo)
 	if err != nil {
-		return HumanResponse{}, false, p.feedbackError(ctx, reauth.task, "re-check repository authorization", err)
+		return HumanResponse{}, false, p.feedbackError("re-check repository authorization", err)
 	}
 	if reauth.gated && (!repo.Enabled || !repo.GitHubCommentFeedback || !strings.EqualFold(repo.Repo, reauth.repo)) {
 		return HumanResponse{}, false, nil
@@ -330,7 +330,7 @@ func activeTaskResponse(task store.Task, bot string, repo config.Repo, candidate
 // offering any new response. Reusing attention receipts makes the inferred ID
 // stable across polls and restarts, including when another copy of the text is
 // visible later. All comments are already sorted in the original poll order.
-func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo config.Repo, bot string, comments []github.Comment) (map[int64]struct{}, error) {
+func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo config.Repo, bot string, comments []codehost.Comment) (map[int64]struct{}, error) {
 	var receipts map[int64]struct{}
 	err := p.Store.Change(ctx, func(tx *store.Tx) error {
 		var err error
@@ -367,7 +367,7 @@ func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo conf
 
 // legacyReplyWindow uses the same trusted prompt boundary as the v14 poller.
 // If the row has no bound prompt, the task creation cutoff is the fallback.
-func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, marker string, comments []github.Comment) []github.Comment {
+func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, marker string, comments []codehost.Comment) []codehost.Comment {
 	if i := attentionPromptIndex(attention, bot, marker, comments); i >= 0 {
 		return comments[i+1:]
 	}
@@ -381,7 +381,7 @@ func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, 
 	return comments[start:]
 }
 
-func attentionPromptIndex(attention store.Attention, bot, marker string, comments []github.Comment) int {
+func attentionPromptIndex(attention store.Attention, bot, marker string, comments []codehost.Comment) int {
 	ref := attention.ExternalRefs[commentRef]
 	bound := ref != "" && ref != store.AttentionRefAttempted
 	var auditMarker string
@@ -503,7 +503,6 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	body := attention.Prompt
 	link := task.PRURL
 	var instructions string
-	var privacy *audit.Privacy
 	switch attention.Kind {
 	case KindNeedsInput:
 		instructions = "Reply here with your answer."
@@ -516,12 +515,10 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 			body = renderLegacyProtectedApproval(line)
 		}
 	case KindReconcileRequired:
-		// One pre-write snapshot (after the durable claim, before the POST)
-		// judges the post warning. The prompt body renders through the single
-		// centralized evidence reader — the reserved versioned ref for fresh
-		// pauses, the metadata-only legacy fallback otherwise; prose trust is
-		// never inferred from the prompt or its labels.
-		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
+		// The prompt body renders through the single centralized evidence
+		// reader — the reserved versioned ref for fresh pauses, the
+		// metadata-only legacy fallback otherwise; prose trust is never
+		// inferred from the prompt or its labels.
 		phase, cause := audit.AttentionReconcileEvidence(task, attention)
 		body = strings.TrimRight(audit.RenderReconcile(phase, cause), "\n")
 		link = reconcilePRLink(task, repo)
@@ -535,8 +532,8 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	if err != nil {
 		// The attempt is durable even if GitHub accepted the comment before
 		// the failure. A later poll may bind its marker to resume parsing.
-		if privacy != nil {
-			return safeReconcileError("post reconciliation comment", privacy, err)
+		if attention.Kind == KindReconcileRequired {
+			return safeReconcileError("post reconciliation comment", err)
 		}
 		return err
 	}
@@ -587,24 +584,19 @@ type reconcileDiagnosticError struct {
 func (e reconcileDiagnosticError) Error() string { return e.diagnostic }
 func (e reconcileDiagnosticError) Unwrap() error { return e.contextErr }
 
-func (p *Poller) pollError(ctx context.Context, attention store.Attention, task store.Task, operation string, err error) error {
+func (p *Poller) pollError(ctx context.Context, attention store.Attention, operation string, err error) error {
 	if attention.Kind != KindReconcileRequired {
 		return err
 	}
-	return p.feedbackError(ctx, task, operation, err)
+	return p.feedbackError(operation, err)
 }
 
-func (p *Poller) feedbackError(ctx context.Context, task store.Task, operation string, err error) error {
-	// Give the local privacy lookup a bounded context of its own so a
-	// canceled poll can still report a safe cause.
-	privacyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	privacy, _ := audit.LoadPrivacy(privacyCtx, p.Store, task)
-	return safeReconcileError(operation, privacy, err)
+func (p *Poller) feedbackError(operation string, err error) error {
+	return safeReconcileError(operation, err)
 }
 
-func safeReconcileError(operation string, privacy *audit.Privacy, err error) error {
-	safe := reconcileDiagnosticError{diagnostic: operation + ": " + privacy.Diagnostic(err).String()}
+func safeReconcileError(operation string, err error) error {
+	safe := reconcileDiagnosticError{diagnostic: operation + ": " + (audit.Privacy{}).Diagnostic(err).String()}
 	switch {
 	case errors.Is(err, context.Canceled):
 		safe.contextErr = context.Canceled
@@ -614,7 +606,7 @@ func safeReconcileError(operation string, privacy *audit.Privacy, err error) err
 	return safe
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []codehost.Comment, pendingEffect string) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
@@ -728,7 +720,7 @@ func reconcileStageLabel(task store.Task) string {
 	return "execution"
 }
 
-func earlierComment(a, b github.Comment) bool {
+func earlierComment(a, b codehost.Comment) bool {
 	if a.CreatedAt.Equal(b.CreatedAt) {
 		return a.ID < b.ID
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
@@ -32,7 +33,7 @@ const (
 )
 
 type prReviewPublisher interface {
-	PublishPRReview(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error)
+	PublishPRReview(context.Context, config.Repo, int, codehost.ChangeReviewRequest) (codehost.ChangeReviewResult, error)
 }
 
 var _ prReviewPublisher = (*github.Client)(nil)
@@ -56,9 +57,9 @@ type reviewAnchor struct {
 	Line int    `json:"line"`
 }
 
-// buildReviewMilestone is shared by both enqueue paths. Both build privacy
-// from the latest persisted task and reply history before serializing prose.
-func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round, pr int,
+// buildReviewMilestone is shared by both enqueue paths. Prose is judged by
+// the stateless privacy policy before serializing.
+func buildReviewMilestone(task store.Task, runID int64, round, pr int,
 	head string, verdict review.Verdict) (store.AuditEvent, error) {
 	if err := validateTarget(task); err != nil {
 		return store.AuditEvent{}, err
@@ -71,7 +72,7 @@ func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round,
 		Round: runID, Decision: verdict.Decision,
 	}
 	safeLine := func(text string) string {
-		return foldLine(privacy.Text(text).String())
+		return foldLine((Privacy{}).Text(text).String())
 	}
 	summary, brief := safeLine(verdict.Summary), safeLine(verdict.DecisionBrief)
 	if brief == "" {
@@ -91,7 +92,7 @@ func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round,
 		if len(evidence.Findings) == maxFindings {
 			break
 		}
-		safe := privacy.Text(finding)
+		safe := (Privacy{}).Text(finding)
 		prose := foldLine(safe.String())
 		if prose == "" {
 			continue
@@ -99,7 +100,7 @@ func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round,
 		var anchor *reviewAnchor
 		if safe.Reason() == "" && len(verdict.FindingLocations) == len(verdict.Findings) {
 			location := verdict.FindingLocations[i]
-			if safeReviewPath(privacy, location.Path) && location.Line > 0 && location.Line <= maxAnchorLine {
+			if safeReviewPath(location.Path) && location.Line > 0 && location.Line <= maxAnchorLine {
 				anchor = &reviewAnchor{Path: location.Path, Line: location.Line}
 			}
 		}
@@ -133,11 +134,11 @@ func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round,
 	return encodeEvidence(event, evidence)
 }
 
-func safeReviewPath(privacy *Privacy, path string) bool {
+func safeReviewPath(path string) bool {
 	if len(path) > maxAnchorPathBytes || path == "." || !fs.ValidPath(path) || foldLine(path) != path {
 		return false
 	}
-	safe := privacy.Text(path)
+	safe := (Privacy{}).Text(path)
 	return safe.Reason() == "" && safe.String() == path
 }
 
@@ -151,7 +152,7 @@ func readReviewEvidence(event store.AuditEvent) (reviewEvidence, bool) {
 		len(evidence.Anchors) <= len(evidence.Findings) && len(evidence.Verification) <= maxVerification
 }
 
-func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, repo config.Repo, issue int, privacy *Privacy) func() {
+func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, repo config.Repo, issue int) func() {
 	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
 	if marker == "" || event.Round <= 0 || event.Key != fmt.Sprintf("review/run=%d", event.Round) {
 		return nil
@@ -165,12 +166,12 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 			fmt.Fprintf(&status, "Decision: %s\n", decision)
 		}
 		fmt.Fprintf(&status, "Reviewer run: %d\n\n%s\n", event.Round, marker)
-		return func() { p.postIssue(ctx, event.ID, repo, issue, status.String(), privacy, "post comment") }
+		return func() { p.postIssue(ctx, event.ID, repo, issue, status.String(), "post comment") }
 	}
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", repo.Repo, evidence.PR)
 	request := evidence.request(event.Round, decision, marker)
 	return func() {
-		result := p.publishPRReview(ctx, event.ID, repo, evidence.PR, request, privacy)
+		result := p.publishPRReview(ctx, event.ID, repo, evidence.PR, request)
 		if ctx.Err() != nil {
 			return
 		}
@@ -180,46 +181,46 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 		}
 		body := fmt.Sprintf("🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nPR: %s\n%s\n\n%s\n",
 			decision, evidence.Round, prURL, status, marker)
-		p.postIssue(ctx, event.ID, repo, issue, body, privacy, "post review status to issue")
+		p.postIssue(ctx, event.ID, repo, issue, body, "post review status to issue")
 	}
 }
 
-func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.Repo, pr int, request github.PRReviewRequest, privacy *Privacy) github.PRReviewResult {
+func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.Repo, pr int, request codehost.ChangeReviewRequest) codehost.ChangeReviewResult {
 	const phase = "publish PR review"
 	transport, ok := p.github.(prReviewPublisher)
 	if !ok {
-		p.warn(phase, id, privacy, FreshCause{Detail: "PR review transport is unavailable"})
-		return github.PRReviewResult{}
+		p.warn(phase, id, FreshCause{Detail: "PR review transport is unavailable"})
+		return codehost.ChangeReviewResult{}
 	}
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	result, err := transport.PublishPRReview(reviewCtx, repo, pr, request)
 	if err != nil {
-		p.warnPRReview(phase, id, privacy, err)
-		return github.PRReviewResult{}
+		p.warnPRReview(phase, id, err)
+		return codehost.ChangeReviewResult{}
 	}
 	if result.ID <= 0 {
-		p.warn(phase, id, privacy, FreshCause{Detail: "PR review response is missing a positive ID"})
-		return github.PRReviewResult{}
+		p.warn(phase, id, FreshCause{Detail: "PR review response is missing a positive ID"})
+		return codehost.ChangeReviewResult{}
 	}
 	if result.Note != nil {
-		p.warn("publish PR review with fallback or reconciliation", id, privacy, result.Note)
+		p.warn("publish PR review with fallback or reconciliation", id, result.Note)
 	}
 	return result
 }
 
-func (p *Publisher) warnPRReview(phase string, id int64, privacy *Privacy, err error) {
+func (p *Publisher) warnPRReview(phase string, id int64, err error) {
 	var uncertain *github.PRReviewUncertainError
 	if !errors.As(err, &uncertain) {
-		p.warn(phase, id, privacy, err)
+		p.warn(phase, id, err)
 		return
 	}
-	cause := privacy.Diagnostic(uncertain.WriteCause())
+	cause := (Privacy{}).Diagnostic(uncertain.WriteCause())
 	outcome, readErr := uncertain.Reconciliation()
-	reconciliation := privacy.Diagnostic(FreshCause{Detail: outcome})
+	reconciliation := (Privacy{}).Diagnostic(FreshCause{Detail: outcome})
 	detail, withheld := reconciliation.String(), reconciliation.Reason()
 	if readErr != nil {
-		read := privacy.Diagnostic(readErr)
+		read := (Privacy{}).Diagnostic(readErr)
 		detail = bound(detail+": "+read.String(), maxCauseRunes)
 		if withheld == "" {
 			withheld = read.Reason()
@@ -229,7 +230,7 @@ func (p *Publisher) warnPRReview(phase string, id int64, privacy *Privacy, err e
 		"withheld", cause.Reason(), "reconciliation", detail, "reconciliation_withheld", withheld)
 }
 
-func (e reviewEvidence) request(runID int64, decision, marker string) github.PRReviewRequest {
+func (e reviewEvidence) request(runID int64, decision, marker string) codehost.ChangeReviewRequest {
 	var body strings.Builder
 	fmt.Fprintf(&body, "🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nReviewed HEAD: %s\nReviewer run: %d\n",
 		decision, e.Round, e.Head, runID)
@@ -256,7 +257,7 @@ func (e reviewEvidence) request(runID int64, decision, marker string) github.PRR
 	if decision == "WAIT" {
 		action = "COMMENT"
 	}
-	request := github.PRReviewRequest{
+	request := codehost.ChangeReviewRequest{
 		Head: strings.ToLower(e.Head), Event: action, Body: body.String(), Marker: marker,
 	}
 	for i, finding := range e.Findings {
@@ -264,7 +265,7 @@ func (e reviewEvidence) request(runID int64, decision, marker string) github.PRR
 		if rendered == "" {
 			continue
 		}
-		out := github.PRReviewFinding{Body: "**Finding:** " + rendered}
+		out := codehost.ChangeReviewFinding{Body: "**Finding:** " + rendered}
 		if i < len(e.Anchors) && e.Anchors[i] != nil {
 			out.Path, out.Line = e.Anchors[i].Path, e.Anchors[i].Line
 		}

@@ -116,6 +116,35 @@ apps/daemon/
 }
 ```
 
+`intake_agent` 和执行侧的 `defaults.roles`、`repos[].roles` 分别选择 `backend`（`codex`、`pi` 或 `claude`）、`model` 和可选的 `provider`。省略 `provider` 时沿用该工具原有的连接设置。创建自定义连接时，在 `model_connections` 中声明协议、地址和凭据所在的环境变量，再由角色通过名称引用连接。自定义连接随 Daemon 启动加载，凭据值从部署环境读取。
+
+下面的配置片段让 Worker 和 Reviewer 都运行 Claude Code。将片段的 `defaults.roles` 与已有角色配置合并，并在 Daemon 的进程环境设置对应的两个凭据变量。
+
+```json
+{
+  "model_connections": {
+    "zhipu": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://open.bigmodel.cn/api/anthropic",
+      "credential_env": "ZHIPU_CODING_API_KEY"
+    },
+    "deepseek": {
+      "protocol": "anthropic-messages",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "credential_env": "DEEPSEEK_API_KEY"
+    }
+  },
+  "intake_agent": { "backend": "pi", "model": "zai/glm-5.3-flash" },
+  "defaults": {
+    "roles": {
+      "lead": { "backend": "codex", "model": "default" },
+      "worker": { "backend": "claude", "provider": "zhipu", "model": "glm-5.3-flash" },
+      "reviewer": { "backend": "claude", "provider": "deepseek", "model": "deepseek-v4-pro" }
+    }
+  }
+}
+```
+
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
 Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
@@ -134,7 +163,7 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
-顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 内纯 Pi RPC 的活跃轮次，适用于跨任务的纯 Pi Worker 和 Lead。生产环境的独立 Reviewer 启动未设置 `SessionDir`，因此不在此覆盖范围内。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
+顶层可选字段 `max_concurrent_pi_turns` 接受正整数，省略时为 `4`，启动时读取，之后通过 `SIGHUP` 热重载生效，无需重启 daemon。它限制 daemon 执行链路中 Pi RPC 的活跃轮次。独立 Pi Reviewer 使用自己的会话目录，并共享此轮次上限。任务并发与单任务 Worker 上限独立生效。空闲会话不占用名额。轮次排队和模型限流退避会显示等待状态，排队计入 Worker 轮次超时。热重启接管已发出的轮次，按实际活跃数计入上限。调低上限时，在途轮次自然完成，活跃数降到新上限以下才放行新轮次。
 
 `SIGHUP` 重载时校验该字段，显式正整数（包括 `2`）按配置值生效，从重载文件删除该字段后恢复默认值 `4`。取值非法时整个重载失败并报告字段和原因，Daemon 保留上一次生效值继续运行。调高上限会唤醒等待中的轮次，让它们竞争新增槽位。
 
@@ -309,6 +338,7 @@ stateDiagram-v2
 - 检查命令热更换后，已通过旧命令但尚未推送的候选必须在实际要发布的候选完整 SHA 上通过当前命令，才允许条件推进远端；旧命令执行中的检查可以自然结束，但旧结果不能授权尚未开始的推送。重验保留轨道 FIFO 顺序和已冻结的独立审查证据；当前命令失败时沿用既有拆批返工与诊断链路，展示脱敏限长的失败原因。
 - Git 队列与普通 PR 合并两个入口都在开始远端写入前，用当前生效的保护规则重新判定尚未写入的候选：已审查、已入队或已通过集成检查的提交，在收紧 `protected_paths` 或受保护分支后须按新规则重判；命中或无法核实变更文件时复用现有 `ready_to_merge` 人工批准提示、审批 revision 与已保存路径的查询接口，缺少对当前候选的有效人工批准不放行；不命中规则的任务继续自动交付。
 - 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端按原记录意图核对：确认候选已经合入后继续交付；确认旧 SHA 仍有效（原推送未落地）时，在同一个候选 SHA 上按当前检查命令重建并复验，再做条件更新——任何重放都由当前命令与当前保护规则授权，不改推其他目标，也不盲目重试。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
+- 发布对账用 `ls-remote` 在 120 秒预算内读取目标分支 SHA。仓库的裸缓存已有该提交时，直接用本地历史验证候选。缺少对象时，增量拉取目标分支到队列专用引用。拉取和重试共用独立的预算，默认 60 分钟，可用该仓库的 `git_merge_queue.fetch_timeout` 覆盖，例如 `"90m"`。对账被取消时保留已记录的发布意图，供后续继续核对。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
 独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。

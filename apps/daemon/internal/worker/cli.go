@@ -43,7 +43,7 @@ const helpText = `Usage: cv-worker <command> [arguments]
   close WORKER_ID
   list
   status WORKER_ID
-  logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
+  logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]] [--run-id ID]
   logs WORKER_ID --raw [--offset BYTES]
   reply-recap --turn ID --message-file PATH
   ci-diagnose --head SHA
@@ -55,9 +55,45 @@ const helpText = `Usage: cv-worker <command> [arguments]
     take the full HEAD SHA, run the exact command, and report it from
     that same HEAD: the daemon binds the evidence to that HEAD and
     rejects dirty worktrees or a HEAD that changed between run and report.
+  artifact-put --path PATH --name NAME
+
+    Retain one regular file from this worker's own worktree as managed
+    task evidence under the daemon's run-log store and print its managed
+    reference (cv-artifact:v1:TASK:WORKER:TURN:SIZE:PUB-ID:NAME). Works
+    for failed and successful turns; run it before finishing so the
+    reference binds to the exact current turn, then pass the reference
+    as record --artifact-index (or cite it in the finish/failure text).
+    Content itself never crosses the IPC.
+  artifact-get --ref REF [--offset N] [--length M]
+
+    Lead-authorized bounded range read of one managed artifact entry
+    (at most 64 KiB per request). Page through large evidence with
+    repeated --offset reads; the exact artifact bytes, and nothing
+    else, are written to stdout with no added terminator, and the
+    paging continuation notice goes to stderr so stdout redirection
+    and concatenation stay byte-exact. A missing, unreadable or
+    size-mismatched entry is reported as missing evidence, never as
+    proof.
+  artifacts WORKER_ID --run-id RUN_ID [--offset N]
+
+    Lead-authorized bounded page (at most 16 entries) of the managed
+    artifacts retained by one exact run of this task. Continue a
+    truncated page with repeated --offset entry indexes; listing is
+    metadata only and never reads artifact content.
 `
 
+// CLI runs one worker command and writes its primary output to stdout.
+// It is the compatibility adapter over CLIStreams for existing callers;
+// diagnostics such as the artifact-get continuation notice go to the
+// process stderr.
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
+	return CLIStreams(ctx, args, stdout, os.Stderr)
+}
+
+// CLIStreams runs one worker command with explicit output streams. Data
+// channels write only their payload to stdout; auxiliary notices and
+// continuations go to stderr so stdout redirection stays byte-exact.
+func CLIStreams(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("worker: missing command; use cv-worker help")
 	}
@@ -106,6 +142,59 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		default:
 			_, err := fmt.Fprintf(stdout, "verification evidence recorded as entry %d\n", resp.VerificationID)
 			return err
+		}
+	}
+	if req.Op == artifactPutOp {
+		switch {
+		case err != nil:
+			return artifactDiagnostic("retention", err.Error())
+		case resp.Error != "":
+			return artifactDiagnostic("retention", resp.Error)
+		case resp.Artifact == nil || resp.Artifact.Reference == "":
+			return artifactDiagnostic("IPC", "daemon returned no artifact reference")
+		default:
+			return json.NewEncoder(stdout).Encode(resp.Artifact)
+		}
+	}
+	if req.Op == artifactGetOp {
+		switch {
+		case err != nil:
+			return artifactDiagnostic("read", err.Error())
+		case resp.Error != "":
+			return artifactDiagnostic("read", resp.Error)
+		default:
+			// stdout carries exactly the requested artifact byte range,
+			// binary-safe and without any added terminator; the paging
+			// continuation is a diagnostic on stderr so redirection and
+			// concatenation of stdout reassemble the artifact exactly.
+			if _, err := stdout.Write(resp.ArtifactData); err != nil {
+				return err
+			}
+			if resp.LogNotice != "" {
+				_, err := fmt.Fprintln(stderr, resp.LogNotice)
+				return err
+			}
+			return nil
+		}
+	}
+	if req.Op == artifactsOp {
+		switch {
+		case err != nil:
+			return artifactDiagnostic("listing", err.Error())
+		case resp.Error != "":
+			return artifactDiagnostic("listing", resp.Error)
+		default:
+			if _, err := stdout.Write(resp.ArtifactData); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(stdout); err != nil {
+				return err
+			}
+			if resp.LogNotice != "" {
+				_, err := fmt.Fprintln(stdout, resp.LogNotice)
+				return err
+			}
+			return nil
 		}
 	}
 	if err != nil {
@@ -160,6 +249,10 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 
 func recordDiagnostic(phase, cause string) error {
 	return errors.New(github.SummarizeDiagnostic("Worker verification " + phase + ": " + redactToken(cause, os.Getenv(envToken))))
+}
+
+func artifactDiagnostic(phase, cause string) error {
+	return errors.New(github.SummarizeDiagnostic("Worker artifact " + phase + ": " + redactToken(cause, os.Getenv(envToken))))
 }
 
 func replyRecapTransportDiagnostic(err error) error {
@@ -272,6 +365,44 @@ func cliRequest(op string, args []string) (Request, error) {
 			Scopes: []string(scopes), ArtifactIndex: *artifact, ExpectedHead: *head,
 		}
 		return req, nil
+	case artifactPutOp:
+		path := flags.String("path", "", "regular file inside this worker's own worktree")
+		name := flags.String("name", "", "artifact file name for the managed reference")
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 || *path == "" || !runlog.ValidArtifactName(*name) {
+			return req, errors.New("worker: artifact-put requires --path and --name with a safe artifact file name")
+		}
+		req.Path, req.Name = *path, *name
+		return req, nil
+	case artifactGetOp:
+		ref := flags.String("ref", "", "managed artifact reference (cv-artifact:v1:...)")
+		flags.Int64Var(&req.Offset, "offset", 0, "byte offset into the artifact")
+		length := flags.Int64("length", runlog.DefaultArtifactReadLength, "maximum bytes per bounded read")
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 || *ref == "" || req.Offset < 0 || *length < 1 || *length > runlog.MaxArtifactReadLength {
+			return req, fmt.Errorf("worker: artifact-get requires --ref, a non-negative --offset and --length between 1 and %d", runlog.MaxArtifactReadLength)
+		}
+		req.Ref, req.Length = *ref, *length
+		return req, nil
+	case artifactsOp:
+		flags.Int64Var(&req.TurnID, "run-id", 0, "exact completed run ID from the completion event")
+		flags.Int64Var(&req.Offset, "offset", 0, "entry index where the listing page starts")
+		if err := flags.Parse(flagsFirst(args)); err != nil {
+			return req, err
+		}
+		id, err := cliWorkerID(flags.Args())
+		if err != nil {
+			return req, err
+		}
+		if req.TurnID <= 0 || req.Offset < 0 {
+			return req, fmt.Errorf("worker: artifacts requires --run-id with a positive run ID and a non-negative --offset")
+		}
+		req.WorkerID = id
+		return req, nil
 	case ciDiagnoseOp:
 		flags.StringVar(&req.Head, "head", "", "full candidate HEAD SHA")
 		if err := flags.Parse(args); err != nil {
@@ -370,8 +501,14 @@ func cliRequest(op string, args []string) (Request, error) {
 		logTypes := flags.String("type", "", "comma-separated event types")
 		flags.BoolVar(&req.Raw, "raw", false, "read a bounded chunk of original NDJSON")
 		flags.Int64Var(&req.Offset, "offset", 0, "byte offset for raw log reads")
+		// --run-id selects an exact completed run (the run_id carried by the
+		// worker completion event) instead of the worker's current turn.
+		flags.Int64Var(&req.TurnID, "run-id", 0, "explicit completed run ID from the completion event")
 		if err := flags.Parse(flagsFirst(args)); err != nil {
 			return req, err
+		}
+		if req.TurnID < 0 {
+			return req, errors.New("worker: --run-id must be a positive run ID")
 		}
 		if req.Tail < 1 || req.Tail > maxTail {
 			return req, fmt.Errorf("worker: --tail must be between 1 and %d", maxTail)

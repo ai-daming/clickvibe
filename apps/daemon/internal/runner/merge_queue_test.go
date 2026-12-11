@@ -233,6 +233,45 @@ func (f *queueFixture) load() store.Task {
 	return task
 }
 
+// Issue #425: the queue reviewer prompt pins the review record to the frozen
+// merge-base from the review gate, never the platform-reported PR base, and
+// both queue and legacy prompts render the same explicit frozen endpoints.
+func TestQueueAwareReviewerPromptPinsFrozenGateRange(t *testing.T) {
+	const head = "cccccccccccccccccccccccccccccccccccccccc"
+	const frozen = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := issue.Issue{Repo: repo.Repo, Number: 7}
+	pr := merge.PullRequest{Number: 21, BaseSHA: "moved-platform-base", HeadSHA: "stale-platform-head"}
+	task := store.Task{ReplyText: ""}
+
+	queue := repo
+	queue.GitMergeQueue = &config.GitMergeQueue{}
+	prompt := queueAwareReviewerPrompt(queue, "skill", issue, pr, nil, task, head, frozen)
+	for _, want := range []string{
+		"Frozen base SHA: " + frozen,
+		"Frozen head SHA: " + head,
+		"pinned this review at merge-base " + shortSHA(frozen),
+		"native Git merge queue",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("queue reviewer prompt is missing %q", want)
+		}
+	}
+	for _, stale := range []string{"moved-platform-base", "stale-platform-head"} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("queue reviewer prompt leaked the platform PR SHA %q", stale)
+		}
+	}
+
+	legacy := queueAwareReviewerPrompt(repo, "skill", issue, pr, nil, task, head, frozen)
+	if strings.Contains(legacy, "native Git merge queue") {
+		t.Fatal("non-queue reviewer prompt adopted the queue premise")
+	}
+	if !strings.Contains(legacy, "Frozen base SHA: "+frozen) || !strings.Contains(legacy, "Frozen head SHA: "+head) {
+		t.Fatalf("legacy reviewer prompt lost the frozen gate range: base=%q head=%q", frozen, head)
+	}
+}
+
 func TestQueueRequestBranchVsRefAndFields(t *testing.T) {
 	f := newQueueFixture(t, "auto-if-green")
 	task := f.seedMergingTask(true)

@@ -87,7 +87,7 @@ func newCapFixture(t *testing.T) *capFixture {
 	fixture := &capFixture{
 		smokeConfig: smokeConfig{
 			path: filepath.Join(root, "config.json"), database: filepath.Join(root, "state", "daemon.sqlite"),
-			nodeID: newSmokeNodeID(t),
+			nodeID: newFixtureNodeID(t, smokeNode),
 		},
 		root:     root,
 		ghHome:   filepath.Join(root, "ghhome"),
@@ -539,7 +539,7 @@ func TestDaemonSIGHUPQueueCapacityAndBatchAdmission(t *testing.T) {
 	child := startSmokeChild(t, "daemon", "--config", fixture.path)
 	pid := child.cmd.Process.Pid
 	child.await(t, func(context.Context) bool {
-		return smokeNodeReady(ctx, fixture.baseURL, fixture.nodeID)
+		return fixtureNodeReady(ctx, fixture.baseURL, smokeToken, fixture.nodeID)
 	})
 	hold := func(want int, within time.Duration, what string) {
 		capHold(t, fixture, child, pid, want, within, what)

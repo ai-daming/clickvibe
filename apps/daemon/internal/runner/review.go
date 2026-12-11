@@ -146,17 +146,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return e.restoreReviewerTakeover(ctx, task, *previous)
 	}
 
-	if repo.GitMergeQueue != nil {
-		// The frozen review baseline is the pinned merge-base, not the
-		// platform-reported PR base.
-		ws.BaseSHA = frozen
-	} else {
-		ws.BaseSHA = pr.BaseSHA
-	}
-	diff, err := e.Worktrees.Diff(ctx, ws)
-	if err != nil {
-		return err
-	}
+	// No eager diff read here (#425): the prompt carries only the review
+	// gate's authoritative frozen base and candidate head, and the Reviewer
+	// reads the committed change on demand from its detached worktree.
 	skill, err := review.LoadSkill(e.SkillsDir)
 	if err != nil {
 		return err
@@ -177,7 +169,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
-	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, diff, frozen)
+	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, head, frozen)
 	prompt += "\n\nRecord the checks and actual outcomes for free-text Verification guidance in the normal `verification` field. Free-text guidance requires no evidence link. If you must WAIT, name the missing item and any known accessible place to inspect or provide it."
 	candidate := verification.Candidate{Commit: head}
 	if validateReviewIssue(liveIssue, task, repo) == nil {
@@ -368,13 +360,15 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	round := task.ReviewRounds + 1
 	var state, kind, prompt, resume string
 	var pause error
-	// A Markdown blank line with a space distinguishes synthesized prompts
-	// from the legacy exact match, which can reinsert raw verdict fields.
-	const reviewPauseSeparator = "\n \n"
 	switch {
 	case verdict.Decision == review.Wait:
-		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			reviewwait.LeadReplyHeading+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
+		state, resume = store.Running, store.Reviewing
+		previous, _ := review.Parse(task.ReviewReport)
+		if prior := task.ReviewerVerification; prior != nil && prior.ReviewBinding == detail.ReviewBinding &&
+			prior.PRDigest == digest && previous != nil && previous.Decision == review.Wait {
+			// The Lead has already had a chance to act on this snapshot.
+			state, kind, prompt = store.NeedsInput, store.NeedsInput, reviewWaitAttention(verdict, task)
+		}
 	case evidenceMissing:
 		reason := reviewVerificationPauseReason(reviewPhaseLabel, detail)
 		state, kind, prompt, resume = store.NeedsInput, store.NeedsInput, reason, store.Reviewing
@@ -401,7 +395,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if len(runID) == 0 {
 			return nil
 		}
-		return audit.EnqueueReviewTx(ctx, tx, *current, runID[0], round, current.PRNumber, head, *verdict)
+		return audit.EnqueueReviewTx(tx, *current, runID[0], round, current.PRNumber, head, *verdict)
 	}
 	err = e.commitTaskTx(ctx, task, state, kind, prompt, pause, func(t *store.Task) {
 		if !waitedForApprovalChecks {
@@ -429,6 +423,20 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 			"review_base": frozen,
 			"round":       round,
 			"summary":     summarizeExecutionError(verdict.DecisionBrief),
+		}
+		if verdict.Decision == review.Wait && state == store.Running {
+			event["lead_coordination"] = true
+			inputID, _, err := tx.WorkerInputBoundary(current.ID)
+			if err != nil {
+				return false, err
+			}
+			input, err := tx.DeliveredLeadInput(current.ID, inputID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return false, err
+			}
+			if trustedLeadReply(input) {
+				event["human_input_id"] = inputID
+			}
 		}
 		if len(runID) > 0 && runID[0] > 0 {
 			event["review_run_id"] = runID[0]
@@ -458,6 +466,14 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	return nil
 }
 
+// The space on the blank line distinguishes synthesized prompts from the
+// legacy exact match, which can reinsert raw verdict fields.
+const reviewPauseSeparator = "\n \n"
+
+func reviewWaitAttention(verdict *review.Verdict, task *store.Task) string {
+	return reviewwait.LeadReplyHeading + reviewPauseSeparator + reviewAttentionContent(verdict, task)
+}
+
 // enqueueReview is the best-effort legacy replay entry repairing milestones
 // for verdicts committed before the verdict transaction existed or whose
 // isolated enqueue failed; the store skips queued or claimed markers.
@@ -465,7 +481,7 @@ func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64
 	if e.Publisher == nil {
 		return
 	}
-	e.enqueueAudit(ctx, task, "review", func(ctx context.Context) error {
+	e.enqueueAudit(ctx, "review", func(ctx context.Context) error {
 		return e.Publisher.EnqueueReview(ctx, task, runID, round, task.PRNumber, head, verdict)
 	})
 }
@@ -1149,6 +1165,8 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 	}
 	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, ReadOnly: false, Prompt: prompt,
+		SessionDir:         reviewerSessionDir(e.LogRoot, task.ID),
+		claudeOutputSchema: reviewerOutputSchema(repo.Roles.Reviewer.Backend),
 	}, func(result Result, run *store.Run) error {
 		parsed, err := review.Parse(result.Text)
 		if err != nil {

@@ -72,7 +72,7 @@ func TestCIRepairKeepsReviewHistory(t *testing.T) {
 				!strings.Contains(err.Error(), "DESIGN_TRIPPED") {
 				t.Fatalf("Design Reset failed to reject a second Worker: %v", err)
 			}
-			if prompt := reviewerPrompt("skill", discovery.Issue{}, pr, nil, current, "diff"); !strings.Contains(prompt, priorDesignReport) {
+			if prompt := reviewerPrompt("skill", discovery.Issue{}, pr, nil, current, reviewFrozenBase, reviewCandidateHEAD, legacyVerdictInstruction); !strings.Contains(prompt, priorDesignReport) {
 				t.Fatal("independent Reviewer lost prior findings")
 			}
 		})

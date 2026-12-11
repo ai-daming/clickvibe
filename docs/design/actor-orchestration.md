@@ -364,6 +364,7 @@ Usage: cv-worker <command> [arguments]
   - **原子持久化**：创建新轮次时，在同一事务中清空任务和 Lead actor 的旧会话 ID，保留历史轮次。后端返回新会话 ID 后，Daemon 在同一事务中写入两个字段。
 - `lead_session_reset_tokens`（默认 `200000`）经 `defaults` 继承与仓库配置覆写，不纳入 Repo 配置 API 热覆写；显式 `0` 关闭按 token 轮换（Design Reset 重置不受影响），负值在配置加载时明确报错。字段可选，既有 `daemon.json` 无需修改即可加载（内置默认值生效）；复用既有 SQLite 字段，不修改 Schema。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
+- **Reviewer 等待时由 Lead 接手**。首次 `WAIT` 随 `review_outcome` 唤醒 Lead，交接候选与阻塞原因，以及可用的已送达人工决定。Lead 先落实已授权的 Issue 更新或派发可处理的验证与修复，再就仍需人工处理的事项暂停。授权、GitHub 写回核对、独立审查和 CI 门禁继续走原有流程。同一候选和契约再次得到 `WAIT` 时暂停，避免反复自动送审。
 - `max_consecutive_design_trips`（默认 `2`）可让仍处于设计熔断的任务提前暂停。回复架构方向后，Lead 在原分支继续返工并开始新一段连续计数，总审查轮次保留。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
 

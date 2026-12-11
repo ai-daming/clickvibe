@@ -59,6 +59,8 @@ type Request struct {
 	Lane, TaskID, Remote, Branch, Ref, Head, CheckCommand string
 	BatchSize, ParallelChecks                             int
 	Managed, RequireApproval                              bool
+	Repo                                                  string
+	FetchTimeout                                          time.Duration
 }
 
 type Result struct {
@@ -75,7 +77,7 @@ type repository interface {
 	Check(context.Context, *Candidate, string) error
 	Verify(context.Context, string, []GitChange) error
 	Publish(context.Context, string, string, *Candidate) error
-	Inspect(context.Context, string, string, string) (string, bool, error)
+	Inspect(context.Context, string, string, string, ...InspectOptions) (string, bool, error)
 	validateBranchContext(context.Context, string) (string, error)
 	validateChange(context.Context, GitChange, int) error
 }
@@ -713,12 +715,15 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 		}
 		return err
 	}
+	readCtx := ctx
+	releasePublish := func() {}
 	if q.BeginPublish != nil {
 		publishCtx, leave, err := q.BeginPublish(ctx)
 		if err != nil {
 			return err
 		}
-		defer leave()
+		releasePublish = sync.OnceFunc(leave)
+		defer releasePublish()
 		ctx = publishCtx
 	}
 	base, head := candidate.Base, candidate.Head
@@ -785,6 +790,10 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 	publishCtx, stopPublish := context.WithTimeout(ctx, 2*time.Minute)
 	err = q.git.Publish(publishCtx, req.Remote, req.Branch, candidate)
 	stopPublish()
+	// A canceled read leaves the durable publishing intent for reconciliation.
+	// End the write barrier before starting the potentially long readback.
+	releasePublish()
+	ctx = readCtx
 	if err != nil {
 		if !claim && (errors.Is(err, ErrTargetMissing) || errors.Is(err, ErrBaseMoved)) {
 			return fmt.Errorf("%w: %w", ErrPublishUnknown, err)
@@ -822,9 +831,9 @@ func (q *Queue) publish(ctx context.Context, req Request, entries []store.MergeQ
 }
 
 func (q *Queue) inspect(ctx context.Context, req Request, candidate string) (string, bool, error) {
-	readCtx, stop := context.WithTimeout(ctx, 45*time.Second)
-	defer stop()
-	return q.git.Inspect(readCtx, req.Remote, req.Branch, candidate)
+	return q.git.Inspect(ctx, req.Remote, req.Branch, candidate, InspectOptions{
+		Repo: req.Repo, FetchTimeout: req.FetchTimeout,
+	})
 }
 
 // admitPublish runs the managed review hook for every entry and, on a fresh

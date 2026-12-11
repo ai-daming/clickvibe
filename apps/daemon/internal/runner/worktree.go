@@ -16,6 +16,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // ErrNoChanges is returned by Commit when the workspace has no changes
@@ -196,8 +197,7 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 	defer cancel()
 	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
 		"-c", "credential.https://github.com.helper=!gh auth git-credential"}
-	cmd := exec.CommandContext(ctx, "git", append(prefix, args...)...)
-	cmd.WaitDelay = 2 * time.Second
+	cmd := gitexec.Command(ctx, append(prefix, args...)...)
 	cmd.Dir = dir
 	cmd.Env = w.operationEnv(repo)
 	cmd.Stdout = &stdout
@@ -218,7 +218,7 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 			raw := stderr.Output()
 			res.detail = summarizeExecutionError(github.RedactDiagnostic(raw))
 			if len(args) > 0 && args[0] == "fetch" {
-				res.transientFetch = isTransientFetchStderr(w.Proxy.RedactURLCredentials(raw))
+				res.transientFetch = gitexec.IsTransientReadFailure(github.RedactDiagnostic(w.Proxy.RedactURLCredentials(raw)))
 			}
 			return res, nil
 		}
@@ -310,60 +310,61 @@ func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref st
 	return err == nil
 }
 
-// defaultFetchRetryDelays bounds the idempotent base-branch fetch at three
-// total attempts (the initial fetch plus two retries) with short production
-// backoffs. Only the fetch inside fetchBaseRef may use them: pushes and all
-// other git invocations stay single-shot.
-var defaultFetchRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
-
-// Transient faults git reports for GitHub backend hiccups (bare HTTP 5xx,
-// curl's "The requested URL returned error" form and proxy CONNECT tunnel
-// 5xx), flaky TLS/network transports and resolver failures, matched
-// case-insensitively against the folded stderr of a failed fetch.
-var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
-	`\bthe requested url returned error: 5[0-9][0-9]\b` +
-	`|\bhttp 5[0-9][0-9]\b` +
-	`|\bconnect tunnel failed, response 5[0-9][0-9]\b` +
-	`|\btls handshake\b` +
-	`|\bgnutls(,? |_)handshake\b|\bgnutls recv error\b` +
-	`|\bopenssl ssl[_ ]connect\b` +
-	`|\bconnection( was)? reset\b` +
-	`|\btimed? ?out\b` +
-	`|\beof\b` +
-	`|\btemporary failure\b` +
-	`|\bcould not resolve host\b`)
-
-// Permanent fetch failures must never be replayed, even when the same stderr
-// also carries a transient-looking keyword: HTTP 4xx (incl. proxy CONNECT
-// 407), auth/permission rejections, missing repository or remote ref, invalid
-// refs and certificate verification failures are all deterministic.
-var permanentFetchStderrPattern = regexp.MustCompile(`(?i)` +
-	`\bthe requested url returned error: 4[0-9][0-9]\b` +
-	`|\bhttp 4[0-9][0-9]\b` +
-	`|\bconnect tunnel failed, response 4[0-9][0-9]\b` +
-	`|\bauthentication failed\b|\bpermission denied\b` +
-	`|\bcould not read from remote repository\b` +
-	`|\bcouldn't find remote ref\b` +
-	`|\brepository not found\b|\brepository '[^']*' not found\b` +
-	`|\binvalid refspec\b` +
-	`|\bssl certificate problem\b|\bcertificate verification failed\b`)
-
-// Git echoes operands alongside its reasons, for example
-// "unable to access '<url>': <cause>". Keep the surrounding text and the
-// quoted operand slot in "repository '<url>' not found".
-var fetchStderrOperandPattern = regexp.MustCompile(`(?i)` +
-	`(\b(?:unable to access|repository|unsupported proxy syntax in)[ \t]+)'[^'\r\n]*'` +
-	`|'[a-z][a-z0-9+.-]*://[^'\r\n]*'` +
-	`|"[a-z][a-z0-9+.-]*://[^"\r\n]*"` +
-	`|\b[a-z][a-z0-9+.-]*://[^\s'"<>]+`)
-
-// Mask operands and credentials for both retry checks while preserving the
-// original stderr for the bounded, redacted execution error.
-func isTransientFetchStderr(stderr string) bool {
-	message := fetchStderrOperandPattern.ReplaceAllString(stderr, "${1}'<operand>'")
-	message = agentErrorSecret.ReplaceAllString(message, " ")
-	message = strings.Join(strings.Fields(message), " ")
-	return !permanentFetchStderrPattern.MatchString(message) && transientFetchStderrPattern.MatchString(message)
+// OpenInspectionCache resolves the per-repo bare inspection cache for the
+// merge queue's Git layer. It validates the canonical owner/name shape and
+// the exact requested remote (initializing the bare cache if missing), then
+// releases the per-repo lock before returning so the caller's fetches run
+// outside it. No network access happens here; priming only occurs later in
+// the Git layer.
+func (w *Worktrees) OpenInspectionCache(ctx context.Context, repoName, remote string) (string, error) {
+	if strings.TrimSpace(remote) == "" || strings.ContainsAny(remote, "\n\r") ||
+		remote != strings.TrimSpace(remote) || strings.HasPrefix(remote, "-") {
+		return "", errors.New("runner: inspection cache requires a bounded remote URL")
+	}
+	owner, name, ok := strings.Cut(repoName, "/")
+	if !ok {
+		return "", errors.New("runner: inspection cache requires the canonical owner/name repo")
+	}
+	owner, err := sanitize(strings.ToLower(owner), "owner")
+	if err != nil {
+		return "", err
+	}
+	name, err = sanitize(strings.ToLower(name), "repo")
+	if err != nil {
+		return "", err
+	}
+	root, err := w.root()
+	if err != nil {
+		return "", err
+	}
+	cache := w.cacheDir(root, owner, name)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return "", err
+	}
+	// Identity-only repo scope for the local origin/init checks below.
+	rp := config.Repo{Repo: owner + "/" + name}
+	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
+	if err != nil {
+		return "", err
+	}
+	defer gate.Close()
+	if err := w.ensureCache(ctx, &rp, cache, remote); err != nil {
+		return "", err
+	}
+	// Proof input: never trust a non-bare or shallow folder here. The
+	// combined rev-parse flags yield one status line per flag.
+	out, err := w.git(ctx, &rp, cache, "rev-parse", "--is-bare-repository", "--is-shallow-repository")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("runner: inspection cache status check: %w", ctxErr)
+		}
+		return "", fmt.Errorf("runner: inspection cache status check: %w", err)
+	}
+	flags := strings.Split(strings.TrimSpace(out), "\n")
+	if len(flags) != 2 || flags[0] != "true" || flags[1] != "false" {
+		return "", errors.New("runner: inspection cache must be a bare, non-shallow repository")
+	}
+	return cache, nil
 }
 
 // Prepare ensures the bare cache, fetches, and materializes the isolated
@@ -467,47 +468,34 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 	// and submodule recursion so repository config cannot broaden this fetch.
 	fetchArgs := []string{"fetch", "--no-tags", "--no-prune", "--no-prune-tags",
 		"--no-recurse-submodules", "--refmap=", "origin", baseRef}
-	delays := defaultFetchRetryDelays
+	var delays []time.Duration
 	if w.fetchRetryDelays != nil {
-		delays = *w.fetchRetryDelays
+		delays = w.fetchRetryDelays[:]
 	}
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
+	if err := gitexec.RetryRead(ctx, delays, func(attempt int) (bool, error) {
 		res, err := w.gitRun(ctx, repo, cache, fetchArgs...)
-		if cerr := ctx.Err(); cerr != nil {
-			return "", cerr
-		}
-		res.mode, res.attempt = github.ModeRead, attempt+1
+		res.mode, res.attempt = github.ModeRead, attempt
 		if err == nil && res.code == 0 {
-			sha, err := w.resolveFetchSnapshot(ctx, repo, cache)
-			if err != nil {
-				return "", err
-			}
-			if err := w.refreshBaseTrackingRef(ctx, repo, cache, sha); err != nil {
-				return "", err
-			}
-			return sha, nil
+			return false, nil
 		}
 		// Only genuine transient git exit diagnostics replay. Local start
-		// failures, gitRun's per-attempt timeout (surfacing as a context
-		// error with the caller context still alive) and permanent stderr
-		// return the exact pre-retry failure shape.
-		if attempt >= len(delays) || err != nil || !res.transientFetch {
-			if err != nil {
-				return "", fmt.Errorf("runner: fetch base branch: %w", err)
-			}
-			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError("fetch"))
+		// failures and gitRun's per-attempt timeout (surfacing as a context
+		// error with the caller context still alive) never retry.
+		if err != nil {
+			return false, fmt.Errorf("runner: fetch base branch: %w", err)
 		}
-		timer := time.NewTimer(delays[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
+		return res.transientFetch, fmt.Errorf("runner: fetch base branch: %w", res.exitError("fetch"))
+	}); err != nil {
+		return "", err
 	}
+	sha, err := w.resolveFetchSnapshot(ctx, repo, cache)
+	if err != nil {
+		return "", err
+	}
+	if err := w.refreshBaseTrackingRef(ctx, repo, cache, sha); err != nil {
+		return "", err
+	}
+	return sha, nil
 }
 
 // refreshBaseTrackingRef runs after a successful exact fetch. Git cannot hold

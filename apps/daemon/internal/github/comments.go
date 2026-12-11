@@ -8,16 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
-// Comment is a single issue/PR comment as seen through gh.
-type Comment struct {
-	ID        int64
-	Author    string
-	Body      string
-	CreatedAt time.Time
-}
+type Comment = codehost.Comment
 
 type commentPayload struct {
 	ID        int64         `json:"id"`

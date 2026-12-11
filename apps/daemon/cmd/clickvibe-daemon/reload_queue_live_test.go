@@ -785,7 +785,7 @@ func TestDaemonSIGHUPReachesQueuePublishAndAuthorization(t *testing.T) {
 	child := startSmokeChild(t, "daemon", "--config", fixture.path)
 	pid := child.cmd.Process.Pid
 	child.await(t, func(context.Context) bool {
-		return smokeNodeReady(ctx, fixture.baseURL, liveQueueNode)
+		return fixtureNodeReady(ctx, fixture.baseURL, smokeToken, liveQueueNode)
 	})
 	alive := func() bool {
 		return !child.exited() && syscall.Kill(pid, 0) == nil
@@ -931,7 +931,7 @@ func TestDaemonSIGHUPTightensQueueProtectionBeforePublish(t *testing.T) {
 	child := startSmokeChild(t, "daemon", "--config", fixture.path)
 	pid := child.cmd.Process.Pid
 	child.await(t, func(context.Context) bool {
-		return smokeNodeReady(ctx, fixture.baseURL, liveQueueNode)
+		return fixtureNodeReady(ctx, fixture.baseURL, smokeToken, liveQueueNode)
 	})
 	alive := func() bool {
 		return !child.exited() && syscall.Kill(pid, 0) == nil

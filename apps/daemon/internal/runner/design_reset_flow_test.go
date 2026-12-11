@@ -57,6 +57,14 @@ func TestDesignResetThroughReviewDriftAndHumanReply(t *testing.T) {
 		!strings.Contains(f.prompts[3], "base_branch_stale") {
 		t.Fatalf("expected ordinary rework, Design Reset, then baseline synchronization; got %d Lead turns", len(f.prompts))
 	}
+	// Only the ordinary rework turn should get the ordinary scope guidance.
+	const ordinaryScope = "Keep isolated defects local."
+	if strings.Contains(f.prompts[0], ordinaryScope) ||
+		!strings.Contains(f.prompts[1], ordinaryScope) ||
+		!strings.Contains(f.prompts[1], "representative affected paths") ||
+		strings.Contains(f.prompts[2], ordinaryScope) {
+		t.Fatal("ordinary rework guidance must reach the ordinary rework turn")
+	}
 	// The Done Gate reentry after lead_done is seeded: the turn carries both
 	// the persisted Design Reset brief and the drift message in one prompt.
 	if !strings.Contains(f.prompts[3], designResetBrief) {
