@@ -35,6 +35,8 @@ PR #439 在合并前拉取代码时收到 `curl 56 / GnuTLS recv error / early E
 | 任务工作树 | Git 命令单次 **60 秒**，保留原有处理方式和外层取消。 |
 | Daemon Intake 与飞书本地 Intake | 分别沿用 **10 分钟**和最多 **30 秒**的拉取总预算，还受调用方较短的截止时间约束。 |
 
+后续合并队列对账改为复用裸仓、分别约束目标查询和祖先补拉。生效配置见 [Daemon 的 Git 合并队列](../design/daemon.md#git-合并队列)。
+
 ## 发布对账
 
 合并队列继续记录目标分支、预期 base 和候选 head，再由执行层发起单次条件 `push`。回执丢失时通过现有路径读取远端。候选已落地就确认成功；仍在原 base 时，核对审批和候选再决定是否重发；目标已前移或远端不可读时，按当前队列状态重新评估或保留待查。执行层可重试对账所需的读取。 [合并队列对账](https://github.com/ai-daming/clickvibe/blob/ccf5bf60/apps/daemon/internal/mergequeue/queue.go#L222-L260)

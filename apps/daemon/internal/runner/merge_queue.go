@@ -133,6 +133,7 @@ func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 	q := repo.GitMergeQueue
 	return mergequeue.Request{
 		Managed:         true,
+		Repo:            repo.Repo,
 		Lane:            mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
 		TaskID:          task.ID,
 		Remote:          q.Remote,
@@ -143,6 +144,7 @@ func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
 		CheckCommand:    q.CheckCommand,
 		BatchSize:       q.BatchSize,
 		ParallelChecks:  q.ParallelChecks,
+		FetchTimeout:    q.FetchTimeoutDuration(),
 	}
 }
 

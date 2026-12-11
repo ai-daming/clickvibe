@@ -104,6 +104,16 @@ type Git struct {
 	// Root is the daemon-owned directory that hosts every temp repository.
 	Root  string
 	Proxy config.Proxy
+
+	// OpenInspectionCache, when set, resolves the configured repository
+	// identity (for example "ai-daming/clickvibe") plus the exact remote
+	// to a persistent bare inspection cache directory, creating and
+	// validating it (bare, non-shallow, bound to the exact remote) as the
+	// authoritative owner. It is authoritative for Inspect: any resolver
+	// error fails the inspection closed instead of falling back to a
+	// temporary repository. The adapter never mutates or re-initializes
+	// the cache.
+	OpenInspectionCache func(context.Context, string, string) (string, error)
 }
 
 // GitChange is one queued task: a fully qualified refs/heads/... ref plus
@@ -491,11 +501,34 @@ func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Cand
 	return fmt.Errorf("mergequeue: publish %s: %w: %s", safeTarget(qual), ErrPublishUnknown, err.Error())
 }
 
-// Inspect fetches only the target branch into a fresh temp repo and reports
-// its tip plus whether the candidate head is an actual ancestor (including
-// under later tips). A candidate absent from the fetched history reports
-// contains=false; the candidate object is never fetched from the remote.
-func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) (string, bool, error) {
+// InspectOptions tunes one Inspect call. The zero value keeps the
+// compatibility behavior of an isolated temporary repository.
+type InspectOptions struct {
+	// Repo identifies the configured repository whose bare cache should be
+	// used. The cache resolver verifies the binding to the exact remote.
+	Repo string
+	// FetchTimeout bounds the target fetch including retries. Zero uses
+	// the default; parent cancellation always wins.
+	FetchTimeout time.Duration
+}
+
+const (
+	// inspectProbeTimeout bounds the initial ls-remote probe including its
+	// internal read retries.
+	inspectProbeTimeout = 120 * time.Second
+	// inspectTransferTimeout is the default bound for the target fetch,
+	// including retries.
+	inspectTransferTimeout = time.Hour
+	// inspectLockPoll is the polling interval for the cross-process
+	// per-target inspection lock.
+	inspectLockPoll = 100 * time.Millisecond
+)
+
+// Inspect reports the current remote tip of branch plus whether the exact
+// candidate is the tip itself or an ancestor of it. Fetches request only the
+// target branch. A configured bare cache supplies the history when its object
+// format matches the remote; incomplete evidence is returned as an error.
+func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string, options ...InspectOptions) (string, bool, error) {
 	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return "", false, err
@@ -503,24 +536,26 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 	if err := validateRemote(remote); err != nil {
 		return "", false, err
 	}
-	if candidateHead == "" {
-		// Tip-only inspection: report the current remote branch tip.
-		tip, err := g.remoteTip(ctx, remote, qual)
-		if err != nil {
-			return "", false, fail(err, "read remote branch")
-		}
-		return tip, false, nil
-	}
-	if !validOID(candidateHead) {
+	if candidateHead != "" && !validOID(candidateHead) {
 		return "", false, fmt.Errorf("mergequeue: candidateHead %q is not a full commit SHA", candidateHead)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", false, fmt.Errorf("mergequeue: inspect canceled: %w", err)
+	}
 
-	// One cheap read first: a tip already at the candidate (or an absent
-	// branch) needs no fetch; only a differing tip justifies fetching for
-	// ancestry.
-	tip, err := g.remoteTip(ctx, remote, qual)
+	// One cheap read first, bounded to its own probe context including the
+	// internal read retries: a tip already at the candidate (or an absent
+	// branch) needs no transfer; only a differing tip justifies fetching
+	// for ancestry.
+	probeCtx, stopProbe := context.WithTimeout(ctx, inspectProbeTimeout)
+	tip, err := g.remoteTip(probeCtx, remote, qual)
+	stopProbe()
 	if err != nil {
 		return "", false, fail(err, "read remote branch")
+	}
+	if candidateHead == "" {
+		// Tip-only inspection: report the current remote branch tip.
+		return tip, false, nil
 	}
 	if strings.EqualFold(tip, candidateHead) {
 		return tip, true, nil
@@ -529,14 +564,34 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 		return tip, false, nil
 	}
 
+	var opts InspectOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	if opts.FetchTimeout <= 0 {
+		opts.FetchTimeout = inspectTransferTimeout
+	}
+	if opts.Repo != "" {
+		return g.inspectWithCache(ctx, opts, remote, qual, tip, candidateHead)
+	}
+	return g.inspectTemporary(ctx, remote, qual, candidateHead, opts.FetchTimeout)
+}
+
+// inspectTemporary is the compatibility path: an isolated temporary repo
+// that is always discarded. SHA-256 re-initialization is safe here because
+// nothing persists.
+func (g Git) inspectTemporary(ctx context.Context, remote, qual, candidateHead string, fetchTimeout time.Duration) (string, bool, error) {
 	dir, err := g.newTempRepo(ctx)
 	if err != nil {
 		return "", false, err
 	}
 	defer os.RemoveAll(dir)
 
-	if _, err := g.fetch(ctx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"}); err != nil {
-		if isMissingRemoteRef(err, qual) {
+	fetchCtx, stopFetch := context.WithTimeout(ctx, fetchTimeout)
+	_, err = g.fetch(fetchCtx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"})
+	stopFetch()
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && isMissingRemoteRef(err, qual) {
 			return "", false, nil
 		}
 		return "", false, fail(err, "fetch inspection target")
@@ -545,7 +600,7 @@ func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) 
 	if err = fail(err, "resolve inspected tip"); err != nil {
 		return "", false, err
 	}
-	tip = strings.TrimSpace(localTip)
+	tip := strings.TrimSpace(localTip)
 
 	// Batch-check the candidate head against the locally fetched history;
 	// a missing object means the candidate is not merged and is never

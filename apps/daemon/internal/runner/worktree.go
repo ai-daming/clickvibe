@@ -310,6 +310,63 @@ func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref st
 	return err == nil
 }
 
+// OpenInspectionCache resolves the per-repo bare inspection cache for the
+// merge queue's Git layer. It validates the canonical owner/name shape and
+// the exact requested remote (initializing the bare cache if missing), then
+// releases the per-repo lock before returning so the caller's fetches run
+// outside it. No network access happens here; priming only occurs later in
+// the Git layer.
+func (w *Worktrees) OpenInspectionCache(ctx context.Context, repoName, remote string) (string, error) {
+	if strings.TrimSpace(remote) == "" || strings.ContainsAny(remote, "\n\r") ||
+		remote != strings.TrimSpace(remote) || strings.HasPrefix(remote, "-") {
+		return "", errors.New("runner: inspection cache requires a bounded remote URL")
+	}
+	owner, name, ok := strings.Cut(repoName, "/")
+	if !ok {
+		return "", errors.New("runner: inspection cache requires the canonical owner/name repo")
+	}
+	owner, err := sanitize(strings.ToLower(owner), "owner")
+	if err != nil {
+		return "", err
+	}
+	name, err = sanitize(strings.ToLower(name), "repo")
+	if err != nil {
+		return "", err
+	}
+	root, err := w.root()
+	if err != nil {
+		return "", err
+	}
+	cache := w.cacheDir(root, owner, name)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return "", err
+	}
+	// Identity-only repo scope for the local origin/init checks below.
+	rp := config.Repo{Repo: owner + "/" + name}
+	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
+	if err != nil {
+		return "", err
+	}
+	defer gate.Close()
+	if err := w.ensureCache(ctx, &rp, cache, remote); err != nil {
+		return "", err
+	}
+	// Proof input: never trust a non-bare or shallow folder here. The
+	// combined rev-parse flags yield one status line per flag.
+	out, err := w.git(ctx, &rp, cache, "rev-parse", "--is-bare-repository", "--is-shallow-repository")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("runner: inspection cache status check: %w", ctxErr)
+		}
+		return "", fmt.Errorf("runner: inspection cache status check: %w", err)
+	}
+	flags := strings.Split(strings.TrimSpace(out), "\n")
+	if len(flags) != 2 || flags[0] != "true" || flags[1] != "false" {
+		return "", errors.New("runner: inspection cache must be a bare, non-shallow repository")
+	}
+	return cache, nil
+}
+
 // Prepare ensures the bare cache, fetches, and materializes the isolated
 // worktree and task branch for the given issue.
 func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
