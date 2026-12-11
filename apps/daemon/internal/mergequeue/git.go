@@ -216,7 +216,11 @@ func (g Git) validateChange(ctx context.Context, change GitChange, index int) er
 // must match the fetched base or Prepare returns ErrBaseMoved. Unrelated
 // histories fail without force. On any failure the temp repository is
 // removed.
-func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange) (*Candidate, error) {
+//
+// With a repository named in the options, the temp repository first borrows
+// the objects of that repository's bare cache, so the bulk fetch makes the
+// remote send only what the cache lacks (see lendCache).
+func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange, options ...PrepareOptions) (*Candidate, error) {
 	qual, err := g.validateBranchContext(ctx, branch)
 	if err != nil {
 		return nil, err
@@ -232,6 +236,10 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			return nil, err
 		}
 	}
+	var opts PrepareOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
 
 	dir, err := g.newTempRepo(ctx)
 	if err != nil {
@@ -243,6 +251,13 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			os.RemoveAll(dir)
 		}
 	}()
+
+	if opts.Repo != "" {
+		// The cache is an optimization. When it cannot be used the
+		// repository is left as it was, and the fetch below downloads
+		// everything, exactly as it would have without a cache.
+		_ = g.lendCache(ctx, opts.Repo, remote, dir)
+	}
 
 	// One bulk fetch: the base plus every task ref into private slots.
 	refspecs := []string{"+" + qual + ":" + slotPrefix + "base"}
