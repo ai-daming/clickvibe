@@ -181,7 +181,17 @@ done
 		t.Fatal(err)
 	}
 	cli := CLI{StateDir: worktrees.StateDir}
-	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(captureDir, "probe.sock"), Net: "unix"})
+	// The capability probe must bind within the kernel's sun_path limit:
+	// a platform temp dir whose path exceeds it fails with EINVAL, which
+	// is an address-length artefact, not a denied environment, and would
+	// silently drop the detached cases onto the handoff-only fixture
+	// instead of exercising the real shim.
+	probeDir, probeDirErr := os.MkdirTemp("/tmp", "cv-probe")
+	if probeDirErr != nil {
+		t.Fatal(probeDirErr)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(probeDir) })
+	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(probeDir, "probe.sock"), Net: "unix"})
 	if socketErr == nil {
 		probe.Close()
 	} else if !errors.Is(socketErr, syscall.EPERM) && !errors.Is(socketErr, syscall.EACCES) {
