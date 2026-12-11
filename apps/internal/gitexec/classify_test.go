@@ -307,3 +307,18 @@ func TestFailureClassOfTakesTheStrongestClassInTheChain(t *testing.T) {
 		t.Fatalf("FailureClassOf() = %q, %t; want %q, true", class, ok, FailureNeedsHuman)
 	}
 }
+
+// A deadline that ends a remote command is a network timeout; the same
+// deadline on a local command is not.
+func TestIsRemoteVerb(t *testing.T) {
+	for _, verb := range []string{"fetch", "ls-remote", "push"} {
+		if !IsRemoteVerb(verb) {
+			t.Errorf("IsRemoteVerb(%q) = false, want true", verb)
+		}
+	}
+	for _, verb := range []string{"merge", "checkout", "commit", "status", "", "Fetch"} {
+		if IsRemoteVerb(verb) {
+			t.Errorf("IsRemoteVerb(%q) = true, want false", verb)
+		}
+	}
+}

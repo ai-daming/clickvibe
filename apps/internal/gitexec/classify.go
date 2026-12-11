@@ -279,6 +279,17 @@ func WaitableDeadline(err error) error {
 	return err
 }
 
+// IsRemoteVerb reports whether a Git subcommand talks to a remote. A
+// deadline that ends such a command is a network timeout; the same deadline
+// on a local command says nothing about the network.
+func IsRemoteVerb(verb string) bool {
+	switch verb {
+	case "fetch", "ls-remote", "push":
+		return true
+	}
+	return false
+}
+
 // FailureClassOf reads the class a failure carries, through any wrapping. A
 // chain that carries several classes resolves like one output: the strongest
 // wins. ok is false when nothing in the chain holds external-failure

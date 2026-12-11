@@ -231,8 +231,7 @@ func (w *Worktrees) runGit(ctx context.Context, repo *config.Repo, dir string, a
 		// A remote command a deadline ended resolves by waiting, so its
 		// failure carries the waitable class; cancellation keeps the bare
 		// context error, and no error text changes.
-		switch {
-		case len(args) > 0 && (args[0] == "fetch" || args[0] == "push" || args[0] == "ls-remote"):
+		if len(args) > 0 && gitexec.IsRemoteVerb(args[0]) {
 			return gitResult{}, gitexec.WaitableDeadline(ctx.Err())
 		}
 		return gitResult{}, ctx.Err()

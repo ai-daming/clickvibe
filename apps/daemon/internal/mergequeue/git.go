@@ -720,9 +720,8 @@ func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
 		detail := capture.detail
 		capture.mu.Unlock()
 		if detail != "" {
-			// A recognized proxy refusal is a network failure by definition:
-			// it carries the waitable class so the queued delivery resumes
-			// on its own once the endpoint answers again.
+			// A recognized proxy refusal is a network failure by definition,
+			// so it carries the waitable class.
 			return gitexec.WithFailureClass(fmt.Errorf("%w: %s", errCheckProxy, g.commandCause(runErr.Error(), detail)), gitexec.FailureWaitable)
 		}
 		return failed("")
@@ -1209,8 +1208,7 @@ func (e *gitError) Unwrap() error { return e.cause }
 // nothing.
 func (e *gitError) FailureClass() (gitexec.FailureClass, bool) {
 	if e.endedByDeadline {
-		switch e.verb {
-		case "fetch", "ls-remote", "push":
+		if gitexec.IsRemoteVerb(e.verb) {
 			return gitexec.FailureWaitable, true
 		}
 		return gitexec.FailureDeterministic, false
