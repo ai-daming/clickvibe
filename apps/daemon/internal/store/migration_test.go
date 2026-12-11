@@ -1557,6 +1557,73 @@ func TestRunEventAppendsScoped(t *testing.T) {
 	}
 }
 
+// TestLeadEditColumnMigrationPreservesLegacyRows strips the two additive
+// issue #420 columns and rewinds to version 25: the guarded migration must
+// restore both columns with empty defaults and keep the journaled legacy
+// row (and its exact-match contract) intact.
+func TestLeadEditColumnMigrationPreservesLegacyRows(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := seedLeadMailboxTask(t, db, "fixture/migration")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.PutLeadGitHubEdits(LeadGitHubPlan{
+			TaskID: task.ID, AttentionID: 1, Repo: "fixture/migration", IssueNumber: task.IssueNumber,
+			Edits: []LeadGitHubEdit{{Field: LeadEditIssueBody, Expected: "old body", Desired: "new body"}},
+		})
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.db.Exec(`ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
+		ALTER TABLE lead_github_edits DROP COLUMN resolved_target_digest;
+		PRAGMA user_version=25;`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		rows, err := tx.LeadGitHubEdits(task.ID)
+		if err != nil || len(rows) != 1 {
+			return err
+		}
+		row := rows[0]
+		if row.Field != LeadEditIssueBody || row.Expected != "old body" || row.Desired != "new body" ||
+			row.State != "pending" || row.BaselineProof != "" || row.ResolvedTargetDigest != "" {
+			t.Fatalf("migrated legacy row = %+v", row)
+		}
+		// The legacy row keeps its exact-match contract: re-persisting the
+		// same plan without proofs stays idempotent.
+		return tx.PutLeadGitHubEdits(LeadGitHubPlan{
+			TaskID: task.ID, AttentionID: 1, Repo: "fixture/migration", IssueNumber: task.IssueNumber,
+			Edits: []LeadGitHubEdit{{Field: LeadEditIssueBody, Expected: "old body", Desired: "new body"}},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExternalMergeMigrationPreservesLegacyMergedTask(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")
@@ -1784,11 +1851,30 @@ func TestMigrateV25KeepsExistingExecutionColumns(t *testing.T) {
 func TestMigrateBoardPostsFromV26KeepsExistingPosts(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	// Build the full terminal schema first, then rewind to the shape a real
+	// upstream v26 database has: base tables through v25 (the issue-420
+	// journal columns not yet applied) plus the upstream board table without
+	// the author label.
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := open(path, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := legacy.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`DROP TABLE board_posts;
+			ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
+			ALTER TABLE lead_github_edits DROP COLUMN resolved_target_digest;
+			PRAGMA user_version=25;`); err != nil {
+			return err
+		}
+		// Re-apply the upstream v26 step so the fixture matches the real
+		// upstream v26 lineage: board_posts without author_label.
 		if err := migrateV26(tx); err != nil {
 			return err
 		}
@@ -1803,11 +1889,15 @@ func TestMigrateBoardPostsFromV26KeepsExistingPosts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := Open(path, 100)
+	db, err = Open(path, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
 	var label string
 	if err := db.db.QueryRowContext(ctx, `SELECT author_label FROM board_posts WHERE id=1`).Scan(&label); err != nil {
 		t.Fatalf("read migrated author_label: %v", err)
@@ -1822,6 +1912,151 @@ func TestMigrateBoardPostsFromV26KeepsExistingPosts(t *testing.T) {
 	post := posts[0]
 	if post.ID != 1 || post.Body != "legacy body" || post.Repo != "acme/widget" || post.Issue != 7 ||
 		post.TaskID != "t-1" || post.AuthorRole != "worker" || post.AuthorID != "w-legacy" || post.PublishedAt.UnixNano() != 1234 {
+		t.Fatalf("migrated post changed: %+v", post)
+	}
+}
+
+// TestMigrateIssue420V26ConvergesBoardAndKeepsJournal covers the previously
+// published issue-420 v26 candidate lineage: the Lead GitHub metadata journal
+// already carries the baseline proof and resolved target digest columns, but
+// the upstream board migrations never ran, so board_posts is missing while
+// the schema is stamped at version 26. Reopening must converge the board
+// table onto the upstream shape, stamp the terminal version, and keep every
+// journaled value intact.
+func TestMigrateIssue420V26ConvergesBoardAndKeepsJournal(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := seedLeadMailboxTask(t, db, "fixture/migration")
+	const baselineProof = "sha256-proof-4f3a"
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.PutLeadGitHubEdits(LeadGitHubPlan{
+			TaskID: task.ID, AttentionID: 1, Repo: "fixture/migration", IssueNumber: task.IssueNumber,
+			Edits: []LeadGitHubEdit{{Field: LeadEditIssueBody, Expected: "old body", Desired: "new body", BaselineProof: baselineProof}},
+		})
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.db.Exec(`DROP TABLE board_posts;
+		PRAGMA user_version=26;`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen issue-420 v26 candidate database: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	var hasLabel bool
+	if err := db.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pragma_table_info('board_posts') WHERE name='author_label'
+	)`).Scan(&hasLabel); err != nil {
+		t.Fatal(err)
+	}
+	if !hasLabel {
+		t.Fatalf("converged schema misses board_posts.author_label at version %d", version)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		rows, err := tx.LeadGitHubEdits(task.ID)
+		if err != nil || len(rows) != 1 {
+			return err
+		}
+		row := rows[0]
+		if row.Field != LeadEditIssueBody || row.Expected != "old body" || row.Desired != "new body" ||
+			row.State != "pending" || row.BaselineProof != baselineProof || row.ResolvedTargetDigest != "" {
+			t.Fatalf("migrated journal row = %+v", row)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrateUpstreamV27PreservesAuthorLabels covers the upstream v27
+// lineage: board_posts already carries author label snapshots while the
+// issue-420 journal columns are still unapplied. The converge to the
+// terminal schema must keep the labels and rows untouched and apply the
+// journal columns idempotently.
+func TestMigrateUpstreamV27PreservesAuthorLabels(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`DROP TABLE board_posts;
+			ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
+			ALTER TABLE lead_github_edits DROP COLUMN resolved_target_digest;
+			PRAGMA user_version=25;`); err != nil {
+			return err
+		}
+		// Rebuild the real upstream v27 shape: board_posts with the author
+		// label, journal columns absent, schema stamped at 27.
+		if err := migrateV26(tx); err != nil {
+			return err
+		}
+		if err := migrateV27(tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,author_label,published_at)
+			VALUES ('labeled body','acme/widget',9,'t-2','worker','w-legacy','Worker One',5678)`)
+		return err
+	}); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	var label string
+	if err := db.db.QueryRowContext(ctx, `SELECT author_label FROM board_posts WHERE id=1`).Scan(&label); err != nil {
+		t.Fatalf("read migrated author_label: %v", err)
+	}
+	if label != "Worker One" {
+		t.Fatalf("migrated label = %q, want %q", label, "Worker One")
+	}
+	posts, err := db.BoardPosts(ctx, BoardQuery{Repo: "acme/widget", Limit: 10})
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("read migrated posts = %+v, error = %v", posts, err)
+	}
+	post := posts[0]
+	if post.ID != 1 || post.Body != "labeled body" || post.AuthorLabel != "Worker One" ||
+		post.TaskID != "t-2" || post.AuthorID != "w-legacy" || post.PublishedAt.UnixNano() != 5678 {
 		t.Fatalf("migrated post changed: %+v", post)
 	}
 }

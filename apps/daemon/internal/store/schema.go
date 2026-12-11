@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 27
+const schemaVersion = 28
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -899,6 +899,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 27:
+			if err := migrateV28(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1002,6 +1007,7 @@ func migrateV24(tx *Tx) error {
 }
 
 // migrateV25 appends the queue and execution clocks on actor turns. Zero
+
 // preserves the absence of the event on legacy rows, and databases that
 // already carry the columns (rewound mixed-shape lineages) keep their stamps.
 func migrateV25(tx *Tx) error {
@@ -1044,8 +1050,15 @@ CREATE INDEX IF NOT EXISTS board_posts_repo_idx ON board_posts(repo,published_at
 }
 
 // migrateV27 adds the author label snapshot and preserves labels in databases
-// that already have the column at an earlier schema version.
+// that already have the column at an earlier schema version. Databases from
+// the previously published issue-420 v26 candidate lineage carry the journal
+// proof/digest columns but no board table at version 26; rerunning the
+// idempotent migrateV26 board step first converges them onto the upstream
+// shape before the label is added.
 func migrateV27(tx *Tx) error {
+	if err := migrateV26(tx); err != nil {
+		return err
+	}
 	var hasLabel bool
 	if err := tx.QueryRow(`SELECT EXISTS (
 		SELECT 1 FROM pragma_table_info('board_posts') WHERE name='author_label'
@@ -1058,6 +1071,43 @@ func migrateV27(tx *Tx) error {
 		}
 	}
 	_, err := tx.Exec(`PRAGMA user_version = 27`)
+	return err
+}
+
+// migrateV28 appends two additive columns to the Lead GitHub metadata edit
+// journal (issue #420). baseline_proof carries the opaque exact baseline
+// proof (a salted SHA-256 over the delivery-normalized authoritative text
+// and its source identity) captured from the same identity-checked snapshot
+// the Lead context delivered; rows journaled before the column existed keep
+// the empty default and stay on the exact-match delivery contract.
+// resolved_target_digest durably records the digest of the exact
+// reconstructed write payload at bind time, so the read-back proves the
+// landed write and an uncertain-write recovery compares digests before
+// writing — no cleartext copy of restored credential-like spans is
+// persisted. Both defaults are backward compatible: legacy rows keep their
+// exact legacy delivery behavior. The step was previously published at
+// version 26 and moves to 28 here because upstream v26/v27 now own the
+// board-posts migrations; the pragma guards keep databases from the earlier
+// v26 candidate lineage on the same terminal schema without re-adding
+// columns they already carry.
+func migrateV28(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"baseline_proof", "TEXT NOT NULL DEFAULT ''"},
+		{"resolved_target_digest", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM pragma_table_info('lead_github_edits') WHERE name=?
+		)`, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE lead_github_edits ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 28")
 	return err
 }
 
