@@ -3,6 +3,7 @@ module github.com/ai-daming/clickvibe/apps/feishu-bridge
 go 1.27.4
 
 require (
+	github.com/ai-daming/clickvibe/apps/internal/ghcli v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/gitexec v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/reconcile v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/reviewwait v0.0.0
@@ -26,6 +27,8 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+replace github.com/ai-daming/clickvibe/apps/internal/ghcli => ../internal/ghcli
 
 replace github.com/ai-daming/clickvibe/apps/internal/gitexec => ../internal/gitexec
 

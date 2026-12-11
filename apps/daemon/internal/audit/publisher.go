@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -38,7 +38,7 @@ var (
 // GitHub is the issue comment write surface used by Publisher. Native
 // reviews use the PR review capability of the same transport.
 type GitHub interface {
-	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+	PostComment(context.Context, config.Repo, int, string) (codehost.Comment, error)
 }
 
 // Publisher writes safe milestones to SQLite and dispatches them from one

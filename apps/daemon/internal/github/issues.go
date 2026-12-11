@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -35,13 +36,7 @@ type labelPayload struct {
 	Name string `json:"name"`
 }
 
-// CreatedIssue contains the issue fields confirmed by GitHub after creation.
-type CreatedIssue struct {
-	Number int
-	URL    string
-	Title  string
-	Labels []string
-}
+type CreatedIssue = codehost.CreatedIssue
 
 func (c *Client) ListIssues(ctx context.Context, repo config.Repo, since time.Time) ([]discovery.Issue, error) {
 	endpoint := "repos/" + repoSlug(repo) + "/issues"

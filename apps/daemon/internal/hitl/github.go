@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -32,8 +33,8 @@ var githubRepoSlug = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z
 
 // GHClient is the GitHub issue comment surface used by the poller.
 type GHClient interface {
-	Comments(context.Context, config.Repo, int) ([]github.Comment, error)
-	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+	Comments(context.Context, config.Repo, int) ([]codehost.Comment, error)
+	PostComment(context.Context, config.Repo, int, string) (codehost.Comment, error)
 	Actor(context.Context, config.Repo) (string, error)
 }
 
@@ -222,7 +223,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 // offering any new response. Reusing attention receipts makes the inferred ID
 // stable across polls and restarts, including when another copy of the text is
 // visible later. All comments are already sorted in the original poll order.
-func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo config.Repo, bot string, comments []github.Comment) (map[int64]struct{}, error) {
+func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo config.Repo, bot string, comments []codehost.Comment) (map[int64]struct{}, error) {
 	var receipts map[int64]struct{}
 	err := p.Store.Change(ctx, func(tx *store.Tx) error {
 		var err error
@@ -259,7 +260,7 @@ func (p *Poller) commentReceipts(ctx context.Context, task store.Task, repo conf
 
 // legacyReplyWindow uses the same trusted prompt boundary as the v14 poller.
 // If the row has no bound prompt, the task creation cutoff is the fallback.
-func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, marker string, comments []github.Comment) []github.Comment {
+func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, marker string, comments []codehost.Comment) []codehost.Comment {
 	if i := attentionPromptIndex(attention, bot, marker, comments); i >= 0 {
 		return comments[i+1:]
 	}
@@ -273,7 +274,7 @@ func legacyReplyWindow(attention store.Attention, taskCreatedAt time.Time, bot, 
 	return comments[start:]
 }
 
-func attentionPromptIndex(attention store.Attention, bot, marker string, comments []github.Comment) int {
+func attentionPromptIndex(attention store.Attention, bot, marker string, comments []codehost.Comment) int {
 	ref := attention.ExternalRefs[commentRef]
 	bound := ref != "" && ref != store.AttentionRefAttempted
 	var auditMarker string
@@ -498,7 +499,7 @@ func safeReconcileError(operation string, err error) error {
 	return safe
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []codehost.Comment, pendingEffect string) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
@@ -612,7 +613,7 @@ func reconcileStageLabel(task store.Task) string {
 	return "execution"
 }
 
-func earlierComment(a, b github.Comment) bool {
+func earlierComment(a, b codehost.Comment) bool {
 	if a.CreatedAt.Equal(b.CreatedAt) {
 		return a.ID < b.ID
 	}

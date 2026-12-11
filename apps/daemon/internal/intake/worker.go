@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
@@ -14,9 +15,9 @@ import (
 )
 
 type IssueClient interface {
-	CreateIssue(context.Context, config.Repo, string, string) (github.CreatedIssue, error)
-	GetIntakeIssue(context.Context, config.Repo, int) (github.IntakeIssue, error)
-	ListIntakeIssues(context.Context, config.Repo) ([]github.IntakeIssue, error)
+	CreateIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
+	GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error)
+	ListIntakeIssues(context.Context, config.Repo) ([]codehost.IntakeIssue, error)
 }
 
 type WorkerOptions struct {
