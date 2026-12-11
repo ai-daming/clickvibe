@@ -269,9 +269,11 @@ func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, c
 			budget = defaultLendCacheTimeout
 		}
 		lendCtx, cancel := context.WithTimeout(ctx, budget)
-		if err := g.lendCache(lendCtx, opts.Repo, remote, dir); err != nil {
-			log.Printf("mergequeue: candidate prepared without the repository cache: %s",
-				github.SummarizeDiagnostic(err.Error()))
+		// A cancelled candidate is not a missed cache: the fetch that follows
+		// is about to fail for the same reason, and that failure is reported.
+		if err := g.lendCache(lendCtx, opts.Repo, remote, dir); err != nil && ctx.Err() == nil {
+			log.Printf("mergequeue: candidate prepared without the repository cache for %s: %s",
+				github.SummarizeDiagnostic(opts.Repo), github.SummarizeDiagnostic(err.Error()))
 		}
 		cancel()
 	}

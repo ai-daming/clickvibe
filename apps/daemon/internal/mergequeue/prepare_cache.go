@@ -25,7 +25,8 @@ type PrepareOptions struct {
 
 // prepareSeedPrefix holds, inside the temporary repository, the refs the
 // cache already has. It sits beside the slots of the bulk fetch without
-// touching them. At most this many refs are brought over.
+// touching them. At most prepareSeedLimit refs are brought over, the
+// queue's own first and the rest in the remaining room.
 const (
 	prepareSeedPrefix = "refs/mergequeue/seed/"
 	prepareSeedLimit  = 1024
@@ -44,6 +45,12 @@ const defaultLendCacheTimeout = 30 * time.Second
 // configured, another remote, another object format, a cache without a
 // commit, a failed step — leaves the temporary repository exactly as it
 // was, and the fetch downloads everything as before.
+//
+// Corrupt objects in the cache are not looked for. Every object a candidate
+// takes from it is read again by the fetch, the checkout and the merge, so
+// a missing one fails the preparation and never reaches publication; a
+// connectivity walk per candidate would buy nothing that preparation does
+// not already prove.
 func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 	if g.OpenInspectionCache == nil {
 		return errors.New("mergequeue: no inspection cache resolver is configured")
@@ -110,7 +117,8 @@ func (g Git) lendCache(ctx context.Context, repo, remote, dir string) error {
 			others = append(others, seed)
 		}
 	}
-	room := max(prepareSeedLimit-len(preferred), 0)
+	preferred = preferred[:min(len(preferred), prepareSeedLimit)]
+	room := prepareSeedLimit - len(preferred)
 	seeds := append(preferred, others[:min(len(others), room)]...)
 	// A cache without a single commit has nothing to lend.
 	if len(seeds) == 0 {

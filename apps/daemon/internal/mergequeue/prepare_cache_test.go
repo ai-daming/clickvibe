@@ -64,10 +64,15 @@ func dirExists(path string) bool {
 // it borrows nothing.
 func alternatesOf(t *testing.T, dir string) string {
 	t.Helper()
-	// A candidate is a worktree of its own: its object store is .git/objects.
+	// A candidate is a repository of its own, so its object store is
+	// .git/objects and no git invocation is needed: a shim that fails the
+	// lookup must not fail this assertion too. Any other layout asks git.
 	path := filepath.Join(dir, ".git", "objects", "info", "alternates")
-	if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
-		path = filepath.Join(dir, "objects", "info", "alternates")
+	if info, err := os.Stat(filepath.Join(dir, ".git")); err != nil || !info.IsDir() {
+		path = strings.TrimSpace(sh(t, dir, "rev-parse", "--git-path", "objects/info/alternates"))
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
 	}
 	out, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
