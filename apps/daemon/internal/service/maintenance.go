@@ -17,26 +17,72 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-const logRetention = 30 * 24 * time.Hour
+const (
+	logRetention = 30 * 24 * time.Hour
+	// cleanTickInterval is the maintenance cadence for terminal resources.
+	cleanTickInterval = 10 * time.Second
+)
 
 type Maintenance struct {
 	Repos          Repos
 	Worktrees      *runner.Worktrees
 	CleanupRuntime func(context.Context, store.Task) error
 	RefreshSlots   func(context.Context)
+	// logFailure is an unexported hook replacing log.Printf for the terminal
+	// cleanup notice, letting tests observe the reporting cadence.
+	logFailure func(string)
+	// tickEvery is an unexported hook overriding cleanTickInterval in tests.
+	tickEvery time.Duration
+}
+
+// cleanFailureState remembers the last reported terminal cleanup failure so
+// a persisting identical failure is logged once instead of on every tick.
+type cleanFailureState struct {
+	message string
+	failed  bool
+}
+
+// reportCleanFailure reports a terminal cleanup failure when it first appears
+// or changes, stays silent while it repeats unchanged, and reports a single
+// recovery notice when the loop cleans again. Nothing is reported during
+// shutdown.
+func (m Maintenance) reportCleanFailure(ctx context.Context, state *cleanFailureState, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	logf := m.logFailure
+	if logf == nil {
+		logf = func(message string) { log.Printf("%s", message) }
+	}
+	if err == nil {
+		if state.failed {
+			state.failed, state.message = false, ""
+			logf("clean terminal worktrees and run logs: recovered")
+		}
+		return
+	}
+	message := fmt.Sprintf("clean terminal worktrees and run logs: %v", err)
+	if state.failed && state.message == message {
+		return
+	}
+	state.message, state.failed = message, true
+	logf(message)
 }
 
 func (m Maintenance) Run(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
+	interval := m.tickEvery
+	if interval <= 0 {
+		interval = cleanTickInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var nextStorageSweep time.Time
+	var cleanFailures cleanFailureState
 	for ctx.Err() == nil {
 		if m.RefreshSlots != nil {
 			m.RefreshSlots(ctx)
 		}
-		if err := m.cleanTerminalResources(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("clean terminal worktrees and run logs: %v", err)
-		}
+		m.reportCleanFailure(ctx, &cleanFailures, m.cleanTerminalResources(ctx))
 		if now := time.Now(); !now.Before(nextStorageSweep) {
 			nextStorageSweep = now.Add(time.Hour)
 			m.sweepStorage(ctx, now)
