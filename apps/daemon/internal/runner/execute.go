@@ -517,6 +517,8 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 		return err
 	}
 	run := writer.Run
+	// Bind the board to this reviewer run.
+	req.BoardIdentity = BoardIdentity{TaskID: task.ID, Role: roleReview, RunID: run.ID}
 
 	saveSession := func(id string) error {
 		if id == "" {

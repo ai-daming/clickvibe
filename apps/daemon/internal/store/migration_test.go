@@ -1847,3 +1847,71 @@ func TestMigrateV25KeepsExistingExecutionColumns(t *testing.T) {
 			got.ExecutionStartedAt, got.ExecutionDeadline)
 	}
 }
+
+func TestMigrateBoardPostsFromV26KeepsExistingPosts(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	// Build the full terminal schema first, then rewind to the shape a real
+	// upstream v26 database has: base tables through v25 (the issue-420
+	// journal columns not yet applied) plus the upstream board table without
+	// the author label.
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`DROP TABLE board_posts;
+			ALTER TABLE lead_github_edits DROP COLUMN baseline_proof;
+			ALTER TABLE lead_github_edits DROP COLUMN resolved_target_digest;
+			PRAGMA user_version=25;`); err != nil {
+			return err
+		}
+		// Re-apply the upstream v26 step so the fixture matches the real
+		// upstream v26 lineage: board_posts without author_label.
+		if err := migrateV26(tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,published_at)
+			VALUES ('legacy body','acme/widget',7,'t-1','worker','w-legacy',1234)`)
+		return err
+	}); err != nil {
+		legacy.Close()
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	var label string
+	if err := db.db.QueryRowContext(ctx, `SELECT author_label FROM board_posts WHERE id=1`).Scan(&label); err != nil {
+		t.Fatalf("read migrated author_label: %v", err)
+	}
+	if label != "" {
+		t.Fatalf("legacy label = %q, want empty", label)
+	}
+	posts, err := db.BoardPosts(ctx, BoardQuery{Repo: "acme/widget", Limit: 10})
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("read migrated posts = %+v, error = %v", posts, err)
+	}
+	post := posts[0]
+	if post.ID != 1 || post.Body != "legacy body" || post.Repo != "acme/widget" || post.Issue != 7 ||
+		post.TaskID != "t-1" || post.AuthorRole != "worker" || post.AuthorID != "w-legacy" || post.PublishedAt.UnixNano() != 1234 {
+		t.Fatalf("migrated post changed: %+v", post)
+	}
+}

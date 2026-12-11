@@ -111,12 +111,50 @@ type Roles struct {
 	Reviewer Role `json:"reviewer"`
 }
 
+// gitQueueFetchTimeout is an optional positive Go duration string (e.g.
+// "90m") for queue tuning fields. Its zero value means "unset": the consumer
+// applies its own default. UnmarshalJSON rejects null, non-strings, empty,
+// zero, negative, and malformed values with a bounded, single-line error
+// that names the field without echoing the input.
+type gitQueueFetchTimeout time.Duration
+
+func (d *gitQueueFetchTimeout) UnmarshalJSON(b []byte) error {
+	const field = "git_merge_queue.fetch_timeout"
+	var text string
+	if err := json.Unmarshal(b, &text); err != nil {
+		return fmt.Errorf("config: %s must be a JSON string holding a positive Go duration like \"90m\"", field)
+	}
+	v, err := time.ParseDuration(text)
+	if err != nil || v <= 0 {
+		return fmt.Errorf("config: %s must be a positive duration string like \"90m\"", field)
+	}
+	*d = gitQueueFetchTimeout(v)
+	return nil
+}
+
+// MarshalJSON serializes an explicit duration as its canonical Go duration
+// string. No zero branch is needed: the containing field is omitempty, and
+// the zero value has numeric kind, so it never reaches the marshaller.
+func (d gitQueueFetchTimeout) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
 // GitMergeQueue opts a repository into ClickVibe's Git-native delivery.
 type GitMergeQueue struct {
-	Remote         string `json:"remote"`
-	CheckCommand   string `json:"check_command"`
-	BatchSize      int    `json:"batch_size,omitempty"`
-	ParallelChecks int    `json:"parallel_checks,omitempty"`
+	Remote         string               `json:"remote"`
+	CheckCommand   string               `json:"check_command"`
+	BatchSize      int                  `json:"batch_size,omitempty"`
+	ParallelChecks int                  `json:"parallel_checks,omitempty"`
+	FetchTimeout   gitQueueFetchTimeout `json:"fetch_timeout,omitempty"`
+}
+
+// FetchTimeoutDuration exposes the resolved fetch timeout; the zero value
+// conveys "unset" so the queue applies its own default.
+func (q *GitMergeQueue) FetchTimeoutDuration() time.Duration {
+	if q == nil || q.FetchTimeout <= 0 {
+		return 0
+	}
+	return time.Duration(q.FetchTimeout)
 }
 
 // Repo is the fully-resolved per-repository configuration. Defaults are
@@ -169,6 +207,7 @@ type Config struct {
 	LogRoot              string                     `json:"-"`
 	SkillsDir            string                     `json:"skills_dir,omitempty"`
 	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
 	ControlToken         string                     `json:"-"`
 	Proxy                Proxy                      `json:"-"`
 	IntakeAgent          IntakeAgent                `json:"-"`
@@ -255,6 +294,7 @@ type rawDoc struct {
 	StateDir             string                     `json:"state_dir"`
 	SkillsDir            string                     `json:"skills_dir"`
 	Listen               string                     `json:"listen"`
+	BoardEnabled         bool                       `json:"board_enabled"`
 	Proxy                json.RawMessage            `json:"proxy,omitempty"`
 	IntakeAgent          IntakeAgent                `json:"intake_agent,omitempty"`
 	ModelConnections     map[string]ModelConnection `json:"model_connections,omitempty"`
@@ -397,9 +437,10 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	cfg := Config{
-		NodeID:    strings.TrimSpace(raw.NodeID),
-		StateDir:  strings.TrimSpace(raw.StateDir),
-		SkillsDir: strings.TrimSpace(raw.SkillsDir),
+		NodeID:       strings.TrimSpace(raw.NodeID),
+		StateDir:     strings.TrimSpace(raw.StateDir),
+		SkillsDir:    strings.TrimSpace(raw.SkillsDir),
+		BoardEnabled: raw.BoardEnabled,
 	}
 	if cfg.NodeID == "" {
 		return Config{}, fmt.Errorf("config: node_id is required")

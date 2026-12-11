@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRepoMaxActiveTasksConfiguration(t *testing.T) {
@@ -888,6 +889,92 @@ func TestGitMergeQueueConfig(t *testing.T) {
 		if q == nil || q.Remote != "/git/project.git" || q.CheckCommand != "go test ./..." ||
 			q.BatchSize != 4 || q.ParallelChecks != 2 || cfg.GitMergeQueueMaxChecks != 4 {
 			t.Fatalf("unexpected queue config: %+v, global checks %d", q, cfg.GitMergeQueueMaxChecks)
+		}
+	})
+
+	t.Run("fetch_timeout", func(t *testing.T) {
+		cfg, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./...","fetch_timeout":"1h30m"}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Repos[0].GitMergeQueue.FetchTimeoutDuration(); got != 90*time.Minute {
+			t.Fatalf("fetch timeout = %v, want 1h30m0s", got)
+		}
+
+		// A JSON-escaped duration must decode before validation.
+		cfg, err = Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./...","fetch_timeout":"\u0031h"}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Repos[0].GitMergeQueue.FetchTimeoutDuration(); got != time.Hour {
+			t.Fatalf("escaped fetch timeout = %v, want 1h", got)
+		}
+
+		// Omission conveys the zero duration so the queue applies its own default.
+		cfg, err = Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./..."}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Repos[0].GitMergeQueue.FetchTimeoutDuration(); got != 0 {
+			t.Fatalf("omitted fetch timeout = %v, want 0", got)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			value string
+		}{
+			{"empty", `""`},
+			{"zero", `"0s"`},
+			{"negative", `"-5m"`},
+			{"malformed", `"soonish"`},
+			{"null", `null`},
+			{"nonstring", `42`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				data := fmt.Sprintf(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./...","fetch_timeout":%s}}]}`, tc.value)
+				_, err := Parse([]byte(data))
+				if err == nil {
+					t.Fatal("expected fetch_timeout rejection")
+				}
+				detail := err.Error()
+				if !strings.Contains(detail, "git_merge_queue.fetch_timeout") || strings.Contains(detail, "\n") ||
+					len(detail) > 200 || strings.Contains(detail, tc.value) {
+					t.Fatalf("want bounded single-line error naming git_merge_queue.fetch_timeout without echo, got %q", detail)
+				}
+			})
+		}
+	})
+
+	t.Run("fetch_timeout marshal round-trip", func(t *testing.T) {
+		cfg, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./...","fetch_timeout":"45m"}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(cfg.Repos[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"fetch_timeout":"45m0s"`) {
+			t.Fatalf("marshal lost fetch_timeout: %s", data)
+		}
+		back, err := Parse([]byte(fmt.Sprintf(`{"node_id":"test","state_dir":"/tmp/test","repos":[%s]}`, data)))
+		if err != nil {
+			t.Fatalf("re-parse marshaled repo: %v", err)
+		}
+		if got := back.Repos[0].GitMergeQueue.FetchTimeoutDuration(); got != 45*time.Minute {
+			t.Fatalf("round-trip fetch timeout = %v, want 45m", got)
+		}
+
+		unset, err := Parse([]byte(`{"node_id":"test","state_dir":"/tmp/test","repos":[{"repo":"team/project","git_merge_queue":{"remote":"/git/project.git","check_command":"go test ./..."}}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = json.Marshal(unset.Repos[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "fetch_timeout") {
+			t.Fatalf("unset fetch_timeout must stay omitted: %s", data)
 		}
 	})
 

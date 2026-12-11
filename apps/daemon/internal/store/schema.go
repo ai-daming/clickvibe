@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 26
+const schemaVersion = 28
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -894,6 +894,16 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 26:
+			if err := migrateV27(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 27:
+			if err := migrateV28(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1018,7 +1028,46 @@ func migrateV25(tx *Tx) error {
 	return err
 }
 
-// migrateV26 appends two additive columns to the Lead GitHub metadata edit
+// migrateV26 adds the coordination board posts. The table is additive and
+// carries no events; existing data is untouched.
+func migrateV26(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_posts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	body TEXT NOT NULL,
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue INTEGER NOT NULL,
+	task_id TEXT NOT NULL,
+	author_role TEXT NOT NULL,
+	author_id TEXT NOT NULL,
+	published_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_posts_repo_idx ON board_posts(repo,published_at,id);`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`PRAGMA user_version = 26`)
+	return err
+}
+
+// migrateV27 adds the author label snapshot and preserves labels in databases
+// that already have the column at an earlier schema version.
+func migrateV27(tx *Tx) error {
+	var hasLabel bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM pragma_table_info('board_posts') WHERE name='author_label'
+	)`).Scan(&hasLabel); err != nil {
+		return err
+	}
+	if !hasLabel {
+		if _, err := tx.Exec(`ALTER TABLE board_posts ADD COLUMN author_label TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`PRAGMA user_version = 27`)
+	return err
+}
+
+// migrateV28 appends two additive columns to the Lead GitHub metadata edit
 // journal (issue #420). baseline_proof carries the opaque exact baseline
 // proof (a salted SHA-256 over the delivery-normalized authoritative text
 // and its source identity) captured from the same identity-checked snapshot
@@ -1029,8 +1078,12 @@ func migrateV25(tx *Tx) error {
 // landed write and an uncertain-write recovery compares digests before
 // writing — no cleartext copy of restored credential-like spans is
 // persisted. Both defaults are backward compatible: legacy rows keep their
-// exact legacy delivery behavior.
-func migrateV26(tx *Tx) error {
+// exact legacy delivery behavior. The step was previously published at
+// version 26 and moves to 28 here because upstream v26/v27 now own the
+// board-posts migrations; the pragma guards keep databases from the earlier
+// v26 candidate lineage on the same terminal schema without re-adding
+// columns they already carry.
+func migrateV28(tx *Tx) error {
 	for _, column := range []struct{ name, definition string }{
 		{"baseline_proof", "TEXT NOT NULL DEFAULT ''"},
 		{"resolved_target_digest", "TEXT NOT NULL DEFAULT ''"},
@@ -1047,7 +1100,7 @@ func migrateV26(tx *Tx) error {
 			}
 		}
 	}
-	_, err := tx.Exec("PRAGMA user_version = 26")
+	_, err := tx.Exec("PRAGMA user_version = 28")
 	return err
 }
 

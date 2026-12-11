@@ -97,6 +97,7 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
 		cfg.Env = c.workerEnv(rt.actor)
 	}
+	cfg.BoardIdentity = BoardIdentity{TaskID: c.task.ID, Role: rt.actor.Role, ActorID: rt.actor.ID}
 	return cfg
 }
 

@@ -451,6 +451,9 @@ n=$(cat "$STATE/count-$sub" 2>/dev/null)
 n=$((n + 1))
 echo "$n" > "$STATE/count-$sub"
 if [ "$sub" = "fetch" ]; then
+	if [ "$n" = 1 ] && [ "$CV_SHIM_HANG_FIRST_FETCH" = 1 ]; then
+		exec sleep 60
+	fi
 	fails="$CV_SHIM_FETCH_FAILS"
 else
 	fails="$CV_SHIM_PUSH_FAILS"

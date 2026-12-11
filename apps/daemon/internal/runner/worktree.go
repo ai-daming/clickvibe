@@ -45,6 +45,9 @@ type Worktrees struct {
 	// fast delays so the retry path is exercised without slowing the suite.
 	// Nil keeps the production defaults.
 	fetchRetryDelays *[2]time.Duration
+
+	// fetchAttemptTimeout overrides the per-attempt fetch deadline in tests.
+	fetchAttemptTimeout time.Duration
 }
 
 // Workspace identifies one task worktree.
@@ -190,11 +193,17 @@ func (res gitResult) exitError(command string) error {
 	}
 }
 
+const gitCommandTimeout = 60 * time.Second
+
 func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
+	defer cancel()
+	return w.runGit(ctx, repo, dir, args...)
+}
+
+func (w *Worktrees) runGit(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
 	var stdout bytes.Buffer
 	var stderr github.StderrCapture
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
 	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
 		"-c", "credential.https://github.com.helper=!gh auth git-credential"}
 	cmd := gitexec.Command(ctx, append(prefix, args...)...)
@@ -310,6 +319,63 @@ func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref st
 	return err == nil
 }
 
+// OpenInspectionCache resolves the per-repo bare inspection cache for the
+// merge queue's Git layer. It validates the canonical owner/name shape and
+// the exact requested remote (initializing the bare cache if missing), then
+// releases the per-repo lock before returning so the caller's fetches run
+// outside it. No network access happens here; priming only occurs later in
+// the Git layer.
+func (w *Worktrees) OpenInspectionCache(ctx context.Context, repoName, remote string) (string, error) {
+	if strings.TrimSpace(remote) == "" || strings.ContainsAny(remote, "\n\r") ||
+		remote != strings.TrimSpace(remote) || strings.HasPrefix(remote, "-") {
+		return "", errors.New("runner: inspection cache requires a bounded remote URL")
+	}
+	owner, name, ok := strings.Cut(repoName, "/")
+	if !ok {
+		return "", errors.New("runner: inspection cache requires the canonical owner/name repo")
+	}
+	owner, err := sanitize(strings.ToLower(owner), "owner")
+	if err != nil {
+		return "", err
+	}
+	name, err = sanitize(strings.ToLower(name), "repo")
+	if err != nil {
+		return "", err
+	}
+	root, err := w.root()
+	if err != nil {
+		return "", err
+	}
+	cache := w.cacheDir(root, owner, name)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return "", err
+	}
+	// Identity-only repo scope for the local origin/init checks below.
+	rp := config.Repo{Repo: owner + "/" + name}
+	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
+	if err != nil {
+		return "", err
+	}
+	defer gate.Close()
+	if err := w.ensureCache(ctx, &rp, cache, remote); err != nil {
+		return "", err
+	}
+	// Proof input: never trust a non-bare or shallow folder here. The
+	// combined rev-parse flags yield one status line per flag.
+	out, err := w.git(ctx, &rp, cache, "rev-parse", "--is-bare-repository", "--is-shallow-repository")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("runner: inspection cache status check: %w", ctxErr)
+		}
+		return "", fmt.Errorf("runner: inspection cache status check: %w", err)
+	}
+	flags := strings.Split(strings.TrimSpace(out), "\n")
+	if len(flags) != 2 || flags[0] != "true" || flags[1] != "false" {
+		return "", errors.New("runner: inspection cache must be a bare, non-shallow repository")
+	}
+	return cache, nil
+}
+
 // Prepare ensures the bare cache, fetches, and materializes the isolated
 // worktree and task branch for the given issue.
 func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
@@ -395,10 +461,14 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
+// baseFetchBudget allows three one-minute attempts plus the default backoff
+// and cleanup, while bounding time spent on the network under the cache lock.
+const baseFetchBudget = 3*time.Minute + 5*time.Second
+
 // fetchBaseRef fetches the exact branch into the cache's FETCH_HEAD, then
 // refreshes the tracking ref shared by the managed worktrees. The caller
 // holds the per-repo cache lock across both operations. Only the remote
-// fetch retries transient Git exit diagnostics.
+// fetch retries transient Git exits and per-attempt timeouts.
 func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
 	baseRef := "refs/heads/" + repo.BaseBranch
 	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
@@ -415,20 +485,28 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 	if w.fetchRetryDelays != nil {
 		delays = w.fetchRetryDelays[:]
 	}
-	if err := gitexec.RetryRead(ctx, delays, func(attempt int) (bool, error) {
-		res, err := w.gitRun(ctx, repo, cache, fetchArgs...)
+	attemptTimeout := w.fetchAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = gitCommandTimeout
+	}
+	fetchCtx, stopFetch := context.WithTimeout(ctx, baseFetchBudget)
+	err := gitexec.RetryReadWithAttemptTimeout(fetchCtx, attemptTimeout, delays, func(attemptCtx context.Context, attempt int) (bool, error) {
+		res, err := w.runGit(attemptCtx, repo, cache, fetchArgs...)
 		res.mode, res.attempt = github.ModeRead, attempt
 		if err == nil && res.code == 0 {
 			return false, nil
 		}
-		// Only genuine transient git exit diagnostics replay. Local start
-		// failures and gitRun's per-attempt timeout (surfacing as a context
-		// error with the caller context still alive) never retry.
 		if err != nil {
 			return false, fmt.Errorf("runner: fetch base branch: %w", err)
 		}
 		return res.transientFetch, fmt.Errorf("runner: fetch base branch: %w", res.exitError("fetch"))
-	}); err != nil {
+	})
+	budgetExhausted := fetchCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	stopFetch()
+	if err != nil {
+		if budgetExhausted && errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("runner: fetch base branch: total budget %s exhausted: %w", baseFetchBudget, context.DeadlineExceeded)
+		}
 		return "", err
 	}
 	sha, err := w.resolveFetchSnapshot(ctx, repo, cache)
