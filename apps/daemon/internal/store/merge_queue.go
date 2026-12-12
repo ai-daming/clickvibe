@@ -82,49 +82,64 @@ func mergeQueueAuthorized(tx *Tx, entry MergeQueueEntry) (bool, error) {
 // handling still observes a refused claim.
 var ErrMergeQueueWaiting = fmt.Errorf("%w: authorizing task is parked on an external wait", ErrConflict)
 
-// mergeQueueAuthorization names the three outcomes a claim or replay must
+// mergeQueueAuthorization names the four outcomes a claim or replay must
 // distinguish for one managed entry.
 type mergeQueueAuthorization int
 
 const (
 	mergeQueueTaskAuthorizes mergeQueueAuthorization = iota
 	mergeQueueTaskWaiting
+	mergeQueueTaskPeerWaits
 	mergeQueueTaskRevoked
 )
 
 // mergeQueueTaskAuthorization classifies one managed entry's authorizing
 // task inside the caller's transaction: authorizing (active merging or a
 // stage-drained queued hand-off), parked on a durable external wait for the
-// exact head, or lost (missing row, moved reviewed head, or any other
-// state). A waiting task never authorizes a claim or a replay write, and it
-// is never reported as a lost authorization.
+// exact head, parked there as a peer wait — the latest park answered a lane
+// blockage caused by another task, not a new external failure — or lost
+// (missing row, moved reviewed head, or any other state). Only the caller
+// holding the exact recorded publishing batch may count a peer wait as
+// retained authorization; every other gate sees a parked wait.
 func mergeQueueTaskAuthorization(tx *Tx, entry MergeQueueEntry) (mergeQueueAuthorization, error) {
-	var authorized, waiting bool
-	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND reviewed_sha=? AND `+mergeQueueAuthorizedPhase+`),
-		EXISTS(SELECT 1 FROM tasks WHERE id=? AND reviewed_sha=? AND `+mergeQueueWaitingPhase+`)`,
-		entry.TaskID, entry.Head, Merging, Queued, Merging, Queued, Merging,
-		entry.TaskID, entry.Head, Queued, Merging).Scan(&authorized, &waiting)
+	task, err := readTask(tx.QueryRow(`SELECT `+taskFields+` FROM tasks WHERE id=?`, entry.TaskID))
+	if errors.Is(err, ErrNotFound) {
+		return mergeQueueTaskRevoked, nil
+	}
 	if err != nil {
 		return mergeQueueTaskRevoked, fmt.Errorf("merge queue authorization %s: %w", entry.TaskID, err)
 	}
+	if task.ReviewedSHA != entry.Head {
+		return mergeQueueTaskRevoked, nil
+	}
 	switch {
-	case authorized:
+	case task.State == Merging:
 		return mergeQueueTaskAuthorizes, nil
-	case waiting:
+	case task.State == Queued && task.ResumeState == Merging && task.ExternalWait == nil:
+		return mergeQueueTaskAuthorizes, nil
+	case task.State == Queued && task.ResumeState == Merging && task.ExternalWait != nil:
+		if task.WaitEpisode != nil && task.WaitEpisode.PeerWait {
+			return mergeQueueTaskPeerWaits, nil
+		}
 		return mergeQueueTaskWaiting, nil
 	}
 	return mergeQueueTaskRevoked, nil
 }
 
 // AuthorizeMergeQueuePublish classifies, inside one read transaction, every
-// managed entry of a recorded publishing batch against its authorizing task.
-// It returns the task ids parked on a durable external wait and the task ids
-// whose authorization is lost; both empty means every managed entry still
-// authorizes the recorded proof. The queue gates the final replay write on
-// this classification: a waiting task defers the write while its recorded
-// intent stays pending, and a lost authorization surfaces as an unknown
-// publish instead of a remote write. Lost authorization wins the report —
-// it never resolves on its own, while a wait does.
+// managed entry of the exact recorded publishing batch against its
+// authorizing task. It returns the task ids parked on a durable external
+// wait of their own and the task ids whose authorization is lost; both empty
+// means every managed entry still authorizes the recorded proof. A member
+// parked as a peer wait — the latest park answered a lane blockage, not a
+// new external failure — retains its authorization for this exact recorded
+// candidate only and is listed in neither set; its queued entry stays
+// ineligible for new work and a fresh claim still refuses it. The queue
+// gates the final replay write on this classification: a waiting task
+// defers the write while its recorded intent stays pending, and a lost
+// authorization surfaces as an unknown publish instead of a remote write.
+// Lost authorization wins the report — it never resolves on its own, while
+// a wait does.
 func (s *Store) AuthorizeMergeQueuePublish(ctx context.Context, entries []MergeQueueEntry) (waiting, revoked []string, err error) {
 	err = s.Change(ctx, func(tx *Tx) error {
 		for _, entry := range entries {
@@ -497,7 +512,9 @@ func (s *Store) setMergeQueueState(ctx context.Context, entries []MergeQueueEntr
 					return err
 				}
 				switch auth {
-				case mergeQueueTaskWaiting:
+				case mergeQueueTaskWaiting, mergeQueueTaskPeerWaits:
+					// a fresh claim may never start on a parked member —
+					// peer-wait retention is bound to the recorded batch
 					if !haveWaiting {
 						waitingTask, haveWaiting = got, true
 					}

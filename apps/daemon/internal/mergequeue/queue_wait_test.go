@@ -16,20 +16,43 @@ import (
 // behind until the scheduler claims the task and clears the overlay.
 func parkQueueTaskOnWait(t *testing.T, q *Queue, taskID string) store.Task {
 	t.Helper()
+	return parkQueueTask(t, q, taskID, false)
+}
+
+// parkQueueTaskOnPeerWait parks a task on the lane blockage of another
+// member's external wait: the runtime wiring of a PeerBlockedReplay
+// deferral, recorded so the exact publishing batch retains the member's
+// authorization while every other gate still sees a parked wait.
+func parkQueueTaskOnPeerWait(t *testing.T, q *Queue, taskID string) store.Task {
+	t.Helper()
+	return parkQueueTask(t, q, taskID, true)
+}
+
+func parkQueueTask(t *testing.T, q *Queue, taskID string, peer bool) store.Task {
+	t.Helper()
 	expected, err := q.store.Task(t.Context(), taskID)
 	if err != nil {
 		t.Fatalf("load %s: %v", taskID, err)
 	}
+	cause, reason := "merge fetch connection refused", "merge queue fetch failed: connection refused"
+	if peer {
+		cause = "merge queue publish waits for the parked external wait to be claimed"
+		reason = cause
+	}
 	parked, err := q.store.ParkExternalWait(t.Context(), expected, store.ExternalWaitPark{
-		Class: store.WaitClassWaitable, CauseKey: "merge fetch connection refused",
-		Reason: "merge queue fetch failed: connection refused", FailedAt: time.Now().UTC(),
+		Class: store.WaitClassWaitable, CauseKey: cause,
+		Reason: reason, FailedAt: time.Now().UTC(),
 		NextAttempt: time.Now().UTC().Add(time.Minute), ResumePhase: store.Merging,
+		PeerWait: peer,
 	})
 	if err != nil {
 		t.Fatalf("park %s: %v", taskID, err)
 	}
 	if parked.State != store.Queued || parked.ResumeState != store.Merging || parked.ExternalWait == nil {
 		t.Fatalf("parked shape: %+v", parked)
+	}
+	if parked.WaitEpisode == nil || parked.WaitEpisode.PeerWait != peer {
+		t.Fatalf("peer marker mismatch: %+v", parked.WaitEpisode)
 	}
 	return parked
 }
@@ -365,5 +388,104 @@ func TestReplayHookFailurePreservesTypedEvidence(t *testing.T) {
 	}
 	if git.publishCalls != 0 {
 		t.Fatalf("nothing may be written on an unsettled replay: %d", git.publishCalls)
+	}
+}
+
+// The liveness regression for the exact recorded batch: one member waits
+// after its own remote error, the peer's engine parks itself on the typed
+// peer-blocked deferral, and a single real reclaim of the external waiter
+// converges — the replay runs over the peer overlay, lands the journaled
+// candidate once, and the peer's next submit observes the settled result
+// without a second write.
+func TestReplayConvergesOverPeerWaitAfterOneReclaim(t *testing.T) {
+	q, git, _ := testQueue(t)
+	reqA, _ := seedParkedQueueTask(t, q, 0)
+	entryA, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: reqA.Lane, TaskID: reqA.TaskID, Ref: reqA.Ref, Head: reqA.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqB, _ := seedParkedQueueTask(t, q, 1)
+	entryB, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: reqB.Lane, TaskID: reqB.TaskID, Ref: reqB.Ref, Head: reqB.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// one journaled candidate for both members, chained like Prepare builds it
+	base, head := git.tip, hexHead(hexHead(git.tip+reqA.Head)+reqB.Head)
+	if err := q.store.SetMergeQueueState(t.Context(), []store.MergeQueueEntry{entryA, entryB},
+		store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A parks after its own remote error; B's engine parks itself on the
+	// typed peer-blocked deferral before any replay runs.
+	parkQueueTaskOnWait(t, q, reqA.TaskID)
+	_, err = q.Submit(t.Context(), reqB)
+	if !errors.Is(err, ErrPublishWaiting) {
+		t.Fatalf("B expected the peer-blocked deferral: %v", err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("peer-blocked deferral class = (%s, %v), want waitable", class, ok)
+	}
+	var peerSignal interface{ MergeQueuePeerWait() bool }
+	if !errors.As(err, &peerSignal) || !peerSignal.MergeQueuePeerWait() {
+		t.Fatalf("deferral must be readable as a peer-blocked replay: %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("deferral diagnostic must stay single-line, got %q", err.Error())
+	}
+	parkQueueTaskOnPeerWait(t, q, reqB.TaskID)
+	if git.publishCalls != 0 || git.tip != base {
+		t.Fatalf("the parked batch must protect the lane without a write: calls=%d tip=%s", git.publishCalls, git.tip)
+	}
+
+	// the one real reclaim: the scheduler claims the external waiter; the
+	// replay then runs over the peer's still-parked overlay
+	if _, err := q.store.RetryExternalWait(t.Context(), reqA.TaskID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry now: %v", err)
+	}
+	claimed, ok, err := q.store.Claim(t.Context(), 4, []string{"local/project"})
+	if err != nil || !ok || claimed.ID != reqA.TaskID || claimed.ExternalWait != nil {
+		t.Fatalf("due wait claim: %+v %t (%v)", claimed, ok, err)
+	}
+	result, err := q.Submit(t.Context(), reqA)
+	if err != nil || result.Candidate != git.tip {
+		t.Fatalf("the replay must converge over the peer overlay: %+v, %v", result, err)
+	}
+	if git.publishCalls != 1 {
+		t.Fatalf("the journaled candidate must land exactly once: %d", git.publishCalls)
+	}
+	for _, entry := range []struct {
+		req  Request
+		want store.MergeQueueEntry
+	}{
+		{reqA, entryA}, {reqB, entryB},
+	} {
+		merged, err := q.store.MergeQueueEntry(t.Context(), entry.req.Lane, entry.req.TaskID)
+		if err != nil || merged.State != store.MergeMerged || merged.Candidate != head || merged.Seq != entry.want.Seq {
+			t.Fatalf("batch member %s must settle with its identity and proof: %+v vs %+v, %v", entry.req.TaskID, merged, entry.want, err)
+		}
+	}
+
+	// the peer is still parked on its own backoff; its next submit observes
+	// the settled result without any second write
+	stillWaiting, err := q.store.Task(t.Context(), reqB.TaskID)
+	if err != nil || stillWaiting.ExternalWait == nil || stillWaiting.WaitEpisode == nil || !stillWaiting.WaitEpisode.PeerWait {
+		t.Fatalf("the peer must still wait with its marker: %+v, %v", stillWaiting, err)
+	}
+	if _, err := q.store.RetryExternalWait(t.Context(), reqB.TaskID, time.Now().UTC()); err != nil {
+		t.Fatalf("peer retry now: %v", err)
+	}
+	claimed, ok, err = q.store.Claim(t.Context(), 4, []string{"local/project"})
+	if err != nil || !ok || claimed.ID != reqB.TaskID {
+		t.Fatalf("peer claim: %+v %t (%v)", claimed, ok, err)
+	}
+	if result, err := q.Submit(t.Context(), reqB); err != nil || result.Candidate != git.tip {
+		t.Fatalf("the peer must observe the settled landing: %+v, %v", result, err)
+	}
+	if git.publishCalls != 1 {
+		t.Fatalf("convergence must not republish: %d", git.publishCalls)
 	}
 }

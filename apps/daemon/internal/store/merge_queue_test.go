@@ -981,3 +981,91 @@ func TestMergeQueueCancelledWaitPrunesAndRevokes(t *testing.T) {
 		t.Fatalf("terminal repair must not claim: %v", err)
 	}
 }
+
+// A peer-wait member — parked on a lane blockage, not a new external
+// failure — retains its authorization for the exact recorded publishing
+// batch only: eligibility and fresh claims still refuse it, the recorded
+// batch classification lists neither it nor a real external waiter as
+// retained-vs-blocked confusion, and an ordinary failure re-park blocks
+// again while a cancellation revokes.
+func TestMergeQueuePeerWaitRetainsAuthorizationForRecordedBatchOnly(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	seedTaskForMerge(t, db, "task-own", Queued, Merging, "m-own")
+	seedTaskForMerge(t, db, "task-peer", Queued, Merging, "m-peer")
+	own, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-own", Ref: "refs/heads/feature", Head: "m-own", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerEntry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-peer", Ref: "refs/heads/feature", Head: "m-peer", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkMergeTask(t, db, "task-own")
+	// the peer parks on the lane blockage with the marker set
+	expected, err := db.Task(ctx, "task-peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ParkExternalWait(ctx, expected, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge queue publish waits for the parked external wait to be claimed",
+		Reason:   "merge queue publish waits for the parked external wait to be claimed: task own",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging, PeerWait: true,
+	}); err != nil {
+		t.Fatalf("peer park: %v", err)
+	}
+
+	// eligibility still excludes both parked members: the marker never
+	// joins new queued work
+	ready, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 5)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("peer-wait entry must stay ineligible: %+v, %v", ready, err)
+	}
+	// a fresh claim refuses the peer-wait member like any parked member
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{peerEntry}, MergeQueued, MergePublishing, "b", "c", ""); !errors.Is(err, ErrMergeQueueWaiting) {
+		t.Fatalf("peer-wait claim = %v, want ErrMergeQueueWaiting", err)
+	}
+
+	// the recorded batch keeps the peer member's authorization: only the
+	// real external waiter defers the replay, and nothing is revoked
+	waiting, revoked, err := db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 1 || waiting[0] != "task-own" || len(revoked) != 0 {
+		t.Fatalf("recorded batch classification: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+
+	// the next ordinary park of the peer is a genuine failure: it blocks
+	// the recorded batch again
+	expected, err = db.Task(ctx, "task-peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ParkExternalWait(ctx, expected, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge push connection reset",
+		Reason:   "merge queue push failed: connection reset",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging,
+	}); err != nil {
+		t.Fatalf("ordinary re-park: %v", err)
+	}
+	waiting, revoked, err = db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 2 || len(revoked) != 0 {
+		t.Fatalf("after an own failure the peer must block again: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+
+	// cancelling the peer still revokes its entry
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET state='cancelled' WHERE id='task-peer'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waiting, revoked, err = db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 1 || len(revoked) != 1 || revoked[0] != "task-peer" {
+		t.Fatalf("cancelled peer must revoke: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+}

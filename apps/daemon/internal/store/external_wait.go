@@ -70,7 +70,10 @@ type ExternalWait struct {
 // WaitEpisode is the internal, non-public episode bookkeeping that survives
 // admission. FirstFailedAt starts the episode's notice clock; NoticeAt
 // records that the once-per-episode notice already fired, which restarts and
-// intervening attempts must not repeat.
+// intervening attempts must not repeat. PeerWait records that the latest
+// park of the episode answered a lane blockage caused by another task's
+// wait instead of a new external failure of this task; the next ordinary
+// park clears it.
 type WaitEpisode struct {
 	Class         string    `json:"class"`
 	CauseKey      string    `json:"cause_key"`
@@ -79,6 +82,7 @@ type WaitEpisode struct {
 	Attempts      int       `json:"attempts"`
 	FirstFailedAt time.Time `json:"first_failed_at"`
 	NoticeAt      time.Time `json:"notice_at"`
+	PeerWait      bool      `json:"peer_wait,omitempty"`
 }
 
 // WaitGroupMember is one task's entry in a persisted needs-human cause
@@ -119,7 +123,12 @@ type waitNoticeEvent struct {
 // automatic admission will restore and the ordinary queued action it will
 // carry. Explicit consent never passes through — anything but the ordinary
 // resume action is rejected, and any persisted explicit-consent marker is
-// replaced on park.
+// replaced on park. PeerWait marks a park taken on a lane blockage caused by
+// another task's wait (mergequeue.ErrPublishWaiting) rather than a new
+// external failure of this task: the episode records it so the recorded
+// publishing batch can treat the member as retaining its authorization
+// while every other gate — eligibility, fresh claims, pruning — still sees
+// a parked wait.
 type ExternalWaitPark struct {
 	Class        string
 	CauseKey     string
@@ -128,6 +137,7 @@ type ExternalWaitPark struct {
 	NextAttempt  time.Time
 	ResumePhase  string
 	ResumeAction string
+	PeerWait     bool
 }
 
 // waitGroupKey derives the stable group identity from the failure class and
@@ -224,7 +234,9 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 
 	// The episode continues across admissions: a claim is an attempt, not
 	// recovery. Only real progress, a terminal or deterministic pause, or an
-	// actionable cause change ends it.
+	// actionable cause change ends it. PeerWait always reflects the latest
+	// park: an ordinary park clears it, so a genuine failure after a
+	// lane-blockage park blocks the recorded batch again.
 	previous := current.WaitEpisode
 	reason := boundWaitCause(park.Reason)
 	episode := WaitEpisode{
@@ -233,6 +245,7 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		Reason:   reason,
 		Phase:    park.ResumePhase,
 		Attempts: 1,
+		PeerWait: park.PeerWait,
 	}
 	if previous != nil {
 		episode.Attempts = previous.Attempts + 1

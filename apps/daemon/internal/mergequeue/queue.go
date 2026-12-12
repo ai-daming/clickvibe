@@ -43,6 +43,20 @@ var ErrPublishWaiting = gitexec.WithFailureClass(
 	errors.New("merge queue publish waits for the parked external wait to be claimed"),
 	gitexec.FailureWaitable)
 
+// PeerBlockedReplay marks a publish deferral whose blocker is another batch
+// member's external wait: the deferred submitter observed no new external
+// failure of its own, so a park taken on this error is a peer wait. It
+// preserves the wrapped ErrPublishWaiting sentinel and its waitable class;
+// read it with errors.As into an interface{ MergeQueuePeerWait() bool }.
+type PeerBlockedReplay struct{ err error }
+
+func (e *PeerBlockedReplay) Error() string { return e.err.Error() }
+func (e *PeerBlockedReplay) Unwrap() error { return e.err }
+
+// MergeQueuePeerWait reports that the deferral belongs to another task's
+// wait, so the caller's park should record itself as a peer wait.
+func (e *PeerBlockedReplay) MergeQueuePeerWait() bool { return true }
+
 // errSettingsChurn reports that the hot check settings kept changing while a
 // publish admission tried to compare and admit under one committed value.
 // Nothing was written: the affected entries stay queued or pending and the
@@ -504,8 +518,11 @@ func (q *Queue) reconcile(ctx context.Context, req Request, batch []store.MergeQ
 		return fmt.Errorf("%w: task %s no longer authorizes the pending candidate", ErrPublishUnknown, revoked[0])
 	}
 	if len(waiting) > 0 {
-		return fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
-			ErrPublishWaiting, waiting[0], head)
+		// The submitter is blocked by another member's external wait: mark
+		// the deferral as peer-blocked so the caller's park records itself
+		// as a peer wait instead of a new external failure.
+		return &PeerBlockedReplay{fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
+			ErrPublishWaiting, waiting[0], head)}
 	}
 	outcome := q.prepare(ctx, req, base, batch)
 	if outcome.candidate != nil {
@@ -918,8 +935,8 @@ func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntr
 		return fmt.Errorf("%w: task %s no longer authorizes the pending candidate", ErrPublishUnknown, revoked[0])
 	}
 	if len(waiting) > 0 {
-		return fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
-			ErrPublishWaiting, waiting[0], candidate.Head)
+		return &PeerBlockedReplay{fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
+			ErrPublishWaiting, waiting[0], candidate.Head)}
 	}
 	return nil
 }

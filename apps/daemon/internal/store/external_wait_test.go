@@ -951,3 +951,64 @@ func TestExternalWaitEventProjection(t *testing.T) {
 		t.Fatalf("overlay projection parked=%t admitted=%t", parkedOverlay, admittedOverlay)
 	}
 }
+
+// The peer-wait marker records that the latest park answered a lane blockage
+// caused by another task, not a new external failure of this one. It
+// persists through admission with the episode and the next ordinary park
+// clears it, so a genuine failure blocks the recorded batch again.
+func TestWaitEpisodePeerWaitMarkerPersistence(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := context.Background()
+	repo := "org/peer-wait"
+	claimed := waitFixture(t, db, repo, 1)
+
+	parked, err := db.ParkExternalWait(ctx, claimed, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge queue publish waits for the parked external wait to be claimed",
+		Reason:   "merge queue publish waits for the parked external wait to be claimed: task peer-1",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging, PeerWait: true,
+	})
+	if err != nil {
+		t.Fatalf("peer park: %v", err)
+	}
+	if parked.WaitEpisode == nil || !parked.WaitEpisode.PeerWait {
+		t.Fatalf("peer park must record the marker: %+v", parked.WaitEpisode)
+	}
+	if parked.ExternalWait == nil || parked.State != Queued || parked.ResumeState != Merging {
+		t.Fatalf("peer park shape: %+v", parked)
+	}
+	// the marker survives the private episode JSON round-trip
+	reloaded, err := db.Task(ctx, parked.ID)
+	if err != nil || reloaded.WaitEpisode == nil || !reloaded.WaitEpisode.PeerWait {
+		t.Fatalf("marker must persist: %+v, %v", reloaded.WaitEpisode, err)
+	}
+
+	// admission consumes the overlay and keeps the episode with its marker
+	if _, err := db.RetryExternalWait(ctx, parked.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry now: %v", err)
+	}
+	admitted, ok, err := db.Claim(ctx, 2, []string{repo})
+	if err != nil || !ok || admitted.ID != parked.ID || admitted.ExternalWait != nil {
+		t.Fatalf("due claim: %+v %t (%v)", admitted, ok, err)
+	}
+	if admitted.WaitEpisode == nil || !admitted.WaitEpisode.PeerWait {
+		t.Fatalf("the marker must survive the claim: %+v", admitted.WaitEpisode)
+	}
+
+	// the next ordinary park is a genuine failure: the marker clears
+	reParked, err := db.ParkExternalWait(ctx, admitted, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge fetch connection refused",
+		Reason:   "merge queue fetch failed: connection refused",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging,
+	})
+	if err != nil {
+		t.Fatalf("ordinary re-park: %v", err)
+	}
+	if reParked.WaitEpisode == nil || reParked.WaitEpisode.PeerWait {
+		t.Fatalf("an ordinary park must clear the peer marker: %+v", reParked.WaitEpisode)
+	}
+	if reParked.WaitEpisode.Attempts != 2 {
+		t.Fatalf("the episode must continue across parks: %+v", reParked.WaitEpisode)
+	}
+}
