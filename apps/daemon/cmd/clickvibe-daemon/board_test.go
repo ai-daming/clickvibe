@@ -38,7 +38,8 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 			AuthorDisplay string `json:"author_display"`
 		}
 	}
-	service := board.New(db, func(repo string) bool { return repo == "test/first" || repo == "test/second" })
+	service, stopHistory := board.NewWithReadHistory(db, func(repo string) bool { return repo == "test/first" || repo == "test/second" })
+	defer stopHistory()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +147,28 @@ func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "端口占用") {
 		t.Fatalf("second session read returned %s", &stdout)
+	}
+	other.Close()
+	stopHistory()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var total, linked, crossProject, updated int
+		err := tx.QueryRow(`SELECT (SELECT count(*) FROM board_reads), count(*),
+			count(*) FILTER (WHERE r.task_id=? AND r.reader_id=? AND r.reader_role='worker'
+			AND r.reader_label='signal-protection' AND r.repo='test/first' AND r.issue=17
+			AND r.target_repo='test/second' AND r.target_issue=32 AND r.query='端口占用'
+			AND p.repo='test/second'),
+			count(*) FILTER (WHERE r.reader_id=? AND r.reader_label='later-label' AND p.repo='test/first')
+			FROM board_reads r JOIN board_read_posts rp ON rp.read_id=r.id JOIN board_posts p ON p.id=rp.post_id`,
+			first.TaskID, first.ActorID, first.ActorID).Scan(&total, &linked, &crossProject, &updated)
+		if err != nil {
+			return err
+		}
+		if total != 3 || linked != 3 || crossProject != 1 || updated != 1 {
+			return fmt.Errorf("read history: total=%d linked=%d cross=%d updated=%d", total, linked, crossProject, updated)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

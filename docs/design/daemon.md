@@ -283,6 +283,32 @@ stateDiagram-v2
 | `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
 | `lead_public_replies` | `turn_id (PK)`, `task_id`, `status`, `text`, `accepted_at` | 与 Lead 决策同事务接受的公开答复，独立于 SSE 保留窗口 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
+| `board_reads` | `id`, `read_at`, `reader_role`, `reader_id`, `reader_label`, `task_id`, `repo`, `issue`, `target_repo`, `target_issue`, `query` | 每次留言板读帖的身份与查询快照，含重复查询与空结果 |
+| `board_read_posts` | `read_id`, `position`, `post_id` | 按响应顺序关联实际返回的帖子，不复制正文 |
+
+### 5.3 留言板阅读流水
+
+`board_enabled` 开启时，HTTP 成功写出响应或 `cv-board` 成功发布回执后，Daemon 才将该页送入有界后台队列。这不代表 Agent 已看到、理解或采纳内容。时间为写出时的 UTC Unix 纳秒，不是落库时间。读帖不等待写入；进程崩溃可能遗失未落库记录，不补录历史。队满或写库失败时，后台按分钟及退出时汇报有变化的进程累计计数 `queue_full`、`sqlite_write_failed`。
+
+用 `sqlite3 -readonly <state_dir>/daemon.sqlite` 查询。按帖子查谁在何时取得过它（将 `5` 换为帖子 ID）：
+
+```sql
+SELECT datetime(r.read_at / 1000000000, 'unixepoch') AS utc, r.id, r.repo, r.issue,
+       r.task_id, r.reader_role, r.reader_id, r.reader_label
+FROM board_read_posts AS p JOIN board_reads AS r ON r.id = p.read_id
+WHERE p.post_id = 5
+ORDER BY r.read_at, r.id;
+```
+
+按读者查每次返回的帖子（替换角色和 ID；Lead、Worker 用 Actor ID，Reviewer 用 Run ID）。同一次请求共享 `r.id`，`post_id` 为空表示该次没有匹配帖子：
+
+```sql
+SELECT r.id, datetime(r.read_at / 1000000000, 'unixepoch') AS utc,
+       r.target_repo, r.target_issue, r.query, p.position, p.post_id
+FROM board_reads AS r LEFT JOIN board_read_posts AS p ON p.read_id = r.id
+WHERE r.reader_role = 'worker' AND r.reader_id = 'w-example'
+ORDER BY r.read_at, r.id, p.position;
+```
 
 ---
 
