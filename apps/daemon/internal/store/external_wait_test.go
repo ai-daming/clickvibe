@@ -1065,16 +1065,17 @@ func TestGitHubWaitNoticeDueSelectsUnsettledEpisodes(t *testing.T) {
 
 	// An unknown-outcome attempt stays selected exactly once for
 	// reconciliation.
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
 		t.Fatalf("claim delivery: %t (%v)", ok, err)
 	}
 	if due, err := db.GitHubWaitNoticeDue(ctx); err != nil || len(due) != 1 {
 		t.Fatalf("attempted selection: %+v (%v)", due, err)
 	}
 	// A second claim of the same transition is refused by the state guard.
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || ok {
 		t.Fatalf("double claim: %t (%v)", ok, err)
 	}
+
 
 	// The claim is an attempt: the delivery state survives it and the
 	// episode stays the same. The due gate is crossed with the production
@@ -1105,7 +1106,7 @@ func TestGitHubWaitNoticeDueSelectsUnsettledEpisodes(t *testing.T) {
 	}
 
 	// A recorded comment id is terminal: selection drops the task.
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubAttempted, "4242"); err != nil || !ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubAttempted, "4242"); err != nil || !ok {
 		t.Fatalf("settle delivery: %t (%v)", ok, err)
 	}
 	if due, err := db.GitHubWaitNoticeDue(ctx); err != nil || len(due) != 0 {
@@ -1118,10 +1119,10 @@ func TestGitHubWaitNoticeDueSelectsUnsettledEpisodes(t *testing.T) {
 
 	// A definitive refusal is the other terminal state.
 	parked2 := noticedWaitFixture(t, db, "org/gh-notice-refused", failedAt)
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked2.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked2.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
 		t.Fatalf("claim delivery 2: %t (%v)", ok, err)
 	}
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked2.ID, failedAt, WaitNoticeGithubAttempted, WaitNoticeGithubRefused); err != nil || !ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked2.ID, failedAt, WaitNoticeGithubAttempted, WaitNoticeGithubRefused); err != nil || !ok {
 		t.Fatalf("refuse delivery: %t (%v)", ok, err)
 	}
 	if due, err := db.GitHubWaitNoticeDue(ctx); err != nil || len(due) != 0 {
@@ -1158,22 +1159,66 @@ func TestStampWaitNoticeGithubIdentityGuards(t *testing.T) {
 	parked := noticedWaitFixture(t, db, "org/gh-guard", failedAt)
 
 	// A different episode instant never stamps.
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt.Add(time.Second), "", WaitNoticeGithubAttempted); err != nil || ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt.Add(time.Second), "", WaitNoticeGithubAttempted); err != nil || ok {
 		t.Fatalf("foreign episode stamped: %t (%v)", ok, err)
 	}
 	// An unknown task never stamps and is not an error.
-	if ok, err := db.StampWaitNoticeGithub(ctx, "t-missing", failedAt, "", WaitNoticeGithubAttempted); err != nil || ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, "t-missing", failedAt, "", WaitNoticeGithubAttempted); err != nil || ok {
 		t.Fatalf("missing task stamped: %t (%v)", ok, err)
 	}
 	// Invalid state vocabulary is rejected.
-	if _, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", "maybe"); err == nil {
+	if _, _, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", "maybe"); err == nil {
 		t.Fatal("invalid delivery state accepted")
 	}
-	if _, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", "0"); err == nil {
+	if _, _, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", "0"); err == nil {
 		t.Fatal("non-positive comment id accepted as delivery state")
 	}
 	// The valid claim still lands after the refusals above.
-	if ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
 		t.Fatalf("valid claim: %t (%v)", ok, err)
+	}
+}
+
+// The replay lifecycle is bounded at the persistence boundary: the claimed
+// replay stays selected for its read-back-only reconciliation, parking it
+// after a conclusive absence closes the selection, and the transition guard
+// refuses to re-arm the parked delivery or replay a settled state.
+func TestGitHubWaitNoticeReplayClaimAndParkAreTerminal(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	failedAt := time.Now().UTC().Add(-2 * time.Hour)
+	parked := noticedWaitFixture(t, db, "org/gh-replay", failedAt)
+
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, "", WaitNoticeGithubAttempted); err != nil || !ok {
+		t.Fatalf("claim delivery: %t (%v)", ok, err)
+	}
+	// The claimed replay stays selected: its reconciliation is read-back
+	// only, but the state is live.
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubAttempted, WaitNoticeGithubReplaying); err != nil || !ok {
+		t.Fatalf("claim replay: %t (%v)", ok, err)
+	}
+	if due, err := db.GitHubWaitNoticeDue(ctx); err != nil || len(due) != 1 {
+		t.Fatalf("replaying selection: %+v (%v)", due, err)
+	}
+	// The replaying state may never go back to the initial claim.
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubReplaying, WaitNoticeGithubAttempted); err == nil || ok {
+		t.Fatalf("replaying re-armed the initial claim: %t (%v)", ok, err)
+	}
+	// Conclusive absence parks the unresolved replay; the selection drops
+	// the episode and no CAS re-arms the parked delivery.
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubReplaying, WaitNoticeGithubParked); err != nil || !ok {
+		t.Fatalf("park replay: %t (%v)", ok, err)
+	}
+	if due, err := db.GitHubWaitNoticeDue(ctx); err != nil || len(due) != 0 {
+		t.Fatalf("parked selection: %+v (%v)", due, err)
+	}
+	for _, to := range []string{WaitNoticeGithubAttempted, WaitNoticeGithubReplaying, WaitNoticeGithubRefused} {
+		if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubParked, to); err == nil || ok {
+			t.Fatalf("parked delivery re-armed to %q: %t (%v)", to, ok, err)
+		}
+	}
+	// Settling from the parked state is refused by the same guard.
+	if _, ok, err := db.StampWaitNoticeGithub(ctx, parked.ID, failedAt, WaitNoticeGithubParked, "99"); err == nil || ok {
+		t.Fatalf("parked delivery settled: %t (%v)", ok, err)
 	}
 }

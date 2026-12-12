@@ -28,16 +28,32 @@ import (
 //
 // Delivery identity is the wait-notice marker line below, rendered from the
 // task id and the episode's first-failure instant. The state machine is the
-// episode's own bookkeeping (store.WaitEpisode.NoticeGithub): the claim
-// stamps "attempted" durably before any POST, so a crash or an unknown
-// outcome can only be reconciled — the next pass reads the complete comment
-// listing back and settles on a marker match, or replays exactly once only
-// after absence is proven over a complete read and the live gates pass. A
-// definitive deterministic refusal parks the delivery permanently; every
-// other failure keeps the unknown state and waits for the next read-back.
+// episode's own bookkeeping (store.WaitEpisode.NoticeGithub), with the
+// remote write budget bounded at one initial POST plus one replay:
+//
+//   - the initial write is claimed durably ("" -> attempted) before any
+//     POST, and the claim returns the in-transaction snapshot the body
+//     renders from — a claim miss (episode ended, moved, or already
+//     claimed) or a claim read failure suppresses the write; there is no
+//     fallback to a stale poll snapshot;
+//   - an unknown initial outcome reconciles through the complete comment
+//     read-back: a marker match settles without any duplicate POST;
+//   - proven absence authorizes exactly one replay, claimed separately and
+//     atomically (attempted -> replaying) after the live repository and
+//     episode gates are re-checked past the slow read — the claim fences
+//     overlapping reconciliation passes, and only the claiming pass ever
+//     POSTs the replay;
+//   - the replay's own unknown outcome is also reconciled by read-back:
+//     found settles, and a conclusive absence parks the delivery
+//     (replaying -> parked) without issuing further POSTs; inconclusive
+//     reads keep the pure-read-only pause;
+//   - only a positively identified deterministic refusal (complete typed
+//     CLI evidence, gitexec.FailureClassOf) bypasses reconciliation; every
+//     unclassified or waitable failure stays on the read-back path.
+//
 // A notification failure never touches the task's execution: this pass runs
-// on the observe loop beside the response settlement, and its errors are
-// reported, not propagated into any recovery path.
+// on the observe loop beside the response settlement, its errors are joined
+// and reported, never propagated into any recovery path.
 
 // waitNoticeMarkerPrefix opens the reserved marker line that anchors one
 // episode's informational comment. Like the attention and audit markers it
@@ -121,38 +137,46 @@ func (p *Poller) publishWaitNotice(ctx context.Context, task store.Task) error {
 	if marker == "" {
 		return nil
 	}
-	if task.WaitEpisode.NoticeGithub == store.WaitNoticeGithubAttempted {
+	switch task.WaitEpisode.NoticeGithub {
+	case store.WaitNoticeGithubReplaying:
+		return p.reconcileWaitNoticeReplay(ctx, task, repo, marker)
+	case store.WaitNoticeGithubAttempted:
 		return p.reconcileWaitNotice(ctx, task, repo, marker)
+	default:
+		return p.attemptWaitNotice(ctx, task, repo, marker)
 	}
-	return p.attemptWaitNotice(ctx, task, repo, marker)
 }
 
 // attemptWaitNotice claims the episode's unknown-outcome state durably and
-// then POSTs once. The claim re-reads the episode inside the transaction,
-// so a delivery already claimed elsewhere, an episode that recovered or
-// moved on, or a stale snapshot can never reach a remote write. The body
-// renders from a fresh local read after the claim, so attempts that
-// advanced between the selection and the claim still report truthfully.
+// then POSTs once. The claim re-reads the episode inside the transaction and
+// returns that in-transaction snapshot: a claim miss — the episode ended,
+// moved to another episode, or another pass holds the claim — suppresses the
+// write, and a claim read failure surfaces as a named redacted diagnostic.
+// No poll snapshot is ever published past the claim.
 func (p *Poller) attemptWaitNotice(ctx context.Context, task store.Task, repo config.Repo, marker string) error {
 	firstFailedAt := task.WaitEpisode.FirstFailedAt
-	claimed, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+	current, claimed, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
 		"", store.WaitNoticeGithubAttempted)
-	if err != nil || !claimed {
-		return err
+	if err != nil {
+		return p.feedbackError("claim GitHub wait notice delivery", err)
 	}
-	if current, readErr := p.Store.Task(ctx, task.ID); readErr == nil && current.WaitEpisode != nil &&
-		current.WaitEpisode.FirstFailedAt.Equal(firstFailedAt) {
-		task = current
+	if !claimed {
+		return nil
 	}
-	return p.postWaitNotice(ctx, task, repo, marker, firstFailedAt)
+	return p.postWaitNotice(ctx, current, repo, marker, firstFailedAt, store.WaitNoticeGithubAttempted)
 }
 
-// reconcileWaitNotice settles an unknown-outcome attempt. The complete
-// comment listing is the conclusive read: a marker match settles without
-// any POST — whether the daemon's own attempt landed or the exact notice
-// was mirrored, the information is delivered and must never be duplicated —
-// and proven absence over the complete read allows exactly one guarded
-// replay. An inconclusive read keeps the unknown state for the next pass.
+// reconcileWaitNotice settles an unknown-outcome initial write. The complete
+// comment listing is the conclusive read: a marker match settles without any
+// POST — whether the daemon's own attempt landed or the exact notice was
+// mirrored, the information is delivered and must never be duplicated — and
+// proven absence over the complete read authorizes exactly one replay. The
+// replay is claimed only after the live gates are re-checked past the slow
+// read: the repository enable/feedback/identity gate is re-resolved, the
+// episode identity is re-read fresh, and both suppress the write without
+// spending the replay claim. The atomic claim (attempted -> replaying)
+// fences overlapping reconciliation passes; the claiming pass performs the
+// only replay POST and later passes reconcile by read-back alone.
 func (p *Poller) reconcileWaitNotice(ctx context.Context, task store.Task, repo config.Repo, marker string) error {
 	firstFailedAt := task.WaitEpisode.FirstFailedAt
 	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
@@ -161,14 +185,26 @@ func (p *Poller) reconcileWaitNotice(ctx context.Context, task store.Task, repo 
 	}
 	for _, comment := range comments {
 		if commentHasWaitNoticeMarker(comment.Body, marker) {
-			_, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
-				store.WaitNoticeGithubAttempted, strconv.FormatInt(comment.ID, 10))
-			return err
+			if _, _, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+				store.WaitNoticeGithubAttempted, strconv.FormatInt(comment.ID, 10)); err != nil {
+				return p.feedbackError("settle GitHub wait notice", err)
+			}
+			return nil
 		}
 	}
-	// Absence is proven. The replay still answers the live gates: the
-	// episode is re-read immediately before the single POST, so a recovery
-	// confirmed between the read-back and the write drops the stale notice.
+	// Absence is proven over the complete read. The replay still answers the
+	// live gates before any write: the repository gate is re-resolved — a
+	// channel disabled or renamed during the lookup suppresses the replay
+	// without spending its claim — and the episode is re-read fresh, so a
+	// recovery or an episode change confirmed between the read-back and the
+	// write drops the stale notice.
+	fresh, err := p.Resolve(ctx, task.Repo)
+	if err != nil {
+		return p.feedbackError("re-resolve repository before GitHub wait notice replay", err)
+	}
+	if !fresh.Enabled || !fresh.GitHubCommentFeedback || !strings.EqualFold(fresh.Repo, task.Repo) {
+		return nil
+	}
 	current, err := p.Store.Task(ctx, task.ID)
 	if err != nil {
 		return p.feedbackError("re-read task before GitHub wait notice replay", err)
@@ -177,32 +213,74 @@ func (p *Poller) reconcileWaitNotice(ctx context.Context, task store.Task, repo 
 		!current.WaitEpisode.FirstFailedAt.Equal(firstFailedAt) {
 		return nil
 	}
-	return p.postWaitNotice(ctx, current, repo, marker, firstFailedAt)
+	claimed, ok, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+		store.WaitNoticeGithubAttempted, store.WaitNoticeGithubReplaying)
+	if err != nil {
+		return p.feedbackError("claim GitHub wait notice replay", err)
+	}
+	if !ok {
+		// Another pass holds the replay claim, or the episode moved on: the
+		// fence held, so this pass must not write.
+		return nil
+	}
+	return p.postWaitNotice(ctx, claimed, fresh, marker, firstFailedAt, store.WaitNoticeGithubReplaying)
 }
 
-// postWaitNotice performs the single POST and records its outcome. A
-// definitive deterministic refusal parks the delivery permanently with the
-// phase-named, redacted cause in the log; every other failure leaves the
-// unknown state so the next pass reconciles through the marker read-back.
-// The return value never reaches a recovery path: a notification error is
+// reconcileWaitNoticeReplay reconciles a claimed replay by read-back alone:
+// this state never issues a POST. A marker match settles the delivery; a
+// conclusive absence means the replay did not deliver and its write budget
+// is spent, so the delivery parks without issuing further POSTs; an
+// inconclusive read keeps the pure-read-only pause for the next pass.
+func (p *Poller) reconcileWaitNoticeReplay(ctx context.Context, task store.Task, repo config.Repo, marker string) error {
+	firstFailedAt := task.WaitEpisode.FirstFailedAt
+	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return p.feedbackError("read back GitHub wait notice replay", err)
+	}
+	for _, comment := range comments {
+		if commentHasWaitNoticeMarker(comment.Body, marker) {
+			if _, _, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+				store.WaitNoticeGithubReplaying, strconv.FormatInt(comment.ID, 10)); err != nil {
+				return p.feedbackError("settle GitHub wait notice replay", err)
+			}
+			return nil
+		}
+	}
+	if _, _, err := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+		store.WaitNoticeGithubReplaying, store.WaitNoticeGithubParked); err != nil {
+		return p.feedbackError("park GitHub wait notice replay", err)
+	}
+	return nil
+}
+
+// postWaitNotice performs the single POST of the current write stage and
+// records its outcome. Only a positively identified deterministic refusal
+// — complete typed CLI evidence — bypasses reconciliation and closes the
+// delivery; every unknown, waitable or unclassified outcome leaves the
+// from-state so the next pass reconciles through the marker read-back, and
+// the replaying state never writes again regardless of its outcome. The
+// return value never reaches a recovery path: a notification error is
 // reported and the daemon's automatic recovery proceeds regardless.
-func (p *Poller) postWaitNotice(ctx context.Context, task store.Task, repo config.Repo, marker string, firstFailedAt time.Time) error {
+func (p *Poller) postWaitNotice(ctx context.Context, task store.Task, repo config.Repo,
+	marker string, firstFailedAt time.Time, fromState string) error {
 	comment, err := p.GitHub.PostComment(ctx, repo, task.IssueNumber,
 		renderWaitNotice(task, marker, time.Now().UTC()))
 	if err != nil {
 		if class, ok := gitexec.FailureClassOf(err); ok && class == gitexec.FailureDeterministic {
-			_, refuseErr := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
-				store.WaitNoticeGithubAttempted, store.WaitNoticeGithubRefused)
-			if refuseErr != nil {
+			if _, _, refuseErr := p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+				fromState, store.WaitNoticeGithubRefused); refuseErr != nil {
 				return errors.Join(p.feedbackError("post GitHub wait notice", err), refuseErr)
 			}
-			// Refused — or the episode moved on and there is nothing left to
-			// refuse. Either way the delivery is finished; the post failure is
-			// reported once and the selection drops the episode.
+			// Positively refused — or the episode moved on and there is
+			// nothing left to refuse. Either way the delivery is finished;
+			// the post failure is reported once and the selection drops the
+			// episode.
 			return p.feedbackError("post GitHub wait notice", err)
 		}
-		// Unknown or waitable outcome: the attempt is durable even if GitHub
-		// accepted the comment before the failure. The next pass reads back.
+		// Unknown, waitable or unclassified outcome: the attempt is durable
+		// even if GitHub accepted the comment before the failure, and the
+		// from-state keeps the read-back reconciliation — for the replaying
+		// state that reconciliation is read-back only, never another POST.
 		return p.feedbackError("post GitHub wait notice", err)
 	}
 	if comment.ID <= 0 {
@@ -210,8 +288,8 @@ func (p *Poller) postWaitNotice(ctx context.Context, task store.Task, repo confi
 		// settles it on the next pass exactly like any unknown outcome.
 		return errors.New("GitHub did not return a comment ID after posting the wait notice")
 	}
-	_, err = p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
-		store.WaitNoticeGithubAttempted, strconv.FormatInt(comment.ID, 10))
+	_, _, err = p.Store.StampWaitNoticeGithub(ctx, task.ID, firstFailedAt,
+		fromState, strconv.FormatInt(comment.ID, 10))
 	return err
 }
 

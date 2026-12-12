@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
@@ -459,3 +460,290 @@ func TestParkedWaitProducesNoReconcileAttentionOrAudit(t *testing.T) {
 	}
 }
 
+
+// flipResolver counts Resolve calls and hands out the caller's snapshots in
+// order, so a repository gate can flip deterministically between the pass
+// start and the post-lookup re-check.
+func flipResolver(t *testing.T, snapshots ...config.Repo) func(context.Context, string) (config.Repo, error) {
+	t.Helper()
+	var calls int
+	return func(_ context.Context, ref string) (config.Repo, error) {
+		snapshot := snapshots[min(calls, len(snapshots)-1)]
+		calls++
+		snapshot.Repo = ref
+		return snapshot, nil
+	}
+}
+
+func enabledRepo() config.Repo {
+	return config.Repo{Enabled: true, GitHubCommentFeedback: true,
+		AuthorizedResponders: []string{"maintainer", "daemon-bot"}}
+}
+
+// Stale writes are suppressed on every path: an episode that ends during
+// the slow lookup or before the send never publishes, a read failure before
+// the send fails closed with a named redacted diagnostic, and an episode
+// that already ended before the pass leaves nothing selected. The replay
+// claim is never spent by a suppressed write.
+func TestGitHubWaitNoticeSuppressesStaleWrites(t *testing.T) {
+	failedAt := time.Now().UTC().Add(-2 * time.Hour)
+	ctx, db, _, parked := waitNoticeFixture(t, failedAt)
+	host := &fakeGitHub{dropFailedPost: true, postError: errors.New("gh: connection reset while posting")}
+	poller := &Poller{Store: db, GitHub: host, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err == nil {
+		t.Fatal("the ambiguous initial write must surface as an error")
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != store.WaitNoticeGithubAttempted {
+		t.Fatalf("delivery state = %q, want attempted", got)
+	}
+
+	// The episode ends inside the slow read-back window: absence is proven,
+	// but the fresh re-read before the send finds the episode gone and
+	// suppresses the replay without spending its claim.
+	host.onComments = func() {
+		current, err := db.Task(ctx, parked.ID)
+		if err == nil && current.WaitEpisode != nil {
+			current.ExternalWait = nil
+			current.WaitDue = time.Time{}
+			current.WaitEpisode = nil
+			if err := db.Change(ctx, func(tx *store.Tx) error { return tx.SaveTask(&current) }); err != nil {
+				t.Errorf("end episode during lookup: %v", err)
+			}
+		}
+	}
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatalf("ended-during-lookup tick: %v", err)
+	}
+	if host.posts != 1 {
+		t.Fatalf("posts = %d, want the ambiguous initial write only", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != "" {
+		t.Fatalf("delivery state = %q, want the cleared episode", got)
+	}
+
+	// A read failure before the send fails closed: the fresh re-read after
+	// an accepted-looking lookup errors and no write is issued, with the
+	// phase named in a redacted single-line diagnostic.
+	failedAt2 := time.Now().UTC().Add(-2 * time.Hour)
+	ctx2, db2, path2, parked2 := waitNoticeFixture(t, failedAt2)
+	host2 := &fakeGitHub{dropFailedPost: true, postError: errors.New("gh: connection reset while posting")}
+	poller2 := &Poller{Store: db2, GitHub: host2, Resolve: repoResolver(true)}
+	if err := poller2.Tick(ctx2); err == nil {
+		t.Fatal("the ambiguous initial write must surface as an error")
+	}
+	host2.onComments = func() { _ = db2.Close() }
+	err2 := poller2.Tick(ctx2)
+	if err2 == nil {
+		t.Fatal("the failed fresh re-read must surface as an error")
+	}
+	if !strings.Contains(err2.Error(), "re-read task before GitHub wait notice replay") {
+		t.Fatalf("read failure must name its phase: %v", err2)
+	}
+	if host2.posts != 1 {
+		t.Fatalf("posts = %d, want no write past the failed re-read", host2.posts)
+	}
+	// The fixture store is closed by the injected read failure: reopen the
+	// same database to read the persisted delivery state back.
+	reopened, err := store.Open(path2, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if got := waitNoticeDeliveryState(t, reopened, parked2.ID); got != store.WaitNoticeGithubAttempted {
+		t.Fatalf("delivery state = %q, want attempted with the replay unspent", got)
+	}
+
+	// An episode that already ended before any pass selects nothing.
+	failedAt3 := time.Now().UTC().Add(-2 * time.Hour)
+	ctx3, db3, _, parked3 := waitNoticeFixture(t, failedAt3)
+	host3 := &fakeGitHub{}
+	poller3 := &Poller{Store: db3, GitHub: host3, Resolve: repoResolver(true)}
+	if _, err := db3.RetryExternalWait(ctx3, parked3.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry now: %v", err)
+	}
+	admitted, ok, err := db3.Claim(ctx3, 1, []string{testRepo})
+	if err != nil || !ok || admitted.ID != parked3.ID {
+		t.Fatalf("recovery admission: %t (%v)", ok, err)
+	}
+	if _, err := db3.ClearWaitEpisode(ctx3, admitted); err != nil {
+		t.Fatalf("proven progress clears the episode: %v", err)
+	}
+	if err := poller3.Tick(ctx3); err != nil {
+		t.Fatalf("ended-before-send tick: %v", err)
+	}
+	if host3.posts != 0 {
+		t.Fatalf("posts = %d, want silence for the ended episode", host3.posts)
+	}
+}
+
+// The repository enable/feedback/identity gate is re-checked live after the
+// slow comment read-back and before the replay send: a channel disabled
+// during the lookup suspends the replay without spending its claim, and the
+// notice publishes once the gate holds again.
+func TestGitHubWaitNoticeGateChangeDuringLookupSuspendsReplay(t *testing.T) {
+	failedAt := time.Now().UTC().Add(-2 * time.Hour)
+	ctx, db, _, parked := waitNoticeFixture(t, failedAt)
+	host := &fakeGitHub{dropFailedPost: true, postError: errors.New("gh: connection reset while posting")}
+	// Resolve order across the two ticks: pass-start (enabled), the
+	// ambiguous initial write; then pass-start (enabled), read-back, the
+	// post-lookup re-check (disabled).
+	resolver := flipResolver(t, enabledRepo(), enabledRepo(), config.Repo{Enabled: true})
+	poller := &Poller{Store: db, GitHub: host, Resolve: resolver}
+	if err := poller.Tick(ctx); err == nil {
+		t.Fatal("the ambiguous initial write must surface as an error")
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != store.WaitNoticeGithubAttempted {
+		t.Fatalf("delivery state = %q, want attempted", got)
+	}
+
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatalf("gate-flip tick: %v", err)
+	}
+	if host.posts != 1 {
+		t.Fatalf("posts = %d, want no replay past the flipped gate", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != store.WaitNoticeGithubAttempted {
+		t.Fatalf("delivery state = %q, want attempted with the replay claim unspent", got)
+	}
+
+	// The gate holding again completes the cycle: proven absence, live
+	// gates, one claimed replay, settled.
+	host.postError = nil
+	host.dropFailedPost = false
+	poller.Resolve = repoResolver(true)
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatalf("re-enabled tick: %v", err)
+	}
+	if host.posts != 2 {
+		t.Fatalf("posts = %d, want the single authorized replay", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != "10" {
+		t.Fatalf("delivery state = %q, want the replayed comment id 10", got)
+	}
+}
+
+// The replay write budget is one: a second ambiguous failure leaves the
+// claimed replay unsettled, the next conclusive read-back parks the
+// delivery without any further POST, and repeated empty or failed reads
+// never authorize another write.
+func TestGitHubWaitNoticeSecondAmbiguousWriteParks(t *testing.T) {
+	failedAt := time.Now().UTC().Add(-2 * time.Hour)
+	ctx, db, _, parked := waitNoticeFixture(t, failedAt)
+	host := &fakeGitHub{dropFailedPost: true, postError: errors.New("gh: connection reset while posting")}
+	poller := &Poller{Store: db, GitHub: host, Resolve: repoResolver(true)}
+
+	// The initial write and the single authorized replay both end
+	// ambiguously; the remote never accepted either.
+	for i := 0; i < 2; i++ {
+		if err := poller.Tick(ctx); err == nil {
+			t.Fatalf("ambiguous write tick %d: want an error", i)
+		}
+	}
+	if host.posts != 2 {
+		t.Fatalf("posts = %d, want the initial write plus the one replay", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != store.WaitNoticeGithubReplaying {
+		t.Fatalf("delivery state = %q, want replaying", got)
+	}
+
+	// The replay is reconciled by read-back only: conclusive absence parks
+	// the delivery without issuing further POSTs, and later empty reads
+	// never select the parked episode again.
+	host.postError = nil
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatalf("park tick: %v", err)
+	}
+	if host.posts != 2 {
+		t.Fatalf("posts = %d, want the replay reconciliation to stay read-only", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != store.WaitNoticeGithubParked {
+		t.Fatalf("delivery state = %q, want parked", got)
+	}
+	for i := 0; i < 2; i++ {
+		if err := poller.Tick(ctx); err != nil {
+			t.Fatalf("post-park tick %d: %v", i, err)
+		}
+	}
+	if host.posts != 2 {
+		t.Fatalf("post-park posts = %d, want the parked delivery to stay silent", host.posts)
+	}
+
+	// Failed reads after the unresolved replay keep the pure-read-only
+	// pause: no POST is issued and the delivery stays open for a later
+	// conclusive read.
+	failedAt2 := time.Now().UTC().Add(-2 * time.Hour)
+	ctx2, db2, _, parked2 := waitNoticeFixture(t, failedAt2)
+	host2 := &fakeGitHub{dropFailedPost: true, postError: errors.New("gh: connection reset while posting")}
+	poller2 := &Poller{Store: db2, GitHub: host2, Resolve: repoResolver(true)}
+	for i := 0; i < 2; i++ {
+		if err := poller2.Tick(ctx2); err == nil {
+			t.Fatalf("ambiguous write tick %d: want an error", i)
+		}
+	}
+	host2.postError = nil
+	host2.commentsError = errors.New("gh: connection reset while listing comments")
+	if err := poller2.Tick(ctx2); err == nil {
+		t.Fatal("the inconclusive read must surface as an error")
+	}
+	if host2.posts != 2 {
+		t.Fatalf("posts = %d, want no write past the inconclusive read", host2.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db2, parked2.ID); got != store.WaitNoticeGithubReplaying {
+		t.Fatalf("delivery state = %q, want the read-only replaying pause", got)
+	}
+	host2.commentsError = nil
+	if err := poller2.Tick(ctx2); err != nil {
+		t.Fatalf("park tick: %v", err)
+	}
+	if host2.posts != 2 {
+		t.Fatalf("posts = %d, want the conclusive absence to park without a write", host2.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db2, parked2.ID); got != store.WaitNoticeGithubParked {
+		t.Fatalf("delivery state = %q, want parked", got)
+	}
+}
+
+// A feedback response-poll failure does not suppress the informational
+// pass: both errors are joined, and an eligible notice still publishes.
+func TestGitHubWaitNoticeRunsDespiteResponsePollError(t *testing.T) {
+	failedAt := time.Now().UTC().Add(-2 * time.Hour)
+	ctx, db, _, parked := waitNoticeFixture(t, failedAt)
+	// An active task on another issue makes the response poll fail against
+	// the issue-guarded fake, independently of the notice delivery.
+	now := time.Now().UTC()
+	if err := db.CommitDiscovery(ctx, testRepo, now.Add(time.Minute), []store.Task{{
+		IssueKey: testRepo + "#7", Repo: testRepo, IssueNumber: 7, Title: "active task",
+		State: store.Queued, CreatedAt: now.Add(time.Minute),
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: testRepo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.IssueNumber != 7 {
+			continue
+		}
+		task.State = store.Running
+		if err := db.Change(ctx, func(tx *store.Tx) error { return tx.SaveTask(&task) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	host := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: host, Resolve: repoResolver(true)}
+	tickErr := poller.Tick(ctx)
+	if tickErr == nil {
+		t.Fatal("the response-poll failure must surface as an error")
+	}
+	if !strings.Contains(tickErr.Error(), "GitHub active task feedback") {
+		t.Fatalf("joined error must keep the poll failure: %v", tickErr)
+	}
+	if host.posts != 1 {
+		t.Fatalf("posts = %d, want the eligible notice despite the poll error", host.posts)
+	}
+	if got := waitNoticeDeliveryState(t, db, parked.ID); got != "10" {
+		t.Fatalf("delivery state = %q, want the posted comment id 10", got)
+	}
+}

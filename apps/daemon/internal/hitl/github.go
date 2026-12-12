@@ -58,14 +58,13 @@ type Poller struct {
 func (p *Poller) Name() string { return ChannelGitHubComment }
 
 func (p *Poller) Tick(ctx context.Context) error {
-	if err := settleResponses(ctx, p.Store, p, p.BeforeResolve); err != nil {
-		return err
-	}
-	// The informational wait-notice publication runs beside the response
-	// settlement on the same observe loop. Its errors are reported, never
-	// applied to a task: a notification failure cannot impede the daemon's
-	// automatic recovery.
-	return p.publishWaitNotices(ctx)
+	// The response settlement and the informational wait-notice publication
+	// are independent passes on the same observe loop: a failure in the
+	// feedback poll never suppresses the notice pass, and both errors are
+	// joined. Neither error is ever applied to a task: notification and
+	// settlement failures cannot impede the daemon's automatic recovery.
+	pollErr := settleResponses(ctx, p.Store, p, p.BeforeResolve)
+	return errors.Join(pollErr, p.publishWaitNotices(ctx))
 }
 
 func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {

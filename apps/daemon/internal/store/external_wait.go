@@ -70,15 +70,22 @@ type ExternalWait struct {
 
 // GitHub notice delivery states carried by WaitEpisode.NoticeGithub
 // (issue #455). The empty state has not attempted the episode's GitHub
-// comment yet; Attempted marks an attempt whose remote outcome is unknown,
-// so the next pass must reconcile through the marker read-back before any
-// replay; a positive decimal value records the delivered comment id and
-// Refused closes the episode's delivery after a definitive deterministic
-// refusal. Both terminal states leave the selection, so a settled or
-// refused notice never repeats across reprocessing and restarts.
+// comment yet; Attempted marks the initial write whose remote outcome is
+// unknown, so the next pass must reconcile through the marker read-back
+// before any replay; Replaying marks the single absence-authorized replay
+// claimed durably — its pass performs the only POST that state ever
+// issues, and later passes reconcile by read-back alone. A positive
+// decimal value records the delivered comment id; Refused closes the
+// delivery after a positively identified deterministic refusal; Parked
+// closes it after an unresolved replay. All three terminal states leave
+// the selection, so a settled, refused or parked notice never repeats
+// across reprocessing and restarts, and the POST budget stays bounded at
+// one initial write plus one replay.
 const (
 	WaitNoticeGithubAttempted = "attempted"
+	WaitNoticeGithubReplaying = "replaying"
 	WaitNoticeGithubRefused   = "refused"
+	WaitNoticeGithubParked    = "parked"
 )
 
 // WaitEpisode is the internal, non-public episode bookkeeping that survives
@@ -115,20 +122,56 @@ func (e *WaitEpisode) WaitNoticeGithubCommentID() int64 {
 }
 
 // waitNoticeGithubSettled reports whether the episode's GitHub notice
-// delivery reached a terminal state: a recorded comment id or a definitive
-// refusal. Only the two live states select for publication.
+// delivery reached a terminal state: a recorded comment id, a positively
+// identified refusal, or a parked unresolved replay. The three live states
+// (not attempted, unknown initial write, claimed replay) select for the
+// pass; only the replaying state is ever allowed to write again, and only
+// inside the pass that claims it.
 func (e *WaitEpisode) waitNoticeGithubSettled() bool {
-	return e.NoticeGithub != "" && e.NoticeGithub != WaitNoticeGithubAttempted
+	switch e.NoticeGithub {
+	case "", WaitNoticeGithubAttempted, WaitNoticeGithubReplaying:
+		return false
+	default:
+		return true
+	}
 }
 
 // validWaitNoticeGithubState accepts exactly the delivery-state vocabulary
-// the store persists: the two live states and a positive delivered id.
+// the store persists: the three live states and a positive delivered id.
 func validWaitNoticeGithubState(state string) bool {
-	if state == "" || state == WaitNoticeGithubAttempted || state == WaitNoticeGithubRefused {
+	switch state {
+	case "", WaitNoticeGithubAttempted, WaitNoticeGithubReplaying,
+		WaitNoticeGithubRefused, WaitNoticeGithubParked:
 		return true
 	}
 	id, err := strconv.ParseInt(state, 10, 64)
 	return err == nil && id > 0
+}
+
+// validWaitNoticeGithubTransition enforces the delivery state machine at
+// the persistence boundary, so a caller bug can never re-arm a terminal
+// delivery, replay an already settled state, or move a state the
+// publishing pass never owns:
+//
+//	""          -> attempted                     (initial claim)
+//	attempted   -> replaying                     (absence-authorized replay claim)
+//	attempted   -> refused                       (positively identified refusal)
+//	replaying   -> refused | parked              (refusal, or unresolved replay parked)
+//	attempted | replaying -> <positive id>       (read-back settlement)
+func validWaitNoticeGithubTransition(from, to string) bool {
+	if id, err := strconv.ParseInt(to, 10, 64); err == nil && id > 0 {
+		return from == WaitNoticeGithubAttempted || from == WaitNoticeGithubReplaying
+	}
+	switch {
+	case from == "" && to == WaitNoticeGithubAttempted:
+		return true
+	case from == WaitNoticeGithubAttempted && to == WaitNoticeGithubReplaying,
+		from == WaitNoticeGithubAttempted && to == WaitNoticeGithubRefused,
+		from == WaitNoticeGithubReplaying && to == WaitNoticeGithubRefused,
+		from == WaitNoticeGithubReplaying && to == WaitNoticeGithubParked:
+		return true
+	}
+	return false
 }
 
 // WaitGroupMember is one task's entry in a persisted needs-human cause
@@ -519,12 +562,18 @@ func (s *Store) NoticeDueExternalWaits(ctx context.Context, now time.Time, horiz
 }
 
 // GitHubWaitNoticeDue lists the tasks whose wait episode has already fired
-// its once-per-episode informational notice but whose GitHub comment
-// delivery has not reached a terminal state, ordered by task id for
-// deterministic processing. Selection reads the episode — the same bounded
-// wait substrate the notice stamp scans — so a restart finds the persisted
-// delivery state and never re-publishes a settled notice, while a recovered
-// wait's cleared episode leaves the selection entirely.
+// its once-per-episode informational notice and whose GitHub comment
+// delivery is still live: not attempted, an unknown-outcome initial write,
+// or a claimed replay awaiting its read-back, ordered by task id for
+// deterministic processing. The query's wait_episode_json<>'' predicate
+// bounds the scan in SQLite to rows carrying a live episode — parked or
+// mid-attempt tasks only, since recovery, terminal states and
+// deterministic pauses clear the episode together with its delivery state
+// — so the pass never loads settled, recovered or terminal rows and the
+// selection cannot grow beyond the wait set. Selection reads the episode,
+// the same bounded wait substrate the notice stamp scans, so a restart
+// finds the persisted delivery state and never re-publishes a settled
+// notice.
 func (s *Store) GitHubWaitNoticeDue(ctx context.Context) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+` FROM tasks
 		WHERE wait_episode_json<>'' ORDER BY id`)
@@ -550,55 +599,59 @@ func (s *Store) GitHubWaitNoticeDue(ctx context.Context) ([]Task, error) {
 // carries the same episode — the caller's first-failure instant — in the
 // expected prior delivery state, re-read inside the transaction exactly like
 // the notice stamp, so a concurrent park, claim, recovery or a second
-// publisher pass can never double-claim or advance a moved episode. ok is
-// false when the episode moved on, when the task is gone, or when the state
-// vocabulary is invalid; the caller must not write remotely then.
+// publisher pass can never double-claim or advance a moved episode. The
+// returned task is the in-transaction snapshot the write landed on — the
+// caller renders remote bodies from it, never from an older poll snapshot.
+// ok is false when the episode moved on, when the task is gone, or when the
+// state vocabulary is invalid; the caller must not write remotely then.
 func (s *Store) StampWaitNoticeGithub(ctx context.Context, taskID string,
-	firstFailedAt time.Time, from, to string) (bool, error) {
-	var stamped bool
+	firstFailedAt time.Time, from, to string) (Task, bool, error) {
+	var stamped Task
+	var ok bool
 	err := s.Change(ctx, func(tx *Tx) error {
 		var err error
-		stamped, err = tx.StampWaitNoticeGithub(taskID, firstFailedAt, from, to)
+		stamped, ok, err = tx.StampWaitNoticeGithub(taskID, firstFailedAt, from, to)
 		return err
 	})
-	return stamped, err
+	return stamped, ok, err
 }
 
 // StampWaitNoticeGithub is the transaction-scoped CAS behind the Store
 // variant, guarded by the current revision without bumping it: the delivery
 // state is episode bookkeeping, and the revision check alone keeps the write
 // from clobbering a concurrent park or clear.
-func (tx *Tx) StampWaitNoticeGithub(taskID string, firstFailedAt time.Time, from, to string) (bool, error) {
-	if !validWaitNoticeGithubState(from) || !validWaitNoticeGithubState(to) {
-		return false, fmt.Errorf("wait notice GitHub state %q or %q is not a delivery state", from, to)
+func (tx *Tx) StampWaitNoticeGithub(taskID string, firstFailedAt time.Time, from, to string) (Task, bool, error) {
+	if !validWaitNoticeGithubState(from) || !validWaitNoticeGithubState(to) ||
+		!validWaitNoticeGithubTransition(from, to) {
+		return Task{}, false, fmt.Errorf("wait notice GitHub state %q -> %q is not a delivery transition", from, to)
 	}
 	current, err := tx.Task(taskID)
 	if errors.Is(err, ErrNotFound) {
-		return false, nil
+		return Task{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return Task{}, false, err
 	}
 	episode := current.WaitEpisode
 	if episode == nil || episode.NoticeAt.IsZero() ||
 		!episode.FirstFailedAt.Equal(firstFailedAt) || episode.NoticeGithub != from {
-		return false, nil
+		return Task{}, false, nil
 	}
 	episode.NoticeGithub = to
 	encoded, err := encode(episode)
 	if err != nil {
-		return false, err
+		return Task{}, false, err
 	}
 	result, err := tx.Exec(`UPDATE tasks SET wait_episode_json=? WHERE id=? AND revision=?`,
 		encoded, taskID, current.Revision)
 	if err != nil {
-		return false, err
+		return Task{}, false, err
 	}
 	updated, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return Task{}, false, err
 	}
-	return updated == 1, nil
+	return current, updated == 1, nil
 }
 
 // NextExternalWaitDue reports the earliest next-attempt instant across the
