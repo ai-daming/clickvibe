@@ -329,4 +329,3 @@ func TestCancelledWaitingTaskRefusesDelivery(t *testing.T) {
 		t.Fatalf("only the peer may publish: %d", git.publishCalls)
 	}
 }
-
