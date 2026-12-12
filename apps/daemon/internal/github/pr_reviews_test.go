@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const (
@@ -577,7 +578,7 @@ func TestFindAuditReviewProvesAbsenceWithoutOwnershipRead(t *testing.T) {
 		{"no reviews at all", nil},
 		{"only unrelated reviews", []string{
 			auditReviewFixture(2, reviewTestHead, "COMMENTED", auditFixtureActor, "body\n"+auditReviewMarker+" trailing"),
-			auditReviewFixture(8, reviewTestHead, "APPROVED", "collaborator", auditReviewMarker+"\nsubsequent text"),
+			auditReviewFixture(8, reviewTestHead, "APPROVED", "collaborator", "a milestone body without the marker\n"),
 			auditReviewFixture(9, reviewTestOther, "CHANGES_REQUESTED", "collaborator", "plain review"),
 		}},
 	} {
@@ -599,6 +600,8 @@ func TestFindAuditReviewFailsClosedOnSameMarkerEvidence(t *testing.T) {
 		{"same marker still pending", auditReviewFixture(3, reviewTestHead, "PENDING", auditFixtureActor, marker)},
 		{"same marker with an unknown state", auditReviewFixture(6, reviewTestHead, "SUBMITTED", auditFixtureActor, marker)},
 		{"same marker with a missing ID", auditReviewFixture(0, reviewTestHead, "COMMENTED", auditFixtureActor, marker)},
+		{"identity-less row cannot rule out a marker", auditReviewFixture(0, reviewTestHead, "COMMENTED", "collaborator", "a plain review")},
+		{"same marker on a non-trailing standalone line", auditReviewFixture(13, reviewTestHead, "COMMENTED", "collaborator", "copied milestone\n"+marker+"\nmore prose")},
 		{"two reviews carry one marker", auditReviewEvidence(
 			auditReviewFixture(11, reviewTestHead, "COMMENTED", auditFixtureActor, marker),
 			auditReviewFixture(12, reviewTestHead, "APPROVED", auditFixtureActor, marker))},
@@ -614,9 +617,7 @@ func TestFindAuditReviewFailsClosedOnSameMarkerEvidence(t *testing.T) {
 			}
 			assertAuditLookupDiagnostic(t, "audit review lookup", err)
 			assertAuditMarkerNeverLeaked(t, err.Error())
-			if RetryableAuditRead(err) {
-				t.Fatalf("conflicting evidence is not a waitable read failure: %v", err)
-			}
+			assertDefinitiveAuditEvidence(t, err)
 		})
 	}
 }
@@ -644,6 +645,8 @@ func TestFindAuditReviewFailsClosedOnMalformedEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string
 	}{
+		{"json null envelope", `null`},
+		{"json null row cannot rule out a marker", `[null]`},
 		{"object instead of array", `{"id":9}`},
 		{"malformed json", `[{broken`},
 		{"invalid utf-8 in the page", "[" + string([]byte{0xff, 0xfe}) + "]"},
@@ -654,6 +657,7 @@ func TestFindAuditReviewFailsClosedOnMalformedEvidence(t *testing.T) {
 				t.Fatalf("got %+v; want a fail-closed lookup", got)
 			}
 			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+			assertDefinitiveAuditEvidence(t, err)
 		})
 	}
 }
@@ -686,29 +690,29 @@ func TestFindAuditReviewPaginationProof(t *testing.T) {
 func TestFindAuditReviewBoundedReadRetriesThenFailsTyped(t *testing.T) {
 	for _, tc := range []struct {
 		name, stderr string
-		retryable    bool
+		wantClass    gitexec.FailureClass
+		wantAttempts int
 	}{
-		{"transient listing failure", "gh: HTTP 502\n", true},
-		{"permanent listing failure", "gh: HTTP 404 Not Found\n", false},
+		{"transient listing failure", "gh: HTTP 502\n", gitexec.FailureWaitable, 3},
+		{"needs human listing failure", "gh: HTTP 401\n", gitexec.FailureNeedsHuman, 1},
+		{"permanent listing failure", "gh: HTTP 404 Not Found\n", gitexec.FailureDeterministic, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			steps := make([]reviewGHStep, 3)
+			steps := make([]reviewGHStep, tc.wantAttempts)
 			for i := range steps {
 				steps[i] = reviewGHStep{
 					args:   fmt.Sprintf("%s/reviews?per_page=100&page=1 --method GET", reviewTestPath),
 					stderr: tc.stderr,
 				}
 			}
-			if !tc.retryable {
-				steps = steps[:1]
-			}
 			_, err := auditReviewLookup(t, steps...)
 			var cli *commandError
 			if !errors.As(err, &cli) {
 				t.Fatalf("err lost the typed CLI cause: %v", err)
 			}
-			if cli.retryable() != tc.retryable || RetryableAuditRead(err) != tc.retryable {
-				t.Fatalf("retryable = %v, RetryableAuditRead = %v, want %v", cli.retryable(), RetryableAuditRead(err), tc.retryable)
+			class, ok := gitexec.FailureClassOf(err)
+			if !ok || class != tc.wantClass {
+				t.Fatalf("FailureClassOf = %q, %v; want %q with evidence", class, ok, tc.wantClass)
 			}
 			assertAuditLookupDiagnostic(t, "audit review lookup", err)
 			if !strings.Contains(err.Error(), "could not list reviews") {

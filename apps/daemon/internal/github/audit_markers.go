@@ -2,12 +2,12 @@ package github
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // Audit read-back is the prerequisite for the durable audit retry (issue
@@ -73,23 +73,20 @@ func (c *Client) verifyAuditMarkerOwnership(ctx context.Context, repo config.Rep
 		return fmt.Errorf("%s: could not resolve the publishing identity: %w", phase, err)
 	}
 	if author == "" || !strings.EqualFold(author, actor) {
-		return fmt.Errorf("%s: audit marker match was not authored by the publishing identity", phase)
+		return definitiveAuditEvidence(fmt.Errorf("%s: audit marker match was not authored by the publishing identity", phase))
 	}
 	return nil
 }
 
-// RetryableAuditRead is for the audit reconciliation lookups only. Never
-// apply it to a write. It reports whether a lookup failure is a bounded
-// waitable network read failure — the durable publisher retains its claim
-// and reschedules the read-back — as opposed to definitive conflicting or
-// malformed evidence, which prevents replay.
-func RetryableAuditRead(err error) bool {
-	if err == nil {
-		return false
-	}
-	var failure *commandError
-	if errors.As(err, &failure) {
-		return errors.Is(err, context.DeadlineExceeded) || failure.transient
-	}
-	return errors.Is(err, context.DeadlineExceeded) || isTransientCLIError(err.Error())
+// definitiveAuditEvidence marks an error as definitive conflicting or
+// malformed read-back evidence. The common handoff for every audit lookup
+// failure is gitexec.FailureClassOf: network read failures carry the CLI
+// evidence class through the typed *commandError (waitable, or needs_human
+// when only a repair resumes them), a deadline abort reports waitable, and
+// definitive evidence carries FailureDeterministic explicitly — so the
+// durable publisher retains its claim and reschedules the read-back for the
+// waitable and needs_human classes, and pauses with the phase and the
+// bounded redacted cause otherwise, never replaying.
+func definitiveAuditEvidence(err error) error {
+	return gitexec.WithFailureClass(err, gitexec.FailureDeterministic)
 }

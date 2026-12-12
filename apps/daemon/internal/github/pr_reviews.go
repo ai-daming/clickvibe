@@ -277,11 +277,14 @@ type AuditReviewLookup struct {
 // Found=true carries the single marker-and-commit match whose author was
 // verified against the publishing identity; Found=false with a nil error is
 // proven absence (the last page was short, so the listing was complete);
-// any error is inconclusive and never a replay candidate — a typed,
-// retryable, bounded redacted read failure (classify with
-// RetryableAuditRead), or definitive conflicting or malformed evidence
-// (wrong-commit or pending same-marker rows, duplicate matches, unknown
-// state or missing ID, undecodable pages, or the page limit reached).
+// any error is inconclusive and never a replay candidate — classify it with
+// gitexec.FailureClassOf: typed network read failures carry the CLI evidence
+// class, definitive conflicting or malformed evidence carries
+// FailureDeterministic explicitly (wrong-commit, pending, non-trailing or
+// duplicate same-marker rows, an unidentifiable row, unknown state,
+// undecodable pages, or the page limit reached). Every listed row must be
+// identifiable for the scan to rule out an existing marker at all: a JSON
+// null or identity-less row fails closed instead of passing as unrelated.
 func (c *Client) FindAuditReviewForReconciliation(ctx context.Context, repo config.Repo, pr int, commit, marker string) (AuditReviewLookup, error) {
 	if !validRepo(repo.Repo) || pr <= 0 || !merge.ValidCommitOID(commit) {
 		return AuditReviewLookup{}, errors.New("audit review lookup: a configured repository, positive PR number and full 40-hex reviewed commit are required")
@@ -303,32 +306,41 @@ func (c *Client) FindAuditReviewForReconciliation(ctx context.Context, repo conf
 		}
 		var reviews []prReviewResponse
 		if !utf8.Valid(out) || json.Unmarshal(out, &reviews) != nil || reviews == nil || len(reviews) > prReviewPageSize {
-			return AuditReviewLookup{}, errors.New("audit review lookup: invalid review page")
+			return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: invalid review page"))
 		}
 		for _, review := range reviews {
-			if !hasPRReviewMarker(review.Body, canonical) {
-				continue
-			}
-			switch {
-			case review.Commit != commit:
-				return AuditReviewLookup{}, errors.New("audit review lookup: audit marker is also bound to a different reviewed commit")
-			case review.State == "PENDING":
-				return AuditReviewLookup{}, errors.New("audit review lookup: audit marker also matches a pending review")
-			}
-			switch review.State {
-			case "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED":
-			default:
-				return AuditReviewLookup{}, errors.New("audit review lookup: matching review has an unknown state")
-			}
+			// A row without an identity cannot prove it is unrelated, so no
+			// absence may rest on it.
 			if review.ID <= 0 {
-				return AuditReviewLookup{}, errors.New("audit review lookup: matching review is missing an ID")
+				return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: GitHub returned an unidentifiable review"))
 			}
-			if id != 0 {
-				return AuditReviewLookup{}, errors.New("audit review lookup: audit marker matched multiple submitted reviews")
-			}
-			id, state = review.ID, review.State
-			if review.User != nil {
-				author = review.User.Login
+			// The marker grammar does not embed the commit, so a same-marker
+			// review is evidence about this marker wherever its line sits: the
+			// trailing line is the publisher's rendering and stays the only
+			// success shape, while the exact marker on a standalone non-trailing
+			// line is conflicting evidence, never a non-match.
+			switch {
+			case hasPRReviewMarker(review.Body, canonical):
+				switch {
+				case review.Commit != commit:
+					return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: audit marker is also bound to a different reviewed commit"))
+				case review.State == "PENDING":
+					return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: audit marker also matches a pending review"))
+				}
+				switch review.State {
+				case "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED":
+				default:
+					return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: matching review has an unknown state"))
+				}
+				if id != 0 {
+					return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: audit marker matched multiple submitted reviews"))
+				}
+				id, state = review.ID, review.State
+				if review.User != nil {
+					author = review.User.Login
+				}
+			case bodyHasAuditMarkerLine(review.Body, canonical):
+				return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: audit marker is also carried on a non-trailing review line"))
 			}
 		}
 		if len(reviews) < prReviewPageSize {
@@ -341,7 +353,7 @@ func (c *Client) FindAuditReviewForReconciliation(ctx context.Context, repo conf
 			return AuditReviewLookup{Found: true, ID: id, State: state}, nil
 		}
 	}
-	return AuditReviewLookup{}, errors.New("audit review lookup: review page limit reached")
+	return AuditReviewLookup{}, definitiveAuditEvidence(errors.New("audit review lookup: review page limit reached"))
 }
 
 func deniedPRReviewStatus(status int) bool {
