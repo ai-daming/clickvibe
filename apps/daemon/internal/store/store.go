@@ -43,6 +43,7 @@ var (
 
 type Store struct {
 	db                  *sql.DB
+	workerHomes         string
 	lock                *os.File
 	retention           int
 	watchMu             sync.Mutex
@@ -126,7 +127,7 @@ func open(path string, readOnly bool) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, workerHomes: abs + ".workers"}, nil
 }
 
 func (s *Store) Close() error {

@@ -8,6 +8,7 @@ import {
   TasksErrorCard,
 } from '@/features/cockpit/task-bits'
 import { useTasks } from '@/features/cockpit/use-tasks'
+import { RecommendationsLink } from './worker-recommendations'
 
 /**
  * `/attention`: the focused view over the same shared tasks query — every
@@ -25,6 +26,7 @@ export function AttentionPage() {
       <div className="mb-4 flex min-w-0 items-center gap-2">
         <BellRing aria-hidden className="size-5 shrink-0 text-primary" />
         <h1 className="text-lg font-semibold">Attention</h1>
+        <RecommendationsLink />
       </div>
 
       {query.isPending && query.error === null ? (
@@ -39,7 +41,7 @@ export function AttentionPage() {
         />
       ) : attention.length === 0 ? (
         <p className="text-sm text-muted-foreground" data-testid="attention-empty">
-          Nothing is waiting on a human decision right now.
+          No tasks are waiting on a human decision right now.
         </p>
       ) : (
         <TaskList tasks={attention} attentions={attentions} />

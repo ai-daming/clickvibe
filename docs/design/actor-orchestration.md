@@ -21,7 +21,7 @@
 
 实施时以下 6 条为不可违背的既定决策：
 
-1. **废除同步等待原语**：彻底删除 `cv-worker wait`、`cv-worker resume`、`cv-worker run`，只保留以下正交命令：`spawn`、`send`、`talk`、`team`、`abort`、`close`、`list/status/logs`。`send` 只承载 Lead 的正式派单或纠偏指令；`talk` 用于同一 Task 内任意 Actor 之间的自由沟通（Worker 可 `talk lead` 或 `talk` 同任务 Worker）。
+1. **废除同步等待原语**：不提供 `cv-worker wait`、`cv-worker resume`、`cv-worker run`。`send` 只承载 Lead 的正式派单或纠偏指令；`talk` 用于同一 Task 内任意 Actor 之间的自由沟通（Worker 可 `talk lead` 或 `talk` 同任务 Worker）。
 2. **`send` 为一等公民**：统一覆盖“对 `running` Worker 的实时 steering”与“对 `idle` Worker 的唤醒续跑”，消除 `send` 与 `resume` 的割裂及竞态窗口。
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
@@ -33,6 +33,17 @@
 ## 3. 核心领域模型：统一 `Actor + Mailbox`
 
 废除“一次 `run` = 一个一次性子进程”的抽象。一个 `Task` 拥有 **1 个 Lead Actor + N 个 Worker Actor**，两者在执行和通信层面**完全同构**。
+
+### Worker 跨任务身份与转正
+
+`spawn` 默认产生一个带长期编号（`W-…`）的实习生。`worker_id`（`w-…`）仍指一次派工的 Actor；`send`、`close`、`logs` 仍用它。结束一次派工不会清除个人目录或工作经历。升级前没有编号的 Actor 不按标签猜测归属。
+
+- Lead 可用 `cv-worker roster --search 支付` 查本项目可用人员最近一次匹配的工作，用 `cv-worker profile ID` 看名字和公开介绍，用 `cv-worker history ID` 看履历，追加 `--assignment w-…` 看该次摘要。履历检索使用 Issue 标题、派工标签和工作摘要，不把自我介绍当作经历。留言板开放时 `cv-board read --worker ID` 只选本项目里该编号的公开帖子。
+- `cv-worker spawn --identity ID --label LABEL --task-file PATH` 可再次邀请。支持用名字代替长期编号。上一派工必须已关闭；新派工有独立会话和工作树，Lead 仍动态指定工作。不注入历史，不自动优先邀请。
+- Worker 可以自行使用 `$CLICKVIBE_WORKER_HOME`（数据库路径后加 `.workers/<编号>`），用 `cv-worker history` 查自己的索引、`history show w-…` 查单次最新摘要（至多 2048 字符）、`session list` 按轮次查会话与 Run ID、`session log RUN_ID` 分段读自己的 NDJSON。按 stderr 上的 `--offset` 字节位置续读。`cv-board read --mine` 沿用留言板原有分页规则。个人目录不是独立的操作系统账号或沙箱。
+- `roster`、`history`、`session list` 每页 20 行，`--offset 20` 取下一页。可组合 `--repo`、`--issue`、`--search`、`--since`、`--until`、`--assignment`；日期按 UTC 自然日，RFC3339 结束时间不包含在内。
+- Lead 可自行决定是否用 `cv-worker recommend ID --reason TEXT` 推荐本任务合作过的实习生。管理员登录 Web Console → Attention → Worker 转正推荐，查看理由和履历后决定。通过会一并处理同一人的待审推荐；不通过只处理当前推荐，仍可继续合作或再次推荐。审批不唤醒已关闭会话，不阻塞交付。
+- 获批后下次开始工作时，Worker 会得知可以用 `cv-worker name NAME` 自行取名。命名后才可用 `cv-worker intro TEXT` 维护可选公开介绍，空字符串清除。名字唯一；长期编号和所有既有经历保持不变。
 
 ### 3.1 Actor 状态机
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 	"github.com/google/uuid"
 )
@@ -35,7 +37,18 @@ const (
 
 const helpText = `Usage: cv-worker <command> [arguments]
 
-  spawn --label LABEL --task-file PATH [--files a,b]
+  spawn --label LABEL --task-file PATH [--files a,b] [--identity ID]
+  roster [FILTERS]       Lead: available Workers, latest matching assignment in this project
+  profile ID_OR_NAME     Lead: public profile
+  history [ID_OR_NAME] [FILTERS]    Worker: own index; Lead: project resume by ID or name
+  history show ASSIGNMENT           Worker: assignment summary
+  session list [FILTERS]            Worker: my session turns with run IDs
+  session log RUN_ID [--offset BYTES]    Worker: raw log page; continuation on stderr
+  FILTERS: --repo OWNER/REPO --issue N --search TEXT --assignment ID --since DATE --until DATE --offset N
+    Newest first, 20 rows per page. Dates: YYYY-MM-DD (UTC, inclusive) or RFC3339 (end exclusive).
+  recommend ID --reason TEXT        Lead: recommend a collaborating intern for human approval
+  name NAME                         Worker: choose your name once approved
+  intro TEXT                        Named Worker: update your public introduction (empty clears it)
   send WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
   talk RECIPIENT (--message TEXT | --message-file PATH)
   team
@@ -204,6 +217,30 @@ func CLIStreams(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return fmt.Errorf("worker: %s", resp.Error)
 	}
 	switch req.Op {
+	case profileOp:
+		return json.NewEncoder(stdout).Encode(resp.Profile)
+	case nameOp, introOp, recommendOp:
+		return json.NewEncoder(stdout).Encode(map[string]bool{"ok": true})
+	case sessionsOp:
+		if req.TurnID > 0 {
+			if _, err := io.WriteString(stdout, resp.RawLog); err != nil {
+				return err
+			}
+			if resp.LogNotice != "" {
+				_, err = fmt.Fprintln(stderr, resp.LogNotice)
+			}
+			return err
+		}
+		if resp.Sessions == nil {
+			resp.Sessions = []store.WorkerSession{}
+		}
+		return json.NewEncoder(stdout).Encode(resp.Sessions)
+	case historyOp, rosterOp, resumeOp:
+		if len(resp.Assignments) == 0 {
+			_, err := fmt.Fprintln(stdout, "[]")
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(resp.Assignments)
 	case talkOp:
 		if resp.Talk == nil {
 			return errors.New("worker: daemon returned no talk result")
@@ -413,6 +450,13 @@ func cliRequest(op string, args []string) (Request, error) {
 		}
 	case "spawn":
 		taskFile := flags.String("task-file", "", "worker instructions file")
+		flags.Func("identity", "returning Worker identity", func(value string) error {
+			req.Identity = strings.TrimSpace(value)
+			if req.Identity == "" {
+				return errors.New("identity must not be empty")
+			}
+			return nil
+		})
 		files := flags.String("files", "", "comma-separated target files")
 		flags.StringVar(&req.Label, "label", "", "label")
 		if err := flags.Parse(args); err != nil {
@@ -531,6 +575,58 @@ func cliRequest(op string, args []string) (Request, error) {
 		id, err := cliWorkerID(flags.Args())
 		req.WorkerID = id
 		return req, err
+	case nameOp, introOp, profileOp:
+		if len(args) != 1 || (op != introOp && strings.TrimSpace(args[0]) == "") {
+			return req, fmt.Errorf("worker: %s requires one argument", op)
+		}
+		if op == profileOp {
+			req.Identity = args[0]
+		} else {
+			req.Prompt = args[0]
+		}
+	case recommendOp:
+		if len(args) != 3 || args[1] != "--reason" || strings.TrimSpace(args[2]) == "" {
+			return req, errors.New("worker: use recommend ID --reason TEXT")
+		}
+		req.Identity, req.Prompt = args[0], args[2]
+	case historyOp, rosterOp, sessionsOp:
+		if op == sessionsOp {
+			if len(args) >= 2 && args[0] == "log" {
+				runID, err := strconv.ParseInt(args[1], 10, 64)
+				flags.Int64Var(&req.Offset, "offset", 0, "byte offset")
+				if err != nil || runID <= 0 || flags.Parse(args[2:]) != nil || flags.NArg() != 0 || req.Offset < 0 {
+					return req, errors.New("worker: use session log RUN_ID [--offset BYTES]")
+				}
+				req.TurnID = runID
+				return req, nil
+			}
+			if len(args) == 0 || args[0] != "list" {
+				return req, errors.New("worker: use session list or session log RUN_ID")
+			}
+			args = args[1:]
+		}
+		filter := &store.WorkerFilter{}
+		req.Filter = filter
+		if op == historyOp && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			if args[0] == "show" && len(args) == 2 && args[1] != "" {
+				filter.Assignment = args[1]
+				return req, nil
+			}
+			req.Op, req.Identity, args = resumeOp, args[0], args[1:]
+		}
+		flags.Int64Var(&filter.Offset, "offset", 0, "entries to skip")
+		flags.StringVar(&filter.Repo, "repo", "", "project")
+		flags.IntVar(&filter.Issue, "issue", 0, "issue number")
+		flags.StringVar(&filter.Search, "search", "", "text")
+		flags.StringVar(&filter.Assignment, "assignment", "", "assignment")
+		flags.StringVar(&filter.Since, "since", "", "start date")
+		flags.StringVar(&filter.Until, "until", "", "end date")
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 || filter.Offset < 0 || filter.Issue < 0 {
+			return req, fmt.Errorf("worker: invalid %s filters", op)
+		}
 	case "list":
 		if err := flags.Parse(args); err != nil {
 			return req, err

@@ -315,6 +315,7 @@ describe('AttentionPage markup', () => {
     const markup = render(<AttentionPage />)
     expect(markup).toContain('data-testid="attention-page"')
     expect(markup).toContain('>Attention</h1>')
+    expect(markup).toContain('href="/worker-recommendations"')
     expect(markup).toContain('task-item-t-old')
     expect(markup).not.toContain('task-item-t-run')
     // Rows are route links into the lazy task-detail console (the placeholder

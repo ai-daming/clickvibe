@@ -25,11 +25,14 @@ type BoardPost struct {
 // BoardQuery selects board posts. Before is an exclusive order-key cursor on
 // (published_at,id); zero disables it. Limit is clamped by callers.
 type BoardQuery struct {
-	Repo   string
-	Issue  int
-	Query  string
-	Limit  int
-	Before int64
+	WorkerIdentity string
+	AuthorRole     string
+	AuthorID       string
+	Repo           string
+	Issue          int
+	Query          string
+	Limit          int
+	Before         int64
 }
 
 // InsertBoardPost atomically stores one post, assigning its ID and UTC
@@ -88,6 +91,23 @@ func (s *Store) BoardOrigin(ctx context.Context, taskID, role, actorID string, r
 func (s *Store) BoardPosts(ctx context.Context, q BoardQuery) ([]BoardPost, error) {
 	conditions := []string{"repo=?"}
 	args := []any{q.Repo}
+	if q.WorkerIdentity != "" {
+		conditions = append(conditions, `author_role='worker' AND author_id IN (SELECT id FROM task_actors WHERE role='worker' AND worker_identity=?)`)
+		args = append(args, q.WorkerIdentity)
+	}
+	if q.AuthorRole != "" {
+		conditions = append(conditions, "author_role=?")
+		args = append(args, q.AuthorRole)
+		if q.AuthorRole == "worker" {
+			conditions = append(conditions, `(author_id=? OR author_id IN (
+				SELECT id FROM task_actors WHERE role='worker' AND worker_identity<>''
+				AND worker_identity=(SELECT worker_identity FROM task_actors WHERE id=?)))`)
+			args = append(args, q.AuthorID, q.AuthorID)
+		} else {
+			conditions = append(conditions, "author_id=?")
+			args = append(args, q.AuthorID)
+		}
+	}
 	if q.Issue != 0 {
 		conditions = append(conditions, "issue=?")
 		args = append(args, q.Issue)

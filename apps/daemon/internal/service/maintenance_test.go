@@ -180,6 +180,19 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 		return path
 	}
 	mergedDiagnostic, pausedDiagnostic := diagnosticPath(merged), diagnosticPath(paused)
+	retained := filepath.Join(filepath.Dir(activeLog.Run.LogPath), "run-100-worker.ndjson")
+	if err := os.WriteFile(retained, []byte("personal history"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&store.Actor{ID: "w-retained", TaskID: active.ID, Role: "worker", WorkerIdentity: "W-retained"}); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO actor_turns(id,task_id,actor_id,turn_index,trigger_kind,status,log_path,started_at,finished_at) VALUES(100,?,'w-retained',1,'initial','done',?,1,2)`, active.ID, retained)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	moveTask(merged, store.Merged)
 	moveTask(paused, store.Reconcile)
 	moveTask(active, store.Merged)
@@ -236,6 +249,13 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 		t.Fatalf("worker cleanup did not wait for the active run: %v", workerCleanups)
 	}
 	checkMaintenancePaths(t, false, worktree(active), activeLog.Run.LogPath)
+	checkMaintenancePaths(t, true, retained)
+	if run, err := db.Run(ctx, active.ID, 100); err != nil || run.LogPath != retained {
+		t.Fatalf("lost Worker log: %+v %v", run, err)
+	}
+	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 0 {
+		t.Fatalf("cleanup loop: %+v %v", tasks, err)
+	}
 	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath, pausedDiagnostic)
 	if _, err := db.UpdateTask(ctx, paused.ID, store.Reconcile, func(task *store.Task) error {
 		task.State = store.Cancelled

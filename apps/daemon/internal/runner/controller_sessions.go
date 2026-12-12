@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -96,8 +98,16 @@ func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	}
 	if rt.actor.ID == c.leadID {
 		cfg.Env = c.config.LeadEnv
-	} else if rt.actor.Role == "worker" && c.workerEnv != nil {
-		cfg.Env = c.workerEnv(rt.actor)
+	} else if rt.actor.Role == "worker" {
+		if c.workerEnv != nil {
+			cfg.Env = maps.Clone(c.workerEnv(rt.actor))
+		}
+		if rt.actor.WorkerIdentity != "" {
+			if cfg.Env == nil {
+				cfg.Env = make(map[string]string)
+			}
+			cfg.Env["CLICKVIBE_WORKER_HOME"] = c.config.Store.WorkerHome(rt.actor.WorkerIdentity)
+		}
 	}
 	cfg.BoardIdentity = BoardIdentity{TaskID: c.task.ID, Role: rt.actor.Role, ActorID: rt.actor.ID}
 	return cfg
@@ -519,6 +529,25 @@ func (c *TaskController) hasFreshLeadReply(previous *store.ActorTurn) (bool, err
 	return true, nil
 }
 
+func prepareWorkerHome(home string) error {
+	root := filepath.Dir(home)
+	state, err := openManagedState(filepath.Dir(root), config.Proxy{})
+	if err != nil {
+		return err
+	}
+	defer state.Close()
+	homes, err := openManagedDir(state, filepath.Base(root), true, config.Proxy{})
+	if err != nil {
+		return err
+	}
+	defer homes.Close()
+	personal, err := openManagedDir(homes, filepath.Base(home), true, config.Proxy{})
+	if err != nil {
+		return err
+	}
+	return personal.Close()
+}
+
 func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64, seedLead bool, worker *workerTurnDispatch) error {
 	if worker != nil {
 		worker.handoff = c.handoffSignal
@@ -549,6 +578,11 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 	pi := raw && cfg.Role.Backend == "pi" && rawDriver.cli.PiTurns != nil
 	work := func(ctx context.Context, driver SessionDriver) error {
 		if initialize {
+			if home := cfg.Env["CLICKVIBE_WORKER_HOME"]; home != "" {
+				if err := prepareWorkerHome(home); err != nil {
+					return workerDispatchError{phase: "Worker personal directory", cause: err}
+				}
+			}
 			startCtx := ctx
 			if pi {
 				var cancel context.CancelFunc

@@ -142,6 +142,9 @@ func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, erro
 		}
 		roots = append(roots, writable)
 	}
+	if home := cfg.Env["CLICKVIBE_WORKER_HOME"]; home != "" {
+		roots = append(roots, home)
+	}
 	if cfg.managed.goCache != "" {
 		roots = append(roots, cfg.managed.goCache, cfg.managed.tempDir)
 	}
