@@ -63,6 +63,9 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 		if r.DeliveredAt == 0 {
 			r.DeliveredAt = in.SentAt
 		}
+		if r.DeliveredMessageID == "" {
+			r.DeliveredMessageID = in.DeliveredMessageID
+		}
 		return nil
 	case "bound":
 		if !bearer || in.Actor != r.Origin.Requester || r.Status != statusCompleted || r.IssueKey == "" {
@@ -90,11 +93,19 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 		in.SentAt = nowMilli()
 	}
 	if in.Kind == "message" && bearer && len(in.Attachments) == 0 {
-		text := strings.ToLower(strings.TrimRight(strings.TrimSpace(in.Text), "。！.!"))
+		text := normalizeDecisionText(in.Text)
 		if intakeagent.ExplicitCancellation(text) {
 			in.Kind, in.Revision = "cancel", r.Revision
 		} else if kind := chatActions[text]; kind != "" {
 			in.Kind, in.Revision = kind, r.Revision
+		} else if r.Status == statusAwaitingConfirmation && strings.HasPrefix(r.Origin.Connector, "feishu:") &&
+			approvesDisplayedScope(text) {
+			// An unambiguous natural-language approval of the displayed
+			// scope selects the confirm action only. It is bound to Feishu
+			// origins, whose events the bridge verifies; other connectors
+			// keep the fixed confirmation map. Every authorization check
+			// stays in applyDecision.
+			in.Kind, in.Revision = "confirm", r.Revision
 		}
 	}
 	if in.Kind == "message" {
@@ -144,6 +155,10 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	// A replacement input supersedes any in-flight attempt durably before the
 	// revision increments, keeping its recorded interruption timestamps stable.
 	r.closeRunningRuns(runInterrupted, "已收到新的需求输入，上次尝试未完成")
+	// A new discussion turn is a scope change: the previously approved
+	// create operation loses its dispatchable journal together with its
+	// approval, so no later approval can ever send the old persisted body.
+	clearCreateJournal(r)
 	r.Revision++
 	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
 	r.ApprovedID, r.ApprovedRevision = "", 0
@@ -156,11 +171,20 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 }
 
 func (r *record) clearOffer() {
-	r.DeliveryID, r.DeliveredAt, r.OfferAt = "", 0, 0
+	r.DeliveryID, r.DeliveredAt, r.OfferAt, r.DeliveredMessageID = "", 0, 0, ""
 }
 
 func (r record) followsDelivery(in Input) bool {
 	return r.DeliveryID != "" && r.DeliveredAt > 0 && in.SentAt > r.DeliveredAt && in.SentAt <= nowMilli()+30000
+}
+
+// confirmsCurrentPrompt keeps explicit reply anchors honest: a non-empty
+// parent must name the prompt that is currently awaiting confirmation, so a
+// quote of any superseded or unknown message cannot authorize the displayed
+// scope. An empty parent is an ordinary same-thread reply — and the only
+// form legacy bridges send — and stays usable.
+func confirmsCurrentPrompt(r *record, in Input) bool {
+	return in.ParentMessageID == "" || in.ParentMessageID == r.DeliveredMessageID
 }
 
 func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error {
@@ -169,7 +193,8 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 	}
 	switch in.Kind {
 	case "confirm":
-		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) {
+		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) ||
+			!confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict
 		}
 		r.Pending = pendingSummary
@@ -190,6 +215,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.Status, r.Pending, r.Error = statusCancelled, "", ""
 		r.ApprovedID, r.ApprovedRevision = "", 0
+		clearCreateJournal(r)
 		r.clearOffer()
 		row.NextAt = 0
 		return nil

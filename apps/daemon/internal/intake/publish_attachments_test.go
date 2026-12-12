@@ -34,7 +34,7 @@ func (g *intakePublishFixture) UploadIntakeAttachment(_ context.Context, _ confi
 	return testAssetURL, nil
 }
 
-func (g *intakePublishFixture) CreateIssue(_ context.Context, _ config.Repo, _, body string) (github.CreatedIssue, error) {
+func (g *intakePublishFixture) CreateIntakeIssue(_ context.Context, _ config.Repo, _, body string) (github.CreatedIssue, error) {
 	g.issueCalls++
 	g.issueBody = body
 	return github.CreatedIssue{Number: 42, URL: "https://github.com/acme/app/issues/42"}, g.issueErr

@@ -15,7 +15,15 @@ import (
 )
 
 type IssueClient interface {
-	CreateIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
+	// CreateIntakeIssue is the single instrumented POST for intake issue
+	// creation. errors.Is(err, github.ErrIntakeIssueUnsent) positively proves
+	// the request never began and is the only typed basis for one automatic
+	// retry; every other outcome is ambiguous and must reconcile first.
+	CreateIntakeIssue(context.Context, config.Repo, string, string) (codehost.CreatedIssue, error)
+	// FindIntakeIssuesForReconciliation is the bounded pure marker lookup for
+	// unknown create outcomes. It is only ever called from unknown-create
+	// recovery with the exact recorded repository, marker and dispatch time.
+	FindIntakeIssuesForReconciliation(context.Context, config.Repo, string, time.Time) ([]codehost.IntakeIssue, error)
 	GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error)
 	ListIntakeIssues(context.Context, config.Repo) ([]codehost.IntakeIssue, error)
 }

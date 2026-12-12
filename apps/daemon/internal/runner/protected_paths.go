@@ -140,3 +140,17 @@ func protectedBranchApproval(repo config.Repo) *mergeApproval {
 	}
 	return nil
 }
+
+// lockHotSettings takes the service hot-config read guard for final
+// admission. A nil wiring (tests, standalone engines) degrades to a no-op
+// release so the gate stays admission-only by construction.
+func (e *Engine) lockHotSettings() func() {
+	if e.LockHotSettings == nil {
+		return func() {}
+	}
+	release := e.LockHotSettings()
+	if release == nil {
+		return func() {}
+	}
+	return release
+}

@@ -953,11 +953,8 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	// Exact human authorization covers this candidate (including an explicit
 	// replay of the still-journaled merge). The guard still checks all SHAs.
-	branchApproval := protectedBranchApproval(repo)
 	authorizedReplay := task.PendingEffect == "merge:"+task.ReviewedSHA &&
 		task.ReconcileAction == reconcile.ResolveUnmerged
-	checkPaths := repo.MergePolicy == "auto-if-green" && len(repo.ProtectedPaths) > 0 &&
-		task.ApprovedSHA == "" && !authorizedReplay
 	for {
 		var writer *runlog.Writer
 		var leave func()
@@ -966,18 +963,45 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if err := waitCtx.Err(); err != nil {
 				return err
 			}
-			if branchApproval != nil && task.ApprovedSHA == "" {
-				return branchApproval
+			// Final admission runs under the service hot-config read guard:
+			// the effective branch and path protection is re-resolved from the
+			// current config with the task's pinned target, and the intent
+			// journal commits before the guard releases — immediately before
+			// the remote write. The guard never spans the PUT or the post-write
+			// readback, so a reload can only gate the next admission, never an
+			// in-flight write.
+			unlock := e.lockHotSettings()
+			defer unlock()
+			admission := repo
+			if e.ResolveRepo != nil {
+				fresh, resolveErr := e.ResolveRepo(waitCtx, task.Repo)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				admission = fresh
 			}
-			if checkPaths {
-				if err := e.checkProtectedPaths(waitCtx, task, repo, fetchBase); err != nil {
+			pinned, pinErr := e.resolveTaskTarget(waitCtx, task, admission, false)
+			if pinErr != nil {
+				return pinErr
+			}
+			admission = pinned
+			if approval := protectedBranchApproval(admission); approval != nil && task.ApprovedSHA == "" {
+				return approval
+			}
+			if admission.MergePolicy == "auto-if-green" && task.ApprovedSHA == "" && len(admission.ProtectedPaths) > 0 {
+				// An exact approval for the reviewed HEAD already satisfies the
+				// tightened rules; a resolve_unmerged replay does not, so the
+				// paths gate covers it too — begin only runs after the guard's
+				// own read proved the PR open at the reviewed head, i.e. the
+				// original unknown-outcome write did not land.
+				if err := e.checkProtectedPaths(waitCtx, task, admission, fetchBase); err != nil {
 					return err
 				}
 				if err := waitCtx.Err(); err != nil {
 					return err
 				}
 			}
-			proceed, err := e.validateLandingReview(waitCtx, task, repo, &snapshot, "", false)
+			proceed, err := e.validateLandingReview(waitCtx, task, admission, &snapshot, "", false)
 			if err != nil {
 				return err
 			}
@@ -1036,9 +1060,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		var approval *mergeApproval
 		if errors.As(err, &approval) {
 			var retire func(*store.Task)
-			if approval.branch != "" && authorizedReplay {
-				// Recovery and the guard independently confirmed that the PR
-				// remains open. Replacing the old intent requires a new approval.
+			if authorizedReplay {
+				// The guard's own read confirmed the PR open at the reviewed
+				// head, so the journaled merge did not land. Retire only the
+				// superseded pending intent before the new approval pause.
 				retire = func(t *store.Task) {
 					t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
 				}

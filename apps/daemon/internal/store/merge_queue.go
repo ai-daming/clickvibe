@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 )
@@ -49,6 +50,11 @@ func (e MergeQueueEntry) AuthorizationRevoked() bool {
 }
 
 const mergeQueueAuthorizedPhase = "(state=? OR (state=? AND resume_state=?))"
+
+// mergeQueueHeldPhase extends the authorizing phases with a task parked at
+// ready_to_merge: it retains its queued lane row while a human approval
+// decision is pending, but it never authorizes a publish claim.
+const mergeQueueHeldPhase = "(" + mergeQueueAuthorizedPhase + " OR state=?)"
 
 func mergeQueueAuthorized(tx *Tx, entry MergeQueueEntry) (bool, error) {
 	var authorized bool
@@ -187,7 +193,41 @@ func (s *Store) MergeQueueEntries(ctx context.Context, lane, state string, limit
 		query += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return listMergeQueue(ctx, s.db, query, args)
+}
+
+// MergeQueueEligibleEntries lists one lane's queued entries that may join
+// the next publishing batch, in FIFO seq order: unmanaged entries plus
+// managed entries whose authorizing task is in the merging phase. Managed
+// entries parked on an exact-head ready_to_merge task hold their row and
+// sequence while an approval decision is pending; they are excluded from
+// eligible work and never consume window capacity — the limit counts
+// eligible entries only, so a parked row cannot block later candidates.
+// Eligibility never authorizes a publish: the queued->publishing claim
+// re-checks the authorizing task inside its own transaction.
+func (s *Store) MergeQueueEligibleEntries(ctx context.Context, lane string, limit int) ([]MergeQueueEntry, error) {
+	if lane == "" {
+		return nil, fmt.Errorf("%w: merge queue listing needs a lane", ErrConflict)
+	}
+	if limit < 0 {
+		return nil, fmt.Errorf("%w: merge queue limit must be non-negative, got %d", ErrConflict, limit)
+	}
+	query := `SELECT ` + mergeQueueFields + ` FROM merge_queue WHERE lane=? AND state=?
+		AND (managed=0 OR EXISTS (
+			SELECT 1 FROM tasks
+			WHERE id=merge_queue.task_id AND reviewed_sha=merge_queue.head
+				AND ` + mergeQueueAuthorizedPhase + `))`
+	args := []any{lane, MergeQueued, Merging, Queued, Merging}
+	query += ` ORDER BY seq`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	return listMergeQueue(ctx, s.db, query, args)
+}
+
+func listMergeQueue(ctx context.Context, db *sql.DB, query string, args []any) ([]MergeQueueEntry, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("merge queue list: %w", err)
 	}
@@ -205,9 +245,12 @@ func (s *Store) MergeQueueEntries(ctx context.Context, lane, state string, limit
 
 // PruneMergeQueue moves every queued managed entry of the lane whose
 // authorizing task row is gone or no longer matches (id, reviewed_sha=head,
-// state merging or queued with resume_state merging) to repair with the
-// prune reason, in one atomic statement. Unmanaged entries, other lanes, and
-// entries in any other state — including publishing — are untouched.
+// state merging, queued with resume_state merging, or parked at
+// ready_to_merge on the exact head) to repair with the prune reason, in one
+// atomic statement. A parked task only holds its row for the approval
+// decision — it never authorizes publishing. Unmanaged entries, other
+// lanes, and entries in any other state — including publishing — are
+// untouched.
 func (s *Store) PruneMergeQueue(ctx context.Context, lane string) error {
 	if lane == "" {
 		return fmt.Errorf("%w: merge queue pruning needs a lane", ErrConflict)
@@ -218,8 +261,8 @@ func (s *Store) PruneMergeQueue(ctx context.Context, lane string) error {
 			WHERE lane=? AND state=? AND managed=1 AND NOT EXISTS (
 				SELECT 1 FROM tasks
 				WHERE id=merge_queue.task_id AND reviewed_sha=merge_queue.head
-					AND `+mergeQueueAuthorizedPhase+`)`,
-			MergeRepair, mergeQueuePruneReason, lane, MergeQueued, Merging, Queued, Merging); err != nil {
+					AND `+mergeQueueHeldPhase+`)`,
+			MergeRepair, mergeQueuePruneReason, lane, MergeQueued, Merging, Queued, Merging, ReadyToMerge); err != nil {
 			return fmt.Errorf("merge queue prune %s: %w", lane, err)
 		}
 		return nil

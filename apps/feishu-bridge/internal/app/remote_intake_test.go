@@ -3,11 +3,15 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -207,6 +211,370 @@ func TestRemoteIntakeQueuesReceiptAndScanBeforeBound(t *testing.T) {
 				t.Fatalf("replay should have one receipt and one scan: %+v, %v", items, err)
 			}
 		})
+	}
+}
+
+// A remote intake failure notice must keep the Daemon's actual failure phase
+// and diagnostic. The #429 pilot showed write_unknown with a plain
+// "TLS handshake timeout" diagnostic rendering as "unknown persistence
+// failure" because the Bridge ran the daemon text through its local
+// persistence classifier.
+func TestRemoteIntakeStatusNoteKeepsFailurePhaseAndCause(t *testing.T) {
+	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	ctx := t.Context()
+	s := daemonclient.IntakeSession{
+		ID: "session", Repo: route.Repo, Status: "write_unknown", Revision: 5,
+		Error:  "创建 Issue 结果待核对，请联系管理员（TLS handshake timeout）",
+		Origin: &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"},
+	}
+	if err := a.syncRemoteIntake(ctx, node, route, "root", s); err != nil {
+		t.Fatal(err)
+	}
+	item, err := a.Store.OutboxItem(ctx, remoteIntakeKey(s.ID, "status/"+s.Status+"/"+strconv.FormatInt(s.Revision, 10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Text, "TLS handshake timeout") {
+		t.Fatalf("failure phase and diagnostic were masked: %q", payload.Text)
+	}
+	if strings.Contains(payload.Text, "unknown persistence failure") {
+		t.Fatalf("local persistence classifier leaked into a daemon diagnostic: %q", payload.Text)
+	}
+	if item.Bot != route.Bot || item.ChatID != route.ChatID || item.RootMessageID != "root" || payload.ReplyTo != "root" {
+		t.Fatalf("failure notice left the original topic binding: %+v payload=%+v", item, payload)
+	}
+}
+
+// The status notice may only advertise actions the Daemon reports as valid
+// for the current state: write_unknown asks for administrator verification
+// only, and retrying promises nothing beyond a scheduled safe retry.
+func TestRemoteIntakeStatusNoteOffersOnlyValidActions(t *testing.T) {
+	cases := []struct {
+		name    string
+		session daemonclient.IntakeSession
+		want    []string
+		avoid   []string
+	}{
+		{
+			name: "write unknown asks for administrator verification only",
+			session: daemonclient.IntakeSession{Status: "write_unknown", Revision: 7,
+				Error: "创建 Issue 结果待核对，请联系管理员（TLS handshake timeout）"},
+			want:  []string{"请联系管理员核对，避免重复写入。", "TLS handshake timeout"},
+			avoid: []string{"继续处理", "稍后自动重试"},
+		},
+		{
+			name: "paused with resume action advertises continue",
+			session: daemonclient.IntakeSession{Status: "paused", Revision: 3,
+				Actions: []string{"resume", "cancel"}, Error: "需求澄清：model timeout"},
+			want:  []string{"继续处理", "需求澄清：model timeout"},
+			avoid: []string{"unknown persistence failure"},
+		},
+		{
+			name: "paused without resume action stays quiet about continue",
+			session: daemonclient.IntakeSession{Status: "paused", Revision: 3,
+				Actions: []string{"cancel"}, Error: "需求澄清：model timeout"},
+			want:  []string{"需求澄清：model timeout"},
+			avoid: []string{"继续处理"},
+		},
+		{
+			name: "retrying only promises a scheduled safe retry",
+			session: daemonclient.IntakeSession{Status: "retrying", Revision: 4,
+				Actions: []string{"pause", "cancel"}, Error: "核对建单授权：TLS handshake timeout"},
+			want:  []string{"稍后自动重试", "核对建单授权：TLS handshake timeout"},
+			avoid: []string{"继续处理", "请联系管理员"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				http.NotFound(w, r)
+			})
+			ctx := t.Context()
+			tc.session.ID = "session"
+			tc.session.Repo = route.Repo
+			tc.session.Origin = &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"}
+			if err := a.syncRemoteIntake(ctx, node, route, "root", tc.session); err != nil {
+				t.Fatal(err)
+			}
+			key := remoteIntakeKey("session", "status/"+tc.session.Status+"/"+strconv.FormatInt(tc.session.Revision, 10))
+			item, err := a.Store.OutboxItem(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(item.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(payload.Text, want) {
+					t.Fatalf("status notice missed %q: %q", want, payload.Text)
+				}
+			}
+			for _, avoid := range tc.avoid {
+				if strings.Contains(payload.Text, avoid) {
+					t.Fatalf("status notice offered an invalid action or masked cause %q: %q", avoid, payload.Text)
+				}
+			}
+			if item.Bot != route.Bot || item.ChatID != route.ChatID || item.RootMessageID != "root" || payload.ReplyTo != "root" {
+				t.Fatalf("status notice left the original topic binding: %+v payload=%+v", item, payload)
+			}
+		})
+	}
+}
+
+// Source quote evidence rides on forwarded intake inputs. An ordinary thread
+// reply answers the routed topic root itself, so that parent must be
+// normalized away — the topic root is never misread as a quote — while a
+// distinct quoted message travels as evidence and inputs stay free of
+// invented evidence when Feishu reports no parent.
+func TestRemoteIntakeForwardsQuoteEvidence(t *testing.T) {
+	postings := make(chan string, 8)
+	a, route, _ := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/intakes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"intakes": []daemonclient.IntakeSession{{
+				ID: "session", Repo: "example/project", Status: "collecting",
+				Origin: &daemonclient.IntakeOrigin{Connector: "feishu:bot", Conversation: "chat/root", Requester: "owner"},
+			}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/intakes/session/inputs":
+			postings <- string(b)
+			_ = json.NewEncoder(w).Encode(daemonclient.IntakeSession{ID: "session", Repo: "example/project", Status: "collecting",
+				Origin: &daemonclient.IntakeOrigin{Connector: "feishu:bot", Conversation: "chat/root", Requester: "owner"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/intakes":
+			var req struct {
+				Repo   string
+				Origin daemonclient.IntakeOrigin
+				Input  daemonclient.IntakeInput
+			}
+			if err := json.Unmarshal(b, &req); err != nil {
+				http.Error(w, "invalid JSON", 400)
+				return
+			}
+			postings <- string(b)
+			_ = json.NewEncoder(w).Encode(daemonclient.IntakeSession{ID: "session", Repo: req.Repo, Status: "collecting", Origin: &req.Origin})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	ctx := t.Context()
+	// Ordinary thread reply: the parent is the routed topic root itself.
+	reply := feishu.Message{ChatID: route.ChatID, RootID: "root", ParentID: "root", MessageID: "reply-1", SenderOpenID: "owner", Text: "补充说明"}
+	if _, err := a.handleInbound(ctx, route.Bot, reply, false); err != nil {
+		t.Fatal(err)
+	}
+	if body := <-postings; strings.Contains(body, "parent_message_id") {
+		t.Fatalf("ordinary thread reply transported the topic root as quote evidence: %s", body)
+	}
+	// Current quote transport: a distinct quoted message rides as evidence.
+	quote := feishu.Message{ChatID: route.ChatID, RootID: "root", ParentID: "assistant:3", MessageID: "reply-2", SenderOpenID: "owner", Text: "可以，就这么建"}
+	if _, err := a.handleInbound(ctx, route.Bot, quote, false); err != nil {
+		t.Fatal(err)
+	}
+	if body := <-postings; !strings.Contains(body, `"parent_message_id":"assistant:3"`) {
+		t.Fatalf("quote evidence was dropped: %s", body)
+	}
+	// Old transport: events without a parent id stay free of invented evidence.
+	old := feishu.Message{ChatID: route.ChatID, RootID: "root", MessageID: "reply-3", SenderOpenID: "owner", Text: "继续"}
+	if _, err := a.handleInbound(ctx, route.Bot, old, false); err != nil {
+		t.Fatal(err)
+	}
+	if body := <-postings; strings.Contains(body, "parent_message_id") {
+		t.Fatalf("missing parent produced invented evidence: %s", body)
+	}
+	// A brand-new topic creates with no quote evidence at all.
+	fresh := feishu.Message{ChatID: route.ChatID, MessageID: "fresh-root", SenderOpenID: "owner", MentionedBot: true, Text: "新需求", CreatedAt: time.Now()}
+	if _, err := a.handleInbound(ctx, route.Bot, fresh, false); err != nil {
+		t.Fatal(err)
+	}
+	if body := <-postings; strings.Contains(body, "parent_message_id") {
+		t.Fatalf("new topic carried quote evidence: %s", body)
+	}
+}
+
+// The delivered acknowledgment carries the real Feishu message id the
+// delivered prompt received, and only after the existing scope, text and
+// delivery verification.
+func TestRemoteIntakeDeliveryCarriesPlatformMessageID(t *testing.T) {
+	var raw string
+	delivered := make(chan struct{}, 1)
+	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/intakes/session/inputs" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		raw = string(b)
+		delivered <- struct{}{}
+		_ = json.NewEncoder(w).Encode(daemonclient.IntakeSession{ID: "session"})
+	})
+	ctx := t.Context()
+	s := daemonclient.IntakeSession{ID: "session", Repo: route.Repo, Status: "awaiting_confirmation", Origin: &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"}, Messages: []daemonclient.IntakeMessage{{ID: "prompt", Role: "assistant", Text: "请确认建单"}}, DeliveryID: "prompt"}
+	if err := a.syncRemoteIntake(ctx, node, route, "root", s); err != nil {
+		t.Fatal(err)
+	}
+	at := int64(1700000000000)
+	if err := a.Store.CompleteRemoteIntakeReply(ctx, remoteIntakeKey(s.ID, "prompt"), "feishu-confirmed", "thread", at); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reportRemoteIntakeDelivery(ctx, node, s); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 1 {
+		t.Fatal("expected one delivery acknowledgment")
+	}
+	var input daemonclient.IntakeInput
+	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+		t.Fatal(err)
+	}
+	if input.Kind != "delivered" || input.DeliveryID != "prompt" || input.DeliveredMessageID != "feishu-confirmed" || input.SentAt != at || input.Actor != "owner" {
+		t.Fatalf("delivery acknowledgment lost the platform message id: %s", raw)
+	}
+}
+
+// A payload written by an older Bridge version keeps working: delivery
+// evidence is read from the outbox message id, never from new payload keys.
+func TestRemoteIntakeDeliveryReadsLegacyPayload(t *testing.T) {
+	const legacy = `{"text":"请确认建单","reply_to":"root"}`
+	delivered := make(chan daemonclient.IntakeInput, 1)
+	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/intakes/session/inputs" {
+			http.NotFound(w, r)
+			return
+		}
+		var in daemonclient.IntakeInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, "invalid JSON", 400)
+			return
+		}
+		delivered <- in
+		_ = json.NewEncoder(w).Encode(daemonclient.IntakeSession{ID: "session"})
+	})
+	ctx := t.Context()
+	key := remoteIntakeKey("session", "prompt")
+	if _, err := a.Store.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: route.Bot, ChatID: route.ChatID, RootMessageID: "root", Payload: []byte(legacy)}); err != nil {
+		t.Fatal(err)
+	}
+	at := int64(1700000000000)
+	if err := a.Store.CompleteRemoteIntakeReply(ctx, key, "feishu-legacy-confirmed", "thread", at); err != nil {
+		t.Fatal(err)
+	}
+	s := daemonclient.IntakeSession{ID: "session", Repo: route.Repo, Status: "awaiting_confirmation", Origin: &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"}, Messages: []daemonclient.IntakeMessage{{ID: "prompt", Role: "assistant", Text: "请确认建单"}}, DeliveryID: "prompt"}
+	if err := a.reportRemoteIntakeDelivery(ctx, node, s); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 1 {
+		t.Fatal("legacy payload did not produce a delivery acknowledgment")
+	}
+	input := <-delivered
+	if input.DeliveredMessageID != "feishu-legacy-confirmed" || input.SentAt != at {
+		t.Fatalf("legacy payload broke the delivery evidence: %+v", input)
+	}
+}
+
+// Evidence fields stay optional on the wire so old senders and old payloads
+// keep decoding unchanged.
+func TestRemoteIntakeInputEvidenceStaysOptional(t *testing.T) {
+	var in daemonclient.IntakeInput
+	if err := json.Unmarshal([]byte(`{"id":"op","kind":"message","text":"hi"}`), &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.ParentMessageID != "" || in.DeliveredMessageID != "" {
+		t.Fatalf("old input decoded with evidence set: %+v", in)
+	}
+	out, err := json.Marshal(daemonclient.IntakeInput{ID: "op", Kind: "message"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "parent_message_id") || strings.Contains(string(out), "delivered_message_id") {
+		t.Fatalf("empty evidence leaked into the wire payload: %s", out)
+	}
+}
+
+// The Bridge-side sanitizer keeps a daemon-supplied diagnostic on one
+// bounded, credential-redacted line even if the value arrives unsanitized.
+func TestRemoteIntakeCauseLineStaysBoundedSingleLine(t *testing.T) {
+	line := remoteIntakeCauseLine("需求澄清：token=supersecretvalue\nTLS handshake timeout\x1b[31m")
+	if strings.ContainsAny(line, "\n\r\x1b") {
+		t.Fatalf("cause kept control characters: %q", line)
+	}
+	if strings.Contains(line, "supersecretvalue") {
+		t.Fatalf("cause kept an unsanitized credential: %q", line)
+	}
+	if !strings.Contains(line, "TLS handshake timeout") {
+		t.Fatalf("diagnostic text was lost: %q", line)
+	}
+	if utf8.RuneCountInString(line) > remoteIntakeCauseBudget+1 { // the truncation terminator sits beyond the budget
+		t.Fatalf("cause exceeded the %d rune budget: %d", remoteIntakeCauseBudget, utf8.RuneCountInString(line))
+	}
+	long := strings.Repeat("TLS handshake timeout ", 100)
+	got := remoteIntakeCauseLine(long)
+	if utf8.RuneCountInString(got) > remoteIntakeCauseBudget+1 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("long cause was not bounded with a terminator: %d runes, %q", utf8.RuneCountInString(got), got)
+	}
+	if got := remoteIntakeCauseLine("创建 Issue 结果待核对，请联系管理员（TLS handshake timeout）"); got != "创建 Issue 结果待核对，请联系管理员（TLS handshake timeout）" {
+		t.Fatalf("already-redacted daemon text was altered: %q", got)
+	}
+}
+
+// TestRemoteIntakeWriteUnknownNoticeKeepsValidationReason proves the
+// write_unknown topic notice carries the Daemon's validation reason from a
+// recognized GitHub error envelope through remoteIntakeCauseLine, keeps the
+// original topic binding and offers only the administrator-verification
+// action. The session fixture composes the Daemon's persisted write_unknown
+// failure exactly as the intake package proves it persists it for an
+// adapter message the github package proves it renders for a recognized 422
+// envelope — composed boundary fixtures, not a single end-to-end run.
+func TestRemoteIntakeWriteUnknownNoticeKeepsValidationReason(t *testing.T) {
+	a, route, node := remoteIntakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	ctx := t.Context()
+	s := daemonclient.IntakeSession{
+		ID: "session", Repo: route.Repo, Status: "write_unknown", Revision: 9,
+		Error:  "创建 Issue 结果待核对，请联系管理员（create intake issue: GitHub returned HTTP 422 (Validation Failed; Issue title missing_field)）",
+		Origin: &daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: "chat/root", Requester: "owner"},
+	}
+	if err := a.syncRemoteIntake(ctx, node, route, "root", s); err != nil {
+		t.Fatal(err)
+	}
+	item, err := a.Store.OutboxItem(ctx, remoteIntakeKey(s.ID, "status/"+s.Status+"/"+strconv.FormatInt(s.Revision, 10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"请联系管理员核对，避免重复写入。", // write_unknown offers admin verification only
+		"GitHub returned HTTP 422",
+		"Validation Failed",
+		"Issue title missing_field",
+	} {
+		if !strings.Contains(payload.Text, want) {
+			t.Fatalf("write_unknown notice lost %q: %q", want, payload.Text)
+		}
+	}
+	// The reason survived unclipped: the persisted cause ends at the Daemon's
+	// closing bracket after the adapter's own ASCII paren, so the notice must
+	// end with the same tail.
+	if !strings.HasSuffix(payload.Text, "Issue title missing_field)）") {
+		t.Fatalf("write_unknown notice clipped the envelope reason: %q", payload.Text)
+	}
+	for _, avoid := range []string{"继续处理", "稍后自动重试"} {
+		if strings.Contains(payload.Text, avoid) {
+			t.Fatalf("write_unknown notice offered an action invalid for the state %q: %q", avoid, payload.Text)
+		}
+	}
+	if item.Bot != route.Bot || item.ChatID != route.ChatID || item.RootMessageID != "root" || payload.ReplyTo != "root" {
+		t.Fatalf("write_unknown notice left the original topic binding: %+v payload=%+v", item, payload)
 	}
 }
 

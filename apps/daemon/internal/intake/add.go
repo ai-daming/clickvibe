@@ -3,13 +3,63 @@ package intake
 import (
 	"context"
 	"strings"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// validPlatformAnchor bounds the optional Feishu message anchors carried on
+// the wire; they are opaque platform identifiers and never carry whitespace
+// or control characters.
+func validPlatformAnchor(id string) bool {
+	return len(id) <= maxIDLen && !strings.ContainsFunc(id, func(ch rune) bool {
+		return unicode.IsControl(ch) || unicode.IsSpace(ch)
+	})
+}
+
+// legacyDeliveryEnrichment reports whether in is an already-recorded legacy
+// delivery receipt re-reported by an upgraded bridge: a kind "delivered" input
+// whose payload is byte-identical to the recorded receipt except for the
+// platform prompt anchor now being populated. Re-hashing the input without the
+// anchor against the stored digest proves the match, so adopting the anchor
+// cannot alter any other field of the recorded callback. The stored digest
+// stays the legacy one, which keeps redelivery of either shape an idempotent
+// replay while the ordinary same-ID conflict stays exact for every other
+// payload change.
+func legacyDeliveryEnrichment(in Input, prior string) bool {
+	if in.Kind != "delivered" || in.DeliveredMessageID == "" {
+		return false
+	}
+	legacy := in
+	legacy.DeliveredMessageID = ""
+	return digest(legacy) == prior
+}
+
+// adoptDeliveryAnchor fills the prompt anchor of the still-current offer from
+// an authentic re-report of its own recorded legacy receipt. A stale receipt
+// can never attach to another offer or replace the active anchor: the offer
+// must still be the one the receipt confirmed and free of recorded anchor
+// evidence. It returns false when there is nothing adoptable, leaving a
+// repeat an idempotent replay of the recorded state.
+func (r *record) adoptDeliveryAnchor(in Input) bool {
+	if r.DeliveryID == "" || r.DeliveryID != in.DeliveryID || r.DeliveredMessageID != "" {
+		return false
+	}
+	switch r.Status {
+	case statusAwaitingConfirmation, statusAwaitingDuplicate, statusAwaitingPreflight,
+		statusProcessing, statusRetrying, statusPaused, statusCollecting:
+		r.DeliveredMessageID = in.DeliveredMessageID
+		return true
+	}
+	return false
+}
+
 // Add admits a client input exactly once and applies its transition atomically.
 func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session, error) {
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") || !inputKinds[in.Kind] {
+		return Session{}, ErrInvalid
+	}
+	if !validPlatformAnchor(in.ParentMessageID) || !validPlatformAnchor(in.DeliveredMessageID) {
 		return Session{}, ErrInvalid
 	}
 	if in.Kind == "message" {
@@ -41,7 +91,23 @@ func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session,
 		}
 		if prior, ok := r.Seen[in.ID]; ok {
 			if prior != d {
-				return store.ErrConflict
+				// Compatibility with the bridge upgrade, narrowly bound: only an
+				// authentic re-report of the recorded legacy delivery receipt
+				// with its prompt anchor added passes here. The receipt never
+				// re-authorizes anything; it may only fill the anchor of the
+				// offer it already confirmed. Any other payload change stays the
+				// ordinary same-ID conflict.
+				if !legacyDeliveryEnrichment(in, prior) {
+					return store.ErrConflict
+				}
+				if r.adoptDeliveryAnchor(in) {
+					if err := pack(&row, r); err != nil {
+						return err
+					}
+					if err := tx.SaveIntake(row); err != nil {
+						return err
+					}
+				}
 			}
 			session = r.snapshot().Session
 			return nil

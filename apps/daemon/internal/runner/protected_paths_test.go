@@ -219,15 +219,15 @@ func TestProtectedPathsDiscardsFilesEvidenceWhenCandidateMoves(t *testing.T) {
 
 func TestProtectedPathsPreservesMergeRecovery(t *testing.T) {
 	for _, tt := range []struct {
-		name, action           string
-		journal, alreadyLanded bool
-		wantState              string
-		wantWrites             int
+		name, action                     string
+		journal, alreadyLanded, approved bool
+		wantState                        string
+		wantWrites                       int
 	}{
-		{"passive journal readback", "resume", true, false, store.Reconcile, 0},
-		{"explicit journal replay", "resolve_unmerged", true, false, store.Merged, 1},
-		{"known merged journal readback", "resume", true, true, store.Merged, 0},
-		{"known merged guarded read", "", false, true, store.Merged, 0},
+		{"passive journal readback", "resume", true, false, false, store.Reconcile, 0},
+		{"explicit journal replay", "resolve_unmerged", true, false, true, store.Merged, 1},
+		{"known merged journal readback", "resume", true, true, false, store.Merged, 0},
+		{"known merged guarded read", "", false, true, false, store.Merged, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f, head, frozen := newProofFixture(t)
@@ -240,6 +240,21 @@ func TestProtectedPathsPreservesMergeRecovery(t *testing.T) {
 				effect = "merge:" + head
 			}
 			seedProofAdmission(f, head, frozen, effect, tt.action)
+			if tt.approved {
+				// An exact approval of the reviewed HEAD covers the resolve_unmerged
+				// replay, so recovery adds no files read and the authorized merge
+				// runs; an unapproved replay is gated by the new publication tests.
+				if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+					current, err := tx.Task(f.taskID)
+					if err != nil {
+						return err
+					}
+					current.ApprovedSHA = head
+					return tx.SaveTask(&current)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			host := &protectedFilesHost{strictPRHost: f.host, files: func() ([]string, error) {
 				t.Fatal("recovery added a files read to an authorized or passive path")
 				return nil, nil

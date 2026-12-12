@@ -46,6 +46,18 @@ type IntakeInput struct {
 	DeliveryID  string             `json:"delivery_id,omitempty"`
 	SentAt      int64              `json:"sent_at,omitempty"` // Unix ms, optional
 	Attachments []IntakeAttachment `json:"attachments,omitempty"`
+	// ParentMessageID carries the Feishu reply/quote target of the source
+	// message as platform-side quote evidence. An ordinary thread reply
+	// answers the routed topic root itself, so senders normalize that case to
+	// empty: only a distinct quote target travels, and the topic root is
+	// never mistaken for a quote of an earlier message. Optional; payloads
+	// from senders without this evidence simply omit the key.
+	ParentMessageID string `json:"parent_message_id,omitempty"`
+	// DeliveredMessageID carries the actual Feishu message id a delivered
+	// prompt received on the platform. It rides only on a verified
+	// "delivered" input and gives the Daemon a stable association clue for
+	// later bounded read-only reconciliation. Optional; old payloads omit it.
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
 }
 
 // IntakeMessage is one message in a session transcript. Role is "user" or
