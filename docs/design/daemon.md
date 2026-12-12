@@ -278,7 +278,7 @@ stateDiagram-v2
 - **等待期间**：任务释放并发槽位，不持有仓库缓存锁、合并锁或写入屏障，因此不阻塞其它任务；工作区、日志与 Lead 会话按现有暂停规则保留。`review_rounds`、`ci_repair_rounds`、`base_drift_rounds`、`consecutive_design_trips` 与任务时间预算不变，等待本身不消耗它们。等待中的任务可经 Control API 取消。
 - **自动恢复**：到达 `next_attempt_at` 后任务按正常领单重新进入原阶段（复用现有的恢复阶段推导，与合并交割、审查恢复同一路径），只使用普通 `/resume` 等价的普通恢复授权；`/resume --confirm`、`/retry-merge`、`/resolve-unmerged` 仍只能由人发出。有未确认的远端操作时先复用现有对账（见 §6.4、§8.1）。
 - **退避序列**：默认 1、5、15、30 分钟，封顶 30 分钟；`daemon.json` 的 `external_retry_backoff` 用时长字符串覆盖。`first_failed_at` 与 `attempts` 跨重启保留，重启后按原定 `next_attempt_at` 继续，不立即重试也不丢失。旧任务或缺少类别字段的记录按确定性失败处理并沿用现有暂停。
-- **知会**：同一等待期累计满 1 小时产出一条无需回复的知会事件（含任务、阶段、脱敏原因与已尝试次数；下次尝试时间只在停泊等待时存在，尝试进行中省略）；等待持续时不重复，任务恢复后重新计时。
+- **知会**：同一等待期累计满 1 小时产出一条无需回复的知会事件（含任务、阶段、脱敏原因与已尝试次数；下次尝试时间只在停泊等待时存在，尝试进行中省略）；等待持续时不重复，任务恢复后重新计时。知会的远端投递由各反馈通路自行承接：启用 `github_comment_feedback` 的仓库在原 Issue 发布一条知会评论（含 Issue 编号、阶段、脱敏原因、已等待时长、已尝试次数与下次尝试时间，尝试进行中说明正在尝试且无排期），以「无需操作，恢复后自动继续」收尾，不邀请回复、不列出任何指令；同一等待期只发一条，自动恢复不发布评论，等待期间也不产出「paused for reconciliation」。投递身份是评论尾部的保留标记行 `<!-- clickvibe:wait-notice task=<id> failed=<首次失败纳秒> -->`：发布前先在等待期上持久化"已尝试"状态，POST 结果不明时下一轮先按完整评论列表读回，读到标记即结算、不再重发；证明缺席且既有门禁（仓库仍启用评论反馈、等待期未变化）仍然成立时才补发单次 POST；确定性拒绝（4xx）不再重试并保留带阶段与脱敏原因的日志。投递状态随等待期存活：领单与重新停泊不丢失，等待期结束（含自动恢复）时一并消失，重启或重放不会重复发布，已确认恢复的等待也不会再补发未送出的知会。
 - **需要人工处理类的通知**：进入等待时产出一条说明「修什么」的通知事件；同一原因影响多个任务时合并为一条并列出成员，每组只通知一次。修复后任务在下一次尝试时自动继续，不需要 `/resume`；Control API 提供把下次尝试时间提前到当前的立即重试。
 - **与纯读短重试的边界**：只读调用的秒级有界重试（如 Git 执行层与模型 HTTP 的既有退避）仍在阶段内消化瞬时故障；`external_wait` 是任务级的分钟级、跨重启退避，两者互不替代。Git 执行层的分层见 [统一 Git 执行层设计](../plans/2026-12-11-git-operations-design.md)。
 
@@ -444,6 +444,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `authorized_responders` 随 `SIGHUP` 快照生效后，新处理的 GitHub 回复和控制评论在全部远端读取完成之后、受理事务之前按当前仓库快照重新校验授权名单，重载无法插在授权判定与受理落库之间；被移除作者的评论保持未消费（不写回执），后续轮询中来自当前授权回复人的合格评论仍可受理。已受理并持久化的操作保留现有记录，重载本身不重复执行已完成的操作。
+  - 等待知会评论（§5.1）是本通路唯一的非待办发布：嵌入 `<!-- clickvibe:wait-notice ` 保留标记的评论（含引用转发）永远不是回复正文，不进入反馈回执；发布走同一观察循环，投递失败只记录带阶段与脱敏原因的诊断，不影响 Daemon 的自动恢复。
   - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
   - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
   - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略。类别决定处理方式：`waitable` 与 `needs_human` 不产生待办，任务按 §5.1 的 `external_wait` 等待并在到点自动恢复，`needs_human` 另产出按原因分组、列出成员的修复通知；`deterministic` 沿用现有 `reconcile` 暂停与恢复指令集合，缺少类别字段的旧记录也按确定性失败处理。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。

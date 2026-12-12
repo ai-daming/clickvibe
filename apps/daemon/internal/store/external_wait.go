@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -67,13 +68,29 @@ type ExternalWait struct {
 	NextAttemptAt time.Time `json:"next_attempt_at"`
 }
 
+// GitHub notice delivery states carried by WaitEpisode.NoticeGithub
+// (issue #455). The empty state has not attempted the episode's GitHub
+// comment yet; Attempted marks an attempt whose remote outcome is unknown,
+// so the next pass must reconcile through the marker read-back before any
+// replay; a positive decimal value records the delivered comment id and
+// Refused closes the episode's delivery after a definitive deterministic
+// refusal. Both terminal states leave the selection, so a settled or
+// refused notice never repeats across reprocessing and restarts.
+const (
+	WaitNoticeGithubAttempted = "attempted"
+	WaitNoticeGithubRefused   = "refused"
+)
+
 // WaitEpisode is the internal, non-public episode bookkeeping that survives
 // admission. FirstFailedAt starts the episode's notice clock; NoticeAt
 // records that the once-per-episode notice already fired, which restarts and
-// intervening attempts must not repeat. PeerWait records that the latest
-// park of the episode answered a lane blockage caused by another task's
-// wait instead of a new external failure of this task; the next ordinary
-// park clears it.
+// intervening attempts must not repeat. NoticeGithub carries that notice's
+// GitHub comment delivery state with the same episode lifetime: it survives
+// claims and re-parks and disappears only when the episode ends, so a
+// recovered wait can never publish a stale unsent notice. PeerWait records
+// that the latest park of the episode answered a lane blockage caused by
+// another task's wait instead of a new external failure of this task; the
+// next ordinary park clears it.
 type WaitEpisode struct {
 	Class         string    `json:"class"`
 	CauseKey      string    `json:"cause_key"`
@@ -83,6 +100,35 @@ type WaitEpisode struct {
 	FirstFailedAt time.Time `json:"first_failed_at"`
 	NoticeAt      time.Time `json:"notice_at"`
 	PeerWait      bool      `json:"peer_wait,omitempty"`
+	NoticeGithub  string    `json:"notice_github,omitempty"`
+}
+
+// WaitNoticeGithubCommentID returns the delivered GitHub comment id
+// recorded on the episode, or 0 when the delivery state is not a recorded
+// id (not attempted, unknown outcome, or definitively refused).
+func (e *WaitEpisode) WaitNoticeGithubCommentID() int64 {
+	id, err := strconv.ParseInt(e.NoticeGithub, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// waitNoticeGithubSettled reports whether the episode's GitHub notice
+// delivery reached a terminal state: a recorded comment id or a definitive
+// refusal. Only the two live states select for publication.
+func (e *WaitEpisode) waitNoticeGithubSettled() bool {
+	return e.NoticeGithub != "" && e.NoticeGithub != WaitNoticeGithubAttempted
+}
+
+// validWaitNoticeGithubState accepts exactly the delivery-state vocabulary
+// the store persists: the two live states and a positive delivered id.
+func validWaitNoticeGithubState(state string) bool {
+	if state == "" || state == WaitNoticeGithubAttempted || state == WaitNoticeGithubRefused {
+		return true
+	}
+	id, err := strconv.ParseInt(state, 10, 64)
+	return err == nil && id > 0
 }
 
 // WaitGroupMember is one task's entry in a persisted needs-human cause
@@ -251,6 +297,7 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		episode.Attempts = previous.Attempts + 1
 		episode.FirstFailedAt = previous.FirstFailedAt
 		episode.NoticeAt = previous.NoticeAt
+		episode.NoticeGithub = previous.NoticeGithub
 	} else {
 		episode.FirstFailedAt = park.FailedAt
 	}
@@ -469,6 +516,89 @@ func (s *Store) NoticeDueExternalWaits(ctx context.Context, now time.Time, horiz
 		return nil, err
 	}
 	return noticed, nil
+}
+
+// GitHubWaitNoticeDue lists the tasks whose wait episode has already fired
+// its once-per-episode informational notice but whose GitHub comment
+// delivery has not reached a terminal state, ordered by task id for
+// deterministic processing. Selection reads the episode — the same bounded
+// wait substrate the notice stamp scans — so a restart finds the persisted
+// delivery state and never re-publishes a settled notice, while a recovered
+// wait's cleared episode leaves the selection entirely.
+func (s *Store) GitHubWaitNoticeDue(ctx context.Context) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+` FROM tasks
+		WHERE wait_episode_json<>'' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := collectTasks(rows)
+	if err != nil {
+		return nil, err
+	}
+	var due []Task
+	for _, task := range tasks {
+		if episode := task.WaitEpisode; episode != nil && !episode.NoticeAt.IsZero() &&
+			!episode.waitNoticeGithubSettled() {
+			due = append(due, task)
+		}
+	}
+	return due, nil
+}
+
+// StampWaitNoticeGithub advances one task's episode GitHub notice delivery
+// state in its own transaction. The write lands only while the task still
+// carries the same episode — the caller's first-failure instant — in the
+// expected prior delivery state, re-read inside the transaction exactly like
+// the notice stamp, so a concurrent park, claim, recovery or a second
+// publisher pass can never double-claim or advance a moved episode. ok is
+// false when the episode moved on, when the task is gone, or when the state
+// vocabulary is invalid; the caller must not write remotely then.
+func (s *Store) StampWaitNoticeGithub(ctx context.Context, taskID string,
+	firstFailedAt time.Time, from, to string) (bool, error) {
+	var stamped bool
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		stamped, err = tx.StampWaitNoticeGithub(taskID, firstFailedAt, from, to)
+		return err
+	})
+	return stamped, err
+}
+
+// StampWaitNoticeGithub is the transaction-scoped CAS behind the Store
+// variant, guarded by the current revision without bumping it: the delivery
+// state is episode bookkeeping, and the revision check alone keeps the write
+// from clobbering a concurrent park or clear.
+func (tx *Tx) StampWaitNoticeGithub(taskID string, firstFailedAt time.Time, from, to string) (bool, error) {
+	if !validWaitNoticeGithubState(from) || !validWaitNoticeGithubState(to) {
+		return false, fmt.Errorf("wait notice GitHub state %q or %q is not a delivery state", from, to)
+	}
+	current, err := tx.Task(taskID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	episode := current.WaitEpisode
+	if episode == nil || episode.NoticeAt.IsZero() ||
+		!episode.FirstFailedAt.Equal(firstFailedAt) || episode.NoticeGithub != from {
+		return false, nil
+	}
+	episode.NoticeGithub = to
+	encoded, err := encode(episode)
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.Exec(`UPDATE tasks SET wait_episode_json=? WHERE id=? AND revision=?`,
+		encoded, taskID, current.Revision)
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return updated == 1, nil
 }
 
 // NextExternalWaitDue reports the earliest next-attempt instant across the
