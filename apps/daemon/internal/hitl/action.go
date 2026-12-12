@@ -39,6 +39,12 @@ type payload struct {
 	AttentionID *int64          `json:"attention_id,omitempty"`
 	Revision    *int64          `json:"revision,omitempty"`
 	ReplySource json.RawMessage `json:"reply_source,omitempty"`
+	// WaitFirstFailedAt is the guarded cancel's episode pin (issue #455):
+	// on a cancel it must carry the RFC3339Nano first-failure instant the
+	// caller read from the task detail's external_wait_episode marker.
+	// Only the cancel action reads the member; every other action ignores
+	// it, and a cancel without it keeps the legacy guards.
+	WaitFirstFailedAt string `json:"wait_first_failed_at,omitempty"`
 }
 
 // Apply advances one task and resolves its attention in the caller's transaction.
@@ -195,6 +201,26 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
 	case reconcile.Cancel:
+		if input.WaitFirstFailedAt != "" {
+			// The guarded cancel (issue #455) pins the effect to one wait
+			// episode: the row was re-read inside this same transaction
+			// above, so checking the parked shape and the persisted episode
+			// instant here is atomic with the save below — a concurrent
+			// park, claim or clear moves the row first and the CAS rejects
+			// the stale cancel. A malformed instant is invalid input;
+			// anything that is not a genuine parked wait on that exact
+			// episode — ended, active, ordinary queued, journal-only,
+			// changed episode — conflicts without a single write. The
+			// legacy cancel without the member keeps its existing guards.
+			instant, err := time.Parse(time.RFC3339Nano, input.WaitFirstFailedAt)
+			if err != nil {
+				return store.Task{}, fmt.Errorf("%w: wait_first_failed_at is not an RFC3339Nano instant: %v", ErrInvalid, err)
+			}
+			if !externalWaitWaiting(task) || task.WaitEpisode == nil ||
+				!task.WaitEpisode.FirstFailedAt.Equal(instant) {
+				return store.Task{}, store.ErrConflict
+			}
+		}
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput

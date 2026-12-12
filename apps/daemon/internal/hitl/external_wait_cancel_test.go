@@ -338,6 +338,322 @@ func freshClaimedFixture(t *testing.T) (context.Context, *store.Store, store.Tas
 	return ctx, db, claimed
 }
 
+// ---- Guarded cancel (issue #455): the optional wait_first_failed_at member ----
+
+// guardedCancelBody renders the guarded cancel payload for one instant the
+// way a consumer echoing the task detail's external_wait_episode marker
+// would: the exact RFC3339Nano wire form.
+func guardedCancelBody(t *testing.T, instant time.Time) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"wait_first_failed_at": instant.Format(time.RFC3339Nano)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func guardedCancel(t *testing.T, ctx context.Context, db *store.Store, id string, instant time.Time) (store.Task, error) {
+	t.Helper()
+	return applyAction(t, ctx, db, id, reconcile.Cancel, ChannelControlAPI, guardedCancelBody(t, instant))
+}
+
+// The guarded cancel's authorized path: a genuinely parked wait whose
+// persisted episode first-failure instant matches the echoed marker cancels
+// exactly like the legacy cancel — terminal row, cleared wait bookkeeping,
+// no attention — for both wait classes.
+func TestGuardedCancelExactEpisodeAuthorizesParkedWait(t *testing.T) {
+	for _, class := range []string{store.WaitClassWaitable, store.WaitClassNeedsHuman} {
+		t.Run(class, func(t *testing.T) {
+			ctx, db, parked, failedAt := parkedWaitFixture(t, class)
+			cancelled, err := guardedCancel(t, ctx, db, parked.ID, failedAt)
+			if err != nil {
+				t.Fatalf("guarded cancel parked task: %v", err)
+			}
+			if cancelled.State != store.Cancelled || cancelled.ExternalWait != nil ||
+				cancelled.ReconcileAction != "" || cancelled.ReconcileReason != "" {
+				t.Fatalf("guarded cancel result: %+v", cancelled)
+			}
+			readBack, err := db.Task(ctx, parked.ID)
+			if err != nil || readBack.State != store.Cancelled || readBack.ExternalWait != nil ||
+				readBack.WaitEpisode != nil || !readBack.WaitDue.IsZero() {
+				t.Fatalf("read-back after guarded cancel: %+v err=%v", readBack, err)
+			}
+			if _, err := db.OpenAttention(ctx, parked.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("guarded cancel grew an attention: %v", err)
+			}
+		})
+	}
+}
+
+// The authorized guarded cancel of the same episode that carries an
+// uncertain journal: the exact first-failure instant the notice carried
+// authorizes the cancel, the journal rides to the terminal row as evidence
+// exactly like the legacy cancel, and the wait bookkeeping clears. The
+// whole effect is store work inside the Apply transaction — no remote write
+// exists on the path.
+func TestGuardedCancelAuthorizedEpisodeWithPendingEffect(t *testing.T) {
+	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassNeedsHuman)
+	seedJournal(t, ctx, db, parked.ID, store.Queued)
+
+	cancelled, err := guardedCancel(t, ctx, db, parked.ID, failedAt)
+	if err != nil {
+		t.Fatalf("guarded cancel with journal: %v", err)
+	}
+	if cancelled.State != store.Cancelled || cancelled.PendingEffect != cancelJournalEffect ||
+		cancelled.ReconcileReason != "" || cancelled.ReconcileAction != "" {
+		t.Fatalf("guarded journal cancel result: %+v", cancelled)
+	}
+	readBack, err := db.Task(ctx, parked.ID)
+	if err != nil || readBack.State != store.Cancelled || readBack.PendingEffect != cancelJournalEffect ||
+		readBack.ExternalWait != nil || readBack.WaitEpisode != nil || !readBack.WaitDue.IsZero() {
+		t.Fatalf("read-back after guarded journal cancel: %+v err=%v", readBack, err)
+	}
+}
+
+// A guarded cancel against an active attempt conflicts: admission cleared
+// the parked overlay, the episode survived the claim with the same
+// first-failure instant, and the marker alone never authorizes — only the
+// parked shape plus the exact instant does. The active row keeps running
+// untouched.
+func TestGuardedCancelStaleActiveAttemptConflicts(t *testing.T) {
+	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+	if _, err := db.RetryExternalWait(ctx, parked.ID, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{testRepo})
+	if err != nil || !ok || claimed.ID != parked.ID {
+		t.Fatalf("admission: %t (%v)", ok, err)
+	}
+	if claimed.State != store.Running || claimed.ExternalWait != nil || !claimed.WaitDue.IsZero() ||
+		claimed.WaitEpisode == nil || !claimed.WaitEpisode.FirstFailedAt.Equal(failedAt) {
+		t.Fatalf("admitted snapshot lost the episode: %+v", claimed)
+	}
+
+	if _, err := guardedCancel(t, ctx, db, parked.ID, failedAt); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded cancel of the active attempt = %v", err)
+	}
+	got, err := db.Task(ctx, parked.ID)
+	if err != nil || got.State != store.Running || got.ExternalWait != nil || !got.WaitDue.IsZero() ||
+		got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(failedAt) {
+		t.Fatalf("rejected guarded cancel mutated the active row: %+v err=%v", got, err)
+	}
+}
+
+// A marker from an ended earlier episode conflicts even while a later
+// episode parks the same task: proven progress ended the first episode, the
+// re-park started a later one with its own first-failure instant, and the
+// stale instant never authorizes. The exact later instant authorizes.
+func TestGuardedCancelLaterEpisodeConflictsAndExactInstantAuthorizes(t *testing.T) {
+	ctx, db, parked, firstFailedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+	if _, err := db.RetryExternalWait(ctx, parked.ID, time.Now().UTC().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{testRepo})
+	if err != nil || !ok {
+		t.Fatalf("admission: %t (%v)", ok, err)
+	}
+	cleared, err := db.ClearWaitEpisode(ctx, claimed)
+	if err != nil {
+		t.Fatalf("clear episode on proven progress: %v", err)
+	}
+	laterFailedAt := firstFailedAt.Add(2 * time.Hour)
+	reparked, err := db.ParkExternalWait(ctx, cleared, store.ExternalWaitPark{
+		Class: store.WaitClassWaitable, CauseKey: "fetch timed out",
+		Reason: "fetch from remote timed out after 90s", FailedAt: laterFailedAt,
+		NextAttempt: laterFailedAt.Add(5 * time.Minute), ResumePhase: store.Running,
+		ResumeAction: reconcile.Resume,
+	})
+	if err != nil {
+		t.Fatalf("re-park: %v", err)
+	}
+	if reparked.WaitEpisode == nil || !reparked.WaitEpisode.FirstFailedAt.Equal(laterFailedAt) {
+		t.Fatalf("later episode instant: %+v", reparked.WaitEpisode)
+	}
+
+	if _, err := guardedCancel(t, ctx, db, parked.ID, firstFailedAt); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded cancel with the earlier episode's instant = %v", err)
+	}
+	got, err := db.Task(ctx, parked.ID)
+	if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
+		got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(laterFailedAt) {
+		t.Fatalf("rejected guarded cancel mutated the parked row: %+v err=%v", got, err)
+	}
+
+	cancelled, err := guardedCancel(t, ctx, db, parked.ID, laterFailedAt)
+	if err != nil {
+		t.Fatalf("guarded cancel with the later episode's exact instant: %v", err)
+	}
+	if cancelled.State != store.Cancelled {
+		t.Fatalf("later-episode cancel state = %s", cancelled.State)
+	}
+}
+
+// A guarded cancel against an ended task conflicts: the legacy cancel
+// already terminated the row and cleared the episode, and no marker
+// resurrects it.
+func TestGuardedCancelEndedTaskConflicts(t *testing.T) {
+	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+	if _, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil); err != nil {
+		t.Fatalf("legacy cancel: %v", err)
+	}
+	if _, err := guardedCancel(t, ctx, db, parked.ID, failedAt); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded cancel of an ended task = %v", err)
+	}
+	got, err := db.Task(ctx, parked.ID)
+	if err != nil || got.State != store.Cancelled || got.ExternalWait != nil || got.WaitEpisode != nil {
+		t.Fatalf("rejected guarded cancel mutated the ended row: %+v err=%v", got, err)
+	}
+}
+
+// The guarded cancel keeps the same strict shape gate the retry guard uses:
+// every non-parked shape — ordinary queued, active, journal-only rows
+// without the overlay, and the half-cleared overlay shape admission never
+// produces — conflicts without a single write.
+func TestGuardedCancelGuardsNonWaitingShapes(t *testing.T) {
+	ctx, db, _ := fixture(t, store.Queued)
+	instant := time.Now().UTC().Add(-time.Hour)
+
+	t.Run("ordinary queued", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 211, store.Queued)
+		if _, err := guardedCancel(t, ctx, db, other.ID, instant); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel ordinary queued = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Queued || got.ExternalWait != nil || got.PendingEffect != "" {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("active running", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 212, store.Running)
+		if _, err := guardedCancel(t, ctx, db, other.ID, instant); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel running = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Running {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("queued journal-only without overlay", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 213, store.Queued)
+		seedJournal(t, ctx, db, other.ID, store.Queued)
+		if _, err := guardedCancel(t, ctx, db, other.ID, instant); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel queued journal-only = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Queued || got.PendingEffect != cancelJournalEffect {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("running journal-only", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 214, store.Running)
+		seedJournal(t, ctx, db, other.ID, store.Running)
+		if _, err := guardedCancel(t, ctx, db, other.ID, instant); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel running journal-only = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Running || got.PendingEffect != cancelJournalEffect {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("overlay without the due instant", func(t *testing.T) {
+		// A dedicated store keeps the claim FIFO deterministic: this shape
+		// needs the claimed snapshot to park with in the first place.
+		ctx, db, claimed := freshClaimedFixture(t)
+		parkedOther, err := db.ParkExternalWait(ctx, claimed, store.ExternalWaitPark{
+			Class: store.WaitClassWaitable, CauseKey: "push timed out",
+			Reason: "push to remote timed out after 90s", FailedAt: instant,
+			NextAttempt: instant.Add(time.Hour), ResumePhase: store.Running,
+			ResumeAction: reconcile.Resume,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec(`UPDATE tasks SET wait_next_attempt_at=0 WHERE id=?`, parkedOther.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guardedCancel(t, ctx, db, parkedOther.ID, instant); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel undued overlay = %v", err)
+		}
+		got, err := db.Task(ctx, parkedOther.ID)
+		if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
+			got.WaitEpisode == nil || !got.WaitDue.IsZero() ||
+			!got.WaitEpisode.FirstFailedAt.Equal(instant) {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+}
+
+// A malformed wait_first_failed_at is invalid input, not a conflict: the
+// request never reaches the shape guards, and the parked row stays
+// untouched.
+func TestGuardedCancelMalformedInstantIsInvalid(t *testing.T) {
+	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+	for _, body := range []string{
+		`{"wait_first_failed_at":"not-an-instant"}`,
+		`{"wait_first_failed_at":"2026-02-30T00:00:00Z"}`,
+	} {
+		if _, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, []byte(body)); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("guarded cancel %s = %v, want ErrInvalid", body, err)
+		}
+	}
+	got, err := db.Task(ctx, parked.ID)
+	if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
+		got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(failedAt) {
+		t.Fatalf("invalid instant mutated the parked row: %+v err=%v", got, err)
+	}
+}
+
+// The optional member changes nothing it does not carry: a guarded request
+// against a needs-input pause conflicts on the shape gate while the legacy
+// cancel without the member keeps cancelling that same pause; and the
+// guarded request still routes through the existing attention binding, so a
+// pinned attention id with no open attention conflicts without mutation,
+// exactly like the legacy cancel.
+func TestGuardedMemberPreservesLegacyCancelAndAttentionGuards(t *testing.T) {
+	ctx, db, task := fixture(t, store.NeedsInput)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.NewAttention(task, store.NeedsInput, "Need a decision")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	instant := time.Now().UTC().Add(-time.Hour)
+	if _, err := guardedCancel(t, ctx, db, task.ID, instant); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("guarded cancel of a needs-input pause = %v", err)
+	}
+	open, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || open.Kind != KindNeedsInput {
+		t.Fatalf("rejected guarded cancel disturbed the attention: %+v err=%v", open, err)
+	}
+	if _, err := applyAction(t, ctx, db, task.ID, reconcile.Cancel, ChannelControlAPI, nil); err != nil {
+		t.Fatalf("legacy cancel of the same pause: %v", err)
+	}
+	if got, err := db.Task(ctx, task.ID); err != nil || got.State != store.Cancelled {
+		t.Fatalf("legacy cancel result: %+v err=%v", got, err)
+	}
+
+	t.Run("guarded cancel still binds attention exactly", func(t *testing.T) {
+		ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+		body, err := json.Marshal(map[string]any{
+			"wait_first_failed_at": failedAt.Format(time.RFC3339Nano),
+			"attention_id":         4242,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, body); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("guarded cancel with a stale attention id = %v", err)
+		}
+		got, err := db.Task(ctx, parked.ID)
+		if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
+			got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(failedAt) {
+			t.Fatalf("rejected cancel mutated the parked row: %+v err=%v", got, err)
+		}
+	})
+}
+
 // Cancel, retry-now and admission serialize through the store's revision
 // CAS: no interleaving tears the row. Either the cancel wins and the task
 // terminates with its evidence, or a retry/admission wins and the task keeps

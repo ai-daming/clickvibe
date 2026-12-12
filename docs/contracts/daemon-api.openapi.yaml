@@ -1020,6 +1020,12 @@ paths:
         恢复阶段与待决效果日志保持不变，不携带任何恢复授权，授权与 cancel 相同（Cookie 会话需
         same-origin CSRF 头）。非等待任务返回 409 conflict，任务不存在返回 404。带键重放成功时
         返回存储响应并附 Idempotent-Replay:true 头，且不会再次移动时刻；无键请求仍直接生效。
+        cancel 携带可选的 wait_first_failed_at（issue #455）时受守护：该值必须等于任务详情
+        external_wait_episode.first_failed_at 的 RFC3339Nano 时刻。仅当任务当前真正停靠在
+        外部等待上（queued 且存在 external_wait 覆盖层与持久化下次尝试时刻）且持久化 episode
+        的首次失败时刻与该值完全一致时才取消；已结束、活跃尝试、普通排队、仅携带待决效果日志
+        而未停靠、或 episode 已变化（时刻不一致）的任务返回 409 conflict 且不做任何修改；时刻
+        格式非法返回 400。不携带该字段的 cancel 保持原有守护，带键重放行为不变。
       operationId: postTaskAction
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -2015,6 +2021,14 @@ components:
         attention_id: { type: integer, format: int64, description: 可选，选择确切 Attention }
         revision: { type: integer, format: int64, description: 可选，CAS 校验 }
         text: { type: string }
+        wait_first_failed_at:
+          type: string
+          format: date-time
+          description: |
+            可选，仅 cancel 读取（issue #455）：任务详情 external_wait_episode.first_failed_at
+            的 RFC3339Nano 时刻。携带时取消受守护：仅真正停靠的外部等待且持久化 episode 首次
+            失败时刻与该值完全一致时生效，否则 409 且不做任何修改；格式非法为 400。其他动作
+            忽略该字段；不携带时 cancel 保持原有行为。
 
     TaskEnvelope:
       type: object
