@@ -71,6 +71,78 @@ func (listControl) List(context.Context) ([]runner.WorkerStatus, error) {
 	return []runner.WorkerStatus{{WorkerID: "w-fixture", State: store.ActorIdle}}, nil
 }
 
+// useTaskEnvironment applies a fixture task environment to the process the
+// way a managed agent receives it: on its own. A suite that is itself run
+// by a managed worker carries that worker's live transports, and one the
+// fixture does not define must not survive the overlay.
+func useTaskEnvironment(t *testing.T, env map[string]string) {
+	t.Helper()
+	for _, name := range []string{envEndpoint, envSocket, envToken} {
+		t.Setenv(name, "")
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+}
+
+// TestTaskEnvironmentOverlayLeavesNoOuterTransport pins the overlay against
+// the production condition: a Worker that verifies its change runs this
+// suite with its own live socket in the environment. A fixture without a
+// socket must not send the CLI there with the fixture's token.
+func TestTaskEnvironmentOverlayLeavesNoOuterTransport(t *testing.T) {
+	ctx := t.Context()
+	outer := newTestManager(t, filepath.Join(t.TempDir(), "state"))
+	outerRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerEnv, outerCleanup, err := outer.taskEnvironment(ctx, store.Task{ID: "t-outer", Repo: "repo"},
+		runner.Workspace{Dir: filepath.Join(outerRoot, "issue-1")}, &countingControl{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outerCleanup()
+	for _, name := range []string{envEndpoint, envSocket, envToken} {
+		t.Setenv(name, outerEnv[name])
+	}
+	if os.Getenv(envSocket) == "" {
+		t.Fatal("outer fixture has no live socket")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(root, "state.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	manager, err := Listen(ctx, Options{Store: db, LogRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	env, cleanup, err := manager.taskEnvironment(ctx, store.Task{ID: "t-inner"},
+		runner.Workspace{Dir: filepath.Join(root, "issue-1")}, listControl{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if env[envSocket] != "" {
+		t.Fatal("a fixture without a state directory must not define a socket")
+	}
+	useTaskEnvironment(t, env)
+	var out strings.Builder
+	if err := CLI(ctx, []string{"list"}, &out); err != nil {
+		t.Fatalf("actor list did not reach the fixture: %v", err)
+	}
+	var result []runner.WorkerStatus
+	if err := json.Unmarshal([]byte(out.String()), &result); err != nil || len(result) != 1 || result[0].WorkerID != "w-fixture" {
+		t.Fatalf("actor list: %s (%v)", out.String(), err)
+	}
+}
+
 func TestTaskEndpointReplacesStaleEndpointAndRemovesItsOwn(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -104,9 +176,7 @@ func TestTaskEndpointReplacesStaleEndpointAndRemovesItsOwn(t *testing.T) {
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("stale endpoint still exists: %v", err)
 	}
-	for k, v := range env {
-		t.Setenv(k, v)
-	}
+	useTaskEnvironment(t, env)
 	var out strings.Builder
 	if err := CLI(ctx, []string{"list"}, &out); err != nil {
 		t.Fatal(err)

@@ -73,9 +73,7 @@ func TestManagerRestartKeepsEndpointTokenAliasAndDeduplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, v := range env1 {
-		t.Setenv(k, v)
-	}
+	useTaskEnvironment(t, env1)
 	// Transport: socket.
 	resp, err := post(ctx, req)
 	if err != nil || len(resp.Results) != 1 {
@@ -122,9 +120,7 @@ func TestManagerRestartKeepsEndpointTokenAliasAndDeduplicates(t *testing.T) {
 	if env2[envToken] != env1[envToken] {
 		t.Fatal("worker context token changed across restart")
 	}
-	for k, v := range env2 {
-		t.Setenv(k, v)
-	}
+	useTaskEnvironment(t, env2)
 	if resp3, err := post(ctx, req); err != nil || len(resp3.Results) != 1 || resp3.Results[0].State != "running" {
 		t.Fatalf("post-restart replay: %+v %v", resp3, err)
 	}
@@ -308,9 +304,7 @@ func TestTaskEnvironmentWithLongStateDirPath(t *testing.T) {
 	if env[envSocket] == "" {
 		t.Fatal("socket endpoint missing for long state dir")
 	}
-	for k, v := range env {
-		t.Setenv(k, v)
-	}
+	useTaskEnvironment(t, env)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, err := post(ctx, Request{Op: "list"})
@@ -671,9 +665,7 @@ func TestDurableMailboxRetainsUnansweredClaimForReclaim(t *testing.T) {
 	if env2[envToken] != token || env2[envEndpoint] != endpoint {
 		t.Fatal("stable token or mailbox endpoint changed across restart")
 	}
-	for k, v := range env2 {
-		t.Setenv(k, v)
-	}
+	useTaskEnvironment(t, env2)
 	resp, err := post(ctx, Request{Op: "send", RequestID: id, Prompt: "payload"})
 	if err != nil {
 		t.Fatalf("replayed post: %v", err)
