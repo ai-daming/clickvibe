@@ -979,7 +979,7 @@ func testAdoptedLeadTimeoutReleasesSlot(t *testing.T, reply string, retainedBloc
 			next <- task
 			<-ctx.Done()
 			return ctx.Err()
-		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}}, nil)
 	}()
 	defer func() { cancel(); <-dispatchDone }()
 	changed, unwatch := db.WatchTask(task.ID)
@@ -1390,7 +1390,7 @@ func testAdoptedDeliveryTimeoutReleasesSlot(t *testing.T, tc adoptedDeliveryTime
 			next <- current
 			<-ctx.Done()
 			return ctx.Err()
-		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+		}, nil, []scheduler.Adopted{{Task: task, Done: adoptedDone}}, nil)
 	}()
 	defer func() { stopDispatch(); <-stopped }()
 	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
@@ -1680,7 +1680,7 @@ func testAdoptedLeadWorkerReply(t *testing.T, parked, deliver bool) {
 			next <- current
 			<-ctx.Done()
 			return ctx.Err()
-		}, wake, []scheduler.Adopted{{Task: task, Done: adoptedDone}})
+		}, wake, []scheduler.Adopted{{Task: task, Done: adoptedDone}}, nil)
 	}()
 	defer func() { cancel(); <-dispatched }()
 	changed, unwatch := db.WatchTask(task.ID)

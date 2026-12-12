@@ -2060,3 +2060,264 @@ func TestMigrateUpstreamV27PreservesAuthorLabels(t *testing.T) {
 		t.Fatalf("migrated post changed: %+v", post)
 	}
 }
+
+// The durable audit redelivery substrate (issue #454, now v32 behind dev's
+// v29/v30 and the v31 wait substrate) migrates additively: legacy journal
+// claims carry no payload anywhere, so the migration deliberately fabricates
+// no attempt rows for them — they stay terminal tombstones through the
+// journal gate alone, and an old missing payload is never re-attempted. A
+// pending legacy queue row still delivers, and its claim opens attempt rows
+// on the migrated database.
+func TestMigrateV32PreservesLegacyClaimsAsTerminalTombstones(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-audit-attempts.sqlite")
+
+	// Shape a real v31 database: migrate a fresh store, seed the legacy
+	// claim and pending queue row, drop the v32 substrate and rewind the
+	// version stamp (dev's v29/v30 and the v31 wait substrate stay in
+	// place).
+	legacyClaimed, legacyPending := func() (claimedKey, pendingKey string) {
+		db, err := Open(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *Tx) error {
+			now := ns(time.Now().UTC())
+			if _, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
+				VALUES ('t-v30','org/legacy#9','org/legacy',9,'audit migration','reviewing',?,?)`, now, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_comments (task_id, marker_key, claimed_at)
+				VALUES ('t-v30', 'review/run=7', 23)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_comments (task_id, marker_key, claimed_at)
+				VALUES ('t-v30', 'merge/pr=3:head=` + auditFixtureSHA + `', 24)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_events
+				(task_id,marker_key,kind,round,version,created_at)
+				VALUES ('t-v30','review/run=8','review',8,0,25)`); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := open(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ddl := range []string{
+			`DROP TABLE audit_attempts`,
+			`PRAGMA user_version = 31`,
+		} {
+			if _, err := raw.db.Exec(ddl); err != nil {
+				t.Fatalf("shape v31: %v", err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return "review/run=7", "review/run=8"
+	}()
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate legacy database: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d, %v; want %d", version, err, schemaVersion)
+	}
+
+	// No attempt rows were fabricated for the legacy claims: the migration
+	// stays additive and the old missing payloads stay unattempted.
+	attempts, err := db.DueAuditAttempts(ctx, time.Now().UTC(), 100)
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("legacy claims grew attempt rows: %+v, %v", attempts, err)
+	}
+	// The legacy claimed identities stay terminal tombstones: enqueueing
+	// them is silently skipped forever.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-v30", legacyClaimed)
+		if err != nil || !attempted {
+			t.Fatalf("legacy claim lost its journal entry: %v %v", attempted, err)
+		}
+		return tx.EnqueueAuditEvent(AuditEvent{TaskID: "t-v30", Key: legacyClaimed, Kind: AuditReview, Round: 7})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pending legacy queue row is untouched and still delivers; its
+	// claim opens durable attempt rows on the migrated database.
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Key != legacyPending {
+		t.Fatalf("pending legacy row disturbed: %+v, %v", events, err)
+	}
+	now := time.Now().UTC()
+	if err := db.Change(ctx, func(tx *Tx) error {
+		claimed, ok, err := tx.ClaimAuditMarker()
+		if err != nil || !ok || claimed.Key != legacyPending {
+			t.Fatalf("claim pending legacy row: %+v ok=%v %v", claimed, ok, err)
+		}
+		return tx.OpenAuditAttempts(claimed, []string{AuditStageComment}, now)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err = db.DueAuditAttempts(ctx, now, 100)
+	if err != nil || len(attempts) != 1 || attempts[0].Key != legacyPending || attempts[0].Stage != AuditStageComment {
+		t.Fatalf("post-migration claim did not open attempt rows: %+v, %v", attempts, err)
+	}
+
+	// Reopening stays stable at the migrated version with the rows intact.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	attempts, err = db.DueAuditAttempts(ctx, time.Now().UTC(), 100)
+	if err != nil || len(attempts) != 1 || attempts[0].Key != legacyPending {
+		t.Fatalf("reopen disturbed attempt rows: %+v, %v", attempts, err)
+	}
+}
+
+// Dev's shipped v29/v30 boundaries (#464 board read history, #466 Worker
+// identity/history) keep their persisted records across the #454 v31/v32
+// upgrade: a board read journaled at v30 (with its post links) and a Worker
+// identity record survive the wait and audit substrate installation
+// unchanged, and reopening stays stable at the migrated version.
+func TestMigrateV31V32PreserveDevV30BoardReadsAndWorkerIdentities(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "dev-v30-upgrade.sqlite")
+
+	// Shape a real dev v30 database: migrate a fresh store, persist a
+	// board read and a Worker identity record, drop the v31/v32 substrate
+	// and rewind the version stamp.
+	func() {
+		db, err := Open(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := ns(time.Now().UTC())
+		if err := db.Change(ctx, func(tx *Tx) error {
+			if _, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
+				VALUES ('t-v30dev','org/legacy#4','org/legacy',4,'dev v30 upgrade','reviewing',?,?)`, now, now); err != nil {
+				return err
+			}
+			if err := tx.CreateActor(&Actor{ID: "w-legacy", TaskID: "t-v30dev", Role: "worker", Label: "fixture", WorkerIdentity: "W-454"}); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO worker_profiles(identity,name,intro) VALUES ('W-454','Fixture Worker','cautious closer')`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,author_label,published_at)
+				VALUES ('v30 body','acme/widget',7,'t-v30dev','worker','w-legacy','Worker One',1234)`); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.InsertBoardRead(ctx, BoardRead{
+			ReadAt:      time.Unix(1719000400, 0).UTC(),
+			ReaderRole:  "lead",
+			ReaderID:    "lead-9",
+			ReaderLabel: "lead",
+			TaskID:      "t-v30dev",
+			Repo:        "acme/widget",
+			Issue:       7,
+			TargetRepo:  "acme/widget",
+			TargetIssue: 7,
+			Query:       "fixture",
+			PostIDs:     []int64{1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := open(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ddl := range []string{
+			`ALTER TABLE tasks DROP COLUMN external_wait_json`,
+			`ALTER TABLE tasks DROP COLUMN wait_episode_json`,
+			`ALTER TABLE tasks DROP COLUMN wait_next_attempt_at`,
+			`DROP TABLE wait_cause_groups`,
+			`DROP TABLE audit_attempts`,
+			`PRAGMA user_version = 30`,
+		} {
+			if _, err := raw.db.Exec(ddl); err != nil {
+				t.Fatalf("shape dev v30: %v", err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate dev v30 database: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d, %v; want %d", version, err, schemaVersion)
+	}
+
+	// The v30 board read survives with its post link intact.
+	var (
+		readAt     int64
+		readerRole string
+		readerID   string
+		query      string
+		postLinks  int
+	)
+	if err := db.db.QueryRowContext(ctx, `SELECT read_at,reader_role,reader_id,query,
+		(SELECT count(*) FROM board_read_posts WHERE read_id=board_reads.id) FROM board_reads`).Scan(&readAt, &readerRole, &readerID, &query, &postLinks); err != nil {
+		t.Fatalf("read migrated board read: %v", err)
+	}
+	if readAt != time.Unix(1719000400, 0).UTC().UnixNano() || readerRole != "lead" || readerID != "lead-9" || query != "fixture" || postLinks != 1 {
+		t.Fatalf("migrated board read changed: %d %q %q %q links=%d", readAt, readerRole, readerID, query, postLinks)
+	}
+
+	// The v30 Worker identity record survives the upgrade unchanged.
+	actor, err := db.Actor(ctx, "t-v30dev", "w-legacy")
+	if err != nil || actor.WorkerIdentity != "W-454" || actor.Label != "fixture" {
+		t.Fatalf("migrated worker identity: %+v %v", actor, err)
+	}
+	var name, intro string
+	if err := db.db.QueryRowContext(ctx, `SELECT name,intro FROM worker_profiles WHERE identity='W-454'`).Scan(&name, &intro); err != nil || name != "Fixture Worker" || intro != "cautious closer" {
+		t.Fatalf("migrated worker profile: %q %q %v", name, intro, err)
+	}
+
+	// Reopening stays stable at the migrated version with the rows intact.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	actor, err = db.Actor(ctx, "t-v30dev", "w-legacy")
+	if err != nil || actor.WorkerIdentity != "W-454" {
+		t.Fatalf("reopened worker identity: %+v %v", actor, err)
+	}
+}

@@ -51,7 +51,7 @@ func TestDispatchOwnedRefreshesRepoCapBetweenClaims(t *testing.T) {
 	}, func(ctx context.Context, _ store.Task) error {
 		<-ctx.Done()
 		return ctx.Err()
-	}, nil, nil)
+	}, nil, nil, nil)
 
 	queued, _, err := db.Tasks(t.Context(), store.Filter{Repo: repo, State: store.Queued})
 	if err != nil || len(queued) != 1 || queued[0].IssueNumber != 2 {
@@ -571,7 +571,7 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 						case <-dispatchCtx.Done():
 							return dispatchCtx.Err()
 						}
-					}, wake, nil)
+					}, wake, nil, nil)
 			}()
 			if !tc.preHeld {
 				select {

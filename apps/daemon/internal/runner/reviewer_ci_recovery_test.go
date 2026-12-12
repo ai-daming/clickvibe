@@ -690,7 +690,7 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 						}
 						return err
 					},
-					wake, nil)
+					wake, nil, nil)
 			}()
 			// The claim admits the parked review through Engine.Run. The
 			// active successor holds the sole slot, so the unrelated task

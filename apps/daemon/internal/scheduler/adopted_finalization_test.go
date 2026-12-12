@@ -114,7 +114,7 @@ func TestAdoptedFinalizationProtectsConcurrentTransitions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			finishTask(ctx, db, adopted, exit, false)
+			finishTask(ctx, db, adopted, exit, false, nil)
 			after, err := db.Task(ctx, adopted.ID)
 			if err != nil || !reflect.DeepEqual(after, before) {
 				t.Fatalf("stale exit changed the current task: before=%+v after=%+v (%v)", before, after, err)
@@ -173,9 +173,9 @@ func TestAdoptedEffectExitProtectsSuccessor(t *testing.T) {
 	}
 	// An old exit cannot settle an untracked successor or a scheduler-owned
 	// parked reclaim, even if the successor has the same phase and intent.
-	finishTask(ctx, db, adopted, exit, false)
+	finishTask(ctx, db, adopted, exit, false, nil)
 	assertUnchanged(successor)
-	finishTask(ctx, db, successor, exit, true)
+	finishTask(ctx, db, successor, exit, true, nil)
 	assertUnchanged(successor)
 
 	// Proof of a committed journal only counts when the scheduler also
@@ -188,9 +188,9 @@ func TestAdoptedEffectExitProtectsSuccessor(t *testing.T) {
 		t.Fatal(err)
 	}
 	exit.ClaimGeneration, exit.EffectGeneration = successor.ExecutionGeneration, newJournal.ExecutionGeneration
-	finishTask(ctx, db, adopted, exit, false)
+	finishTask(ctx, db, adopted, exit, false, nil)
 	assertUnchanged(newJournal)
-	finishTask(ctx, db, successor, exit, true)
+	finishTask(ctx, db, successor, exit, true, nil)
 	current, err := db.Task(ctx, successor.ID)
 	if err != nil || current.State != store.Reconcile || current.PendingEffect != newJournal.PendingEffect {
 		t.Fatalf("registered reclaim did not pause its own journal: %v", err)
@@ -222,7 +222,7 @@ func TestAdoptedExitWhileWaitingLeavesReplyForNewClaim(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			finishTask(ctx, db, adopted, tc.exit, false)
+			finishTask(ctx, db, adopted, tc.exit, false, nil)
 			var queued store.Task
 			if err := db.Change(ctx, func(tx *store.Tx) error {
 				var err error
@@ -236,7 +236,7 @@ func TestAdoptedExitWhileWaitingLeavesReplyForNewClaim(t *testing.T) {
 				t.Fatalf("parked reply did not get a fresh claim: %+v, %t (%v)", successor, ok, err)
 			}
 			// A stale completion racing the new dispatch cannot change its row or blocker.
-			finishTask(ctx, db, adopted, tc.exit, false)
+			finishTask(ctx, db, adopted, tc.exit, false, nil)
 			current, err := db.Task(ctx, adopted.ID)
 			if err != nil || !reflect.DeepEqual(current, successor) {
 				t.Fatalf("old exit changed the successor: %+v (%v)", current, err)
@@ -277,7 +277,7 @@ func TestAdoptedFinalizationSerializesPauseWithSteering(t *testing.T) {
 	finalized := make(chan struct{})
 	go func() {
 		defer close(finalized)
-		finishTask(ctx, db, adopted, cause, false)
+		finishTask(ctx, db, adopted, cause, false, nil)
 	}()
 	// Wait for prompt rendering, after the ownership check and before saving
 	// the pause. A competing steer must wait for this SQLite transaction.

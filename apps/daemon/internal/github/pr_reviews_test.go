@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 const (
@@ -517,5 +518,238 @@ func TestPRReviewPatchLines(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// auditReviewFixture renders one review listing row with an explicit author,
+// the ownership evidence the audit review lookup verifies.
+func auditReviewFixture(id int64, commit, state, login, body string) string {
+	return fmt.Sprintf(`{"id":%d,"commit_id":%q,"state":%q,"body":%q,"user":{"login":%q}}`, id, commit, state, body, login)
+}
+
+// auditReviewEvidence renders one review page from rows.
+func auditReviewEvidence(rows ...string) string {
+	return "[" + strings.Join(rows, ",") + "]"
+}
+
+func auditReviewUserStep() reviewGHStep {
+	return reviewGHStep{args: "user --method GET --jq .login", response: auditFixtureActor + "\n"}
+}
+
+// auditReviewLookup runs the audit review lookup against the sequence fake.
+// The fake's cleanup asserts gh ran exactly len(steps) times.
+func auditReviewLookup(t *testing.T, steps ...reviewGHStep) (AuditReviewLookup, error) {
+	t.Helper()
+	client, _ := reviewTestClient(t, steps...)
+	return client.FindAuditReviewForReconciliation(t.Context(),
+		config.Repo{Repo: "acme/project"}, 17, reviewTestHead, auditReviewMarker)
+}
+
+func TestFindAuditReviewFindsExactOwnedReviewForTheReviewedCommit(t *testing.T) {
+	page := auditReviewEvidence(
+		auditReviewFixture(70, reviewTestHead, "COMMENTED", "collaborator", "an unrelated review without the marker"),
+		auditReviewFixture(71, reviewTestHead, "COMMENTED", auditFixtureActor, "verdict\n\n"+auditReviewMarker),
+	)
+	got, err := auditReviewLookup(t, reviewTestList(1, page), auditReviewUserStep())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Found || got.ID != 71 || got.State != "COMMENTED" {
+		t.Fatalf("unexpected lookup evidence: %+v", got)
+	}
+}
+
+func TestFindAuditReviewFindsDismissedReview(t *testing.T) {
+	page := auditReviewEvidence(auditReviewFixture(72, reviewTestHead, "DISMISSED", auditFixtureActor, auditReviewMarker))
+	got, err := auditReviewLookup(t, reviewTestList(1, page), auditReviewUserStep())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Found || got.ID != 72 || got.State != "DISMISSED" {
+		t.Fatalf("dismissed evidence is still a conclusive match: %+v, %v", got, err)
+	}
+}
+
+func TestFindAuditReviewProvesAbsenceWithoutOwnershipRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []string
+	}{
+		{"no reviews at all", nil},
+		{"only unrelated reviews", []string{
+			auditReviewFixture(2, reviewTestHead, "COMMENTED", auditFixtureActor, "body\n"+auditReviewMarker+" trailing"),
+			auditReviewFixture(8, reviewTestHead, "APPROVED", "collaborator", "a milestone body without the marker\n"),
+			auditReviewFixture(9, reviewTestOther, "CHANGES_REQUESTED", "collaborator", "plain review"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := auditReviewLookup(t, reviewTestList(1, auditReviewEvidence(tc.rows...)))
+			if err != nil || got.Found || got.ID != 0 || got.State != "" {
+				t.Fatalf("got %+v, %v; want proven absence", got, err)
+			}
+		})
+	}
+}
+
+func TestFindAuditReviewFailsClosedOnSameMarkerEvidence(t *testing.T) {
+	marker := auditReviewMarker
+	for _, tc := range []struct {
+		name, row string
+	}{
+		{"same marker bound to a different commit", auditReviewFixture(5, reviewTestOther, "COMMENTED", auditFixtureActor, marker)},
+		{"same marker still pending", auditReviewFixture(3, reviewTestHead, "PENDING", auditFixtureActor, marker)},
+		{"same marker with an unknown state", auditReviewFixture(6, reviewTestHead, "SUBMITTED", auditFixtureActor, marker)},
+		{"same marker with a missing ID", auditReviewFixture(0, reviewTestHead, "COMMENTED", auditFixtureActor, marker)},
+		{"identity-less row cannot rule out a marker", auditReviewFixture(0, reviewTestHead, "COMMENTED", "collaborator", "a plain review")},
+		{"same marker on a non-trailing standalone line", auditReviewFixture(13, reviewTestHead, "COMMENTED", "collaborator", "copied milestone\n"+marker+"\nmore prose")},
+		{"two reviews carry one marker", auditReviewEvidence(
+			auditReviewFixture(11, reviewTestHead, "COMMENTED", auditFixtureActor, marker),
+			auditReviewFixture(12, reviewTestHead, "APPROVED", auditFixtureActor, marker))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := tc.row
+			if !strings.HasPrefix(page, "[") {
+				page = auditReviewEvidence(page)
+			}
+			got, err := auditReviewLookup(t, reviewTestList(1, page))
+			if got.Found || got.ID != 0 || got.State != "" {
+				t.Fatalf("got %+v; want a fail-closed lookup", got)
+			}
+			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+			assertAuditMarkerNeverLeaked(t, err.Error())
+			assertDefinitiveAuditEvidence(t, err)
+		})
+	}
+}
+
+func TestFindAuditReviewFailsClosedOnForeignOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, login string
+	}{
+		{"copied marker by another author", "someone-else"},
+		{"match without an author", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := auditReviewEvidence(auditReviewFixture(73, reviewTestHead, "COMMENTED", tc.login, auditReviewMarker))
+			got, err := auditReviewLookup(t, reviewTestList(1, page), auditReviewUserStep())
+			if got.Found || got.ID != 0 || got.State != "" {
+				t.Fatalf("got %+v; want a fail-closed lookup", got)
+			}
+			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+			assertAuditMarkerNeverLeaked(t, err.Error())
+		})
+	}
+}
+
+func TestFindAuditReviewFailsClosedOnMalformedEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+	}{
+		{"json null envelope", `null`},
+		{"json null row cannot rule out a marker", `[null]`},
+		{"object instead of array", `{"id":9}`},
+		{"malformed json", `[{broken`},
+		{"invalid utf-8 in the page", "[" + string([]byte{0xff, 0xfe}) + "]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := auditReviewLookup(t, reviewTestList(1, tc.response))
+			if got.Found || got.ID != 0 || got.State != "" {
+				t.Fatalf("got %+v; want a fail-closed lookup", got)
+			}
+			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+			assertDefinitiveAuditEvidence(t, err)
+		})
+	}
+}
+
+func TestFindAuditReviewPaginationProof(t *testing.T) {
+	unrelated := reviewTestResponse(2, reviewTestHead, "COMMENTED", "body\n"+reviewTestMark+" trailing")
+	longPage := auditReviewEvidence(strings.Split(strings.TrimSuffix(strings.Repeat(unrelated+",", prReviewPageSize), ","), ",")...)
+	t.Run("short page completes the scan", func(t *testing.T) {
+		got, err := auditReviewLookup(t, reviewTestList(1, longPage), reviewTestList(2, "[]"))
+		if err != nil || got.Found {
+			t.Fatalf("got %+v, %v; want proven absence after a complete scan", got, err)
+		}
+	})
+	t.Run("page limit reached is inconclusive", func(t *testing.T) {
+		fullScan := make([]reviewGHStep, prReviewMaxPages)
+		for i := range fullScan {
+			fullScan[i] = reviewTestList(i+1, longPage)
+		}
+		got, err := auditReviewLookup(t, fullScan...)
+		if got.Found || got.ID != 0 || got.State != "" {
+			t.Fatalf("got %+v; want a fail-closed lookup", got)
+		}
+		assertAuditLookupDiagnostic(t, "audit review lookup", err)
+		if !strings.Contains(err.Error(), "page limit") {
+			t.Fatalf("diagnostic lost the page-limit cause: %q", err.Error())
+		}
+	})
+}
+
+func TestFindAuditReviewBoundedReadRetriesThenFailsTyped(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		wantClass    gitexec.FailureClass
+		wantAttempts int
+	}{
+		{"transient listing failure", "gh: HTTP 502\n", gitexec.FailureWaitable, 3},
+		{"needs human listing failure", "gh: HTTP 401\n", gitexec.FailureNeedsHuman, 1},
+		{"permanent listing failure", "gh: HTTP 404 Not Found\n", gitexec.FailureDeterministic, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := make([]reviewGHStep, tc.wantAttempts)
+			for i := range steps {
+				steps[i] = reviewGHStep{
+					args:   fmt.Sprintf("%s/reviews?per_page=100&page=1 --method GET", reviewTestPath),
+					stderr: tc.stderr,
+				}
+			}
+			_, err := auditReviewLookup(t, steps...)
+			var cli *commandError
+			if !errors.As(err, &cli) {
+				t.Fatalf("err lost the typed CLI cause: %v", err)
+			}
+			class, ok := gitexec.FailureClassOf(err)
+			if !ok || class != tc.wantClass {
+				t.Fatalf("FailureClassOf = %q, %v; want %q with evidence", class, ok, tc.wantClass)
+			}
+			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+			if !strings.Contains(err.Error(), "could not list reviews") {
+				t.Fatalf("diagnostic lost the read cause: %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestFindAuditReviewValidatesInputsBeforeAnyCall(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	if err := os.WriteFile(counter, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	countingGH(t, counter, "exit 0")
+	client := New(nil)
+	for _, tc := range []struct {
+		name          string
+		pr, commit    int
+		commit_, mark string
+	}{
+		{"zero PR", 0, 17, reviewTestHead, auditReviewMarker},
+		{"short commit", 17, 39, reviewTestHead[:39], auditReviewMarker},
+		{"uppercase commit", 17, 40, strings.ToUpper(reviewTestHead), auditReviewMarker},
+		{"bare key marker", 17, 40, reviewTestHead, "review/run=7"},
+		{"zero run marker", 17, 40, reviewTestHead, auditMarkerLine("review", "review/run=0")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := client.FindAuditReviewForReconciliation(t.Context(),
+				config.Repo{Repo: "acme/project"}, tc.pr, tc.commit_, tc.mark)
+			if got.Found || got.ID != 0 || err == nil {
+				t.Fatalf("got %+v, %v; want a rejected input", got, err)
+			}
+			assertAuditLookupDiagnostic(t, "audit review lookup", err)
+		})
+	}
+	if calls := callCount(t, counter); calls != 0 {
+		t.Fatalf("gh calls = %d, want zero calls for invalid inputs", calls)
 	}
 }

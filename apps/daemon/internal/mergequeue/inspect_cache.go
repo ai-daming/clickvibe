@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
-	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // inspectRefPrefix hosts the stable per-branch private refs inside the
@@ -99,8 +98,11 @@ func (g Git) inspectWithCache(ctx context.Context, opts InspectOptions, remote, 
 
 	// A forced refspec staged only onto the private ref; no refmap, no tag
 	// or prune side effects, no fetch head, no maintenance, no hooks. The
-	// shared bounded read retry applies; the SHA-256 re-init path of g.fetch
-	// is never valid on a persistent cache, and the cache is never re-inited.
+	// shared bounded read retry applies; like the candidate fetch, attempts
+	// carry no fixed cutoff and rely on the shared transport stall, with the
+	// caller's fetch budget as the hard bound. The SHA-256 re-init path of
+	// g.fetch is never valid on a persistent cache, and the cache is never
+	// re-inited.
 	args := []string{
 		"-c", "core.hooksPath=/dev/null",
 		"fetch", "--no-tags", "--refmap=", "--no-prune", "--no-prune-tags",
@@ -108,7 +110,7 @@ func (g Git) inspectWithCache(ctx context.Context, opts InspectOptions, remote, 
 		remote, "+" + qual + ":" + ref,
 	}
 	fetchCtx, stopFetch := context.WithTimeout(ctx, opts.FetchTimeout)
-	_, ferr := g.gitRead(fetchCtx, gitexec.TransferAttemptTimeout(fetchCtx), cacheDir, args...)
+	_, ferr := g.gitRead(fetchCtx, 0, cacheDir, args...)
 	stopFetch()
 	if ferr != nil {
 		if !errors.Is(ferr, context.Canceled) && !errors.Is(ferr, context.DeadlineExceeded) && isMissingRemoteRef(ferr, qual) {

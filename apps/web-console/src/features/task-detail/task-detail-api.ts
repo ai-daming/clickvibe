@@ -23,7 +23,7 @@ import {
   parseDaemonError,
 } from '@/lib/api-error'
 import { createRequestDeadline, getJson, NODE_INFO_TIMEOUT_MS, raceWithDeadline } from '@/lib/http'
-import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
+import { readAttentionRefs, readExternalWait, readTaskBranches } from '@/lib/wire-fields'
 import { useSessionStore } from '@/session/store'
 import type {
   ApprovalPaths,
@@ -73,6 +73,7 @@ export async function fetchTaskDetail(
   return {
     ...data,
     ...readTaskBranches(data),
+    external_wait: readExternalWait(data.external_wait),
     attention: attention && {
       ...attention,
       prompt_text: typeof attention.prompt_text === 'string' ? attention.prompt_text : '',

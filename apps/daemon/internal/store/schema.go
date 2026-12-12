@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 30
+const schemaVersion = 32
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -914,6 +914,16 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 30:
+			if err := migrateV31(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 31:
+			if err := migrateV32(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1175,6 +1185,99 @@ func migrateV30(tx *Tx) error {
 		CREATE UNIQUE INDEX IF NOT EXISTS worker_pending ON worker_recommendations(identity,task_id) WHERE status='pending';
 		CREATE INDEX IF NOT EXISTS worker_decisions ON worker_recommendations(status,id DESC);
 		PRAGMA user_version = 30;`)
+	return err
+}
+
+// migrateV31 adds the durable external-wait substrate (issue #454), all
+// additive. external_wait_json holds the client-facing overlay of a parked
+// task ({phase,class,reason,attempts,first_failed_at,next_attempt_at}) while
+// the task stays in the legacy `queued` state; an empty column preserves the
+// absence of a wait on legacy rows. wait_episode_json is the internal
+// episode {class,cause,attempts,first_failed_at,notice_at} that survives
+// admission — a claim is an attempt, not recovery — so consecutive failures
+// escalate the schedule and the once-per-episode notice clock keeps
+// running; wait_next_attempt_at (nanoseconds, 0 when not waiting) is the
+// claim-path due gate column. wait_cause_groups persists the needs-human
+// notification group identity (the normalized actionable cause) and
+// membership across restarts. The step was previously published at version
+// 29 in the issue-454 candidate lineage and moves to 31 because dev v29/v30
+// now own the board read history (#464) and Worker identity/history (#466)
+// migrations; the guarded column/table steps keep databases from the earlier
+// candidate lineage from re-adding wait substrate they already carry. A
+// database stamped by a pre-merge candidate build at or above the
+// candidate's own v30 ascends without dev's Worker identity/history
+// substrate — those builds were never published, production dev migration
+// boundaries are authoritative, and every genuine dev v29/v30 database
+// converges to the full terminal schema.
+func migrateV31(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"external_wait_json", "TEXT NOT NULL DEFAULT ''"},
+		{"wait_episode_json", "TEXT NOT NULL DEFAULT ''"},
+		{"wait_next_attempt_at", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		missing, err := taskColumnMissing(tx, column.name)
+		if err != nil {
+			return err
+		}
+		if missing {
+			if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS wait_cause_groups (
+		group_key TEXT PRIMARY KEY,
+		class TEXT NOT NULL,
+		cause TEXT NOT NULL,
+		members_json TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 31")
+	return err
+}
+
+// migrateV32 adds the durable audit redelivery substrate (issue #454), all
+// additive: one new table, no changes to audit_events, audit_comments or any
+// stored row. audit_attempts retains one row per claimed milestone write
+// stage (the native PR review and its companion issue comment stay
+// independently durable), opened in the same transaction that claims the
+// milestone, holding the already-sanitized evidence, routing metadata and
+// the progress state {state,attempts,first_failed_at,next_attempt_at,cause,
+// phase}. Claims journaled by pre-32 binaries carry no payload anywhere;
+// the migration deliberately fabricates no attempt rows for them, so an old
+// missing payload is never re-attempted and those identities stay terminal
+// tombstones through the journal gate alone. The step was previously
+// published at version 30 in the issue-454 candidate lineage and moves to
+// 32 behind the dev v29/v30 board read history (#464) and Worker
+// identity/history (#466) migrations.
+func migrateV32(tx *Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS audit_attempts (
+		task_id TEXT NOT NULL REFERENCES tasks(id),
+		marker_key TEXT NOT NULL,
+		stage TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		pr_number INTEGER NOT NULL DEFAULT 0,
+		head_sha TEXT NOT NULL DEFAULT '',
+		round INTEGER NOT NULL DEFAULT 0,
+		decision TEXT NOT NULL DEFAULT '',
+		evidence_json TEXT NOT NULL DEFAULT '',
+		version INTEGER NOT NULL DEFAULT 0,
+		state TEXT NOT NULL DEFAULT '',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_attempt_at INTEGER NOT NULL DEFAULT 0,
+		first_failed_at INTEGER NOT NULL DEFAULT 0,
+		cause TEXT NOT NULL DEFAULT '',
+		phase TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (task_id, marker_key, stage)
+	)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 32")
 	return err
 }
 

@@ -472,15 +472,19 @@ func TestExecutionAuditFreshPauseBindsCauseAtomically(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("CV_224_PAUSE_PRIVATE", private)
+			// A deterministic CLI rejection keeps this test on the reconcile
+			// pause, whose evidence binding it pins; a waitable CLI failure
+			// parks for the automatic admission (issue #454) and carries its
+			// bounded redacted cause in the overlay instead.
 			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
-printf 'gh: could not resolve host github.com (HTTP 502), Authorization: Bearer syntheticPauseCredential\n' >&2
+printf 'gh: HTTP 422: Unprocessable Entity, Authorization: Bearer syntheticPauseCredential\n' >&2
 exit 1
 `), 0700); err != nil {
 				t.Fatal(err)
 			}
 			c := github.New(engine.ResolveRepo)
 			_, err := c.Command(t.Context(), repo, "gh", "fixture")
-			if err == nil || !strings.Contains(err.Error(), "could not resolve host") {
+			if err == nil || !strings.Contains(err.Error(), "HTTP 422") {
 				t.Fatalf("CLI control: %v", err)
 			}
 			if err := engine.fail(t.Context(), task, err); err != nil {
@@ -498,7 +502,7 @@ exit 1
 			if !ok || phase != store.Reviewing {
 				t.Fatalf("PauseEvidence ok=%v phase=%q: fresh cause did not cross SQLite atomically", ok, phase)
 			}
-			if !strings.Contains(bound.String(), "could not resolve host github.com (HTTP 502)") {
+			if !strings.Contains(bound.String(), "HTTP 422") {
 				t.Errorf("bound evidence lost the safe actionable diagnosis: %q", bound.String())
 			}
 			if strings.Contains(bound.String(), private) || strings.Contains(bound.String(), "syntheticPauseCredential") {
@@ -565,13 +569,16 @@ func TestEngineRunDeliveryReadBackFailurePausesWithJournal(t *testing.T) {
 }
 
 // TestExecutionAuditPushPauseRetainsGitCause pins the F22 regression: a real
-// git push DNS failure through the Worktrees adapter and Engine.fail keeps
-// the safe Git root cause in the durable pause evidence, so both notification
+// git push failure through the Worktrees adapter and Engine.fail keeps the
+// safe Git root cause in the durable pause evidence, so both notification
 // modes — the background audit Publisher POST and the HITL Poller POST —
 // render the typed Git-attributed diagnosis instead of the withheld
 // placeholder. Credentials the configured proxy injected stay redacted by
 // the outbound sweep, the intact source never persists, and the push stays
-// single-shot.
+// single-shot. The rejection below is deliberately deterministic (HTTP 422
+// evidence): a waitable push failure parks for the automatic admission since
+// issue #454 — TestEngineFailParksClassedExternalFailures and the overlay
+// assertions there carry the same redaction contract on the parked path.
 func TestExecutionAuditPushPauseRetainsGitCause(t *testing.T) {
 	for _, mode := range []string{"audit", "HITL"} {
 		t.Run(mode, func(t *testing.T) {
@@ -581,7 +588,7 @@ func TestExecutionAuditPushPauseRetainsGitCause(t *testing.T) {
 			state := installCountedGitShim(t)
 			t.Setenv("CV_SHIM_PUSH_FAILS", "999")
 			writeShimMessage(t, state, 0,
-				"fatal: unable to access 'https://github.com/testorg/project.git/': Could not resolve host: github.com\n"+
+				"fatal: unable to access 'https://github.com/testorg/project.git/': The requested URL returned error: 422\n"+
 					"* Could not resolve proxy using socks5h://fixture-user:fixture-pass@proxy.invalid:1080")
 			bodies := make(chan string, 2)
 			endpoint := auditCommentEndpoint(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
@@ -594,7 +601,7 @@ func TestExecutionAuditPushPauseRetainsGitCause(t *testing.T) {
 			}
 			final := f.dispatch()
 			if final.State != store.Reconcile || !strings.HasPrefix(final.PendingEffect, "push:") ||
-				!strings.Contains(final.ReconcileReason, "Could not resolve host: github.com") ||
+				!strings.Contains(final.ReconcileReason, "returned error: 422") ||
 				strings.Contains(final.ReconcileReason, "fixture-pass") {
 				t.Fatalf("producer control failed: state=%s effect=%q cause=%q",
 					final.State, final.PendingEffect, final.ReconcileReason)
@@ -620,7 +627,7 @@ func TestExecutionAuditPushPauseRetainsGitCause(t *testing.T) {
 				t.Fatal("no pause POST")
 			}
 			for _, want := range []string{
-				"Could not resolve host: github.com",
+				"The requested URL returned error: 422",
 				"git push attempt=1 exit=128 stderr=complete:",
 				"socks5h://[REDACTED]&#64;proxy.invalid:1080",
 			} {

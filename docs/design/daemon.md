@@ -27,7 +27,7 @@
   1. **单实例互斥锁**。启动时对 `<state_dir>/daemon.sqlite.lock` 加 `flock` 独占锁，同一数据库禁止双实例。
   2. **去重幂等**：同一 `owner/repo#number` 在重启、重扫、并发下绝不重复建单或重复领单。
   3. **进程身份核对**：记录子进程 `pid + start_time`（进程 marker），启动恢复时先校验真实存活。
-  4. **外部副作用不明即进 `reconcile`**：推分支、提 PR、合并期间崩溃导致远端结果不明时，必须进 `reconcile` 等人工核对放行，绝不盲目重放。
+  4. **远端写入单次执行，结果不明先自动对账**：推分支、提 PR、更新元数据与合并等远端写入每次尝试只执行一次；结果不明时系统先读取远端自动对账，确认未生效且通过既有门禁才补做，已记录的合并只核对不重放；证据因非网络原因缺失或冲突时进入 `reconcile` 等人工核对放行，绝不盲目重放。
   5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile` 和无运行中 Worker 的 `needs_input` 释放全局 `max_concurrent_tasks` 槽位。排队中的合并交割单（`resume_state='merging'`）在有空闲槽位时优先恢复执行。
   6. **按 Repo 串行合并守卫与严格基线一致**：合并前核对 PR HEAD SHA == `reviewed_sha`、远端 `origin/<base_branch>` HEAD == `reviewed_base_sha`、所需 CI 全绿且无冲突，并持有 `(repo, base_branch)` 合并锁。
 
@@ -273,6 +273,15 @@ stateDiagram-v2
   cancelled --> [*]
 ```
 
+**外部失败等待（`external_wait` 覆盖层）**：可等待类（`waitable`：连接失败、超时、HTTP 5xx/429）与需要人工处理类（`needs_human`：凭据、权限、代理认证、证书）的外部失败不产生 `reconcile_required` 或 `needs_input` 待办。任务保持 `queued` 状态并携带持久化的 `external_wait` 覆盖层，记录暂停阶段（`phase`）、失败类别（`class`）、脱敏原因（`reason`）、已尝试次数（`attempts`）、首次失败时间（`first_failed_at`）与下次尝试时间（`next_attempt_at`）。覆盖层是停泊投影，描述停在 `queued`、尚未领单的任务：`next_attempt_at` 只在停泊时存在，到点领单即进入主动尝试，尝试进行中任务按原阶段显示活动状态、不存在下次尝试时间，再次失败时按退避重新停泊，成功则清除覆盖层。任务快照与 SSE 事件可选携带该覆盖层，未识别该字段的客户端不受影响：同期发布的 Web Console 识别停泊的覆盖层并显示已知的 "Waiting for external service" 标签，未升级的 v1.11.1 飞书 Bridge 只看到已识别的 `queued` 状态，两者都不会进入「需要人工处理」或出现未知状态；等待的详细展示与文案由后续 Issue 承接。确定性失败，以及对账结论因网络以外的原因无法确认时，不进入等待，沿用现有 `reconcile` / `needs_input` 暂停与恢复指令集合。
+
+- **等待期间**：任务释放并发槽位，不持有仓库缓存锁、合并锁或写入屏障，因此不阻塞其它任务；工作区、日志与 Lead 会话按现有暂停规则保留。`review_rounds`、`ci_repair_rounds`、`base_drift_rounds`、`consecutive_design_trips` 与任务时间预算不变，等待本身不消耗它们。等待中的任务可经 Control API 取消。
+- **自动恢复**：到达 `next_attempt_at` 后任务按正常领单重新进入原阶段（复用现有的恢复阶段推导，与合并交割、审查恢复同一路径），只使用普通 `/resume` 等价的普通恢复授权；`/resume --confirm`、`/retry-merge`、`/resolve-unmerged` 仍只能由人发出。有未确认的远端操作时先复用现有对账（见 §6.4、§8.1）。
+- **退避序列**：默认 1、5、15、30 分钟，封顶 30 分钟；`daemon.json` 的 `external_retry_backoff` 用时长字符串覆盖。`first_failed_at` 与 `attempts` 跨重启保留，重启后按原定 `next_attempt_at` 继续，不立即重试也不丢失。旧任务或缺少类别字段的记录按确定性失败处理并沿用现有暂停。
+- **知会**：同一等待期累计满 1 小时产出一条无需回复的知会事件（含任务、阶段、脱敏原因与已尝试次数；下次尝试时间只在停泊等待时存在，尝试进行中省略）；等待持续时不重复，任务恢复后重新计时。
+- **需要人工处理类的通知**：进入等待时产出一条说明「修什么」的通知事件；同一原因影响多个任务时合并为一条并列出成员，每组只通知一次。修复后任务在下一次尝试时自动继续，不需要 `/resume`；Control API 提供把下次尝试时间提前到当前的立即重试。
+- **与纯读短重试的边界**：只读调用的秒级有界重试（如 Git 执行层与模型 HTTP 的既有退避）仍在阶段内消化瞬时故障；`external_wait` 是任务级的分钟级、跨重启退避，两者互不替代。Git 执行层的分层见 [统一 Git 执行层设计](../plans/2026-12-11-git-operations-design.md)。
+
 ### 5.2 核心 SQLite 表结构（WAL 模式）
 
 | 表名 | 核心字段 | 用途 |
@@ -351,7 +360,7 @@ ORDER BY r.read_at, r.id, p.position;
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
 - **`ready_to_merge` 人工返工**：等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
-- **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
+- **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断按结果不明处理：先读取远端核对（按 §5.1 的等待与自动对账语义）。可等待类或需要人工处理类的远端读取失败（含读回确认失败）任务保持等待；读取成功但证据因非网络原因缺失或冲突时进入 `reconcile`。确认已合入则继续交付；确认未合入的既有合并只做核对，需要显式人工恢复（`/retry-merge`）。
 - **受保护路径**。当 `merge_policy` 为 `auto-if-green` 且 `protected_paths` 非空，合并守卫在持锁核对 reviewed HEAD、基线和 CI 后、写入合并意图前，通过仓库级 GitHub PR files GET 读取最多一页。重命名前后的路径均参与匹配。GitHub 该接口最多可提供 3,000 个文件，Daemon 在第一页达到 100 个文件时即要求人工确认，以免组合不同 PR 版本的分页结果。读到有效列表后再验证 PR 身份与基线。命中或无法取得完整可靠的文件证据时，任务进入 `ready_to_merge`，GitHub 和飞书展示命中的路径或经过脱敏的简短原因。人工批准仅适用于已审 HEAD，仍须通过原合并守卫。已明确授权的同一合并重放沿用记录中的意图。有效列表无命中时自动合并，空列表配置和手动仓库沿用原流程。
 
   命中的完整列表随审批记录保存，按路径排序并先脱敏。GitHub 评论优先展示匹配证据，超出评论预算时标明省略数量。操作者可以用评论中给出的任务 ID 和审批 revision，在该任务所属 Daemon 的 Control API 查询 `GET /api/v1/tasks/{id}/approval-paths/{revision}`。该请求使用已有的 Control API 凭据，返回该次审批保存的 JSON 列表，也可读取已结束的审批。只有 GitHub 权限的审批人可以请有 Daemon 访问权限的操作者提供该 revision 的结果。飞书绑定话题提供独立的分页查询，GitHub 评论关闭时也可使用。
@@ -370,6 +379,7 @@ ORDER BY r.read_at, r.id, p.position;
 - 检查命令热更换后，已通过旧命令但尚未推送的候选必须在实际要发布的候选完整 SHA 上通过当前命令，才允许条件推进远端；旧命令执行中的检查可以自然结束，但旧结果不能授权尚未开始的推送。重验保留轨道 FIFO 顺序和已冻结的独立审查证据；当前命令失败时沿用既有拆批返工与诊断链路，展示脱敏限长的失败原因。
 - Git 队列与普通 PR 合并两个入口都在开始远端写入前，用当前生效的保护规则重新判定尚未写入的候选：已审查、已入队或已通过集成检查的提交，在收紧 `protected_paths` 或受保护分支后须按新规则重判；命中或无法核实变更文件时复用现有 `ready_to_merge` 人工批准提示、审批 revision 与已保存路径的查询接口，缺少对当前候选的有效人工批准不放行；不命中规则的任务继续自动交付。
 - 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端按原记录意图核对：确认候选已经合入后继续交付；确认旧 SHA 仍有效（原推送未落地）时，在同一个候选 SHA 上按当前检查命令重建并复验，再做条件更新——任何重放都由当前命令与当前保护规则授权，不改推其他目标，也不盲目重试。若队列已绑定某任务的 `(repo, base_branch, remote)` 轨道且目标被修改，须先恢复原目标或完成核对后再放行。
+- 队列条目按持久化身份与任务关联。集成检查、候选拉取、远端分支读取或发布后确认遇到可等待类或需要人工处理类的外部失败时——包括读回确认的远端读取失败——条目保留、任务按 §5.1 的 `external_wait` 等待，到点后同一条目继续处理；一次发布在远端只产生一次有效推送，已落地的候选不重复发布。读取成功但证据因非网络原因缺失或冲突时，沿用现有 `reconcile` 暂停并保留记录。
 - 发布对账用 `ls-remote` 读取目标分支 SHA：单次尝试 2 分钟，预算覆盖完整的三次尝试。仓库的裸缓存已有该提交时，直接用本地历史验证候选。缺少对象时，增量拉取目标分支到队列专用引用。拉取和重试共用独立的预算，默认 60 分钟，可用该仓库的 `git_merge_queue.fetch_timeout` 覆盖，例如 `"90m"`。对账被取消时保留已记录的发布意图，供后续继续核对。
 - 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
 
@@ -436,8 +446,8 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
   - `authorized_responders` 随 `SIGHUP` 快照生效后，新处理的 GitHub 回复和控制评论在全部远端读取完成之后、受理事务之前按当前仓库快照重新校验授权名单，重载无法插在授权判定与受理落库之间；被移除作者的评论保持未消费（不写回执），后续轮询中来自当前授权回复人的合格评论仍可受理。已受理并持久化的操作保留现有记录，重载本身不重复执行已完成的操作。
   - 自然语言任务回复先进入 Lead 邮箱。Lead 根据当前阶段、已确认的决定和执行证据判断是答疑、派发修改、核实外部事实还是请求独立复审。收到回复本身只证明送达。
   - `ready_to_merge` 的 `/approve`、`/merge` 和其他显式动作继续走现有授权和状态校验。自然语言回复交给 Lead 处理。
-  - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略；目前只记录，不改变暂停与恢复的处理方式。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
-  - 对 `push`、`create_pr` 和 `update_pr_body`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
+  - `reconcile_required` 持久化暂停阶段与故障原因。原因同时记录失败类别（`class`）：`waitable`（等待即可恢复：连接失败、超时、HTTP 5xx/429）、`needs_human`（凭据、权限、代理认证、证书）或 `deterministic`（其余失败，含无法识别的输出）。类别由 Git 与 GitHub CLI 的脱敏证据统一判定并随错误链透传，错误链不带外部失败证据时省略。类别决定处理方式：`waitable` 与 `needs_human` 不产生待办，任务按 §5.1 的 `external_wait` 等待并在到点自动恢复，`needs_human` 另产出按原因分组、列出成员的修复通知；`deterministic` 沿用现有 `reconcile` 暂停与恢复指令集合，缺少类别字段的旧记录也按确定性失败处理。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
+  - 对 `push`、`create_pr`、`update_pr_body` 和 `update_github_metadata`，`/resume` 先回查远端。操作已生效时直接推进，确认未生效且通过安全检查时补做。证据缺失或冲突时保留记录并暂停。可等待类失败触发的自动恢复复用同一「先读后补」语义（§5.1）：远端写入每次尝试只执行一次，确认未生效且通过既有门禁才补做；`merge` 的自动恢复只核对，PR 仍开放的既有合并需要显式人工恢复；`/resume --confirm`、`/retry-merge`、`/resolve-unmerged` 仍只能由人发出。对于 `merge`，`/resume` 只核对已记录的合并结果。确认匹配的 PR 仍开放时可用 `/retry-merge` 重试合并，历史指令 `/resolve-unmerged` 仍可用于这一操作。已知合并的核验和关闭源 Issue 阶段继续使用 `/resume`。
   - 恢复写入前先核对任务、配置基线和候选 HEAD（基线过期时原子作废意图并退回 Lead 重新同步，保留已发现的 PR 身份）。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。PR 正文按 CRLF 归一化并去首尾空白后比较；正文写入仅在网络或 HTTP 499/5xx 类不确定失败时，先经同号开放 PR 窄读确认目标正文仍缺失后按有界、感知 `ctx` 的退避重试，永久失败立即返回并保留脱敏限长原因。
   - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文再次回复 `/resume`。
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
@@ -459,7 +469,7 @@ Lead 负责理解任务意图并决定 GitHub 上需要同步的已确认内容�
 
 Daemon 在接受独立 Reviewer 结论的 SQLite 事务内保存审查事件，异步发布器按 reviewer run 持久认领后尝试投递。同一 run 只认领一次，重启后继续处理待认领事件，已认领事件和历史 Issue 评论保持原样。发布器只解析当前版本（v2）的证据，以其中的原始 PR 编号、完整 reviewed HEAD 和逻辑轮次发布 Review。早期 v2 事件可缺省位置和验证字段，发现仍可发布到 Review 正文。v0、v1 和未知版本的证据均不解析。此类事件及缺少有效 PR 或 SHA 的 v2 事件仅在源 Issue 发布状态元数据。
 
-Daemon 使用仓库配置的 GitHub 身份在事件指向的 PR 上创建原生 Review。`APPROVE`、`REQUEST_CHANGES` 映射到相应的 Review 动作，`WAIT` 用 `COMMENT`。PR HEAD 已前移时，用 `COMMENT` 记录原结论及实际审过的提交。GitHub 明确拒绝自审动作时可以降级为 `COMMENT`。超时或回执异常时按提交和事件标记查询已有 Review，避免重复写入。脱敏并限量的摘要、发现和已有验证结果进入 Review。仅当文件路径通过隐私检查且位置能匹配已审 diff 的右侧行，才创建行内评论，其余发现留在 Review 正文。
+Daemon 使用仓库配置的 GitHub 身份在事件指向的 PR 上创建原生 Review。`APPROVE`、`REQUEST_CHANGES` 映射到相应的 Review 动作，`WAIT` 用 `COMMENT`。PR HEAD 已前移时，用 `COMMENT` 记录原结论及实际审过的提交。GitHub 明确拒绝自审动作时可以降级为 `COMMENT`。超时或回执异常时按提交和事件标记查询已有 Review，避免重复写入。里程碑评论与独立评审发布遇到可等待类外部失败时按同一外部等待机制处理（§5.1）：认领标记与已认领事件按持久化身份保留并复用，停泊到点后重试；再次投递前先按提交和事件标记读回远端，确认尚无对应评论或评审才重新发起单次 POST，每个标记在远端最多产生一条评论或评审。投递尝试进行中属于主动认领，不存在下次尝试时间；下次尝试时间只在停泊等待时存在。确定性拒绝（4xx）不重试，保留现有日志。脱敏并限量的摘要、发现和已有验证结果进入 Review。仅当文件路径通过隐私检查且位置能匹配已审 diff 的右侧行，才创建行内评论，其余发现留在 Review 正文。
 
 源 Issue 只发布简短状态、轮次和 PR 链接，确认 Review 后附上基于返回 ID 构造的 Review 链接。发布异常记录阶段及脱敏原因，Review 和 Issue 写入各有超时预算。发布结果独立于内部审查状态、CI 检查和 ClickVibe 人工合并授权。合并待验收和异常对账继续在源 Issue 留痕，人工回复继续使用已配置的反馈通路。
 

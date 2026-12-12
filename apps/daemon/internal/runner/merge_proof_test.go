@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -716,19 +717,23 @@ func TestMergeProofGateMovingTargetAfterMerge(t *testing.T) {
 
 // TestVerifyMergeMarkerGatesKnownMergedRecovery ports the reviewer's F5
 // regression (PR 277 recovery-guidance overlay): once the exact task PR
-// identity was observed merged, a proof outage parks the task with the
-// durable verify_merge marker that was persisted before the evidence read.
-// The outage is production-shaped: the proof GET runs through the real
+// identity was observed merged, a waitable proof outage parks the task with
+// the durable verify_merge marker that was persisted before the evidence
+// read (issue #454) — no reconcile todo, no human attention. The outage is
+// production-shaped: the proof GET runs through the real
 // github.New(nil).GetCommit against a fake gh on PATH that answers the exact
 // git/commits/<OID> endpoint with a multiline HTTP 503 carrying a fake
-// Authorization token beyond the 240-rune summary budget. The GitHub comment
-// renders the bounded redacted cause with only /resume (never
-// /resolve-unmerged), the daemon refuses resolve_unmerged while preserving
-// the attention, and a later /resume finishes the delivery once the strict
-// host serves legitimate evidence — with the same single merge PUT across
-// every recheck.
+// Authorization token beyond the 240-rune summary budget. The parked overlay
+// reason keeps the bounded redacted cause, resolve_unmerged is refused
+// outright on a parked task, and the automatic due admission re-runs the
+// proof inspection-only — the same single merge PUT across every recheck —
+// until the strict host serves legitimate evidence and the delivery
+// finalizes.
 func TestVerifyMergeMarkerGatesKnownMergedRecovery(t *testing.T) {
 	f, head, frozen := newProofFixture(t)
+	// The automatic admission re-enters immediately: the wait schedule is the
+	// test's, not the one-minute default.
+	f.engine.ExternalBackoff = func(int) time.Duration { return time.Millisecond }
 	// Fake gh: only the exact merged-commit GET is served; every attempt is
 	// recorded and answered with a multiline redactable 503.
 	attemptLog := filepath.Join(t.TempDir(), "gh-attempts.log")
@@ -790,12 +795,33 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503", 1)
+	// The 503 outage carries waitable evidence, so the task parks for the
+	// automatic admission instead of pausing for a human: the queued merge
+	// shape keeps the verify_merge marker, the pinned phase and the reviewed
+	// identity, and the ordinary resume action carries no explicit consent.
+	if stored.State != store.Queued || stored.ResumeState != store.Merging ||
+		stored.PendingEffect != "verify_merge:"+head || stored.ReconcileAction != "resume" {
+		t.Fatalf("unproven merge did not park for the automatic admission: state=%s resume=%s effect=%q action=%q",
+			stored.State, stored.ResumeState, stored.PendingEffect, stored.ReconcileAction)
+	}
+	if stored.ReviewedSHA == "" {
+		t.Fatalf("the frozen candidate was disturbed by an unproven merge: %+v", stored)
+	}
+	wait := stored.ExternalWait
+	if wait == nil || wait.Class != store.WaitClassWaitable || wait.Phase != store.Merging || wait.Attempts != 1 {
+		t.Fatalf("proof outage overlay = %+v", wait)
+	}
+	if stored.WaitEpisode == nil || stored.WaitDue != wait.NextAttemptAt || wait.NextAttemptAt.IsZero() {
+		t.Fatalf("proof outage episode/due = %+v / %s", stored.WaitEpisode, stored.WaitDue)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, stored.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a parked proof outage produced an attention (%v)", err)
+	}
 	// The parked cause is a folded single line: the upstream final pass
 	// replaces the CLI's intermediate redaction with its placeholder while
 	// retaining the bounded 240-rune CLI summary, closed by its truncation
 	// ellipsis — no credential material leaks.
-	reason := stored.ReconcileReason
+	reason := wait.Reason
 	_, summary, ok := strings.Cut(reason, "GitHub CLI exited with status 1: ")
 	if !ok {
 		t.Fatalf("reconcile reason lost the proof cause: %q", reason)
@@ -827,42 +853,25 @@ esac
 		t.Fatalf("the exact merged-commit GET attempted %d times, want the bounded 3", attempts)
 	}
 
-	// The GitHub comment renders the bounded redacted cause and only /resume.
-	repo := f.repo
-	repo.Enabled, repo.GitHubCommentFeedback = true, true
-	comments := &proofCommentHost{}
-	poller := &hitl.Poller{Store: f.db, GitHub: comments, Resolve: func(context.Context, string) (config.Repo, error) {
-		return repo, nil
-	}}
-	if err := poller.Tick(f.ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(comments.body, "HTTP 503") || !strings.Contains(comments.body, "/resume") ||
-		strings.Contains(comments.body, "/resolve-unmerged") {
-		t.Fatalf("known-merged comment guidance = %q", comments.body)
-	}
-
-	// The daemon authoritatively refuses resolve_unmerged and preserves the
-	// open attention.
-	attention, err := f.db.OpenAttention(f.ctx, f.taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The parked wait produces no reconcile comment: notification-free is the
+	// contract (issue #454). The daemon refuses resolve_unmerged outright on
+	// a parked task — the action belongs to the reconcile lifecycle, and a
+	// park never carries it.
 	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
 		_, err := hitl.Apply(f.ctx, tx, f.taskID, "resolve_unmerged", hitl.ChannelControlAPI, nil)
 		return err
-	}); !errors.Is(err, hitl.ErrInvalid) || !strings.Contains(err.Error(), "/resume") {
-		t.Fatalf("known-merged proof accepted resolve_unmerged: %v", err)
-	}
-	if open, err := f.db.OpenAttention(f.ctx, f.taskID); err != nil || open.ID != attention.ID || open.Revision != attention.Revision {
-		t.Fatalf("the refused action disturbed the attention: %+v (%v)", open, err)
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("parked wait accepted resolve_unmerged: %v", err)
 	}
 
-	// The /resume recheck stays under the outage: inspection-only, the same
-	// single PUT, no Issue I/O and no extra merge attempts beyond the proof.
-	resumed := resumeProofTask(t, f)
+	// The automatic due admission re-enters the merging phase and re-runs the
+	// proof under the outage: inspection-only, the same single PUT, no Issue
+	// I/O and no extra merge attempts beyond the proof — and it parks again
+	// on the second attempt of one and the same episode.
+	time.Sleep(2 * time.Millisecond)
+	resumed := f.claimMerging()
 	if err := f.engine.Run(f.ctx, resumed); err != nil {
-		t.Fatalf("resume run: %v", err)
+		t.Fatalf("automatic recheck run: %v", err)
 	}
 	stored, err = f.db.Task(f.ctx, f.taskID)
 	if err != nil {
@@ -872,7 +881,11 @@ esac
 		t.Fatalf("the outage recheck was not inspection-only: PUTs=%d reads=%d closes=%d",
 			f.host.mergeCalls, f.host.issueReads, f.host.issueCloseCalls)
 	}
-	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503", 1)
+	if stored.State != store.Queued || stored.ResumeState != store.Merging ||
+		stored.ExternalWait == nil || stored.ExternalWait.Attempts != 2 ||
+		stored.ExternalWait.Reason != wait.Reason {
+		t.Fatalf("the second outage did not continue the episode: %+v", stored.ExternalWait)
+	}
 	attempts = 0
 	for range readAttempts() {
 		attempts++
@@ -881,18 +894,21 @@ esac
 		t.Fatalf("two outage proofs attempted %d times, want the bounded 6", attempts)
 	}
 
-	// Restore the strict host so legitimate evidence flows, and the plain
-	// /resume finishes the delivery without any further merge PUT.
+	// Restore the strict host so legitimate evidence flows, and the next
+	// automatic admission finishes the delivery without any further merge
+	// PUT and clears the wait bookkeeping entirely.
 	f.engine.GitHub = f.host
-	resumed = resumeProofTask(t, f)
+	time.Sleep(2 * time.Millisecond)
+	resumed = f.claimMerging()
 	if err := f.engine.Run(f.ctx, resumed); err != nil {
-		t.Fatalf("final resume run: %v", err)
+		t.Fatalf("final automatic run: %v", err)
 	}
 	stored, err = f.db.Task(f.ctx, f.taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stored.State != store.Merged || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+		stored.ExternalWait != nil || stored.WaitEpisode != nil ||
 		f.host.mergeCalls != 1 || f.host.issueCloseCalls != 1 {
 		t.Fatalf("the verified delivery did not finalize: %+v PUTs=%d closes=%d",
 			stored, f.host.mergeCalls, f.host.issueCloseCalls)

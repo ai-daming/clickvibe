@@ -118,6 +118,10 @@ type Git struct {
 
 	// refReadAttemptTimeout overrides the per-attempt deadline in tests.
 	refReadAttemptTimeout time.Duration
+	// transportStall overrides the sustained lack of progress that Git's
+	// HTTP transport tolerates before aborting a transfer on its own
+	// (gitexec.TransportStallEnv). Zero uses gitexec.DefaultTransportStall.
+	transportStall time.Duration
 	// lendCacheTimeout overrides the budget of one attempt to borrow the
 	// repository's bare cache while a candidate is prepared. Zero means
 	// defaultLendCacheTimeout.
@@ -578,7 +582,11 @@ const (
 	candidateCheckTimeout = 20 * time.Minute
 	// One remote ref read (ls-remote) keeps a two-minute attempt: a slow but
 	// healthy route answers in tens of seconds, and a shorter attempt cut off
-	// requests that were about to succeed.
+	// requests that were about to succeed. A stalled route no longer waits
+	// that long: the shared transport stall ends it with concrete waitable
+	// evidence, and the bounded ladder below retries on a fresh connection;
+	// the attempt deadline stays only as the backstop for hangs the
+	// transport cannot observe, such as a blackhole connect.
 	remoteRefAttemptTimeout = 2 * time.Minute
 	// remoteRefReadBudget fits the whole bounded read ladder, three attempts,
 	// with the default backoff and the pipe wait after each canceled attempt.
@@ -1085,17 +1093,23 @@ func (g Git) newTempRepo(ctx context.Context) (string, error) {
 	return dir, nil
 }
 
-// fetch runs one bulk fetch under a bounded read retry. When the remote
-// turns out to use a SHA-256 object store, the fresh repo is re-inited in
-// that format once before the next attempt; transient network failures
-// share the same retry budget. It is only valid on freshly created temp
+// fetch runs one bulk fetch under a bounded read retry. Attempts carry no
+// fixed cutoff of their own: the transport stall (command env) ends a
+// transfer that has stopped moving with concrete waitable evidence, and a
+// transfer that keeps moving runs for the caller's whole phase budget, so
+// the same point is never cut twice. Non-HTTP transports have no stall
+// mechanism; their hangs run to the phase budget and resolve through the
+// waitable pause instead of an in-budget retry. When the remote turns out
+// to use a SHA-256 object store, the fresh repo is re-inited in that
+// format once before the next attempt; transient network failures share
+// the same retry budget. It is only valid on freshly created temp
 // repositories.
 func (g Git) fetch(ctx context.Context, dir, remote string, refspecs []string) (string, error) {
 	args := append([]string{"fetch", "--no-tags", remote}, refspecs...)
 	var out string
 	reinited := false
 	pendingReinit := false
-	err := gitexec.RetryReadWithAttemptTimeout(ctx, gitexec.TransferAttemptTimeout(ctx), nil, func(attemptCtx context.Context, _ int) (bool, error) {
+	err := gitexec.RetryReadWithAttemptTimeout(ctx, 0, nil, func(attemptCtx context.Context, _ int) (bool, error) {
 		if pendingReinit {
 			pendingReinit = false
 			reinited = true
@@ -1274,8 +1288,23 @@ func (g Git) command(ctx context.Context, dir, name string, args ...string) *exe
 		}
 	}
 	cmd.Dir = dir
-	cmd.Env = g.Proxy.ApplyEnv(append(checkEnv(), gitIdentEnv()...))
+	env := append(checkEnv(), gitIdentEnv()...)
+	if name == "git" && gitexec.IsRemoteVerb(gitVerb(args)) {
+		// The shared transport stall: a transfer that stops moving aborts
+		// itself with concrete waitable evidence instead of running to a
+		// fixed cutoff. Local verbs ignore the configuration.
+		env = append(env, gitexec.TransportStallEnv(g.stall())...)
+	}
+	cmd.Env = g.Proxy.ApplyEnv(env)
 	return cmd
+}
+
+// stall returns the sustained lack of progress one Git transfer tolerates.
+func (g Git) stall() time.Duration {
+	if g.transportStall > 0 {
+		return g.transportStall
+	}
+	return gitexec.DefaultTransportStall
 }
 
 // gitError retains raw captures for Git result classification within the

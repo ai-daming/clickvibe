@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func enqueueMerge(t *testing.T, db *Store, lane, taskID, ref, head string) MergeQueueEntry {
@@ -31,6 +32,28 @@ func seedTaskForMerge(t *testing.T, db *Store, id, state, resume, head string) {
 	})
 	if err != nil {
 		t.Fatalf("seed task %s: %v", id, err)
+	}
+}
+
+// parkMergeTask parks the seeded task on a durable external wait for its
+// exact head, producing the persisted shape the scheduler must claim —
+// clearing the overlay — before any queue write may proceed on its behalf.
+func parkMergeTask(t *testing.T, db *Store, id string) {
+	t.Helper()
+	expected, err := db.Task(context.Background(), id)
+	if err != nil {
+		t.Fatalf("load %s: %v", id, err)
+	}
+	parked, err := db.ParkExternalWait(context.Background(), expected, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge fetch connection refused",
+		Reason: "merge queue fetch failed: connection refused", FailedAt: time.Now().UTC(),
+		NextAttempt: time.Now().UTC().Add(time.Minute), ResumePhase: Merging,
+	})
+	if err != nil {
+		t.Fatalf("park %s: %v", id, err)
+	}
+	if parked.State != Queued || parked.ResumeState != Merging || parked.ExternalWait == nil {
+		t.Fatalf("parked merge shape: %+v", parked)
 	}
 }
 
@@ -774,5 +797,275 @@ func TestMergeQueueEligibleEntriesSkipParkedWithoutBlockingWindow(t *testing.T) 
 	}
 	if got, err := db.MergeQueueEntry(ctx, "lane-a", "task-held"); err != nil || got.State != MergeQueued {
 		t.Fatalf("held row must survive prune: %+v, %v", got, err)
+	}
+}
+
+// A task parked on a durable external wait holds its lane entry but
+// authorizes nothing: eligibility skips it, the claim refuses it as a wait
+// — never a revocation — mixed batches roll back whole, pruning keeps it,
+// and the replay classification names the exact shape.
+func TestMergeQueueExternalWaitDoesNotAuthorizeClaim(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	seedTaskForMerge(t, db, "task-wait", Queued, Merging, "m-wait")
+	seedTaskForMerge(t, db, "task-peer", Merging, "", "m-peer")
+	waiting, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-wait", Ref: "refs/heads/feature", Head: "m-wait", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-peer", Ref: "refs/heads/feature", Head: "m-peer", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkMergeTask(t, db, "task-wait")
+
+	// eligibility excludes only the parked entry: the peer stays a candidate
+	// and the parked row cannot consume window capacity
+	ready, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 0)
+	if err != nil || len(ready) != 1 || ready[0].TaskID != "task-peer" {
+		t.Fatalf("eligible entries with a parked wait: %+v, %v", ready, err)
+	}
+	one, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 1)
+	if err != nil || len(one) != 1 || one[0].TaskID != "task-peer" {
+		t.Fatalf("window of one must reach the peer past the parked entry: %+v, %v", one, err)
+	}
+
+	// the parked entry refuses its own claim as a wait, wrapping ErrConflict
+	// so existing conflict handling still observes it
+	err = db.SetMergeQueueState(ctx, []MergeQueueEntry{waiting}, MergeQueued, MergePublishing, "b", "c", "")
+	if !errors.Is(err, ErrMergeQueueWaiting) || !errors.Is(err, ErrConflict) {
+		t.Fatalf("parked external wait claim = %v, want ErrMergeQueueWaiting wrapping ErrConflict", err)
+	}
+	if strings.Contains(err.Error(), "no longer authorizes") {
+		t.Fatalf("a wait must not be reported as a lost authorization: %v", err)
+	}
+	// a mixed batch rolls back whole: the peer stays queued with it
+	err = db.SetMergeQueueState(ctx, []MergeQueueEntry{waiting, peer}, MergeQueued, MergePublishing, "b", "c", "")
+	if !errors.Is(err, ErrMergeQueueWaiting) {
+		t.Fatalf("mixed batch with a parked wait = %v, want ErrMergeQueueWaiting", err)
+	}
+	queued, err := db.MergeQueueEntries(ctx, "lane-a", MergeQueued, 0)
+	if err != nil || len(queued) != 2 {
+		t.Fatalf("refused claims must leave both rows queued: %+v, %v", queued, err)
+	}
+
+	// the replay classification names the waiting task and no revoked one
+	waiting, err = db.MergeQueueEntry(ctx, "lane-a", "task-wait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotWaiting, gotRevoked, err := db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{waiting, peer})
+	if err != nil || len(gotWaiting) != 1 || gotWaiting[0] != "task-wait" || len(gotRevoked) != 0 {
+		t.Fatalf("replay classification: waiting=%v revoked=%v err=%v", gotWaiting, gotRevoked, err)
+	}
+
+	// a lost authorization wins the mixed report over the wait
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET reviewed_sha='moved-on' WHERE id='task-peer'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotWaiting, gotRevoked, err = db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{waiting, peer})
+	if err != nil || len(gotRevoked) != 1 || gotRevoked[0] != "task-peer" || len(gotWaiting) != 1 {
+		t.Fatalf("mixed classification must keep both lists: waiting=%v revoked=%v err=%v", gotWaiting, gotRevoked, err)
+	}
+	err = db.SetMergeQueueState(ctx, []MergeQueueEntry{waiting, peer}, MergeQueued, MergePublishing, "b", "c", "")
+	if !errors.Is(err, ErrConflict) || errors.Is(err, ErrMergeQueueWaiting) {
+		t.Fatalf("mixed claim must report the lost authorization, not the wait: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no longer authorizes") {
+		t.Fatalf("lost authorization must be named: %v", err)
+	}
+
+	// unclaiming the peer's earlier staged rows is not needed: the refused
+	// batch never left queued. Prune holds the parked wait and repairs the
+	// genuinely revoked peer.
+	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	held, err := db.MergeQueueEntry(ctx, "lane-a", "task-wait")
+	if err != nil || held.State != MergeQueued || held.Seq != waiting.Seq || held.Reason != "" {
+		t.Fatalf("prune must hold the parked external wait: %+v vs %+v, %v", held, waiting, err)
+	}
+	repair, err := db.MergeQueueEntry(ctx, "lane-a", "task-peer")
+	if err != nil || repair.State != MergeRepair || !repair.AuthorizationRevoked() {
+		t.Fatalf("prune must repair the revoked peer: %+v, %v", repair, err)
+	}
+}
+
+// A reclaimed external wait authorizes again: admission cleared the overlay,
+// so the claim proceeds and the batch classification sees an authorized
+// task, without touching the retained WaitEpisode.
+func TestMergeQueueReclaimedExternalWaitAuthorizesAgain(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	// the scheduler's merge pass scans repos through their discovery cursors
+	if _, err := db.GetOrStartCursor(ctx, "mq/repo", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	seedTaskForMerge(t, db, "task-wait", Queued, Merging, "m-wait")
+	entry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-wait", Ref: "refs/heads/feature", Head: "m-wait", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkMergeTask(t, db, "task-wait")
+
+	// the retry-now control makes the wait due and the scheduler claim
+	// consumes the overlay and the due stamp, keeping the episode
+	if _, err := db.RetryExternalWait(ctx, "task-wait", time.Now().UTC()); err != nil {
+		t.Fatalf("retry now: %v", err)
+	}
+	claimed, ok, err := db.Claim(ctx, 4, []string{"mq/repo"})
+	if err != nil || !ok || claimed.ID != "task-wait" {
+		t.Fatalf("due wait claim: %+v %t (%v)", claimed, ok, err)
+	}
+	if claimed.State != Merging || claimed.ExternalWait != nil || claimed.WaitDue != (time.Time{}) {
+		t.Fatalf("claimed task must be active without the overlay: %+v", claimed)
+	}
+	if claimed.WaitEpisode == nil {
+		t.Fatalf("the wait episode must survive the claim for escalation")
+	}
+
+	// the same entry authorizes the claim again on the original sequence
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{entry}, MergeQueued, MergePublishing, "b", "c", ""); err != nil {
+		t.Fatalf("reclaimed task must authorize the claim: %v", err)
+	}
+	got, err := db.MergeQueueEntry(ctx, "lane-a", "task-wait")
+	if err != nil || got.State != MergePublishing || got.Seq != entry.Seq {
+		t.Fatalf("claimed entry: %+v vs %+v, %v", got, entry, err)
+	}
+	waiting, revoked, err := db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{got})
+	if err != nil || len(waiting) != 0 || len(revoked) != 0 {
+		t.Fatalf("reclaimed batch classification: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+}
+
+// A cancelled parked task loses its hold: prune repairs the entry with the
+// revocation reason, and the replay classification reports the loss.
+func TestMergeQueueCancelledWaitPrunesAndRevokes(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	seedTaskForMerge(t, db, "task-wait", Queued, Merging, "m-wait")
+	entry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-wait", Ref: "refs/heads/feature", Head: "m-wait", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkMergeTask(t, db, "task-wait")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET state='cancelled' WHERE id='task-wait'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PruneMergeQueue(ctx, "lane-a"); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	got, err := db.MergeQueueEntry(ctx, "lane-a", "task-wait")
+	if err != nil || got.State != MergeRepair || !got.AuthorizationRevoked() || got.Seq != entry.Seq {
+		t.Fatalf("cancelled wait must prune to a revocation: %+v vs %+v, %v", got, entry, err)
+	}
+	waiting, revoked, err := db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{got})
+	if err != nil || len(waiting) != 0 || len(revoked) != 1 || revoked[0] != "task-wait" {
+		t.Fatalf("cancelled task classification: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{got}, MergeQueued, MergePublishing, "b", "c", ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("terminal repair must not claim: %v", err)
+	}
+}
+
+// A peer-wait member — parked on a lane blockage, not a new external
+// failure — retains its authorization for the exact recorded publishing
+// batch only: eligibility and fresh claims still refuse it, the recorded
+// batch classification lists neither it nor a real external waiter as
+// retained-vs-blocked confusion, and an ordinary failure re-park blocks
+// again while a cancellation revokes.
+func TestMergeQueuePeerWaitRetainsAuthorizationForRecordedBatchOnly(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 25)
+	seedTaskForMerge(t, db, "task-own", Queued, Merging, "m-own")
+	seedTaskForMerge(t, db, "task-peer", Queued, Merging, "m-peer")
+	own, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-own", Ref: "refs/heads/feature", Head: "m-own", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerEntry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane-a", TaskID: "task-peer", Ref: "refs/heads/feature", Head: "m-peer", Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parkMergeTask(t, db, "task-own")
+	// the peer parks on the lane blockage with the marker set
+	expected, err := db.Task(ctx, "task-peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ParkExternalWait(ctx, expected, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge queue publish waits for the parked external wait to be claimed",
+		Reason:   "merge queue publish waits for the parked external wait to be claimed: task own",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging, PeerWait: true,
+	}); err != nil {
+		t.Fatalf("peer park: %v", err)
+	}
+
+	// eligibility still excludes both parked members: the marker never
+	// joins new queued work
+	ready, err := db.MergeQueueEligibleEntries(ctx, "lane-a", 5)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("peer-wait entry must stay ineligible: %+v, %v", ready, err)
+	}
+	// a fresh claim refuses the peer-wait member like any parked member
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{peerEntry}, MergeQueued, MergePublishing, "b", "c", ""); !errors.Is(err, ErrMergeQueueWaiting) {
+		t.Fatalf("peer-wait claim = %v, want ErrMergeQueueWaiting", err)
+	}
+
+	// the recorded batch keeps the peer member's authorization: only the
+	// real external waiter defers the replay, and nothing is revoked
+	waiting, revoked, err := db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 1 || waiting[0] != "task-own" || len(revoked) != 0 {
+		t.Fatalf("recorded batch classification: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+
+	// the next ordinary park of the peer is a genuine failure: it blocks
+	// the recorded batch again
+	expected, err = db.Task(ctx, "task-peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ParkExternalWait(ctx, expected, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "merge push connection reset",
+		Reason:   "merge queue push failed: connection reset",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ResumePhase: Merging,
+	}); err != nil {
+		t.Fatalf("ordinary re-park: %v", err)
+	}
+	waiting, revoked, err = db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 2 || len(revoked) != 0 {
+		t.Fatalf("after an own failure the peer must block again: waiting=%v revoked=%v err=%v", waiting, revoked, err)
+	}
+
+	// cancelling the peer still revokes its entry
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET state='cancelled' WHERE id='task-peer'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waiting, revoked, err = db.AuthorizeMergeQueuePublish(ctx, []MergeQueueEntry{own, peerEntry})
+	if err != nil || len(waiting) != 1 || len(revoked) != 1 || revoked[0] != "task-peer" {
+		t.Fatalf("cancelled peer must revoke: waiting=%v revoked=%v err=%v", waiting, revoked, err)
 	}
 }

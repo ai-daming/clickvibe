@@ -318,6 +318,43 @@ afterEach(() => {
 // Composition
 // ---------------------------------------------------------------------------
 
+describe('TaskDetailPage external_wait display (issue #454)', () => {
+  const WAIT = {
+    phase: 'review',
+    class: 'retryable',
+    reason: 'review wait: transient reviewer outage',
+    attempts: 2,
+    first_failed_at: '2026-02-10T09:00:00Z',
+    next_attempt_at: '2026-02-10T09:05:00Z',
+  }
+
+  it('shows the queued badge plus a bounded wait summary when the overlay is present', () => {
+    const html = renderWithDetail({
+      state: 'queued',
+      attention: null,
+      external_wait: WAIT,
+    })
+    expect(html).toContain('data-testid="task-state-badge"')
+    expect(html).toContain('data-state="queued"')
+    expect(textOf(html)).toContain('Queued')
+    expect(html).toContain('data-testid="task-external-wait"')
+    const line = textOf(html).slice(textOf(html).indexOf('Waiting ·'))
+    expect(line.startsWith('Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05')).toBe(true)
+    expect(line).toContain('review wait: transient reviewer outage')
+    // Never attention-styled and never an attention card: the wait is not a
+    // human decision.
+    expect(html).not.toContain('data-testid="attention-card"')
+  })
+
+  it('renders a queued task without the overlay exactly as before (#454 omission compatibility)', () => {
+    const html = renderWithDetail({ state: 'queued', attention: null })
+    expect(html).toContain('data-state="queued"')
+    expect(html).toContain('Queued')
+    expect(html).not.toContain('data-testid="task-external-wait"')
+    expect(html).not.toContain('Waiting ·')
+  })
+})
+
 describe('TaskDetailPage composition (mobile below 1024px)', () => {
   it('renders the back link, title, state badge and revision', () => {
     const html = renderPage()

@@ -21,6 +21,11 @@ const (
 	pollInterval           = 60 * time.Second
 	externalMergeTimeout   = 15 * time.Second
 	externalMergePassLimit = 45 * time.Second
+	// waitNoticeHorizon is the accumulated wait that earns the once-per-
+	// episode informational notice (issue #454). The store stamps the notice
+	// inside the episode, so restarts and intervening attempts never repeat
+	// it; the episode's end (progress, terminal or pause) closes the period.
+	waitNoticeHorizon = time.Hour
 )
 
 type Runtime struct {
@@ -38,6 +43,9 @@ type Runtime struct {
 	scanSignals         map[string]chan struct{}
 	wake                chan struct{}
 	executing           atomic.Int64
+	// noticeHorizon overrides the wait-notice threshold in tests; zero keeps
+	// the production hour.
+	noticeHorizon time.Duration
 
 	liveTasks            sync.Map // task ID to live execution
 	externalMergeAfterID string
@@ -165,7 +173,7 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.DispatchOwnedWithClaim(ctx, runCtx, rt.Repos.Store, rt.claim, dispatch, rt.wake, owned)
+		scheduler.DispatchOwnedWithClaim(ctx, runCtx, rt.Repos.Store, rt.claim, dispatch, rt.wake, owned, rt.ExternalBackoff)
 	}()
 	go func() {
 		defer group.Done()
@@ -223,6 +231,13 @@ func (rt *Runtime) claim(ctx context.Context, exclude store.ClaimExclusion) (sto
 	return rt.Repos.Store.ClaimReposExcludingWith(ctx, rt.MaxConcurrentTasks, rt.repoAdmissions, exclude)
 }
 
+// ExternalBackoff resolves the wait before one parked external failure's
+// next attempt from the committed hot baseline, so a reload moves the
+// schedule for the scheduler's parking and the runner's parks alike.
+func (rt *Runtime) ExternalBackoff(attempt int) time.Duration {
+	return rt.Repos.Baseline().ExternalBackoffDelay(attempt)
+}
+
 func (rt *Runtime) repoAdmissions(tx *store.Tx) ([]store.RepoAdmission, error) {
 	repos, err := rt.Repos.all(tx.Override)
 	if err != nil {
@@ -241,6 +256,7 @@ func (rt *Runtime) observe(ctx context.Context) {
 	ticker := time.NewTicker(rt.Interval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		rt.waitNotices(ctx)
 		rt.pollExternalMerges(ctx)
 		if rt.Feedback != nil {
 			if err := rt.Feedback(ctx); err != nil && ctx.Err() == nil {
@@ -256,6 +272,36 @@ func (rt *Runtime) observe(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// waitNotices emits the once-per-episode informational notice for every wait
+// that accumulated its horizon (issue #454). The trigger runs on the observe
+// loop, which knows neither capacity nor drain: a parked wait holds no slot
+// and no drain state changes who has been waiting, and the store's episode
+// stamp keeps restarts and event replays from repeating the notice. Live
+// executions keep their ownership — the notice reads and stamps episodes and
+// never claims, parks or cancels anything.
+func (rt *Runtime) waitNotices(ctx context.Context) {
+	noticed, err := rt.Repos.Store.NoticeDueExternalWaits(ctx, time.Now().UTC(), rt.waitNoticeHorizon())
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("external wait notices: %s", github.SummarizeDiagnostic(err.Error()))
+		}
+		return
+	}
+	for _, task := range noticed {
+		log.Printf("task %s: external wait notice after %s: %s", task.ID,
+			task.WaitEpisode.Phase, github.SummarizeDiagnostic(task.WaitEpisode.Reason))
+	}
+}
+
+// waitNoticeHorizon reports the notice threshold; the field indirection keeps
+// the default honest while tests pin a shorter horizon with a real clock.
+func (rt *Runtime) waitNoticeHorizon() time.Duration {
+	if rt.noticeHorizon > 0 {
+		return rt.noticeHorizon
+	}
+	return waitNoticeHorizon
 }
 
 func (rt *Runtime) pollExternalMerges(ctx context.Context) {
