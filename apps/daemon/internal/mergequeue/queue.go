@@ -892,7 +892,9 @@ func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntr
 					}
 					return &advancementConflict{err}
 				}
-				return fmt.Errorf("%w: revalidate recorded publish: %v", ErrPublishUnknown, err)
+				// Keep the hook failure's chain: its typed external class
+				// rides the error and must stay readable by the wait policy.
+				return fmt.Errorf("%w: revalidate recorded publish: %w", ErrPublishUnknown, err)
 			}
 			if errors.Is(err, ErrApprovalRequired) {
 				return &advancementConflict{err}

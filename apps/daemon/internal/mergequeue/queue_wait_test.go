@@ -329,3 +329,41 @@ func TestCancelledWaitingTaskRefusesDelivery(t *testing.T) {
 		t.Fatalf("only the peer may publish: %d", git.publishCalls)
 	}
 }
+
+// A replay whose managed review hook fails must keep the hook failure's
+// chain: the typed external class stays readable through the wrapped
+// unknown-publish error, so the caller's wait policy still classifies it.
+func TestReplayHookFailurePreservesTypedEvidence(t *testing.T) {
+	q, git, _ := testQueue(t)
+	req, _ := seedParkedQueueTask(t, q, 0)
+	entry, err := q.store.EnqueueMerge(t.Context(), store.MergeQueueEntry{
+		Lane: req.Lane, TaskID: req.TaskID, Ref: req.Ref, Head: req.Head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, head := git.tip, hexHead(git.tip+req.Head)
+	if err := q.store.SetMergeQueueState(t.Context(), []store.MergeQueueEntry{entry},
+		store.MergeQueued, store.MergePublishing, base, head, ""); err != nil {
+		t.Fatal(err)
+	}
+	hookErr := gitexec.WithFailureClass(errors.New("review probe failed: connection reset"), gitexec.FailureWaitable)
+	q.BeforeManagedPublish = func(context.Context, store.MergeQueueEntry) error { return hookErr }
+
+	_, err = q.Submit(t.Context(), req)
+	if !errors.Is(err, ErrPublishUnknown) {
+		t.Fatalf("hook failure must surface as an unknown publish: %v", err)
+	}
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("hook failure chain dropped: %v", err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("typed evidence lost on the unsettled replay path: class=(%s, %v)", class, ok)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("diagnostic must stay single-line, got %q", err.Error())
+	}
+	if git.publishCalls != 0 {
+		t.Fatalf("nothing may be written on an unsettled replay: %d", git.publishCalls)
+	}
+}
