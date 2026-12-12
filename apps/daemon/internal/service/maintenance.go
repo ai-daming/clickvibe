@@ -15,6 +15,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 const (
@@ -31,6 +32,9 @@ type Maintenance struct {
 	// logFailure is an unexported hook replacing log.Printf for the terminal
 	// cleanup notice, letting tests observe the reporting cadence.
 	logFailure func(string)
+	// sweepSockets is an unexported hook replacing sysproc.SweepSocketBuckets,
+	// letting tests observe the socket bucket sweep of the storage sweep.
+	sweepSockets func() (int, error)
 	// tickEvery is an unexported hook overriding cleanTickInterval in tests.
 	tickEvery time.Duration
 }
@@ -118,6 +122,25 @@ func (m Maintenance) sweepStorage(ctx context.Context, now time.Time) {
 		log.Printf("expire web sessions: %v", err)
 	}
 	m.sweepAgentStorage(ctx, now)
+	m.sweepSocketBuckets(ctx)
+}
+
+// sweepSocketBuckets removes the fallback socket buckets that no runtime
+// directory needs any more. One is left behind by every process that hosts
+// sockets from a temporary runtime directory, a test suite included, and
+// nothing else removes them. Like the sweeps before it, it is silent when
+// it works and reports a failure as one line.
+func (m Maintenance) sweepSocketBuckets(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	sweep := m.sweepSockets
+	if sweep == nil {
+		sweep = sysproc.SweepSocketBuckets
+	}
+	if _, err := sweep(); err != nil && ctx.Err() == nil {
+		log.Printf("sweep socket buckets: %v", err)
+	}
 }
 
 func (m Maintenance) cleanTerminalResources(ctx context.Context) error {

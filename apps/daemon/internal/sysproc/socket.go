@@ -32,7 +32,9 @@ var ErrSocketActive = errors.New("unix socket already has an active listener")
 // /tmp/clickvibe-<uid>/<sha256(abs runtimeDir)[:16]>/<sha256(ns+id)[:12]>.sock.
 // Both fallback directories are created and validated with the same
 // ownership, type, and permission rules, so a symlinked or cross-user
-// pre-existing directory is rejected instead of written into.
+// pre-existing directory is rejected instead of written into. The bucket
+// records the runtime directory it serves, and creating one sweeps the
+// buckets whose runtime directory is gone (see SweepSocketBuckets).
 //
 // The same inputs always yield the same path, on every process start,
 // which is what allows a restarted daemon to re-attach to sockets
@@ -59,20 +61,70 @@ func SocketPath(runtimeDir, namespace, id string) (string, error) {
 		}
 		return candidate, nil
 	}
-	bucket := shortHash(absRoot, 16)
-	fallbackRoot := filepath.Join("/tmp", fmt.Sprintf("clickvibe-%d", os.Getuid()))
-	fallbackDir := filepath.Join(fallbackRoot, bucket)
-	if err := ensurePrivateDir(fallbackRoot); err != nil {
+	fallbackDir := filepath.Join(socketBucketRoot(), shortHash(absRoot, 16))
+	if err := ensurePrivateDir(socketBucketRoot()); err != nil {
 		return "", err
 	}
-	if err := ensurePrivateDir(fallbackDir); err != nil {
+	created, err := ensureSocketBucket(fallbackDir, absRoot)
+	if err != nil {
 		return "", err
 	}
 	path := filepath.Join(fallbackDir, socketName(namespace+"/"+id))
 	if len(path) > socketPathLimit {
 		return "", fmt.Errorf("sysproc: fallback socket path %q exceeds %d bytes", path, socketPathLimit)
 	}
+	if created {
+		// A new bucket is the one moment a short-lived owner is known to be
+		// starting, so the buckets earlier owners left behind go away here.
+		// The sweep takes nothing from a bucket whose runtime directory exists.
+		// An owner creates a bucket once, and a sweep reads and probes a
+		// few dozen milliseconds' worth even among thousands, so the launch
+		// that creates it pays that once. A failure is the daemon's to
+		// report: it sweeps hourly.
+		_, _ = SweepSocketBuckets()
+	}
 	return path, nil
+}
+
+// isFallbackSocket reports whether path lies in a bucket directly below
+// the fallback root of the current user.
+func isFallbackSocket(path string) bool {
+	bucket := filepath.Dir(path)
+	return filepath.Dir(bucket) == socketBucketRoot() && isBucketName(filepath.Base(bucket))
+}
+
+// ensureSocketBucket validates a fallback bucket and makes sure it names
+// the runtime directory it serves, and reports whether it created the
+// bucket.
+func ensureSocketBucket(dir, runtimeDir string) (bool, error) {
+	_, statErr := os.Lstat(dir)
+	if err := ensurePrivateDir(dir); err != nil {
+		return false, err
+	}
+	return errors.Is(statErr, fs.ErrNotExist), recordSocketBucket(dir, runtimeDir)
+}
+
+// recordSocketBucket stores the runtime directory a bucket serves. A sweep
+// removes only what its own listing held, so the record is what keeps a
+// bucket alive once its runtime directory has an owner again.
+func recordSocketBucket(dir, runtimeDir string) error {
+	record := filepath.Join(dir, socketBucketOrigin)
+	if data, err := os.ReadFile(record); err == nil && string(data) == runtimeDir {
+		return nil
+	}
+	err := os.WriteFile(record, []byte(runtimeDir), 0600)
+	if errors.Is(err, fs.ErrNotExist) {
+		// A sweep removed the bucket between its validation and this
+		// write. It is created again, and the write tried once more.
+		if err := ensurePrivateDir(dir); err != nil {
+			return err
+		}
+		err = os.WriteFile(record, []byte(runtimeDir), 0600)
+	}
+	if err != nil {
+		return fmt.Errorf("sysproc: record runtime dir of %s: %w", dir, err)
+	}
+	return nil
 }
 
 // ListenUnix binds path as a Unix domain socket with mode 0600.
@@ -86,7 +138,9 @@ func SocketPath(runtimeDir, namespace, id string) (string, error) {
 // while a verified dead node owned by the current user is removed so a
 // restarted daemon can rebind its previous address. Any other existing
 // node (non-socket, foreign owner) fails the call without removal, and
-// bind or chmod failures always wrap the OS cause.
+// bind or chmod failures always wrap the OS cause. A fallback bucket
+// that a sweep removed between SocketPath and this call is created again,
+// by the rules every bucket meets, and the bind tried once more.
 func ListenUnix(path string) (*net.UnixListener, error) {
 	if path == "" {
 		return nil, errors.New("sysproc: unix socket path is required")
@@ -113,6 +167,17 @@ func ListenUnix(path string) (*net.UnixListener, error) {
 		return nil, fmt.Errorf("sysproc: inspect unix socket %s: %w", path, err)
 	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if errors.Is(err, syscall.ENOENT) && isFallbackSocket(path) {
+		// The bucket of the path is gone: a sweep removed it between
+		// SocketPath handing the path out and this bind. The bucket is
+		// deterministic, so it is created again, by the rules every bucket
+		// meets, and bound once more. It carries no record until the next
+		// SocketPath for the same runtime directory.
+		if mkdirErr := ensurePrivateDir(filepath.Dir(path)); mkdirErr != nil {
+			return nil, fmt.Errorf("sysproc: recreate socket bucket of %s: %w", path, mkdirErr)
+		}
+		listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sysproc: bind unix socket %s: %w", path, err)
 	}
