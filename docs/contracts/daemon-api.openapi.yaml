@@ -1702,7 +1702,10 @@ components:
         attempts:
           type: integer
           minimum: 1
-          description: episode 内的尝试次数，随每次准入递增。
+          description: |
+            episode 内的失败停靠次数：episode 的首次停靠记 1，此后同一 episode 内另一次失败
+            重新停靠时递增。准入（claim）本身不递增——它只清除停靠覆盖层；若任务随后取得进展，
+            episode 以当前计数结束，不再增长。
         first_failed_at:
           type: string
           format: date-time
