@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -349,7 +350,7 @@ func (cli CLI) prepareManagedPaths(ctx context.Context, workDir string) (managed
 }
 
 func (w *Worktrees) removeManagedTemp(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error)) (bool, error) {
-	return w.removeManagedTempWith(ctx, state, key, issueName, review, eligible, (*os.Root).RemoveAll)
+	return w.removeManagedTempWith(ctx, state, key, issueName, review, eligible, removeManagedEntry)
 }
 
 func (w *Worktrees) removeManagedTempWith(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error), remove func(*os.Root, string) error) (bool, error) {
@@ -404,6 +405,84 @@ func (w *Worktrees) removeManagedTempWith(ctx context.Context, state *os.Root, k
 	return true, nil
 }
 
+// removeManagedEntry removes a managed temp entry through the confining root.
+// Agents can leave directories without the owner write bit behind in a
+// finished issue's temp storage, and the kernel then refuses to unlink their
+// contents, so plain RemoveAll fails with EACCES forever. Such removals are
+// retried once after adding the owner read, write and search bits to every
+// real directory of the remaining entry, all within the root and never
+// through a symlink. Removal first uses plain RemoveAll so the common case
+// without read-only leftovers keeps its cost and no mode changes at all.
+// Any other obstacle (foreign owner, busy entry, read-only filesystem) keeps
+// failing with the caller's phase-named error, and the modes the walk already
+// changed stay changed: the entry is a finished task's leftover.
+func removeManagedEntry(root *os.Root, name string) error {
+	err := root.RemoveAll(name)
+	if err == nil || !managedPermissionObstacle(err) {
+		return err
+	}
+	// Walk failures resurface when the retry hits the same obstacle again.
+	makeManagedEntryWritable(root, name)
+	return root.RemoveAll(name)
+}
+
+// managedPermissionObstacle reports the removal errors that missing write
+// bits can cause. A retry cannot fix anything else.
+func managedPermissionObstacle(err error) bool {
+	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+}
+
+// managedEntryWalkDepth bounds how deep the writable walk descends. Each
+// level holds one directory open; a tree past the bound keeps its obstacle
+// and the retry reports it.
+const managedEntryWalkDepth = 64
+
+// makeManagedEntryWritable adds the owner bits every removal needs to the
+// real directories of the entry below root/name. Files and symlinks need no
+// write bit to be unlinked, so their modes stay untouched.
+func makeManagedEntryWritable(root *os.Root, name string) {
+	makeManagedTreeWritable(root, name, 0)
+}
+
+// makeManagedTreeWritable is the writable walk one level down. Every
+// directory is opened first and recognized again before anything is changed,
+// so the walk is anchored to the directory it inspected: an entry renamed or
+// swapped for a symlink to a sibling between the two steps is left alone,
+// and both the mode change and the descent address the open directory, never
+// the name. The setuid, setgid and sticky bits of a directory survive the
+// change. A walk that stops early leaves its obstacle to the retry.
+func makeManagedTreeWritable(root *os.Root, name string, depth int) {
+	if depth >= managedEntryWalkDepth {
+		return
+	}
+	info, err := root.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	child, err := root.OpenRoot(name)
+	if err != nil {
+		return
+	}
+	defer child.Close()
+	opened, err := child.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return
+	}
+	if mode := opened.Mode(); mode.Perm()&0o700 != 0o700 {
+		keep := fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky | fs.ModePerm
+		if err := child.Chmod(".", mode&keep|0o700); err != nil {
+			return
+		}
+	}
+	entries, err := fs.ReadDir(child.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		makeManagedTreeWritable(child, entry.Name(), depth+1)
+	}
+}
+
 // CleanupStaleIssueTemp removes an existing issue temp directory older than
 // cutoff if inactive confirms the issue has no live task or review. Both
 // checks run under the same per-repo lock as launch preparation. Sweep callers
@@ -427,7 +506,7 @@ func (w *Worktrees) CleanupStaleIssueTemp(ctx context.Context, repo config.Repo,
 		return false, err
 	}
 	defer state.Close()
-	return w.cleanupStaleIssueTemp(ctx, state, key, number, cutoff, inactive, (*os.Root).RemoveAll)
+	return w.cleanupStaleIssueTemp(ctx, state, key, number, cutoff, inactive, removeManagedEntry)
 }
 
 func (w *Worktrees) cleanupStaleIssueTemp(ctx context.Context, state *os.Root, key string, number int, cutoff time.Time, inactive func(context.Context) (bool, error), remove func(*os.Root, string) error) (bool, error) {
