@@ -785,7 +785,7 @@ paths:
         - $ref: '#/components/parameters/TaskId'
       responses:
         '200':
-          description: Task 字段直接内嵌，附带 runs、run_tree、attention 以及已有的公开 Lead 答复
+          description: Task 字段直接内嵌，附带 runs、run_tree、attention、已有的公开 Lead 答复以及外部等待 episode 投影
           content:
             application/json:
               schema:
@@ -1015,7 +1015,11 @@ paths:
       description: |
         手动批准（approve_merge）将排队 Merging 工作以等待下一个可用槽位。
         对账中的任务可以在旧进程全部退出后取消（cancel）。
-        带键重放成功时返回存储响应并附 Idempotent-Replay:true 头。
+        retry_now（issue #454）仅限 Control API：仅对当前停靠等待的任务生效（存在 external_wait
+        且已持久化下次尝试时刻），把持久化的下次尝试时刻移至 now 并唤醒调度器一次；停靠覆盖层、
+        恢复阶段与待决效果日志保持不变，不携带任何恢复授权，授权与 cancel 相同（Cookie 会话需
+        same-origin CSRF 头）。非等待任务返回 409 conflict，任务不存在返回 404。带键重放成功时
+        返回存储响应并附 Idempotent-Replay:true 头，且不会再次移动时刻；无键请求仍直接生效。
       operationId: postTaskAction
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -1024,7 +1028,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [approve_merge, resume, resolve_unmerged, cancel]
+            enum: [approve_merge, resume, resolve_unmerged, cancel, retry_now]
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: false
@@ -1077,6 +1081,12 @@ paths:
               x-event-data-schemas:
                 task.updated:
                   $ref: '#/components/schemas/TaskUpdatedEvent'
+                task.wait_notice:
+                  $ref: '#/components/schemas/WaitNoticeEvent'
+                task.wait_needs_human:
+                  $ref: '#/components/schemas/WaitNeedsHumanEvent'
+                task.wait_needs_human_members:
+                  $ref: '#/components/schemas/WaitNeedsHumanEvent'
                 task.lead_reply:
                   $ref: '#/components/schemas/LeadReplyEvent'
                 task.lead_action:
@@ -1583,6 +1593,8 @@ components:
         reconcile_reason: { type: string }
         pending_effect: { type: string }
         review_report: { type: string }
+        external_wait:
+          $ref: '#/components/schemas/ExternalWait'
 
     TaskSnapshot:
       allOf:
@@ -1602,6 +1614,8 @@ components:
             发送及重放任务事件时，default_base_branch 使用当前仓库配置。游标及其余字段沿用持久化事件。
             历史事件可能缺少部分或全部任务目标分支字段。
             human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。
+            external_wait 成员仅在任务停靠等待时存在，停靠与恢复也随 task.updated 到达；
+            task.wait_notice 与 task.wait_needs_human / task.wait_needs_human_members 事件独立发送，载荷见各自 schema。
             SSE 的 steering 省略已通过合并队列回复提交的返工原文。
           properties:
             human_reply:
@@ -1620,7 +1634,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/TaskSnapshot'
         - type: object
-          required: [runs, run_tree, attention]
+          required: [runs, run_tree, attention, external_wait_episode]
           properties:
             runs:
               type: array
@@ -1633,6 +1647,8 @@ components:
                 - $ref: '#/components/schemas/Attention'
                 - type: 'null'
               description: 无未决 Attention 时为 null
+            external_wait_episode:
+              $ref: '#/components/schemas/ExternalWaitEpisode'
 
             lead_replies:
               type: array
@@ -1648,6 +1664,120 @@ components:
             lead_conversation:
               type: boolean
               description: 当前排队任务仍可对原有效 Attention 继续对话时为 true，其余情况省略。
+
+    ExternalWaitEpisode:
+      type: object
+      description: |
+        任务当前外部等待 episode 的只读投影（issue #455），仅出现在 GET /api/v1/tasks/{id} 详情中；
+        列表、SSE 事件与动作响应保持原有形状，不含该字段。episode 存活时（包括已停靠等待和未被停靠的
+        活跃尝试），对象携带 first_failed_at；episode 不存在（从未等待、已因真实进展清空、已取消或已
+        进入确定性暂停）时对象为空 {}。当前守护进程在详情中始终返回该字段；客户端遇到省略该键的响应
+        应按旧版守护进程的兼容模式处理，而不是推断为无 episode。
+      additionalProperties: false
+      properties:
+        first_failed_at:
+          type: string
+          format: date-time
+          description: episode 首次失败的 RFC3339Nano 时刻；episode 存活时始终返回，后续停靠与尝试不重启该时刻。
+
+    ExternalWait:
+      type: object
+      description: |
+        任务停靠在外部可等待失败上的持久化覆盖层（issue #454）。仅在任务停靠于 queued 状态时
+        存在；准入（claim）清除它，因此活跃尝试从不暴露为正在等待。episode 及其首次失败时刻
+        见 GET /api/v1/tasks/{id} 的 external_wait_episode。
+      required: [phase, class, reason, attempts, first_failed_at, next_attempt_at]
+      additionalProperties: false
+      properties:
+        phase:
+          type: string
+          description: 停靠前被中断的活跃阶段，自动恢复（准入）时重新进入。
+        class:
+          type: string
+          enum: [waitable, needs_human]
+          description: 等待类别；needs_human 类同时进入持久化 needs-human 因果组。
+        reason:
+          type: string
+          description: 限长、已脱敏的单行可行动原因。
+        attempts:
+          type: integer
+          minimum: 1
+          description: episode 内的尝试次数，随每次准入递增。
+        first_failed_at:
+          type: string
+          format: date-time
+          description: episode 首次失败的 RFC3339Nano 时刻；同一 episode 的后续停靠不重启该时刻。
+        next_attempt_at:
+          type: string
+          format: date-time
+          description: 持久化的下次尝试时刻；retry_now 将它移至 now。
+
+    WaitNoticeEvent:
+      type: object
+      description: |
+        task.wait_notice 载荷：每个 episode 一次的信息性等待通知（issue #454）。episode 存活
+        期间只发一次，重启与中间尝试不重复；再次停靠同一 episode 也不重发。
+      required: [task_id, phase, class, reason, attempts, first_failed_at]
+      additionalProperties: false
+      properties:
+        task_id: { type: string }
+        phase:
+          type: string
+          description: episode 记录的被中断阶段。
+        class:
+          type: string
+          enum: [waitable, needs_human]
+        reason:
+          type: string
+          description: 限长、已脱敏的单行可行动原因。
+        attempts:
+          type: integer
+          minimum: 1
+          description: episode 内累计的尝试次数。
+        first_failed_at:
+          type: string
+          format: date-time
+          description: episode 首次失败的 RFC3339Nano 时刻。
+        next_attempt_at:
+          type: string
+          format: date-time
+          description: 持久化的下次尝试时刻；任务正在进行尝试（已准入、尚未再停靠）时省略。
+
+    WaitNeedsHumanEvent:
+      type: object
+      description: |
+        task.wait_needs_human 与 task.wait_needs_human_members 的公共载荷（issue #454）。
+        首个成员创建持久化 needs-human 因果组时发出一次 task.wait_needs_human；之后每次实际
+        加入或离开都以成员事件携带组的完整持久化成员列表，组因清空而解散时 members 为 []。
+        已消费初始通知的读者应把成员事件当作更新而不是第二条通知。因果组目前仅由
+        needs_human 类等待参与。
+      required: [group, class, cause, members]
+      additionalProperties: false
+      properties:
+        group:
+          type: string
+          description: 由 class 与规范化可行动 cause 派生的 sha256 十六进制稳定键。
+        class:
+          type: string
+          enum: [needs_human]
+        cause:
+          type: string
+          description: 限长、已脱敏的单行可行动原因。
+        members:
+          type: array
+          description: 组的完整持久化成员列表；无成员时为 []。
+          items:
+            type: object
+            required: [task_id, phase, reason]
+            additionalProperties: false
+            properties:
+              task_id: { type: string }
+              phase:
+                type: string
+                description: 该成员自身停靠时记录的被中断阶段。
+              reason:
+                type: string
+                description: 该成员自身限长、已脱敏的单行可行动原因。
 
     LeadReplyEvent:
       type: object
