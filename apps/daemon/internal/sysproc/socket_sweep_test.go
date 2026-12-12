@@ -3,8 +3,10 @@
 package sysproc
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -277,10 +279,10 @@ func TestSweepIgnoresWhatIsNotABucket(t *testing.T) {
 	}
 }
 
-// TestSweepUnreadableRecordWaitsADay covers a record an owner did not
+// TestSweepUnfinishedRecordWaitsADay covers a record an owner did not
 // finish, empty because its process died writing it: the bucket counts as
 // one that records nothing, and the record leaves with it.
-func TestSweepUnreadableRecordWaitsADay(t *testing.T) {
+func TestSweepUnfinishedRecordWaitsADay(t *testing.T) {
 	root := shortRoot(t)
 	bucket, now := plantBucket(t, root, filepath.Join(t.TempDir(), "runtime"), 1, recordedBucketIdle)
 	if err := os.Truncate(filepath.Join(bucket, socketBucketOrigin), 0); err != nil {
@@ -365,40 +367,59 @@ func TestSweepKeepsABucketWhoseRecordItCannotUse(t *testing.T) {
 
 // TestSweepRemovesOnlyWhatItsListingSaw pins the removal against an owner
 // that comes back after the sockets were probed dead: the bucket goes
-// only while it holds nothing the sweep did not see, its runtime
-// directory is still absent, and the node under every socket is at least
-// as old as the sweep needs it to be.
+// only while it holds nothing the sweep did not see and its runtime
+// directory is still absent, and a bucket that stays is left exactly as
+// it was found. A socket goes only while the node under its name is at
+// least as old as the sweep needs it to be and the socket does not serve
+// when asked again.
 func TestSweepRemovesOnlyWhatItsListingSaw(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(t *testing.T, bucket, socket, runtimeDir string)
 		young  bool // the listing holds one more socket, bound a moment ago
 		// gone tells whether the bucket is left afterwards, and reported
-		// whether the call says it removed it. A bucket that stays must
-		// still hold its record and the path keeps returns.
+		// whether the call says it removed it.
 		gone     bool
 		reported bool
-		keeps    func(bucket, socket string) string
+		// extra is how many entries the change adds to a bucket that
+		// stays.
+		extra int
 	}{
 		{name: "nothing came back", gone: true, reported: true},
 		// Someone is at work in the bucket again: nothing in it is touched,
 		// the dead socket the sweep meant to remove included.
-		{name: "another socket appeared", keeps: listedSocket, change: func(t *testing.T, bucket, _, _ string) {
+		{name: "another socket appeared", extra: 1, change: func(t *testing.T, bucket, _, _ string) {
 			deadSocketNode(t, filepath.Join(bucket, socketName("newcomer")))
 		}},
 		// The node under the name is younger than the sweep. On Linux it
 		// has the number, and often the time, of the node that was removed,
 		// so only its age tells.
-		{name: "the socket was bound again", keeps: listedSocket, change: func(t *testing.T, _, socket, _ string) {
+		{name: "the socket was bound again", change: func(t *testing.T, _, socket, _ string) {
 			if err := os.Remove(socket); err != nil {
 				t.Fatal(err)
 			}
 			deadSocketNode(t, socket)
 		}},
-		{name: "a socket of the listing is too young to be sure of", young: true, keeps: func(bucket, _ string) string {
-			return filepath.Join(bucket, socketName("young"))
+		{name: "a socket of the listing is too young to be sure of", young: true},
+		// It serves again, and its node was made to look old enough: what a
+		// clock set back during the sweep would leave behind. Only asking
+		// the socket tells.
+		{name: "the socket serves again and its node looks old enough", change: func(t *testing.T, bucket, socket, _ string) {
+			if err := os.Remove(socket); err != nil {
+				t.Fatal(err)
+			}
+			listener, err := ListenUnix(socket)
+			if err != nil {
+				t.Fatalf("listen again in the bucket: %v", err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			// Its node is made to look as old as the one the listing saw.
+			old := time.Now().Add(-2 * socketNodeAge)
+			if err := os.Chtimes(socket, old, old); err != nil {
+				t.Fatal(err)
+			}
 		}},
-		{name: "the runtime directory came back", keeps: listedSocket, change: func(t *testing.T, _, _, runtimeDir string) {
+		{name: "the runtime directory came back", change: func(t *testing.T, _, _, runtimeDir string) {
 			if err := os.MkdirAll(runtimeDir, 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -439,26 +460,21 @@ func TestSweepRemovesOnlyWhatItsListingSaw(t *testing.T) {
 				t.Fatalf("removeListedBucket = %v, %v, bucket kept %v; want reported %v and bucket gone %v",
 					reported, err, bucketExists(t, bucket), tc.reported, tc.gone)
 			}
-			if tc.gone || tc.keeps == nil {
+			if tc.gone {
 				return
 			}
-			if _, err := os.Lstat(filepath.Join(bucket, socketBucketOrigin)); err != nil {
-				t.Fatalf("record of a kept bucket: %v", err)
+			entries, err := os.ReadDir(bucket)
+			if err != nil || len(entries) != len(listing.names)+tc.extra {
+				t.Fatalf("kept bucket holds %d entries (%v); want the %d of its listing and %d more, untouched",
+					len(entries), err, len(listing.names), tc.extra)
 			}
-			if kept := tc.keeps(bucket, socket); bucketExistsPath(kept) != nil {
-				t.Fatalf("%s: %v; want it untouched", kept, bucketExistsPath(kept))
+			for _, name := range listing.names {
+				if _, err := os.Lstat(filepath.Join(bucket, name)); err != nil {
+					t.Fatalf("%s of a kept bucket: %v; want it untouched", name, err)
+				}
 			}
 		})
 	}
-}
-
-// listedSocket is what a kept bucket still holds under the socket the
-// sweep listed.
-func listedSocket(_, socket string) string { return socket }
-
-func bucketExistsPath(path string) error {
-	_, err := os.Lstat(path)
-	return err
 }
 
 // TestSweepReportsWhatItMayNotRemove covers the removal failing behind the
@@ -606,6 +622,85 @@ func absentPath(n int) string {
 // TestSweepKeepsABucketWhoseRecordItWillNotRead bounds what the sweep
 // reads of a record: a bucket whose record is larger than the limit is
 // left alone, one at the limit is judged by what it records.
+// TestReadRecordStopsAtTheLimit pins the bound to the file as it is read:
+// a record at the limit is read whole, and a longer one is recognised at
+// the first byte over it.
+func TestReadRecordStopsAtTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int
+		over   bool
+	}{
+		{"at the limit", socketBucketRecordLimit, false},
+		{"one over the limit", socketBucketRecordLimit + 1, true},
+		{"far over the limit", 64 * socketBucketRecordLimit, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), socketBucketOrigin)
+			if err := os.WriteFile(path, bytes.Repeat([]byte("r"), tc.length), 0600); err != nil {
+				t.Fatal(err)
+			}
+			data, over, err := readRecord(path)
+			if err != nil || over != tc.over || (!over && len(data) != tc.length) {
+				t.Fatalf("readRecord of %d bytes = %d bytes, over %v, err %v; want over %v", tc.length, len(data), over, err, tc.over)
+			}
+		})
+	}
+	if data, over, err := readRecord(filepath.Join(t.TempDir(), "absent")); err != nil || over || len(data) != 0 {
+		t.Fatalf("readRecord of a record that is gone = %d bytes, over %v, err %v; want none", len(data), over, err)
+	}
+}
+
+// endless serves a record that never ends, and fails the test when more
+// than the limit and the one byte over it are asked of it.
+type endless struct {
+	t    *testing.T
+	left int
+}
+
+func (e *endless) Read(p []byte) (int, error) {
+	if len(p) > e.left {
+		e.t.Errorf("asked for %d bytes with %d left; want the reading to stop one byte over the limit", len(p), e.left)
+		return 0, io.EOF
+	}
+	n := min(len(p), e.left)
+	for i := range n {
+		p[i] = 'r'
+	}
+	e.left -= n
+	return n, nil
+}
+
+// TestReadRecordStopsReadingAtTheLimit pins the bound to how much is read:
+// a record that never ends is asked for at most one byte over the limit.
+func TestReadRecordStopsReadingAtTheLimit(t *testing.T) {
+	_, over, err := readRecordFrom(&endless{t: t, left: socketBucketRecordLimit + 1})
+	if err != nil || !over {
+		t.Fatalf("readRecordFrom of an endless record = over %v, err %v; want it recognised as over the limit", over, err)
+	}
+}
+
+// TestSweepReportsARecordItCannotRead covers a record the sweep may not
+// open: the bucket stays, and the failure names it and the OS cause.
+func TestSweepReportsARecordItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions do not restrict root")
+	}
+	root := shortRoot(t)
+	bucket, now := plantBucket(t, root, filepath.Join(t.TempDir(), "runtime"), 1, recordedBucketIdle)
+	if err := os.Chmod(filepath.Join(bucket, socketBucketOrigin), 0000); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := sweepSocketBuckets(root, now)
+	if removed != 0 || err == nil || !strings.Contains(err.Error(), "read record of socket bucket "+bucket) || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("sweep removed %d, err %v; want the record that cannot be read reported with the cause and its bucket kept", removed, err)
+	}
+	if !bucketExists(t, bucket) {
+		t.Fatal("bucket whose record cannot be read was removed")
+	}
+}
+
 func TestSweepKeepsABucketWhoseRecordItWillNotRead(t *testing.T) {
 	root := shortRoot(t)
 	over, _ := plantBucket(t, root, absentPath(socketBucketRecordLimit+1), 1, recordedBucketIdle)
@@ -745,9 +840,6 @@ func TestListenUnixRecreatesARemovedBucket(t *testing.T) {
 	_ = conn.Close()
 }
 
-// TestListenUnixKeepsAFailingBindFailing covers a path outside the
-// fallback whose directory is missing: the bind fails as it always did,
-// and nothing is created for it.
 // TestListenUnixKeepsAFailingBindFailing covers a path whose directory is
 // missing, outside a fallback bucket: the bind fails as it always did, and
 // nothing is created for it. A name inside the fallback root that is not

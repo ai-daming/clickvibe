@@ -5,6 +5,7 @@ package sysproc
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,9 +18,10 @@ import (
 // absolute runtime directory it serves.
 const socketBucketOrigin = "runtime-dir"
 
-// socketBucketRecordLimit bounds the record a sweep is willing to read. A
-// runtime directory is about 200 bytes long in production; a larger file
-// is not a record this code wrote, and the bucket that holds it is kept.
+// socketBucketRecordLimit is the length of the longest record this code
+// may have written. A runtime directory is about 200 bytes long in
+// production. readRecord reads no further than one byte more, and a
+// bucket whose record has more is kept.
 const socketBucketRecordLimit = 512
 
 // recordedBucketIdle is how long a bucket whose recorded runtime directory
@@ -37,11 +39,15 @@ const recordedBucketIdle = time.Second
 const unrecordedBucketIdle = 24 * time.Hour
 
 // socketNodeAge is how old a socket node must be before a sweep may remove
-// it, far above the grain of a file's time on every platform. It is what
-// tells a node the listing saw from one an owner bound again under its
-// name: that one is younger than the sweep, while on Linux it takes the
-// number of the node that was removed, and may take its time too, so
-// neither the node nor its time tells the two apart.
+// it. It is what tells a node the listing saw from one an owner bound
+// again under its name: that one is younger than the sweep, while on
+// Linux it takes the number of the node that was removed, and may take
+// its time too, so neither the node nor its time tells the two apart. A
+// second is longer than the grain of a file's time wherever this runs:
+// the kernel's clock moves in milliseconds at most, so a node bound after
+// the sweep started never looks old enough, unless the clock is set back
+// while the sweep runs. The answer a socket gives right before it is
+// removed covers that.
 const socketNodeAge = time.Second
 
 // SweepSocketBuckets removes the fallback socket buckets that no runtime
@@ -168,16 +174,17 @@ func removeAbandonedBucket(bucket string, now time.Time) (bool, error) {
 		names = append(names, entry.Name())
 		switch {
 		case entry.Name() == socketBucketOrigin && entryInfo.Mode().IsRegular():
-			// A record that is empty or was not read tells nothing about
-			// the runtime directory, and leaves with the bucket all the
-			// same: keeping it would keep the bucket for good.
-			if entryInfo.Size() > socketBucketRecordLimit {
-				return false, nil
-			}
-			data, err := os.ReadFile(filepath.Join(bucket, entry.Name()))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			data, over, err := readRecord(filepath.Join(bucket, entry.Name()))
+			if err != nil {
 				return false, fmt.Errorf("sysproc: read record of socket bucket %s: %w", bucket, err)
 			}
+			if over {
+				return false, nil
+			}
+			// A record that is empty, or gone by the time it is read,
+			// tells nothing about the runtime directory and leaves with
+			// the bucket all the same: keeping it would keep the bucket
+			// for good.
 			record = string(data)
 		case entryInfo.Mode()&os.ModeSocket != 0:
 			sockets = append(sockets, entry.Name())
@@ -185,8 +192,9 @@ func removeAbandonedBucket(bucket string, now time.Time) (bool, error) {
 			return false, nil
 		}
 	}
-	// The idle time is the cheap test and goes first: probing a socket
-	// connects to whoever serves it.
+	// The idle time is the cheap test and goes first: a socket is asked
+	// only in a bucket that has gone quiet, and asking connects to whoever
+	// serves it.
 	idle := now.Sub(info.ModTime())
 	if record == "" {
 		if idle < unrecordedBucketIdle {
@@ -194,15 +202,6 @@ func removeAbandonedBucket(bucket string, now time.Time) (bool, error) {
 		}
 	} else if idle < recordedBucketIdle {
 		return false, nil
-	}
-	for _, name := range sockets {
-		live, err := probeSocketLive(filepath.Join(bucket, name))
-		if err != nil {
-			return false, fmt.Errorf("sysproc: probe socket in bucket %s: %w", bucket, err)
-		}
-		if live {
-			return false, nil
-		}
 	}
 	return removeListedBucket(bucketListing{
 		bucket: bucket, names: names, sockets: sockets, record: record,
@@ -214,37 +213,70 @@ func removeAbandonedBucket(bucket string, now time.Time) (bool, error) {
 type bucketListing struct {
 	bucket string
 	// names is every entry the bucket held when it was listed, and
-	// sockets the ones among them that were probed dead.
+	// sockets the names of the socket nodes among them.
 	names   []string
 	sockets []string
 	// record is the runtime directory the bucket recorded, empty when it
-	// recorded none that could be read. Its record leaves with it either
-	// way.
+	// recorded none. Its record leaves with it either way.
 	record string
 }
 
-// removeListedBucket removes the dead sockets of a listing, then the
-// record of the bucket and the bucket itself, and reports whether it did.
+// readRecord reads the record of a bucket: up to socketBucketRecordLimit
+// bytes, and reports whether there was more. A record that is gone by the
+// time it is read counts as none.
+func readRecord(path string) (data []byte, over bool, err error) {
+	file, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer file.Close()
+	return readRecordFrom(file)
+}
+
+// readRecordFrom reads a record up to its limit and reports whether the
+// file has more: such a file is not a record this code wrote. It reads no
+// further than one byte over the limit, so the bound holds for the file
+// as it is read, not as it was listed.
+func readRecordFrom(file io.Reader) (data []byte, over bool, err error) {
+	data, err = io.ReadAll(io.LimitReader(file, socketBucketRecordLimit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > socketBucketRecordLimit {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
+// removeListedBucket removes the sockets of a listing that serve nothing,
+// then the record of the bucket and the bucket itself, and reports
+// whether it did.
 //
-// Every socket was probed dead, but that is a moment old: an owner may
-// have come back since. Nothing is therefore taken from a bucket that
-// holds an entry the listing did not see, because a new entry means
-// someone is at work in it, nor from one whose runtime directory is
-// back. And a socket goes only while the node under its name is at
-// least as old as socketNodeAge, counted from the start of the sweep: a
-// node bound again is younger than the sweep, whatever its number and
-// time, and its owner keeps the bucket.
+// The listing is a moment old: an owner may have come back since.
+// Nothing is therefore taken from a bucket that holds an entry the
+// listing did not see, because a new entry means someone is at work in
+// it, nor from one whose runtime directory is back. The sockets are
+// judged before the first one is removed, so a bucket with a socket that
+// cannot be judged keeps everything it holds: a socket goes only while
+// the node under its name is at least as old as socketNodeAge, counted
+// from the start of the sweep. A node bound again is younger than the
+// sweep, whatever its number and time, and its owner keeps the bucket.
+// Each socket is then asked, right before it is removed: one that serves
+// stops the removal, whatever a clock set back may have made its node
+// look like.
 //
-// A sweep that is set aside between looking for new entries and removing
-// the bucket can still take the bucket from under an owner that came
-// back in between: the last removal is refused only while the bucket
-// holds something, and the owner creates the bucket again at its next
-// bind. Set aside between looking at a node and removing it, it can
-// remove a node an owner bound again: that removal is by name. Both
-// only ever come about for a bucket whose runtime directory is gone,
-// which in the product means that its owner is gone too; what remains
-// are fixtures that pass a directory which never existed, and buckets
-// of older binaries.
+// A sweep that is set aside between asking a socket and removing it can
+// still remove a node an owner bound again in between: the removal is by
+// name. The same holds for the bucket, between the look for new entries
+// and its removal: the last removal is refused only while the bucket holds
+// something, and the owner creates the bucket again at its next bind. Both
+// only ever come about for a bucket whose runtime directory is gone, which
+// in the product means that its owner is gone too; what remains are
+// fixtures that pass a directory which never existed, and buckets of
+// binaries that write no record.
 //
 // A bucket that cannot be removed keeps naming the runtime directory it
 // served, so that the next sweep judges it by that and not after a day.
@@ -256,16 +288,28 @@ func removeListedBucket(listing bucketListing, now time.Time) (bool, error) {
 	if held, err := listing.holdsANewEntry(); err != nil || held {
 		return false, err
 	}
+	stale := make([]string, 0, len(listing.sockets))
 	for _, name := range listing.sockets {
 		path := filepath.Join(bucket, name)
-		nodeNow, err := os.Lstat(path)
+		node, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return false, fmt.Errorf("sysproc: inspect %s: %w", path, err)
 		}
-		if now.Sub(nodeNow.ModTime()) < socketNodeAge {
+		if now.Sub(node.ModTime()) < socketNodeAge {
+			return false, nil
+		}
+		stale = append(stale, path)
+	}
+	for _, path := range stale {
+		// Asked right before the removal.
+		live, err := probeSocketLive(path)
+		if err != nil {
+			return false, fmt.Errorf("sysproc: probe socket in bucket %s: %w", bucket, err)
+		}
+		if live {
 			return false, nil
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -281,8 +325,8 @@ func removeListedBucket(listing bucketListing, now time.Time) (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		// The bucket was refilled, or could not be removed. Either way it
-		// stays, and so does what it records.
+		// The bucket is in use again, or could not be removed. Either way
+		// it stays, and so does what it records.
 		if listing.record != "" {
 			_ = recordSocketBucket(bucket, listing.record)
 		}
