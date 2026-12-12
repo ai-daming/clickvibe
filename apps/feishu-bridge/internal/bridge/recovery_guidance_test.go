@@ -79,6 +79,9 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 				}
 				if phase.externalWait {
 					detail.ExternalWait = parkedWait(2, waitFailedAt, waitNextAt)
+					// The integrated daemon's detail marker is the capability
+					// signal that makes /cancel advertisable.
+					detail.ExternalWaitEpisode = &daemonclient.ExternalWaitEpisode{}
 				}
 				want := phase.want
 				if phase.state == stateReconcile {

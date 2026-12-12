@@ -175,10 +175,29 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 		return
 	}
-	if p.WaitNotice != nil && !a.deliverWaitNoticeGate(ctx, item, &p) {
-		// Issue #455 release hardening: the wait-notice freshness gate kept,
-		// cancelled or already claimed this row — nothing to send now.
-		return
+	// Issue #455 release hardening: both wait text kinds carry a durable
+	// single-dispatch checkpoint. A marker from a prior attempt is an
+	// unknown outcome — park locally, never a second remote write. Fresh
+	// rows pass the wait-notice episode gate (identity evidence only) and
+	// then claim the checkpoint before their one send.
+	waitTextKind := ""
+	switch {
+	case p.WaitNotice != nil:
+		waitTextKind = "wait-notice"
+	case strings.HasPrefix(item.Key, "wait-group:"):
+		waitTextKind = "wait-group"
+	}
+	if waitTextKind != "" {
+		if p.WaitNoticeDispatching {
+			a.parkWaitText(ctx, item, waitTextKind, "dispatch checkpoint from a previous delivery attempt")
+			return
+		}
+		if p.WaitNotice != nil && !a.deliverWaitNoticeGate(ctx, item, &p) {
+			return
+		}
+		if !a.claimWaitTextDispatch(ctx, item, waitTextKind) {
+			return
+		}
 	}
 	if p.AttentionCard != nil {
 		a.deliverAttention(ctx, item, client, p)
@@ -239,6 +258,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			// beside the key.
 			log.Error("feishu send failed; kept pending", "key", item.Key,
 				"cause", err.Error())
+		}
+		if waitTextKind != "" {
+			// Issue #455: the checkpoint was claimed before this POST, so the
+			// outcome is unknown (ambiguous, torn or lost response — and a
+			// definite refusal is deterministic anyway). Park locally with
+			// the bounded, single-line redacted cause: no second remote
+			// write without operator reconciliation.
+			a.parkWaitText(ctx, item, waitTextKind, err.Error())
 		}
 		return
 	}

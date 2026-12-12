@@ -622,6 +622,9 @@ func waitInboundHarness(t *testing.T, attempts int) (*Service, *store.Store, *mo
 	svc, st, daemon, _ := waitHarness(t, "compact")
 	parked := parkedWaitTask(11, attempts, stateRunning)
 	daemon.setTask(parked, nil)
+	// The integrated daemon's detail marker is the capability signal for
+	// the wait cancel.
+	daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{FirstFailedAt: waitFailedAt})
 	return svc, st, daemon
 }
 
@@ -765,8 +768,30 @@ func TestWaitCancelAuthorization(t *testing.T) {
 		if calls[0].Key == "" {
 			t.Fatal("cancel must carry the durable idempotency key")
 		}
+		// The atomic episode identity observed at admission travels in the
+		// body and survives the plan journal.
+		var body struct {
+			WaitFirstFailedAt string `json:"wait_first_failed_at"`
+		}
+		if err := json.Unmarshal([]byte(calls[0].Body), &body); err != nil ||
+			body.WaitFirstFailedAt != waitFailedAt.UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("cancel body lost the bound episode identity: %q err=%v", calls[0].Body, err)
+		}
 		if text := outboxText(t, st, testActKey); !strings.Contains(text, "已接受取消指令") {
 			t.Fatalf("cancel ack = %q", text)
+		}
+	})
+	t.Run("older daemon refuses unguarded cancel", func(t *testing.T) {
+		svc, st, daemon := waitInboundHarness(t, 1)
+		daemon.setEpisode("t1", nil) // older-daemon wire: no episode marker
+		deliver(t, svc, testApprover, "/cancel")
+		if len(daemon.recorded()) != 0 {
+			t.Fatalf("older daemon cancel wrote %v", daemon.recorded())
+		}
+		text := outboxText(t, st, outboxKey("hint", testIssue, "cancel-wait-unsupported", testMsgID))
+		if !strings.Contains(text, "不支持在话题内取消") || strings.Contains(text, "/cancel") ||
+			hasPlainResume(text) {
+			t.Fatalf("older-daemon notice = %q", text)
 		}
 	})
 	t.Run("non-approver refused", func(t *testing.T) {
@@ -834,6 +859,55 @@ func TestWaitCancelVerifiedAgainstLiveState(t *testing.T) {
 			t.Fatalf("moved-on notice = %q", text)
 		}
 	})
+	t.Run("replacement episode before dispatch", func(t *testing.T) {
+		svc, st, daemon := waitInboundHarness(t, 1)
+		// The same wait cause failed again after a claim: a NEW episode with
+		// a different identity is parked. The plan's bound identity no
+		// longer matches — the cancel never fires against the new episode.
+		replacement := parkedWaitTask(12, 2, stateRunning)
+		replacement.ExternalWait.FirstFailedAt = waitFailedAt.Add(2 * time.Hour)
+		reads := 0
+		svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					reads++
+					if reads >= 2 {
+						daemon.setTask(replacement, nil)
+						daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{
+							FirstFailedAt: replacement.ExternalWait.FirstFailedAt,
+						})
+					}
+				}
+				return daemon.transport(nil)(r)
+			}),
+		})
+		deliver(t, svc, testApprover, "/cancel")
+		if len(daemon.recorded()) != 0 {
+			t.Fatalf("cancel dispatched against a replacement episode: %+v", daemon.recorded())
+		}
+		text := outboxText(t, st, testActKey)
+		if !strings.Contains(text, "新的等待期") || strings.Contains(text, "/resume") {
+			t.Fatalf("replacement-episode notice = %q", text)
+		}
+	})
+	t.Run("racing admission refused atomically", func(t *testing.T) {
+		svc, st, daemon := waitInboundHarness(t, 1)
+		// The pre-send verification passes (same episode still parked), but
+		// the daemon claims the task before the POST lands: its atomic
+		// episode guard refuses with 409 and the bridge reports it
+		// precisely — exactly one POST.
+		daemon.setFailure("/actions/cancel", http.StatusConflict)
+		deliver(t, svc, testApprover, "/cancel")
+		calls := daemon.recorded()
+		if len(calls) != 1 {
+			t.Fatalf("racing cancel calls = %+v", calls)
+		}
+		text := outboxText(t, st, testActKey)
+		if !strings.Contains(text, "已不在原等待期") || strings.Contains(text, "/resume") ||
+			strings.Contains(text, "conflict") {
+			t.Fatalf("racing refusal = %q", text)
+		}
+	})
 	t.Run("verification unavailable", func(t *testing.T) {
 		svc, st, daemon := waitInboundHarness(t, 1)
 		reads := 0
@@ -877,9 +951,21 @@ func TestWaitCancelRedeliveryNeverRepostsAfterRecovery(t *testing.T) {
 	}
 	parked := parkedWaitTask(11, 1, stateRunning)
 	daemon.setTask(parked, nil)
+	daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{FirstFailedAt: waitFailedAt})
 	deliver(t, svc, testApprover, "/cancel")
 	if len(daemon.recorded()) != 0 {
 		t.Fatalf("failed POST must not be recorded as applied: %+v", daemon.recorded())
+	}
+	// The plan journal preserved the bound episode identity for replays.
+	key := store.ActionKey(testBot, testMsgID)
+	raw, err := st.LoadAction(t.Context(), key)
+	if err != nil {
+		t.Fatalf("wait cancel plan missing: %v", err)
+	}
+	var saved actionPlan
+	if err := json.Unmarshal(raw, &saved); err != nil || !saved.WaitCancel ||
+		saved.Command.WaitFirstFailedAt != waitFailedAt.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("saved plan lost the wait identity: %+v err=%v", saved, err)
 	}
 	// The task recovers; the redelivered message replays the recorded
 	// attempt and outcome, so the cancel is never reposted against the now

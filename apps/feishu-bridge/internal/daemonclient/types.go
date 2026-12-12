@@ -330,12 +330,20 @@ type RunLifecycle struct {
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
 // attention_id selects the exact Attention and revision compares the
 // attention revision for attention actions). The bridge only sends cancel
-// bound to an open reconcile attention with a positive id and revision:
-// queued-phase cancellation has no Feishu entry point.
+// bound to an open reconcile attention with a positive id and revision, or
+// — issue #455 — the wait cancel of a confirmed parked wait: that command
+// carries WaitFirstFailedAt, the exact episode identity observed at
+// admission, which the daemon atomically requires to still be parked.
 type Command struct {
 	Text        string `json:"text,omitempty"`
 	AttentionID int64  `json:"attention_id,omitempty"`
 	Revision    int64  `json:"revision,omitempty"`
+	// WaitFirstFailedAt is the RFC3339Nano episode identity of a wait
+	// cancel. Empty on every other command kind, so legacy dispatches keep
+	// byte-identical bodies. On a daemon without the atomic episode guard
+	// the field is not sent at all: the bridge refuses the unguarded write
+	// instead.
+	WaitFirstFailedAt string `json:"wait_first_failed_at,omitempty"`
 }
 
 // Event is one decoded SSE frame from GET /api/v1/events/stream. Data stays

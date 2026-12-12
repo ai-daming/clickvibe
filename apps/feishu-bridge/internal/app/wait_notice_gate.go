@@ -36,22 +36,14 @@ const (
 // gate may spend before the send.
 const waitNoticeFreshnessReadTimeout = 2 * time.Second
 
-// deliverWaitNoticeGate runs the first-send gate for one wait-notice row.
-// It reports false when the row was handled here (kept pending, cancelled
-// or claimed by another process) and true when the ordinary send should
-// proceed.
+// deliverWaitNoticeGate runs the pre-send freshness gate for one
+// wait-notice row. It reports false when the row was handled here (kept
+// pending or cancelled) and true when the dispatch may proceed to its
+// single-dispatch claim and send.
 func (a *App) deliverWaitNoticeGate(ctx context.Context, item store.Outbox, p *store.OutboundPayload) bool {
 	if p.WaitNotice == nil || p.WaitNotice.EpisodeStartedAt == "" || p.WaitNotice.TaskID == "" {
 		// A degenerate journal has no identity to compare: deliver per the
 		// generic policy, never cancel on absence of bookkeeping.
-		return true
-	}
-	if p.WaitNoticeDispatching {
-		// The first send attempt already began — possibly by a prior
-		// process that crashed before completing the row. The gate never
-		// re-runs past it: the retry keeps the same payload and stable
-		// Feishu UUID, so Feishu-side dedupe collapses any duplicate and an
-		// attempted send is never reinterpreted as unsent.
 		return true
 	}
 	verdict, cause := a.waitNoticeFreshness(ctx, item, p.WaitNotice)
@@ -74,25 +66,43 @@ func (a *App) deliverWaitNoticeGate(ctx context.Context, item store.Outbox, p *s
 		}
 		return false
 	}
-	claimed, err := a.Store.MarkWaitNoticeDispatching(ctx, item.Key)
+	return true
+}
+
+// claimWaitTextDispatch claims the durable single-dispatch checkpoint of a
+// wait text row (issue #455 release hardening). The caller must have
+// verified the payload marker is absent — an existing marker is a prior
+// attempt with unknown outcome and parks before this helper runs. It
+// reports false when the row was handled (kept pending after a claim
+// failure) and true when the one send may proceed.
+func (a *App) claimWaitTextDispatch(ctx context.Context, item store.Outbox, kind string) bool {
+	claimed, err := a.Store.MarkWaitTextDispatching(ctx, item.Key)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			// The row vanished (superseded or cancelled between polls):
-			// nothing left to send.
-			return false
-		}
-		a.logger().Error("wait notice dispatch claim failed; kept pending",
-			"key", item.Key, "phase", "wait-notice:freshness",
-			"cause", store.RootReactionPersistenceCause(err))
+		a.logger().Error("wait text dispatch claim failed; kept pending",
+			"key", item.Key, "phase", kind, "cause", store.RootReactionPersistenceCause(err))
 		return false
 	}
 	if !claimed {
-		// A prior process claimed the first attempt between our payload
-		// snapshot and the marker write. The next poll observes the marker
-		// and proceeds without re-gating; never re-verify past the claim.
+		// Lost race with a prior attempt's claim: its outcome is unknown.
+		a.parkWaitText(ctx, item, kind, "dispatch checkpoint claimed by a previous delivery attempt")
 		return false
 	}
 	return true
+}
+
+// parkWaitText parks a wait text row after an ambiguous or already-claimed
+// dispatch: parked rows never re-enter delivery, so no second remote write
+// can happen without operator reconciliation. The cause is the bounded,
+// single-line, redacted send diagnostic.
+func (a *App) parkWaitText(ctx context.Context, item store.Outbox, kind, cause string) {
+	if _, err := a.Store.ParkWaitTextRow(ctx, item.Key); err != nil {
+		a.logger().Error("wait text parking failed; row stays pending",
+			"key", item.Key, "phase", kind, "cause", cause,
+			"persist_cause", store.RootReactionPersistenceCause(err))
+		return
+	}
+	a.logger().Warn("wait text parked for operator reconciliation",
+		"key", item.Key, "phase", kind, "cause", cause)
 }
 
 // waitNoticeFreshness classifies a never-attempted wait-notice row against

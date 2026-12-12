@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -383,6 +384,17 @@ const waitSlashRejection = "该指令在自动等待阶段不可用。等待期�
 // command the wait accepts: the same admins who run reconcile cancels.
 const waitCancelPrivilegedNotice = "取消任务仅限项目管理员。"
 
+// waitCancelUnavailableNotice is the older-daemon boundary: without the
+// detail episode marker there is no atomic wait identity guard, so an
+// unguarded cancel write is out of the question. The notice explains the
+// current phase and keeps the unavailable command out of every guidance.
+const waitCancelUnavailableNotice = "当前 Daemon 版本不支持在话题内取消等待中的任务；任务会在下次尝试自动恢复，需要取消时请通过 Web Console 操作。"
+
+// waitCancelUnverifiableNotice is the dispatch-time counterpart: a plan
+// whose identity cannot be verified against the live detail (older daemon
+// marker missing, or a journal predating identity binding) never dispatches.
+const waitCancelUnverifiableNotice = "当前无法安全核对任务的等待状态，取消未执行；请通过 Web Console 操作或稍后再试。"
+
 // handleExternalWaitReply routes replies for a task parked on a confirmed
 // external wait (issue #455). Any non-command text submits retry_now once
 // through the shared idempotent action plumbing; /cancel stays authorized
@@ -402,7 +414,13 @@ func (s *Service) handleExternalWaitReply(ctx context.Context, binding *store.Bi
 		if !isApprover(route, msg.SenderOpenID) {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail, waitCancelPrivilegedNotice, "not-approver")
 		}
-		_, err := s.dispatchWaitCancel(ctx, binding, msg, client)
+		if detail.ExternalWaitEpisode == nil {
+			// Older daemon (no episode marker in the detail): the atomic
+			// wait identity guard does not exist, so the cancel write would
+			// be unguarded. Explain the phase; never advertise the command.
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail, waitCancelUnavailableNotice, "cancel-wait-unsupported")
+		}
+		_, err := s.dispatchWaitCancel(ctx, binding, msg, client, &detail)
 		return err
 	}
 	// Plain text is the retry-now signal: every group member, every wording,
@@ -622,11 +640,18 @@ func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, ms
 }
 
 // dispatchWaitCancel persists the wait-specific cancel plan of issue #455:
-// the marker travels with the saved plan so every replay dispatches under
-// the same wait-verified authority the message originally had.
+// the plan binds the exact episode identity observed at admission (the
+// detail's parked overlay first-failure instant), the marker travels with
+// the saved plan so every replay dispatches under the same wait-verified
+// authority the message originally had, and the daemon atomically requires
+// that same episode to still be parked.
 func (s *Service) dispatchWaitCancel(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client) (bool, error) {
-	plan, err := s.planAction(ctx, msg, binding, actCancel, daemonclient.Command{}, "", "", true)
+	client *daemonclient.Client, detail *daemonclient.TaskDetail) (bool, error) {
+	cmd := daemonclient.Command{}
+	if detail != nil && detail.ExternalWait != nil && !detail.ExternalWait.FirstFailedAt.IsZero() {
+		cmd.WaitFirstFailedAt = detail.ExternalWait.FirstFailedAt.UTC().Format(time.RFC3339Nano)
+	}
+	plan, err := s.planAction(ctx, msg, binding, actCancel, cmd, "", "", true)
 	if err != nil {
 		return false, err
 	}
@@ -681,7 +706,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 			return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
 				"原取消指令缺少有效的对账待办编号或版本，未重新发送")
 		}
-		state, err := s.waitCancelTargetState(ctx, client, plan.TaskID)
+		state, err := s.waitCancelTargetState(ctx, client, plan)
 		if err != nil {
 			cause := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
 			s.logger().Warn("wait cancel target check failed; not dispatched", "task_id", plan.TaskID,
@@ -690,8 +715,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 				"取消未执行：任务核对失败（"+cause+"）。请稍后重试或以话题内最新进展为准。")
 		}
 		if state != "" {
-			return false, s.recordActionOutcome(ctx, binding, msg, plan,
-				"任务已不在自动等待（当前阶段："+state+"），取消未执行；请以话题内最新进展为准。")
+			return false, s.recordActionOutcome(ctx, binding, msg, plan, state)
 		}
 	}
 	acquired, err := s.Store.BeginActionAttempt(ctx, plan.Key)
@@ -757,6 +781,12 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 				// task likely left the parked wait between send and apply.
 				text = "立即重试未生效（" + cause + "）。任务可能已不在自动等待，请以话题内最新进展为准。"
 			}
+			if plan.Kind == actCancel && plan.WaitCancel {
+				// The daemon's atomic episode guard refused the cancel: the
+				// bound episode is no longer parked (racing admission or a
+				// replacement episode). The refusal is precise and phase-true.
+				text = "任务已不在原等待期（等待已结束或任务已恢复执行），取消未生效；请以话题内最新进展为准。"
+			}
 		}
 		return false, s.recordActionOutcome(ctx, binding, msg, plan, text)
 	}
@@ -802,21 +832,33 @@ func (s *Service) recordActionOutcome(ctx context.Context, binding *store.Bindin
 }
 
 // waitCancelTargetState verifies a wait cancel's target before its single
-// POST: it returns ("", nil) while the task is still parked on a confirmed
-// external wait, the plain-language current phase when the wait has ended,
-// or the read error when verification itself failed. The read is a bounded
-// pure read — never retried into a write.
-func (s *Service) waitCancelTargetState(ctx context.Context, client *daemonclient.Client, taskID string) (string, error) {
+// POST: it returns ("", nil) while the daemon can verify the plan's bound
+// episode is still parked — same queued state, same overlay identity as the
+// plan's WaitFirstFailedAt — and a precise, phase-true refusal text for
+// every other outcome. An older daemon detail without the episode marker,
+// or a journal predating identity binding, refuses as unverifiable: the
+// unguarded write never happens. The read is a bounded pure read — never
+// retried into a write.
+func (s *Service) waitCancelTargetState(ctx context.Context, client *daemonclient.Client, plan *actionPlan) (string, error) {
 	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
 	defer cancel()
-	detail, err := client.Task(readCtx, taskID)
+	detail, err := client.Task(readCtx, plan.TaskID)
 	if err != nil {
 		return "", err
 	}
-	if detail.State == stateQueued && detail.ExternalWait != nil {
-		return "", nil
+	if detail.ExternalWaitEpisode == nil {
+		return waitCancelUnverifiableNotice, nil
 	}
-	return s.recoveryDiagnostic(stateLabel(detail.State), 40), nil
+	if detail.State != stateQueued || detail.ExternalWait == nil {
+		return "任务已不在自动等待（当前阶段：" + s.recoveryDiagnostic(stateLabel(detail.State), 40) + "），取消未执行；请以话题内最新进展为准。", nil
+	}
+	if plan.Command.WaitFirstFailedAt == "" {
+		return waitCancelUnverifiableNotice, nil
+	}
+	if detail.ExternalWait.FirstFailedAt.UTC().Format(time.RFC3339Nano) != plan.Command.WaitFirstFailedAt {
+		return "任务已进入新的等待期，原取消未执行；请以话题内最新进展为准。", nil
+	}
+	return "", nil
 }
 
 // acknowledge queues the applied-action acknowledgement under the message's

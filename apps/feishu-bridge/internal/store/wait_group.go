@@ -210,13 +210,14 @@ func (s *Store) CancelPendingOutboxRows(ctx context.Context, keys []string) ([]s
 	return cancelled, err
 }
 
-// MarkWaitNoticeDispatching flips the first-send marker on a pending
-// wait-notice row in one transaction (issue #455 release hardening). The
-// freshness gate never re-runs past it: an attempted send keeps the
-// generic outbox policy — same payload, same stable Feishu UUID, park on
-// uncertainty — and is never reinterpreted as unsent. false reports the
-// marker was already set by a prior claim.
-func (s *Store) MarkWaitNoticeDispatching(ctx context.Context, key string) (bool, error) {
+// MarkWaitTextDispatching flips the first-send marker on a pending wait
+// text row in one transaction (issue #455 release hardening; the marker
+// covers both wait text kinds — informational notices and actionable group
+// notices). It is the durable single-dispatch checkpoint: a row whose
+// marker is already present at dispatch time carries a prior attempt with
+// unknown outcome and must park locally, never resend. false reports the
+// marker was already claimed.
+func (s *Store) MarkWaitTextDispatching(ctx context.Context, key string) (bool, error) {
 	claimed := false
 	err := s.Change(ctx, func(tx *Tx) error {
 		var status string
@@ -285,7 +286,9 @@ func (s *Store) CancelWaitNoticeRow(ctx context.Context, key string) (bool, erro
 			return fmt.Errorf("decode wait notice payload %s: %w", key, err)
 		}
 		if p.WaitNoticeDispatching {
-			return nil // the first send began; the generic policy owns the row
+			// The first send began; its outcome is unknown and the row's
+			// fate is the local park, never a silent completion.
+			return nil
 		}
 		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
 			OutboxSent, key, OutboxPending)
@@ -300,4 +303,27 @@ func (s *Store) CancelWaitNoticeRow(ctx context.Context, key string) (bool, erro
 		return nil
 	})
 	return cancelled, err
+}
+
+// ParkWaitTextRow parks a pending wait text row whose first send attempt
+// ended ambiguously (lost or torn response, restart with a prior
+// checkpoint): parked rows never re-enter delivery, so no second remote
+// write can happen without operator reconciliation. The row and its
+// journal stay inspectable in place.
+func (s *Store) ParkWaitTextRow(ctx context.Context, key string) (bool, error) {
+	var parked bool
+	err := s.Change(ctx, func(tx *Tx) error {
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxParked, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		parked = n > 0
+		return nil
+	})
+	return parked, err
 }

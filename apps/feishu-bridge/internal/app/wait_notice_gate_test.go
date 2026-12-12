@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,8 +32,10 @@ type waitNoticeGateHarness struct {
 	detail   string // raw task detail JSON served by the fake daemon
 
 	failNext    atomic.Int32 // reply calls that must answer 500 first
+	refuseNext  atomic.Int32 // reply calls Feishu definitively refuses (4xx)
+	tornNext    atomic.Int32 // reply calls whose response is lost after acceptance
 	feishuMu    sync.Mutex
-	sends       []string // recorded reply UUIDs
+	sends       []string // recorded reply UUIDs (accepted attempts included)
 }
 
 const (
@@ -86,13 +89,31 @@ func newWaitNoticeGateHarness(t *testing.T) *waitNoticeGateHarness {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&reply)
 			// Record every attempted UUID, including ambiguous failures: the
-			// same-UUID retry is exactly what the replay policy asserts.
+			// single-POST proof counts exactly these attempts.
 			h.feishuMu.Lock()
 			h.sends = append(h.sends, reply.UUID)
 			h.feishuMu.Unlock()
+			if h.refuseNext.Add(-1) >= 0 {
+				// A definite refusal: Feishu processed and rejected this
+				// message — proven absent, deterministic on retry, parked
+				// with the truthful cause.
+				w.Header().Set("Content-Length", "200")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, `{"code":230002}`)
+				return
+			}
 			if h.failNext.Add(-1) >= 0 {
 				w.WriteHeader(http.StatusInternalServerError)
 				fmt.Fprintf(w, `{"code":99991668,"msg":"ambiguous"}`)
+				return
+			}
+			if h.tornNext.Add(-1) >= 0 {
+				// The message was ACCEPTED and stays visible, but the
+				// response is lost mid-read: the bridge's outcome is
+				// unknown, which is exactly the parking case.
+				w.Header().Set("Content-Length", "200")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprintf(w, `{"code":0}`)
 				return
 			}
 			fmt.Fprintf(w, `{"code":0,"data":{"message_id":"om_sent_%d"}}`, len(h.sends))
@@ -221,6 +242,7 @@ func TestWaitNoticeDispatchGate(t *testing.T) {
 		state         string
 		overlay       bool // older-daemon wire: detail carries the parked overlay
 		dispatching   bool
+		refusal       bool // Feishu definitively refuses the POST (4xx)
 		wantSends     int
 		wantStatus    string
 		wantMarkerSet bool
@@ -232,7 +254,8 @@ func TestWaitNoticeDispatchGate(t *testing.T) {
 		{name: "terminal state cancels", episode: "", state: "merged", wantSends: 0, wantStatus: store.OutboxSent},
 		{name: "reconcile cancels", episode: "", state: "reconcile", wantSends: 0, wantStatus: store.OutboxSent},
 		{name: "older daemon matching overlay delivers", episode: "", overlay: true, state: "queued", wantSends: 1, wantStatus: store.OutboxSent, wantMarkerSet: true},
-		{name: "attempted send never re-gated", episode: `{}`, state: "running", dispatching: true, wantSends: 1, wantStatus: store.OutboxSent},
+		{name: "restart with prior checkpoint parks", episode: `{}`, state: "running", dispatching: true, wantSends: 0, wantStatus: store.OutboxParked},
+		{name: "definite refusal parks with the truth", episode: `{"first_failed_at":"2026-12-11T08:00:00Z"}`, state: "queued", refusal: true, wantSends: 1, wantStatus: store.OutboxParked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newWaitNoticeGateHarness(t)
@@ -240,6 +263,10 @@ func TestWaitNoticeDispatchGate(t *testing.T) {
 				h.setDetailWithOverlay(tc.state)
 			} else {
 				h.setDetail(tc.episode, tc.state)
+			}
+			if tc.refusal {
+				h.failNext.Store(1)
+				h.refuseNext.Store(1)
 			}
 			key := h.seedNotice(t, gateEpisodeStart, tc.dispatching)
 			h.deliverOnce(t, key)
@@ -283,40 +310,73 @@ func TestWaitNoticeDispatchGateUndecidedKeepsRow(t *testing.T) {
 	}
 }
 
-// TestWaitNoticeReplayPolicyPastFirstAttempt proves the generic outbox
-// replay policy for these notices: an uncertain send keeps the row pending
-// with the dispatching marker, the gate never re-runs (the daemon flipped
-// to ended in between), and the retry carries the SAME stable Feishu UUID —
-// so Feishu-side dedupe collapses any duplicate and a second effective
-// write can never happen past an unproven first attempt.
-func TestWaitNoticeReplayPolicyPastFirstAttempt(t *testing.T) {
+// TestWaitNoticeLostResponseParksWithSinglePost proves the single-dispatch
+// checkpoint against the worst case: Feishu ACCEPTS the message (it is
+// visible) but the response is lost. The claimed checkpoint plus the
+// ambiguous outcome park the row locally — exactly one POST, exactly one
+// visible notification, and a restart/replay never produces a second write.
+func TestWaitNoticeLostResponseParksWithSinglePost(t *testing.T) {
 	h := newWaitNoticeGateHarness(t)
-	// The first send attempt is ambiguous: Feishu answers 500 after the
-	// marker was claimed.
-	h.failNext.Store(1)
+	h.tornNext.Store(1)
 	key := h.seedNotice(t, gateEpisodeStart, false)
 	h.deliverOnce(t, key)
-	if got := h.rowStatus(t, key); got != store.OutboxPending {
-		t.Fatalf("uncertain send parked early: %q", got)
+	if got := h.rowStatus(t, key); got != store.OutboxParked {
+		t.Fatalf("lost response must park the row: %q", got)
+	}
+	sends := h.sendsSoFar()
+	if len(sends) != 1 || sends[0] == "" {
+		t.Fatalf("accepted posts = %q, want exactly one", sends)
+	}
+	// Restart/replay: the parked row never re-enters delivery; a direct
+	// dispatch of the same row is also refused by its checkpoint.
+	item, err := h.db.OutboxItem(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.app.deliver(t.Context(), item)
+	if got := len(h.sendsSoFar()); got != 1 {
+		t.Fatalf("replay produced a second remote write: %d posts", got)
+	}
+	if got := h.rowStatus(t, key); got != store.OutboxParked {
+		t.Fatalf("replay disturbed the parked row: %q", got)
+	}
+}
+
+// TestWaitGroupNoticeSingleDispatch applies the same proof to the
+// actionable group notification path: acceptance with a lost response
+// parks after exactly one POST, and replays stay inert.
+func TestWaitGroupNoticeSingleDispatch(t *testing.T) {
+	h := newWaitNoticeGateHarness(t)
+	h.tornNext.Store(1)
+	payload := store.OutboundPayload{
+		Text:           "⚠️ 外部依赖需要人工处理：凭据失效。受影响任务：#7（共 1 个）。",
+		ReplyTo:        gateRoot,
+		MentionOpenIDs: []string{"ou_admin"},
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Join([]string{"wait-group", gateNode, "g1", "200", gateBotName, gateChat}, ":")
+	if _, err := h.db.EnqueueOutbox(t.Context(), store.Outbox{
+		Key: key, Bot: gateBotName, ChatID: gateChat, ThreadID: "ot_gate",
+		RootMessageID: gateRoot, IssueKey: gateIssue, Payload: encoded,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.deliverOnce(t, key)
+	if got := h.rowStatus(t, key); got != store.OutboxParked {
+		t.Fatalf("group notice lost response must park: %q", got)
 	}
 	if got := len(h.sendsSoFar()); got != 1 {
-		t.Fatalf("first attempt not recorded: %d", got)
-	}
-	// The daemon meanwhile reports the episode ended; the marker must keep
-	// the gate from re-running: the retry still fires with the same UUID.
-	h.setDetail(`{}`, "running")
-	h.deliverOnce(t, key)
-	sends := h.sendsSoFar()
-	if len(sends) != 2 || sends[0] == "" || sends[0] != sends[1] {
-		t.Fatalf("retry did not reuse the stable UUID: %q", sends)
+		t.Fatalf("group notice posts = %d, want exactly one", got)
 	}
 	item, err := h.db.OutboxItem(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var payload store.OutboundPayload
-	_ = json.Unmarshal(item.Payload, &payload)
-	if !payload.WaitNoticeDispatching {
-		t.Fatalf("dispatching marker lost: %+v", payload)
+	h.app.deliver(t.Context(), item)
+	if got := len(h.sendsSoFar()); got != 1 {
+		t.Fatalf("group replay produced a second remote write: %d posts", got)
 	}
 }

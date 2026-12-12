@@ -160,11 +160,11 @@ func TestWaitNoticeRowMarkers(t *testing.T) {
 	}
 
 	seed("wn-pending", false)
-	claimed, err := st.MarkWaitNoticeDispatching(ctx, "wn-pending")
+	claimed, err := st.MarkWaitTextDispatching(ctx, "wn-pending")
 	if err != nil || !claimed {
 		t.Fatalf("first claim claimed=%v err=%v", claimed, err)
 	}
-	claimed, err = st.MarkWaitNoticeDispatching(ctx, "wn-pending")
+	claimed, err = st.MarkWaitTextDispatching(ctx, "wn-pending")
 	if err != nil || claimed {
 		t.Fatalf("second claim must be a no-op: claimed=%v err=%v", claimed, err)
 	}
@@ -198,7 +198,7 @@ func TestWaitNoticeRowMarkers(t *testing.T) {
 	if cancelled, err := st.CancelWaitNoticeRow(ctx, "wn-sent"); err != nil || cancelled {
 		t.Fatalf("sent row cancelled: %v %v", cancelled, err)
 	}
-	if claimed, err := st.MarkWaitNoticeDispatching(ctx, "wn-sent"); err != nil || claimed {
+	if claimed, err := st.MarkWaitTextDispatching(ctx, "wn-sent"); err != nil || claimed {
 		t.Fatalf("sent row claimed: %v %v", claimed, err)
 	}
 }
