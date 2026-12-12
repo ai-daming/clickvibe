@@ -226,7 +226,49 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (bot, chat_id, repo, window_start_ms)
 );
-` + dashboardSchema + topicMessagesSchema
+` + dashboardSchema + topicMessagesSchema + waitCauseGroupsSchema
+
+// waitCauseGroupsSchema backs the durable needs-human cause-group state
+// (issue #455): the bridge's per-group memory of class, cause, the full
+// member list and the creation event whose id derives the stable delivery
+// identity. It rides on baseSchema so brand-new and ascending-migrated
+// databases gain it with the version stamp; databases already stamped at
+// the current version by an earlier binary are upgraded idempotently by
+// ensureWaitCauseGroupsSchema on writable Open — the same additive pattern
+// as the topic timeline and the notice receipt index.
+const waitCauseGroupsSchema = `
+CREATE TABLE IF NOT EXISTS wait_cause_groups (
+	group_key TEXT PRIMARY KEY,
+	class TEXT NOT NULL DEFAULT '',
+	cause TEXT NOT NULL DEFAULT '',
+	members_json TEXT NOT NULL DEFAULT '[]',
+	creation_event TEXT NOT NULL DEFAULT '',
+	notice_keys_json TEXT NOT NULL DEFAULT '[]',
+	last_event TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+`
+
+// ensureWaitCauseGroupsSchema re-applies the wait_cause_groups DDL inside
+// an existing writable open and adds the last_event column additively
+// (duplicate-column errors are the already-migrated case). last_event is
+// the node-local SSE event id of the newest processed group event (issue
+// #455 release hardening): a replayed or out-of-order older event must
+// never move membership backwards, reissue a notice or cancel a live
+// group. Databases created by the unreleased ee0e3f8a candidate carry
+// node-unscoped rows without last_event; those rows are orphaned by the
+// node-scoped state keys and are never read again.
+func ensureWaitCauseGroupsSchema(tx *Tx) error {
+	if _, err := tx.Exec(waitCauseGroupsSchema); err != nil {
+		return err
+	}
+	_, err := tx.Exec("ALTER TABLE wait_cause_groups ADD COLUMN last_event TEXT NOT NULL DEFAULT ''")
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		err = nil
+	}
+	return err
+}
 
 // topicMessagesSchema backs the monotonic execution-card topic timeline
 // (issue #417): one row per delivered (posted, never PATCHed) topic message

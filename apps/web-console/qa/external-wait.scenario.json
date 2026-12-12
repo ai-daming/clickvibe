@@ -18,7 +18,7 @@
     {
       "action": "expect_text",
       "selector": "[data-testid=\"task-external-wait-qa-external-wait\"]",
-      "text": "Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05 · review wait: transient reviewer outage"
+      "text": "External wait · review · retryable · attempt 2 · next 2026-02-10 09:05 · review wait: transient reviewer outage"
     },
     {
       "action": "expect_visible",
@@ -36,7 +36,7 @@
     {
       "action": "expect_text",
       "selector": "[data-testid=\"task-external-wait\"]",
-      "text": "Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05 UTC · review wait: transient reviewer outage"
+      "text": "External wait · review · retryable · attempt 2 · next 2026-02-10 09:05 UTC · review wait: transient reviewer outage"
     },
     {
       "action": "expect_text",

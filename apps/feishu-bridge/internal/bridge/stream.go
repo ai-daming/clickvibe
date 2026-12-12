@@ -431,6 +431,8 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail, usage)
 		}
 		return s.recordExecutionRun(ctx, st, ev.ID, progress.TaskID, line, progress.TS, worker, detail, usage, nil)
+	case "task.wait_notice", "task.wait_needs_human", "task.wait_needs_human_members":
+		return s.handleWaitEvent(ctx, st, ev)
 	case "run.started", "run.finished", "run.model_resolved":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {

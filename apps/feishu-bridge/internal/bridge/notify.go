@@ -153,15 +153,17 @@ func isReworkTransition(prev, next string) bool {
 
 // notifyTaskEvent applies the notification matrix to one bound task event.
 // It records the canonical last state (baseline) even when no message is
-// queued, so resync snapshots never replay suppressed states.
+// queued, so resync snapshots never replay suppressed states. autoResumed
+// (issue #455) marks an admission out of a parked external wait: the start
+// ping stays silent because the resumed card already announced it.
 func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, binding *store.Binding,
-	task daemonclient.Task, client *daemonclient.Client) error {
+	task daemonclient.Task, client *daemonclient.Client, autoResumed bool) error {
 	var (
 		item  store.Outbox
 		empty bool
 	)
 	switch {
-	case isStartTransition(binding.LastNotifiedState, task.State):
+	case isStartTransition(binding.LastNotifiedState, task.State) && !autoResumed:
 		if route.NotifyMode != config.NotifyQuiet {
 			item = s.startOutbox(binding, task)
 		} else {

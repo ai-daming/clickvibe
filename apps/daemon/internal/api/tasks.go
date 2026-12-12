@@ -55,16 +55,40 @@ type taskSnapshot struct {
 	DefaultBaseBranch string `json:"default_base_branch"`
 }
 
+// externalWaitEpisode is the read-only projection of the durable wait
+// episode on the task detail (issue #455). An empty object proves the
+// current daemon definitively has no active episode; first_failed_at
+// marks a live episode — parked or mid-attempt — by its first failure
+// instant. The field stays off list, event and action payloads, so an
+// omitted key reads as an older daemon (compatibility mode), never as
+// proof of absence.
+type externalWaitEpisode struct {
+	FirstFailedAt *time.Time `json:"first_failed_at,omitempty"`
+}
+
+// projectExternalWaitEpisode maps the internal episode bookkeeping onto the
+// detail-only projection. It reuses the episode already decoded from the
+// task row: no extra query or I/O.
+func projectExternalWaitEpisode(episode *store.WaitEpisode) *externalWaitEpisode {
+	projected := &externalWaitEpisode{}
+	if episode != nil {
+		first := episode.FirstFailedAt
+		projected.FirstFailedAt = &first
+	}
+	return projected
+}
+
 // taskDetail embeds the task plus its runs and open attention.
 type taskDetail struct {
 	taskSnapshot
-	Runs             []store.Run               `json:"runs"`
-	RunTree          []store.RunNode           `json:"run_tree"`
-	Attention        *taskAttention            `json:"attention"`
-	HumanReview      *store.HumanReview        `json:"human_review,omitempty"`
-	UnboundReview    bool                      `json:"review_verification_pending,omitempty"`
-	LeadReplies      []store.AcceptedLeadReply `json:"lead_replies,omitempty"`
-	LeadConversation bool                      `json:"lead_conversation,omitempty"`
+	Runs                []store.Run               `json:"runs"`
+	RunTree             []store.RunNode           `json:"run_tree"`
+	Attention           *taskAttention            `json:"attention"`
+	HumanReview         *store.HumanReview        `json:"human_review,omitempty"`
+	UnboundReview       bool                      `json:"review_verification_pending,omitempty"`
+	LeadReplies         []store.AcceptedLeadReply `json:"lead_replies,omitempty"`
+	LeadConversation    bool                      `json:"lead_conversation,omitempty"`
+	ExternalWaitEpisode *externalWaitEpisode      `json:"external_wait_episode"`
 }
 
 type taskAttention struct {
@@ -174,14 +198,15 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, taskDetail{
-		taskSnapshot:     taskSnapshot{Task: task, DefaultBaseBranch: branch},
-		Runs:             runs,
-		RunTree:          store.BuildRunTree(runs),
-		Attention:        projectTaskAttention(attention),
-		HumanReview:      verdict,
-		UnboundReview:    task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
-		LeadReplies:      replies,
-		LeadConversation: continuing,
+		taskSnapshot:        taskSnapshot{Task: task, DefaultBaseBranch: branch},
+		Runs:                runs,
+		RunTree:             store.BuildRunTree(runs),
+		Attention:           projectTaskAttention(attention),
+		HumanReview:         verdict,
+		UnboundReview:       task.ReviewedSHA != "" && task.ReviewedIssueDigest == "",
+		LeadReplies:         replies,
+		LeadConversation:    continuing,
+		ExternalWaitEpisode: projectExternalWaitEpisode(task.WaitEpisode),
 	})
 }
 

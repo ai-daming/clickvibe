@@ -623,6 +623,10 @@ var allowedActions = map[string]bool{
 	"resume":           true,
 	"resolve_unmerged": true,
 	"cancel":           true,
+	// Issue #454/#455: retry-now advances one externally waiting task's
+	// next attempt to now. Same authorization class as every other task
+	// action: any authenticated Control API caller, no recovery consent.
+	"retry_now": true,
 }
 
 // validRepoKey enforces owner/repo form (matching the daemon's own check).

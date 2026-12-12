@@ -64,6 +64,16 @@ function attention(kind = 'needs_input', revision = 7, id = 42): NonNullable<Con
   return { id, task_id: 't-1', kind, revision, status: 'open' }
 }
 
+/** Producer-shaped overlay of a parked wait (store.ExternalWait JSON). */
+const EXTERNAL_WAIT = {
+  phase: 'review',
+  class: 'waitable',
+  reason: 'review wait: transient reviewer outage',
+  attempts: 2,
+  first_failed_at: '2026-02-10T09:00:00Z',
+  next_attempt_at: '2026-02-10T09:05:00Z',
+}
+
 function planMap(state: ControlSnapshot): Map<string, PlannedAction> {
   return new Map(planTaskActions(state).map((action) => [action.id, action]))
 }
@@ -222,6 +232,34 @@ describe('planTaskActions state/effect table', () => {
       const journaled = planMap(withTask({ state, pending_effect: 'merge:x' }))
       expect(journaled.get('cancel')?.enabled).toBe(false)
     }
+  })
+
+  it('a genuine queued external wait lifts the journal guard on cancel exactly like the daemon', () => {
+    // hitl.Apply's Cancel case (external_wait_cancel_test.go:
+    // TestCancelExternalWaitWithUncertainJournal): the parked overlay on the
+    // queued row is the client-visible genuine-wait shape, so the cancel
+    // stays enabled and the journal rides to the terminal state as evidence.
+    const waiting = { ...EXTERNAL_WAIT, phase: 'push' }
+    const journaled = planMap(withTask({ state: 'queued', pending_effect: 'push:abc', external_wait: waiting }))
+    expect(journaled.get('cancel')?.enabled).toBe(true)
+    expect(journaled.get('cancel')?.binding).toBe(false)
+    // The lift also holds for an invalid journal record: the daemon's guard
+    // keys on PendingEffect != "" without consulting the record's validity.
+    const invalid = planMap(withTask({ state: 'queued', pending_effect: 'nocolon', external_wait: waiting }))
+    expect(invalid.get('cancel')?.enabled).toBe(true)
+  })
+
+  it('the wait-lift never widens: waiting_deps or overlay-less journals keep the conflict', () => {
+    // hitl.externalWaitWaiting requires state==queued: waiting_deps keeps
+    // the plain guard even with an overlay (a shape admission never parks).
+    const deps = planMap(withTask({ state: 'waiting_deps', pending_effect: 'push:abc', external_wait: EXTERNAL_WAIT }))
+    expect(deps.get('cancel')?.enabled).toBe(false)
+    expect(deps.get('cancel')?.disabledReason).toContain('pending')
+    // TestCancelJournalGuardKeepsNonWaitingShapes: queued + journal without
+    // the overlay conflicts — ordinary queued behavior stays in force.
+    const overlayless = planMap(withTask({ state: 'queued', pending_effect: 'push:abc' }))
+    expect(overlayless.get('cancel')?.enabled).toBe(false)
+    expect(overlayless.get('cancel')?.disabledReason).toContain('pending')
   })
 
   it('merging, merged and cancelled offer no writes at all', () => {
@@ -567,6 +605,11 @@ describe('selectRunId and activeRunCount', () => {
     expect(control.task.reviewed_sha).toBe('abc')
     expect(control.activeRuns).toBe(1)
     expect(control.attention?.id).toBe(42)
+    // The overlay rides onto the policy snapshot so the plan can mirror the
+    // daemon's wait-lifted cancel guard; absent stays absent.
+    expect(control.task.external_wait).toBeUndefined()
+    const waiting = toControlSnapshot({ ...detail, state: 'queued', external_wait: EXTERNAL_WAIT })
+    expect(waiting.task.external_wait).toEqual(EXTERNAL_WAIT)
   })
 })
 
@@ -911,6 +954,65 @@ describe('resolveAttempt', () => {
       expect(resolution.reason).toContain('Prior runs have not been reconciled')
     }
     expect(resolveAttempt(null, disabled, busy, '').kind).toBe('blocked')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// External-wait cancellation failure paths (issue #455)
+// ---------------------------------------------------------------------------
+
+describe('held cancel of an externally waiting task', () => {
+  const waitingSnapshot = withTask({
+    state: 'queued',
+    revision: 9,
+    pending_effect: 'push:abc',
+    external_wait: { ...EXTERNAL_WAIT, phase: 'push' },
+  })
+  const cancel = planMap(waitingSnapshot).get('cancel')!
+  const heldCancel = {
+    key: 'cancel-key',
+    endpoint: 'cancel' as const,
+    body: buildActionRequest(cancel, waitingSnapshot, '').body,
+    text: '',
+    guard: retryGuardFromSnapshot(waitingSnapshot),
+  }
+
+  it('an ambiguous cancel on the unchanged waiting snapshot replays the same key', () => {
+    const fresh = planMap(waitingSnapshot).get('cancel')!
+    expect(resolveAttempt(heldCancel, fresh, waitingSnapshot, '')).toEqual({
+      kind: 'reuse',
+      key: 'cancel-key',
+      body: '{}',
+    })
+    // Ordinary cancel binds nothing: no attention id, no revision.
+    expect(heldCancel.body).toBe('{}')
+  })
+
+  it('a moved snapshot (wait admitted elsewhere) blocks the replay with zero POST', () => {
+    const admitted = withTask({ revision: 10 }, waitingSnapshot)
+    const resolution = resolveAttempt(heldCancel, planMap(admitted).get('cancel')!, admitted, '')
+    expect(resolution.kind).toBe('blocked')
+    if (resolution.kind === 'blocked') {
+      expect(resolution.reason).toContain('unknown')
+      expect(resolution.reason).toContain('9')
+      expect(resolution.reason).toContain('10')
+    }
+  })
+
+  it('recovery explains the pause when the refreshed row lost the overlay and keeps the journal', () => {
+    // The wait lifted but the row still carries the journal: the refreshed
+    // plan disables cancel with the ordinary queued reason, so the failure
+    // notice derives that pause instead of offering a replay.
+    const lifted = withTask({ external_wait: undefined, revision: 10 }, waitingSnapshot)
+    const recovery = describeActionRecovery('Cancel task', heldCancel, lifted)
+    expect(recovery).toContain('paused')
+    expect(recovery).toContain('pending')
+  })
+
+  it('recovery offers the same-key replay when the waiting row is unchanged', () => {
+    const recovery = describeActionRecovery('Cancel task', heldCancel, waitingSnapshot)
+    expect(recovery).toContain('outcome is unknown')
+    expect(recovery).toContain('Idempotency-Key')
   })
 })
 

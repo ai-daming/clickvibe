@@ -39,6 +39,16 @@ type payload struct {
 	AttentionID *int64          `json:"attention_id,omitempty"`
 	Revision    *int64          `json:"revision,omitempty"`
 	ReplySource json.RawMessage `json:"reply_source,omitempty"`
+	// WaitFirstFailedAt is the guarded cancel's episode pin (issue #455):
+	// when the member is present on a cancel — even as null, an empty
+	// string or a non-string — it is validated: it must carry the
+	// RFC3339Nano first-failure instant the caller read from the task
+	// detail's external_wait_episode marker, and nothing but full omission
+	// falls back to the legacy guards. Only the cancel action reads the
+	// member; every other action ignores it. The raw JSON is kept so
+	// presence stays distinguishable from omission — a typed string would
+	// collapse null and "" into the omitted shape.
+	WaitFirstFailedAt json.RawMessage `json:"wait_first_failed_at,omitempty"`
 }
 
 // Apply advances one task and resolves its attention in the caller's transaction.
@@ -195,6 +205,33 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
 	case reconcile.Cancel:
+		if len(input.WaitFirstFailedAt) != 0 {
+			// The guarded cancel (issue #455) pins the effect to one wait
+			// episode: the row was re-read inside this same transaction
+			// above, so checking the parked shape and the persisted episode
+			// instant here is atomic with the save below — a concurrent
+			// park, claim or clear moves the row first and the CAS rejects
+			// the stale cancel. Presence alone triggers validation: null,
+			// an empty string, a non-string value or a malformed instant is
+			// invalid input, never a silent fall-through to the legacy
+			// cancel; the replies are fixed and bounded because the parse
+			// error's own text quotes the raw input. Anything that is not a
+			// genuine parked wait on the exact episode — ended, active,
+			// ordinary queued, journal-only, changed episode — conflicts
+			// without a single write.
+			var text string
+			if err := json.Unmarshal(input.WaitFirstFailedAt, &text); err != nil || text == "" {
+				return store.Task{}, fmt.Errorf("%w: wait_first_failed_at, when present, must be a string carrying an RFC3339Nano instant", ErrInvalid)
+			}
+			instant, err := time.Parse(time.RFC3339Nano, text)
+			if err != nil {
+				return store.Task{}, fmt.Errorf("%w: wait_first_failed_at is not a valid RFC3339Nano instant", ErrInvalid)
+			}
+			if !externalWaitWaiting(task) || task.WaitEpisode == nil ||
+				!task.WaitEpisode.FirstFailedAt.Equal(instant) {
+				return store.Task{}, store.ErrConflict
+			}
+		}
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput

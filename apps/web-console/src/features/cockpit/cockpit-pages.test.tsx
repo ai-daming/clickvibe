@@ -408,7 +408,7 @@ describe('AttentionRecoveryNotice markup', () => {
   })
 })
 
-describe('external_wait overlay display (issue #454 client compatibility)', () => {
+describe('external_wait overlay display (issue #454/#455)', () => {
   const WAIT = {
     phase: 'review',
     class: 'retryable',
@@ -418,16 +418,18 @@ describe('external_wait overlay display (issue #454 client compatibility)', () =
     next_attempt_at: '2026-02-10T09:05:00Z',
   }
 
-  it('renders a queued task with the overlay as a known Queued badge plus a muted wait line', () => {
+  it('renders a queued task with the overlay as a known Queued badge plus a muted external-wait line', () => {
     seed([task({ id: 't-wait', state: 'queued', branch: '', external_wait: WAIT })])
     const markup = render(<TasksPage />)
     // Known state label, never the raw state or a blank fallback.
     expect(markup).toContain('data-state="queued"')
     expect(markup).toContain('>Queued</span>')
-    // The wait summary explains the wait; it is plain muted text, not the
-    // amber attention styling and not an attention prompt row.
+    // The wait line names the EXTERNAL service wait (not an ordinary queued
+    // wait) and explains phase, class, attempt, next attempt and the redacted
+    // cause. Plain muted text — not the amber attention styling, not an
+    // attention prompt row.
     expect(markup).toContain('data-testid="task-external-wait-t-wait"')
-    expect(markup).toContain('Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05')
+    expect(markup).toContain('External wait · review · retryable · attempt 2 · next 2026-02-10 09:05')
     expect(markup).toContain('review wait: transient reviewer outage')
     expect(markup).not.toContain('task-attention-prompt-t-wait')
     // The always-rendered attention queue section stays empty of this task.
@@ -442,13 +444,46 @@ describe('external_wait overlay display (issue #454 client compatibility)', () =
     expect(queuedBoard).toContain('task-item-t-wait')
   })
 
+  it('distinguishes a merge-phase external wait from an ordinary queued merge hand-off', () => {
+    // A merge hand-off waiting for its lane turn carries NO overlay: it
+    // renders as a plain queued row (排队等待). A merge-phase task parked on
+    // an external failure carries the overlay: same queued column, but the
+    // line names the external wait with phase merging (等待外部恢复).
+    seed([
+      task({ id: 't-handoff', state: 'queued', branch: '', title: 'Fixture: queued for the merge lane' }),
+      task({
+        id: 't-mergewait',
+        state: 'queued',
+        branch: '',
+        title: 'Fixture: merge-phase external wait',
+        external_wait: { ...WAIT, phase: 'merging', class: 'waitable', reason: 'push to remote timed out after 90s' },
+      }),
+    ])
+    const markup = render(<TasksPage />)
+    const queuedBoard = markup.slice(markup.indexOf('id="board-queued"'), markup.indexOf('id="board-closed"'))
+    expect(queuedBoard).toContain('task-item-t-handoff')
+    expect(queuedBoard).toContain('task-item-t-mergewait')
+    // The hand-off has no wait line; the parked wait is labelled explicitly.
+    expect(markup).not.toContain('task-external-wait-t-handoff')
+    expect(markup).toContain('data-testid="task-external-wait-t-mergewait"')
+    expect(markup).toContain('External wait · merging · waitable · attempt 2 · next 2026-02-10 09:05')
+    expect(markup).toContain('push to remote timed out after 90s')
+    // Both stay out of the attention queue.
+    const attentionQueue = markup.slice(
+      markup.indexOf('data-testid="attention-queue"'),
+      markup.indexOf('id="board-attention"'),
+    )
+    expect(attentionQueue).toContain('data-testid="attention-empty"')
+    expect(attentionQueue).not.toContain('task-item-t-mergewait')
+  })
+
   it('renders an omitted overlay exactly like an ordinary queued task', () => {
     seed([task({ id: 't-plain', state: 'queued', branch: '' })])
     const markup = render(<TasksPage />)
     expect(markup).toContain('data-state="queued"')
     expect(markup).toContain('>Queued</span>')
     expect(markup).not.toContain('task-external-wait-t-plain')
-    expect(markup).not.toContain('Waiting ·')
+    expect(markup).not.toContain('External wait ·')
   })
 
   it('keeps an externally waiting queued task out of the attention queue', () => {

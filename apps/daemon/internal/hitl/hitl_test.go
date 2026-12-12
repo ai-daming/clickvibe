@@ -48,6 +48,17 @@ type fakeGitHub struct {
 	posts     int
 	comments  []github.Comment
 	postError error
+	// commentsError models an inconclusive read: the listing call fails and
+	// proves nothing either way.
+	commentsError error
+	// dropFailedPost models a POST whose failure means the remote never
+	// accepted the comment: nothing lands in the listing. The default (off)
+	// models the opposite ambiguity — GitHub accepted, the daemon lost the
+	// response — so the comment appears while the call still errors.
+	dropFailedPost bool
+	// onComments runs at the start of every Comments read, so tests mutate
+	// local state deterministically inside the slow lookup window.
+	onComments func()
 }
 
 func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
@@ -55,6 +66,12 @@ func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
 }
 
 func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]github.Comment, error) {
+	if f.onComments != nil {
+		f.onComments()
+	}
+	if f.commentsError != nil {
+		return nil, f.commentsError
+	}
 	if issue != 6 {
 		return nil, errors.New("comments requested against the wrong issue")
 	}
@@ -66,6 +83,9 @@ func (f *fakeGitHub) PostComment(_ context.Context, _ config.Repo, issue int, bo
 		return github.Comment{}, errors.New("comment posted against the wrong issue")
 	}
 	f.posts++
+	if f.dropFailedPost && f.postError != nil {
+		return github.Comment{}, f.postError
+	}
 	comment := github.Comment{
 		ID: 10, Author: "daemon-bot", Body: body, CreatedAt: time.Unix(1, 0).UTC(),
 	}

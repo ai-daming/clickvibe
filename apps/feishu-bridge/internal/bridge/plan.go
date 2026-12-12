@@ -29,6 +29,12 @@ type actionPlan struct {
 	ReplyKind string `json:"reply_kind,omitempty"`
 	// AttentionKind preserves the reply phase if recovery runs after the task changes.
 	AttentionKind string `json:"attention_kind,omitempty"`
+	// WaitCancel marks the wait-specific cancel of issue #455: a cancel
+	// whose authority comes from the confirmed parked-wait state instead of
+	// an attention CAS. Only such plans may dispatch without a positive
+	// attention id/revision, and each dispatch re-verifies the live task is
+	// still parked before its single POST.
+	WaitCancel bool `json:"wait_cancel,omitempty"`
 }
 
 // actionJournalVersion is the encoded version of the pre-POST attempt journal.
@@ -45,7 +51,7 @@ const (
 // one. SaveAction is first-write-wins, so concurrent deliveries converge on
 // one plan.
 func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Binding,
-	action string, cmd daemonclient.Command, replyKind, attentionKind string) (*actionPlan, error) {
+	action string, cmd daemonclient.Command, replyKind, attentionKind string, waitCancel bool) (*actionPlan, error) {
 	key := store.ActionKey(msg.Bot, msg.MessageID)
 	raw, err := s.Store.LoadAction(ctx, key)
 	if err == nil {
@@ -68,6 +74,7 @@ func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Bi
 		SourceMessageID: msg.MessageID,
 		ReplyKind:       replyKind,
 		AttentionKind:   attentionKind,
+		WaitCancel:      waitCancel,
 	}
 	encoded, err := json.Marshal(plan)
 	if err != nil {

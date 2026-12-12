@@ -175,6 +175,30 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 		return
 	}
+	// Issue #455 release hardening: both wait text kinds carry a durable
+	// single-dispatch checkpoint. A marker from a prior attempt is an
+	// unknown outcome — park locally, never a second remote write. Fresh
+	// rows pass the wait-notice episode gate (identity evidence only) and
+	// then claim the checkpoint before their one send.
+	waitTextKind := ""
+	switch {
+	case p.WaitNotice != nil:
+		waitTextKind = "wait-notice"
+	case strings.HasPrefix(item.Key, "wait-group:"):
+		waitTextKind = "wait-group"
+	}
+	if waitTextKind != "" {
+		if p.WaitNoticeDispatching {
+			a.parkWaitText(ctx, item, waitTextKind, "dispatch checkpoint from a previous delivery attempt")
+			return
+		}
+		if p.WaitNotice != nil && !a.deliverWaitNoticeGate(ctx, item, &p) {
+			return
+		}
+		if !a.claimWaitTextDispatch(ctx, item, waitTextKind) {
+			return
+		}
+	}
 	if p.AttentionCard != nil {
 		a.deliverAttention(ctx, item, client, p)
 		return
@@ -234,6 +258,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			// beside the key.
 			log.Error("feishu send failed; kept pending", "key", item.Key,
 				"cause", err.Error())
+		}
+		if waitTextKind != "" {
+			// Issue #455: the checkpoint was claimed before this POST, so the
+			// outcome is unknown (ambiguous, torn or lost response — and a
+			// definite refusal is deterministic anyway). Park locally with
+			// the bounded, single-line redacted cause: no second remote
+			// write without operator reconciliation.
+			a.parkWaitText(ctx, item, waitTextKind, err.Error())
 		}
 		return
 	}
@@ -1269,7 +1301,15 @@ func executionWorkerStart(card *store.IntakeCard, worker store.ExecutionWorker) 
 // active-run summary of issue #397 no longer renders; the persisted run
 // ledger stays the Worker start/usage evidence instead.
 func cardSummaryLines(card *store.IntakeCard) []string {
-	return cardWorkerSummary(card)
+	lines := cardWorkerSummary(card)
+	if card.WaitSummary != "" {
+		// Issue #455: the parked external-wait line leads the card body; the
+		// worker summary (if any) follows it. The payload text is bridge-
+		// generated, but rendered failure causes are filtered defensively
+		// like every other execution surface.
+		lines = append([]string{safeExecutionCardText(card.WaitSummary)}, lines...)
+	}
+	return lines
 }
 
 var executionCardZone = time.FixedZone("Asia/Shanghai", 8*60*60)
@@ -1301,7 +1341,7 @@ func withExecutionRoleIcon(line string) string {
 }
 
 func hasExecutionCardContent(card *store.IntakeCard) bool {
-	return strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) ||
+	return strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) || card.WaitSummary != "" ||
 		len(card.Workers) != 0 || len(card.ExecutionSteps) != 0 || len(card.Groups) != 0
 }
 

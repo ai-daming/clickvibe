@@ -57,12 +57,16 @@ export function TaskStateBadge({ state }: { state: string }) {
 /**
  * One bounded muted line for a queued task's `external_wait` overlay. The
  * state badge stays the known "Queued" label; this line only explains the
- * wait (phase, retry class, attempts, next scheduled attempt, redacted
- * cause). Never attention-styled: an external wait is not a human decision.
+ * wait: it names the wait as an EXTERNAL service wait (distinct from the
+ * ordinary queued / merge-lane "排队等待" rows, which carry no overlay at
+ * all), the lifecycle phase it waits on (e.g. merging for a merge-phase
+ * external recovery wait), the retry class, attempts, next scheduled
+ * attempt, and the daemon's bounded, redacted, human-readable cause. Never
+ * attention-styled: an external wait is not a human decision.
  */
 export function externalWaitSummary(wait: ExternalWait, format: (iso: string) => string): string {
   const parts = [
-    `Waiting · ${wait.phase} · ${wait.class} · attempt ${wait.attempts} · next ${format(wait.next_attempt_at)}`,
+    `External wait · ${wait.phase} · ${wait.class} · attempt ${wait.attempts} · next ${format(wait.next_attempt_at)}`,
   ]
   if (wait.reason !== '') parts.push(wait.reason)
   return parts.join(' · ')

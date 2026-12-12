@@ -318,7 +318,7 @@ afterEach(() => {
 // Composition
 // ---------------------------------------------------------------------------
 
-describe('TaskDetailPage external_wait display (issue #454)', () => {
+describe('TaskDetailPage external_wait display and cancel (issue #454/#455)', () => {
   const WAIT = {
     phase: 'review',
     class: 'retryable',
@@ -328,7 +328,7 @@ describe('TaskDetailPage external_wait display (issue #454)', () => {
     next_attempt_at: '2026-02-10T09:05:00Z',
   }
 
-  it('shows the queued badge plus a bounded wait summary when the overlay is present', () => {
+  it('shows the queued badge plus a bounded external-wait summary when the overlay is present', () => {
     const html = renderWithDetail({
       state: 'queued',
       attention: null,
@@ -338,8 +338,8 @@ describe('TaskDetailPage external_wait display (issue #454)', () => {
     expect(html).toContain('data-state="queued"')
     expect(textOf(html)).toContain('Queued')
     expect(html).toContain('data-testid="task-external-wait"')
-    const line = textOf(html).slice(textOf(html).indexOf('Waiting ·'))
-    expect(line.startsWith('Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05')).toBe(true)
+    const line = textOf(html).slice(textOf(html).indexOf('External wait ·'))
+    expect(line.startsWith('External wait · review · retryable · attempt 2 · next 2026-02-10 09:05')).toBe(true)
     expect(line).toContain('review wait: transient reviewer outage')
     // Never attention-styled and never an attention card: the wait is not a
     // human decision.
@@ -351,7 +351,63 @@ describe('TaskDetailPage external_wait display (issue #454)', () => {
     expect(html).toContain('data-state="queued"')
     expect(html).toContain('Queued')
     expect(html).not.toContain('data-testid="task-external-wait"')
-    expect(html).not.toContain('Waiting ·')
+    expect(html).not.toContain('External wait ·')
+  })
+
+  it('keeps cancel enabled for a genuine external wait even with an uncertain journal', () => {
+    // The daemon accepts this cancel (external_wait_cancel_test.go:
+    // TestCancelExternalWaitWithUncertainJournal); the control must not be
+    // suppressed by the ordinary queued journal gate, and it stays an
+    // ordinary unbound cancel (no attention binding on a waiting row).
+    const html = renderWithDetail({
+      state: 'queued',
+      attention: null,
+      pending_effect: 'push:abc',
+      external_wait: { ...WAIT, phase: 'push' },
+    })
+    expect(html).toContain('data-testid="task-external-wait"')
+    expect(textOf(html)).toContain('External wait · push')
+    const button = /<button[^>]*data-testid="action-cancel"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).not.toBe('')
+    // The disabled="" attribute (the class list always carries disabled:
+    // variants), absent exactly when the control is enabled.
+    expect(button).not.toContain('disabled=""')
+  })
+
+  it('falls back to the ordinary queued cancel gate when the overlay is absent', () => {
+    // A journal without the wait overlay conflicts on the daemon
+    // (TestCancelJournalGuardKeepsNonWaitingShapes); a malformed overlay is
+    // dropped at parse time, so the absent-overlay snapshot disables cancel
+    // with the daemon-mirrored pending-effect reason.
+    const html = renderWithDetail({
+      state: 'queued',
+      attention: null,
+      pending_effect: 'push:abc',
+    })
+    const section = html.slice(html.indexOf('data-testid="panel-controls"'))
+    expect(section).toContain('data-testid="action-cancel"')
+    expect(textOf(section)).toContain('A journaled operation is pending')
+    const button = /<button[^>]*data-testid="action-cancel"[^>]*>/.exec(section)?.[0] ?? ''
+    expect(button).toContain('disabled=""')
+  })
+
+  it('cancels a merge-phase external wait from the normal queued controls', () => {
+    const html = renderWithDetail({
+      state: 'queued',
+      attention: null,
+      external_wait: { ...WAIT, phase: 'merging', class: 'waitable', reason: 'push to remote timed out after 90s' },
+    })
+    expect(textOf(html)).toContain('External wait · merging · waitable · attempt 2 · next 2026-02-10 09:05 UTC')
+    expect(textOf(html)).toContain('push to remote timed out after 90s')
+    const button = /<button[^>]*data-testid="action-cancel"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).not.toBe('')
+    // The disabled="" attribute (the class list always carries disabled:
+    // variants), absent exactly when the control is enabled.
+    expect(button).not.toContain('disabled=""')
+    // The badge and controls stay the known queued labels — the wait never
+    // promotes the task into an active or attention view.
+    expect(html).toContain('data-state="queued"')
+    expect(textOf(html)).toContain('Cancels the queued task')
   })
 })
 

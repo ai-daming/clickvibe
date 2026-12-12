@@ -58,7 +58,13 @@ type Poller struct {
 func (p *Poller) Name() string { return ChannelGitHubComment }
 
 func (p *Poller) Tick(ctx context.Context) error {
-	return settleResponses(ctx, p.Store, p, p.BeforeResolve)
+	// The response settlement and the informational wait-notice publication
+	// are independent passes on the same observe loop: a failure in the
+	// feedback poll never suppresses the notice pass, and both errors are
+	// joined. Neither error is ever applied to a task: notification and
+	// settlement failures cannot impede the daemon's automatic recovery.
+	pollErr := settleResponses(ctx, p.Store, p, p.BeforeResolve)
+	return errors.Join(pollErr, p.publishWaitNotices(ctx))
 }
 
 func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {
@@ -294,7 +300,8 @@ func feedbackCandidates(task store.Task, receipts map[int64]struct{}, comments [
 // anywhere, so it is never treated as source-Issue reply prose.
 func embedsFeedbackMarker(body string) bool {
 	text := strings.TrimSpace(body)
-	return strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix)
+	return strings.Contains(text, markerPrefix) || strings.Contains(text, audit.MarkerPrefix) ||
+		strings.Contains(text, waitNoticeMarkerPrefix)
 }
 
 // activeTaskResponse maps the first currently authorized source-Issue
@@ -630,9 +637,10 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 // attentionCommentText normalizes a comment body into reply prose: the
 // exact live attention marker is a quoted anchor that strips for reconcile
 // and ordinary replies alike, and the reply prose is then judged normally.
-// Any other reserved suffix — a foreign attention anchor or an audit
-// marker — is never reply prose, and neither is empty prose nor a body
-// embedding a marker. An empty result means the comment is rejected.
+// Any other reserved suffix — a foreign attention anchor, an audit marker
+// or a wait-notice anchor — is never reply prose, and neither is empty
+// prose nor a body embedding a reserved anchor. An empty result means the
+// comment is rejected.
 func attentionCommentText(body, marker string) string {
 	text := strings.TrimSpace(body)
 	start := strings.LastIndex(text, "\n") + 1
@@ -640,10 +648,11 @@ func attentionCommentText(body, marker string) string {
 	if line == marker {
 		text = strings.TrimSpace(text[:start])
 	} else if strings.HasSuffix(line, " -->") &&
-		(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {
+		(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix) ||
+			strings.HasPrefix(line, waitNoticeMarkerPrefix)) {
 		return ""
 	}
-	if text == "" || strings.Contains(text, markerPrefix) {
+	if text == "" || strings.Contains(text, markerPrefix) || strings.Contains(text, waitNoticeMarkerPrefix) {
 		return ""
 	}
 	return text

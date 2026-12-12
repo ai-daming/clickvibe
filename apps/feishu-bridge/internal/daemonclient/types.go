@@ -65,6 +65,13 @@ type Task struct {
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 
+	// ExternalWait is the durable overlay of a task parked on a waitable
+	// external failure (issue #454). It is present only while the task is
+	// parked in the legacy queued state; admission clears it, so a nil
+	// overlay with an active state is an attempt in flight, never proof the
+	// external dependency recovered. Older daemons omit the field entirely.
+	ExternalWait *ExternalWait `json:"external_wait,omitempty"`
+
 	// BaseBranch is the Issue declaration. EffectiveBaseBranch is the target
 	// the daemon has validated and bound to the task.
 	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
@@ -88,6 +95,53 @@ type TaskUpdated struct {
 type HumanReply struct {
 	Source  string `json:"source,omitempty"`
 	Summary string `json:"summary,omitempty"`
+}
+
+// ExternalWait mirrors the parked-wait overlay of GET /api/v1/tasks (issue
+// #454). Reason is the daemon's bounded, secret-redacted, single-line cause;
+// NextAttemptAt is zero only when the producer could not schedule one.
+type ExternalWait struct {
+	Phase         string    `json:"phase"`
+	Class         string    `json:"class"`
+	Reason        string    `json:"reason"`
+	Attempts      int       `json:"attempts"`
+	FirstFailedAt time.Time `json:"first_failed_at"`
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+}
+
+// WaitNotice is the once-per-episode informational wait notice (issue #454).
+// NextAttemptAt stays nil while an attempt is in flight: there is no
+// scheduled next attempt to report, and the rendering must say so truthfully
+// instead of inventing a wall-clock trigger.
+type WaitNotice struct {
+	TaskID        string     `json:"task_id"`
+	Phase         string     `json:"phase"`
+	Class         string     `json:"class"`
+	Reason        string     `json:"reason"`
+	Attempts      int        `json:"attempts"`
+	FirstFailedAt time.Time  `json:"first_failed_at"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+}
+
+// WaitGroupMember is one task's entry in a persisted needs-human cause
+// group. Phase and Reason retain that member's own wait context.
+type WaitGroupMember struct {
+	TaskID string `json:"task_id"`
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+}
+
+// WaitNeedsHuman is the payload of both needs-human event types: the
+// per-group notice on creation (task.wait_needs_human) and the membership
+// updates that follow (task.wait_needs_human_members). Group is the
+// daemon's stable hashed group identity; Cause is the normalized actionable
+// cause the group formed around; Members is always the FULL current
+// membership.
+type WaitNeedsHuman struct {
+	Group   string            `json:"group"`
+	Class   string            `json:"class"`
+	Cause   string            `json:"cause"`
+	Members []WaitGroupMember `json:"members"`
 }
 
 // Attention is the minimum typed view of the contract Attention schema
@@ -126,9 +180,35 @@ type TaskDetail struct {
 	Attention        *Attention  `json:"attention"`
 	LeadReplies      []LeadReply `json:"lead_replies,omitempty"`
 	LeadConversation bool        `json:"lead_conversation,omitempty"`
+	// ExternalWaitEpisode is the read-only projection of the daemon's live
+	// wait episode (issue #455 release fixture). A present object with a
+	// zero FirstFailedAt means the daemon knows no live episode; a present
+	// object with a timestamp carries the live episode's identity even
+	// during an active attempt (the parked external_wait overlay is gone
+	// then, so this is the only wire evidence an attempt rides an episode).
+	// An absent object means an older daemon.
+	ExternalWaitEpisode *ExternalWaitEpisode `json:"external_wait_episode,omitempty"`
 	// An empty array confirms there are no runs. An omitted or null field
 	// leaves the run history unknown.
 	Runs []TaskRun `json:"runs"`
+}
+
+// ExternalWaitEpisode carries the live wait episode's identity: the exact
+// first-failure instant the episode started from, full RFC3339Nano
+// precision on the wire.
+type ExternalWaitEpisode struct {
+	FirstFailedAt time.Time `json:"first_failed_at"`
+}
+
+// WaitEpisodeIdentity resolves the detail's episode evidence. known=false
+// means the daemon predates the projection; otherwise live=false means no
+// live episode and live=true carries the exact episode identity.
+func (d *TaskDetail) WaitEpisodeIdentity() (firstFailed time.Time, live, known bool) {
+	if d.ExternalWaitEpisode == nil {
+		return time.Time{}, false, false
+	}
+	first := d.ExternalWaitEpisode.FirstFailedAt
+	return first, !first.IsZero(), true
 }
 
 // TaskRun contains status and execution statistics from a task's run history.
@@ -250,12 +330,20 @@ type RunLifecycle struct {
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
 // attention_id selects the exact Attention and revision compares the
 // attention revision for attention actions). The bridge only sends cancel
-// bound to an open reconcile attention with a positive id and revision:
-// queued-phase cancellation has no Feishu entry point.
+// bound to an open reconcile attention with a positive id and revision, or
+// — issue #455 — the wait cancel of a confirmed parked wait: that command
+// carries WaitFirstFailedAt, the exact episode identity observed at
+// admission, which the daemon atomically requires to still be parked.
 type Command struct {
 	Text        string `json:"text,omitempty"`
 	AttentionID int64  `json:"attention_id,omitempty"`
 	Revision    int64  `json:"revision,omitempty"`
+	// WaitFirstFailedAt is the RFC3339Nano episode identity of a wait
+	// cancel. Empty on every other command kind, so legacy dispatches keep
+	// byte-identical bodies. On a daemon without the atomic episode guard
+	// the field is not sent at all: the bridge refuses the unguarded write
+	// instead.
+	WaitFirstFailedAt string `json:"wait_first_failed_at,omitempty"`
 }
 
 // Event is one decoded SSE frame from GET /api/v1/events/stream. Data stays

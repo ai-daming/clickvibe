@@ -25,6 +25,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 	states := []struct {
 		state         string
 		attentionKind string
+		externalWait  bool
 		want          []string
 	}{
 		{state: stateRunning, want: []string{"/steer"}},
@@ -34,6 +35,9 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{state: stateReadyMerge, attentionKind: kindReadyToMerge, want: []string{"/approve", "/reply"}},
 		{state: stateQueued},
 		{state: stateWaitingDeps},
+		// Issue #455: a confirmed external wait accepts exactly /cancel from
+		// an authorized sender — never /resume, the wait recovers on its own.
+		{state: stateQueued, externalWait: true, want: []string{"/cancel"}},
 		{state: stateMerging},
 		{state: stateMerged},
 		{state: stateCancelled},
@@ -72,6 +76,12 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 				detail.PendingEffect = effect.pending
 				if phase.attentionKind != "" {
 					detail.Attention = testAttention(phase.attentionKind, 11, detail.Revision)
+				}
+				if phase.externalWait {
+					detail.ExternalWait = parkedWait(2, waitFailedAt, waitNextAt)
+					// The integrated daemon's detail marker is the capability
+					// signal that makes /cancel advertisable.
+					detail.ExternalWaitEpisode = &daemonclient.ExternalWaitEpisode{}
 				}
 				want := phase.want
 				if phase.state == stateReconcile {

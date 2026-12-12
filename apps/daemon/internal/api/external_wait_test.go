@@ -242,9 +242,10 @@ func TestExternalWaitSnapshotAndSSEProjection(t *testing.T) {
 	}
 }
 
-// A task that never waited projects exactly as before #454: no external_wait
-// key appears on the list, the detail or its task.updated frames, so legacy
-// clients keep parsing unchanged records.
+// A task that never waited keeps the #454 retrocompatibility: the list and
+// its task.updated frames carry no wait key at all, and the detail carries
+// no external_wait overlay — its only wait member is the #455 episode
+// marker, which answers {} (present, definitively no episode).
 func TestExternalWaitRetrocompatibleProjection(t *testing.T) {
 	db := openStore(t, 100)
 	task := insertTask(t, db)
@@ -260,12 +261,165 @@ func TestExternalWaitRetrocompatibleProjection(t *testing.T) {
 	}
 	detail := request(h, http.MethodGet, "/api/v1/tasks/"+task.ID, "", headers)
 	requireCode(t, detail, 200)
-	if strings.Contains(detail.Body.String(), "external_wait") {
-		t.Fatalf("plain task detail grew a wait overlay: %s", detail.Body)
+	if strings.Contains(detail.Body.String(), `"external_wait"`) ||
+		!strings.Contains(detail.Body.String(), `"external_wait_episode":{}`) {
+		t.Fatalf("plain task detail wait projection: no overlay, episode answers {}: %s", detail.Body)
 	}
 	frames := readSSEFrames(t, openSSE(t, h, "0"), "task.updated")
 	if strings.Contains(frames["task.updated"], "external_wait") {
 		t.Fatalf("plain task.updated frame grew a wait overlay: %s", frames["task.updated"])
+	}
+}
+
+// episodeProjection decodes the detail-only episode member (issue #455):
+// a nil FirstFailedAt inside a present object is the empty {} wire shape.
+type episodeProjection struct {
+	FirstFailedAt *time.Time `json:"first_failed_at"`
+}
+
+// The detail-only episode projection (issue #455): GET /api/v1/tasks/{id}
+// always carries external_wait_episode — {"first_failed_at":<RFC3339Nano>}
+// while the durable episode lives (parked or mid-attempt), {} once it has
+// provably ended (progress clear, cancel, or never waited). List, SSE and
+// action responses keep their pre-#455 shapes without the key, so an
+// omitted key reads as an older daemon, never as proof of absence. The
+// documented #454 event shapes stay pinned too: a mid-attempt wait notice
+// has no next_attempt_at, and disbanding a needs-human group emits the
+// member event with the group identity and an empty members list.
+func TestExternalWaitEpisodeDetailProjection(t *testing.T) {
+	db := openStore(t, 100)
+	parked := parkedExternalWait(t, db, 455, store.WaitClassWaitable)
+	headers := map[string]string{"Authorization": authHeader}
+	h := externalWaitHandler(t, db, nil, nil)
+	firstFailed := parked.WaitEpisode.FirstFailedAt.Format(time.RFC3339Nano)
+
+	readDetail := func(id string) (*store.ExternalWait, *episodeProjection, string) {
+		t.Helper()
+		res := request(h, http.MethodGet, "/api/v1/tasks/"+id, "", headers)
+		requireCode(t, res, 200)
+		var doc struct {
+			ExternalWait        *store.ExternalWait `json:"external_wait"`
+			ExternalWaitEpisode *episodeProjection  `json:"external_wait_episode"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("detail body %s err=%v", res.Body, err)
+		}
+		return doc.ExternalWait, doc.ExternalWaitEpisode, res.Body.String()
+	}
+
+	// Parked: the overlay and the episode instant ride the detail together,
+	// and the instant is the exact RFC3339Nano wire form of the episode.
+	overlay, episode, body := readDetail(parked.ID)
+	if overlay == nil || overlay.Class != store.WaitClassWaitable || overlay.FirstFailedAt.IsZero() {
+		t.Fatalf("parked detail lost the overlay: %s", body)
+	}
+	if episode == nil || episode.FirstFailedAt == nil ||
+		!episode.FirstFailedAt.Equal(parked.WaitEpisode.FirstFailedAt) {
+		t.Fatalf("parked detail lost the episode instant: %+v", episode)
+	}
+	if !strings.Contains(body, `"external_wait_episode":{"first_failed_at":"`+firstFailed+`"}`) {
+		t.Fatalf("parked detail instant is not RFC3339Nano on the wire: %s", body)
+	}
+
+	// The list keeps the old shape: no episode key anywhere.
+	list := request(h, http.MethodGet, "/api/v1/tasks", "", headers)
+	requireCode(t, list, 200)
+	if strings.Contains(list.Body.String(), "external_wait_episode") {
+		t.Fatalf("list grew the episode key: %s", list.Body)
+	}
+
+	// Admission: the claim clears the overlay but keeps the episode — an
+	// unparked active attempt still reports its first failure instant.
+	due := time.Now().UTC().Add(-time.Minute)
+	if _, err := db.RetryExternalWait(context.Background(), parked.ID, due); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(context.Background(), 8, []string{parked.Repo})
+	if err != nil || !ok || claimed.ID != parked.ID {
+		t.Fatalf("claim: %t (%v)", ok, err)
+	}
+	if claimed.ExternalWait != nil || claimed.WaitEpisode == nil {
+		t.Fatalf("admission episode bookkeeping: overlay=%+v episode=%+v", claimed.ExternalWait, claimed.WaitEpisode)
+	}
+	overlay, episode, body = readDetail(parked.ID)
+	if overlay != nil {
+		t.Fatalf("active attempt still projects the overlay: %s", body)
+	}
+	if episode == nil || episode.FirstFailedAt == nil ||
+		!episode.FirstFailedAt.Equal(parked.WaitEpisode.FirstFailedAt) {
+		t.Fatalf("active attempt lost the episode instant: %+v", episode)
+	}
+
+	// SSE keeps the old shape, and the once-per-episode notice fired for a
+	// mid-attempt episode carries no next_attempt_at: no scheduled attempt
+	// exists between admission and the next park.
+	if _, err := db.NoticeDueExternalWaits(context.Background(), time.Now().UTC(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	frames := readSSEFrames(t, openSSE(t, h, "0"), "task.updated", store.EventWaitNotice)
+	if strings.Contains(frames["task.updated"], "external_wait_episode") ||
+		strings.Contains(frames[store.EventWaitNotice], "external_wait_episode") {
+		t.Fatalf("SSE frames grew the episode key: %q %q", frames["task.updated"], frames[store.EventWaitNotice])
+	}
+	var notice struct {
+		TaskID        string     `json:"task_id"`
+		FirstFailedAt time.Time  `json:"first_failed_at"`
+		NextAttemptAt *time.Time `json:"next_attempt_at"`
+	}
+	if err := json.Unmarshal([]byte(frames[store.EventWaitNotice]), &notice); err != nil ||
+		notice.TaskID != parked.ID || !notice.FirstFailedAt.Equal(parked.WaitEpisode.FirstFailedAt) ||
+		notice.NextAttemptAt != nil {
+		t.Fatalf("mid-attempt notice shape: %q err=%v", frames[store.EventWaitNotice], err)
+	}
+
+	// Proven clear: real progress ends the episode, and the detail answers
+	// {} — the empty object proves this daemon looked; the key never
+	// disappears to say so.
+	cleared, err := db.ClearWaitEpisode(context.Background(), claimed)
+	if err != nil || cleared.WaitEpisode != nil {
+		t.Fatalf("clear: %v episode=%+v", err, cleared.WaitEpisode)
+	}
+	overlay, episode, body = readDetail(parked.ID)
+	if overlay != nil || episode == nil || episode.FirstFailedAt != nil ||
+		!strings.Contains(body, `"external_wait_episode":{}`) {
+		t.Fatalf("cleared detail shape: overlay=%+v episode=%+v body=%s", overlay, episode, body)
+	}
+
+	// Cancel ends the episode the same way through the terminal save, and
+	// the action response keeps the old shape too.
+	cancelled := request(h, http.MethodPost, "/api/v1/tasks/"+parked.ID+"/actions/cancel", "", headers)
+	requireCode(t, cancelled, 200)
+	if strings.Contains(cancelled.Body.String(), "external_wait_episode") {
+		t.Fatalf("cancel action grew the episode key: %s", cancelled.Body)
+	}
+	overlay, episode, _ = readDetail(parked.ID)
+	if overlay != nil || episode == nil || episode.FirstFailedAt != nil {
+		t.Fatalf("cancelled detail shape: overlay=%+v episode=%+v", overlay, episode)
+	}
+
+	// A needs-human cancel disbands its cause group: the member event keeps
+	// the group identity and carries an empty members list, exactly as the
+	// contract documents.
+	grouped := parkedExternalWait(t, db, 457, store.WaitClassNeedsHuman)
+	requireCode(t, request(h, http.MethodPost, "/api/v1/tasks/"+grouped.ID+"/actions/cancel", "", headers), 200)
+	frames = readSSEFrames(t, openSSE(t, h, "0"), store.EventWaitNeedsHuman, store.EventWaitNeedsHumanMember)
+	var members struct {
+		Group   string `json:"group"`
+		Members []struct {
+			TaskID string `json:"task_id"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(frames[store.EventWaitNeedsHumanMember]), &members); err != nil ||
+		members.Group == "" || len(members.Members) != 0 {
+		t.Fatalf("disband member event: %q err=%v", frames[store.EventWaitNeedsHumanMember], err)
+	}
+
+	// A task that never waited answers {} too: definitively no episode.
+	plain := seedPlainTask(t, db, 458)
+	_, episode, body = readDetail(plain.ID)
+	if episode == nil || episode.FirstFailedAt != nil ||
+		!strings.Contains(body, `"external_wait_episode":{}`) {
+		t.Fatalf("never-waited detail shape: episode=%+v body=%s", episode, body)
 	}
 }
 
@@ -456,8 +610,9 @@ func TestCancelExternalWaitTaskAction(t *testing.T) {
 	}
 	detail := request(h, http.MethodGet, "/api/v1/tasks/"+parked.ID, "", headers)
 	requireCode(t, detail, 200)
-	if strings.Contains(detail.Body.String(), "external_wait") {
-		t.Fatalf("cancelled task still projects a wait overlay: %s", detail.Body)
+	if strings.Contains(detail.Body.String(), `"external_wait"`) ||
+		!strings.Contains(detail.Body.String(), `"external_wait_episode":{}`) {
+		t.Fatalf("cancelled task wait projection: overlay must drop, episode must answer {}: %s", detail.Body)
 	}
 
 	// A journaled queued task without a wait keeps its conflict over HTTP.

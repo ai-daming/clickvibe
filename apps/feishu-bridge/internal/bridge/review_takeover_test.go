@@ -145,7 +145,7 @@ func TestReviewTakeoverNotifications(t *testing.T) {
 	if err := svc.handleAttentionEvent(t.Context(), node, attention); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.notifyTaskEvent(t.Context(), route, binding, task, client); err != nil {
+	if err := svc.notifyTaskEvent(t.Context(), route, binding, task, client, false); err != nil {
 		t.Fatal(err)
 	}
 	if countKeys(t, st, key) != 1 {
