@@ -61,6 +61,21 @@ func plantBucket(t *testing.T, root, runtimeDir string, deadSockets int, idle ti
 	return bucket, ageBucket(t, bucket, idle)
 }
 
+// ownerRuntimeDir returns the runtime directory of an owner that is at
+// work: one that exists. A sweep that runs alongside the test leaves the
+// bucket of such a directory alone, as it does for every real owner.
+// Without the directory the bucket counts as abandoned a second after
+// SocketPath handed it out, and a sweep of another process would take it
+// from under a test that was set aside in between.
+func ownerRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), strings.Repeat("o", 120))
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatalf("create the owner's runtime directory: %v", err)
+	}
+	return dir
+}
+
 // ageBucket sets the time of a bucket and of every node in it to idle
 // before now, and returns that now: after a bind, which leaves what it
 // bound and the bucket looking fresh.
@@ -639,7 +654,7 @@ func TestSweepRefusesARootThatIsNotADirectory(t *testing.T) {
 // and creating one takes an abandoned bucket away.
 func TestSocketPathRecordsItsBucketAndSweepsOnCreation(t *testing.T) {
 	abandoned, _ := plantBucket(t, fallbackRoot(), filepath.Join(t.TempDir(), "gone"), 0, recordedBucketIdle+time.Second)
-	runtimeDir := filepath.Join(t.TempDir(), strings.Repeat("p", 120))
+	runtimeDir := ownerRuntimeDir(t)
 	path := fallbackSocketPath(t, runtimeDir)
 
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(path), socketBucketOrigin))
@@ -658,10 +673,7 @@ func TestSocketPathRecordsItsBucketAndSweepsOnCreation(t *testing.T) {
 // record is occupied by something else: SocketPath fails with one line
 // naming the bucket and the OS cause, and removes nothing.
 func TestSocketPathFailsWhenTheRecordCannotBeWritten(t *testing.T) {
-	runtimeDir, err := filepath.Abs(filepath.Join(t.TempDir(), strings.Repeat("r", 120)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	runtimeDir := ownerRuntimeDir(t)
 	bucket := filepath.Join(fallbackRoot(), shortHash(runtimeDir, 16))
 	stranger := filepath.Join(bucket, socketBucketOrigin)
 	if err := os.MkdirAll(stranger, 0700); err != nil {
@@ -707,7 +719,7 @@ func TestRecordSocketBucketRecreatesAVanishedBucket(t *testing.T) {
 // TestListenUnixRecreatesARemovedBucket pins the bind against a sweep that
 // lands between SocketPath and ListenUnix.
 func TestListenUnixRecreatesARemovedBucket(t *testing.T) {
-	path := fallbackSocketPath(t, filepath.Join(t.TempDir(), strings.Repeat("q", 120)))
+	path := fallbackSocketPath(t, ownerRuntimeDir(t))
 	// What a sweep leaves behind: the record and the bucket are gone.
 	bucket := filepath.Dir(path)
 	if err := os.Remove(filepath.Join(bucket, socketBucketOrigin)); err != nil {
@@ -770,7 +782,7 @@ func TestListenUnixKeepsAFailingBindFailing(t *testing.T) {
 // bucket taken by a link to nowhere before the bind: the bucket is not
 // recreated through it, and the target of the link is not created.
 func TestListenUnixRefusesABucketThatBecameALink(t *testing.T) {
-	path := fallbackSocketPath(t, filepath.Join(t.TempDir(), strings.Repeat("s", 120)))
+	path := fallbackSocketPath(t, ownerRuntimeDir(t))
 	bucket := filepath.Dir(path)
 	victim := filepath.Join(t.TempDir(), "elsewhere")
 	// What a sweep leaves behind: the record and the bucket are gone, and
@@ -822,10 +834,7 @@ func TestRecordSocketBucketReportsARootItCannotCreateIn(t *testing.T) {
 // it: the record is written again, and the bucket is kept as that
 // directory's.
 func TestSocketPathRecordsABucketWhoseRecordWentStale(t *testing.T) {
-	runtimeDir, err := filepath.Abs(filepath.Join(t.TempDir(), strings.Repeat("t", 120)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	runtimeDir := ownerRuntimeDir(t)
 	bucket := filepath.Join(fallbackRoot(), shortHash(runtimeDir, 16))
 	if err := os.Mkdir(bucket, 0700); err != nil {
 		t.Fatal(err)
