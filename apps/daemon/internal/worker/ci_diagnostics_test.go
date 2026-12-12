@@ -140,9 +140,7 @@ esac
 		t.Fatal(err)
 	}
 	defer cleanup()
-	for key, value := range env {
-		t.Setenv(key, value)
-	}
+	useTaskEnvironment(t, env)
 	t.Setenv("CLICKVIBE_REPO", "unrelated/repo")
 	t.Setenv("CLICKVIBE_TASK_ID", "unrelated-task")
 	// This environment is the Lead's. Only the daemon-side client can

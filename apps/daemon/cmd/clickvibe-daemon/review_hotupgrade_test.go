@@ -65,6 +65,24 @@ func TestReviewHotUpgradeAgentProcess(t *testing.T) {
 	syscall.Exit(0)
 }
 
+// publishStartedMarker lands the marker by rename. The test reads it as
+// soon as the file exists, so a marker created first and written afterwards
+// is read empty whenever the writer loses the CPU in between. The temporary
+// name carries the writer's pid, so two agents never share one. A failure
+// leaves no temporary file behind and is returned, so the test log names
+// the cause instead of a marker that never appeared.
+func publishStartedMarker(path, content string) error {
+	if path == "" {
+		return nil
+	}
+	temporary := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	defer os.Remove(temporary)
+	if err := os.WriteFile(temporary, []byte(content), 0600); err != nil {
+		return err
+	}
+	return os.Rename(temporary, path)
+}
+
 func runFakeReviewAgent() {
 	var wire sync.Mutex
 	out := bufio.NewWriter(os.Stdout)
@@ -114,7 +132,9 @@ func runFakeReviewAgent() {
 		case "turn/start":
 			reply(frame.ID, map[string]any{"turn": map[string]string{"id": "turn-1"}})
 			go func() {
-				_ = os.WriteFile(started, []byte(fmt.Sprintf("%d %s", os.Getpid(), candidate)), 0600)
+				if err := publishStartedMarker(started, fmt.Sprintf("%d %s", os.Getpid(), candidate)); err != nil {
+					logLine([]byte("fake reviewer could not publish its started marker: " + err.Error()))
+				}
 				waitGateFile(gate)
 				if os.Getenv("CV_TEST_REVIEW_POLICY") != "" {
 					send(map[string]any{"method": "item/completed", "params": map[string]any{

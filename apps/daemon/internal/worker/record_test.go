@@ -244,9 +244,7 @@ func TestWorkerRecordIPC(t *testing.T) {
 	}
 
 	write(status.WorktreePath, "covered", "ok\n")
-	for env, value := range workerEnv {
-		t.Setenv(env, value)
-	}
+	useTaskEnvironment(t, workerEnv)
 	originalDial := dialUnix
 	t.Cleanup(func() { dialUnix = originalDial })
 	dialUnix = func(context.Context, string) (net.Conn, error) { return nil, syscall.EPERM }
