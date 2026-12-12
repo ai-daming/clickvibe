@@ -1,6 +1,7 @@
 package hitl
 
 import (
+	"errors"
 	"regexp"
 	"time"
 
@@ -68,6 +69,18 @@ func waitCauseKey(class gitexec.FailureClass, reason string, scope FailureScope)
 	return "needs-human"
 }
 
+// peerBlockedReplay reports that the cause is the merge queue's typed
+// peer-blocked replay deferral: the exact-journal replay gate found another
+// batch member parked on a durable external wait, so this submitter observed
+// no new external failure of its own. The signal is read only through
+// errors.As into the carrier's MergeQueuePeerWait method, so neither the
+// wrapped ErrPublishWaiting sentinel nor any general waitable transport
+// cause widens into the marker, and no message text is interpreted.
+func peerBlockedReplay(cause error) bool {
+	var peer interface{ MergeQueuePeerWait() bool }
+	return errors.As(cause, &peer) && peer.MergeQueuePeerWait()
+}
+
 // ExternalBackoffDelay resolves the wait before one attempt through the
 // configured schedule; a nil accessor applies the built-in default so a gate
 // without hot-baseline wiring keeps the shared schedule.
@@ -114,10 +127,17 @@ func waitResumePhase(task store.Task) string {
 // explicit-consent marker is replaced and a recorded merge can only be
 // inspected by the automatic admission, never replayed. The pending-effect
 // journal is untouched, so the admission reconciles an uncertain remote
-// write through the existing read-back before anything replays. FailedAt and
-// NextAttempt carry the caller's instant and the schedule's wait for the
-// resulting attempt; now must be the caller's UTC instant so tests can pin
-// the clock.
+// write through the existing read-back before anything replays. A park that
+// answers the queue's typed peer-blocked replay deferral
+// (mergequeue.PeerBlockedReplay, read by its MergeQueuePeerWait method)
+// while resuming into the merging phase records itself as a peer wait: the
+// submitter observed another batch member's wait, not a new external
+// failure, so the exact recorded publishing batch retains this member's
+// authorization while every other gate still sees a parked wait. A plain
+// ErrPublishWaiting or any general waitable cause never sets the marker.
+// FailedAt and NextAttempt carry the caller's instant and the schedule's wait
+// for the resulting attempt; now must be the caller's UTC instant so tests
+// can pin the clock.
 func ExternalWaitPark(task store.Task, cause error, reason string, scope FailureScope,
 	backoff func(attempt int) time.Duration, now time.Time) (store.ExternalWaitPark, bool) {
 	class, ok := gitexec.FailureClassOf(cause)
@@ -134,13 +154,21 @@ func ExternalWaitPark(task store.Task, cause error, reason string, scope Failure
 	if task.WaitEpisode != nil {
 		attempts = task.WaitEpisode.Attempts + 1
 	}
+	// The peer-wait marker needs the typed replay deferral of a task the
+	// admission restores into the merging phase — the only phase whose
+	// recorded publish intent the marker could ever authorize. Any other
+	// phase is a state mismatch: the park stays an ordinary wait, so the
+	// recorded batch keeps seeing the member as blocking until it is
+	// claimed, and no gate is widened.
+	resumePhase := waitResumePhase(task)
 	return store.ExternalWaitPark{
 		Class:        waitClass,
 		CauseKey:     waitCauseKey(class, reason, scope),
 		Reason:       reason,
 		FailedAt:     now,
 		NextAttempt:  now.Add(ExternalBackoffDelay(backoff, attempts)),
-		ResumePhase:  waitResumePhase(task),
+		ResumePhase:  resumePhase,
 		ResumeAction: reconcile.Resume,
+		PeerWait:     resumePhase == store.Merging && peerBlockedReplay(cause),
 	}, true
 }

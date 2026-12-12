@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
@@ -29,6 +30,136 @@ func parkTaskFixture(pendingEffect, reconcileAction string, episode *store.WaitE
 // Git adapter produces it: typed stderr classification rides the failure.
 func waitableCause(detail string) error {
 	return gitexec.WithFailureClass(errors.New(detail), gitexec.FailureWaitable)
+}
+
+// mergingTaskFixture seeds the active merging shape the queue submitter
+// drives, with or without the journaled merge effect the replay gate records.
+func mergingTaskFixture(pendingEffect string) store.Task {
+	return store.Task{
+		ID: "t-peer", Repo: "testorg/project", IssueNumber: 7, PRNumber: 21,
+		State: store.Merging, ReviewedSHA: candidateHEAD, PendingEffect: pendingEffect,
+	}
+}
+
+// typedPeerDeferral mirrors the queue's PeerBlockedReplay contract at the
+// exact interface the policy reads: a deferral whose chain carries
+// MergeQueuePeerWait. The real production type is asserted against this
+// same interface by the queue's own replay tests, and the chain here wraps
+// the real ErrPublishWaiting sentinel so the waitable class rides exactly
+// like production.
+type typedPeerDeferral struct{ cause error }
+
+func (e *typedPeerDeferral) Error() string            { return e.cause.Error() }
+func (e *typedPeerDeferral) Unwrap() error            { return e.cause }
+func (e *typedPeerDeferral) MergeQueuePeerWait() bool { return true }
+
+// peerBlockedCause builds the deferral exactly as the queue's exact-journal
+// replay gate emits it: the typed peer marker wrapping the ErrPublishWaiting
+// sentinel, whose waitable class must stay readable through the chain.
+func peerBlockedCause(blocker, head string) error {
+	return &typedPeerDeferral{fmt.Errorf(
+		"%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
+		mergequeue.ErrPublishWaiting, blocker, head)}
+}
+
+// TestExternalWaitParkPeerWaitRequiresTheTypedSignalOnTheMergePhase pins the
+// shared peer-wait policy both gates (the runner's Engine.fail and the
+// scheduler's reclaim) drive: only the queue's typed peer-blocked replay
+// deferral, read by errors.As through MergeQueuePeerWait, records the
+// marker — and only when the admission restores the merging phase, the only
+// phase whose recorded publish intent the marker could ever authorize. A
+// plain ErrPublishWaiting, the submitter's own waitable transport cause, and
+// a typed deferral observed off the merge phase all park as ordinary waits
+// that block the recorded batch, and no park ever carries an
+// explicit-consent action.
+func TestExternalWaitParkPeerWaitRequiresTheTypedSignalOnTheMergePhase(t *testing.T) {
+	now := time.Now().UTC()
+	reason := "merge queue publish waits for the parked external wait to be claimed: task t-blocker"
+
+	t.Run("wrapped peer deferral parks as a peer wait on the merging phase", func(t *testing.T) {
+		for name, task := range map[string]store.Task{
+			"journaled merge effect":  mergingTaskFixture("merge:" + candidateHEAD),
+			"merging without journal": mergingTaskFixture(""),
+		} {
+			park, ok := ExternalWaitPark(task, peerBlockedCause("t-blocker", candidateHEAD),
+				reason, FailureScope{Repo: task.Repo}, nil, now)
+			if !ok {
+				t.Fatalf("%s: the typed deferral keeps the waitable class and must park", name)
+			}
+			if !park.PeerWait {
+				t.Fatalf("%s: the typed deferral on the merging phase must record the peer-wait marker: %+v", name, park)
+			}
+			if park.Class != store.WaitClassWaitable {
+				t.Fatalf("%s: class = %s, want waitable", name, park.Class)
+			}
+			if park.ResumePhase != store.Merging {
+				t.Fatalf("%s: resume phase = %s, want merging", name, park.ResumePhase)
+			}
+		}
+	})
+
+	t.Run("a plain ErrPublishWaiting never widens into the marker", func(t *testing.T) {
+		task := mergingTaskFixture("merge:" + candidateHEAD)
+		cause := fmt.Errorf("%w: task t-blocker parks on an external wait for %s",
+			mergequeue.ErrPublishWaiting, candidateHEAD)
+		park, ok := ExternalWaitPark(task, cause, cause.Error(), FailureScope{Repo: task.Repo}, nil, now)
+		if !ok {
+			t.Fatal("the sentinel carries the waitable class and must park")
+		}
+		if park.PeerWait {
+			t.Fatalf("a plain ErrPublishWaiting is not a typed peer deferral: %+v", park)
+		}
+	})
+
+	t.Run("the submitter's own waitable cause never records the marker", func(t *testing.T) {
+		task := mergingTaskFixture("merge:" + candidateHEAD)
+		park, ok := ExternalWaitPark(task, waitableCause("merge push: connection reset by peer"),
+			"merge push: connection reset by peer", FailureScope{Repo: task.Repo}, nil, now)
+		if !ok {
+			t.Fatal("the submitter's own waitable failure must park")
+		}
+		if park.PeerWait {
+			t.Fatalf("a new external failure of this task must stay an ordinary wait: %+v", park)
+		}
+		if park.CauseKey != waitableCauseKey {
+			t.Fatalf("cause key = %q, want %q", park.CauseKey, waitableCauseKey)
+		}
+	})
+
+	t.Run("a typed deferral off the merge phase parks as an ordinary wait", func(t *testing.T) {
+		// State/phase mismatch: a caller observed the queue's typed deferral
+		// for a task whose admission restores another phase — here the
+		// running phase of a pending update effect. The marker is withheld,
+		// so the recorded batch keeps seeing the member as blocking until it
+		// is claimed; the park itself and its waitable class are unchanged,
+		// and no gate is widened.
+		task := parkTaskFixture("update_pr_body:"+candidateHEAD, "resume", nil)
+		park, ok := ExternalWaitPark(task, peerBlockedCause("t-blocker", candidateHEAD),
+			reason, FailureScope{Repo: task.Repo}, nil, now)
+		if !ok {
+			t.Fatal("the deferral carries the waitable class and must park")
+		}
+		if park.PeerWait || park.ResumePhase != store.Running {
+			t.Fatalf("off-phase typed deferral must park ordinarily: %+v", park)
+		}
+	})
+
+	t.Run("a peer-wait park never carries an explicit-consent action", func(t *testing.T) {
+		// A persisted explicit-consent marker is replaced on park: the
+		// derived action is only ever the ordinary resume, so a recorded
+		// merge stays inspectable by the automatic admission and never
+		// replayed by the marker itself.
+		task := mergingTaskFixture("merge:" + candidateHEAD)
+		task.ReconcileAction = reconcile.ResumeConfirm + ":merge:" + candidateHEAD
+		park, ok := ExternalWaitPark(task, peerBlockedCause("t-blocker", candidateHEAD),
+			reason, FailureScope{Repo: task.Repo}, nil, now)
+		if !ok || !park.PeerWait {
+			t.Fatalf("peer park: ok=%v marker=%v", ok, park.PeerWait)
+		}
+		if park.ResumeAction != reconcile.Resume {
+			t.Fatalf("resume action = %q, want only the ordinary resume", park.ResumeAction)
+		}
+	})
 }
 
 func needsHumanCause(detail string) error {
