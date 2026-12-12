@@ -2060,3 +2060,132 @@ func TestMigrateUpstreamV27PreservesAuthorLabels(t *testing.T) {
 		t.Fatalf("migrated post changed: %+v", post)
 	}
 }
+
+// The durable audit redelivery substrate (issue #454) migrates additively:
+// legacy journal claims carry no payload anywhere, so the migration
+// deliberately fabricates no attempt rows for them — they stay terminal
+// tombstones through the journal gate alone, and an old missing payload is
+// never re-attempted. A pending legacy queue row still delivers, and its
+// claim opens attempt rows on the migrated database.
+func TestMigrateV30PreservesLegacyClaimsAsTerminalTombstones(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-audit-attempts.sqlite")
+
+	// Shape a real v29 database: migrate a fresh store, seed the legacy
+	// claim and pending queue row, drop the v30 substrate and rewind the
+	// version stamp.
+	legacyClaimed, legacyPending := func() (claimedKey, pendingKey string) {
+		db, err := Open(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *Tx) error {
+			now := ns(time.Now().UTC())
+			if _, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
+				VALUES ('t-v30','org/legacy#9','org/legacy',9,'audit migration','reviewing',?,?)`, now, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_comments (task_id, marker_key, claimed_at)
+				VALUES ('t-v30', 'review/run=7', 23)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_comments (task_id, marker_key, claimed_at)
+				VALUES ('t-v30', 'merge/pr=3:head=` + auditFixtureSHA + `', 24)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO audit_events
+				(task_id,marker_key,kind,round,version,created_at)
+				VALUES ('t-v30','review/run=8','review',8,0,25)`); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := open(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ddl := range []string{
+			`DROP TABLE audit_attempts`,
+			`PRAGMA user_version = 29`,
+		} {
+			if _, err := raw.db.Exec(ddl); err != nil {
+				t.Fatalf("shape v29: %v", err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return "review/run=7", "review/run=8"
+	}()
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate legacy database: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d, %v; want %d", version, err, schemaVersion)
+	}
+
+	// No attempt rows were fabricated for the legacy claims: the migration
+	// stays additive and the old missing payloads stay unattempted.
+	attempts, err := db.DueAuditAttempts(ctx, time.Now().UTC(), 100)
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("legacy claims grew attempt rows: %+v, %v", attempts, err)
+	}
+	// The legacy claimed identities stay terminal tombstones: enqueueing
+	// them is silently skipped forever.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-v30", legacyClaimed)
+		if err != nil || !attempted {
+			t.Fatalf("legacy claim lost its journal entry: %v %v", attempted, err)
+		}
+		return tx.EnqueueAuditEvent(AuditEvent{TaskID: "t-v30", Key: legacyClaimed, Kind: AuditReview, Round: 7})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pending legacy queue row is untouched and still delivers; its
+	// claim opens durable attempt rows on the migrated database.
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Key != legacyPending {
+		t.Fatalf("pending legacy row disturbed: %+v, %v", events, err)
+	}
+	now := time.Now().UTC()
+	if err := db.Change(ctx, func(tx *Tx) error {
+		claimed, ok, err := tx.ClaimAuditMarker()
+		if err != nil || !ok || claimed.Key != legacyPending {
+			t.Fatalf("claim pending legacy row: %+v ok=%v %v", claimed, ok, err)
+		}
+		return tx.OpenAuditAttempts(claimed, []string{AuditStageComment}, now)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err = db.DueAuditAttempts(ctx, now, 100)
+	if err != nil || len(attempts) != 1 || attempts[0].Key != legacyPending || attempts[0].Stage != AuditStageComment {
+		t.Fatalf("post-migration claim did not open attempt rows: %+v, %v", attempts, err)
+	}
+
+	// Reopening stays stable at the migrated version with the rows intact.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	attempts, err = db.DueAuditAttempts(ctx, time.Now().UTC(), 100)
+	if err != nil || len(attempts) != 1 || attempts[0].Key != legacyPending {
+		t.Fatalf("reopen disturbed attempt rows: %+v, %v", attempts, err)
+	}
+}

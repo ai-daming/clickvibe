@@ -18,6 +18,15 @@ package store
 // already holds, so migration and reopen paths cannot enqueue a stale
 // attempted key.
 //
+// Durable redelivery (issue #454) adds the attempt substrate in
+// audit_retry.go: a dispatcher wired with the production opt-in opens one
+// audit_attempts row per write stage in the claim transaction, retaining
+// the payload across restarts so a due attempt is reconciled through the
+// conclusive marker read-back before any replay. Claims journaled before
+// the substrate exist stay terminal tombstones through the journal alone:
+// no attempt row is fabricated for them, so an old missing payload is never
+// re-attempted.
+//
 // Renderer contract (renderers parse, the store only enforces structure):
 // Version 0 (legacy, migrated) or an unrecognized version means the row
 // carries no trusted provenance — render static-only content and never any
@@ -314,7 +323,11 @@ func (t *Tx) journalMarker(taskID, key string) (bool, error) {
 
 // ClaimAuditMarker claims and retires the FIFO head in the caller's
 // transaction. Stale heads are retired without sending. A caller may POST
-// only after the transaction commits and must never retry a claimed event.
+// only after the transaction commits and must never blindly retry a claimed
+// event: a dispatcher wired for durable redelivery opens the milestone's
+// attempt rows in this transaction (OpenAuditAttempts) and replays only
+// through the marker read-back during reconciliation; the journal tombstone
+// alone keeps every other path terminal.
 func (t *Tx) ClaimAuditMarker() (AuditEvent, bool, error) {
 	for {
 		event, err := readAuditEvent(t.QueryRow(`SELECT ` + auditEventFields +

@@ -887,8 +887,8 @@ func TestExternalWaitMigrationFromLegacyDatabase(t *testing.T) {
 	var version int
 	if err := db.Change(ctx, func(tx *Tx) error {
 		return tx.QueryRow("PRAGMA user_version").Scan(&version)
-	}); err != nil || version != 29 {
-		t.Fatalf("migrated version = %d (%v), want 29", version, err)
+	}); err != nil || version != schemaVersion {
+		t.Fatalf("migrated version = %d (%v), want %d", version, err, schemaVersion)
 	}
 	legacy, err := db.Task(ctx, seeded)
 	if err != nil {

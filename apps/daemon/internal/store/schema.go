@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 29
+const schemaVersion = 30
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -909,6 +909,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 29:
+			if err := migrateV30(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1155,6 +1160,45 @@ func migrateV29(tx *Tx) error {
 		return err
 	}
 	_, err := tx.Exec("PRAGMA user_version = 29")
+	return err
+}
+
+// migrateV30 adds the durable audit redelivery substrate (issue #454), all
+// additive: one new table, no changes to audit_events, audit_comments or any
+// stored row. audit_attempts retains one row per claimed milestone write
+// stage (the native PR review and its companion issue comment stay
+// independently durable), opened in the same transaction that claims the
+// milestone, holding the already-sanitized evidence, routing metadata and
+// the progress state {state,attempts,first_failed_at,next_attempt_at,cause,
+// phase}. Claims journaled by pre-30 binaries carry no payload anywhere;
+// the migration deliberately fabricates no attempt rows for them, so an old
+// missing payload is never re-attempted and those identities stay terminal
+// tombstones through the journal gate alone.
+func migrateV30(tx *Tx) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS audit_attempts (
+		task_id TEXT NOT NULL REFERENCES tasks(id),
+		marker_key TEXT NOT NULL,
+		stage TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		pr_number INTEGER NOT NULL DEFAULT 0,
+		head_sha TEXT NOT NULL DEFAULT '',
+		round INTEGER NOT NULL DEFAULT 0,
+		decision TEXT NOT NULL DEFAULT '',
+		evidence_json TEXT NOT NULL DEFAULT '',
+		version INTEGER NOT NULL DEFAULT 0,
+		state TEXT NOT NULL DEFAULT '',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_attempt_at INTEGER NOT NULL DEFAULT 0,
+		first_failed_at INTEGER NOT NULL DEFAULT 0,
+		cause TEXT NOT NULL DEFAULT '',
+		phase TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (task_id, marker_key, stage)
+	)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 30")
 	return err
 }
 
