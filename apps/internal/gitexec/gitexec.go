@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -108,12 +109,49 @@ func RetryReadWithAttemptTimeout(ctx context.Context, timeout time.Duration, del
 // parent budgets, the one-second floor avoids cutting an otherwise healthy
 // transfer into fragments too small for the default backoff. The parent
 // deadline still wins. The caller supplies the transfer's total deadline.
+//
+// Adapters that transfer Git data over HTTP should prefer the transport
+// stall mechanism below: a fixed attempt cutoff truncates a transfer that
+// is still making progress, while the stall abort ends only a transfer
+// that has stopped moving.
 func TransferAttemptTimeout(ctx context.Context) time.Duration {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return 0
 	}
 	return max(time.Second, time.Until(deadline)/2)
+}
+
+// DefaultTransportStall is the sustained lack of progress Git's HTTP
+// transport tolerates before aborting a transfer on its own. Ninety
+// seconds without a single received byte is a stalled route; a transfer
+// that moves at all keeps running for its whole phase budget.
+const DefaultTransportStall = 90 * time.Second
+
+// TransportStallEnv returns the environment that configures Git's shared
+// HTTP transport to abort a transfer which receives no data for stall:
+// curl's own low-speed check (CURLOPT_LOW_SPEED_LIMIT/TIME via
+// http.lowSpeedLimit/http.lowSpeedTime). A stalled attempt ends with the
+// concrete waitable record ("Operation too slow ...") instead of a fixed
+// cutoff cutting a progressing transfer at the same point of every retry.
+//
+// The settings ride on GIT_CONFIG_* environment entries, not -c arguments,
+// so the command line of every Git child stays unchanged for callers that
+// match on argv shape. Applied to remote verbs only; local verbs and
+// non-HTTP transports ignore the configuration. A nonpositive stall
+// disables the mechanism and returns nil.
+func TransportStallEnv(stall time.Duration) []string {
+	if stall <= 0 {
+		return nil
+	}
+	seconds := int64((stall + time.Second - 1) / time.Second)
+	return []string{
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=http.lowSpeedLimit",
+		"GIT_CONFIG_VALUE_0=1",
+		"GIT_CONFIG_KEY_1=http.lowSpeedTime",
+		"GIT_CONFIG_VALUE_1=" + strconv.FormatInt(seconds, 10),
+	}
 }
 
 var (

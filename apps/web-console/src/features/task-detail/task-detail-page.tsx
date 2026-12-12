@@ -34,6 +34,7 @@ import { ArrowLeft, ExternalLink } from 'lucide-react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, useSearchParams } from 'react-router'
+import { externalWaitSummary } from '@/features/cockpit/task-bits'
 import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
@@ -693,6 +694,11 @@ function TaskOverview({
             data-testid="reconcile-reason"
           >
             {stripLegacyDiagnostic(detail.reconcile_reason)}
+          </p>
+        )}
+        {detail.external_wait && (
+          <p className="wrap-anywhere text-xs text-muted-foreground" data-testid="task-external-wait">
+            {externalWaitSummary(detail.external_wait, formatTimestamp)}
           </p>
         )}
         {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}

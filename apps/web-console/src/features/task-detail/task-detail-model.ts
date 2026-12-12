@@ -15,6 +15,7 @@
  */
 
 import { type ApiFailure, MAX_DIAGNOSTIC_CHARS, toSingleLine } from '@/lib/api-error'
+import type { ExternalWait } from '@/lib/wire-fields'
 
 /** Task states exactly as the daemon's `store.TaskState` enum. */
 export type TaskState =
@@ -210,6 +211,8 @@ export interface TaskSnapshot {
   consecutive_design_trips: number
   steering: string[]
   reconcile_reason?: string
+  /** Optional queued-state external-wait overlay; dropped when malformed. */
+  external_wait?: ExternalWait | undefined
   created_at: string
   updated_at: string
   revision: number

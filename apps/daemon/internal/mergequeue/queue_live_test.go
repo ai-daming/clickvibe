@@ -18,6 +18,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // liveSettingsStub serves mutable hot settings for queue repos.
@@ -1217,5 +1218,39 @@ func TestLivePendingChangedCheckFailsRoutesRepairWithDiagnostics(t *testing.T) {
 	}
 	if publishes := spy.recordedPublishes(); len(publishes) != 1 {
 		t.Fatalf("the failed replay must not write: %v", spy.recordedPublishes())
+	}
+}
+
+// TestLiveCheckGateReleasesSlotWhenPrepareFailsWaitable proves the live
+// check gate returns its slot when a candidate fails with an external
+// failure: with one node slot, the submit that fails waitably must leave
+// the gate open for the next submit, which is admitted immediately instead
+// of waiting forever on a slot the failed check never released.
+func TestLiveCheckGateReleasesSlotWhenPrepareFailsWaitable(t *testing.T) {
+	q, git, _ := testQueue(t)
+	q.CurrentSettings = (&liveSettingsStub{node: 1, repos: map[string]*config.GitMergeQueue{
+		"alpha/project": {CheckCommand: "cmd", BatchSize: 1, ParallelChecks: 1},
+	}}).current
+	networkDown := gitexec.WithFailureClass(
+		errors.New("git fetch: Failed to connect to github.com port 443 after 134567 ms: Could not connect to server"),
+		gitexec.FailureWaitable)
+	git.prepareErr = networkDown
+	req := liveRequest("alpha/project", "main", 0)
+	_, err := q.Submit(t.Context(), req)
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("submit class = (%s, %v), want the waitable network failure", class, ok)
+	}
+	entry, err := q.store.MergeQueueEntry(t.Context(), req.Lane, req.TaskID)
+	if err != nil || entry.State != store.MergeQueued {
+		t.Fatalf("the durable entry must stay queued: %+v, %v", entry, err)
+	}
+
+	// The network recovers; the same entry resubmits. Under the one-slot
+	// node cap this proves the failed check released its slot.
+	git.prepareErr = nil
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := q.Submit(ctx, req); err != nil {
+		t.Fatalf("the recovered resubmit must be admitted, not blocked on a leaked slot: %v", err)
 	}
 }

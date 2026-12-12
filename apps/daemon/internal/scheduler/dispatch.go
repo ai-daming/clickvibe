@@ -15,7 +15,8 @@ import (
 )
 
 // Dispatch is the legacy entry point: admission wakes only on its internal
-// ticker and task-completion signal.
+// ticker and task-completion signal. External failures finalize through the
+// shared default schedule.
 func Dispatch(ctx context.Context, db *store.Store, capacity int,
 	enabledRepos func(context.Context) ([]string, error),
 	execute func(context.Context, store.Task) error,
@@ -45,7 +46,7 @@ func DispatchWithWake(ctx context.Context, db *store.Store, capacity int,
 		}
 		return admissions, nil
 	}
-	DispatchOwned(ctx, ctx, db, capacity, repoAdmissions, execute, wake, nil)
+	DispatchOwned(ctx, ctx, db, capacity, repoAdmissions, execute, wake, nil, nil)
 }
 
 type Adopted struct {
@@ -59,11 +60,14 @@ type claimOperation = func(admissionCtx context.Context, exclude store.ClaimExcl
 // executions retain runCtx until the daemon has settled its remote writes.
 // Adopted executions are registered before the first claim. repoAdmissions
 // supplies the local effective repository configuration before each claim.
+// externalBackoff spaces consecutive attempts on one parked external failure
+// (issue #454); nil applies the shared default schedule.
 func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capacity int,
 	repoAdmissions func(context.Context) ([]store.RepoAdmission, error),
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+	externalBackoff func(attempt int) time.Duration,
 ) {
-	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted,
+	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted, externalBackoff,
 		func(ctx context.Context) (claimOperation, error) {
 			// The repository snapshot is resolved before the finalization lock
 			// is taken; the captured snapshot feeds the legacy Store claim.
@@ -82,8 +86,9 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 func DispatchOwnedWithClaim(admissionCtx, runCtx context.Context, db *store.Store,
 	claim func(context.Context, store.ClaimExclusion) (store.Task, bool, error),
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+	externalBackoff func(attempt int) time.Duration,
 ) {
-	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted,
+	dispatchOwned(admissionCtx, runCtx, db, execute, wake, adopted, externalBackoff,
 		func(context.Context) (claimOperation, error) {
 			return claim, nil
 		})
@@ -91,6 +96,7 @@ func DispatchOwnedWithClaim(admissionCtx, runCtx context.Context, db *store.Stor
 
 func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
+	externalBackoff func(attempt int) time.Duration,
 	prepareClaim func(admissionCtx context.Context) (claimOperation, error),
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -119,7 +125,8 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 			// on the Store during finalization is observed by every later
 			// admission pass, so a durable successor never strands a slot.
 			latestClaim := sessions[task.ID]
-			finishTask(admissionCtx, db, latestClaim, err, latestClaim.ExecutionGeneration != task.ExecutionGeneration)
+			finishTask(admissionCtx, db, latestClaim, err,
+				latestClaim.ExecutionGeneration != task.ExecutionGeneration, externalBackoff)
 			delete(sessions, task.ID)
 			delete(tracked, task.ID)
 			sessionsMu.Unlock()
@@ -172,7 +179,8 @@ func dispatchOwned(admissionCtx, runCtx context.Context, db *store.Store,
 	}
 }
 
-func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool) {
+func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool,
+	externalBackoff func(attempt int) time.Duration) {
 	if errors.Is(err, store.ErrDeferredReviewerCleanup) {
 		// A committed detached Reviewer CI handoff deferred its verified
 		// teardown: the route, sidecar, scratch and recovery run stay
@@ -238,6 +246,21 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 			operation = "persist re-queue after claim"
 			current.State, current.ResumeState = store.Queued, current.State
 			return tx.SaveTask(&current)
+		}
+		// A classed external failure that escaped the runner gate waits here
+		// under the same ownership check instead of pausing for a human: the
+		// shared policy derives the park, the revision and execution-generation
+		// guard applies inside the primitive, and no attention row is produced.
+		// Deterministic failures and causes without external evidence fall
+		// through to the existing reconcile pause.
+		if err != nil {
+			prompt = ""
+			if park, ok := hitl.ExternalWaitPark(current, err, diagnosticText(),
+				hitl.FailureScope{Repo: current.Repo}, externalBackoff, time.Now().UTC()); ok {
+				operation = "persist external wait park"
+				_, parkErr := tx.ParkExternalWait(current, park)
+				return parkErr
+			}
 		}
 		operation = "persist reconcile pause"
 		prompt = fmt.Sprintf("Execution paused during the %s stage: %s", current.State, diagnosticText())

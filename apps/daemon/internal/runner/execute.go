@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -103,6 +105,12 @@ type Engine struct {
 	// phase boundaries (and at CI polling iteration boundaries), never
 	// inside a phase, so pending remote writes always finish first.
 	DrainMode func(context.Context) (string, error)
+
+	// ExternalBackoff spaces consecutive attempts on one waitable or
+	// needs-human external failure (issue #454). It reads the hot baseline
+	// per attempt; when nil the shared default schedule applies. The park
+	// itself is derived by hitl.ExternalWaitPark.
+	ExternalBackoff func(attempt int) time.Duration
 }
 
 func (e *Engine) Run(ctx context.Context, task store.Task) error {
@@ -132,6 +140,12 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 			}
 			return e.fail(ctx, task, err)
 		}
+		// A phase that completed proves the stage can reach its remote again:
+		// the task's wait episode ends here, so a later external failure starts
+		// a fresh episode (and a fresh notice clock) instead of escalating the
+		// old one. The clear is owner-guarded bookkeeping — a stale snapshot or
+		// a concurrently moved row skips it without failing the run.
+		e.clearWaitEpisode(ctx, &task)
 	}
 	return ctx.Err()
 }
@@ -299,6 +313,14 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	} else {
 		detail = summarizeExecutionError(cause.Error())
 	}
+	// A classed external failure waits instead of demanding a human: the
+	// shared policy derives the durable park from the typed evidence, the
+	// per-task redacted cause, the hot backoff and the ordinary resume
+	// derivation. Deterministic failures and causes without external-failure
+	// evidence keep the reconcile pause.
+	if park, ok := hitl.ExternalWaitPark(task, cause, detail, e.failureScope(ctx, task.Repo), e.ExternalBackoff, time.Now().UTC()); ok {
+		return e.parkForExternalWait(ctx, &task, park)
+	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), detail)
 	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
@@ -334,6 +356,67 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		})
 	}
 	return nil
+}
+
+// parkForExternalWait commits the derived external-wait park under the
+// revision and execution-generation guard the store primitive applies, so a
+// concurrent claim or a stale snapshot never parks a task this execution does
+// not own. No attention row and no reconcile milestone are produced: an
+// external wait needs no human attention. A moved row reports the conflict
+// like the reconcile pause path; a failed park keeps the finalization hold
+// semantics so the scheduler cannot strand an active attempt.
+func (e *Engine) parkForExternalWait(ctx context.Context, task *store.Task, park store.ExternalWaitPark) error {
+	var parked store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		parked, err = tx.ParkExternalWait(*task, park)
+		return err
+	})
+	if err == nil {
+		*task = parked
+		return nil
+	}
+	if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%s: %w", park.Reason, store.ErrConflict)
+	}
+	return store.PausePersistenceError{ExecutionGeneration: task.ExecutionGeneration,
+		Diagnostic: park.Reason + ". Persist external wait park: " + store.FinalizationDiagnostic(err)}
+}
+
+// failureScope names the responsible configuration for a needs-human repair:
+// a repo with its own credential configuration repairs that repo's
+// credentials; everything else repairs the shared node configuration. The
+// resolution is a local config read; a failed read parks without repo
+// distinctness instead of blocking the wait.
+func (e *Engine) failureScope(ctx context.Context, repo string) hitl.FailureScope {
+	scope := hitl.FailureScope{Repo: repo}
+	if e.ResolveRepo == nil {
+		return scope
+	}
+	resolved, err := e.ResolveRepo(ctx, repo)
+	if err != nil {
+		return scope
+	}
+	scope.DistinctCredentials = resolved.GHConfigDir != ""
+	return scope
+}
+
+// clearWaitEpisode ends the task's wait episode on proven progress: only a
+// completed phase calls it, and the store primitive is a guarded no-op unless
+// the row is unparked and still carries an episode. A failed clear is
+// bookkeeping noise, never a run failure.
+func (e *Engine) clearWaitEpisode(ctx context.Context, task *store.Task) {
+	if task.WaitEpisode == nil {
+		return
+	}
+	cleared, err := e.Store.ClearWaitEpisode(ctx, *task)
+	if err != nil {
+		if !errors.Is(err, store.ErrConflict) && ctx.Err() == nil {
+			log.Printf("task %s: clear wait episode: %s", task.ID, github.SummarizeDiagnostic(err.Error()))
+		}
+		return
+	}
+	*task = cleared
 }
 
 // enqueueAudit bounds the local outbox work after a committed state change.

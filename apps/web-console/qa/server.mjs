@@ -21,6 +21,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAuthFixture } from './auth-fixture.mjs'
 import { EXTERNAL_MERGE_TASK_ID, externalMergeTaskDetail } from './external-merge-fixture.mjs'
+import { EXTERNAL_WAIT_TASK_ID, externalWaitTaskDetail, externalWaitTasks } from './external-wait-fixture.mjs'
 import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
   createMaintenanceFixture,
@@ -486,6 +487,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     } else if (mode === 'branch-targets' && taskId === 'qa-self') sendJSON(res, 200, selfTargetDetail())
     else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
     else if (taskId === EXTERNAL_MERGE_TASK_ID) sendJSON(res, 200, externalMergeTaskDetail())
+    else if (taskId === EXTERNAL_WAIT_TASK_ID) sendJSON(res, 200, externalWaitTaskDetail())
     else if (taskId === PROTECTED_TASK_ID) {
       const paths = protectedPathsByRevision[protectedRevision]
       const previewSize = protectedRevision === PROTECTED_FIRST_REVISION ? 0 : 1
@@ -507,6 +509,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     else if (
       taskId === PROTECTED_TASK_ID ||
       taskId === EXTERNAL_MERGE_TASK_ID ||
+      taskId === EXTERNAL_WAIT_TASK_ID ||
       (mode === 'branch-targets' && taskId === 'qa-self')
     )
       sendJSON(res, 200, { ...mergeTaskActors(), task_id: taskId })
@@ -851,6 +854,7 @@ async function handleRequest(req, res) {
     }
     if (pathname === '/api/v1/tasks') {
       if (mode === 'branch-targets') sendJSON(res, 200, branchTargetTasks())
+      else if (mode === 'external-wait') sendJSON(res, 200, externalWaitTasks())
       else sendJSON(res, 200, fullTasksEnabled ? { tasks: FULL_TASKS, stream_cursor: '0' } : TASKS_SNAPSHOT)
     } else if (pathname === '/api/v1/stats') {
       const range = url.searchParams.get('range')

@@ -47,6 +47,21 @@ type Task struct {
 	ReconcileAction        string    `json:"-"`
 	SetupComplete          bool      `json:"-"`
 
+	// ExternalWait is the durable overlay of a task parked on a waitable
+	// external failure (issue #454). It is present only while the task is
+	// parked in the legacy queued state: admission clears it so an active
+	// attempt is never exposed to clients as currently waiting.
+	ExternalWait *ExternalWait `json:"external_wait,omitempty"`
+	// WaitEpisode and WaitDue are internal wait bookkeeping (json:"-").
+	// The episode {class,cause,attempts,first_failed_at,notice_at} survives
+	// admission — a claim is an attempt, not recovery — so consecutive
+	// failures escalate the configured backoff and the once-per-episode
+	// notice clock keeps running; it clears on real progress, terminal
+	// states and deterministic pauses. WaitDue is the persisted claim-path
+	// due gate, consumed by admission.
+	WaitEpisode *WaitEpisode `json:"-"`
+	WaitDue     time.Time    `json:"-"`
+
 	ExternalMerge        *ExternalMerge        `json:"external_merge,omitempty"`
 	ReviewerVerification *ReviewerVerification `json:"-"`
 }
@@ -57,7 +72,8 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
-	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation`
+	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation,
+	external_wait_json, wait_episode_json, wait_next_attempt_at`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -67,6 +83,8 @@ func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
 	var dependencies, steering, externalMerge, reviewerVerification string
+	var externalWait, waitEpisode string
+	var waitDue int64
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
 		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &task.CIRepairRounds,
@@ -76,16 +94,28 @@ func readTask(row rowScanner) (Task, error) {
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
 		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
-		&task.ExecutionGeneration)
+		&task.ExecutionGeneration,
+		&externalWait, &waitEpisode, &waitDue)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
 	task.CreatedAt, task.UpdatedAt = fromNS(createdAt), fromNS(updatedAt)
+	task.WaitDue = fromNS(waitDue)
 	if err := decode("task dependencies", dependencies, &task.DependsOn); err != nil {
 		return Task{}, err
 	}
 	if err := decode("task steering", steering, &task.Steering); err != nil {
 		return Task{}, err
+	}
+	if externalWait != "" {
+		if err := decode("task external wait", externalWait, &task.ExternalWait); err != nil {
+			return Task{}, err
+		}
+	}
+	if waitEpisode != "" {
+		if err := decode("task wait episode", waitEpisode, &task.WaitEpisode); err != nil {
+			return Task{}, err
+		}
 	}
 	if externalMerge != "" {
 		if err := decode("external merge", externalMerge, &task.ExternalMerge); err != nil {
@@ -293,6 +323,29 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 			return err
 		}
 	}
+	// A terminal state or a deterministic reconcile pause ends every wait
+	// episode (issue #454): the overlay, episode and due stamp are dropped
+	// and a needs-human group membership leaves in this transaction, so a
+	// cancelled, merged or human-handed task never stays in a cause group.
+	if task.State == Merged || task.State == Cancelled || task.State == Reconcile {
+		if err := tx.clearEpisodeForPause(task); err != nil {
+			return err
+		}
+	}
+	externalWait := ""
+	if task.ExternalWait != nil {
+		externalWait, err = encode(task.ExternalWait)
+		if err != nil {
+			return err
+		}
+	}
+	waitEpisode := ""
+	if task.WaitEpisode != nil {
+		waitEpisode, err = encode(task.WaitEpisode)
+		if err != nil {
+			return err
+		}
+	}
 	// A claim, phase transition, or pending operation change invalidates
 	// earlier execution snapshots, including round trips to the same values.
 	// The Lead wait and retained reply also keep ownership when they only
@@ -306,6 +359,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
+		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,
 		execution_generation=execution_generation+CASE
 			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
 			WHEN ? AND state=? AND resume_state='' THEN 0
@@ -319,6 +373,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
+		externalWait, waitEpisode, ns(task.WaitDue),
 		task.PendingEffect, task.ReconcileAction,
 		leadWait, Running, retainedReply, NeedsInput, Running,
 		task.State, task.ResumeState, task.ID, task.Revision).

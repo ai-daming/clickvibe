@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { type AttentionRecoveryFailure, attentionForTask } from '@/features/cockpit/event-cache'
 import { type ApiFailure, describeSessionFailure } from '@/lib/api-error'
 import { cn } from '@/lib/utils'
+import type { ExternalWait } from '@/lib/wire-fields'
 
 /** Display labels; unknown future states fall back to their raw value. */
 export const STATE_LABELS: Record<string, string> = {
@@ -53,6 +54,20 @@ export function TaskStateBadge({ state }: { state: string }) {
   )
 }
 
+/**
+ * One bounded muted line for a queued task's `external_wait` overlay. The
+ * state badge stays the known "Queued" label; this line only explains the
+ * wait (phase, retry class, attempts, next scheduled attempt, redacted
+ * cause). Never attention-styled: an external wait is not a human decision.
+ */
+export function externalWaitSummary(wait: ExternalWait, format: (iso: string) => string): string {
+  const parts = [
+    `Waiting · ${wait.phase} · ${wait.class} · attempt ${wait.attempts} · next ${format(wait.next_attempt_at)}`,
+  ]
+  if (wait.reason !== '') parts.push(wait.reason)
+  return parts.join(' · ')
+}
+
 /** Deterministic "YYYY-MM-DD HH:MM" (UTC) rendering for tests and compactness. */
 export function shortTimestamp(iso: string): string {
   const ms = Date.parse(iso)
@@ -85,6 +100,11 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
         <p className="mt-1 truncate text-xs text-muted-foreground">
           {task.repo} · #{task.issue_number} · updated {shortTimestamp(task.updated_at)}
         </p>
+        {task.external_wait && (
+          <p className="mt-1 truncate text-xs text-muted-foreground" data-testid={`task-external-wait-${task.id}`}>
+            {externalWaitSummary(task.external_wait, shortTimestamp)}
+          </p>
+        )}
         {task.base_branch && target ? (
           <span
             className={cn(

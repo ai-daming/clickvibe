@@ -50,7 +50,7 @@ func TestDispatchOwnedAccountsForAdoptionAndStopsClaimsBeforeExecution(t *testin
 			entered <- ctx
 			<-ctx.Done()
 			return ctx.Err()
-		}, nil, []Adopted{{Task: task, Done: adoptedDone}})
+		}, nil, []Adopted{{Task: task, Done: adoptedDone}}, nil)
 	}()
 	defer func() {
 		stopRun()

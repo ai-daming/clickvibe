@@ -44,19 +44,38 @@ type GitHub interface {
 
 // Publisher writes safe milestones to SQLite and dispatches them from one
 // caller-owned Run loop. Resolve, if supplied, must only read local configuration.
+//
+// ExternalBackoff is the production opt-in (issue #454) for durable
+// redelivery: when non-nil, a claimed milestone opens durable attempt state
+// before any POST and a waitable, needs-human or uncertain outcome defers
+// the write stage to ExternalBackoff(attempt) — the same configured schedule
+// the scheduler parks on (Config.ExternalBackoffDelay). The next attempt is
+// always gated by the conclusive marker read-back during reconciliation;
+// nil keeps the legacy single-shot delivery exactly as before. Wiring:
+//
+//	publisher.ExternalBackoff = cfg.ExternalBackoffDelay
+//
+// (main.go may instead close over its live baseline for hot reload; the
+// signature is func(attempt int) time.Duration either way).
 type Publisher struct {
 	store   *store.Store
 	github  GitHub
 	resolve func(context.Context, string) (config.Repo, error)
 	logger  *slog.Logger
 	wake    chan struct{}
+	// ExternalBackoff schedules the wait before the attempt numbered attempt
+	// (1-based) on a deferred audit write stage. nil = legacy single-shot.
+	ExternalBackoff func(attempt int) time.Duration
+	// now is the reconciler's clock; tests pin it to drive deferral windows.
+	now func() time.Time
 }
 
 func NewPublisher(db *store.Store, gh GitHub, resolve func(context.Context, string) (config.Repo, error), logger *slog.Logger) *Publisher {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Publisher{store: db, github: gh, resolve: resolve, logger: logger, wake: make(chan struct{}, 1)}
+	return &Publisher{store: db, github: gh, resolve: resolve, logger: logger, wake: make(chan struct{}, 1),
+		now: func() time.Time { return time.Now().UTC() }}
 }
 
 type reconcileEvidence struct {
@@ -239,8 +258,10 @@ func (p *Publisher) Wake() {
 	}
 }
 
-// Run drains the SQLite FIFO until ctx is cancelled. The fallback timer
-// also picks up rows written without an in-process wake.
+// Run drains the SQLite FIFO until ctx is cancelled, reconciling due audit
+// attempts ahead of each pass: a settled or redelivered attempt wakes the
+// loop immediately, and the fallback timer also picks up rows written
+// without an in-process wake or deferred to a later instant.
 func (p *Publisher) Run(ctx context.Context) {
 	if p == nil || p.store == nil || p.github == nil {
 		return
@@ -248,6 +269,9 @@ func (p *Publisher) Run(ctx context.Context) {
 	timer := time.NewTimer(pollInterval)
 	defer timer.Stop()
 	for ctx.Err() == nil {
+		if p.ReconcileDue(ctx) {
+			continue
+		}
 		if p.dispatchNext(ctx) {
 			continue
 		}
@@ -271,7 +295,7 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 		return false
 	}
 	for event := pending[0]; ctx.Err() == nil; {
-		post, ready := p.prepare(ctx, event)
+		stages, _, ready := p.prepare(ctx, event, false)
 		if !ready || ctx.Err() != nil {
 			return false
 		}
@@ -280,12 +304,21 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 		err := p.store.Change(ctx, func(tx *store.Tx) error {
 			var err error
 			claimed, ok, err = tx.ClaimAuditMarker()
-			if err == nil && ok && claimed.ID != event.ID {
+			if err != nil {
+				return err
+			}
+			if ok && claimed.ID != event.ID {
 				// The claim skipped a stale head. Roll it back so the next
 				// event stays queued until its own preparation succeeds.
 				return errAuditHeadChanged
 			}
-			return err
+			if ok && len(stages) > 0 && p.ExternalBackoff != nil {
+				// Durable claim: the milestone's write stages open their
+				// attempt rows in the claim transaction, so the payload and
+				// its crash window survive any restart.
+				return tx.OpenAuditAttempts(claimed, stageNames(stages), p.now())
+			}
+			return nil
 		})
 		if errors.Is(err, errAuditHeadChanged) {
 			event = claimed
@@ -295,8 +328,22 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 			p.warn("claim", event.ID, err)
 			return false
 		}
-		if ok && post != nil && ctx.Err() == nil {
-			post()
+		if ok && len(stages) > 0 && ctx.Err() == nil {
+			if p.ExternalBackoff != nil {
+				p.runStages(ctx, claimed, stages)
+			} else {
+				// Legacy single-shot delivery: every stage posts once and its
+				// outcome stays a best-effort log; self-warned stages already
+				// emitted their richer diagnostic shape.
+				for _, st := range stages {
+					if ctx.Err() != nil {
+						break
+					}
+					if err := st.write(ctx); err != nil && !st.warns {
+						p.warn(st.phase, event.ID, err)
+					}
+				}
+			}
 		}
 		return ok
 	}
@@ -304,16 +351,20 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 }
 
 // prepare resolves local inputs before the durable attempt. A ready event
-// with no POST is permanently invalid and can be retired.
-func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post func(), ready bool) {
+// with no stage is permanently invalid and can be retired; a ready event
+// carries one stage per remote write, ordered by delivery, plus the local
+// delivery target its read-back and write both resolve to. In reconciliation
+// mode (reconcile) the companion review status resolves through the
+// read-back instead of an in-memory write result.
+func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent, reconcile bool) ([]auditStage, deliveryTarget, bool) {
 	task, err := p.store.Task(ctx, event.TaskID)
 	if err != nil {
 		p.warn("read task", event.ID, err)
-		return nil, errors.Is(err, store.ErrNotFound)
+		return nil, deliveryTarget{}, errors.Is(err, store.ErrNotFound)
 	}
 	if err := validateTarget(task); err != nil {
 		p.logger.Warn("audit delivery skipped: invalid task or issue identity", "event", event.ID)
-		return nil, true
+		return nil, deliveryTarget{}, true
 	}
 
 	repo := config.Repo{Repo: task.Repo}
@@ -322,34 +373,34 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post f
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				p.logger.Warn("audit delivery skipped: repository is not configured", "event", event.ID)
-				return nil, true
+				return nil, deliveryTarget{}, true
 			}
 			p.warn("resolve repository", event.ID, err)
-			return nil, false
+			return nil, deliveryTarget{}, false
 		}
 	}
 	if !validRepo(repo.Repo) || !strings.EqualFold(repo.Repo, task.Repo) {
 		p.logger.Warn("audit delivery skipped: invalid repository routing", "event", event.ID)
-		return nil, true
+		return nil, deliveryTarget{}, true
 	}
+	target := deliveryTarget{repo: repo, issue: task.IssueNumber}
 	if event.Kind == store.AuditReview {
-		return p.prepareReview(ctx, event, repo, task.IssueNumber), true
+		return p.prepareReview(ctx, event, repo, task.IssueNumber, reconcile), target, true
 	}
 	body := renderEvent(event, task, repo.Repo)
 	if body == "" {
-		return nil, true
+		return nil, target, true
 	}
-	return func() {
-		p.postIssue(ctx, event.ID, repo, task.IssueNumber, body, "post comment")
-	}, true
-}
-
-func (p *Publisher) postIssue(ctx context.Context, id int64, repo config.Repo, issue int, body string, phase string) {
-	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	defer cancel()
-	if _, err := p.github.PostComment(postCtx, repo, issue, body); err != nil {
-		p.warn(phase, id, err)
-	}
+	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
+	return []auditStage{{
+		stage: store.AuditStageComment, phase: "post comment", readPhase: "audit comment read-back",
+		write: func(ctx context.Context) error {
+			return p.postStageComment(ctx, repo, task.IssueNumber, body, "post comment")
+		},
+		read: func(ctx context.Context) (bool, error) {
+			return p.readBackComment(ctx, repo, task.IssueNumber, marker)
+		},
+	}}, target, true
 }
 
 func (p *Publisher) warn(phase string, id int64, err error) {

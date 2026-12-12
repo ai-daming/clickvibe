@@ -152,13 +152,24 @@ func readReviewEvidence(event store.AuditEvent) (reviewEvidence, bool) {
 		len(evidence.Anchors) <= len(evidence.Findings) && len(evidence.Verification) <= maxVerification
 }
 
-func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, repo config.Repo, issue int) func() {
+// prepareReview plans the review milestone's durable write stages: the
+// native PR review first, then the companion issue comment that reports its
+// outcome. Each stage is independently durable — one successful write is
+// never repeated, and each stage's read-back targets its own surface, so a
+// companion comment never confuses a review lookup or the other way around.
+// A milestone without trusted evidence, a valid review decision, or a
+// review-capable transport collapses to the single metadata status comment
+// the single-shot dispatch posted.
+func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, repo config.Repo, issue int, reconcile bool) []auditStage {
 	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
 	if marker == "" || event.Round <= 0 || event.Key != fmt.Sprintf("review/run=%d", event.Round) {
 		return nil
 	}
 	decision := decisionLabel(event.Decision)
 	evidence, valid := readReviewEvidence(event)
+	commentRead := func(ctx context.Context) (bool, error) {
+		return p.readBackComment(ctx, repo, issue, marker)
+	}
 	if decision == "" || !valid {
 		var status strings.Builder
 		status.WriteString("🤖 ClickVibe — independent review\n\n")
@@ -166,47 +177,81 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 			fmt.Fprintf(&status, "Decision: %s\n", decision)
 		}
 		fmt.Fprintf(&status, "Reviewer run: %d\n\n%s\n", event.Round, marker)
-		return func() { p.postIssue(ctx, event.ID, repo, issue, status.String(), "post comment") }
+		body := status.String()
+		return []auditStage{{
+			stage: store.AuditStageComment, phase: "post comment", readPhase: "audit comment read-back",
+			write: func(ctx context.Context) error {
+				return p.postStageComment(ctx, repo, issue, body, "post comment")
+			},
+			read: commentRead,
+		}}
 	}
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", repo.Repo, evidence.PR)
 	request := evidence.request(event.Round, decision, marker)
-	return func() {
-		result := p.publishPRReview(ctx, event.ID, repo, evidence.PR, request)
-		if ctx.Err() != nil {
-			return
+	if _, hasReview := p.github.(prReviewPublisher); !hasReview {
+		// Issue-only transport: the review write surface does not exist, so
+		// the milestone collapses to the status comment reporting it
+		// unconfirmed — the single-shot dispatch's behavior, including its
+		// one-time degraded-transport warning.
+		body := fmt.Sprintf("🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nPR: %s\nReview publication could not be confirmed.\n\n%s\n",
+			decision, evidence.Round, prURL, marker)
+		return []auditStage{{
+			stage: store.AuditStageComment, phase: "post comment", readPhase: "audit comment read-back", warns: true,
+			write: func(ctx context.Context) error {
+				p.warn("publish PR review", event.ID, FreshCause{Detail: "PR review transport is unavailable"})
+				return p.postStageComment(ctx, repo, issue, body, "post comment")
+			},
+			read: commentRead,
+		}}
+	}
+	// The fresh dispatch carries the review write's result to the companion;
+	// reconciliation leaves it zero and the companion resolves the confirmed
+	// state through its own read-back (reads run only during reconciliation).
+	var freshResult codehost.ChangeReviewResult
+	statusText := func(ctx context.Context) string {
+		if freshResult.ID > 0 {
+			return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, freshResult.ID)
 		}
-		status := "Review publication could not be confirmed."
-		if result.ID > 0 {
-			status = fmt.Sprintf("Review: %s#pullrequestreview-%d", prURL, result.ID)
+		if reconcile {
+			if lookup, err := p.readBackReview(ctx, repo, evidence.PR, evidence.Head, marker); err == nil && lookup.Found {
+				return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, lookup.ID)
+			}
 		}
-		body := fmt.Sprintf("🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nPR: %s\n%s\n\n%s\n",
-			decision, evidence.Round, prURL, status, marker)
-		p.postIssue(ctx, event.ID, repo, issue, body, "post review status to issue")
+		return "Review publication could not be confirmed.\n"
 	}
-}
-
-func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.Repo, pr int, request codehost.ChangeReviewRequest) codehost.ChangeReviewResult {
-	const phase = "publish PR review"
-	transport, ok := p.github.(prReviewPublisher)
-	if !ok {
-		p.warn(phase, id, FreshCause{Detail: "PR review transport is unavailable"})
-		return codehost.ChangeReviewResult{}
+	reviewStage := auditStage{
+		stage: store.AuditStageReview, phase: "publish PR review", readPhase: "audit review read-back", warns: true,
+		write: func(ctx context.Context) error {
+			result, err := p.submitPRReview(ctx, event.ID, repo, evidence.PR, request)
+			freshResult = result
+			if err != nil {
+				return err
+			}
+			if result.ID <= 0 {
+				// An ambiguous successful-looking acknowledgement: never
+				// trusted, the stage defers to its marker read-back.
+				return FreshCause{Detail: "PR review response is missing a positive ID"}
+			}
+			return nil
+		},
+		read: func(ctx context.Context) (bool, error) {
+			lookup, err := p.readBackReview(ctx, repo, evidence.PR, evidence.Head, marker)
+			if err != nil {
+				return false, err
+			}
+			return lookup.Found, nil
+		},
 	}
-	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
-	defer cancel()
-	result, err := transport.PublishPRReview(reviewCtx, repo, pr, request)
-	if err != nil {
-		p.warnPRReview(phase, id, err)
-		return codehost.ChangeReviewResult{}
+	commentStage := auditStage{
+		stage: store.AuditStageComment, phase: "post review status to issue", readPhase: "audit comment read-back",
+		write: func(ctx context.Context) error {
+			body := fmt.Sprintf("🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nPR: %s\n%s\n\n%s\n",
+				decision, evidence.Round, prURL, statusText(ctx), marker)
+			return p.postStageComment(ctx, repo, issue, body, "post review status to issue")
+		},
+		read: commentRead,
 	}
-	if result.ID <= 0 {
-		p.warn(phase, id, FreshCause{Detail: "PR review response is missing a positive ID"})
-		return codehost.ChangeReviewResult{}
-	}
-	if result.Note != nil {
-		p.warn("publish PR review with fallback or reconciliation", id, result.Note)
-	}
-	return result
+	return []auditStage{reviewStage, commentStage}
 }
 
 func (p *Publisher) warnPRReview(phase string, id int64, err error) {

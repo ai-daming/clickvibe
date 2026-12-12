@@ -7,11 +7,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+// TestTransportStallEnv pins the environment form of the shared Git
+// transport stall: GIT_CONFIG_* entries carrying curl's low-speed abort, so
+// a stalled transfer ends itself with concrete waitable evidence while a
+// progressing one keeps its whole phase budget. The entries must not touch
+// argv, because callers and test shims match the command line shape.
+func TestTransportStallEnv(t *testing.T) {
+	if got := TransportStallEnv(90 * time.Second); !slices.Equal(got, []string{
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=http.lowSpeedLimit",
+		"GIT_CONFIG_VALUE_0=1",
+		"GIT_CONFIG_KEY_1=http.lowSpeedTime",
+		"GIT_CONFIG_VALUE_1=90",
+	}) {
+		t.Fatalf("TransportStallEnv(90s) = %v", got)
+	}
+	// A sub-second stall still rounds up to a whole second of zero progress.
+	if got := TransportStallEnv(250 * time.Millisecond); !slices.Contains(got, "GIT_CONFIG_VALUE_1=1") {
+		t.Fatalf("TransportStallEnv(250ms) = %v, want a one-second bound", got)
+	}
+	if got := TransportStallEnv(0); got != nil || TransportStallEnv(-time.Second) != nil {
+		t.Fatalf("a nonpositive stall must disable the mechanism, got %v / %v",
+			TransportStallEnv(0), TransportStallEnv(-time.Second))
+	}
+	if DefaultTransportStall <= time.Second {
+		t.Fatalf("DefaultTransportStall = %s, want a sustained-lack-of-progress bound", DefaultTransportStall)
+	}
+}
 
 func TestCommandCancellationStopsTransportChild(t *testing.T) {
 	dir := t.TempDir()

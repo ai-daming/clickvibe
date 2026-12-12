@@ -47,7 +47,13 @@ type Worktrees struct {
 	fetchRetryDelays *[2]time.Duration
 
 	// fetchAttemptTimeout overrides the per-attempt fetch deadline in tests.
+	// Production keeps no fixed per-attempt cutoff on the bulk base fetch.
 	fetchAttemptTimeout time.Duration
+
+	// transportStall overrides the sustained lack of progress Git's HTTP
+	// transport tolerates before aborting a stalled transfer on its own
+	// (gitexec.TransportStallEnv). Zero uses gitexec.DefaultTransportStall.
+	transportStall time.Duration
 }
 
 // Workspace identifies one task worktree.
@@ -226,7 +232,14 @@ func (w *Worktrees) runGit(ctx context.Context, repo *config.Repo, dir string, a
 		"-c", "credential.https://github.com.helper=!gh auth git-credential"}
 	cmd := gitexec.Command(ctx, append(prefix, args...)...)
 	cmd.Dir = dir
-	cmd.Env = w.operationEnv(repo)
+	env := w.operationEnv(repo)
+	if len(args) > 0 && gitexec.IsRemoteVerb(args[0]) {
+		// The shared transport stall: a transfer that stops moving aborts
+		// itself with concrete waitable evidence instead of running to a
+		// fixed cutoff. Local verbs ignore the configuration.
+		env = append(env, gitexec.TransportStallEnv(w.stall())...)
+	}
+	cmd.Env = env
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -258,6 +271,14 @@ func (w *Worktrees) runGit(ctx context.Context, repo *config.Repo, dir string, a
 		return res, fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return res, nil
+}
+
+// stall returns the sustained lack of progress one Git transfer tolerates.
+func (w *Worktrees) stall() time.Duration {
+	if w.transportStall > 0 {
+		return w.transportStall
+	}
+	return gitexec.DefaultTransportStall
 }
 
 func (w *Worktrees) git(ctx context.Context, repo *config.Repo, dir string, args ...string) (string, error) {
@@ -485,9 +506,10 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
-// baseFetchBudget allows three two-minute attempts plus the default backoff
-// and the pipe wait after each canceled attempt, while bounding time spent on
-// the network under the cache lock.
+// baseFetchBudget is the bulk base fetch's phase bound. The value keeps the
+// legacy ladder's room (three two-minute attempts plus the default backoff
+// and the pipe wait), which the attempt-timeout test hook still exercises;
+// production attempts end by the transport stall or the budget itself.
 const baseFetchBudget = 3*gitCommandTimeout + 10*time.Second
 
 // fetchBaseRef fetches the exact branch into the cache's FETCH_HEAD, then
@@ -510,10 +532,16 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 	if w.fetchRetryDelays != nil {
 		delays = w.fetchRetryDelays[:]
 	}
+	// The bulk base fetch carries no fixed per-attempt cutoff: the shared
+	// transport stall (command env) ends a transfer that has stopped moving
+	// with concrete waitable evidence, and a transfer that keeps moving runs
+	// within the phase budget, so the same point is never cut twice. A hang
+	// the transport cannot observe — a blackhole connect, a non-HTTP
+	// transport — runs to the phase budget once and fails waitable; the
+	// bounded retry happens only on a later attempt with a fresh budget.
+	// Tests point fetchAttemptTimeout at a cutoff to exercise the ladder
+	// against such hangs in milliseconds.
 	attemptTimeout := w.fetchAttemptTimeout
-	if attemptTimeout <= 0 {
-		attemptTimeout = gitCommandTimeout
-	}
 	fetchCtx, stopFetch := context.WithTimeout(ctx, baseFetchBudget)
 	err := gitexec.RetryReadWithAttemptTimeout(fetchCtx, attemptTimeout, delays, func(attemptCtx context.Context, attempt int) (bool, error) {
 		res, err := w.runGit(attemptCtx, repo, cache, fetchArgs...)

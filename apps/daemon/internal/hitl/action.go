@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -23,6 +24,13 @@ const (
 	KindNeedsInput        = "needs_input"
 	KindReadyToMerge      = "ready_to_merge"
 	KindReconcileRequired = "reconcile_required"
+
+	// ActionRetryNow advances one externally waiting task's next attempt to
+	// now (issue #454). It is offered on the Control API only and carries no
+	// recovery authorization: the pinned ordinary resume action and the
+	// pending-effect journal are untouched, exactly like the store
+	// primitive it reuses.
+	ActionRetryNow = "retry_now"
 )
 
 type payload struct {
@@ -49,6 +57,9 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		text = strings.TrimSpace(input.Reply)
 	}
 
+	if action == ActionRetryNow {
+		return applyRetryNow(tx, id, action, channel)
+	}
 	task, err := tx.Task(id)
 	if err != nil {
 		return store.Task{}, err
@@ -199,7 +210,14 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 			}
 			attentionKind = KindReconcileRequired
 		case store.Running, store.Queued, store.WaitingDeps:
-			if task.PendingEffect != "" {
+			// A genuinely external-waiting task (issue #454) stays cancellable
+			// even with an uncertain journal: the pending-effect journal rides
+			// to the terminal state as evidence — every consumer gates on an
+			// active state, so a cancelled row's journal can never drive work —
+			// while the wait bookkeeping clears through the terminal save. Any
+			// other journaled task keeps its conflict: only the wait lifts the
+			// guard, never the journal alone.
+			if task.PendingEffect != "" && !externalWaitWaiting(task) {
 				return store.Task{}, store.ErrConflict
 			}
 			if input.AttentionID != nil || input.Revision != nil {
@@ -309,6 +327,33 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 	} else {
 		err = tx.SaveTask(&task)
 	}
+	if err != nil {
+		return store.Task{}, err
+	}
+	return task, nil
+}
+
+// externalWaitWaiting reports the same genuine-wait eligibility as
+// store.RetryExternalWait: the parked overlay and the persisted due instant
+// must both be present, because admission clears them together. Anything
+// else — an active attempt, a fresh queued task, a half-cleared shape — is
+// not waiting and keeps the plain cancel guards.
+func externalWaitWaiting(task store.Task) bool {
+	return task.State == store.Queued && task.ExternalWait != nil && !task.WaitDue.IsZero()
+}
+
+// applyRetryNow reuses store.Tx.RetryExternalWait inside the caller's
+// transaction, so the Control API's durable idempotency journal and the
+// retry commit atomically (the Store-level wrapper opens its own
+// transaction and cannot nest). Only a genuinely waiting task is eligible;
+// a replayed request never reaches the mutation again. The parked overlay's
+// ordinary resume action and any pending-effect journal survive untouched:
+// a retry is never a recovery authorization.
+func applyRetryNow(tx *store.Tx, id, action, channel string) (store.Task, error) {
+	if channel != ChannelControlAPI {
+		return store.Task{}, fmt.Errorf("%w: %s is only offered on the Control API", ErrInvalid, action)
+	}
+	task, err := tx.RetryExternalWait(id, time.Now().UTC())
 	if err != nil {
 		return store.Task{}, err
 	}

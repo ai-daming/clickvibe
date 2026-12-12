@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
@@ -692,8 +691,10 @@ func TestQueueCheckProxyPauseAndResumeReviewedDelivery(t *testing.T) {
 
 func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status string) {
 	t.Helper()
-	// Inject the diagnostic here to exercise runner and HITL recovery. The
-	// mergequeue tests exercise the actual CONNECT failures.
+	// The check failure's typed network evidence (407 needs-human, 504 and
+	// connection-refused waitable) parks the delivery for the automatic
+	// admission since issue #454, so the wait schedule is the test's, not the
+	// one-minute default.
 	t.Setenv("QUEUE_PROXY_DIAGNOSTIC", diagnostic)
 	t.Setenv("QUEUE_PROXY_EXIT_STATUS", status)
 	t.Setenv("QUEUE_PROXY_READY", filepath.Join(t.TempDir(), "ready"))
@@ -706,6 +707,7 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 		exit 1
 	fi`)
 	f.repo.ProtectedBranches = []string{f.repo.BaseBranch}
+	f.engine.ExternalBackoff = func(int) time.Duration { return time.Millisecond }
 	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{
 		Root:  filepath.Join(f.root, "integrations"),
 		Proxy: config.Proxy{URL: "http://queue-fixture-user:queue-fixture-password@127.0.0.1:1"},
@@ -722,24 +724,33 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 	if err := f.engine.Run(f.ctx, admitted); err != nil {
 		t.Fatal(err)
 	}
-	paused, err := f.db.Task(f.ctx, admitted.ID)
+	parked, err := f.db.Task(f.ctx, admitted.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if paused.State != store.Reconcile || paused.ResumeState != store.Merging ||
-		paused.ReviewedSHA != head || paused.ApprovedSHA != head || paused.ReviewedBaseSHA != base ||
-		paused.Branch != admitted.Branch || paused.PRNumber != admitted.PRNumber ||
-		paused.CIRepairRounds != admitted.CIRepairRounds || paused.PendingEffect != admitted.PendingEffect ||
-		paused.PendingEffect != "" || paused.ReconcileAction != "" {
-		t.Fatalf("proxy failure disturbed reviewed delivery: %+v", paused)
+	// The typed network failure parks the delivery for the automatic
+	// admission instead of raising a reconcile todo: the queued merge shape
+	// keeps the reviewed identity and the budget counters untouched, and the
+	// ordinary resume action carries no explicit consent.
+	if parked.State != store.Queued || parked.ResumeState != store.Merging ||
+		parked.ReviewedSHA != head || parked.ApprovedSHA != head || parked.ReviewedBaseSHA != base ||
+		parked.Branch != admitted.Branch || parked.PRNumber != admitted.PRNumber ||
+		parked.CIRepairRounds != admitted.CIRepairRounds || parked.PendingEffect != admitted.PendingEffect ||
+		parked.PendingEffect != "" || parked.ReconcileAction != "resume" {
+		t.Fatalf("proxy failure disturbed reviewed delivery: %+v", parked)
 	}
-	attention, err := f.db.OpenAttention(f.ctx, admitted.ID)
-	if err != nil || attention.Kind != hitl.KindReconcileRequired ||
-		attention.Prompt != paused.ReconcileReason || !strings.Contains(attention.Prompt, "合并交付") ||
-		!strings.Contains(attention.Prompt, "check blocked by network failure") ||
-		!strings.Contains(attention.Prompt, cause) || !strings.Contains(attention.Prompt, "exit status "+status) ||
-		strings.Contains(attention.Prompt, "queue-fixture-") || strings.ContainsAny(attention.Prompt, "\r\n") {
-		t.Fatalf("unexpected reconcile attention: %+v (%v)", attention, err)
+	wait := parked.ExternalWait
+	if wait == nil || wait.Phase != store.Merging || wait.Attempts != 1 ||
+		parked.WaitEpisode == nil || parked.WaitDue != wait.NextAttemptAt {
+		t.Fatalf("proxy failure wait bookkeeping: %+v episode=%+v", wait, parked.WaitEpisode)
+	}
+	if !strings.Contains(wait.Reason, "check blocked by network failure") ||
+		!strings.Contains(wait.Reason, cause) || !strings.Contains(wait.Reason, "exit status "+status) ||
+		strings.Contains(wait.Reason, "queue-fixture-") || strings.ContainsAny(wait.Reason, "\r\n") {
+		t.Fatalf("unexpected parked cause: %q", wait.Reason)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, admitted.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("proxy wait produced an attention (%v)", err)
 	}
 	req := queueRequest(f.repo, &admitted)
 	entry, err := f.db.MergeQueueEntry(f.ctx, req.Lane, admitted.ID)
@@ -753,21 +764,25 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 	if err := os.WriteFile(os.Getenv("QUEUE_PROXY_READY"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// The automatic due admission re-enters the merge phase with the proxy
+	// recovered; no /resume and no human attention were ever involved.
+	time.Sleep(2 * time.Millisecond)
+	resumed := f.claimMerging()
 	if ordinary := os.Getenv("QUEUE_ORDINARY_REPAIR"); ordinary != "" {
-		// With the proxy recovered but the check failing ordinarily, /resume
-		// must take the ordinary repair route with its budget: no second
-		// proxy pause, no remote write, and the reviewed identity is cleared
-		// by the ordinary repair contract for candidate rework.
+		// With the proxy recovered but the check failing ordinarily, the
+		// automatic attempt must take the ordinary repair route with its
+		// budget: no second wait park, no remote write, and the reviewed
+		// identity is cleared by the ordinary repair contract for candidate
+		// rework.
 		if err := os.WriteFile(ordinary, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := seedLeadActor(f.db, admitted.ID); err != nil {
 			t.Fatal(err)
 		}
-		resumed := resumeProofTask(t, f)
 		if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.ReviewedBaseSHA != base ||
 			resumed.CIRepairRounds != admitted.CIRepairRounds || resumed.PendingEffect != "" {
-			t.Fatalf("resume re-admitted a different delivery: %+v", resumed)
+			t.Fatalf("automatic admission re-admitted a different delivery: %+v", resumed)
 		}
 		if err := f.engine.Run(f.ctx, resumed); err != nil {
 			t.Fatal(err)
@@ -790,10 +805,9 @@ func testQueueCheckProxyPauseAndResume(t *testing.T, diagnostic, cause, status s
 		}
 		return
 	}
-	resumed := resumeProofTask(t, f)
 	if resumed.ReviewedSHA != head || resumed.ApprovedSHA != head || resumed.ReviewedBaseSHA != base ||
 		resumed.CIRepairRounds != admitted.CIRepairRounds || resumed.PendingEffect != "" {
-		t.Fatalf("resume re-admitted a different delivery: %+v", resumed)
+		t.Fatalf("automatic admission re-admitted a different delivery: %+v", resumed)
 	}
 	if err := f.engine.Run(f.ctx, resumed); err != nil {
 		t.Fatal(err)

@@ -49,21 +49,115 @@ func (e MergeQueueEntry) AuthorizationRevoked() bool {
 		(e.Reason == mergeQueuePruneReason || e.Reason == legacyMergeQueuePruneReason)
 }
 
-const mergeQueueAuthorizedPhase = "(state=? OR (state=? AND resume_state=?))"
+// mergeQueueWaitingPhase matches the exact durable external-wait parking
+// shape (issue #454): a task parked on queued with the merge phase pinned and
+// a persisted overlay. Such a task holds its lane entry but authorizes no
+// remote write: the scheduler must claim it from the wait — clearing the
+// overlay — before any claim or replay may proceed on its behalf.
+const mergeQueueWaitingPhase = "(state=? AND resume_state=? AND external_wait_json<>'')"
+
+const mergeQueueAuthorizedPhase = "((state=? OR (state=? AND resume_state=?)) AND NOT " + mergeQueueWaitingPhase + ")"
 
 // mergeQueueHeldPhase extends the authorizing phases with a task parked at
 // ready_to_merge: it retains its queued lane row while a human approval
-// decision is pending, but it never authorizes a publish claim.
-const mergeQueueHeldPhase = "(" + mergeQueueAuthorizedPhase + " OR state=?)"
+// decision is pending, but it never authorizes a publish claim. The waiting
+// shape stays held by the queued hand-off clause — pruning must never
+// mistake a parked external wait for a revoked authorization.
+const mergeQueueHeldPhase = "((state=? OR (state=? AND resume_state=?)) OR state=?)"
 
 func mergeQueueAuthorized(tx *Tx, entry MergeQueueEntry) (bool, error) {
 	var authorized bool
 	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND reviewed_sha=? AND `+mergeQueueAuthorizedPhase+`)`,
-		entry.TaskID, entry.Head, Merging, Queued, Merging).Scan(&authorized)
+		entry.TaskID, entry.Head, Merging, Queued, Merging, Queued, Merging).Scan(&authorized)
 	if err != nil {
 		return false, fmt.Errorf("merge queue authorization %s: %w", entry.TaskID, err)
 	}
 	return authorized, nil
+}
+
+// ErrMergeQueueWaiting reports that a managed entry's authorizing task is
+// parked on a durable external wait. The entry is neither authorized to
+// publish nor revoked: it keeps its identity, and the wait admission — not
+// pruning — owns its outcome. It wraps ErrConflict so existing conflict
+// handling still observes a refused claim.
+var ErrMergeQueueWaiting = fmt.Errorf("%w: authorizing task is parked on an external wait", ErrConflict)
+
+// mergeQueueAuthorization names the four outcomes a claim or replay must
+// distinguish for one managed entry.
+type mergeQueueAuthorization int
+
+const (
+	mergeQueueTaskAuthorizes mergeQueueAuthorization = iota
+	mergeQueueTaskWaiting
+	mergeQueueTaskPeerWaits
+	mergeQueueTaskRevoked
+)
+
+// mergeQueueTaskAuthorization classifies one managed entry's authorizing
+// task inside the caller's transaction: authorizing (active merging or a
+// stage-drained queued hand-off), parked on a durable external wait for the
+// exact head, parked there as a peer wait — the latest park answered a lane
+// blockage caused by another task, not a new external failure — or lost
+// (missing row, moved reviewed head, or any other state). Only the caller
+// holding the exact recorded publishing batch may count a peer wait as
+// retained authorization; every other gate sees a parked wait.
+func mergeQueueTaskAuthorization(tx *Tx, entry MergeQueueEntry) (mergeQueueAuthorization, error) {
+	task, err := readTask(tx.QueryRow(`SELECT `+taskFields+` FROM tasks WHERE id=?`, entry.TaskID))
+	if errors.Is(err, ErrNotFound) {
+		return mergeQueueTaskRevoked, nil
+	}
+	if err != nil {
+		return mergeQueueTaskRevoked, fmt.Errorf("merge queue authorization %s: %w", entry.TaskID, err)
+	}
+	if task.ReviewedSHA != entry.Head {
+		return mergeQueueTaskRevoked, nil
+	}
+	switch {
+	case task.State == Merging:
+		return mergeQueueTaskAuthorizes, nil
+	case task.State == Queued && task.ResumeState == Merging && task.ExternalWait == nil:
+		return mergeQueueTaskAuthorizes, nil
+	case task.State == Queued && task.ResumeState == Merging && task.ExternalWait != nil:
+		if task.WaitEpisode != nil && task.WaitEpisode.PeerWait {
+			return mergeQueueTaskPeerWaits, nil
+		}
+		return mergeQueueTaskWaiting, nil
+	}
+	return mergeQueueTaskRevoked, nil
+}
+
+// AuthorizeMergeQueuePublish classifies, inside one read transaction, every
+// managed entry of the exact recorded publishing batch against its
+// authorizing task. It returns the task ids parked on a durable external
+// wait of their own and the task ids whose authorization is lost; both empty
+// means every managed entry still authorizes the recorded proof. A member
+// parked as a peer wait — the latest park answered a lane blockage, not a
+// new external failure — retains its authorization for this exact recorded
+// candidate only and is listed in neither set; its queued entry stays
+// ineligible for new work and a fresh claim still refuses it. The queue
+// gates the final replay write on this classification: a waiting task
+// defers the write while its recorded intent stays pending, and a lost
+// authorization surfaces as an unknown publish instead of a remote write.
+// Lost authorization wins the report — it never resolves on its own, while
+// a wait does.
+func (s *Store) AuthorizeMergeQueuePublish(ctx context.Context, entries []MergeQueueEntry) (waiting, revoked []string, err error) {
+	err = s.Change(ctx, func(tx *Tx) error {
+		for _, entry := range entries {
+			if !entry.Managed {
+				continue
+			}
+			switch auth, err := mergeQueueTaskAuthorization(tx, entry); {
+			case err != nil:
+				return err
+			case auth == mergeQueueTaskWaiting:
+				waiting = append(waiting, entry.TaskID)
+			case auth == mergeQueueTaskRevoked:
+				revoked = append(revoked, entry.TaskID)
+			}
+		}
+		return nil
+	})
+	return waiting, revoked, err
 }
 
 const mergeQueueFields = `seq, lane, task_id, ref, head, base, candidate, state, reason, managed, diagnostic_id`
@@ -198,13 +292,15 @@ func (s *Store) MergeQueueEntries(ctx context.Context, lane, state string, limit
 
 // MergeQueueEligibleEntries lists one lane's queued entries that may join
 // the next publishing batch, in FIFO seq order: unmanaged entries plus
-// managed entries whose authorizing task is in the merging phase. Managed
-// entries parked on an exact-head ready_to_merge task hold their row and
-// sequence while an approval decision is pending; they are excluded from
-// eligible work and never consume window capacity — the limit counts
-// eligible entries only, so a parked row cannot block later candidates.
-// Eligibility never authorizes a publish: the queued->publishing claim
-// re-checks the authorizing task inside its own transaction.
+// managed entries whose authorizing task is in the merging phase. A managed
+// entry parked on an exact-head ready_to_merge task, and one whose task is
+// parked on a durable external wait, holds its row and sequence while it
+// cannot authorize work; both are excluded from eligible work and never
+// consume window capacity — the limit counts eligible entries only, so a
+// parked row cannot block later candidates. Eligibility never authorizes a
+// publish: the queued->publishing claim re-checks the authorizing task
+// inside its own transaction, distinguishing the waiting shape from a lost
+// authorization.
 func (s *Store) MergeQueueEligibleEntries(ctx context.Context, lane string, limit int) ([]MergeQueueEntry, error) {
 	if lane == "" {
 		return nil, fmt.Errorf("%w: merge queue listing needs a lane", ErrConflict)
@@ -217,7 +313,7 @@ func (s *Store) MergeQueueEligibleEntries(ctx context.Context, lane string, limi
 			SELECT 1 FROM tasks
 			WHERE id=merge_queue.task_id AND reviewed_sha=merge_queue.head
 				AND ` + mergeQueueAuthorizedPhase + `))`
-	args := []any{lane, MergeQueued, Merging, Queued, Merging}
+	args := []any{lane, MergeQueued, Merging, Queued, Merging, Queued, Merging}
 	query += ` ORDER BY seq`
 	if limit > 0 {
 		query += ` LIMIT ?`
@@ -405,18 +501,36 @@ func (s *Store) setMergeQueueState(ctx context.Context, entries []MergeQueueEntr
 			if inflight != 0 {
 				return fmt.Errorf("%w: lane %s already has %d publishing entries", ErrConflict, lane, inflight)
 			}
+			var waitingTask, revokedTask MergeQueueEntry
+			var haveWaiting, haveRevoked bool
 			for _, got := range stored {
 				if !got.Managed {
 					continue
 				}
-				authorized, err := mergeQueueAuthorized(tx, got)
+				auth, err := mergeQueueTaskAuthorization(tx, got)
 				if err != nil {
 					return err
 				}
-				if !authorized {
-					return fmt.Errorf("%w: managed task %s no longer authorizes head %s",
-						ErrConflict, got.TaskID, got.Head)
+				switch auth {
+				case mergeQueueTaskWaiting, mergeQueueTaskPeerWaits:
+					// a fresh claim may never start on a parked member —
+					// peer-wait retention is bound to the recorded batch
+					if !haveWaiting {
+						waitingTask, haveWaiting = got, true
+					}
+				case mergeQueueTaskRevoked:
+					if !haveRevoked {
+						revokedTask, haveRevoked = got, true
+					}
 				}
+			}
+			if haveRevoked {
+				return fmt.Errorf("%w: managed task %s no longer authorizes head %s",
+					ErrConflict, revokedTask.TaskID, revokedTask.Head)
+			}
+			if haveWaiting {
+				return fmt.Errorf("%w: task %s parks on an external wait for head %s and does not authorize the claim yet",
+					ErrMergeQueueWaiting, waitingTask.TaskID, waitingTask.Head)
 			}
 			for _, got := range stored {
 				if _, err := tx.Exec(`UPDATE merge_queue SET state=?, base=?, candidate=?, reason=''

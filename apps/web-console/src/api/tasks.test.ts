@@ -163,6 +163,44 @@ describe('parseTasksSnapshot', () => {
   })
 })
 
+describe('external_wait overlay (issue #454 client compatibility)', () => {
+  const WAIT = {
+    phase: 'review',
+    class: 'retryable',
+    reason: 'review wait: transient reviewer outage',
+    attempts: 2,
+    first_failed_at: '2026-02-10T09:00:00Z',
+    next_attempt_at: '2026-02-10T09:05:00Z',
+  }
+
+  it('parses a queued task that carries the overlay from a snapshot or task.updated SSE frame', () => {
+    // The list snapshot and the task.updated SSE payload share parseTaskRecord:
+    // one validated record covers both transports.
+    const queued = { ...TASK, state: 'queued', branch: '', external_wait: WAIT }
+    expect(parseTaskRecord(queued)).toMatchObject({ state: 'queued', external_wait: WAIT })
+    expect(parseTasksSnapshot({ tasks: [queued], stream_cursor: '12' }).tasks[0]).toMatchObject({
+      external_wait: WAIT,
+    })
+  })
+
+  it('keeps the omitted-overlay shape exactly as today', () => {
+    for (const external_wait of [undefined, null]) {
+      expect(parseTaskRecord({ ...TASK, state: 'queued', external_wait })?.external_wait).toBeUndefined()
+    }
+    expect(parseTaskRecord({ ...TASK })?.external_wait).toBeUndefined()
+  })
+
+  it('drops a malformed overlay without rejecting the task', () => {
+    const malformed = ['review', 42, [], { ...WAIT, attempts: '2' }, { ...WAIT, phase: '' }, { phase: 'review' }]
+    for (const external_wait of malformed) {
+      const task = parseTaskRecord({ ...TASK, state: 'queued', external_wait })
+      expect(task).toBeDefined()
+      expect(task?.external_wait).toBeUndefined()
+      expect(task?.state).toBe('queued')
+    }
+  })
+})
+
 describe('fetchTasks', () => {
   afterEach(() => {
     vi.useRealTimers()

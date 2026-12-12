@@ -718,7 +718,11 @@ func TestPublisherUntrustedEvidenceFallsBackToMetadata(t *testing.T) {
 		event.TaskID, event.Kind, event.Key, event.Round = task.ID, store.AuditReview, "review/run=9", 9
 		event.Decision = store.AuditApprove
 		body = ""
-		p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8)()
+		stages := p.prepareReview(t.Context(), event, config.Repo{Repo: "org/repo"}, 8, false)
+		if len(stages) != 1 || stages[0].stage != store.AuditStageComment {
+			t.Fatalf("version %d planned %d stages, want the single comment stage", event.Version, len(stages))
+		}
+		_ = stages[0].write(t.Context())
 		if !strings.Contains(body, "Reviewer run: 9") || strings.Contains(body, "old body") || strings.Contains(body, "/pull/") {
 			t.Errorf("version %d rendered non-static body: %q", event.Version, body)
 		}

@@ -57,8 +57,14 @@ func inspectProcessWithReadFile(pid int, readFile func(string) ([]byte, error)) 
 		return procState{}, err
 	}
 	start := fields[19]
+	// A task sampled between death and its reaping release carries its
+	// exact recorded identity in one of two terminal states: 'Z'
+	// (EXIT_ZOMBIE) or 'X' (EXIT_DEAD). Both are terminated and must
+	// classify as zombie so neither can ever count as a live, recoverable
+	// run; the 'X' window is observable when the parent-context release
+	// lags the exit under load.
 	return procState{
-		zombie: fields[0] == "Z",
+		zombie: fields[0] == "Z" || fields[0] == "X",
 		marker: "linux/" + id + "/" + start,
 	}, nil
 }

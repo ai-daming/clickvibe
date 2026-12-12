@@ -108,6 +108,30 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('fetchTaskDetail', () => {
+  it('normalizes the external_wait overlay and degrades a malformed one to absent', async () => {
+    const WAIT = {
+      phase: 'review',
+      class: 'retryable',
+      reason: 'review wait: transient reviewer outage',
+      attempts: 2,
+      first_failed_at: '2026-02-10T09:00:00Z',
+      next_attempt_at: '2026-02-10T09:05:00Z',
+    }
+    const { fetchImpl } = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued', external_wait: WAIT }))
+    await expect(fetchTaskDetail(DETAIL.id, fetchImpl)).resolves.toMatchObject({ state: 'queued', external_wait: WAIT })
+    const dropped = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued', external_wait: 'review' }))
+    await expect(fetchTaskDetail(DETAIL.id, dropped.fetchImpl)).resolves.toMatchObject({
+      state: 'queued',
+      external_wait: undefined,
+    })
+    // Omitted overlay: exactly the pre-#454 shape.
+    const omitted = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued' }))
+    await expect(fetchTaskDetail(DETAIL.id, omitted.fetchImpl)).resolves.toMatchObject({
+      state: 'queued',
+      external_wait: undefined,
+    })
+  })
+
   it.each([
     {
       branch: 'work/270',

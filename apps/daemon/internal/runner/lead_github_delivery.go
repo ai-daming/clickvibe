@@ -235,7 +235,15 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 	// lossy-only matches fail closed without any write.
 	desired, err := resolveLeadDeliveryText(actual, row, repo.Repo, task)
 	if err != nil {
-		if recovering && row.Candidate != "" {
+		// A moved or unverifiable remote field is evidence conflict. On the
+		// manual and legacy recovery admission the plan is retired back to
+		// the Lead here; on an automatic wait-episode admission (issue #454
+		// acceptance c) the row stays pending so the caller's reconcile
+		// pause preserves the recorded operation and its evidence, and the
+		// episode-backed task is never treated as permission to retire or
+		// rewrite anything. The caller (recoverEffect) applies the same
+		// episode condition to its handback routing.
+		if recovering && row.Candidate != "" && !episodeBackedRecovery(*task) {
 			message := "GitHub metadata recovery observed different remote content. Recheck it before proposing an edit."
 			if errors.Is(err, errLeadMetadataAmbiguous) {
 				message = "GitHub metadata recovery could not verify the recorded plan against the authoritative text. Propose it again from the current remote text."
@@ -359,6 +367,58 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 	return nil
 }
 
+// episodeBackedRecovery reports whether the persisted row proves that the
+// current attempt continues a durable external-wait episode (issue #454):
+// the episode exists only between a park on a classed external failure and
+// its end on proven progress, a deterministic reconcile pause or a terminal
+// state, and the parked overlay and due stamp are absent only on an
+// admitted attempt (the claim clears them; a parked row keeps them). It is
+// the shared evidence behind both automatic-recovery decisions: the replay
+// authorization (externalWaitEpisodeRecovery) and the preserve-on-conflict
+// handling in recoverEffect, so a pause, a deterministic failure or a
+// terminal row — all of which drop the episode — is never classified as
+// permission. Callers pair it with their own recovering/journal binding
+// checks; it never loosens an authorization on its own.
+func episodeBackedRecovery(current store.Task) bool {
+	return current.WaitEpisode != nil &&
+		current.ExternalWait == nil && current.WaitDue.IsZero()
+}
+
+// externalWaitEpisodeRecovery reports whether an admitted recovery of the
+// recorded update_github_metadata operation carries the verified durable
+// external-wait episode that substitutes for the explicit recovery
+// confirmation (issue #454). Every condition reads the transaction-fresh
+// persisted row; anything unproven stays refused, so a pause or a conflict
+// is never classified as permission:
+//
+//   - recovering binds this bind to the recovery admission of exactly the
+//     recorded operation: the caller already enforced PendingEffect ==
+//     "update_github_metadata:<head>" and bound.Candidate == head, so the
+//     episode can only authorize replaying this exact journal at this
+//     exact candidate;
+//   - the durable wait episode (task.WaitEpisode) exists only between a
+//     park on a classed external failure and its end on proven progress,
+//     a deterministic reconcile pause or a terminal state (the store
+//     clears it on every such save), so a task paused for a human — with
+//     its episode dropped — keeps requiring /resume --confirm, and a
+//     plain /resume of such a pause is never enough;
+//   - the parked overlay and due stamp are absent, i.e. the task is
+//     mid-attempt after the wait's automatic admission (or a human resume
+//     of the same parked wait), not still parked in the queue;
+//   - the immutable journal carries the resolved-target digest recorded at
+//     the uncertain bind, which the caller's resolver already re-proved
+//     against the authoritative read-back: the accepted original baseline
+//     matches (or carries the proven baseline proof) and the reconstructed
+//     desired payload digests to exactly that journal record.
+//
+// The authorization, generation, branch, repository, candidate and base
+// gates around this call are unchanged, and the explicit actions (/resume
+// --confirm, /resolve-unmerged) and merge semantics keep their existing
+// behavior everywhere else.
+func externalWaitEpisodeRecovery(recovering bool, current store.Task, bound store.LeadGitHubEditRow) bool {
+	return recovering && episodeBackedRecovery(current) && bound.ResolvedTargetDigest != ""
+}
+
 // bindLeadEdit journals the write intent durably BEFORE the write: one
 // transaction compare-and-sets the task row onto the exact
 // update_github_metadata:<head> effect (never overwriting a pending effect
@@ -366,7 +426,9 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 // records the exact resolved payload, so an uncertain-write recovery can
 // prove that content even after the write replaced the baseline. A row
 // already bound to a candidate is an uncertain earlier attempt: the replay
-// proceeds only under the exact live explicit recovery authorization.
+// proceeds only under the exact live explicit recovery authorization, or —
+// for an admitted recovery of the same recorded operation — under the
+// verified durable external-wait episode (see externalWaitEpisodeRecovery).
 func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string,
 	row store.LeadGitHubEditRow, recovering bool, desired string) error {
 	effect := reconcile.Effect{Kind: reconcile.UpdateGitHubMetadata, Identity: head}
@@ -423,7 +485,7 @@ func (e *Engine) bindLeadEdit(ctx context.Context, task *store.Task, head string
 			if bound.Candidate != head {
 				return fmt.Errorf("%w: %s edit is bound to a different candidate", store.ErrLeadEditConflict, row.Field)
 			}
-			if !effect.Authorizes(current.ReconcileAction) {
+			if !effect.Authorizes(current.ReconcileAction) && !externalWaitEpisodeRecovery(recovering, current, *bound) {
 				return fmt.Errorf("replaying the uncertain %s write requires the explicit recovery confirmation", row.Field)
 			}
 		}

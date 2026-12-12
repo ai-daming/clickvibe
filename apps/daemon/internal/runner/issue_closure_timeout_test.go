@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,11 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -95,21 +92,6 @@ func fireDeadlineWhenFileAppears(t *testing.T, trigger *triggerDeadline, signal 
 		time.Sleep(50 * time.Millisecond)
 		trigger.fire(context.DeadlineExceeded)
 	}()
-}
-
-type closureComments struct {
-	bodies []string
-}
-
-func (f *closureComments) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
-
-func (f *closureComments) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
-	return nil, nil
-}
-
-func (f *closureComments) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
-	f.bodies = append(f.bodies, body)
-	return github.Comment{ID: 1, Author: "bot", Body: body}, nil
 }
 
 func TestIssueClosureTimeoutPersistsReconciliationReason(t *testing.T) {
@@ -208,66 +190,38 @@ exec sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.State != store.Reconcile || stored.ResumeState != store.Merging ||
-		stored.PendingEffect != "close_issue:"+head || stored.ReconcileAction != "" {
-		t.Fatalf("wrong closure reconciliation state: %+v", stored)
+	// A waitable closure timeout on an uncertain remote write parks the task
+	// for the automatic admission (issue #454): the queued merge shape keeps
+	// the journaled close_issue effect and the pinned merge phase, and the
+	// ordinary resume action carries no explicit consent.
+	if stored.State != store.Queued || stored.ResumeState != store.Merging ||
+		stored.PendingEffect != "close_issue:"+head || stored.ReconcileAction != "resume" {
+		t.Fatalf("wrong closure wait state: %+v", stored)
 	}
-	// The persisted reason keeps the closure phase and the folded, redacted
-	// timeout diagnostic on one durable line: the actionable deadline and
-	// connection-reset facts stay, the credential capture never crosses.
+	wait := stored.ExternalWait
+	if wait == nil || wait.Class != store.WaitClassWaitable || wait.Phase != store.Merging || wait.Attempts != 1 {
+		t.Fatalf("closure wait overlay = %+v", wait)
+	}
+	if stored.WaitEpisode == nil || stored.WaitDue != wait.NextAttemptAt || wait.NextAttemptAt.IsZero() {
+		t.Fatalf("closure wait episode/due = %+v / %s", stored.WaitEpisode, stored.WaitDue)
+	}
+	// The persisted reason keeps the folded, redacted timeout diagnostic on
+	// one durable line: the actionable deadline and connection-reset facts
+	// stay, the credential capture never crosses.
 	for _, want := range []string{"close source issue after PR merge", "context deadline exceeded",
 		"connection reset after sending PATCH"} {
-		if !strings.Contains(stored.ReconcileReason, want) {
-			t.Fatalf("persisted reason lost %q: %q", want, stored.ReconcileReason)
+		if !strings.Contains(wait.Reason, want) {
+			t.Fatalf("persisted reason lost %q: %q", want, wait.Reason)
 		}
 	}
-	if strings.ContainsAny(stored.ReconcileReason, "\r\n") ||
-		strings.Contains(stored.ReconcileReason, "Bearer") ||
-		strings.Contains(stored.ReconcileReason, "ghp_") {
+	if strings.ContainsAny(wait.Reason, "\r\n") ||
+		strings.Contains(wait.Reason, "Bearer") ||
+		strings.Contains(wait.Reason, "ghp_") {
 		t.Fatal("persisted reason lost the closure phase or sanitized timeout diagnostic")
 	}
-	attention, err := db.OpenAttention(ctx, task.ID)
-	if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != stored.ReconcileReason {
-		t.Fatalf("persisted reason did not reach the reconciliation prompt (error = %v)", err)
-	}
-	// The pause evidence is bound to the attention's exact (current) task
-	// revision, and the rendered comment retains the safe typed cause plus
-	// the valid instructions for the pending issue-closure operation.
-	if attention.Revision != stored.Revision {
-		t.Fatalf("reconcile evidence revision %d does not match the current task revision %d",
-			attention.Revision, stored.Revision)
-	}
-	// The reserved versioned ref on the current attention revision carries
-	// the merging phase and the safe typed timeout cause.
-	phase, bound, ok := audit.PauseEvidence(attention)
-	if !ok || phase != store.Merging {
-		t.Fatalf("PauseEvidence ok=%v phase=%q, want the merging phase bound to the current ref", ok, phase)
-	}
-	if !strings.Contains(bound.String(), "cancel=deadline") ||
-		!strings.Contains(bound.String(), "connection reset after sending PATCH") ||
-		strings.Contains(bound.String(), "ghp_") {
-		t.Fatalf("current-ref cause lost the safe timeout diagnostic: %q", bound.String())
-	}
-	comments := &closureComments{}
-	poller := &hitl.Poller{Store: db, GitHub: comments,
-		Resolve: func(context.Context, string) (config.Repo, error) {
-			return config.Repo{Repo: repo.Repo, Enabled: true, GitHubCommentFeedback: true,
-				AuthorizedResponders: []string{"maintainer"}}, nil
-		}}
-	if err := poller.Tick(ctx); err != nil || len(comments.bodies) != 1 {
-		t.Fatalf("reconcile comment: %v, %d", err, len(comments.bodies))
-	}
-	body := comments.bodies[0]
-	for _, want := range []string{"Phase: Merge", "cancel=deadline", "connection reset after sending PATCH",
-		"recover the source issue closure", "`/resume`", "`/cancel`",
-		fmt.Sprintf("<!-- clickvibe:attention id=%d rev=%d kind=reconcile_required -->", attention.ID, attention.Revision)} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("rendered comment lost %q: %q", want, body)
-		}
-	}
-	for _, banned := range []string{"ghp_", "[withheld:", "`/resolve-unmerged`", "/retry-merge", "close_issue:"} {
-		if strings.Contains(body, banned) {
-			t.Fatalf("rendered comment leaked or misprojected %q: %q", banned, body)
-		}
+	// An external wait needs no human attention: no reconcile todo, no pause
+	// evidence, and no milestone for the notification consumers.
+	if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("closure wait produced an attention (error = %v)", err)
 	}
 }
