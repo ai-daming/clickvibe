@@ -588,21 +588,66 @@ func TestGuardedCancelGuardsNonWaitingShapes(t *testing.T) {
 
 // A malformed wait_first_failed_at is invalid input, not a conflict: the
 // request never reaches the shape guards, and the parked row stays
-// untouched.
+// untouched. The reply is one fixed bounded message — time.Parse's own
+// error quotes the raw input, so it is never echoed back.
 func TestGuardedCancelMalformedInstantIsInvalid(t *testing.T) {
 	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
 	for _, body := range []string{
 		`{"wait_first_failed_at":"not-an-instant"}`,
 		`{"wait_first_failed_at":"2026-02-30T00:00:00Z"}`,
+		// A parsed multiline string with marker text: the rejected reply
+		// must stay fixed and must not quote any of it.
+		`{"wait_first_failed_at":"before\\u000Aafter secret"}`,
 	} {
-		if _, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, []byte(body)); !errors.Is(err, ErrInvalid) {
+		_, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, []byte(body))
+		if !errors.Is(err, ErrInvalid) {
 			t.Fatalf("guarded cancel %s = %v, want ErrInvalid", body, err)
+		}
+		if !strings.HasSuffix(err.Error(), "wait_first_failed_at is not a valid RFC3339Nano instant") {
+			t.Fatalf("validation reply is not the fixed bounded message: %v", err)
+		}
+		for _, leaked := range []string{"before", "secret", "\n"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Fatalf("validation reply echoed the raw input (%q): %v", leaked, err)
+			}
 		}
 	}
 	got, err := db.Task(ctx, parked.ID)
 	if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
 		got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(failedAt) {
 		t.Fatalf("invalid instant mutated the parked row: %+v err=%v", got, err)
+	}
+}
+
+// Presence validation: the contract validates the field whenever it is
+// present — explicit null, an empty string and non-string values are
+// invalid input, never a silent fall-through to the unrestricted legacy
+// cancel. Every rejection happens before any mutation, which the follow-up
+// legacy cancel on the same parked row proves: the row that every rejected
+// payload left untouched cancels without the member exactly as before.
+func TestGuardedCancelPresenceValidationRejectsBeforeMutation(t *testing.T) {
+	ctx, db, parked, failedAt := parkedWaitFixture(t, store.WaitClassWaitable)
+	for _, body := range []string{
+		`{"wait_first_failed_at":null}`,
+		`{"wait_first_failed_at":""}`,
+		`{"wait_first_failed_at":123}`,
+		`{"wait_first_failed_at":true}`,
+		`{"wait_first_failed_at":{"instant":"2026-01-02T15:04:05Z"}}`,
+	} {
+		_, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, []byte(body))
+		if !errors.Is(err, ErrInvalid) || errors.Is(err, store.ErrConflict) {
+			t.Fatalf("present-but-invalid %s = %v, want ErrInvalid", body, err)
+		}
+		got, err := db.Task(ctx, parked.ID)
+		if err != nil || got.State != store.Queued || got.ExternalWait == nil ||
+			got.WaitEpisode == nil || !got.WaitEpisode.FirstFailedAt.Equal(failedAt) {
+			t.Fatalf("rejected payload %s mutated the parked row: %+v err=%v", body, got, err)
+		}
+	}
+	// Omission is still the legacy path on the same, provably unchanged row.
+	cancelled, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
+	if err != nil || cancelled.State != store.Cancelled || cancelled.ExternalWait != nil {
+		t.Fatalf("legacy cancel after rejections: %+v err=%v", cancelled, err)
 	}
 }
 

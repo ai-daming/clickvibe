@@ -1024,8 +1024,10 @@ paths:
         external_wait_episode.first_failed_at 的 RFC3339Nano 时刻。仅当任务当前真正停靠在
         外部等待上（queued 且存在 external_wait 覆盖层与持久化下次尝试时刻）且持久化 episode
         的首次失败时刻与该值完全一致时才取消；已结束、活跃尝试、普通排队、仅携带待决效果日志
-        而未停靠、或 episode 已变化（时刻不一致）的任务返回 409 conflict 且不做任何修改；时刻
-        格式非法返回 400。不携带该字段的 cancel 保持原有守护，带键重放行为不变。
+        而未停靠、或 episode 已变化（时刻不一致）的任务返回 409 conflict 且不做任何修改。该键
+        一旦出现即被校验：null、空串、非字符串或时刻格式非法均返回 400 且不做任何修改，不会
+        退回无守护取消，校验消息为固定的有界文本、不回显原始输入；仅完全省略该键时 cancel
+        保持原有守护，带键重放行为不变。
       operationId: postTaskAction
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -2026,9 +2028,10 @@ components:
           format: date-time
           description: |
             可选，仅 cancel 读取（issue #455）：任务详情 external_wait_episode.first_failed_at
-            的 RFC3339Nano 时刻。携带时取消受守护：仅真正停靠的外部等待且持久化 episode 首次
-            失败时刻与该值完全一致时生效，否则 409 且不做任何修改；格式非法为 400。其他动作
-            忽略该字段；不携带时 cancel 保持原有行为。
+            的 RFC3339Nano 时刻。该键一旦出现（即使为 null 或空串）即被校验：null、空串、
+            非字符串或非法时刻均返回 400 且不做任何修改，不退回无守护取消；携带合法时刻时取消
+            受守护：仅真正停靠的外部等待且持久化 episode 首次失败时刻与该值完全一致时生效，
+            否则 409 且不做任何修改。其他动作忽略该字段；仅完全省略该键时 cancel 保持原有行为。
 
     TaskEnvelope:
       type: object

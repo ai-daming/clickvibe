@@ -46,7 +46,7 @@ func waitNoticeFixture(t *testing.T, failedAt time.Time) (context.Context, *stor
 	}
 	parked, err := db.ParkExternalWait(ctx, claimed, store.ExternalWaitPark{
 		Class: store.WaitClassWaitable, CauseKey: "transfer reset",
-		Reason: "fetch: connection was reset",
+		Reason:   "fetch: connection was reset",
 		FailedAt: failedAt, NextAttempt: now.Add(time.Hour),
 		ResumePhase: store.Running, ResumeAction: reconcile.Resume,
 	})
@@ -415,7 +415,7 @@ func TestParkedWaitProducesNoReconcileAttentionOrAudit(t *testing.T) {
 	}
 	if _, err := db.ParkExternalWait(ctx, claimed, store.ExternalWaitPark{
 		Class: store.WaitClassWaitable, CauseKey: "transfer reset",
-		Reason: "fetch: connection was reset",
+		Reason:   "fetch: connection was reset",
 		FailedAt: now.Add(-30 * time.Minute), NextAttempt: now.Add(time.Hour),
 		ResumePhase: store.Running, ResumeAction: reconcile.Resume,
 	}); err != nil {
@@ -459,7 +459,6 @@ func TestParkedWaitProducesNoReconcileAttentionOrAudit(t *testing.T) {
 		t.Fatalf("noticed wait produced attentions: %+v (%v)", open, err)
 	}
 }
-
 
 // flipResolver counts Resolve calls and hands out the caller's snapshots in
 // order, so a repository gate can flip deterministically between the pass
