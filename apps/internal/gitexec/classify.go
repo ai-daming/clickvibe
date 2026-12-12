@@ -85,6 +85,13 @@ var (
 		// Connection resets, timeouts and temporary name resolution failures.
 		regexp.MustCompile(`(?i)connection (?:was )?reset`),
 		regexp.MustCompile(`(?i)(?:operation|connection) timed out`),
+		// The low-speed abort the shared transport stall configuration
+		// triggers when a transfer receives no data (verified with git 2.53
+		// and curl 8.18.0): pre-body it surfaces as a fatal access record,
+		// mid-transfer as an error record with curl_result = 28. Both name
+		// the lack of progress itself, so the line alone is the waitable
+		// evidence.
+		regexp.MustCompile(`(?i)\boperation too slow\b`),
 		regexp.MustCompile(`(?i)failed to connect\b.*timed out`),
 		regexp.MustCompile(`(?i)proxy connect.*timed out`),
 		regexp.MustCompile(`(?i)could not resolve host`),

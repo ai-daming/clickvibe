@@ -52,6 +52,13 @@ func TestClassifyEvidenceThreeClasses(t *testing.T) {
 		{"name resolution", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Could not resolve host: github.com\n", FailureWaitable},
 		{"mid-transfer disconnect", "fetch-pack: unexpected disconnect while reading sideband packet\n", FailureWaitable},
 		{"gnutls truncation", "error: RPC failed; curl 56 GnuTLS recv error (-9): Error decoding a received TLS packet.\n", FailureWaitable},
+		// The transport stall's own record, in the two framings git 2.53 and
+		// curl 8.18.0 actually print (verified against a stalling dumb-HTTP
+		// object GET and a stalling smart-HTTP service request): pre-body the
+		// fatal access record, mid-transfer the error record with the curl
+		// result. The lack of progress itself is the waitable evidence.
+		{"stall before body", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Operation too slow. Less than 1 bytes/sec transferred the last 90 seconds\n", FailureWaitable},
+		{"stall mid-transfer", "error: Operation too slow. Less than 1 bytes/sec transferred the last 90 seconds (curl_result = 28, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n", FailureWaitable},
 		// The port number in a refused connection is not proxy authentication
 		// evidence.
 		{"connect refused on port 407", "Failed to connect to proxy.invalid port 407 after 10 ms: Connection refused\n", FailureWaitable},
