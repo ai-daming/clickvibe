@@ -248,6 +248,16 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
+	// Durable audit redelivery (issue #454) follows the same live policy as
+	// the engine's parks and the scheduler's parking: one read of the
+	// committed hot baseline per wait, so a reload moves the audit schedule
+	// too. The method value alone would freeze the startup snapshot, so the
+	// closure re-reads the published baseline like runtime.ExternalBackoff.
+	// Set exactly once here, before the Run goroutine below starts, and
+	// never mutated afterwards: no writer races the dispatcher's reads.
+	publisher.ExternalBackoff = func(attempt int) time.Duration {
+		return repos.Baseline().ExternalBackoffDelay(attempt)
+	}
 	// Admission and execution stop first. Cancel any in-flight audit POST
 	// and join its owner before serve returns and run closes the database.
 	publishCtx, stopPublisher := context.WithCancel(context.Background())
@@ -300,7 +310,9 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	// Runtime-owned wiring: the engine's wait schedule and the scheduler's
 	// parking (runtime.StartOwned) resolve through one method reading the
 	// committed hot baseline, and the observe loop owns the wait-notice
-	// trigger. The audit publisher's own redelivery wiring follows separately.
+	// trigger. The audit publisher's durable redelivery shares that same
+	// live baseline policy through the closure wired at its construction
+	// above.
 	engine.DrainMode = runtime.DrainMode
 	engine.ExternalBackoff = runtime.ExternalBackoff
 
