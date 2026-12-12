@@ -23,7 +23,11 @@ import (
 // automatic ownership — a classed unknown-outcome failure parks through the
 // real failure gate, the due Claim re-admits the task through the real
 // admission path carrying the ordinary resume action, and recoverEffect
-// settles the journal from the remote read-back. The existing recoverEffect
+// settles the journal from the remote read-back. For the metadata journal
+// the ordinary automatic replay of a write proven absent is authorized by
+// the verified durable wait episode (externalWaitEpisodeRecovery); the
+// explicit actions (/resume --confirm, /resolve-unmerged) keep their
+// existing behavior everywhere else, including after a deterministic pause. The existing recoverEffect
 // tests (TestResumeDeliveryEffects, TestPRBodyWriteReconciliation,
 // TestLeadGitHubMetadata*) reach the same reconciliation only after a human
 // /resume; the failure→wait→due-claim cycle they omit is exactly what this
@@ -85,6 +89,9 @@ type waitRecoveryHost struct {
 	issueEditTries   int
 	issueEditLostAck bool
 	issueEditDropped bool
+	// issueEditFail4xx models a deterministic GitHub rejection: the write
+	// is refused without mutating the remote and never resolves by waiting.
+	issueEditFail4xx bool
 
 	// issueReadFailures fails the next issue reads waitably, modelling the
 	// outage window in which neither the write acknowledgement nor the
@@ -135,6 +142,9 @@ func (h *waitRecoveryHost) UpdatePRTitle(_ context.Context, _ config.Repo, numbe
 
 func (h *waitRecoveryHost) UpdateIssueBody(_ context.Context, repo config.Repo, number int, body string) error {
 	h.issueEditTries++
+	if h.issueEditFail4xx {
+		return gitexec.WithFailureClass(fmt.Errorf("update issue: HTTP 422: validation failed"), gitexec.FailureDeterministic)
+	}
 	if h.issueEditDropped || h.issueEditLostAck {
 		// The immediate read-back hits the same outage window.
 		h.issueReadFailures = 1
@@ -275,6 +285,33 @@ func (f *waitRecoveryFixture) faultedDelivery() store.Task {
 		f.t.Fatalf("faulted delivery did not park: %v", err)
 	}
 	return f.taskNow()
+}
+
+// confirmResume sends the literal /resume --confirm through the real HITL
+// apply, citing the live reconcile attention and revision exactly like the
+// control surface does, so the queued explicit confirmation is the genuine
+// human authorization encoding.
+func (f *waitRecoveryFixture) confirmResume(t *testing.T) {
+	t.Helper()
+	attention, err := f.db.OpenAttention(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := f.taskNow()
+	payload := fmt.Sprintf(`{"text":%q,"attention_id":%d,"revision":%d}`,
+		reconcile.ConfirmCommandText, attention.ID, task.Revision)
+	var final store.Task
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		var err error
+		final, err = hitl.Apply(f.ctx, tx, f.taskID, "resume", "control_api", []byte(payload))
+		return err
+	}); err != nil {
+		t.Fatalf("hitl /resume --confirm: %v", err)
+	}
+	if final.ReconcileAction == "" || final.State != store.Queued {
+		t.Fatalf("/resume --confirm did not queue the explicit recovery: state=%s action=%q",
+			final.State, final.ReconcileAction)
+	}
 }
 
 // requireWaitPark pins the durable parked shape of an unknown-outcome write:
@@ -613,17 +650,11 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 		requireNoConsentLeak(t, final)
 	})
 
-	t.Run("update_github_metadata/absent-defers-to-the-explicit-consent-gate", func(t *testing.T) {
-		// Evidence for a concrete production gap found while building this
-		// matrix (issue #454 AC 2b vs Daemon design §8.1): a metadata write
-		// proven ABSENT cannot replay under automatic ownership. bindLeadEdit
-		// still requires the explicit resume_confirm for a candidate-bound
-		// uncertain row — exactly the authorization the external-wait park
-		// deliberately replaces with the ordinary resume — so the recheck
-		// pauses instead of replaying once. push, create_pr and
-		// update_pr_body all replay above under the same ordinary resume.
-		// Reported to the Lead; this pins today's routing until a formal
-		// scope update decides.
+	t.Run("update_github_metadata/absent-replays-once-under-gates", func(t *testing.T) {
+		// The fix for the gap this matrix originally reported (issue #454
+		// AC 2b): a metadata write proven ABSENT replays exactly once under
+		// the ordinary resume, because the admitted recovery of the same
+		// recorded operation carries the verified durable wait episode.
 		f := newWaitRecoveryFixture(t)
 		f.faultHost.issueEditDropped = true
 		head := seedMetadataJournal(t, f)
@@ -631,22 +662,108 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 		parked := f.runRecovery(f.reclaim())
 		requireWaitPark(f, parked, store.Running, "update_github_metadata:"+head, 2)
 
+		// The outage ends before the next due recheck.
+		f.faultHost.issueEditDropped = false
 		final := f.runRecovery(f.reclaim())
-		// The read-back proved the desired body absent, yet the replay is
-		// refused and the existing pause keeps the journal for a human.
-		if final.State != store.Reconcile || !strings.Contains(final.ReconcileReason, "explicit recovery confirmation") ||
-			final.PendingEffect != "update_github_metadata:"+head || f.faultHost.issueEditTries != 1 {
-			t.Fatalf("absent metadata write did not defer to the consent gate: state=%s reason=%q tries=%d",
-				final.State, final.ReconcileReason, f.faultHost.issueEditTries)
+		// The read-back proved the accepted baseline intact with the recorded
+		// target digest: exactly one gated replay delivers the intended
+		// content, and the delivery completes.
+		if f.faultHost.issueEditTries != 2 {
+			t.Fatalf("absent metadata write did not replay exactly once: tries=%d", f.faultHost.issueEditTries)
 		}
-		if f.faultHost.issueBody != "old body" {
-			t.Fatalf("the refused replay wrote anyway: %q", f.faultHost.issueBody)
+		if f.faultHost.issueBody != "new body text" || final.State != store.ReadyToMerge || final.PendingEffect != "" {
+			t.Fatalf("replayed issue edit did not settle: body=%q state=%s effect=%q",
+				f.faultHost.issueBody, final.State, final.PendingEffect)
 		}
 		rows := f.leadEditRows()
-		if len(rows) == 0 || rows[len(rows)-1].State != "pending" {
-			t.Fatalf("the refused replay did not keep the journal pending: %+v", rows)
+		if len(rows) == 0 || rows[len(rows)-1].State != "done" {
+			t.Fatalf("the replayed field was not recorded done: %+v", rows)
 		}
 		requireNoConsentLeak(t, final)
+	})
+
+	t.Run("update_github_metadata/read-back-outage-reparks-without-write", func(t *testing.T) {
+		// Missing-evidence guard: while the journal is bound and the wait
+		// episode active, a recheck that cannot read the field back waits
+		// again — it neither writes nor pauses, and the episode escalates.
+		f := newWaitRecoveryFixture(t)
+		f.faultHost.issueEditDropped = true // the write never landed; its read-back hit the same outage
+		head := seedMetadataJournal(t, f)
+
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_github_metadata:"+head, 2)
+		if f.faultHost.issueEditTries != 1 || f.faultHost.issueBody != "old body" {
+			t.Fatalf("the faulted attempt wrote: tries=%d body=%q", f.faultHost.issueEditTries, f.faultHost.issueBody)
+		}
+
+		// The next recheck hits a full read outage: the admission re-parks
+		// on attempt three with the journal untouched and zero writes.
+		f.faultHost.issueReadFailures = 1
+		parked = f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_github_metadata:"+head, 3)
+		if f.faultHost.issueEditTries != 1 || f.faultHost.issueBody != "old body" {
+			t.Fatalf("the outage recheck wrote: tries=%d body=%q", f.faultHost.issueEditTries, f.faultHost.issueBody)
+		}
+
+		// The outage ends: the same episode's next admission proves the
+		// write absent and replays exactly once.
+		f.faultHost.issueReadFailures = 0
+		f.faultHost.issueEditDropped = false
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.issueEditTries != 2 || f.faultHost.issueBody != "new body text" || final.State != store.ReadyToMerge {
+			t.Fatalf("the episode did not complete after the outage: tries=%d body=%q state=%s",
+				f.faultHost.issueEditTries, f.faultHost.issueBody, final.State)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	t.Run("update_github_metadata/legacy-deterministic-pause-still-requires-confirm", func(t *testing.T) {
+		// Legacy/manual guard for the same gate: a deterministic rejection
+		// ends the wait episode in the existing reconcile pause, and the
+		// ordinary /resume of that pause still refuses to replay the bound
+		// uncertain write — only /resume --confirm does. Human /resume and
+		// /resume --confirm behavior outside a verified wait episode is
+		// unchanged.
+		f := newWaitRecoveryFixture(t)
+		f.faultHost.issueEditFail4xx = true
+		head := seedMetadataJournal(t, f)
+
+		// The due recheck binds the journal, the write is rejected
+		// deterministically and the task pauses with the journal intact.
+		final := f.runRecovery(f.reclaim())
+		if final.State != store.Reconcile || !strings.Contains(final.ReconcileReason, "422") ||
+			final.PendingEffect != "update_github_metadata:"+head || f.faultHost.issueEditTries != 1 ||
+			final.WaitEpisode != nil {
+			t.Fatalf("the deterministic rejection did not pause and end the episode: state=%s reason=%q tries=%d episode=%+v",
+				final.State, final.ReconcileReason, f.faultHost.issueEditTries, final.WaitEpisode)
+		}
+
+		// A plain /resume re-admits the recovery, but the read-back's absent
+		// proof is never classified as permission: the replay is refused and
+		// the task pauses again with the journal kept.
+		f.hitl("resume", "/resume")
+		dbg := f.taskNow()
+		t.Logf("DBG after resume: state=%s resume=%s action=%q due=%s revision=%d", dbg.State, dbg.ResumeState, dbg.ReconcileAction, dbg.WaitDue, dbg.Revision)
+		resumed := f.claimQueued()
+		f.taskID = resumed.ID
+		refused := f.runRecovery(resumed)
+		if refused.State != store.Reconcile || !strings.Contains(refused.ReconcileReason, "explicit recovery confirmation") ||
+			refused.PendingEffect != "update_github_metadata:"+head || f.faultHost.issueEditTries != 1 {
+			t.Fatalf("the ordinary resume replayed the uncertain write: state=%s reason=%q tries=%d",
+				refused.State, refused.ReconcileReason, f.faultHost.issueEditTries)
+		}
+		requireNoConsentLeak(t, refused)
+
+		// Only the exact explicit confirmation replays it, once, to
+		// completion.
+		f.confirmResume(t)
+		f.faultHost.issueEditFail4xx = false
+		final = f.runRecovery(f.claimQueued())
+		if f.faultHost.issueEditTries != 2 || f.faultHost.issueBody != "new body text" ||
+			final.State != store.ReadyToMerge || final.PendingEffect != "" {
+			t.Fatalf("the explicit confirm did not replay exactly once: tries=%d body=%q state=%s effect=%q",
+				f.faultHost.issueEditTries, f.faultHost.issueBody, final.State, final.PendingEffect)
+		}
 	})
 
 	t.Run("merge-journal-under-automatic-resume-inspects-without-replay", func(t *testing.T) {
