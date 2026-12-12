@@ -41,6 +41,14 @@ type Identity struct {
 type Page struct {
 	Posts      []readPost `json:"posts"`
 	NextBefore int64      `json:"next_before,omitempty"`
+
+	deliver func()
+}
+
+func (page Page) Delivered() {
+	if page.deliver != nil {
+		page.deliver()
+	}
 }
 
 type readPost struct {
@@ -73,6 +81,8 @@ type request struct {
 type Service struct {
 	db      *store.Store
 	managed func(string) bool
+
+	onRead func(Identity, store.BoardOrigin, string, int, string, []int64)
 
 	mu     sync.Mutex
 	tokens map[string]Identity
@@ -161,19 +171,22 @@ func (s *Service) Handle(ctx context.Context, token string, raw json.RawMessage)
 	case "post":
 		return s.post(ctx, id, origin, req.Body)
 	case "read":
-		return s.read(ctx, origin.Repo, req)
+		return s.read(ctx, id, origin, req)
 	default:
 		return nil, fmt.Errorf("%w: operation", ErrBadRequest)
 	}
 }
 
+func (id Identity) boardID() string {
+	if id.Role == "reviewer" {
+		return strconv.FormatInt(id.RunID, 10)
+	}
+	return id.ActorID
+}
+
 func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigin, body string) (postResult, error) {
 	if len(body) == 0 || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return postResult{}, ErrBadBody
-	}
-	authorID := id.ActorID
-	if id.Role == "reviewer" {
-		authorID = strconv.FormatInt(id.RunID, 10)
 	}
 	post, err := s.db.InsertBoardPost(ctx, store.BoardPost{
 		Body:        body,
@@ -182,7 +195,7 @@ func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigi
 		TaskID:      id.TaskID,
 		AuthorRole:  id.Role,
 		AuthorLabel: origin.AuthorLabel,
-		AuthorID:    authorID,
+		AuthorID:    id.boardID(),
 	})
 	if err != nil {
 		return postResult{}, fmt.Errorf("%w: SQLite write failed", ErrInternal)
@@ -190,10 +203,10 @@ func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigi
 	return postResult{ID: post.ID}, nil
 }
 
-func (s *Service) read(ctx context.Context, defaultRepo string, req request) (Page, error) {
+func (s *Service) read(ctx context.Context, id Identity, origin store.BoardOrigin, req request) (Page, error) {
 	repo := req.Repo
 	if repo == "" {
-		repo = defaultRepo
+		repo = origin.Repo
 	} else if !s.managed(repo) {
 		return Page{}, ErrRepoForbidden
 	}
@@ -222,6 +235,7 @@ func (s *Service) read(ctx context.Context, defaultRepo string, req request) (Pa
 		posts = posts[:limit]
 		page.NextBefore = posts[limit-1].ID
 	}
+	ids := make([]int64, 0, len(posts))
 	page.Posts = make([]readPost, 0, len(posts))
 	for _, post := range posts {
 		display := post.AuthorLabel
@@ -229,6 +243,11 @@ func (s *Service) read(ctx context.Context, defaultRepo string, req request) (Pa
 			display = post.AuthorID
 		}
 		page.Posts = append(page.Posts, readPost{AuthorDisplay: display, BoardPost: post})
+		ids = append(ids, post.ID)
+	}
+	if s.onRead != nil {
+		deliver := s.onRead
+		page.deliver = func() { deliver(id, origin, repo, req.Issue, req.Query, ids) }
 	}
 	return page, nil
 }
@@ -276,7 +295,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			req.Before = n
 		}
-		page, err := s.read(ctx, origin.Repo, req)
+		page, err := s.read(ctx, id, origin, req)
 		s.serveResult(w, r, page, err)
 	case http.MethodPost:
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
@@ -313,5 +332,9 @@ func (s *Service) serveResult(w http.ResponseWriter, r *http.Request, result any
 	if r.Method == http.MethodPost {
 		w.WriteHeader(http.StatusCreated)
 	}
-	_ = json.NewEncoder(w).Encode(result)
+	if err := json.NewEncoder(w).Encode(result); err == nil {
+		if page, ok := result.(Page); ok {
+			page.Delivered()
+		}
+	}
 }

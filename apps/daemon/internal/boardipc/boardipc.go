@@ -273,10 +273,16 @@ func (ep *boardEndpoint) handle(ctx context.Context, id, claim, response string)
 		}
 	}
 	data, err = json.Marshal(resp)
-	if err != nil || len(data) > replyMax {
+	overLimit := err != nil || len(data) > replyMax
+	if overLimit {
 		data = []byte(`{"error":"reply exceeds the transport limit"}`)
 	}
-	writeAtomic(ep.root, response, data)
+	if err := writeAtomic(ep.root, response, data); err != nil || overLimit || resp.Result == nil {
+		return
+	}
+	if delivery, ok := result.(interface{ Delivered() }); ok {
+		delivery.Delivered()
+	}
 }
 
 // Open creates a private 0700 endpoint directory inside dir and registers it

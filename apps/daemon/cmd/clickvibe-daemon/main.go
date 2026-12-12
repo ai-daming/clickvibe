@@ -237,10 +237,11 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	var boardHTTP http.Handler
 	if cfg.BoardEnabled {
-		boardService := board.New(db, func(repo string) bool {
+		boardService, stopHistory := board.NewWithReadHistory(db, func(repo string) bool {
 			_, managed := cfg.FindRepo(repo)
 			return managed
 		})
+		defer stopHistory()
 		boardFiles := boardipc.NewServer()
 		defer boardFiles.Close()
 		agent.BoardSession = boardSession(boardService, boardFiles, binary)

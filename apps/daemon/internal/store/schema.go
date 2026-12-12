@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 28
+const schemaVersion = 29
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -904,6 +904,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 28:
+			if err := migrateV29(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1108,6 +1113,35 @@ func migrateV28(tx *Tx) error {
 		}
 	}
 	_, err := tx.Exec("PRAGMA user_version = 28")
+	return err
+}
+
+func migrateV29(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_reads (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	read_at INTEGER NOT NULL,
+	reader_role TEXT NOT NULL,
+	reader_id TEXT NOT NULL,
+	reader_label TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL,
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue INTEGER NOT NULL,
+	target_repo TEXT NOT NULL COLLATE NOCASE,
+	target_issue INTEGER NOT NULL,
+	query TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_reads_reader_idx ON board_reads(reader_role,reader_id,read_at,id);
+CREATE TABLE IF NOT EXISTS board_read_posts (
+	read_id INTEGER NOT NULL REFERENCES board_reads(id),
+	position INTEGER NOT NULL,
+	post_id INTEGER NOT NULL,
+	PRIMARY KEY (read_id, position)
+);
+CREATE INDEX IF NOT EXISTS board_read_posts_post_idx ON board_read_posts(post_id,read_id);`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`PRAGMA user_version = 29`)
 	return err
 }
 
