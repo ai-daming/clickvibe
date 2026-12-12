@@ -1,0 +1,565 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
+)
+
+// Durable external-wait substrate (issue #454). A task parked on a waitable
+// external failure keeps the legacy queued state and carries a persisted
+// client overlay, so unmodified clients see a normal queued task while
+// current clients render the optional external_wait member. The interrupted
+// phase is pinned in resume_state exactly like the other parked transitions.
+// Admission (Claim) is gated by the persisted due instant on every claim
+// path, including the queued merge priority, and a parked task holds no
+// concurrency slot because slot accounting only counts active states.
+//
+// The episode {class,attempts,first_failed_at,cause,...} is the durable
+// unit that survives admission: a claim is an attempt, not recovery, so
+// consecutive failures keep escalating the configured backoff and keep the
+// once-per-episode notice clock running. The episode clears on proven
+// progress (explicit clear), terminal states and reconcile pauses, and a
+// needs-human episode's group membership leaves only on those ends or on an
+// actionable cause change.
+
+// Wait failure classes accepted on a park. The values match the typed
+// classification carried by Git and GitHub CLI failures.
+const (
+	WaitClassWaitable   = "waitable"
+	WaitClassNeedsHuman = "needs_human"
+)
+
+// External event types. task.wait_needs_human is created once per durable
+// cause group; task.wait_needs_human_members carries that group's identity
+// and full membership on every actual join or leave, so readers that already
+// consumed the initial notice can update instead of seeing a second notice.
+// task.wait_notice is the once-per-episode informational notice.
+const (
+	EventWaitNeedsHuman       = "task.wait_needs_human"
+	EventWaitNeedsHumanMember = "task.wait_needs_human_members"
+	EventWaitNotice           = "task.wait_notice"
+)
+
+// maxWaitCauseRunes matches the bounded single-line cause the CLI adapters
+// already produce; the store applies it defensively so any caller stays
+// within the persisted bound.
+const maxWaitCauseRunes = 240
+
+// ExternalWait is the client-facing overlay of one parked wait. It is
+// present only while the task is parked in the queued state; admission
+// clears it so an active attempt is never exposed as currently waiting.
+type ExternalWait struct {
+	Phase         string    `json:"phase"`
+	Class         string    `json:"class"`
+	Reason        string    `json:"reason"`
+	Attempts      int       `json:"attempts"`
+	FirstFailedAt time.Time `json:"first_failed_at"`
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+}
+
+// WaitEpisode is the internal, non-public episode bookkeeping that survives
+// admission. FirstFailedAt starts the episode's notice clock; NoticeAt
+// records that the once-per-episode notice already fired, which restarts and
+// intervening attempts must not repeat.
+type WaitEpisode struct {
+	Class         string    `json:"class"`
+	CauseKey      string    `json:"cause_key"`
+	Reason        string    `json:"reason"`
+	Phase         string    `json:"phase"`
+	Attempts      int       `json:"attempts"`
+	FirstFailedAt time.Time `json:"first_failed_at"`
+	NoticeAt      time.Time `json:"notice_at"`
+}
+
+// WaitGroupMember is one task's entry in a persisted needs-human cause
+// group. Phase and Reason retain that member's own wait context.
+type WaitGroupMember struct {
+	TaskID string `json:"task_id"`
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+}
+
+// waitNeedsHumanEvent is the payload of both needs-human event types: the
+// per-group notice on creation and the membership updates that follow.
+type waitNeedsHumanEvent struct {
+	Group   string            `json:"group"`
+	Class   string            `json:"class"`
+	Cause   string            `json:"cause"`
+	Members []WaitGroupMember `json:"members"`
+}
+
+// waitNoticeEvent is the once-per-episode informational notice. For a task
+// currently mid-attempt (claimed but not yet parked again) NextAttemptAt
+// stays nil: there is no scheduled next attempt to report.
+type waitNoticeEvent struct {
+	TaskID        string     `json:"task_id"`
+	Phase         string     `json:"phase"`
+	Class         string     `json:"class"`
+	Reason        string     `json:"reason"`
+	Attempts      int        `json:"attempts"`
+	FirstFailedAt time.Time  `json:"first_failed_at"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+}
+
+// ExternalWaitPark names one park of an active task onto an external
+// failure. FailedAt and NextAttempt are explicit so tests pin the clock;
+// NextAttempt is the caller's now plus the configured backoff for the
+// resulting attempt (Config.ExternalBackoffDelay). ResumePhase and
+// ResumeAction are the caller's ordinary resume derivation: the phase the
+// automatic admission will restore and the ordinary queued action it will
+// carry. Explicit consent never passes through — anything but the ordinary
+// resume action is rejected, and any persisted explicit-consent marker is
+// replaced on park.
+type ExternalWaitPark struct {
+	Class        string
+	CauseKey     string
+	Reason       string
+	FailedAt     time.Time
+	NextAttempt  time.Time
+	ResumePhase  string
+	ResumeAction string
+}
+
+// waitGroupKey derives the stable group identity from the failure class and
+// the normalized actionable cause. Callers own the normalization: the key
+// input must already exclude per-task paths, timestamps and request ids, so
+// genuinely different repair targets stay in different groups.
+func waitGroupKey(class, causeKey string) string {
+	sum := sha256.Sum256([]byte(class + "\x00" + causeKey))
+	return hex.EncodeToString(sum[:])
+}
+
+// boundWaitCause folds control runes into spaces and caps the cause at the
+// shared single-line bound. Redaction remains the producer's duty; the store
+// only enforces the persisted shape.
+func boundWaitCause(cause string) string {
+	line := strings.Join(strings.Fields(
+		strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, cause)), " ")
+	runes := []rune(line)
+	if len(runes) <= maxWaitCauseRunes {
+		return line
+	}
+	const marker = "…"
+	keep := maxWaitCauseRunes - len([]rune(marker))
+	head := keep * 2 / 3
+	tail := keep - head
+	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+}
+
+func validWaitClass(class string) bool {
+	return class == WaitClassWaitable || class == WaitClassNeedsHuman
+}
+
+// validResumePhase names the phases an automatic admission may restore. They
+// are exactly the active phases a park can interrupt.
+func validResumePhase(phase string) bool {
+	return phase == Running || phase == Reviewing || phase == Merging
+}
+
+// ParkExternalWait parks the caller's observed task snapshot onto an
+// external failure inside the caller's transaction, for finalization paths
+// that already hold ownership (scheduler finishTask and the runner's fail
+// path). Safety is checked against the reloaded row: the expected revision
+// and execution generation must both still match, so a concurrent claim or
+// a stale snapshot can never park a task it does not own. The park pins
+// ResumeState to park.ResumePhase, replaces any persisted explicit-consent
+// action with the ordinary one, preserves the pending-effect journal, and
+// emits the ordinary task.updated event with the overlay. A needs-human park
+// joins its cause group in the same transaction: the group's creation emits
+// one task.wait_needs_human, and an actual membership join emits the
+// membership-update event. No attention row is created.
+func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, error) {
+	current, err := tx.Task(expected.ID)
+	if err != nil {
+		return Task{}, err
+	}
+	if current.Revision != expected.Revision || current.ExecutionGeneration != expected.ExecutionGeneration {
+		return current, ErrConflict
+	}
+	// An active task parks from the failure of its own stage. A queued merge
+	// hand-off parks again when its Git lane fails waitably before the
+	// hand-off is admitted — that parked shape is the only queued state a
+	// park accepts, and it can only keep pinning the merge phase.
+	active := IsActive(current.State)
+	mergeParked := current.State == Queued && current.ResumeState == Merging
+	if !active && !mergeParked {
+		return current, ErrConflict
+	}
+	if !active && park.ResumePhase != Merging {
+		return current, ErrConflict
+	}
+	if !validWaitClass(park.Class) {
+		return current, fmt.Errorf("external wait class %q is not a wait failure class", park.Class)
+	}
+	if strings.TrimSpace(park.CauseKey) == "" || strings.ContainsFunc(park.CauseKey, unicode.IsControl) {
+		return current, fmt.Errorf("external wait cause key must be a normalized, single-line actionable cause")
+	}
+	if strings.TrimSpace(park.Reason) == "" {
+		return current, fmt.Errorf("external wait reason must carry the redacted cause")
+	}
+	if park.FailedAt.IsZero() || park.NextAttempt.IsZero() {
+		return current, fmt.Errorf("external wait park requires explicit failure and next-attempt instants")
+	}
+	if !validResumePhase(park.ResumePhase) {
+		return current, fmt.Errorf("external wait resume phase %q is not a resumable active phase", park.ResumePhase)
+	}
+	if park.ResumeAction != "" && park.ResumeAction != reconcile.Resume {
+		return current, fmt.Errorf("external wait resume action %q is not the ordinary resume action", park.ResumeAction)
+	}
+
+	// The episode continues across admissions: a claim is an attempt, not
+	// recovery. Only real progress, a terminal or deterministic pause, or an
+	// actionable cause change ends it.
+	previous := current.WaitEpisode
+	reason := boundWaitCause(park.Reason)
+	episode := WaitEpisode{
+		Class:    park.Class,
+		CauseKey: park.CauseKey,
+		Reason:   reason,
+		Phase:    park.ResumePhase,
+		Attempts: 1,
+	}
+	if previous != nil {
+		episode.Attempts = previous.Attempts + 1
+		episode.FirstFailedAt = previous.FirstFailedAt
+		episode.NoticeAt = previous.NoticeAt
+	} else {
+		episode.FirstFailedAt = park.FailedAt
+	}
+	parked := ExternalWait{
+		Phase:         park.ResumePhase,
+		Class:         park.Class,
+		Reason:        reason,
+		Attempts:      episode.Attempts,
+		FirstFailedAt: episode.FirstFailedAt,
+		NextAttemptAt: park.NextAttempt,
+	}
+	causeChanged := previous != nil &&
+		(previous.CauseKey != park.CauseKey || previous.Class != park.Class)
+
+	// The pending-effect journal survives: the next admission reconciles an
+	// uncertain remote write before replaying it. Explicit consent never
+	// rides an automatic admission, so the action is always the ordinary one.
+	current.ExternalWait = &parked
+	current.WaitEpisode = &episode
+	current.WaitDue = park.NextAttempt
+	current.State = Queued
+	current.ResumeState = park.ResumePhase
+	current.ReconcileAction = park.ResumeAction
+	if err := tx.SaveTask(&current); err != nil {
+		return current, err
+	}
+	if causeChanged && previous.Class == WaitClassNeedsHuman {
+		// The previous needs-human episode's group no longer lists this task.
+		if err := tx.waitGroupLeave(current.ID, previous.Class, previous.CauseKey, park.FailedAt); err != nil {
+			return current, err
+		}
+	}
+	if parked.Class == WaitClassNeedsHuman {
+		if err := tx.waitGroupJoin(current, parked, park.FailedAt); err != nil {
+			return current, err
+		}
+	}
+	return current, nil
+}
+
+// ParkExternalWait parks an active task onto an external failure in its own
+// transaction. The expected snapshot must carry the revision and execution
+// generation the caller verified; a conflict means the row moved and the
+// caller must re-read before deciding again.
+func (s *Store) ParkExternalWait(ctx context.Context, expected Task, park ExternalWaitPark) (Task, error) {
+	var parked Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		parked, err = tx.ParkExternalWait(expected, park)
+		return err
+	})
+	return parked, err
+}
+
+// RetryExternalWait advances one currently waiting task's next attempt to
+// now. Only a parked task is eligible: an active attempt is not waiting and
+// a fresh queued task never was. The state and pinned phase are unchanged,
+// so the execution generation is preserved.
+func (s *Store) RetryExternalWait(ctx context.Context, id string, now time.Time) (Task, error) {
+	var task Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		task, err = tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if task.ExternalWait == nil || task.WaitDue.IsZero() {
+			return ErrConflict
+		}
+		task.ExternalWait.NextAttemptAt = now
+		task.WaitDue = now
+		return tx.SaveTask(&task)
+	})
+	return task, err
+}
+
+// ClearWaitEpisode ends the wait episode on proven progress, inside the
+// caller's transaction. The expected snapshot must carry the revision and
+// execution generation the caller verified. Only an unparked task clears:
+// a parked wait ends through admission, retry scheduling, cancellation or
+// the deterministic pause paths. A needs-human episode's group membership
+// leaves in the same transaction.
+func (tx *Tx) ClearWaitEpisode(expected Task) (Task, error) {
+	current, err := tx.Task(expected.ID)
+	if err != nil {
+		return Task{}, err
+	}
+	if current.Revision != expected.Revision || current.ExecutionGeneration != expected.ExecutionGeneration {
+		return current, ErrConflict
+	}
+	if current.ExternalWait != nil || current.WaitDue != (time.Time{}) {
+		return current, ErrConflict
+	}
+	if current.WaitEpisode == nil {
+		return current, nil
+	}
+	episode := *current.WaitEpisode
+	current.WaitEpisode = nil
+	if err := tx.SaveTask(&current); err != nil {
+		return current, err
+	}
+	if episode.Class == WaitClassNeedsHuman {
+		if err := tx.waitGroupLeave(current.ID, episode.Class, episode.CauseKey, time.Now().UTC()); err != nil {
+			return current, err
+		}
+	}
+	return current, nil
+}
+
+// ClearWaitEpisode ends the wait episode on proven progress in its own
+// transaction, guarded by the caller's verified snapshot.
+func (s *Store) ClearWaitEpisode(ctx context.Context, expected Task) (Task, error) {
+	var cleared Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		cleared, err = tx.ClearWaitEpisode(expected)
+		return err
+	})
+	return cleared, err
+}
+
+// clearEpisodeForPause drops the wait bookkeeping when a save transitions a
+// task to a state that ends every episode: a terminal state or a
+// deterministic reconcile pause that hands control back to a human. A
+// needs-human episode's group membership leaves in the same transaction; a
+// leave failure fails the whole save like any other write in it.
+func (tx *Tx) clearEpisodeForPause(task *Task) error {
+	if task.WaitEpisode == nil {
+		return nil
+	}
+	episode := *task.WaitEpisode
+	task.ExternalWait = nil
+	task.WaitEpisode = nil
+	task.WaitDue = time.Time{}
+	if episode.Class != WaitClassNeedsHuman {
+		return nil
+	}
+	return tx.waitGroupLeave(task.ID, episode.Class, episode.CauseKey, time.Now().UTC())
+}
+
+// NoticeDueExternalWaits emits the once-per-episode notice for every task
+// whose episode has accumulated horizon since its first failure and whose
+// notice has not fired yet, stamping the episode in the same transaction.
+// Selection reads the episode rather than the parked overlay, so a due
+// claim at the one-hour boundary cannot swallow the notice: the stamp
+// survives the claim and the next evaluation fires. Each stamp write is
+// revision-checked without bumping the revision, so a concurrent park or
+// clear simply wins and the next evaluation re-checks. A restarted daemon
+// finds the stamp persisted and never repeats.
+func (s *Store) NoticeDueExternalWaits(ctx context.Context, now time.Time, horizon time.Duration) ([]Task, error) {
+	var noticed []Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		rows, err := tx.Query(`SELECT ` + taskFields + ` FROM tasks WHERE wait_episode_json<>''`)
+		if err != nil {
+			return err
+		}
+		tasks, err := collectTasks(rows)
+		if err != nil {
+			return err
+		}
+		for _, task := range tasks {
+			episode := task.WaitEpisode
+			if episode == nil || !episode.NoticeAt.IsZero() ||
+				now.Sub(episode.FirstFailedAt) < horizon {
+				continue
+			}
+			event := waitNoticeEvent{
+				TaskID:        task.ID,
+				Phase:         episode.Phase,
+				Class:         episode.Class,
+				Reason:        episode.Reason,
+				Attempts:      episode.Attempts,
+				FirstFailedAt: episode.FirstFailedAt,
+			}
+			if task.ExternalWait != nil {
+				next := task.ExternalWait.NextAttemptAt
+				event.NextAttemptAt = &next
+			}
+			episode.NoticeAt = now
+			encoded, err := encode(episode)
+			if err != nil {
+				return err
+			}
+			// Stamp without bumping the revision: the notice is episode
+			// bookkeeping, and the revision guard alone keeps the write from
+			// clobbering a concurrent park or clear.
+			result, err := tx.Exec(`UPDATE tasks SET wait_episode_json=? WHERE id=? AND revision=?`,
+				encoded, task.ID, task.Revision)
+			if err != nil {
+				return err
+			}
+			updated, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if updated == 0 {
+				continue
+			}
+			if err := tx.Event(EventWaitNotice, task.ID, event); err != nil {
+				return err
+			}
+			noticed = append(noticed, task)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return noticed, nil
+}
+
+// NextExternalWaitDue reports the earliest next-attempt instant across the
+// waiting tasks, for wake-up scheduling between claim polls. ok is false
+// when nothing is waiting.
+func (s *Store) NextExternalWaitDue(ctx context.Context) (time.Time, bool, error) {
+	var due int64
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COALESCE(MIN(wait_next_attempt_at),0) FROM tasks WHERE wait_next_attempt_at>0").Scan(&due)
+	if err != nil || due == 0 {
+		return time.Time{}, false, err
+	}
+	return fromNS(due), true, nil
+}
+
+// waitGroupJoin adds the task to its cause group in the caller's
+// transaction. Creating the group emits the single task.wait_needs_human
+// notice; an actual join afterwards emits the membership-update event with
+// the full persisted membership. An already-present member is a no-op, so
+// restarts and repeated parks never duplicate either event.
+func (tx *Tx) waitGroupJoin(task Task, parked ExternalWait, at time.Time) error {
+	key := waitGroupKey(parked.Class, task.WaitEpisode.CauseKey)
+	member := WaitGroupMember{TaskID: task.ID, Phase: parked.Phase, Reason: parked.Reason}
+	group, err := tx.loadWaitGroup(key)
+	if err != nil {
+		return err
+	}
+	if group == nil {
+		return tx.storeWaitGroup(key, parked.Class, task.WaitEpisode.CauseKey,
+			[]WaitGroupMember{member}, at, EventWaitNeedsHuman)
+	}
+	for _, existing := range group.members {
+		if existing.TaskID == task.ID {
+			return nil
+		}
+	}
+	return tx.storeWaitGroup(key, group.class, group.cause,
+		append(group.members, member), at, EventWaitNeedsHumanMember)
+}
+
+// waitGroupLeave removes the task from the named cause group. An actual
+// leave emits the membership-update event with the full remaining
+// membership; disbanding an emptied group emits it with an empty list so
+// readers drop the notice. A missing group or a non-member is a no-op
+// without an event.
+func (tx *Tx) waitGroupLeave(taskID, class, causeKey string, at time.Time) error {
+	key := waitGroupKey(class, causeKey)
+	group, err := tx.loadWaitGroup(key)
+	if err != nil {
+		return err
+	}
+	if group == nil {
+		return nil
+	}
+	remaining := make([]WaitGroupMember, 0, len(group.members))
+	for _, member := range group.members {
+		if member.TaskID != taskID {
+			remaining = append(remaining, member)
+		}
+	}
+	if len(remaining) == len(group.members) {
+		return nil
+	}
+	return tx.storeWaitGroup(key, group.class, group.cause, remaining, at, EventWaitNeedsHumanMember)
+}
+
+type persistedWaitGroup struct {
+	key     string
+	class   string
+	cause   string
+	members []WaitGroupMember
+}
+
+func (tx *Tx) loadWaitGroup(key string) (*persistedWaitGroup, error) {
+	var class, cause, members string
+	var created, updated int64
+	err := tx.QueryRow(`SELECT class,cause,members_json,created_at,updated_at
+		FROM wait_cause_groups WHERE group_key=?`, key).Scan(&class, &cause, &members, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	group := &persistedWaitGroup{key: key, class: class, cause: cause}
+	if err := json.Unmarshal([]byte(members), &group.members); err != nil {
+		return nil, fmt.Errorf("decode wait cause group members: %w", err)
+	}
+	return group, nil
+}
+
+// storeWaitGroup persists the group membership and emits the named event
+// with the full member list. An empty membership deletes the durable group
+// row; the event still carries the group identity so readers can drop it.
+func (tx *Tx) storeWaitGroup(key, class, cause string, members []WaitGroupMember, at time.Time, eventType string) error {
+	if members == nil {
+		members = []WaitGroupMember{}
+	}
+	encoded, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	if len(members) == 0 {
+		if _, err := tx.Exec(`DELETE FROM wait_cause_groups WHERE group_key=?`, key); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(`INSERT INTO wait_cause_groups(group_key,class,cause,members_json,created_at,updated_at)
+			VALUES (?,?,?,?,?,?)
+			ON CONFLICT(group_key) DO UPDATE SET members_json=excluded.members_json, updated_at=excluded.updated_at`,
+			key, class, cause, string(encoded), ns(at), ns(at)); err != nil {
+			return err
+		}
+	}
+	return tx.Event(eventType, "", waitNeedsHumanEvent{Group: key, Class: class, Cause: cause, Members: members})
+}

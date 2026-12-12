@@ -171,6 +171,64 @@ const (
 	DefaultGitMergeQueueParallelChecks = 2
 )
 
+// DefaultExternalRetryBackoff is the wait schedule applied when the daemon
+// configuration omits external_retry_backoff: one, five, fifteen and thirty
+// minutes between consecutive attempts, capped at the last interval.
+var DefaultExternalRetryBackoff = ExternalRetryBackoff{
+	time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+}
+
+// ExternalRetryBackoff is the daemon-wide schedule of waits between
+// consecutive attempts on one waitable external failure (issue #454). The
+// same accessor serves every consumer so scheduler parking and audit
+// redelivery never drift apart.
+type ExternalRetryBackoff []time.Duration
+
+// Delay returns the wait before the attempt numbered attempt (1-based: the
+// first retry after the initial failure is attempt 1). Sub-attempt numbers
+// use the first interval and consecutive failures beyond the configured
+// schedule keep the last configured interval, so the schedule always caps.
+// An empty schedule falls back to the built-in default.
+func (b ExternalRetryBackoff) Delay(attempt int) time.Duration {
+	if len(b) == 0 {
+		b = DefaultExternalRetryBackoff
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	if index := attempt - 1; index < len(b) {
+		return b[index]
+	}
+	return b[len(b)-1]
+}
+
+// parseExternalRetryBackoff resolves the optional top-level
+// external_retry_backoff member: an omitted or null member applies the
+// startup default, and a present value must be a nonempty array of positive
+// duration strings. Rejections are bounded, single-line, and name the field
+// without echoing the raw input.
+func parseExternalRetryBackoff(raw json.RawMessage) (ExternalRetryBackoff, error) {
+	if !jsonMemberPresent(raw) {
+		return append(ExternalRetryBackoff(nil), DefaultExternalRetryBackoff...), nil
+	}
+	var entries []string
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &entries); err != nil {
+		return nil, fmt.Errorf("config: external_retry_backoff must be an array of positive duration strings like \"1m\"")
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("config: external_retry_backoff must contain at least one positive duration")
+	}
+	schedule := make(ExternalRetryBackoff, 0, len(entries))
+	for i, entry := range entries {
+		d, err := time.ParseDuration(strings.TrimSpace(entry))
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("config: external_retry_backoff[%d] must be a positive duration like \"1m\"", i)
+		}
+		schedule = append(schedule, d)
+	}
+	return schedule, nil
+}
+
 // DefaultGitMergeQueueMaxChecks is the startup default for the node-level
 // merge-queue check budget. A reload file that omits or nulls the member
 // resets to it instead of keeping the prior value.
@@ -237,6 +295,19 @@ type Config struct {
 	Repos                []Repo                     `json:"repos"`
 
 	GitMergeQueueMaxChecks int `json:"git_merge_queue_max_checks"`
+
+	// ExternalRetryBackoff spaces consecutive attempts on one waitable
+	// external failure. Resolve the effective schedule through
+	// ExternalBackoffDelay so an omitted member applies the default.
+	ExternalRetryBackoff ExternalRetryBackoff `json:"external_retry_backoff,omitempty"`
+}
+
+// ExternalBackoffDelay is the common accessor for the wait before the
+// attempt numbered attempt on a waitable external failure: scheduler
+// parking, due-gate admission spacing and audit redelivery all read the
+// same schedule through it.
+func (c Config) ExternalBackoffDelay(attempt int) time.Duration {
+	return c.ExternalRetryBackoff.Delay(attempt)
 }
 
 // defaultsDoc mirrors the top-level "defaults" block in JSON. Pointer and
@@ -323,7 +394,8 @@ type rawDoc struct {
 	Defaults             *defaultsDoc               `json:"defaults"`
 	Repos                []json.RawMessage          `json:"repos"`
 
-	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
+	GitMergeQueueMaxChecks *int            `json:"git_merge_queue_max_checks,omitempty"`
+	ExternalRetryBackoff   json.RawMessage `json:"external_retry_backoff,omitempty"`
 }
 
 type reloadDoc struct {
@@ -332,6 +404,7 @@ type reloadDoc struct {
 	MaxConcurrentPiTurns   json.RawMessage `json:"max_concurrent_pi_turns"`
 	Repos                  json.RawMessage `json:"repos"`
 	GitMergeQueueMaxChecks json.RawMessage `json:"git_merge_queue_max_checks,omitempty"`
+	ExternalRetryBackoff   json.RawMessage `json:"external_retry_backoff,omitempty"`
 }
 
 func readReloadDoc(path string) (reloadDoc, int, error) {
@@ -374,6 +447,10 @@ type HotSettings struct {
 	Capacity             int
 	RepoCaps             map[string]int
 	MaxConcurrentPiTurns int
+	// ExternalRetryBackoff is the resolved waitable-failure retry schedule:
+	// an omitted or null member resolves to the startup default so removing
+	// it from the file resets a customized schedule.
+	ExternalRetryBackoff ExternalRetryBackoff
 	// Baseline carries the fully-resolved immutable configuration that
 	// ReloadSnapshot produced against a startup baseline. ApplyHotSettings
 	// publishes it atomically; a nil Baseline keeps the narrow file-caps-only
@@ -440,7 +517,11 @@ func ReloadSettings(path string) (HotSettings, error) {
 		}
 		caps[key] = capacity
 	}
-	return HotSettings{Capacity: capacity, RepoCaps: caps, MaxConcurrentPiTurns: piTurns}, nil
+	backoff, err := parseExternalRetryBackoff(doc.ExternalRetryBackoff)
+	if err != nil {
+		return HotSettings{}, err
+	}
+	return HotSettings{Capacity: capacity, RepoCaps: caps, MaxConcurrentPiTurns: piTurns, ExternalRetryBackoff: backoff}, nil
 }
 
 // Load reads the config file at path and parses it.
@@ -496,6 +577,11 @@ func Parse(data []byte) (Config, error) {
 		}
 		cfg.GitMergeQueueMaxChecks = *raw.GitMergeQueueMaxChecks
 	}
+	backoff, err := parseExternalRetryBackoff(raw.ExternalRetryBackoff)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ExternalRetryBackoff = backoff
 	cfg.Listen = strings.TrimSpace(raw.Listen)
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen

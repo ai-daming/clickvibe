@@ -99,6 +99,14 @@ const taskSlotActive = "(" + taskCodingActive + " OR (state='" + Merging + "' AN
 // phase by approve_merge.
 const queuedMergeHandoff = "state='queued' AND resume_state='" + Merging + "'"
 
+// externalWaitDueGate is the admission due gate for the durable external
+// wait (issue #454). A task without a wait (wait_next_attempt_at=0) is
+// always admissible; a parked wait becomes admissible once its persisted
+// next-attempt instant has passed. The gate parameter is the admission
+// instant; the gate applies to every claim path that consumes the
+// candidates condition, including the queued merge priority.
+const externalWaitDueGate = " AND (tasks.wait_next_attempt_at=0 OR tasks.wait_next_attempt_at<=?)"
+
 func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 	var active bool
 	err := tx.QueryRow(`SELECT `+taskRunningWorkers+` FROM tasks WHERE id=?`, id).Scan(&active)
@@ -339,12 +347,18 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 			return nil
 		}
 		trackedCond, trackedArgs := exclude.trackedReplyPredicate()
-		candidatesCond := deferredCond + trackedCond
-		candidatesArgs := append(deferredArgs, trackedArgs...)
+		// The admission instant orders the due gate against the persisted
+		// next-attempt times; parked external waits that are not yet due stay
+		// out of both admission passes.
+		now := time.Now().UTC()
+		candidatesCond := deferredCond + trackedCond + externalWaitDueGate
+		candidatesArgs := append(append(deferredArgs, trackedArgs...), ns(now))
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
-		// skip the scan entirely.
-		pending, err := tx.hasQueuedMergeHandoff(deferredCond, deferredArgs...)
+		// skip the scan entirely. A probe hit is a DUE hand-off: the same
+		// gate below keeps a not-yet-due one out of the merge pass.
+		pending, err := tx.hasQueuedMergeHandoff(deferredCond, externalWaitDueGate,
+			append([]any{ns(now)}, deferredArgs...)...)
 		if err != nil {
 			return err
 		}
@@ -372,10 +386,10 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 	return selected, err == nil && selected.ID != "", err
 }
 
-func (tx *Tx) hasQueuedMergeHandoff(deferredCond string, args ...any) (bool, error) {
+func (tx *Tx) hasQueuedMergeHandoff(deferredCond, dueCond string, args ...any) (bool, error) {
 	var pending bool
 	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM discovery_cursors c
-		WHERE EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+queuedMergeHandoff+deferredCond+`))`,
+		WHERE EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+queuedMergeHandoff+dueCond+deferredCond+`))`,
 		args...).Scan(&pending)
 	return pending, err
 }
@@ -438,6 +452,14 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	if selected.ResumeState != "" {
 		selected.State, selected.ResumeState = selected.ResumeState, ""
 	}
+	// Admission consumes the parked external wait: the overlay and due stamp
+	// are dropped so the active attempt is never exposed to clients as
+	// currently waiting. The episode survives — a claim is an attempt, not
+	// recovery — so a repeat failure continues the same escalation and the
+	// once-per-episode notice clock, and a needs-human cause group keeps
+	// listing this task until progress, a pause or a cause change ends it.
+	selected.ExternalWait = nil
+	selected.WaitDue = time.Time{}
 	if err := tx.SaveTask(&selected); err != nil {
 		return Task{}, err
 	}

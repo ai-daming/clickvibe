@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 28
+const schemaVersion = 29
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -904,6 +904,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 28:
+			if err := migrateV29(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1108,6 +1113,48 @@ func migrateV28(tx *Tx) error {
 		}
 	}
 	_, err := tx.Exec("PRAGMA user_version = 28")
+	return err
+}
+
+// migrateV29 adds the durable external-wait substrate (issue #454), all
+// additive. external_wait_json holds the client-facing overlay of a parked
+// task ({phase,class,reason,attempts,first_failed_at,next_attempt_at}) while
+// the task stays in the legacy `queued` state; an empty column preserves the
+// absence of a wait on legacy rows. wait_episode_json is the internal
+// episode {class,cause,attempts,first_failed_at,notice_at} that survives
+// admission — a claim is an attempt, not recovery — so consecutive failures
+// escalate the schedule and the once-per-episode notice clock keeps
+// running; wait_next_attempt_at (nanoseconds, 0 when not waiting) is the
+// claim-path due gate column. wait_cause_groups persists the needs-human
+// notification group identity (the normalized actionable cause) and
+// membership across restarts.
+func migrateV29(tx *Tx) error {
+	for _, column := range []struct{ name, definition string }{
+		{"external_wait_json", "TEXT NOT NULL DEFAULT ''"},
+		{"wait_episode_json", "TEXT NOT NULL DEFAULT ''"},
+		{"wait_next_attempt_at", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		missing, err := taskColumnMissing(tx, column.name)
+		if err != nil {
+			return err
+		}
+		if missing {
+			if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS wait_cause_groups (
+		group_key TEXT PRIMARY KEY,
+		class TEXT NOT NULL,
+		cause TEXT NOT NULL,
+		members_json TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 29")
 	return err
 }
 

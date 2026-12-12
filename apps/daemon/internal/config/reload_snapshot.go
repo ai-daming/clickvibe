@@ -86,6 +86,10 @@ func ReloadSnapshot(path string, baseline Config) (HotSettings, error) {
 	if err != nil {
 		return HotSettings{}, err
 	}
+	backoff, err := parseExternalRetryBackoff(doc.ExternalRetryBackoff)
+	if err != nil {
+		return HotSettings{}, err
+	}
 	queueMax := DefaultGitMergeQueueMaxChecks
 	if jsonMemberPresent(doc.GitMergeQueueMaxChecks) {
 		var requested int
@@ -109,6 +113,7 @@ func ReloadSnapshot(path string, baseline Config) (HotSettings, error) {
 	next.MaxConcurrentTasks = capacity
 	next.MaxConcurrentPiTurns = piTurns
 	next.GitMergeQueueMaxChecks = queueMax
+	next.ExternalRetryBackoff = backoff
 	for i, data := range entries {
 		var entry reloadRepoDoc
 		if err := json.Unmarshal(data, &entry); err != nil {
@@ -154,7 +159,8 @@ func ReloadSnapshot(path string, baseline Config) (HotSettings, error) {
 		next.Repos[i].MaxActiveTasks = 0
 		next.Repos[i] = overlayRepoDefaults(next.Repos[i], lists)
 	}
-	return HotSettings{Capacity: capacity, RepoCaps: caps, MaxConcurrentPiTurns: piTurns, Baseline: &next}, nil
+	return HotSettings{Capacity: capacity, RepoCaps: caps, MaxConcurrentPiTurns: piTurns,
+		ExternalRetryBackoff: backoff, Baseline: &next}, nil
 }
 
 // overlayRepoEntry resolves one present reload entry onto the live baseline
