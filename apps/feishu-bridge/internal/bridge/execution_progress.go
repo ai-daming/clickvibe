@@ -1486,6 +1486,11 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	}
 	sameTask := previous.ExecutionTaskID == ref.taskID
 	otherTask := !sameTask && previous.ExecutionTaskID != "" && ref.taskID != ""
+	// waitParked marks a card that currently carries the external-wait
+	// overlay of issue #455: the parked card is open by construction, and
+	// the admission that ends the park updates it in place instead of
+	// opening a new card, appending exactly one auto-resume line.
+	waitParked := !otherTask && old != nil && old.WaitSummary != ""
 	if otherTask && (final != "" || (resumeCheck && ref.lastAttentionID == 0)) {
 		return false, nil
 	}
@@ -1667,7 +1672,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				}
 				card.Groups = runningExecutionGroups(old.Groups, card.Workers)
 				card.ActiveRuns = old.ActiveRuns
-			case active && (old.Finished || (old.Phase == stateQueued && !old.ReplyCard)):
+			case active && !waitParked && (old.Finished || (old.Phase == stateQueued && !old.ReplyCard)):
 				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
 				key = card.Anchor
 				for _, previousWorker := range old.Workers {
@@ -1708,9 +1713,19 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				// Replies, resume transitions and closed states announce
 				// themselves through their own steps or the result text.
 				if reply == nil && final == "" && !waiting {
-					if step := executionPhaseStep(old.Phase, ref.state); step != "" {
+					if waitParked {
+						// Issue #455: admission out of a parked wait resumes
+						// execution on the same card with exactly one
+						// truthful line — no separate message.
+						appendExecutionStep(&card, store.ExecutionStep{Text: autoResumeStepText(old.WaitSince, at), At: at})
+					} else if step := executionPhaseStep(old.Phase, ref.state); step != "" {
 						appendExecutionStep(&card, store.ExecutionStep{Text: step, At: at})
 					}
+				}
+				if waitParked {
+					// The park ended (admission, terminal or deterministic
+					// pause): the wait summary leaves the card with it.
+					card.WaitSummary, card.WaitSince = "", time.Time{}
 				}
 				// The reply patch marks its card so running/reviewing keep
 				// updating it; a queued pause patch clears the marker again.
@@ -1853,9 +1868,131 @@ func (s *Service) enqueueExecutionSnapshot(ctx context.Context, ref taskRef, key
 	})
 }
 
+// waitCardSummary renders the parked overlay's top summary line: “自动等待中：<原因> · 第 N 次 · 下次 HH:MM（北京时间）”. The daemon's
+// overlay reason is already bounded and secret-redacted; the bridge only
+// flattens it defensively. A missing next attempt stays truthful instead of
+// inventing a schedule.
+func waitCardSummary(wait daemonclient.ExternalWait) string {
+	line := fmt.Sprintf("自动等待中：%s · 第 %d 次", waitCauseText(wait.Reason), max(wait.Attempts, 1))
+	if wait.NextAttemptAt.IsZero() {
+		return line + " · 下次尝试待定"
+	}
+	return line + " · 下次 " + wait.NextAttemptAt.In(waitNoticeZone).Format("15:04") + "（北京时间）"
+}
+
+// autoResumeStepText is the single timeline line an automatic admission
+// appends to the parked card: “已自动恢复，等待 X 分钟”， minutes rounded up
+// from the persisted wait start.
+func autoResumeStepText(since, at time.Time) string {
+	minutes := int(at.Sub(since) / time.Minute)
+	if at.Sub(since) - time.Duration(minutes)*time.Minute > 0 {
+		minutes++
+	}
+	if minutes < 1 {
+		minutes = 1
+	}
+	return fmt.Sprintf("已自动恢复，等待 %d 分钟", minutes)
+}
+
+// enqueueExecutionWait updates the live execution card for a task parked on
+// an external failure (issue #455). The overlay is progress, not a human
+// hand-off: the original open card keeps being updated in place — its
+// timeline, workers and merge lifecycle context (#382) survive — with the
+// wait line at the top and no mention or to-do anywhere. A card closed by
+// an earlier pause opens a fresh resume anchor, because frozen cards are
+// never patched (issue #417). Replays collapse through the snapshot
+// revision; re-parks and retry-now re-renders update the same card.
+func (s *Service) enqueueExecutionWait(ctx context.Context, ref taskRef, task *daemonclient.Task, pending *executionWindow) (bool, error) {
+	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || task.ExternalWait == nil {
+		return false, nil
+	}
+	wait := *task.ExternalWait
+	eventID := fmt.Sprintf("state/queued/%d", task.Revision)
+	firstAnchor := executionCardKey(ref.issueKey)
+	latest, err := s.Store.LatestExecutionCardProgress(ctx, firstAnchor)
+	first := isNotFound(err)
+	if err != nil && !first {
+		return false, err
+	}
+	var previous executionSnapshot
+	if !first {
+		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
+			return false, err
+		}
+	}
+	if pending != nil && pending.dirty && pending.baseID == latest.ID &&
+		pending.ref.taskID == ref.taskID && pending.ref.issueKey == ref.issueKey &&
+		pending.ref.bot == ref.bot && pending.ref.chatID == ref.chatID &&
+		pending.ref.threadID == ref.threadID && pending.ref.rootMessage == ref.rootMessage {
+		previous = pending.snapshot
+		cloned := cloneExecutionCard(previous.IntakeCard)
+		previous.IntakeCard = &cloned
+	}
+	old := previous.IntakeCard
+	if old == nil {
+		old = previous.ArchivedExecutionCard
+	}
+	if !first && previous.ExecutionTaskID != "" && previous.ExecutionTaskID != ref.taskID {
+		return false, nil // another task owns this card anchor
+	}
+	if !first && task.Revision > 0 && task.Revision <= previous.TaskRevision {
+		return false, nil // replay or stale observation
+	}
+	summary := waitCardSummary(wait)
+	since := wait.FirstFailedAt
+	if since.IsZero() {
+		since = task.UpdatedAt
+	}
+	card := store.IntakeCard{Anchor: firstAnchor, CardOnly: true, Phase: stateQueued}
+	key := firstAnchor
+	if !first && old != nil && !old.Finished && old.Anchor != "" {
+		// The open card keeps being updated in place. A newer visible topic
+		// message below it starts a fresh card instead (issue #417).
+		below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor)
+		if err != nil {
+			return false, err
+		}
+		if below {
+			card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+			key = card.Anchor
+		} else {
+			cloned := cloneExecutionCard(old)
+			card = cloned
+			card.Anchor = old.Anchor
+			key = old.Anchor + "/update/" + eventID
+		}
+	} else if !first {
+		// A closed card is a frozen record: the wait opens a fresh anchor
+		// below it instead of repainting history.
+		card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+		key = card.Anchor
+	}
+	card.Phase, card.CardOnly = stateQueued, true
+	card.Finished, card.WaitingForInput, card.ReplyCard, card.Heartbeat = false, false, false, false
+	card.WaitSummary, card.WaitSince = summary, since
+	if wait.Phase == stateMerging {
+		step := store.ExecutionStep{Text: "合并交付阶段等待外部恢复", At: task.UpdatedAt}
+		if len(card.ExecutionSteps) == 0 || card.ExecutionSteps[len(card.ExecutionSteps)-1].Text != step.Text {
+			appendExecutionStep(&card, step)
+		}
+	}
+	snapshot := executionSnapshot{
+		TaskRevision: task.Revision, BranchHighlight: ref.branchHighlight,
+		ExecutionTaskID: ref.taskID, ReplyTo: ref.rootMessage, IntakeCard: &card,
+	}
+	return s.enqueueExecutionSnapshot(ctx, ref, key, snapshot)
+}
+
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task, reply *executionReply) error {
 	var final string
 	prior := st.taskIndex[task.ID]
+	// Detect an admission ending a parked wait (issue #455): the persisted
+	// card snapshot still carries the wait overlay. The auto-resume is
+	// announced by the card's own line — no lifecycle message may fire.
+	autoResumed := false
+	if executionActive(task.State) {
+		autoResumed = s.cardCarriesWaitOverlay(ctx, task)
+	}
 	switch task.State {
 	case stateNeedsInput:
 		final = executionWaitingText
@@ -1868,7 +2005,11 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateCancelled:
 		final = "任务已取消"
 	case stateQueued, stateWaitingDeps:
-		if executionActive(prior.state) || executionActive(binding.LastNotifiedState) {
+		if task.ExternalWait != nil && task.State == stateQueued {
+			// Parked on an external failure (issue #455): progress, not a
+			// human hand-off — the live card stays open with the wait
+			// summary and no final text closes it.
+		} else if executionActive(prior.state) || executionActive(binding.LastNotifiedState) {
 			final = "等待调度"
 		}
 	}
@@ -1897,8 +2038,32 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 			delete(st.progress, ref.issueKey)
 		}
 	}
+	if task.ExternalWait != nil && task.State == stateQueued {
+		if enqueued, err := s.enqueueExecutionWait(ctx, ref, &task, st.execution[task.ID]); err != nil {
+			return err
+		} else if enqueued {
+			delete(st.execution, task.ID)
+			delete(st.progress, ref.issueKey)
+		}
+	}
 	s.indexTask(st, route, binding, &task)
-	return s.notifyTaskEvent(ctx, route, binding, task, st.client)
+	return s.notifyTaskEvent(ctx, route, binding, task, st.client, autoResumed)
+}
+
+// cardCarriesWaitOverlay reports whether the task's latest persisted card
+// snapshot carries the external-wait overlay of the same task — the durable
+// evidence that this admission ends a parked wait rather than an ordinary
+// requeue. A missing or foreign snapshot is not evidence.
+func (s *Service) cardCarriesWaitOverlay(ctx context.Context, task daemonclient.Task) bool {
+	latest, err := s.Store.LatestExecutionCardProgress(ctx, executionCardKey(task.IssueKey))
+	if err != nil {
+		return false
+	}
+	var previous executionSnapshot
+	if json.Unmarshal(latest.Payload, &previous) != nil || previous.IntakeCard == nil {
+		return false
+	}
+	return previous.ExecutionTaskID == task.ID && previous.IntakeCard.WaitSummary != ""
 }
 
 // foldExecutionRun uses event time for liveness and the actor's run/turn

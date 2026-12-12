@@ -226,7 +226,37 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (bot, chat_id, repo, window_start_ms)
 );
-` + dashboardSchema + topicMessagesSchema
+` + dashboardSchema + topicMessagesSchema + waitCauseGroupsSchema
+
+// waitCauseGroupsSchema backs the durable needs-human cause-group state
+// (issue #455): the bridge's per-group memory of class, cause, the full
+// member list and the creation event whose id derives the stable delivery
+// identity. It rides on baseSchema so brand-new and ascending-migrated
+// databases gain it with the version stamp; databases already stamped at
+// the current version by an earlier binary are upgraded idempotently by
+// ensureWaitCauseGroupsSchema on writable Open — the same additive pattern
+// as the topic timeline and the notice receipt index.
+const waitCauseGroupsSchema = `
+CREATE TABLE IF NOT EXISTS wait_cause_groups (
+	group_key TEXT PRIMARY KEY,
+	class TEXT NOT NULL DEFAULT '',
+	cause TEXT NOT NULL DEFAULT '',
+	members_json TEXT NOT NULL DEFAULT '[]',
+	creation_event TEXT NOT NULL DEFAULT '',
+	notice_keys_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+`
+
+// ensureWaitCauseGroupsSchema re-applies the wait_cause_groups DDL inside
+// an existing writable open so databases already stamped at the current
+// schema version gain the table without a snapshot-bearing version bump.
+// Every statement is idempotent.
+func ensureWaitCauseGroupsSchema(tx *Tx) error {
+	_, err := tx.Exec(waitCauseGroupsSchema)
+	return err
+}
 
 // topicMessagesSchema backs the monotonic execution-card topic timeline
 // (issue #417): one row per delivered (posted, never PATCHed) topic message

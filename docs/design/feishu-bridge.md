@@ -144,6 +144,15 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 | `ready_to_merge`（PR 就绪待批） | **发** | **发**（人话改动摘要 + PR 链接 + 提示可回「批准」或直接提修改意见） | **发** |
 | `merged`（已合并交付） | **发** | **发**（1 句话交付确认 + PR 链接；兼容 `auto-if-green` 自动合并） | **发** |
 | `reconcile_required`（异常核对） | **发** | **发**（@话题中发起该需求的人） | **发** |
+| 外部失败自动等待（`queued` + `external_wait` 覆盖层，issue #455） | 不发（无卡片无知会） | **不发新消息**：原进度卡片保持打开并原位 PATCH，顶部摘要行显示「自动等待中：<脱敏原因> · 第 N 次 · 下次 HH:MM（北京时间）」；根消息表情保持执行中 `StatusInFlight`，不用 `ERROR`，不产生 @ 待办 | 同 compact |
+
+**外部失败自动等待的展示与知会（issue #455）**：Daemon 持有任务与等待的事实（§5.1 的 `external_wait` 覆盖层），Bridge 只负责呈现与投递。
+
+- **停泊与恢复都走原卡**。停泊事件（`task.updated` 携带覆盖层）原位 PATCH 原打开的执行卡：卡片不关闭（`Finished=false`），顶部摘要行（`wait_summary`/`wait_since` 随卡片快照持久化）承载等待事实，时间线、Worker 行与合并阶段上下文（#382）原样保留；停泊自合并交付阶段时追加一条「合并交付阶段等待外部恢复」步骤，与普通「排队等待」可区分。再次停泊、重试提前（`retry_now` 推进 `next_attempt_at`）都原位更新同一张卡的摘要行。领单恢复（覆盖层消失、回到活跃阶段）时原卡继续原位更新，时间线追加一条「已自动恢复，等待 X 分钟」（X 自覆盖层的 `first_failed_at` 起算），不另发消息；普通 queued→running 的生命周期起点消息在自动恢复转移上不触发（卡内已宣告）。
+- **自动恢复的判定只用可信证据**。判定依据是同一任务卡片快照中持久化的停泊观察（覆盖层曾在本节点被观察并落卡）；终态（`merged`/`cancelled`）、`reconcile`、以及仍停泊的 retry-now 帧（覆盖层仍在、仅修订号推进）都不判为恢复；迟于已应用修订号的旧帧被丢弃。卡片丢失（如停泊早于卡片存在）时恢复退化普通处理，不发明恢复线。
+- **满 1 小时知会一次（对 #440 方向的明示例外）**。同一等待期累计满 1 小时，Daemon 产出一条 `task.wait_notice`；Bridge 在原话题发一条**不 @ 任何人**的文字，含 Issue 编号、已等待时长、已尝试次数、下次尝试时间和「不需要操作，恢复后自动继续」。#440 确定「进度用卡片、需要人行动才发文字」；本知会是文字但不要求任何行动，属于产品确定的例外，在本单写明，不改 #440。约定在活跃尝试进行中时 `next_attempt_at` 缺省，文案如实写「当前尝试进行中，暂无计划时间」，绝不发明下次触发时刻。投递身份为 `wait-notice:<issue_key>:<task_id>:<first_failed_at>`：重放、重连、重启收敛为一次发送；新等待期（新的 `first_failed_at`）重新知会。任务已进入 `merged`/`cancelled`/`reconcile` 时（Daemon 侧等待期在这三种状态被确定性清除）以权威实时读取为准抑制历史知会；活跃状态不是等待期结束的证据（领单是尝试不是恢复），读取失败时不放行也不吞帧，游标不越过未决投递。
+- **需要人工处理类按原因组合一次**。`task.wait_needs_human`（组创建）与 `task.wait_needs_human_members`（成员变化携带全量名单）按组落一份持久状态：每个绑定路由恰好一条通知，文本写明修什么的白话原因与受影响任务（仅本路由绑定的任务，按 Issue 号列出），并 @ 本路由配置的合并审批人（他们对该路由任务有处置权）。原因组可跨仓库：按路由分别渲染、绝不通告他路由任务；无审批人配置时降级为无 @ 的通知。未派发的通知行在成员变化时按全量名单重渲染（先落库后发送、首次派发前才允许改写）；已派发的纯文本无法编辑——后续加入/离开不再改写已送达消息，也不重发第二条（Feishu 编辑限制，明示）。组解散（空名单事件）静默完结从未派发的行，组状态删除；同组之后真实重建按新事件重新通知一次。
+- **通知 I/O 失败不阻塞 Daemon 恢复**。知会与人工通知都走既有 `outbox` 停车/对账规则，投递失败或结果不明只保留记录，绝不影响任务自身的等待与自动恢复。
 
 **防刷屏与消息限流硬规则**：
 - 单条飞书文本严格截断在 **≤ 3500 字符**（超长尾部附 GitHub Issue/PR 链接）；
@@ -283,9 +292,10 @@ Go 1.27.4、Linux amd64 上，`go vet ./...` 与全量 race 测试通过（9 个
 | `needs_input` | 普通文字（含问句）和 `/reply <答复>` 均提交 `reply`，携带当前开放待办的 ID 和版本。普通文字保留原文，显式指令提取答复内容。待办缺失、关闭或与任务不匹配时，提示待办已失效。已知但不适用的指令收到确定性提示。 |
 | `ready_to_merge` | `/reply <意见>` 提交返工。批准须由项目管理员发送精确短审批词，且消息时间不早于当前开放待办。讨论收到阶段提示及可用指令。 |
 | `reconcile` | 项目管理员可按当前开放待办和挂起操作记录发送精确的恢复、收尾或取消指令。其他文字收到阶段提示，指令列表受发信人权限、待办和运行记录约束。 |
-| `queued` / `waiting_deps` | 普通文字收到排队或等待依赖的阶段提示。`/cancel` 回复当前限制。 |
+| `queued` / `waiting_deps`（无 `external_wait` 覆盖层） | 普通文字收到排队或等待依赖的阶段提示，不显示任何指令。`/cancel` 回复当前限制。 |
+| `queued`（确认停泊：`external_wait` 覆盖层在场，issue #455） | 任意群成员的非指令文字提交一次「立即重试」（`retry_now`，按消息幂等键去重，重投不重发），并回复等待阶段反馈；带 @ 他人或附件不改变该语义（重试不是特权操作）。`/cancel` 仅接受精确字面量，项目管理员（`merge_approvers`）发送时先核对任务仍在停泊等待再单次提交，恢复执行后重投或核对失败只读提示不重发；其他成员收到仅项目管理员可取消的提示。其余斜杠指令一律拒绝且不提供 `/resume`——等待自行恢复，无需指令。 |
 
-**#245 AC2 的排队阶段取消边界**适用于 `queued` 和 `waiting_deps`。这两个阶段的话题内 `/cancel` 只回复提示。现有 Control API 的无条件取消也可作用于刚被领走的任务，重复读取也无法消除状态检查与取消请求之间的竞态。对账阶段的取消仍须由项目管理员针对当前有效待办提交。
+**#245 AC2 的排队阶段取消边界**适用于无覆盖层的 `queued` 和 `waiting_deps`。这两个阶段的话题内 `/cancel` 只回复提示。现有 Control API 的无条件取消也可作用于刚被领走的任务，重复读取也无法消除状态检查与取消请求之间的竞态。对账阶段的取消仍须由项目管理员针对当前有效待办提交。停泊等待中的取消按上一表执行：授权沿用现有规则（项目管理员），并受 Daemon #454 的等待专属挂起操作限制约束（真正停泊中的任务即使带未确认远端操作也可取消，其余形状由 Daemon 拒绝并反馈阶段原因）。
 
 对账时，`/resume` 按待核对操作回查状态。对投递操作 `push:`、`create_pr:`、`update_pr_body:`，普通恢复及精确的 `/resume --confirm` 都要求可信消息时间。显式确认还须绑定当前任务版本与 attention 版本。合并核对中的 `/retry-merge` 仅接受精确命令（忽略首尾空白和大小写），以 `/resolve-unmerged` 提交；历史精确别名继续可用。该指令要求新鲜时间戳，仅适用于有效的 `merge:` 记录。已知合并后的 `verify_merge:` 和 `close_issue:` 走普通 `/resume`。待办必须匹配当前阶段，Daemon 在写入时核对未收尾的运行记录。
 
@@ -312,6 +322,7 @@ Go 1.27.4、Linux amd64 上，`go vet ./...` 与全量 race 测试通过（9 个
 | `thread_bindings` | `issue_key (PK, owner/repo#num)`, `daemon_node_id`, `task_id`, `bot`, `chat_id`, `root_message_id`, `thread_id (UNIQUE)`, `requester_open_id`, `last_notified_state`, `last_attention_id`, `updated_at` | 话题 ↔ Issue ↔ Daemon Task 唯一绑定与重同步游标 |
 | `sse_cursors` | `daemon_node_id (PK)`, `last_event_id`, `updated_at` | 各 Daemon 节点 SSE 断点 |
 | `outbox` | `idempotency_key (PK)`, `bot`, `chat_id`, `thread_id`, `payload_json`, `status (pending/sent)`, `feishu_message_id`, `created_at` | 飞书发送幂等防重复刷屏 |
+| `wait_cause_groups` (issue #455) | `group_key (PK)`, `class`, `cause`, `members_json`, `creation_event`, `notice_keys_json`, `updated_at` | 需要人工处理原因组的本地状态：全量成员、首次通知事件身份（派生稳定投递键）与已派发路由键；成员变化在未派发前重渲染，解散后删除以便真实重建重新通知 |
 
 ---
 

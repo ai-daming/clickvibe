@@ -160,6 +160,9 @@ func Open(path string) (*Store, error) {
 		if err := ensureNoticeReceiptIndex(tx); err != nil {
 			return fmt.Errorf("install notice receipt index: %s", RootReactionPersistenceCause(err))
 		}
+		if err := ensureWaitCauseGroupsSchema(tx); err != nil {
+			return fmt.Errorf("install wait cause group schema: %s", RootReactionPersistenceCause(err))
+		}
 		return nil
 	}); err != nil {
 		_ = s.Close()

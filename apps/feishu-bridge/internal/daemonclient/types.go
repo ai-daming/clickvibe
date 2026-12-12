@@ -65,6 +65,13 @@ type Task struct {
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 
+	// ExternalWait is the durable overlay of a task parked on a waitable
+	// external failure (issue #454). It is present only while the task is
+	// parked in the legacy queued state; admission clears it, so a nil
+	// overlay with an active state is an attempt in flight, never proof the
+	// external dependency recovered. Older daemons omit the field entirely.
+	ExternalWait *ExternalWait `json:"external_wait,omitempty"`
+
 	// BaseBranch is the Issue declaration. EffectiveBaseBranch is the target
 	// the daemon has validated and bound to the task.
 	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
@@ -88,6 +95,53 @@ type TaskUpdated struct {
 type HumanReply struct {
 	Source  string `json:"source,omitempty"`
 	Summary string `json:"summary,omitempty"`
+}
+
+// ExternalWait mirrors the parked-wait overlay of GET /api/v1/tasks (issue
+// #454). Reason is the daemon's bounded, secret-redacted, single-line cause;
+// NextAttemptAt is zero only when the producer could not schedule one.
+type ExternalWait struct {
+	Phase         string    `json:"phase"`
+	Class         string    `json:"class"`
+	Reason        string    `json:"reason"`
+	Attempts      int       `json:"attempts"`
+	FirstFailedAt time.Time `json:"first_failed_at"`
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+}
+
+// WaitNotice is the once-per-episode informational wait notice (issue #454).
+// NextAttemptAt stays nil while an attempt is in flight: there is no
+// scheduled next attempt to report, and the rendering must say so truthfully
+// instead of inventing a wall-clock trigger.
+type WaitNotice struct {
+	TaskID        string     `json:"task_id"`
+	Phase         string     `json:"phase"`
+	Class         string     `json:"class"`
+	Reason        string     `json:"reason"`
+	Attempts      int        `json:"attempts"`
+	FirstFailedAt time.Time  `json:"first_failed_at"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+}
+
+// WaitGroupMember is one task's entry in a persisted needs-human cause
+// group. Phase and Reason retain that member's own wait context.
+type WaitGroupMember struct {
+	TaskID string `json:"task_id"`
+	Phase  string `json:"phase"`
+	Reason string `json:"reason"`
+}
+
+// WaitNeedsHuman is the payload of both needs-human event types: the
+// per-group notice on creation (task.wait_needs_human) and the membership
+// updates that follow (task.wait_needs_human_members). Group is the
+// daemon's stable hashed group identity; Cause is the normalized actionable
+// cause the group formed around; Members is always the FULL current
+// membership.
+type WaitNeedsHuman struct {
+	Group   string            `json:"group"`
+	Class   string            `json:"class"`
+	Cause   string            `json:"cause"`
+	Members []WaitGroupMember `json:"members"`
 }
 
 // Attention is the minimum typed view of the contract Attention schema

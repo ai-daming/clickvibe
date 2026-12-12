@@ -182,6 +182,16 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		}
 		return commands
 	}
+	// Confirmed external wait (issue #455): the only accepted command is
+	// /cancel from an authorized sender — the same admins who run reconcile
+	// cancels. /resume is deliberately never offered: the wait recovers on
+	// its own, and ordinary replies already mean retry-now.
+	if detail.State == stateQueued && detail.ExternalWait != nil {
+		if !privileged {
+			return nil
+		}
+		return []string{"/cancel 取消任务"}
+	}
 	// queued / waiting_deps: Feishu cancellation is disabled in these
 	// phases, so the guidance has no command menu.
 	return nil

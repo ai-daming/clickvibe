@@ -248,6 +248,14 @@ type IntakeCard struct {
 	// clears the marker. Optional with omitempty so legacy persisted payloads
 	// decode unchanged and never count as reply cards.
 	ReplyCard bool `json:"execution_reply_card,omitempty"`
+	// WaitSummary carries the parked external-wait overlay's top summary
+	// line (issue #455), and WaitSince the durable wait start the automatic
+	// admission renders its “已自动恢复，等待 X 分钟” line from. Both are set
+	// only while the task is parked; the transition that ends the park
+	// clears them in the same snapshot. Optional so legacy payloads decode
+	// unchanged and never look parked.
+	WaitSummary string    `json:"wait_summary,omitempty"`
+	WaitSince   time.Time `json:"wait_since,omitzero"`
 }
 
 // ExecutionRunLimit bounds the active projection and its rendered summary.

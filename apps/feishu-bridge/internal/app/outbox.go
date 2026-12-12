@@ -1269,7 +1269,15 @@ func executionWorkerStart(card *store.IntakeCard, worker store.ExecutionWorker) 
 // active-run summary of issue #397 no longer renders; the persisted run
 // ledger stays the Worker start/usage evidence instead.
 func cardSummaryLines(card *store.IntakeCard) []string {
-	return cardWorkerSummary(card)
+	lines := cardWorkerSummary(card)
+	if card.WaitSummary != "" {
+		// Issue #455: the parked external-wait line leads the card body; the
+		// worker summary (if any) follows it. The payload text is bridge-
+		// generated, but rendered failure causes are filtered defensively
+		// like every other execution surface.
+		lines = append([]string{safeExecutionCardText(card.WaitSummary)}, lines...)
+	}
+	return lines
 }
 
 var executionCardZone = time.FixedZone("Asia/Shanghai", 8*60*60)
@@ -1301,7 +1309,7 @@ func withExecutionRoleIcon(line string) string {
 }
 
 func hasExecutionCardContent(card *store.IntakeCard) bool {
-	return strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) ||
+	return strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) || card.WaitSummary != "" ||
 		len(card.Workers) != 0 || len(card.ExecutionSteps) != 0 || len(card.Groups) != 0
 }
 

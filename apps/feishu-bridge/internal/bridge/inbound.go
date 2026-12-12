@@ -22,6 +22,11 @@ const (
 	actResume          = reconcile.Resume
 	actResolveUnmerged = reconcile.ResolveUnmerged
 	actCancel          = reconcile.Cancel
+	// actRetryNow advances one externally waiting task's next attempt to
+	// now (issue #455). The daemon treats it like every other task action:
+	// any authenticated caller, no recovery authorization, durable
+	// idempotency — so every group member's plain text may submit it once.
+	actRetryNow = "retry_now"
 )
 
 // handleBoundMessage dispatches one message inside a bound topic thread.
@@ -127,6 +132,11 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	case stateReconcile:
 		return s.handleReconcileReply(ctx, binding, route, msg, client, detail)
 	case stateQueued, stateWaitingDeps:
+		if detail.State == stateQueued && detail.ExternalWait != nil {
+			// Confirmed external wait (issue #455): progress state with its
+			// own reply contract, distinct from the ordinary queued phase.
+			return s.handleExternalWaitReply(ctx, binding, route, msg, client, detail)
+		}
 		if detail.State == stateQueued && detail.LeadConversation && detail.PendingEffect == "" &&
 			(validStateAttention(detail.Attention, detail.ID, stateNeedsInput) || validAttention(detail.Attention, detail.ID, kindReadyToMerge)) {
 			if _, _, command := slashAttempt(msg.Text); !command && !strings.HasPrefix(strings.TrimSpace(msg.Text), "/") {
@@ -364,6 +374,43 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 // these phases, so no alternate route is offered.
 const queuedCancelUnavailable = "排队中的任务暂不支持在话题内取消；任务开始执行或有进展时会在本话题同步。"
 
+// waitSlashRejection is the deterministic refusal for every non-cancel
+// command attempt while a task is parked on an external wait. /resume is
+// deliberately never offered: the wait recovers on its own.
+const waitSlashRejection = "该指令在自动等待阶段不可用。等待期间回复其他内容会把下次尝试提前到当前，恢复后自动继续。"
+
+// waitCancelPrivilegedNotice is the authorization boundary for the only
+// command the wait accepts: the same admins who run reconcile cancels.
+const waitCancelPrivilegedNotice = "取消任务仅限项目管理员。"
+
+// handleExternalWaitReply routes replies for a task parked on a confirmed
+// external wait (issue #455). Any non-command text submits retry_now once
+// through the shared idempotent action plumbing; /cancel stays authorized
+// to project admins and is verified against the live parked state before
+// its single dispatch; every other slash command is refused without
+// offering /resume — the wait recovers on its own.
+func (s *Service) handleExternalWaitReply(ctx context.Context, binding *store.Binding, route config.Route,
+	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
+	trimmed := strings.TrimSpace(msg.Text)
+	if strings.HasPrefix(trimmed, "/") {
+		// Commands: only the exact /cancel literal from an authorized sender
+		// acts — question-marked, suffixed or qualified forms are attempts
+		// at something the wait does not accept.
+		if hasGuardDisqualifier(msg) || !strings.EqualFold(trimmed, "/cancel") {
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail, waitSlashRejection, "slash-invalid")
+		}
+		if !isApprover(route, msg.SenderOpenID) {
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail, waitCancelPrivilegedNotice, "not-approver")
+		}
+		_, err := s.dispatchWaitCancel(ctx, binding, msg, client)
+		return err
+	}
+	// Plain text is the retry-now signal: every group member, every wording,
+	// exactly once per message via the durable plan.
+	_, err := s.dispatchAction(ctx, binding, msg, client, actRetryNow, daemonclient.Command{}, "", "")
+	return err
+}
+
 // handleQueuedReply only provides status and scoped command guidance.
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, detail daemonclient.TaskDetail) error {
@@ -567,7 +614,19 @@ func (s *Service) dispatchAttentionAction(ctx context.Context, binding *store.Bi
 // dispatchAction persists the action plan before reserving its dispatch.
 func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, msg Message,
 	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind, attentionKind string) (bool, error) {
-	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind, attentionKind)
+	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind, attentionKind, false)
+	if err != nil {
+		return false, err
+	}
+	return s.runPlan(ctx, binding, msg, client, plan)
+}
+
+// dispatchWaitCancel persists the wait-specific cancel plan of issue #455:
+// the marker travels with the saved plan so every replay dispatches under
+// the same wait-verified authority the message originally had.
+func (s *Service) dispatchWaitCancel(ctx context.Context, binding *store.Binding, msg Message,
+	client *daemonclient.Client) (bool, error) {
+	plan, err := s.planAction(ctx, msg, binding, actCancel, daemonclient.Command{}, "", "", true)
 	if err != nil {
 		return false, err
 	}
@@ -613,9 +672,27 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 	// plans lacking the attention CAS are the old task-revision queued
 	// cancels; valid reconcile cancels always carry the attention CAS. Such
 	// plans stay uncertain, so recovery is the read-only reconcile below.
+	// The wait cancel of issue #455 is the one exception: its authority is
+	// the confirmed parked wait, so the live task must still carry the
+	// overlay before the single destructive POST — a replay after the task
+	// moved on must never cancel active work.
 	if plan.Kind == actCancel && (plan.Command.AttentionID <= 0 || plan.Command.Revision <= 0) {
-		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
-			"原取消指令缺少有效的对账待办编号或版本，未重新发送")
+		if !plan.WaitCancel {
+			return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
+				"原取消指令缺少有效的对账待办编号或版本，未重新发送")
+		}
+		state, err := s.waitCancelTargetState(ctx, client, plan.TaskID)
+		if err != nil {
+			cause := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
+			s.logger().Warn("wait cancel target check failed; not dispatched", "task_id", plan.TaskID,
+				"key", plan.Key, "cause", cause)
+			return false, s.recordActionOutcome(ctx, binding, msg, plan,
+				"取消未执行：任务核对失败（"+cause+"）。请稍后重试或以话题内最新进展为准。")
+		}
+		if state != "" {
+			return false, s.recordActionOutcome(ctx, binding, msg, plan,
+				"任务已不在自动等待（当前阶段："+state+"），取消未执行；请以话题内最新进展为准。")
+		}
 	}
 	acquired, err := s.Store.BeginActionAttempt(ctx, plan.Key)
 	if err != nil {
@@ -675,6 +752,11 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 			text = "指令未被执行，操作键已被占用（" + cause + "）。请联系管理员核对。"
 		case apiErr.Status == http.StatusConflict:
 			text = "这条指令没能生效（" + cause + "）。请查看话题内最新进展。"
+			if plan.Kind == actRetryNow {
+				// Issue #455: a refused retry says so in wait terms — the
+				// task likely left the parked wait between send and apply.
+				text = "立即重试未生效（" + cause + "）。任务可能已不在自动等待，请以话题内最新进展为准。"
+			}
 		}
 		return false, s.recordActionOutcome(ctx, binding, msg, plan, text)
 	}
@@ -719,6 +801,24 @@ func (s *Service) recordActionOutcome(ctx context.Context, binding *store.Bindin
 	})
 }
 
+// waitCancelTargetState verifies a wait cancel's target before its single
+// POST: it returns ("", nil) while the task is still parked on a confirmed
+// external wait, the plain-language current phase when the wait has ended,
+// or the read error when verification itself failed. The read is a bounded
+// pure read — never retried into a write.
+func (s *Service) waitCancelTargetState(ctx context.Context, client *daemonclient.Client, taskID string) (string, error) {
+	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer cancel()
+	detail, err := client.Task(readCtx, taskID)
+	if err != nil {
+		return "", err
+	}
+	if detail.State == stateQueued && detail.ExternalWait != nil {
+		return "", nil
+	}
+	return s.recoveryDiagnostic(stateLabel(detail.State), 40), nil
+}
+
 // acknowledge queues the applied-action acknowledgement under the message's
 // single durable outcome key, so redelivered messages replay the same plan
 // and collapse onto the same already-recorded outcome. For queued results a
@@ -754,6 +854,16 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		}
 	case actCancel:
 		text = "已接受取消指令，任务已取消。"
+	case actRetryNow:
+		// Issue #455: phase feedback in wait terms. The response task is the
+		// parked task itself; a present overlay reports the live attempt
+		// count, an absent one falls back to the plain confirmation without
+		// claiming a state the response did not carry.
+		if wait := task.ExternalWait; wait != nil && wait.Attempts > 0 {
+			text = fmt.Sprintf("已收到，已把下次尝试提前到当前，任务仍在自动等待（第 %d 次），恢复后自动继续。", wait.Attempts)
+		} else {
+			text = "已收到，已把下次尝试提前到当前，任务仍在自动等待，恢复后自动继续。"
+		}
 	case actSteer:
 		text = "已收到，修改意见已转达给 Lead。"
 	case actReply:
@@ -787,7 +897,8 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		s.cardOwnsReplyAcknowledgement(ctx, binding, plan) {
 		return s.Store.RecordActionOutcomeQuiet(ctx, plan.Key)
 	}
-	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.ReplyKind != replyDiscussion {
+	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel && plan.Kind != actRetryNow &&
+		plan.ReplyKind != replyDiscussion {
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue
@@ -827,6 +938,7 @@ func uncertainActionHint(kind, cause string) string {
 		actResume:          "恢复指令",
 		actResolveUnmerged: "重试合并指令",
 		actCancel:          "取消指令",
+		actRetryNow:        "立即重试指令",
 	}[kind]
 	if subject == "" {
 		subject = "指令"
