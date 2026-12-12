@@ -73,8 +73,9 @@ func (listControl) List(context.Context) ([]runner.WorkerStatus, error) {
 
 // useTaskEnvironment applies a fixture task environment to the process the
 // way a managed agent receives it: on its own. A suite that is itself run
-// by a managed worker carries that worker's live transports, and one the
-// fixture does not define must not survive the overlay.
+// by a managed worker carries that worker's live endpoint, socket and
+// credential, and one the fixture does not define must not survive the
+// overlay.
 func useTaskEnvironment(t *testing.T, env map[string]string) {
 	t.Helper()
 	for _, name := range []string{envEndpoint, envSocket, envToken} {
@@ -88,7 +89,8 @@ func useTaskEnvironment(t *testing.T, env map[string]string) {
 // TestTaskEnvironmentOverlayLeavesNoOuterTransport pins the overlay against
 // the production condition: a Worker that verifies its change runs this
 // suite with its own live socket in the environment. A fixture without a
-// socket must not send the CLI there with the fixture's token.
+// socket must not keep the outer one, whichever transport a request ends
+// up taking, and a list must still reach the fixture.
 func TestTaskEnvironmentOverlayLeavesNoOuterTransport(t *testing.T) {
 	ctx := t.Context()
 	outer := newTestManager(t, filepath.Join(t.TempDir(), "state"))
@@ -133,6 +135,16 @@ func TestTaskEnvironmentOverlayLeavesNoOuterTransport(t *testing.T) {
 		t.Fatal("a fixture without a state directory must not define a socket")
 	}
 	useTaskEnvironment(t, env)
+	// The overlay itself is what the rule is about. A request would also
+	// succeed through the mailbox fallback where socket calls are refused,
+	// so the CLI result alone cannot tell a surviving socket from a cleared
+	// one.
+	if socket := os.Getenv(envSocket); socket != "" {
+		t.Fatalf("outer worker socket survived the overlay: %q", socket)
+	}
+	if os.Getenv(envToken) != env[envToken] {
+		t.Fatal("outer worker credential survived the overlay")
+	}
 	var out strings.Builder
 	if err := CLI(ctx, []string{"list"}, &out); err != nil {
 		t.Fatalf("actor list did not reach the fixture: %v", err)
