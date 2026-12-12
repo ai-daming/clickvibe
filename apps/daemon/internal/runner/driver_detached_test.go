@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
@@ -245,19 +246,38 @@ func newDetachedDriver(t *testing.T, cfg SessionConfig) (*DetachedSessions, *std
 	return ds, drv
 }
 
-// sessionEndState names what ended a fixture session. The driver records
-// the exit cause when its frame pump finalizes the session, and the
-// journal subscription failure when that is what ended the pump; a send
-// refused afterwards says only that the session is closed.
+// sessionEndState names what ended a fixture session: whether the frame
+// pump finalized it or a detach released it, the exit cause it recorded,
+// the journal subscription failure when that is what ended the pump, and
+// whether the shim and the child are still there. A send refused after an
+// early end says only that the session is closed. Both texts take the
+// bounded, single-line, redacted form of a product diagnostic.
 func sessionEndState(drv *stdioDriver) string {
 	drv.mu.Lock()
-	defer drv.mu.Unlock()
-	return fmt.Sprintf("terminal=%t exit cause=%v subscription error=%v",
-		drv.terminal, drv.terminalCause, drv.subErr)
+	terminal, cause, subErr := drv.terminal, drv.terminalCause, drv.subErr
+	drv.mu.Unlock()
+	meta, _ := drv.detachedMeta()
+	return fmt.Sprintf("terminal=%t detached=%t exit cause=%s subscription error=%s child alive=%t shim alive=%t",
+		terminal, drv.detachedFlag.Load(), endStateCause(cause), endStateCause(subErr),
+		childAlive(meta), shimAlive(meta))
+}
+
+// endStateCause renders a recorded cause the way a product diagnostic
+// reports one.
+func endStateCause(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return github.SummarizeCause(err.Error())
 }
 
 func childAlive(meta shim.Meta) bool {
 	matches, err := sysproc.ProcessMatches(context.Background(), meta.ChildPID, meta.ChildStartTime)
+	return err == nil && matches
+}
+
+func shimAlive(meta shim.Meta) bool {
+	matches, err := sysproc.ProcessMatches(context.Background(), meta.ShimPID, meta.ShimStartTime)
 	return err == nil && matches
 }
 
