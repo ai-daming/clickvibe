@@ -217,6 +217,21 @@ func TestClaudeStructuredOutputResult(t *testing.T) {
 	}
 }
 
+func TestClaudeWorkerPersonalDirectory(t *testing.T) {
+	home := t.TempDir()
+	request := SessionConfig{Env: map[string]string{"CLICKVIBE_WORKER_HOME": home}}
+	args, _ := claudeArgs(request)
+	index := slices.Index(args, "--add-dir")
+	if index < 0 || index+1 >= len(args) || args[index+1] != home {
+		t.Fatalf("personal directory not passed: %v", args)
+	}
+	request.ReadOnly = true
+	args, _ = claudeArgs(request)
+	if slices.Contains(args, "--add-dir") {
+		t.Fatal("personal directory added in read-only mode")
+	}
+}
+
 func TestClaudeJSONSchemaFlag(t *testing.T) {
 	schema := `{"type":"object"}`
 	args, _ := claudeArgs(SessionConfig{claudeOutputSchema: schema})

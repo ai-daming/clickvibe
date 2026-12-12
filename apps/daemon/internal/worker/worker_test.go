@@ -32,6 +32,11 @@ func TestWorkerCLIParsesActorCommands(t *testing.T) {
 		{[]string{"abort", "w-123"}, Request{Op: "abort", WorkerID: "w-123"}},
 		{[]string{"close", "w-123"}, Request{Op: "close", WorkerID: "w-123"}},
 		{[]string{"list"}, Request{Op: "list"}},
+		{[]string{"roster"}, Request{Op: "roster", Filter: &store.WorkerFilter{}}},
+		{[]string{"history", "--offset", "20"}, Request{Op: "history", Filter: &store.WorkerFilter{Offset: 20}}},
+		{[]string{"history", "W-other"}, Request{Op: resumeOp, Identity: "W-other", Filter: &store.WorkerFilter{}}},
+		{[]string{"spawn", "--identity", "W-123", "--label", "again", "--task-file", file},
+			Request{Op: "spawn", Identity: "W-123", Label: "again", Prompt: "implement one thing"}},
 		{[]string{"status", "w-123"}, Request{Op: "status", WorkerID: "w-123"}},
 		{[]string{"logs", "w-123", "--raw", "--offset", "8"},
 			Request{Op: "logs", WorkerID: "w-123", Tail: defaultTail, Raw: true, Offset: 8}},
@@ -44,6 +49,7 @@ func TestWorkerCLIParsesActorCommands(t *testing.T) {
 	for _, args := range [][]string{
 		{"send", "w-123"}, {"send", "w-123", "--message-file", file, "--message", "conflict"},
 		{"run"}, {"start"}, {"wait"}, {"resume"}, {"stop"}, {"status", "1"}, {"list", "unexpected"},
+		{"history", "--offset", "-1"}, {"history", "W-other", "unexpected"}, {"spawn", "--identity", "", "--label", "again", "--task-file", file},
 	} {
 		if _, err := cliRequest(args[0], args[1:]); err == nil {
 			t.Errorf("%v accepted", args)

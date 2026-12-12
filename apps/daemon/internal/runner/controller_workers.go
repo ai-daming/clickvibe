@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,12 +18,14 @@ import (
 )
 
 type WorkerSpec struct {
+	Identity    string
 	Label       string
 	Prompt      string
 	TargetFiles []string
 }
 
 type WorkerStatus struct {
+	Identity     string   `json:"identity,omitempty"`
 	WorkerID     string   `json:"worker_id"`
 	Label        string   `json:"label"`
 	State        string   `json:"state"`
@@ -232,6 +235,7 @@ func (c *TaskController) handleWorkerCall(call workerCall) {
 func (rt *controllerActor) status(delivery string) WorkerStatus {
 	a := rt.actor
 	status := WorkerStatus{
+		Identity: a.WorkerIdentity,
 		WorkerID: a.ID, Label: a.Label, State: a.State, WorktreePath: a.WorktreePath,
 		BaseSHA: a.BaseSHA, Delivery: delivery, Summary: a.LastSummary, LastAction: a.LastAction,
 		ChangedFiles: a.ChangedFiles,
@@ -317,12 +321,20 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		if latest, err = checkWorkerDispatch(tx, c.task.ID, 0); err != nil {
 			return err
 		}
+		if spec.Identity != "" {
+			if err := tx.CheckWorkerRecall(c.task.Repo, spec.Identity); err != nil {
+				return err
+			}
+		}
 		actors, err = tx.Actors(c.task.ID)
 		return err
 	}); err != nil {
 		return nil, workerDispatchError{phase: "Worker spawn admission", cause: err}
 	}
 	id := "w-" + uuid.NewString()
+	if spec.Identity == "" {
+		spec.Identity = "W-" + rand.Text()[:16]
+	}
 	self := TeamMember{
 		ActorID: id, Role: "worker", Label: strings.TrimSpace(spec.Label), State: store.ActorRunning,
 		TargetFiles: append([]string{}, spec.TargetFiles...),
@@ -344,7 +356,7 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		issueDigest = ""
 	}
 	rt := &controllerActor{actor: store.Actor{
-		ID: id, TaskID: c.task.ID, Role: "worker", Label: strings.TrimSpace(spec.Label),
+		ID: id, WorkerIdentity: spec.Identity, TaskID: c.task.ID, Role: "worker", Label: strings.TrimSpace(spec.Label),
 		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
 		VerificationIssueDigest: issueDigest,

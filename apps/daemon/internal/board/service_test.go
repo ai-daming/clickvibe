@@ -55,6 +55,55 @@ func createActor(t *testing.T, db *store.Store, id, taskID, role string) {
 	}
 }
 
+func TestReadMineAcrossWorkerAssignments(t *testing.T) {
+	database := openStore(t)
+	ctx := t.Context()
+	seedTask(t, database, "first", "org/repo", 1)
+	seedTask(t, database, "second", "org/repo", 2)
+	service := New(database, nil)
+	for _, actor := range []store.Actor{
+		{ID: "w-first", Role: "worker", TaskID: "first", WorkerIdentity: "W-123"},
+		{ID: "w-other", Role: "worker", TaskID: "second", WorkerIdentity: "W-456"},
+		{ID: "w-return", Role: "worker", TaskID: "second", WorkerIdentity: "W-123"},
+	} {
+		if err := database.Change(ctx, func(tx *store.Tx) error { return tx.CreateActor(&actor) }); err != nil {
+			t.Fatal(err)
+		}
+		token, release, err := service.Register(ctx, Identity{Role: actor.Role, TaskID: actor.TaskID, ActorID: actor.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if _, err := service.Handle(ctx, token, json.RawMessage(`{"op":"post","body":"note"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if actor.ID == "w-return" {
+			result, err := service.Handle(ctx, token, json.RawMessage(`{"op":"read","mine":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			posts := result.(Page).Posts
+			if len(posts) != 2 || posts[0].AuthorID != "w-return" || posts[1].AuthorID != "w-first" {
+				t.Fatalf("my posts: %+v", posts)
+			}
+		}
+		actor.State = store.ActorClosed
+		if err := database.Change(ctx, func(tx *store.Tx) error { return tx.SaveActor(&actor) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createActor(t, database, "second:lead", "second", "lead")
+	token, release, err := service.Register(ctx, Identity{TaskID: "second", Role: "lead", ActorID: "second:lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	result, err := service.Handle(ctx, token, json.RawMessage(`{"op":"read","worker":"W-123"}`))
+	if err != nil || len(result.(Page).Posts) != 2 {
+		t.Fatalf("public Worker posts: %+v %v", result, err)
+	}
+}
+
 func TestRegisterLeadWorkerAndReadOwnRepo(t *testing.T) {
 	db := openStore(t)
 	ctx := context.Background()

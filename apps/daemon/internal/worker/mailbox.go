@@ -188,7 +188,7 @@ func workerScopedRequestID(actorID, requestID string) string {
 // workerTalkTeamCredential reports whether a credential is a Worker
 // identity for a talk/team request and returns that actor ID.
 func workerTalkTeamCredential(credential, op string) (string, bool) {
-	if op != talkOp && op != teamOp {
+	if op != talkOp && op != teamOp && !personalOp(op) {
 		return "", false
 	}
 	actorID, _, ok := strings.Cut(credential, ".")

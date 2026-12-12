@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 29
+const schemaVersion = 30
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -909,6 +909,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 29:
+			if err := migrateV30(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1142,6 +1147,34 @@ CREATE INDEX IF NOT EXISTS board_read_posts_post_idx ON board_read_posts(post_id
 		return err
 	}
 	_, err = tx.Exec(`PRAGMA user_version = 29`)
+	return err
+}
+
+func migrateV30(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors') WHERE name='worker_identity')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE task_actors ADD COLUMN worker_identity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`CREATE INDEX IF NOT EXISTS worker_history ON task_actors(worker_identity,created_at DESC);
+		CREATE UNIQUE INDEX IF NOT EXISTS one_open_worker_assignment ON task_actors(worker_identity)
+		WHERE worker_identity<>'' AND state<>'closed';
+		CREATE TABLE IF NOT EXISTS worker_profiles (
+			identity TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '' COLLATE NOCASE, intro TEXT NOT NULL DEFAULT ''
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS worker_names ON worker_profiles(name) WHERE name<>'';
+		CREATE TABLE IF NOT EXISTS worker_recommendations (
+			id INTEGER PRIMARY KEY, identity TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
+			reason TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER,
+			status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','declined'))
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS worker_pending ON worker_recommendations(identity,task_id) WHERE status='pending';
+		CREATE INDEX IF NOT EXISTS worker_decisions ON worker_recommendations(status,id DESC);
+		PRAGMA user_version = 30;`)
 	return err
 }
 

@@ -23,6 +23,7 @@ const (
 
 type Actor struct {
 	ID               string
+	WorkerIdentity   string
 	TaskID           string
 	Role             string
 	Label            string
@@ -51,7 +52,7 @@ type Actor struct {
 func LeadActorID(taskID string) string { return taskID + ":lead" }
 
 const actorFields = `id,task_id,role,label,backend,model,session_id,session_dir,worktree_path,base_sha,target_files_json,
-	state,pid,process_start_time,last_action,last_summary,changed_files_json,created_at,updated_at,closed_at,verification_issue_digest`
+	state,pid,process_start_time,last_action,last_summary,changed_files_json,created_at,updated_at,closed_at,verification_issue_digest,worker_identity`
 
 func (s *Store) Actor(ctx context.Context, taskID, id string) (Actor, error) {
 	return readActor(s.db.QueryRowContext(ctx, "SELECT "+actorFields+" FROM task_actors WHERE task_id=? AND id=?", taskID, id))
@@ -108,7 +109,7 @@ func readActor(row rowScanner) (Actor, error) {
 	var createdAt, updatedAt, closedAt int64
 	err := row.Scan(&a.ID, &a.TaskID, &a.Role, &a.Label, &a.Backend, &a.Model, &a.SessionID, &a.SessionDir,
 		&a.WorktreePath, &a.BaseSHA, &targets, &a.State, &a.PID, &a.ProcessStartTime, &a.LastAction,
-		&a.LastSummary, &changed, &createdAt, &updatedAt, &closedAt, &a.VerificationIssueDigest)
+		&a.LastSummary, &changed, &createdAt, &updatedAt, &closedAt, &a.VerificationIssueDigest, &a.WorkerIdentity)
 	if err != nil {
 		return Actor{}, ifMissing(err)
 	}
@@ -143,10 +144,10 @@ func (tx *Tx) CreateActor(a *Actor) error {
 		return err
 	}
 	res, err := tx.Exec(`INSERT INTO task_actors (`+actorFields+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
 		a.ID, a.TaskID, a.Role, a.Label, a.Backend, a.Model, a.SessionID,
 		a.SessionDir, a.WorktreePath, a.BaseSHA, targets, a.State, 0, "",
-		a.LastAction, a.LastSummary, changed, ns(a.CreatedAt), ns(a.UpdatedAt), 0, a.VerificationIssueDigest)
+		a.LastAction, a.LastSummary, changed, ns(a.CreatedAt), ns(a.UpdatedAt), 0, a.VerificationIssueDigest, a.WorkerIdentity)
 	if err != nil {
 		return err
 	}

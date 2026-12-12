@@ -159,6 +159,7 @@ func TestManagedPathsReachDirectAndDetachedAgentProcesses(t *testing.T) {
 	bin := t.TempDir()
 	sessions := t.TempDir()
 	captureDir := t.TempDir()
+	personalDir := t.TempDir()
 	runtimeRoot := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GOCACHE", "/inherited-cache")
@@ -167,6 +168,9 @@ func TestManagedPathsReachDirectAndDetachedAgentProcesses(t *testing.T) {
 set -eu
 test -d "$GOCACHE"
 test -d "$TMPDIR"
+if test -n "${CLICKVIBE_WORKER_HOME:-}"; then
+    printf '%s\n' "$CLICKVIBE_WORKER_HOME" > "$CV_CAPTURE.home"
+fi
 printf '%s\n' "$GOCACHE" "$TMPDIR" > "$CV_CAPTURE"
 touch "$TMPDIR/probe"
 while IFS= read -r line; do
@@ -216,6 +220,9 @@ done
 			req := AgentRequest{
 				Role: config.Role{Backend: "pi"}, WorkDir: tc.work.Dir, SessionDir: sessions, Prompt: "fixture",
 				Env: map[string]string{"CV_CAPTURE": capture, "GOCACHE": "/request-cache", "TMPDIR": "/request-temp"},
+			}
+			if tc.role == "worker" {
+				req.Env["CLICKVIBE_WORKER_HOME"] = personalDir
 			}
 			if tc.detached {
 				shimBinary := binary
@@ -268,6 +275,9 @@ done
 				if !slices.Equal(managed, []string{"GOCACHE=" + cache, "TMPDIR=" + tmp}) {
 					t.Fatalf("unexpected shim child paths: %v", managed)
 				}
+				if slices.Contains(spec.Env, "CLICKVIBE_WORKER_HOME="+personalDir) != (tc.role == "worker") {
+					t.Fatal("unexpected personal directory in shim environment")
+				}
 			} else if want := cache + "\n" + tmp + "\n"; string(out) != want {
 				t.Fatalf("child environment = %q, want %q", out, want)
 			}
@@ -275,7 +285,11 @@ done
 				t.Fatalf("temporary directory was not prepared: %v", err)
 			}
 			if !tc.detached || socketErr == nil {
-				_, err := os.Stat(filepath.Join(tmp, "probe"))
+				home, err := os.ReadFile(capture + ".home")
+				if tc.role == "worker" && (err != nil || strings.TrimSpace(string(home)) != personalDir) || tc.role != "worker" && !os.IsNotExist(err) {
+					t.Fatalf("unexpected personal directory: %q %v", home, err)
+				}
+				_, err = os.Stat(filepath.Join(tmp, "probe"))
 				if err != nil {
 					t.Fatal(err)
 				}

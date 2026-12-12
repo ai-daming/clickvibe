@@ -3,6 +3,7 @@ import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
 import { AppShell } from '@/components/app-shell'
 import { AttentionPage, TasksPage } from '@/features/cockpit'
+import { WorkerRecommendations } from '@/features/cockpit/worker-recommendations'
 import { IntakePage } from '@/features/intake/intake-page'
 import { MaintenancePage } from '@/features/maintenance/maintenance-page'
 import { SettingsPage } from '@/features/settings/settings-page'
@@ -53,6 +54,7 @@ export function AppRoutes() {
         <Route path="intakes" element={<IntakePage />} />
         <Route path="intakes/:id" element={<IntakePage />} />
         <Route path="attention" element={<AttentionPage />} />
+        <Route path="worker-recommendations" element={<WorkerRecommendations />} />
         <Route path="maintenance" element={<MaintenancePage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="stats" element={<StatsPage />} />

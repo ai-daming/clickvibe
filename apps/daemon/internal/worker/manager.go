@@ -632,6 +632,25 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		if req.TurnID <= 0 || req.Prompt == "" {
 			return Response{}, errors.New("invalid reply recap")
 		}
+	case historyOp, rosterOp, resumeOp, profileOp, sessionsOp, nameOp, introOp, recommendOp:
+		actorID, _ := ctx.Value(workerIdentityKey{}).(string)
+		if personalOp(req.Op) != (actorID != "") {
+			return Response{}, errUnauthorized
+		}
+		run := func(runCtx context.Context) (Response, error) {
+			resp, err := m.identityCommand(runCtx, taskID, actorID, req)
+			if err != nil {
+				return Response{}, fmt.Errorf("worker %s: %s", req.Op, github.SummarizeDiagnostic(err.Error()))
+			}
+			return resp, nil
+		}
+		if !isMutation(req.Op) {
+			return run(ctx)
+		}
+		if actorID != "" {
+			id = workerScopedRequestID(actorID, id)
+		}
+		return m.gate(ctx, m.journalFor(taskID), id, token, req, run)
 	case "list", "status", "logs", artifactGetOp, artifactsOp:
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)
@@ -876,8 +895,15 @@ func (m *Manager) execute(ctx context.Context, taskID string, controller workerC
 		if err != nil {
 			return Response{}, err
 		}
+		if req.Identity != "" && !strings.HasPrefix(req.Identity, "W-") {
+			profile, err := m.opts.Store.WorkerProfile(ctx, taskID, req.Identity)
+			if err != nil {
+				return Response{}, fmt.Errorf("worker lookup: %w", err)
+			}
+			req.Identity = profile.Identity
+		}
 		result, err = controller.Spawn(ctx, runner.WorkerSpec{
-			Label: strings.TrimSpace(req.Label), Prompt: req.Prompt, TargetFiles: files,
+			Identity: req.Identity, Label: strings.TrimSpace(req.Label), Prompt: req.Prompt, TargetFiles: files,
 		})
 		if err != nil {
 			return Response{}, err

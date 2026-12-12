@@ -49,6 +49,20 @@ func info(t *testing.T, op, payload string) (any, error) {
 	return map[string]any{"op": op, "payload": payload}, nil
 }
 
+func TestReadMineFilter(t *testing.T) {
+	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return raw, nil
+	})
+	out, _, err := runCLI(t, endpoint, []string{"read", "--mine"}, "")
+	if err != nil || !strings.Contains(out, `"mine":true`) {
+		t.Fatalf("read --mine: %s %v", out, err)
+	}
+	out, _, err = runCLI(t, endpoint, []string{"read", "--worker", "W-123"}, "")
+	if err != nil || !strings.Contains(out, `"worker":"W-123"`) {
+		t.Fatalf("read --worker: %s %v", out, err)
+	}
+}
+
 func TestRoundTripRead(t *testing.T) {
 	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
 		if token != testToken {

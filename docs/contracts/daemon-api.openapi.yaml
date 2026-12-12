@@ -4,7 +4,7 @@ info:
   version: 1.3.0
   description: |
     Go ClickVibe Daemon 的控制 API，包含 Lead / Worker / Reviewer 执行树、日志与人工反馈。
-    控制端点（含 SSE）接受机器 Bearer 令牌或 Web 会话 Cookie。显式 Bearer 优先，
+    除仅允许管理员 Web 会话的 Worker 推荐端点外，控制端点（含 SSE）接受机器 Bearer 令牌或 Web 会话 Cookie。显式 Bearer 优先，
     无效时返回原有 401 和 WWW-Authenticate: Bearer。有效 Bearer 无需 Cookie 或 CSRF 头。
     Cookie 认证的 POST、PUT、PATCH、DELETE 需要 Sec-Fetch-Site: same-origin
     或与请求有效协议和 Host 匹配的 Origin。默认端口等价。任一头明确跨源或格式无效时返回
@@ -670,6 +670,78 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /api/v1/worker-recommendations:
+    get:
+      operationId: listWorkerRecommendations
+      summary: 管理员查看转正推荐，每页最多 20 条
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, approved, declined], default: pending } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: 最新推荐在前
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, identity, task_id, repo, issue, title, reason, status, created_at]
+                  properties:
+                    id: { type: integer }
+                    identity: { type: string }
+                    name: { type: string }
+                    task_id: { type: string }
+                    repo: { type: string }
+                    issue: { type: integer }
+                    title: { type: string }
+                    reason: { type: string }
+                    status: { type: string, enum: [pending, approved, declined] }
+                    created_at: { type: string, format: date-time }
+        '403': { description: 需要管理员 Web 会话 }
+  /api/v1/worker-recommendations/{id}/history:
+    get:
+      operationId: getRecommendedWorkerHistory
+      summary: 管理员查看被推荐人在当前项目的履历索引
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: 按派工时间倒序，每页最多 20 项，不返回日志或个人文件
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    assignment: { type: string }
+                    identity: { type: string }
+                    name: { type: string }
+                    repo: { type: string }
+                    issue: { type: integer }
+                    title: { type: string }
+                    label: { type: string }
+                    task_state: { type: string }
+                    started_at: { type: string, format: date-time }
+        '403': { description: 需要管理员 Web 会话 }
+        '404': { description: 推荐不存在 }
+  /api/v1/worker-recommendations/{id}/{decision}:
+    post:
+      operationId: decideWorkerRecommendation
+      summary: 管理员同源审批，重复相同决定幂等；通过时一并处理同一编号的待审推荐
+      security: [{ sessionCookie: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: decision, in: path, required: true, schema: { type: string, enum: [approved, declined] } }
+      responses:
+        '200': { description: 返回已保存的 status }
+        '403': { description: 需要管理员 Web 会话和同源证据 }
+        '404': { description: 推荐不存在 }
+        '409': { description: 已有不同决定，刷新核对 }
   /api/v1/tasks:
     get:
       tags: [tasks]

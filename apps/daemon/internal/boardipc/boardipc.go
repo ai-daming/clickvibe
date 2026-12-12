@@ -52,6 +52,8 @@ const (
 // remaining fields are the read filters.
 type rawRequest struct {
 	Op     string `json:"op"`
+	Mine   bool   `json:"mine,omitempty"`
+	Worker string `json:"worker,omitempty"`
 	Body   string `json:"body,omitempty"`
 	Repo   string `json:"repo,omitempty"`
 	Issue  int    `json:"issue,omitempty"`
@@ -460,12 +462,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 	cmd := args[0]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var repo, query string
+	var repo, query, worker string
+	var mine bool
 	var issue, limit int
 	var before int64
 	var parseErr error
 	switch cmd {
 	case "read":
+		fs.BoolVar(&mine, "mine", false, "only my posts")
+		fs.StringVar(&worker, "worker", "", "public posts by Worker identity")
 		fs.StringVar(&repo, "repo", "", "repository name")
 		fs.IntVar(&issue, "issue", 0, "issue number")
 		fs.StringVar(&query, "query", "", "search query")
@@ -507,7 +512,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 	if token == "" {
 		return fmt.Errorf("boardipc environment: %s is not set", EnvToken)
 	}
-	req := rawRequest{Op: cmd, Repo: repo, Issue: issue, Query: query, Limit: limit, Before: before}
+	req := rawRequest{Op: cmd, Mine: mine, Worker: worker, Repo: repo, Issue: issue, Query: query, Limit: limit, Before: before}
 	if cmd == "post" {
 		data, err := io.ReadAll(io.LimitReader(stdin, stdinMax+1))
 		if err != nil {
@@ -626,7 +631,7 @@ func redact(msg, token string) string {
 const helpText = `cv-board — ClickVibe message board
 
 Usage:
-  cv-board read [--repo OWNER/REPO] [--issue N] [--query TEXT] [--limit N] [--before ID]
+  cv-board read [--mine | --worker ID] [--repo OWNER/REPO] [--issue N] [--query TEXT] [--limit N] [--before ID]
   cv-board post < notes.txt
   cv-board read|post --help
 
@@ -638,6 +643,8 @@ Read flags (all optional):
   --repo OWNER/REPO   managed repository (default: current repository)
   --issue N           issue number within that repository
   --query TEXT        literal substring to find in the post body
+  --mine              only my posts, including earlier assignments under my Worker identity
+  --worker ID         Lead: public posts by a Worker in this project, by permanent ID
   --limit N           page size (default: 20, maximum: 100)
   --before ID         next_before from the previous page, with the same filters
 `

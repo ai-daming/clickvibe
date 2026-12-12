@@ -69,6 +69,8 @@ var (
 
 type request struct {
 	Op     string `json:"op"`
+	Mine   bool   `json:"mine"`
+	Worker string `json:"worker"`
 	Body   string `json:"body"`
 	Repo   string `json:"repo"`
 	Issue  int    `json:"issue"`
@@ -220,13 +222,23 @@ func (s *Service) read(ctx context.Context, id Identity, origin store.BoardOrigi
 	if limit > maxLimit {
 		limit = maxLimit
 	}
-	posts, err := s.db.BoardPosts(ctx, store.BoardQuery{
+	query := store.BoardQuery{
 		Repo:   repo,
 		Issue:  req.Issue,
 		Query:  req.Query,
 		Limit:  limit + 1,
 		Before: req.Before,
-	})
+	}
+	if req.Mine {
+		query.AuthorRole, query.AuthorID = id.Role, id.boardID()
+	}
+	if req.Worker != "" {
+		if req.Mine || id.Role != "lead" || repo != origin.Repo {
+			return Page{}, fmt.Errorf("%w: --worker requires a Lead in the current project and cannot combine with --mine", ErrBadRequest)
+		}
+		query.WorkerIdentity = req.Worker
+	}
+	posts, err := s.db.BoardPosts(ctx, query)
 	if err != nil {
 		return Page{}, fmt.Errorf("%w: SQLite read failed", ErrInternal)
 	}

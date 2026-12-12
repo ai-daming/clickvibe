@@ -154,7 +154,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		}
 	}
 	if task.State == store.Merged {
-		runs, err := m.Repos.Store.Runs(ctx, task.ID, false)
+		runs, err := m.Repos.Store.DisposableRuns(ctx, task.ID)
 		if err != nil {
 			return err
 		}

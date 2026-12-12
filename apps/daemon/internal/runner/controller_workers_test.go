@@ -28,6 +28,85 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/verification"
 )
 
+func TestWorkerPersonalSpaceSurvivesCloseAndRecall(t *testing.T) {
+	harness := newControllerHarness(t, time.Minute)
+	lead := nextValue(t, harness.ctx, harness.lead)
+	nextValue(t, harness.ctx, lead.initial)
+	if nextValue(t, harness.ctx, lead.starts).Env["CLICKVIBE_WORKER_HOME"] != "" {
+		t.Fatal("Lead received a personal directory")
+	}
+	first, driver := harness.startWorker(t, "first", "first.go")
+	home := nextValue(t, harness.ctx, driver.starts).Env["CLICKVIBE_WORKER_HOME"]
+	if first.Identity == "" || !filepath.IsAbs(home) || strings.HasPrefix(home, first.WorktreePath) {
+		t.Fatalf("missing independent identity or home: %+v %q", first, home)
+	}
+	note := filepath.Join(home, "idea.txt")
+	if err := os.WriteFile(note, []byte("my unfinished thought"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	driver.finish(t, "done")
+	harness.awaitActor(t, first.WorkerID, store.ActorIdle)
+	harness.awaitLeadMailboxEmpty(t)
+	spec := WorkerSpec{Identity: first.Identity, Label: "second", Prompt: "next assignment", TargetFiles: []string{"second.go"}}
+	if _, err := harness.c.Spawn(harness.ctx, spec); err == nil {
+		t.Fatal("same identity admitted before closing the old assignment")
+	}
+	if _, err := harness.c.Close(harness.ctx, first.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.db.RecommendWorker(harness.ctx, harness.task.ID, first.Identity, "定位问题"); err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.db.DecideWorker(harness.ctx, 1, "approved"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree not cleaned: %v", err)
+	}
+	second, err := harness.c.Spawn(harness.ctx, spec)
+	if err != nil || second.WorkerID == first.WorkerID || second.Identity != first.Identity {
+		t.Fatalf("recall: %+v %v", second, err)
+	}
+	returned := nextValue(t, harness.ctx, harness.worker)
+	start := nextValue(t, harness.ctx, returned.starts)
+	prompt := nextValue(t, harness.ctx, returned.initial)
+	if !strings.Contains(prompt, "你已转正") || !strings.Contains(prompt, "cv-worker name") || !strings.Contains(prompt, spec.Prompt) || strings.Contains(prompt, "实习编号") {
+		t.Fatalf("missing promotion or assignment: %s", prompt)
+	}
+	if start.Resume || start.Env["CLICKVIBE_WORKER_HOME"] != home || !strings.Contains(prompt, first.Identity) || strings.Contains(prompt, "my unfinished thought") {
+		t.Fatalf("unexpected recalled session: %q %q", start.Env["CLICKVIBE_WORKER_HOME"], prompt)
+	}
+	if content, err := os.ReadFile(note); err != nil || string(content) != "my unfinished thought" {
+		t.Fatalf("note lost: %q %v", content, err)
+	}
+	other, otherDriver := harness.startWorker(t, "second", "other.go")
+	if other.Identity == first.Identity || nextValue(t, harness.ctx, otherDriver.starts).Env["CLICKVIBE_WORKER_HOME"] == home {
+		t.Fatal("same label reused another Worker's identity")
+	}
+}
+
+func TestWorkerPersonalSpaceRejectsRedirectedHome(t *testing.T) {
+	harness := newControllerHarness(t, time.Minute)
+	lead := nextValue(t, harness.ctx, harness.lead)
+	nextValue(t, harness.ctx, lead.initial)
+	root := filepath.Dir(harness.db.WorkerHome("fixture"))
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Fatal(err)
+	}
+	status, err := harness.c.Spawn(harness.ctx, WorkerSpec{Label: "first", Prompt: "work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness.awaitActor(t, status.WorkerID, store.ActorFailed)
+	actor, err := harness.db.Actor(harness.ctx, harness.task.ID, status.WorkerID)
+	if err != nil || !strings.Contains(actor.LastSummary, "Worker personal directory") || strings.Contains(actor.LastSummary, "\n") {
+		t.Fatalf("directory failure: %q %v", actor.LastSummary, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote through redirected home: %v %v", entries, err)
+	}
+}
+
 func TestWorkerSpawnRechecksLeadInputAfterPreparingWorktree(t *testing.T) {
 	const stop = "Stop. Do not start another Worker."
 	var prepared Workspace

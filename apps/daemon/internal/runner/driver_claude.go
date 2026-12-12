@@ -31,6 +31,8 @@ func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
 	}
 	if cfg.ReadOnly {
 		args = append(args, "--permission-mode", "plan", "--tools", "Read,Grep,Glob")
+	} else if home := cfg.Env["CLICKVIBE_WORKER_HOME"]; home != "" {
+		args = append(args, "--add-dir", home)
 	}
 	if cfg.claudeSettings != "" {
 		args = append(args, "--settings", cfg.claudeSettings)
