@@ -599,6 +599,15 @@ func killChildGroup(child *exec.Cmd, exited bool) error {
 			if errors.Is(err, sysproc.ErrProcessAbsent) {
 				return nil
 			}
+			// The leader is our unreaped child, so it still reserves the
+			// group id, and a Darwin kernel answers kill(-pgid) with
+			// EPERM once every member has already exited; any member
+			// still live would have been signalled successfully instead.
+			// Nothing is left to terminate, so this is a clean stop, not
+			// a group-cleanup failure to record against the child's exit.
+			if exited && sysproc.ZombieOnlyGroupError(err) {
+				return nil
+			}
 			err = fmt.Errorf("terminate child group: %w", err)
 		}
 	}

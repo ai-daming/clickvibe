@@ -242,13 +242,33 @@ func TestReadOnlyBackoffCancellationPreservesRedactedStderr(t *testing.T) {
 	countingGH(t, counter, `printf 'gh: temporary response (HTTP 503), Bearer syntheticBackoffCredential\n' >&2
 exit 1
 `)
+	attemptFailed := make(chan struct{}, 1)
 	var events []Diagnostic
 	c := New(nil)
-	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+		events = append(events, d)
+		select {
+		case attemptFailed <- struct{}{}:
+		default:
+		}
+	}
 	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
-	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
-	defer cancel()
-	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	// Land the deadline only after the first attempt has fully failed (the
+	// egress callback fires once its capture is complete) and the loop is
+	// inside the 5s backoff wait: a fixed 350ms budget raced process spawn
+	// latency, and on macOS it regularly fired before the fake gh had even
+	// recorded the invocation.
+	wc := newWindowContext()
+	go func() {
+		select {
+		case <-attemptFailed:
+		case <-time.After(10 * time.Second):
+			t.Error("first read attempt never surfaced its diagnostic")
+		}
+		time.Sleep(50 * time.Millisecond) // let the loop enter the backoff wait
+		wc.expire()
+	}()
+	_, err := c.Actor(wc, config.Repo{Repo: "testorg/project"})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
 	}
@@ -312,8 +332,11 @@ exit 1
 // or its persistence label.
 func TestInFlightWriteCancellationKeepsContextIdentityAndPrivacy(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
+	ready := counter + ".ready"
+	t.Setenv("INFLIGHT_CANCEL_READY", ready)
 	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
   printf 'gh: merge conflict after token ghs_SECRETVALUE0123456789' >&2
+  : > "$INFLIGHT_CANCEL_READY"
   sleep 5
   exit 1
 fi
@@ -322,9 +345,13 @@ exit 31
 	var events []Diagnostic
 	c := New(nil)
 	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	// Land the deadline only once the fake gh has written its stderr and is
+	// parked in sleep: a fixed 300ms budget raced process spawn latency, and
+	// on macOS it regularly fired before the fake gh had even recorded the
+	// invocation.
+	wc := newWindowContext()
+	fireWhenFileAppears(t, ready, wc.expire)
+	err := c.MergePR(wc, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
 	}
@@ -559,18 +586,25 @@ func TestCLIDeadlinePreservesStderr(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
+			ready := counter + ".ready"
 			t.Setenv("EXPECTED_METHOD", tc.method)
+			t.Setenv("CLI_DEADLINE_READY", ready)
 			countingGH(t, counter, `[ "$5 $6" = "--method $EXPECTED_METHOD" ] || exit 31
 printf 'gh: connection reset while calling %s\nAuthorization: Bearer short-secret\nghp_FIXTURE_TOKEN\nproxy %s\n%0300d\n' "$6" "$HTTPS_PROXY" 0 >&2
+: > "$CLI_DEADLINE_READY"
 exec sleep 30
 `)
 			c := New(nil)
 			c.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret@proxy.example:7890"}
 			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-			defer cancel()
+			// Land the deadline only once the fake gh has written its stderr
+			// and is parked in exec sleep: a fixed 500ms budget raced process
+			// spawn latency, and on macOS it regularly fired before the fake
+			// gh had even recorded the invocation.
+			wc := newWindowContext()
+			fireWhenFileAppears(t, ready, wc.expire)
 
-			err := tc.call(c, ctx, config.Repo{Repo: "testorg/project"})
+			err := tc.call(c, wc, config.Repo{Repo: "testorg/project"})
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				t.Fatalf("want context deadline exceeded, got %v", err)
 			}
@@ -1593,6 +1627,54 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 	})
 }
 
+// TestSummarizeCauseKeepsTrailingCausePastLongPaths pins the hold-reason
+// failure path: the head of a composed local cause carries the phase and the
+// absolute managed path, which together fill the summary budget at
+// production path lengths, so the middle is elided while the trailing cause
+// recovery matches on survives.
+func TestSummarizeCauseKeepsTrailingCausePastLongPaths(t *testing.T) {
+	wrapper := "committed detached Reviewer CI handoff cleanup deferred: "
+	t.Run("verbatim under the budget", func(t *testing.T) {
+		in := wrapper + "runner: inspect managed agent temp /var/lib/clickvibe/state/agent-tmp/octo__demo/issue-431: not a directory"
+		if got := SummarizeCause(in); got != in {
+			t.Fatalf("short cause changed: %q", got)
+		}
+	})
+	t.Run("elides the path middle, keeps phase and errno", func(t *testing.T) {
+		head := wrapper + "runner: remove managed agent temp /var/lib/clickvibe/state"
+		in := head + strings.Repeat("/segment", 40) + "/issue-431/issue-431-1738014756/task: not a directory"
+		got := SummarizeCause(in)
+		runes := []rune(got)
+		if len(runes) > stderrSummaryLimit {
+			t.Fatalf("summary has %d runes, over the %d budget", len(runes), stderrSummaryLimit)
+		}
+		if strings.ContainsAny(got, "\n\r\t") {
+			t.Fatalf("summary kept raw line breaks: %q", got)
+		}
+		if !strings.HasPrefix(got, head) {
+			t.Fatalf("summary lost the phase and path head: %q", got)
+		}
+		if !strings.HasSuffix(got, "not a directory") {
+			t.Fatalf("summary dropped the trailing cause: %q", got)
+		}
+		if !strings.Contains(got, "…") {
+			t.Fatalf("summary hides the elision: %q", got)
+		}
+	})
+	t.Run("redacts credentials kept in the surviving tail", func(t *testing.T) {
+		secret := "opaque-secret-value-8341"
+		in := wrapper + "runner: remove managed agent temp " + strings.Repeat("/segment", 40) +
+			"/issue-431: not a directory deployment_token=" + secret
+		got := SummarizeCause(in)
+		if strings.Contains(got, secret) {
+			t.Fatalf("summary leaked the credential: %q", got)
+		}
+		if !strings.Contains(got, "deployment_token=[REDACTED]") {
+			t.Fatalf("summary lost the redacted assignment: %q", got)
+		}
+	})
+}
+
 // TestExitFailureRedactsChainedAndOpaqueCredentials pins the issue #224
 // follow-up failure path for a single-shot write: a typed gh exit failure
 // whose stderr carries punctuated, Unicode and chained-header credentials
@@ -1669,6 +1751,54 @@ func (c *windowContext) expire() {
 		c.err = context.DeadlineExceeded
 		close(c.done)
 	}
+}
+
+// fireWhenFileAppears lands a triggered deadline deterministically once the
+// fake gh process signals it is in place: its ready marker file exists. A
+// fixed sub-second timeout instead races process spawn latency, which on
+// macOS regularly outlasts those budgets and leaves the fake process killed
+// before it recorded the invocation or wrote its stderr. The wait is
+// bounded, names the missing signal when it expires, and ends with the test,
+// so it never reports after the test has completed.
+func fireWhenFileAppears(t *testing.T, path string, fire func()) {
+	t.Helper()
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	go func() {
+		deadline := time.After(10 * time.Second)
+		tick := time.NewTicker(2 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-over:
+				return
+			default:
+			}
+			if _, err := os.Stat(path); err == nil {
+				select {
+				case <-over:
+					return
+				default:
+				}
+				fire()
+				return
+			}
+			select {
+			case <-over:
+				return
+			case <-deadline:
+				select {
+				case <-over:
+					return
+				default:
+				}
+				t.Errorf("fake gh never signaled readiness at %s; landing the deadline anyway", path)
+				fire()
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 }
 
 // F18 window A: when the parent deadline lands after command() returned an
@@ -1768,8 +1898,11 @@ func TestRunReadOnlyAbortsBeforeFirstAttempt(t *testing.T) {
 // the error text stays redacted.
 func TestInFlightTerminatedCaptureComposesCompleteRecord(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
+	ready := counter + ".ready"
+	t.Setenv("INFLIGHT_CANCEL_READY", ready)
 	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
   printf 'gh: merge aborted after token ghs_SECRETVALUE0123456789\n' >&2
+  : > "$INFLIGHT_CANCEL_READY"
   exec sleep 5
   exit 1
 fi
@@ -1778,9 +1911,13 @@ exit 31
 	var events []Diagnostic
 	c := New(nil)
 	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	// Land the deadline only once the fake gh has written its complete,
+	// newline-terminated stderr and is parked in exec sleep: a fixed 300ms
+	// budget raced process spawn latency, and on macOS it regularly fired
+	// before the fake gh had even recorded the invocation.
+	wc := newWindowContext()
+	fireWhenFileAppears(t, ready, wc.expire)
+	err := c.MergePR(wc, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want deadline identity, got %v", err)
 	}

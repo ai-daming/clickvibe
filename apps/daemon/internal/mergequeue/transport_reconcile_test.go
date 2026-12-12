@@ -24,8 +24,13 @@ func TestMergeQueueRetriesTimedOutRemoteRead(t *testing.T) {
 			git.refReadAttemptTimeout = 750 * time.Millisecond
 			queue := New(db, *git, 1)
 			if fault == "after push timeout" {
+				// The injected lost acknowledgement must only ever kill the
+				// hang after the real push has completed, never the push
+				// itself: under load the push needs several process spawns,
+				// and a budget that can end the real push turns a lost-ack
+				// reconcile into a genuinely uncertain publish.
 				queue.BeginPublish = func(ctx context.Context) (context.Context, func(), error) {
-					ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 					return ctx, cancel, nil
 				}
 			}
@@ -36,9 +41,11 @@ func TestMergeQueueRetriesTimedOutRemoteRead(t *testing.T) {
 			}
 			shim := t.TempDir()
 			pushes := filepath.Join(shim, "pushes")
+			pushLanded := filepath.Join(shim, "push-landed")
 			probeHang := filepath.Join(shim, "probe-hang")
 			t.Setenv("CV_TEST_REAL_GIT", realGit)
 			t.Setenv("CV_TEST_PUSHES", pushes)
+			t.Setenv("CV_TEST_PUSH_LANDED", pushLanded)
 			t.Setenv("CV_TEST_PROBE_HANG", probeHang)
 			t.Setenv("CV_TEST_FAULT", fault)
 			t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -51,7 +58,10 @@ case "$(verb "$@")" in
     push)
         printf 'push\n' >> "$CV_TEST_PUSHES"
         "$CV_TEST_REAL_GIT" "$@" || exit $?
-        if [ "$CV_TEST_FAULT" = "after push timeout" ]; then exec sleep 60; fi
+        if [ "$CV_TEST_FAULT" = "after push timeout" ]; then
+            : > "$CV_TEST_PUSH_LANDED"
+            exec sleep 60
+        fi
         exit 0 ;;
     ls-remote)
         for ref do :; done
@@ -77,7 +87,7 @@ exec "$CV_TEST_REAL_GIT" "$@"
 				t.Fatal(err)
 			}
 
-			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			req := Request{
 				Lane: Lane("local/project", "dev", remote), TaskID: "task-a",
@@ -93,6 +103,14 @@ exec "$CV_TEST_REAL_GIT" "$@"
 			}
 			if attempts, err := os.ReadFile(pushes); err != nil || string(attempts) != "push\n" {
 				t.Fatalf("push attempts = %q, err = %v", attempts, err)
+			}
+			if fault == "after push timeout" {
+				// The kill must have landed in the injected hang, not in the
+				// real push: only then did the queue reconcile a lost
+				// acknowledgement instead of an unfinished publish.
+				if _, err := os.Stat(pushLanded); err != nil {
+					t.Fatalf("the injected hang did not preserve a completed push: %v", err)
+				}
 			}
 			tip := queueFixtureGit(t, remote, "rev-parse", "refs/heads/dev")
 			entry, err := db.MergeQueueEntry(ctx, req.Lane, req.TaskID)

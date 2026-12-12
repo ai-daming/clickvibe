@@ -417,15 +417,22 @@ func TestLabelMutationsNeverRetryAfterDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
+			ready := counter + ".ready"
+			t.Setenv("LABEL_DEADLINE_READY", ready)
 			countingGH(t, counter, `printf 'gh: server unavailable (HTTP 503)\nAuthorization: Bearer ghs_DEADLINESECRET\n' >&2
+: > "$LABEL_DEADLINE_READY"
 exec sleep 30
 `)
 			c := New(nil)
 			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-			defer cancel()
+			// Land the deadline only once the fake gh has written its stderr
+			// and is parked in exec sleep: a fixed 300ms budget raced process
+			// spawn latency, and on macOS it regularly fired before the fake
+			// gh had even recorded the invocation.
+			wc := newWindowContext()
+			fireWhenFileAppears(t, ready, wc.expire)
 
-			err := tc.call(c, ctx, config.Repo{Repo: "testorg/project"})
+			err := tc.call(c, wc, config.Repo{Repo: "testorg/project"})
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				t.Fatalf("want context deadline exceeded, got %v", err)
 			}

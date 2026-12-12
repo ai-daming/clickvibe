@@ -1,7 +1,9 @@
 package runlog
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -338,6 +340,143 @@ func allocatedBlocks(t *testing.T, path string) int64 {
 	return blocks
 }
 
+// TestRetainArtifactCloneFallbackKeepsExactContent pins the failure path of
+// the whole-file clone fast path: a refused clone attempt is a publication
+// detail, never a retention failure — the streaming copy publishes the
+// exact bytes (dense and hole-spanning alike), no failed attempt leaves a
+// temp file behind, and the published entry reads back through the bounded
+// range read.
+func TestRetainArtifactCloneFallbackKeepsExactContent(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	previous := cloneArtifactFn
+	cloneArtifactFn = func(*os.Root, string, *os.File, int64) error {
+		return fmt.Errorf("%w: clone refused by the test", errArtifactCloneUnavailable)
+	}
+	t.Cleanup(func() { cloneArtifactFn = previous })
+
+	dir := t.TempDir()
+	dense := filepath.Join(dir, "dense.txt")
+	if err := os.WriteFile(dense, []byte("original evidence\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sparse := filepath.Join(dir, "sparse.bin")
+	file, err := os.OpenFile(sparse, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, tail := "sparse-head\n", "sparse-tail\n"
+	if _, err := file.WriteAt([]byte(head), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte(tail), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := RetainArtifact(root, task, "w-abc", 5, "dense.txt", openArtifactSource(t, dense))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sparseRef, err := RetainArtifact(root, task, "w-abc", 5, "sparse.bin", openArtifactSource(t, sparse))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "5")
+	stored, err := os.ReadFile(filepath.Join(turn, "dense.txt"))
+	if err != nil || string(stored) != "original evidence\n" {
+		t.Fatalf("dense fallback copy mismatch: %q (%v)", stored, err)
+	}
+	stored, err = os.ReadFile(filepath.Join(turn, "sparse.bin"))
+	want := make([]byte, 4096+int64(len(tail)))
+	copy(want, head)
+	copy(want[4096:], tail)
+	if err != nil || !bytes.Equal(stored, want) {
+		t.Fatalf("hole-spanning fallback copy mismatch: %d bytes (%v)", len(stored), err)
+	}
+	// A refused fast path leaves no temp behind: the turn slot holds only
+	// the two published entries.
+	entries, err := os.ReadDir(turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("failed clone attempt left entries behind: %+v", entries)
+	}
+	data, more, err := ReadArtifactRange(root, task, sparseRef, int64(len(head)), 8)
+	if err != nil || !bytes.Equal(data, make([]byte, 8)) || !more {
+		t.Fatalf("hole range read: %q more=%t (%v)", data, more, err)
+	}
+	if resolved := ResolveArtifact(root, task, ref); resolved.Status != ArtifactStatusOK {
+		t.Fatalf("dense fallback entry: %+v", resolved)
+	}
+}
+
+// TestRetainArtifactCopiesTheOpenedFileNotItsPath pins the identity of a
+// retention: the evidence is the file that was opened, not whatever later
+// lives at its path. The path is replaced by another file of the same size
+// after the open, and the published entry still holds the opened bytes on
+// every copy path, streaming and whole-file clone alike.
+func TestRetainArtifactCopiesTheOpenedFileNotItsPath(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	path := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(path, []byte("opened-evidence!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := openArtifactSource(t, path)
+	// Another inode with as many bytes: a size check cannot tell them apart.
+	replacement := filepath.Join(filepath.Dir(path), "replacement.log")
+	if err := os.WriteFile(replacement, []byte("swapped-evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := RetainArtifact(root, task, "w-abc", 6, "evidence.log", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := ReadArtifactRange(root, task, ref, 0, ref.Size); err != nil || string(data) != "opened-evidence!" {
+		t.Fatalf("retained %q, want the opened file's bytes (%v)", data, err)
+	}
+}
+
+// TestRetainArtifactSourceThatShrankIsNotPublished pins the size check of a
+// retention: a source that loses bytes after its size was recorded is not
+// the validated evidence. No copy path publishes it, padded or otherwise,
+// and no temp file is left behind. The loss is injected at the clone seam,
+// which runs after the recording and before any copy.
+func TestRetainArtifactSourceThatShrankIsNotPublished(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "logs")
+	task := artifactTask()
+	path := filepath.Join(t.TempDir(), "evidence.log")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := openArtifactSource(t, path)
+	previous := cloneArtifactFn
+	cloneArtifactFn = func(scope *os.Root, tmpRel string, file *os.File, size int64) error {
+		if err := os.Truncate(path, 4); err != nil {
+			t.Fatal(err)
+		}
+		return cloneArtifact(scope, tmpRel, file, size)
+	}
+	t.Cleanup(func() { cloneArtifactFn = previous })
+
+	if _, err := RetainArtifact(root, task, "w-abc", 7, "evidence.log", src); err == nil {
+		t.Fatal("a source that lost bytes under the retention was retained")
+	} else if !strings.HasPrefix(err.Error(), "runlog: retain artifact content: ") || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("the refused copy did not surface as a phase-named single line: %q", err.Error())
+	}
+	turn := filepath.Join(root, "ai-daming__clickvibe", "issue-425", "artifacts", "w-abc", "7")
+	if entries, err := os.ReadDir(turn); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused retention left entries behind: %+v (%v)", entries, err)
+	}
+}
+
 func TestResolveArtifactMissingReplacedUnreadable(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "logs")
 	task := artifactTask()
@@ -636,5 +775,75 @@ func TestListArtifactsPagesExactRuns(t *testing.T) {
 	refs, more, err = ListArtifacts(root, other, "w-abc", 42, 0, MaxArtifactListEntries)
 	if err != nil || more || len(refs) != 0 {
 		t.Fatalf("cross-task listing leaked entries: %+v more=%t (%v)", refs, more, err)
+	}
+}
+
+// TestCopyArtifactContentRefusesASourcePastTheRecordedSize pins the check
+// the dense pass shares with the extent pass: a source that grew past the
+// recorded size while it was copied fails the copy on every platform instead
+// of publishing a prefix that no longer describes the file.
+func TestCopyArtifactContentRefusesASourcePastTheRecordedSize(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source")
+	if err := os.WriteFile(source, []byte("0123456789ABCDEF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst, err := os.Create(filepath.Join(dir, "prefix"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := copyArtifactContent(dst, openArtifactSource(t, source), 8); err == nil ||
+		!strings.Contains(err.Error(), "artifact source changed during retention") {
+		t.Fatalf("a source past the recorded size was copied: %v", err)
+	}
+
+	whole, err := os.Create(filepath.Join(dir, "whole"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer whole.Close()
+	if err := copyArtifactContent(whole, openArtifactSource(t, source), 16); err != nil {
+		t.Fatalf("an unchanged source of the recorded size was refused: %v", err)
+	}
+	if got, err := os.ReadFile(whole.Name()); err != nil || string(got) != "0123456789ABCDEF" {
+		t.Fatalf("copied content = %q (%v)", got, err)
+	}
+}
+
+// TestFinalizeArtifactCopyReportsBoundedCauses pins the two failure paths
+// that would otherwise carry a raw PathError: a destination that cannot be
+// inspected and one that cannot be sized to the recorded size both surface
+// as a phase-named, bounded single line.
+func TestFinalizeArtifactCopyReportsBoundedCauses(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source")
+	if err := os.WriteFile(source, []byte("0123456789ABCDEF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := openArtifactSource(t, source)
+	gone, err := os.Create(filepath.Join(dir, "gone"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gone.Close()
+	if err := finalizeArtifactCopy(gone, src, 16); err == nil ||
+		!strings.HasPrefix(err.Error(), "runlog: stat artifact copy: ") || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("an uninspectable destination did not surface as a bounded cause: %q", err.Error())
+	}
+
+	shortPath := filepath.Join(dir, "short")
+	if err := os.WriteFile(shortPath, []byte("0123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Opened read-only: four bytes short, and it cannot be extended.
+	short, err := os.Open(shortPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer short.Close()
+	if err := finalizeArtifactCopy(short, src, 16); err == nil ||
+		!strings.HasPrefix(err.Error(), "runlog: size artifact copy: ") || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("an unsizable destination did not surface as a bounded cause: %q", err.Error())
 	}
 }

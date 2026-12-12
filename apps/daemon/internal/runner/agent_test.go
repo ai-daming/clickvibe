@@ -181,7 +181,13 @@ done
 		t.Fatal(err)
 	}
 	cli := CLI{StateDir: worktrees.StateDir}
-	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(captureDir, "probe.sock"), Net: "unix"})
+	// The capability probe must bind within the kernel's sun_path limit:
+	// a platform temp dir whose path exceeds it fails with EINVAL, which
+	// is an address-length artefact, not a denied environment, and would
+	// silently drop the detached cases onto the handoff-only fixture
+	// instead of exercising the real shim.
+	probeDir := shimtest.ShortSocketRoot(t)
+	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(probeDir, "probe.sock"), Net: "unix"})
 	if socketErr == nil {
 		probe.Close()
 	} else if !errors.Is(socketErr, syscall.EPERM) && !errors.Is(socketErr, syscall.EACCES) {
@@ -296,7 +302,9 @@ func TestManagedLaunchFailsBeforeStartingAgent(t *testing.T) {
 		started = true
 		return nil
 	}})
-	if started || err == nil || !strings.Contains(err.Error(), cache) || !strings.Contains(err.Error(), "not a directory") {
+	// The diagnostic names the invalid cache — whole, or by its head and
+	// leaf once it exceeds the target budget — and keeps the cause.
+	if started || err == nil || !namesBoundedTarget(err.Error(), cache) || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatalf("launch fell back after invalid cache: started=%v err=%v", started, err)
 	}
 }

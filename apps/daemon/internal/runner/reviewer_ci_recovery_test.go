@@ -1180,7 +1180,10 @@ func TestReviewerCIHandoffCleanupSkipsManagedTempForInjectedWorktrees(t *testing
 // and the obstruction while recording the redacted single-line hold reason,
 // and the retry must finish the removal exactly once — releasing the hold
 // and deleting the continuation only after the temp cleanup succeeds — while
-// sibling review temps and the task TMPDIR survive.
+// sibling review temps and the task TMPDIR survive. The ordinary ambient
+// state root is deliberate: at its length the hold reason only keeps its
+// errno because the bounded summary elides the path middle instead of
+// dropping the cause tail.
 func TestReviewerCIHandoffSettleTempFailureDefersThenRetries(t *testing.T) {
 	w := newManagedWorktrees(t)
 	ctx := t.Context()

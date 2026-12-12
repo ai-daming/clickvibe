@@ -120,10 +120,12 @@ func TestCIEvidenceLimits(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
 case "$1" in
-  slow) printf 'upstream stalled\n' >&2; exec sleep 20 ;;
-  slow-large) printf 'request started\n\nupstream stalled: %09000d' 0 >&2; exec sleep 20 ;;
-  *) head -c 300000 /dev/zero ;;
+  slow) printf 'upstream stalled\n' >&2 ;;
+  slow-large) printf 'request started\n\nupstream stalled: %09000d' 0 >&2 ;;
+  *) head -c 300000 /dev/zero; exit 0 ;;
 esac
+[ -z "$CI_DEADLINE_READY" ] || : > "$CI_DEADLINE_READY"
+exec sleep 20
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -137,9 +139,17 @@ esac
 	}
 	for _, command := range []string{"slow", "slow-large"} {
 		t.Run(command, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-			defer cancel()
-			if _, _, err := readCIEvidence(ctx, os.Environ(), maxCILog, command); !errors.Is(err, context.DeadlineExceeded) ||
+			// Land the deadline only once the fake gh has put its stall on
+			// record: a fixed budget raced process spawn latency and could
+			// expire before the stderr that names the stall was written.
+			ready := filepath.Join(dir, command+".ready")
+			t.Setenv("CI_DEADLINE_READY", ready)
+			wc := newWindowContext()
+			fireWhenFileAppears(t, ready, func() {
+				time.Sleep(50 * time.Millisecond) // let the reader take the stderr in
+				wc.expire()
+			})
+			if _, _, err := readCIEvidence(wc, os.Environ(), maxCILog, command); !errors.Is(err, context.DeadlineExceeded) ||
 				!strings.Contains(err.Error(), "upstream stalled") {
 				t.Fatalf("deadline error = %v", err)
 			}
@@ -270,14 +280,14 @@ func TestCIDiagnosticsReadRetry(t *testing.T) {
 	goodRuns := fmt.Sprintf(`[{"databaseId":41,"headSha":%q,"headBranch":"task-1","conclusion":"failure","workflowName":"checks"}]`, head)
 	const transientStderr = "gh: server unavailable (HTTP 503)"
 	for _, tc := range []struct {
-		name      string
-		fails     int // transient failures before each command succeeds; -1 = always
-		stderr    string
-		delays    [2]time.Duration
-		deadline  time.Duration
-		wantErr   string
-		wantErrIs error
-		wantTrace string // expected "$1 $2" trace lines joined by commas
+		name           string
+		fails          int // transient failures before each command succeeds; -1 = always
+		stderr         string
+		delays         [2]time.Duration
+		stopByDeadline bool // land a deadline once the first attempt reported, so the retry never starts
+		wantErr        string
+		wantErrIs      error
+		wantTrace      string // expected "$1 $2" trace lines joined by commas
 	}{
 		{name: "transient recovers", fails: 1, delays: [2]time.Duration{time.Millisecond, time.Millisecond},
 			wantTrace: "pr view,pr view,pr view,run list,run view"},
@@ -285,7 +295,7 @@ func TestCIDiagnosticsReadRetry(t *testing.T) {
 			wantErr: "HTTP 503", wantTrace: "pr view,pr view,pr view"},
 		{name: "permanent stays one shot per attempt", fails: -1, stderr: "gh: Not Found (HTTP 404)", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
 			wantErr: "HTTP 404", wantTrace: "pr view"},
-		{name: "deadline stops retry", fails: -1, stderr: transientStderr, delays: [2]time.Duration{time.Hour, time.Hour}, deadline: time.Second,
+		{name: "deadline stops retry", fails: -1, stderr: transientStderr, delays: [2]time.Duration{time.Hour, time.Hour}, stopByDeadline: true,
 			wantErr: "HTTP 503", wantErrIs: context.DeadlineExceeded, wantTrace: "pr view"},
 		{name: "HTTP 429 then EOF vetoes retry", fails: -1, stderr: "gh: HTTP 429 Too Many Requests, then EOF", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
 			wantErr: "HTTP 429", wantTrace: "pr view"},
@@ -315,6 +325,7 @@ esac
 n=$(cat "$CI_FAIL_FILE")
 if [ "$n" != "0" ]; then
   printf '%s\n' "$CI_FAIL_STDERR" >&2
+  [ -z "$CI_DEADLINE_READY" ] || : > "$CI_DEADLINE_READY"
   if [ "$n" != "-1" ]; then printf '%s' $((n-1)) > "$CI_FAIL_FILE"; fi
   exit 1
 fi
@@ -333,10 +344,20 @@ esac
 			})
 			c.retryDelays = &tc.delays
 			ctx := t.Context()
-			if tc.deadline > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
-				defer cancel()
+			if tc.stopByDeadline {
+				// Land the deadline only once the fake gh has written its failing
+				// stderr, with a short settle so the loop is inside its hour-long
+				// retry wait: a fixed budget raced process spawn latency and could
+				// kill the attempt before it recorded the invocation or wrote its
+				// stderr.
+				ready := filepath.Join(dir, "deadline-ready")
+				t.Setenv("CI_DEADLINE_READY", ready)
+				wc := newWindowContext()
+				fireWhenFileAppears(t, ready, func() {
+					time.Sleep(50 * time.Millisecond) // let the loop enter the retry wait
+					wc.expire()
+				})
+				ctx = wc
 			}
 			_, err := c.CIDiagnostics(ctx, "org/repo", 17, "task-1", head)
 			if (err != nil) != (tc.wantErr != "" || tc.wantErrIs != nil) {

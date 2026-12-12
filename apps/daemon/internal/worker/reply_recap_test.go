@@ -87,7 +87,12 @@ func (c recapControl) ReportReplyRecap(_ context.Context, turnID int64, text str
 
 func TestReplyRecapAuthenticatedTaskTransport(t *testing.T) {
 	ctx := t.Context()
-	root := t.TempDir()
+	// taskEnvironment requires a canonical worker root; macOS t.TempDir
+	// paths live behind the /var -> /private/var symlink, so resolve it.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	db, err := store.Open(filepath.Join(root, "state.db"), 100)
 	if err != nil {
 		t.Fatal(err)

@@ -864,6 +864,8 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 			wantDetail: "Could not resolve proxy: proxy.invalid"},
 		{name: "proxy connection refused", output: "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server", want: errCheckProxy,
 			wantDetail: "Failed to connect to proxy.invalid port 3128 after 0 ms: Could not connect to server"},
+		{name: "proxy connection refused with the plain refused record", output: "curl: (7) Failed to connect to proxy.invalid port 3128 after 0 ms: Connection refused", want: errCheckProxy,
+			wantDetail: "Failed to connect to proxy.invalid port 3128 after 0 ms: Connection refused"},
 		{name: "curl via proxy host with a different origin port", output: curlViaRefusal, want: errCheckProxy,
 			wantDetail: "dependency.invalid port 443 via PROXY.INVALID"},
 		{name: "curl via IPv6 proxy host", output: strings.Replace(curlViaRefusal, "PROXY.INVALID", "[::1]", 1),
@@ -879,6 +881,8 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 		{name: "proxy tunnel timeout", output: "curl: (28) Proxy CONNECT aborted due to timeout", want: errCheckProxy,
 			wantDetail: "Proxy CONNECT aborted due to timeout"},
 		{name: "curl CONNECT gateway timeout", output: "curl: (7) CONNECT tunnel failed, response 504", want: errCheckProxy,
+			wantDetail: "CONNECT tunnel failed, response 504"},
+		{name: "older curl CONNECT gateway timeout exit code", output: "curl: (56) CONNECT tunnel failed, response 504", want: errCheckProxy,
 			wantDetail: "CONNECT tunnel failed, response 504"},
 		{name: "Git CONNECT gateway timeout", output: "fatal: unable to access 'https://dependency.invalid/': CONNECT tunnel failed, response 502", want: errCheckProxy,
 			wantDetail: "CONNECT tunnel failed, response 502"},
@@ -1003,11 +1007,12 @@ func TestCheckClassifiesRecognizableProxyFailures(t *testing.T) {
 	}
 }
 
-// TestCheckGitLegacyRefusalShapes pins the two legacy Git diagnostic
-// shapes deterministically (no alternate Git/libcurl toolchain needed):
-// a recognized direct-endpoint refusal classifies as a proxy failure and
-// keeps only its detail, in both the legacy curl wording and the newer
-// libcurl contraction (issue #453).
+// TestCheckGitLegacyRefusalShapes pins the legacy Git diagnostic shapes
+// deterministically (no alternate Git/libcurl toolchain needed): a
+// recognized direct-endpoint refusal classifies as a proxy failure and
+// keeps only its detail, across the three refusal tails real toolchains
+// print — "Could not connect to server" (curl 8.18.0), "Couldn't connect
+// to server" (curl 7.88.1 and 8.7.1), and "Connection refused" (curl 8.5.0).
 func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	const wrapper = "fatal: unable to access 'https://dependency.invalid/': "
@@ -1024,6 +1029,8 @@ func TestCheckGitLegacyRefusalShapes(t *testing.T) {
 			want: errCheckProxy, wantDetail: "exit status 128 " + recognized},
 		{name: "recognized newer curl contraction keeps detail only", output: wrapper + strings.Replace(recognized, "Could not connect", "Couldn't connect", 1),
 			want: errCheckProxy, wantDetail: "exit status 128 " + strings.Replace(recognized, "Could not connect", "Couldn't connect", 1)},
+		{name: "recognized plain refused tail keeps detail only", output: wrapper + strings.Replace(recognized, "Could not connect to server", "Connection refused", 1),
+			want: errCheckProxy, wantDetail: "exit status 128 " + strings.Replace(recognized, "Could not connect to server", "Connection refused", 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("QUEUE_TEST_DIAGNOSTIC", tc.output)

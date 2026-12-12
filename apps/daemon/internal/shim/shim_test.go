@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -674,7 +675,7 @@ func TestOwnershipLossStopsDetachedShim(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := testTimeout(t)
-			spec := LaunchSpec{ShimID: "ownership-loss", Kind: KindDuplex, Path: "/bin/true"}
+			spec := LaunchSpec{ShimID: "ownership-loss", Kind: KindDuplex, Path: "/usr/bin/true"}
 			if tc.live {
 				spec.Path = "/bin/sleep"
 				spec.Args = []string{"9"} // self-terminates even when testing a broken shim
@@ -1239,6 +1240,122 @@ func TestSubscribeFailsOnSequenceGap(t *testing.T) {
 }
 
 // --- killChildGroup direct-child fallback ---
+
+// pollZombieAndAlive waits until the unreaped child has exited (the
+// process marker reports definite absence: zombie or gone) and returns
+// when that happens or fails the test at the deadline.
+func pollAbsent(t *testing.T, pid int, what string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := sysproc.ProcessMarker(ctx, pid); errors.Is(err, sysproc.ErrProcessAbsent) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%s (pid %d) never exited: %v", what, pid, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// startGroupLeader spawns /bin/sh in its own process group exactly like
+// spawnChild does; the shell forks a sleeping descendant into the same
+// group, records its pid, and exits, leaving an unreaped zombie leader
+// that still reserves the group id. It returns the cmd and the live
+// member's pid.
+func startExitedLeaderWithMember(t *testing.T) (*exec.Cmd, int) {
+	t.Helper()
+	dir := t.TempDir()
+	memberPath := filepath.Join(dir, "member.pid")
+	script := `/bin/sleep 30 & printf '%s\n' "$!" > "$1"; exit 0`
+	cmd := exec.Command("/bin/sh", "-c", script, "fixture", memberPath)
+	sysproc.SetProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start group leader: %v", err)
+	}
+	leader := cmd.Process.Pid
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = sysproc.SignalGroup(leader, syscall.SIGKILL)
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	pollAbsent(t, leader, "group leader")
+	data, err := os.ReadFile(memberPath)
+	if err != nil {
+		t.Fatalf("read member pid: %v", err)
+	}
+	member, cerr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if cerr != nil || member <= 1 {
+		t.Fatalf("invalid member pid %q: %v", data, cerr)
+	}
+	if _, err := sysproc.ProcessMarker(t.Context(), member); err != nil {
+		t.Fatalf("member %d is not live: %v", member, err)
+	}
+	if pgid, err := sysproc.ProcessGroup(member); err != nil || pgid != leader {
+		t.Fatalf("member %d pgid = %d (err %v), want leader %d", member, pgid, err, leader)
+	}
+	return cmd, member
+}
+
+// killChildGroup on the exited-leader path must terminate a descendant
+// that is still live in the group: the unreaped zombie leader keeps the
+// group id reserved, and leaking the member is exactly what this path
+// exists to prevent.
+func TestKillChildGroupExitedLeaderKillsSurvivingMember(t *testing.T) {
+	cmd, member := startExitedLeaderWithMember(t)
+	if err := killChildGroup(cmd, true); err != nil {
+		t.Fatalf("killChildGroup with surviving member: %v", err)
+	}
+	pollAbsent(t, member, "surviving group member")
+	if waitErr := cmd.Wait(); waitErr != nil {
+		t.Fatalf("reap stopped leader: %v", waitErr)
+	}
+}
+
+// An exited child whose group holds nothing live must stop cleanly:
+// the unreaped zombie leader keeps the group registered, Darwin answers
+// the group SIGKILL with EPERM for it (any live member would have been
+// signalled), and Linux answers success. Either way killChildGroup
+// must report nil so a clean exit never records a group-cleanup error.
+func TestKillChildGroupExitedZombieOnlyGroupIsClean(t *testing.T) {
+	cmd := exec.Command("/bin/cat")
+	sysproc.SetProcessGroup(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start /bin/cat: %v", err)
+	}
+	pid := cmd.Process.Pid
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	if err := stdin.Close(); err != nil {
+		t.Fatalf("close stdin: %v", err)
+	}
+	pollAbsent(t, pid, "/bin/cat")
+	if err := killChildGroup(cmd, true); err != nil {
+		t.Fatalf("killChildGroup on exited zombie-only group = %v, want nil", err)
+	}
+	if waitErr := cmd.Wait(); waitErr != nil {
+		t.Fatalf("reap stopped cat: %v", waitErr)
+	}
+	reaped = true
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("cat exit code = %d, want 0", code)
+	}
+}
 
 // killChildGroup must never signal a foreign group: a child that is
 // not its own group leader (here: /bin/sleep started directly without

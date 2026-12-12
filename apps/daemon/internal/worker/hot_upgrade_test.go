@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	"github.com/google/uuid"
@@ -161,12 +162,9 @@ func TestPostFallsBackToMailboxOnSocketPermissionError(t *testing.T) {
 }
 
 func TestPostRetriesSocketAndReportsUnknownOutcomeAfterSend(t *testing.T) {
-	dir, err := os.MkdirTemp("", "cvs-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	path := filepath.Join(dir, "s.sock")
+	// The socket must be bindable whatever TMPDIR is: agents run with
+	// managed task temp dirs longer than the kernel's sun_path limit.
+	path := filepath.Join(shimtest.ShortSocketRoot(t), "s.sock")
 	listener, err := sysproc.ListenUnix(path)
 	if err != nil {
 		t.Fatal(err)

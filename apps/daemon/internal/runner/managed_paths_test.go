@@ -11,17 +11,24 @@ import (
 	"time"
 )
 
+// newManagedWorktreesIn is a managed workspace set whose state directory is
+// state, resolving every configured repository to one local origin.
+func newManagedWorktreesIn(t *testing.T, state string) *Worktrees {
+	t.Helper()
+	origin := newOriginRepo(t)
+	return &Worktrees{
+		StateDir: state, Root: filepath.Join(state, "worktrees"),
+		resolveURL: func(config.Repo) string { return origin },
+	}
+}
+
 func newManagedWorktrees(t *testing.T) *Worktrees {
 	t.Helper()
 	state, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	origin := newOriginRepo(t)
-	return &Worktrees{
-		StateDir: state, Root: filepath.Join(state, "worktrees"),
-		resolveURL: func(config.Repo) string { return origin },
-	}
+	return newManagedWorktreesIn(t, state)
 }
 
 func prepareManagedReview(t *testing.T, w *Worktrees, task Workspace) Workspace {
@@ -304,7 +311,10 @@ func TestManagedPathsRejectInvalidParents(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _, err = (CLI{StateDir: w.StateDir}).prepareManagedPaths(t.Context(), lead.Dir)
-			if err == nil || !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), cause) {
+			// The diagnostic names the offending directory — whole, or by
+			// its head and leaf once it exceeds the target budget — and
+			// keeps the cause that follows it.
+			if err == nil || !namesBoundedTarget(err.Error(), target) || !strings.Contains(err.Error(), cause) {
 				t.Fatalf("expected contextual directory error, got %v", err)
 			}
 			entries, err := os.ReadDir(outside)
@@ -407,5 +417,61 @@ func TestCleanupStaleIssueTempRechecksUnderLaunchLock(t *testing.T) {
 	})
 	if removed || checked || err != nil {
 		t.Fatalf("fresh scope reached the sweep guard: removed=%v checked=%v err=%v", removed, checked, err)
+	}
+}
+
+// namesBoundedTarget reports whether a diagnostic names target the way an
+// operator needs: a target inside the budget is spelled out whole, and a
+// longer one keeps its head and its leaf. It does not call the bounding
+// function, so the assertions that use it cannot follow that function into a
+// regression.
+func namesBoundedTarget(diagnostic, target string) bool {
+	runes := []rune(target)
+	if len(runes) <= 120 {
+		return strings.Contains(diagnostic, target)
+	}
+	return strings.Contains(diagnostic, string(runes[:40])) &&
+		strings.Contains(diagnostic, string(runes[len(runes)-20:]))
+}
+
+// TestManagedPathErrorKeepsCausePastLongTargets pins the failure path the
+// hold reason and sweep reports share: the absolute managed temp target
+// fills a whole summary budget at production path lengths, so the middle is
+// elided — the state root head and the issue leaf stay visible — while the
+// cause that follows keeps its share of the line.
+func TestManagedPathErrorKeepsCausePastLongTargets(t *testing.T) {
+	leaf := "issue-431-1738014756"
+	root := "/var/lib/clickvibe/state"
+	shortTarget := filepath.Join(root, "agent-tmp", "octo__demo", "issue-12")
+	if got := boundDiagnosticTarget(shortTarget); got != shortTarget {
+		t.Fatalf("short target changed: %q", got)
+	}
+	longTarget := filepath.Join(root, strings.Repeat("segment", 30), "agent-tmp", "octo__demo", "issue-431", leaf)
+	bounded := boundDiagnosticTarget(longTarget)
+	if len([]rune(bounded)) > diagnosticTargetBudget {
+		t.Fatalf("bounded target has %d runes, over the %d budget", len([]rune(bounded)), diagnosticTargetBudget)
+	}
+	if !strings.HasPrefix(bounded, root) || !strings.HasSuffix(bounded, leaf) {
+		t.Fatalf("bounded target lost its head or issue leaf: %q", bounded)
+	}
+	err := managedPathError(config.Proxy{}, "inspect managed agent temp", longTarget,
+		&os.PathError{Op: "remove", Path: "ignored", Err: errors.New("not a directory")})
+	msg := err.Error()
+	if want := "runner: inspect managed agent temp " + bounded + ": not a directory"; msg != want {
+		t.Fatalf("diagnostic = %q, want %q", msg, want)
+	}
+	if strings.ContainsAny(msg, "\r\n") {
+		t.Fatalf("diagnostic kept raw line breaks: %q", msg)
+	}
+	// A credential inside the target is redacted whole before anything is
+	// elided, whatever the path's length.
+	embedded := filepath.Join(root, "ghp_dontdisclosethistoken000000", strings.Repeat("segment", 30), leaf)
+	msg = managedPathError(config.Proxy{}, "inspect managed agent temp", embedded,
+		&os.PathError{Op: "remove", Path: "ignored", Err: errors.New("not a directory")}).Error()
+	if strings.Contains(msg, "dontdisclose") {
+		t.Fatalf("diagnostic kept a credential: %q", msg)
+	}
+	if !strings.HasSuffix(msg, ": not a directory") {
+		t.Fatalf("diagnostic lost its cause: %q", msg)
 	}
 }

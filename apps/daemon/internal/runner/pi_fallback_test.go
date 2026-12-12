@@ -173,6 +173,12 @@ func TestPiCooldownReportParsing(t *testing.T) {
 }
 
 func TestPiRuntimeFallbackPlanArgs(t *testing.T) {
+	// piRuntime only resolves node by name, so run the fixture on its own
+	// PATH: the spec assertions must hold on hosts without an ambient Node
+	// install too.
+	bin := t.TempDir()
+	writePiTestFile(t, filepath.Join(bin, "node"), "#!/bin/sh\nexit 0\n", 0o755)
+	t.Setenv("PATH", bin)
 	root := t.TempDir()
 	entry := filepath.Join(root, "dist", "bundle", "cli.js")
 	writePiTestFile(t, filepath.Join(root, "package.json"),

@@ -31,7 +31,13 @@ func testCIDiagnoseThroughTaskMailbox(t *testing.T, declaredBase string) {
 	ctx := t.Context()
 	manager := newTestManager(t, "")
 	db := manager.opts.Store
-	dir := t.TempDir()
+	// The task worker root must already be canonical (manager.go resolves
+	// symlinks and rejects mismatches), and macOS returns /var/folders
+	// paths that are symlinks to /private/var/folders.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	head := strings.Repeat("a", 40)
 	identity := filepath.Join(dir, "daemon-gh-config")
 	trace := filepath.Join(dir, "gh-trace")
@@ -201,7 +207,10 @@ esac
 		t.Fatalf("Lead failure = %q, %v", out, err)
 	}
 	t.Setenv("CI_FIXTURE_SLOW", "1")
-	shortCtx, cancel := context.WithTimeout(ctx, time.Second)
+	// The budget only needs to expire while the fixture's sleep 20 is
+	// running; keep a few seconds of headroom so a loaded machine still
+	// spawns the fixture and flushes its stderr before the deadline fires.
+	shortCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var slowOutput bytes.Buffer
 	if err := CLI(shortCtx, []string{ciDiagnoseOp, "--head", head}, &slowOutput); err == nil ||

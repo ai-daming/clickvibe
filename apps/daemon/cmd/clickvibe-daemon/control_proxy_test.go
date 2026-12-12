@@ -30,6 +30,15 @@ func loginProxyTestSocket(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The proxy directory must carry a daemon-owned dedicated group with the
+	// setgid bit so the socket inherits it. macOS creates /tmp entries in
+	// group wheel (gid 0) and BSD silently drops the setgid bit when the
+	// owner is not a member of the owning group, so hand the directory to
+	// the current user's own group first. On Linux the gid already matches,
+	// making this a no-op.
+	if err := os.Chown(dir, -1, os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(dir, os.ModeSetgid|0750); err != nil {
 		t.Fatal(err)
 	}

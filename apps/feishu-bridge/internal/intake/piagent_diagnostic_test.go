@@ -41,9 +41,7 @@ fi
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
-		t.Fatal(err)
-	}
+	writeRealGitWrapper(t, dir, git)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache")})
 	p.githubRepo = func(string) string { return bare }

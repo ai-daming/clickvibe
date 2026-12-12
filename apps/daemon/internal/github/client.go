@@ -136,6 +136,26 @@ func SummarizeDiagnostic(detail string) string {
 	return line
 }
 
+// SummarizeCause renders a composed local failure as a redacted, bounded
+// single line that keeps its cause. The head of such a failure carries the
+// phase and the absolute managed path it happened on — long enough, at
+// production path lengths, to fill any head-only budget — while recovery
+// holds and notices match on the trailing cause ("not a directory",
+// "permission denied"). Over the budget it therefore elides the middle of
+// the folded, redacted line instead of dropping its tail.
+func SummarizeCause(detail string) string {
+	line := strings.Join(strings.Fields(mapControlsToSpace(RedactDiagnostic(detail))), " ")
+	runes := []rune(line)
+	if len(runes) <= stderrSummaryLimit {
+		return line
+	}
+	const marker = "…"
+	keep := stderrSummaryLimit - len([]rune(marker))
+	head := keep * 2 / 3
+	tail := keep - head
+	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+}
+
 // mapControlsToSpace renders every control rune as a space — the separator
 // the folded summary shows for the source's line and control structure.
 func mapControlsToSpace(detail string) string {

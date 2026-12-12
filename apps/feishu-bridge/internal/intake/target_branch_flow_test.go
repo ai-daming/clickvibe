@@ -249,9 +249,7 @@ func TestTargetBranchValidationFailureStopsCreation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
-					t.Fatal(err)
-				}
+				writeRealGitWrapper(t, dir, git)
 				script := "#!/bin/sh\ncase \" $* \" in *' fetch '*) " + tc.fetchAction + ";; esac\nexec \"${0%/*}/real-git\" \"$@\"\n"
 				if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
 					t.Fatal(err)
