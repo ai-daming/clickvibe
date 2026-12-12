@@ -247,17 +247,30 @@ func mergeLaneFixture(t *testing.T) (context.Context, *store.Store, store.Task, 
 }
 
 // While the merge-phase task waits on the external failure its lane entry is
-// still authorized by the pre-existing queued+merging hand-off shape. Once
-// the task is cancelled the queue continuation can no longer publish it: the
-// authorization re-check refuses the publishing claim, and pruning moves the
-// stranded entry to repair with the revocation reason.
+// retained with its identity but authorizes nothing: eligibility skips it
+// and the publishing claim refuses it as a wait, not a revocation. Once the
+// task is cancelled the queue continuation can no longer publish it either:
+// the authorization re-check refuses the publishing claim, and pruning moves
+// the stranded entry to repair with the revocation reason.
 func TestCancelledWaitingTaskCannotPublishMergeQueue(t *testing.T) {
 	ctx, db, parked, entry := mergeLaneFixture(t)
 
-	// Pre-cancel: the waiting hand-off's entry is eligible work for the lane.
+	// Pre-cancel: the waiting hand-off keeps its entry retained but
+	// ineligible — no batch may pick it up, and a direct publishing claim is
+	// refused as a wait (never as a lost authorization) until the scheduler
+	// claims the task and clears the overlay.
 	ready, err := db.MergeQueueEligibleEntries(ctx, entry.Lane, 5)
-	if err != nil || len(ready) != 1 || ready[0].Seq != entry.Seq {
-		t.Fatalf("waiting hand-off entry eligibility: %+v err=%v", ready, err)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("waiting hand-off entry must not be eligible: %+v err=%v", ready, err)
+	}
+	held, err := db.MergeQueueEntry(ctx, entry.Lane, parked.ID)
+	if err != nil || held.State != store.MergeQueued || held.Seq != entry.Seq ||
+		held.Head != entry.Head || held.Reason != "" || !held.Managed {
+		t.Fatalf("waiting hand-off entry must stay retained untouched: %+v vs %+v err=%v", held, entry, err)
+	}
+	if err := db.SetMergeQueueState(ctx, []store.MergeQueueEntry{entry},
+		store.MergeQueued, store.MergePublishing, "base", entry.Head, ""); !errors.Is(err, store.ErrMergeQueueWaiting) {
+		t.Fatalf("publish claim while waiting = %v, want ErrMergeQueueWaiting", err)
 	}
 
 	cancelled, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
