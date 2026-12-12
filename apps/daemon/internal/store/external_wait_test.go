@@ -323,6 +323,48 @@ func TestMergePriorityHonorsDueGate(t *testing.T) {
 	}
 }
 
+// The transaction-level retry the Control API uses shares the Store wrapper's
+// exact eligibility: only the parked overlay with its persisted due instant
+// is eligible, and the mutation commits inside the caller's transaction.
+func TestTxRetryExternalWaitMirrorsStoreEligibility(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := context.Background()
+	repo := "org/tx-retry"
+	claimed := waitFixture(t, db, repo, 1)
+	now := time.Now().UTC()
+
+	// An active attempt is not waiting.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.RetryExternalWait(claimed.ID, now)
+		return err
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("active attempt retry = %v, want conflict", err)
+	}
+
+	parked := parkWait(t, db, claimed, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "push timeout",
+		Reason: "push timed out", FailedAt: now, NextAttempt: now.Add(time.Hour),
+		ResumePhase: Running, ResumeAction: reconcile.Resume,
+	})
+	if err := db.Change(ctx, func(tx *Tx) error {
+		retried, err := tx.RetryExternalWait(parked.ID, now)
+		if err != nil {
+			return err
+		}
+		if retried.ExternalWait == nil || !retried.ExternalWait.NextAttemptAt.Equal(now) ||
+			!retried.WaitDue.Equal(now) || retried.State != Queued || retried.ResumeState != Running {
+			t.Fatalf("tx retry result: %+v", retried)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("tx retry: %v", err)
+	}
+	readBack, err := db.Task(ctx, parked.ID)
+	if err != nil || readBack.ExternalWait == nil || !readBack.WaitDue.Equal(now) {
+		t.Fatalf("tx retry read-back: %+v err=%v", readBack, err)
+	}
+}
+
 // A claim is an attempt, not recovery: admission keeps the episode so the
 // next failure of the same cause continues the attempt count and keeps the
 // original first-failure instant.

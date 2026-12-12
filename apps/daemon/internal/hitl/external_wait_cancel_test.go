@@ -1,0 +1,396 @@
+package hitl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
+)
+
+const cancelJournalEffect = "push:abc123"
+
+// seedJournal adds an uncertain remote-write journal to the task the way an
+// interrupted delivery would have left it before the park.
+func seedJournal(t *testing.T, ctx context.Context, db *store.Store, id, state string) {
+	t.Helper()
+	if _, err := db.UpdateTask(ctx, id, state, func(task *store.Task) error {
+		task.PendingEffect = cancelJournalEffect
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitEvents(t *testing.T, db *store.Store) []store.Event {
+	t.Helper()
+	events, _, _, err := db.Events(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func lastTaskUpdateFor(t *testing.T, events []store.Event, id string) json.RawMessage {
+	t.Helper()
+	var last json.RawMessage
+	for _, ev := range events {
+		if ev.Type == "task.updated" && ev.TaskID == id {
+			last = ev.Payload
+		}
+	}
+	if last == nil {
+		t.Fatalf("no task.updated event for %s", id)
+	}
+	return last
+}
+
+// Cancelling a genuinely external-waiting task that carries an uncertain
+// journal terminates the task, keeps the journal as durable evidence on the
+// cancelled row, clears the wait bookkeeping and its needs-human group
+// membership, and never touches a remote. The final task.updated frame
+// shows the cancelled state without the wait overlay.
+func TestCancelExternalWaitWithUncertainJournal(t *testing.T) {
+	ctx, db, parked, _ := parkedWaitFixture(t, store.WaitClassNeedsHuman)
+	seedJournal(t, ctx, db, parked.ID, store.Queued)
+
+	cancelled, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
+	if err != nil {
+		t.Fatalf("cancel waiting task with journal: %v", err)
+	}
+	if cancelled.State != store.Cancelled {
+		t.Fatalf("cancelled state = %s", cancelled.State)
+	}
+	// Evidence preserved: the uncertain journal stays on the row for audit;
+	// only the actionable reconcile bookkeeping clears.
+	if cancelled.PendingEffect != cancelJournalEffect {
+		t.Fatalf("cancelled journal evidence lost: %+v", cancelled)
+	}
+	if cancelled.ReconcileReason != "" || cancelled.ReconcileAction != "" {
+		t.Fatalf("cancelled task kept reconcile bookkeeping: %+v", cancelled)
+	}
+	if cancelled.ExternalWait != nil {
+		t.Fatalf("cancelled task still advertises the wait overlay: %+v", cancelled.ExternalWait)
+	}
+
+	readBack, err := db.Task(ctx, parked.ID)
+	if err != nil || readBack.State != store.Cancelled || readBack.ExternalWait != nil ||
+		readBack.WaitEpisode != nil || !readBack.WaitDue.IsZero() {
+		t.Fatalf("read-back after cancel: %+v err=%v", readBack, err)
+	}
+
+	// No human attention exists at any point, before or after the cancel.
+	if _, err := db.OpenAttention(ctx, parked.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("waiting task grew an attention: %v", err)
+	}
+
+	// The needs-human cause group disbands: the leave emits the membership
+	// update with an empty list, and the last task.updated frame is the
+	// cancelled state without the overlay.
+	var membersEvent, emptyMembers bool
+	for _, ev := range waitEvents(t, db) {
+		if ev.Type != store.EventWaitNeedsHumanMember {
+			continue
+		}
+		var payload struct {
+			Members []store.WaitGroupMember `json:"members"`
+		}
+		if json.Unmarshal(ev.Payload, &payload) != nil {
+			t.Fatalf("members event %s", ev.Payload)
+		}
+		membersEvent = true
+		emptyMembers = emptyMembers || len(payload.Members) == 0
+	}
+	if !membersEvent || !emptyMembers {
+		t.Fatalf("needs-human group did not disband on cancel (members event %t)", membersEvent)
+	}
+	var payload struct {
+		State        string              `json:"state"`
+		ExternalWait *store.ExternalWait `json:"external_wait"`
+	}
+	if err := json.Unmarshal(lastTaskUpdateFor(t, waitEvents(t, db), parked.ID), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.State != store.Cancelled || payload.ExternalWait != nil {
+		t.Fatalf("final frame after cancel: %s", lastTaskUpdateFor(t, waitEvents(t, db), parked.ID))
+	}
+}
+
+// A waiting task without a journal cancels the same way: the overlay and
+// episode clear, no attention appears, and the pinned ordinary resume
+// action drops with the terminal state.
+func TestCancelExternalWaitWithoutJournal(t *testing.T) {
+	ctx, db, parked, _ := parkedWaitFixture(t, store.WaitClassWaitable)
+
+	cancelled, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
+	if err != nil {
+		t.Fatalf("cancel waiting task: %v", err)
+	}
+	if cancelled.State != store.Cancelled || cancelled.ExternalWait != nil ||
+		cancelled.ReconcileAction != "" || cancelled.PendingEffect != "" {
+		t.Fatalf("cancel result: %+v", cancelled)
+	}
+	readBack, err := db.Task(ctx, parked.ID)
+	if err != nil || readBack.WaitEpisode != nil || !readBack.WaitDue.IsZero() {
+		t.Fatalf("read-back after journal-free cancel: %+v err=%v", readBack, err)
+	}
+}
+
+// The journal guard keeps its scope: only the genuine wait lifts it. A
+// journaled task in any non-waiting shape still conflicts, leaves the row
+// untouched, and never half-applies — including inconsistent half-cleared
+// wait shapes that admission never produces.
+func TestCancelJournalGuardKeepsNonWaitingShapes(t *testing.T) {
+	ctx, db, parked, _ := parkedWaitFixture(t, store.WaitClassWaitable)
+
+	t.Run("running with journal", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 201, store.Running)
+		seedJournal(t, ctx, db, other.ID, store.Running)
+		if _, err := applyAction(t, ctx, db, other.ID, reconcile.Cancel, ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("cancel running journal task = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Running || got.PendingEffect != cancelJournalEffect {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("queued with journal and no overlay", func(t *testing.T) {
+		other := seedIssueTask(t, ctx, db, testRepo, 202, store.Queued)
+		seedJournal(t, ctx, db, other.ID, store.Queued)
+		if _, err := applyAction(t, ctx, db, other.ID, reconcile.Cancel, ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("cancel queued journal task = %v", err)
+		}
+		got, err := db.Task(ctx, other.ID)
+		if err != nil || got.State != store.Queued || got.PendingEffect != cancelJournalEffect {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	clearOverlay := func(t *testing.T, id string) {
+		t.Helper()
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec(`UPDATE tasks SET external_wait_json='', wait_next_attempt_at=0 WHERE id=?`, id)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("journal without the parked overlay", func(t *testing.T) {
+		seedJournal(t, ctx, db, parked.ID, store.Queued)
+		clearOverlay(t, parked.ID)
+		if _, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("cancel overlay-less journal task = %v", err)
+		}
+		got, err := db.Task(ctx, parked.ID)
+		if err != nil || got.State != store.Queued || got.PendingEffect != cancelJournalEffect {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+	t.Run("overlay without the due instant", func(t *testing.T) {
+		// A dedicated store keeps the claim FIFO deterministic: this shape
+		// needs the claimed snapshot to park with in the first place.
+		ctx, db, claimed := freshClaimedFixture(t)
+		so := claimed
+		parkedOther, err := db.ParkExternalWait(ctx, so, store.ExternalWaitPark{
+			Class: store.WaitClassWaitable, CauseKey: "push timed out",
+			Reason: "push to remote timed out after 90s", FailedAt: time.Now().UTC(),
+			NextAttempt: time.Now().UTC().Add(time.Hour), ResumePhase: store.Running,
+			ResumeAction: reconcile.Resume,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedJournal(t, ctx, db, parkedOther.ID, store.Queued)
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec(`UPDATE tasks SET wait_next_attempt_at=0 WHERE id=?`, parkedOther.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyAction(t, ctx, db, parkedOther.ID, reconcile.Cancel, ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("cancel undued overlay journal task = %v", err)
+		}
+		got, err := db.Task(ctx, parkedOther.ID)
+		if err != nil || got.State != store.Queued || got.PendingEffect != cancelJournalEffect ||
+			got.ExternalWait == nil {
+			t.Fatalf("rejected cancel mutated the row: %+v err=%v", got, err)
+		}
+	})
+}
+
+// mergeLaneFixture parks a merge-phase task the way a waitable Git-lane
+// failure after publication enqueueing would, and gives the lane its
+// durable queued entry.
+func mergeLaneFixture(t *testing.T) (context.Context, *store.Store, store.Task, store.MergeQueueEntry) {
+	t.Helper()
+	ctx, db, parked, _ := parkedWaitFixture(t, store.WaitClassWaitable)
+	head := strings.Repeat("a", 40)
+	if _, err := db.UpdateTask(ctx, parked.ID, store.Queued, func(task *store.Task) error {
+		task.ResumeState = store.Merging
+		task.ReviewedSHA = head
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := db.EnqueueMerge(ctx, store.MergeQueueEntry{
+		Lane: "main", TaskID: parked.ID, Ref: "task-6", Head: head, Managed: true,
+	})
+	if err != nil {
+		t.Fatalf("enqueue merge: %v", err)
+	}
+	return ctx, db, parked, entry
+}
+
+// While the merge-phase task waits on the external failure its lane entry is
+// still authorized by the pre-existing queued+merging hand-off shape. Once
+// the task is cancelled the queue continuation can no longer publish it: the
+// authorization re-check refuses the publishing claim, and pruning moves the
+// stranded entry to repair with the revocation reason.
+func TestCancelledWaitingTaskCannotPublishMergeQueue(t *testing.T) {
+	ctx, db, parked, entry := mergeLaneFixture(t)
+
+	// Pre-cancel: the waiting hand-off's entry is eligible work for the lane.
+	ready, err := db.MergeQueueEligibleEntries(ctx, entry.Lane, 5)
+	if err != nil || len(ready) != 1 || ready[0].Seq != entry.Seq {
+		t.Fatalf("waiting hand-off entry eligibility: %+v err=%v", ready, err)
+	}
+
+	cancelled, err := applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
+	if err != nil {
+		t.Fatalf("cancel merge-phase waiting task: %v", err)
+	}
+	if cancelled.State != store.Cancelled {
+		t.Fatalf("cancelled state = %s", cancelled.State)
+	}
+
+	// The publish claim is denied: queued->publishing re-checks the
+	// authorizing task inside its own transaction and a cancelled row never
+	// authorizes.
+	err = db.SetMergeQueueState(ctx, []store.MergeQueueEntry{entry},
+		store.MergeQueued, store.MergePublishing, "base", entry.Head, "")
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("publish claim after cancel = %v, want conflict", err)
+	}
+	// Eligibility drops with the authorization.
+	ready, err = db.MergeQueueEligibleEntries(ctx, entry.Lane, 5)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("cancelled task entry still eligible: %+v err=%v", ready, err)
+	}
+	// The lane's own continuation prunes the stranded entry to repair with
+	// the exact revocation reason, so the evidence stays readable.
+	if err := db.PruneMergeQueue(ctx, entry.Lane); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	pruned, err := db.MergeQueueEntries(ctx, entry.Lane, store.MergeRepair, 0)
+	if err != nil || len(pruned) != 1 || pruned[0].Seq != entry.Seq ||
+		pruned[0].Reason != "task no longer authorizes this change" || !pruned[0].AuthorizationRevoked() {
+		t.Fatalf("pruned entry: %+v err=%v", pruned, err)
+	}
+	// Admission can never resurrect the task either: nothing is claimable.
+	if got, ok, err := db.Claim(ctx, 2, []string{testRepo}); err != nil || ok {
+		t.Fatalf("cancelled task admitted: %+v %t (%v)", got, ok, err)
+	}
+}
+
+// freshClaimedFixture seeds one fresh store with one queued task and
+// claims it, so tests that need the claimed snapshot stay independent of any
+// other fixture's queue state.
+func freshClaimedFixture(t *testing.T) (context.Context, *store.Store, store.Task) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "claimed.sqlite"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, testRepo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, testRepo, now, []store.Task{{
+		IssueKey: testRepo + "#301", Repo: testRepo, IssueNumber: 301,
+		Title: "claimed task", State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{testRepo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %t (%v)", ok, err)
+	}
+	return ctx, db, claimed
+}
+
+// Cancel, retry-now and admission serialize through the store's revision
+// CAS: no interleaving tears the row. Either the cancel wins and the task
+// terminates with its evidence, or a retry/admission wins and the task keeps
+// waiting (then the loser observes a conflict or a changed shape). A due
+// wait can be admitted in the same window, and a cancelled row is never
+// admitted afterwards.
+func TestCancelAndRetrySerializeAgainstAdmission(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		ctx, db, parked, _ := parkedWaitFixture(t, store.WaitClassWaitable)
+		// Make the wait due so the racing claim is a real candidate.
+		due := time.Now().UTC().Add(-time.Second)
+		if _, err := db.RetryExternalWait(ctx, parked.ID, due); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		errs := make([]error, 3)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, errs[0] = applyAction(t, ctx, db, parked.ID, reconcile.Cancel, ChannelControlAPI, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			errs[1] = db.Change(ctx, func(tx *store.Tx) error {
+				_, err := Apply(ctx, tx, parked.ID, ActionRetryNow, ChannelControlAPI, nil)
+				return err
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_, _, errs[2] = db.Claim(ctx, 2, []string{testRepo})
+		}()
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil && !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("round %d: operation %d failed unexpectedly: %v", round, i, err)
+			}
+		}
+		got, err := db.Task(ctx, parked.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch got.State {
+		case store.Cancelled:
+			if got.ExternalWait != nil || got.ReconcileAction != "" {
+				t.Fatalf("round %d: cancelled row torn: %+v", round, got)
+			}
+			if _, ok, err := db.Claim(ctx, 2, []string{testRepo}); err != nil || ok {
+				t.Fatalf("round %d: cancelled row admitted late: %t (%v)", round, ok, err)
+			}
+		case store.Running:
+			// Admission won: the overlay is consumed and the journal, if
+			// any, keeps its conflict guard for the active attempt.
+			if got.ExternalWait != nil || !got.WaitDue.IsZero() {
+				t.Fatalf("round %d: admitted row still waiting: %+v", round, got)
+			}
+		case store.Queued:
+			// Nobody admitted it in this window: it must still be a
+			// genuine, now-due wait that a later claim can take.
+			if got.ExternalWait == nil || got.WaitDue.IsZero() {
+				t.Fatalf("round %d: parked row lost its wait shape: %+v", round, got)
+			}
+		default:
+			t.Fatalf("round %d: unexpected state %s after the race", round, got.State)
+		}
+	}
+}

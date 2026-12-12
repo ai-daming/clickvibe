@@ -293,23 +293,32 @@ func (s *Store) ParkExternalWait(ctx context.Context, expected Task, park Extern
 }
 
 // RetryExternalWait advances one currently waiting task's next attempt to
-// now. Only a parked task is eligible: an active attempt is not waiting and
-// a fresh queued task never was. The state and pinned phase are unchanged,
-// so the execution generation is preserved.
+// now inside the caller's transaction. Only a parked task is eligible: an
+// active attempt is not waiting and a fresh queued task never was. The
+// state and pinned phase are unchanged, so the execution generation is
+// preserved. The CAS save keeps a concurrent admission or cancel from
+// losing the update.
+func (tx *Tx) RetryExternalWait(id string, now time.Time) (Task, error) {
+	task, err := tx.Task(id)
+	if err != nil {
+		return Task{}, err
+	}
+	if task.ExternalWait == nil || task.WaitDue.IsZero() {
+		return Task{}, ErrConflict
+	}
+	task.ExternalWait.NextAttemptAt = now
+	task.WaitDue = now
+	return task, tx.SaveTask(&task)
+}
+
+// RetryExternalWait advances one currently waiting task's next attempt to
+// now in its own transaction.
 func (s *Store) RetryExternalWait(ctx context.Context, id string, now time.Time) (Task, error) {
 	var task Task
 	err := s.Change(ctx, func(tx *Tx) error {
 		var err error
-		task, err = tx.Task(id)
-		if err != nil {
-			return err
-		}
-		if task.ExternalWait == nil || task.WaitDue.IsZero() {
-			return ErrConflict
-		}
-		task.ExternalWait.NextAttemptAt = now
-		task.WaitDue = now
-		return tx.SaveTask(&task)
+		task, err = tx.RetryExternalWait(id, now)
+		return err
 	})
 	return task, err
 }
