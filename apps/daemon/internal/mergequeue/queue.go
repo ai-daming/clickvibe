@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // ErrNeedsRepair identifies a change that could not be integrated or passed
@@ -29,6 +30,18 @@ var ErrAuthorizationRevoked = errors.New("task no longer authorizes the queued c
 
 // ErrApprovalRequired identifies a managed entry that has no exact human approval.
 var ErrApprovalRequired = errors.New("merge queue requires approval of the reviewed head")
+
+// ErrPublishWaiting reports that a recorded publish intent cannot be
+// re-driven yet: a batch entry's authorizing task is parked on a durable
+// external wait (issue #454). Nothing was written and the recorded intent
+// stays pending; the lane stays protected from a second write until the
+// scheduler claims the task from the wait — clearing the overlay — and the
+// intent reconciles. The waitable class rides the error so every caller
+// routes it through the shared runtime wait policy instead of producing a
+// reconcile pause or a repair.
+var ErrPublishWaiting = gitexec.WithFailureClass(
+	errors.New("merge queue publish waits for the parked external wait to be claimed"),
+	gitexec.FailureWaitable)
 
 // errSettingsChurn reports that the hot check settings kept changing while a
 // publish admission tried to compare and admit under one committed value.
@@ -366,7 +379,7 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 			return Result{}, &repairError{reason: current.Reason, diagnosticID: current.DiagnosticID}
 		}
 		if current.Managed {
-			parked, err := q.entryParked(ctx, current)
+			parked, waiting, err := q.entryHold(ctx, current)
 			if err != nil {
 				return Result{}, err
 			}
@@ -379,6 +392,14 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 				// revocation still surfaces as repair through pruning.
 				return Result{}, ErrApprovalRequired
 			}
+			if waiting {
+				// The task is parked on a durable external wait for this
+				// exact head: no submitter may drive its entry until the
+				// scheduler claims it and clears the overlay. Stop cleanly
+				// instead of spinning on an ineligible entry.
+				return Result{}, fmt.Errorf("%w: task %s parks on an external wait for %s",
+					ErrPublishWaiting, current.TaskID, current.Head)
+			}
 		}
 
 		select {
@@ -389,7 +410,7 @@ func (q *Queue) Submit(ctx context.Context, req Request) (Result, error) {
 		err = q.advance(ctx, req)
 		<-lane
 		switch {
-		case errors.Is(err, ErrPublishUnknown), errors.Is(err, ErrTargetMissing):
+		case errors.Is(err, ErrPublishUnknown), errors.Is(err, ErrTargetMissing), errors.Is(err, ErrPublishWaiting):
 			return Result{}, err
 		case errors.Is(err, ErrBaseMoved), errors.Is(err, store.ErrConflict), isAdvancementConflict(err):
 			// An internal queue advancement conflict — including a publish
@@ -470,15 +491,21 @@ func (q *Queue) reconcile(ctx context.Context, req Request, batch []store.MergeQ
 	// The expected old tip is still current. Rebuild and retest the exact
 	// journaled candidate and repeat only its conditional update. If the
 	// earlier push arrives late, the two attempts converge on the same SHA.
-	for _, entry := range batch {
-		if !entry.Managed {
-			continue
-		}
-		task, taskErr := q.store.Task(ctx, entry.TaskID)
-		if taskErr != nil || (task.State != store.Merging &&
-			!(task.State == store.Queued && task.ResumeState == store.Merging)) || task.ReviewedSHA != entry.Head {
-			return fmt.Errorf("%w: task %s no longer authorizes the pending candidate", ErrPublishUnknown, entry.TaskID)
-		}
+	// The final authorization is re-classified in one read transaction, and
+	// again under the hot guard inside publish: a task parked on a durable
+	// external wait defers the replay with its intent pending — the lane
+	// stays protected from a second write until it is claimed again — and a
+	// lost authorization is an unknown publish, never a push.
+	waiting, revoked, err := q.store.AuthorizeMergeQueuePublish(ctx, batch)
+	if err != nil {
+		return err
+	}
+	if len(revoked) > 0 {
+		return fmt.Errorf("%w: task %s no longer authorizes the pending candidate", ErrPublishUnknown, revoked[0])
+	}
+	if len(waiting) > 0 {
+		return fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
+			ErrPublishWaiting, waiting[0], head)
 	}
 	outcome := q.prepare(ctx, req, base, batch)
 	if outcome.candidate != nil {
@@ -876,6 +903,22 @@ func (q *Queue) admitPublish(ctx context.Context, entries []store.MergeQueueEntr
 	if claim {
 		return q.store.SetMergeQueueState(ctx, entries, store.MergeQueued, store.MergePublishing, candidate.Base, candidate.Head, "")
 	}
+	// A replayed write re-checks the recorded batch's authorization in one
+	// read transaction as its final gate, under the hot settings guard and
+	// immediately before the remote write: a task parked on a durable
+	// external wait defers the write with its recorded intent pending, and a
+	// lost authorization is an unknown publish, never a push.
+	waiting, revoked, err := q.store.AuthorizeMergeQueuePublish(ctx, entries)
+	if err != nil {
+		return err
+	}
+	if len(revoked) > 0 {
+		return fmt.Errorf("%w: task %s no longer authorizes the pending candidate", ErrPublishUnknown, revoked[0])
+	}
+	if len(waiting) > 0 {
+		return fmt.Errorf("%w: task %s parks on an external wait for %s; the recorded publish stays pending until the task is claimed again",
+			ErrPublishWaiting, waiting[0], candidate.Head)
+	}
 	return nil
 }
 
@@ -912,19 +955,23 @@ func (q *Queue) entryApproved(ctx context.Context, entry store.MergeQueueEntry) 
 	return task.ApprovedSHA == entry.Head && task.ReviewedSHA == entry.Head, nil
 }
 
-// entryParked reports whether the entry's managed task is parked on the
-// entry's exact head awaiting a human approval decision. Such a task holds
-// its queued row but never authorizes publishing; a missing task row is not
-// parked — pruning decides that outcome.
-func (q *Queue) entryParked(ctx context.Context, entry store.MergeQueueEntry) (bool, error) {
+// entryHold reports whether the entry's managed task currently holds its
+// queued row without authorizing work: parked on the entry's exact head
+// awaiting a human approval decision, or parked on a durable external wait
+// for that head. A missing task row is neither — pruning decides that
+// outcome.
+func (q *Queue) entryHold(ctx context.Context, entry store.MergeQueueEntry) (approval, waiting bool, err error) {
 	task, err := q.store.Task(ctx, entry.TaskID)
 	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return task.State == store.ReadyToMerge && task.ReviewedSHA == entry.Head, nil
+	approval = task.State == store.ReadyToMerge && task.ReviewedSHA == entry.Head
+	waiting = task.State == store.Queued && task.ResumeState == store.Merging &&
+		task.ExternalWait != nil && task.ReviewedSHA == entry.Head
+	return approval, waiting, nil
 }
 
 func logCheckDiagnosticError(phase string, err error) {
