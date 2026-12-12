@@ -240,33 +240,64 @@ func TestEngineFailParksClassedExternalFailures(t *testing.T) {
 // configured interval, the due claim restores the interrupted phase and keeps
 // the episode, and the next failure escalates to the second interval on
 // attempt two without consuming any budget.
+//
+// The timing is stable by construction: the configured intervals are hours
+// long, so no scheduling delay can cross the first due gate and early
+// admission is provably refused; the due instant then moves with the
+// production retry-now primitive carrying an explicit past instant instead of
+// a real-time sleep. Both persisted backoff intervals are asserted against
+// their own failure instants.
 func TestEngineFailWaitReclaimEscalation(t *testing.T) {
 	ctx := t.Context()
 	engine, task, _, _, _ := newReviewerFixture(t)
+	// Long and distinguishable: attempt one waits an hour, attempt two two
+	// hours, so each persisted interval identifies its attempt exactly.
 	engine.ExternalBackoff = func(attempt int) time.Duration {
 		if attempt == 1 {
-			return 5 * time.Millisecond
+			return time.Hour
 		}
-		return 50 * time.Millisecond
+		return 2 * time.Hour
 	}
+	beforeFail := time.Now().UTC()
 	if err := engine.fail(ctx, task, waitableCause("ls-remote: connection timed out")); err != nil {
 		t.Fatal(err)
 	}
+	afterFail := time.Now().UTC()
 	parked, err := engine.Store.Task(ctx, task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertExternalWaitPark(t, parked, store.WaitClassWaitable, "ls-remote: connection timed out",
 		store.Reviewing, 1)
+	// Persisted backoff interval one: the due instant sits exactly the
+	// attempt-one interval past the failure instant the park recorded.
+	if got := parked.WaitDue.Sub(parked.WaitEpisode.FirstFailedAt); got != time.Hour {
+		t.Fatalf("attempt-one backoff interval = %s, want 1h", got)
+	}
+	if parked.WaitDue.Before(beforeFail.Add(time.Hour)) || parked.WaitDue.After(afterFail.Add(time.Hour)) {
+		t.Fatalf("attempt-one due %s outside the failure window [%s+1h, %s+1h]",
+			parked.WaitDue, beforeFail, afterFail)
+	}
 
 	// Before the due instant the parked task holds no claim: it is queued and
-	// out of every slot count, so admission has nothing to hand out.
+	// out of every slot count, so admission has nothing to hand out. The gate
+	// sits an hour out, so no scheduling delay can cross it here.
 	if _, ok, err := engine.Store.Claim(ctx, 1, []string{parked.Repo}); err != nil || ok {
 		t.Fatalf("not-yet-due wait claimed: %t %v", ok, err)
 	}
+	// The due gate then moves with the production retry-now primitive, given
+	// an explicit instant in the past to stand in for the elapsed wait — no
+	// real-time sleep, no race with the load on the machine.
+	due := time.Now().UTC().Add(-time.Minute)
+	retried, err := engine.Store.RetryExternalWait(ctx, parked.ID, due)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !retried.WaitDue.Equal(due) {
+		t.Fatalf("retry-now due = %s, want the explicit instant %s", retried.WaitDue, due)
+	}
 	// After the due instant the claim restores the interrupted phase like any
 	// parked reclaim, clears the overlay and keeps the episode.
-	time.Sleep(6 * time.Millisecond)
 	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{parked.Repo})
 	if err != nil || !ok {
 		t.Fatalf("due wait not claimable: %t %v", ok, err)
@@ -285,9 +316,11 @@ func TestEngineFailWaitReclaimEscalation(t *testing.T) {
 
 	// The same external failure on the next attempt parks again: attempt two,
 	// second interval, one and the same episode.
+	beforeSecondFail := time.Now().UTC()
 	if err := engine.fail(ctx, claimed, waitableCause("ls-remote: connection timed out")); err != nil {
 		t.Fatal(err)
 	}
+	afterSecondFail := time.Now().UTC()
 	reparked, err := engine.Store.Task(ctx, claimed.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -297,6 +330,13 @@ func TestEngineFailWaitReclaimEscalation(t *testing.T) {
 	if reparked.WaitEpisode.FirstFailedAt != parked.WaitEpisode.FirstFailedAt {
 		t.Fatalf("episode restarted on the second failure: %s -> %s",
 			parked.WaitEpisode.FirstFailedAt, reparked.WaitEpisode.FirstFailedAt)
+	}
+	// Persisted backoff interval two: the escalated due sits exactly the
+	// attempt-two interval past the second failure, never past the first.
+	if reparked.WaitDue.Before(beforeSecondFail.Add(2*time.Hour)) ||
+		reparked.WaitDue.After(afterSecondFail.Add(2*time.Hour)) {
+		t.Fatalf("attempt-two due %s outside the second failure window [%s+2h, %s+2h]",
+			reparked.WaitDue, beforeSecondFail, afterSecondFail)
 	}
 }
 
