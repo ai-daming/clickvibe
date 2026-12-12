@@ -406,3 +406,54 @@ describe('AttentionRecoveryNotice markup', () => {
     expect(markup).not.toContain('attention-recovery')
   })
 })
+
+describe('external_wait overlay display (issue #454 client compatibility)', () => {
+  const WAIT = {
+    phase: 'review',
+    class: 'retryable',
+    reason: 'review wait: transient reviewer outage',
+    attempts: 2,
+    first_failed_at: '2026-02-10T09:00:00Z',
+    next_attempt_at: '2026-02-10T09:05:00Z',
+  }
+
+  it('renders a queued task with the overlay as a known Queued badge plus a muted wait line', () => {
+    seed([task({ id: 't-wait', state: 'queued', branch: '', external_wait: WAIT })])
+    const markup = render(<TasksPage />)
+    // Known state label, never the raw state or a blank fallback.
+    expect(markup).toContain('data-state="queued"')
+    expect(markup).toContain('>Queued</span>')
+    // The wait summary explains the wait; it is plain muted text, not the
+    // amber attention styling and not an attention prompt row.
+    expect(markup).toContain('data-testid="task-external-wait-t-wait"')
+    expect(markup).toContain('Waiting · review · retryable · attempt 2 · next 2026-02-10 09:05')
+    expect(markup).toContain('review wait: transient reviewer outage')
+    expect(markup).not.toContain('task-attention-prompt-t-wait')
+    // The always-rendered attention queue section stays empty of this task.
+    const attentionQueue = markup.slice(
+      markup.indexOf('data-testid="attention-queue"'),
+      markup.indexOf('id="board-attention"'),
+    )
+    expect(attentionQueue).toContain('data-testid="attention-empty"')
+    expect(attentionQueue).not.toContain('task-item-t-wait')
+    // The row sits in the queued board group, like every ordinary queued task.
+    const queuedBoard = markup.slice(markup.indexOf('id="board-queued"'), markup.indexOf('id="board-closed"'))
+    expect(queuedBoard).toContain('task-item-t-wait')
+  })
+
+  it('renders an omitted overlay exactly like an ordinary queued task', () => {
+    seed([task({ id: 't-plain', state: 'queued', branch: '' })])
+    const markup = render(<TasksPage />)
+    expect(markup).toContain('data-state="queued"')
+    expect(markup).toContain('>Queued</span>')
+    expect(markup).not.toContain('task-external-wait-t-plain')
+    expect(markup).not.toContain('Waiting ·')
+  })
+
+  it('keeps an externally waiting queued task out of the attention queue', () => {
+    seed([task({ id: 't-wait', state: 'queued', branch: '', external_wait: WAIT })])
+    const markup = render(<AttentionPage />)
+    expect(markup).toContain('data-testid="attention-empty"')
+    expect(markup).not.toContain('task-item-t-wait')
+  })
+})

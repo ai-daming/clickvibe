@@ -57,6 +57,59 @@ export function readTaskBranches(task: {
 }
 
 /**
+ * `task.external_wait` overlay: the daemon's projection of a task sitting in
+ * the ordinary `queued` state while an external operation (phase) retries in
+ * the background. All six fields come from the daemon's producer contract;
+ * `reason` is the bounded, single-line, secret-redacted cause. The overlay is
+ * display-only: anything not shaped exactly like the producer's output is
+ * dropped so the task degrades to the plain known `queued` rendering instead
+ * of an unknown/blank status — and never to a rejection of the task itself.
+ */
+export interface ExternalWait {
+  /** Lifecycle phase the task waits on (e.g. review, merge). */
+  phase: string
+  /** Producer's wait class (bounded enum on the daemon side). */
+  class: string
+  /** Bounded, single-line, redacted cause of the wait. */
+  reason: string
+  /** Failed attempts so far (non-negative). */
+  attempts: number
+  /** First failure timestamp (RFC3339, daemon clock). */
+  first_failed_at: string
+  /** Next scheduled retry timestamp (RFC3339, daemon clock). */
+  next_attempt_at: string
+}
+
+export function readExternalWait(value: unknown): ExternalWait | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  if (
+    typeof raw.phase !== 'string' ||
+    raw.phase === '' ||
+    typeof raw.class !== 'string' ||
+    raw.class === '' ||
+    typeof raw.reason !== 'string' ||
+    typeof raw.attempts !== 'number' ||
+    !Number.isSafeInteger(raw.attempts) ||
+    raw.attempts < 0 ||
+    typeof raw.first_failed_at !== 'string' ||
+    raw.first_failed_at === '' ||
+    typeof raw.next_attempt_at !== 'string' ||
+    raw.next_attempt_at === ''
+  ) {
+    return undefined
+  }
+  return {
+    phase: raw.phase,
+    class: raw.class,
+    reason: raw.reason,
+    attempts: raw.attempts,
+    first_failed_at: raw.first_failed_at,
+    next_attempt_at: raw.next_attempt_at,
+  }
+}
+
+/**
  * The daemon persists the protected approval target as the redacted summary
  * of a validated base branch: a plain short ref ('release/v2'), a
  * credential-redacted marker ('release/[REDACTED]'), or the summarizer's

@@ -1,6 +1,6 @@
 import type { ApiFailure } from '@/lib/api-error'
 import { getJson } from '@/lib/http'
-import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
+import { type ExternalWait, readAttentionRefs, readExternalWait, readTaskBranches } from '@/lib/wire-fields'
 
 export const TASKS_PATH = '/api/v1/tasks'
 const TASKS_TIMEOUT_MS = 30_000
@@ -42,6 +42,12 @@ export interface TaskRecord {
    * target and a valid explicit declaration, never an approval guard.
    */
   default_base_branch?: string | undefined
+  /**
+   * Optional external-wait overlay on a task in the ordinary `queued` state.
+   * Absent (or malformed — dropped) for every task that is not externally
+   * waiting; the record itself never depends on it.
+   */
+  external_wait?: ExternalWait | undefined
   pr_number: number
   pr_url: string
   created_at: string
@@ -182,6 +188,7 @@ export function parseTaskRecord(value: unknown): TaskRecord | undefined {
     branch: branches.branch ?? '',
     pr_number: Number.isSafeInteger(value.pr_number) ? value.pr_number : 0,
     pr_url: typeof value.pr_url === 'string' ? value.pr_url : '',
+    external_wait: readExternalWait(value.external_wait),
     created_at: value.created_at,
     updated_at: value.updated_at,
     revision: value.revision,

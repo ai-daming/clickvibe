@@ -1507,3 +1507,38 @@ describe('missing-prompt recovery failure diagnostics (F4)', () => {
     expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
   })
 })
+
+describe('external_wait overlay on task.updated SSE frames (issue #454)', () => {
+  const WAIT = {
+    phase: 'review',
+    class: 'retryable',
+    reason: 'review wait: transient reviewer outage',
+    attempts: 2,
+    first_failed_at: '2026-02-10T09:00:00Z',
+    next_attempt_at: '2026-02-10T09:05:00Z',
+  }
+
+  it('folds a queued task.updated frame carrying the overlay into the cache', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued', revision: 5 })], streamCursor: '5' })
+    ingestStreamEvent(event('7', 'task.updated', task({ state: 'queued', revision: 6, external_wait: WAIT })))
+    expect(cachedTasks()[0]).toMatchObject({ state: 'queued', revision: 6, external_wait: WAIT })
+  })
+
+  it('keeps a malformed overlay out of the cache without dropping the frame', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued', revision: 5 })], streamCursor: '5' })
+    // A malformed overlay rides the wire as a string; the typed TaskRecord
+    // helper still carries it to the raw JSON the daemon would send.
+    const malformed = { external_wait: 'review' } as unknown as Partial<TaskRecord>
+    ingestStreamEvent(event('7', 'task.updated', task({ state: 'queued', revision: 6, ...malformed })))
+    expect(cachedTasks()[0]).toMatchObject({ state: 'queued', revision: 6, external_wait: undefined })
+  })
+
+  it('never turns an externally waiting queued task into an attention item', () => {
+    commitSnapshot({ tasks: [task({ state: 'queued', revision: 6, external_wait: WAIT })], streamCursor: '6' })
+    const queued = cachedTasks()[0]!
+    expect(needsAttention(queued, cachedData()?.attentions)).toBe(false)
+    // A snapshot commit with the same row prunes nothing and adds nothing to
+    // the overlay: the attention map stays empty.
+    expect(cachedData()?.attentions).toEqual({})
+  })
+})

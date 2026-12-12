@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readAttentionRefs, readBranchMarker, readBranchName, readTaskBranches } from './wire-fields'
+import { readAttentionRefs, readBranchMarker, readBranchName, readExternalWait, readTaskBranches } from './wire-fields'
 
 describe('readBranchName', () => {
   it('accepts short refs and rejects globs, option-like, ref-like and dotted names', () => {
@@ -214,6 +214,58 @@ describe('readAttentionRefs', () => {
   it('returns an empty record for non-object payloads', () => {
     for (const invalid of [null, 'refs', ['protected_branch'], 42, undefined]) {
       expect(readAttentionRefs(invalid)).toEqual({})
+    }
+  })
+})
+
+describe('readExternalWait', () => {
+  const WAIT = {
+    phase: 'review',
+    class: 'retryable',
+    reason: 'review wait: transient reviewer outage',
+    attempts: 2,
+    first_failed_at: '2026-02-10T09:00:00Z',
+    next_attempt_at: '2026-02-10T09:05:00Z',
+  }
+
+  it('accepts the exact producer shape with all six fields', () => {
+    expect(readExternalWait(WAIT)).toEqual(WAIT)
+    // attempts 0 (never failed yet) and an empty redacted cause stay valid:
+    // they are real observations, not absent fields.
+    expect(readExternalWait({ ...WAIT, attempts: 0, reason: '' })).toEqual({ ...WAIT, attempts: 0, reason: '' })
+  })
+
+  it('treats an absent overlay as absent', () => {
+    expect(readExternalWait(undefined)).toBeUndefined()
+  })
+
+  it('drops malformed overlays so the task renders as plain queued', () => {
+    const invalid = [
+      null,
+      42,
+      'review',
+      ['review'],
+      {},
+      // Every field must be present and typed: a missing or wrongly typed
+      // producer field is not from that producer.
+      { ...WAIT, phase: undefined },
+      { ...WAIT, phase: '' },
+      { ...WAIT, class: '' },
+      { ...WAIT, class: 3 },
+      { ...WAIT, reason: null },
+      { ...WAIT, attempts: 1.5 },
+      { ...WAIT, attempts: -1 },
+      { ...WAIT, attempts: Number.MAX_SAFE_INTEGER + 1 },
+      { ...WAIT, attempts: '2' },
+      { ...WAIT, first_failed_at: '' },
+      { ...WAIT, next_attempt_at: undefined },
+      { ...WAIT, next_attempt_at: 42 },
+      // Extra unknown fields ride along with a valid shape...
+      { ...WAIT, future_field: true },
+    ]
+    expect(readExternalWait(invalid.at(-1))).toEqual(WAIT)
+    for (const value of invalid.slice(0, -1)) {
+      expect(readExternalWait(value)).toBeUndefined()
     }
   })
 })
