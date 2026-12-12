@@ -235,7 +235,15 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 	// lossy-only matches fail closed without any write.
 	desired, err := resolveLeadDeliveryText(actual, row, repo.Repo, task)
 	if err != nil {
-		if recovering && row.Candidate != "" {
+		// A moved or unverifiable remote field is evidence conflict. On the
+		// manual and legacy recovery admission the plan is retired back to
+		// the Lead here; on an automatic wait-episode admission (issue #454
+		// acceptance c) the row stays pending so the caller's reconcile
+		// pause preserves the recorded operation and its evidence, and the
+		// episode-backed task is never treated as permission to retire or
+		// rewrite anything. The caller (recoverEffect) applies the same
+		// episode condition to its handback routing.
+		if recovering && row.Candidate != "" && !episodeBackedRecovery(*task) {
 			message := "GitHub metadata recovery observed different remote content. Recheck it before proposing an edit."
 			if errors.Is(err, errLeadMetadataAmbiguous) {
 				message = "GitHub metadata recovery could not verify the recorded plan against the authoritative text. Propose it again from the current remote text."
@@ -359,6 +367,23 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 	return nil
 }
 
+// episodeBackedRecovery reports whether the persisted row proves that the
+// current attempt continues a durable external-wait episode (issue #454):
+// the episode exists only between a park on a classed external failure and
+// its end on proven progress, a deterministic reconcile pause or a terminal
+// state, and the parked overlay and due stamp are absent only on an
+// admitted attempt (the claim clears them; a parked row keeps them). It is
+// the shared evidence behind both automatic-recovery decisions: the replay
+// authorization (externalWaitEpisodeRecovery) and the preserve-on-conflict
+// handling in recoverEffect, so a pause, a deterministic failure or a
+// terminal row — all of which drop the episode — is never classified as
+// permission. Callers pair it with their own recovering/journal binding
+// checks; it never loosens an authorization on its own.
+func episodeBackedRecovery(current store.Task) bool {
+	return current.WaitEpisode != nil &&
+		current.ExternalWait == nil && current.WaitDue.IsZero()
+}
+
 // externalWaitEpisodeRecovery reports whether an admitted recovery of the
 // recorded update_github_metadata operation carries the verified durable
 // external-wait episode that substitutes for the explicit recovery
@@ -391,9 +416,7 @@ func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task,
 // --confirm, /resolve-unmerged) and merge semantics keep their existing
 // behavior everywhere else.
 func externalWaitEpisodeRecovery(recovering bool, current store.Task, bound store.LeadGitHubEditRow) bool {
-	return recovering && current.WaitEpisode != nil &&
-		current.ExternalWait == nil && current.WaitDue.IsZero() &&
-		bound.ResolvedTargetDigest != ""
+	return recovering && episodeBackedRecovery(current) && bound.ResolvedTargetDigest != ""
 }
 
 // bindLeadEdit journals the write intent durably BEFORE the write: one

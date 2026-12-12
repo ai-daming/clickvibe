@@ -368,8 +368,10 @@ func (f *waitRecoveryFixture) seedPushJournal(apply func(*store.Task)) string {
 // of the issue #454 write-outcome acceptance across the delivery writes
 // under automatic ownership: (a) a proven landed write continues with zero
 // replays, (b) a proven absent write replays exactly once behind the
-// existing gates, and (c) a conflict or refused replay keeps the existing
-// reconcile pause (or the established Lead routing) with the record intact.
+// existing gates, and (c) conflicting, moved or refused evidence keeps the
+// existing reconcile pause with the record intact — for the metadata
+// journal the episode-backed conflict preserves the pending row, while the
+// manual and legacy handback stays for every other admission.
 // Every case parks through the real failure gate, re-admits through the
 // real Claim, and never carries explicit consent.
 func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
@@ -621,7 +623,13 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 		requireNoConsentLeak(t, final)
 	})
 
-	t.Run("update_github_metadata/conflict-routes-back-without-write", func(t *testing.T) {
+	t.Run("update_github_metadata/remote-moved-pauses-with-journal", func(t *testing.T) {
+		// Acceptance (c), moved evidence: the automatic recovery of the
+		// exact wait pauses in the existing reconcile with the journal and
+		// its pending evidence preserved and zero writes. The manual/legacy
+		// handback stays: only the explicit confirm re-admits the recovery,
+		// and the still-moved remote then follows the established routing
+		// back to the Lead — again with zero writes.
 		f := newWaitRecoveryFixture(t)
 		f.faultHost.issueEditLostAck = true
 		head := seedMetadataJournal(t, f)
@@ -633,21 +641,35 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 		f.faultHost.issueBody = "changed by someone else"
 
 		final := f.runRecovery(f.reclaim())
-		// The established routing retires the stale plan back to the Lead
-		// with its bounded cause and zero remote writes; the interrupted
-		// attempt then resumes under the re-proposing Lead and completes.
-		if final.State != store.ReadyToMerge || f.faultHost.issueEditTries != 1 {
-			t.Fatalf("metadata conflict routing did not complete the task write-free: state=%s tries=%d",
-				final.State, f.faultHost.issueEditTries)
+		if final.State != store.Reconcile || !strings.Contains(final.ReconcileReason, "changed on GitHub") ||
+			final.PendingEffect != "update_github_metadata:"+head || f.faultHost.issueEditTries != 1 ||
+			final.WaitEpisode != nil {
+			t.Fatalf("the automatic conflict did not pause with its journal: state=%s reason=%q effect=%q tries=%d episode=%+v",
+				final.State, final.ReconcileReason, final.PendingEffect, f.faultHost.issueEditTries, final.WaitEpisode)
 		}
 		if f.faultHost.issueBody != "changed by someone else" {
 			t.Fatalf("the conflict delivery overwrote the foreign content: %q", f.faultHost.issueBody)
 		}
 		rows := f.leadEditRows()
-		if len(rows) == 0 || rows[len(rows)-1].State == "pending" {
-			t.Fatalf("the conflicted plan was not retired durably: %+v", rows)
+		if len(rows) == 0 || rows[len(rows)-1].State != "pending" {
+			t.Fatalf("the conflict did not preserve the pending evidence: %+v", rows)
 		}
 		requireNoConsentLeak(t, final)
+
+		// The manual/legacy path is unchanged: with the episode ended by
+		// the pause, only /resume --confirm re-admits, the still-moved
+		// remote conflicts, and the established routing retires the plan
+		// back to the Lead — never a write against the foreign content.
+		f.confirmResume(t)
+		routedTask := f.runRecovery(f.claimQueued())
+		if f.faultHost.issueEditTries != 1 || f.faultHost.issueBody != "changed by someone else" {
+			t.Fatalf("the manual handback wrote: tries=%d body=%q", f.faultHost.issueEditTries, f.faultHost.issueBody)
+		}
+		rows = f.leadEditRows()
+		if len(rows) == 0 || rows[len(rows)-1].State == "pending" {
+			t.Fatalf("the manual handback did not retire the plan: %+v", rows)
+		}
+		requireNoConsentLeak(t, routedTask)
 	})
 
 	t.Run("update_github_metadata/absent-replays-once-under-gates", func(t *testing.T) {
@@ -742,8 +764,6 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 		// proof is never classified as permission: the replay is refused and
 		// the task pauses again with the journal kept.
 		f.hitl("resume", "/resume")
-		dbg := f.taskNow()
-		t.Logf("DBG after resume: state=%s resume=%s action=%q due=%s revision=%d", dbg.State, dbg.ResumeState, dbg.ReconcileAction, dbg.WaitDue, dbg.Revision)
 		resumed := f.claimQueued()
 		f.taskID = resumed.ID
 		refused := f.runRecovery(resumed)

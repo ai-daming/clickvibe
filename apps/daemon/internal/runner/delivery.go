@@ -501,6 +501,15 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 				return err
 			}
 			if err := e.deliverLeadGitHubEdits(ctx, task, repo, effect.Identity, true, true); err != nil {
+				// Acceptance (c) for the automatic wait recovery: remote
+				// evidence that conflicts with the recorded operation keeps
+				// the existing reconcile pause with the journal and its
+				// pending evidence preserved (the read arm above left the
+				// row pending). The manual and legacy handback and the
+				// newer-human-input routing stay for every other admission.
+				if errors.Is(err, errLeadMetadataConflict) && episodeBackedRecovery(*task) {
+					return err
+				}
 				if !errors.Is(err, errUndeliveredLeadInput) && !errors.Is(err, errLeadMetadataConflict) {
 					return err
 				}
