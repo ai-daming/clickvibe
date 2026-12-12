@@ -297,7 +297,12 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	runtime.CheckReviewTakeover = engine.CheckReviewTakeover
 	runtime.ObserveExternalMerge = engine.ObserveExternalMerge
 	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
+	// Runtime-owned wiring: the engine's wait schedule and the scheduler's
+	// parking (runtime.StartOwned) resolve through one method reading the
+	// committed hot baseline, and the observe loop owns the wait-notice
+	// trigger. The audit publisher's own redelivery wiring follows separately.
 	engine.DrainMode = runtime.DrainMode
+	engine.ExternalBackoff = runtime.ExternalBackoff
 
 	resumePiAdmission := agent.PiTurns.PauseAdmission()
 	adopted, unattached, err := adoptRunners(ctx, runCtx, runtime, engine, shimRoot)
