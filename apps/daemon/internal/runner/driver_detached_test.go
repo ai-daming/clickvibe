@@ -227,7 +227,15 @@ func newDetachedDriver(t *testing.T, cfg SessionConfig) (*DetachedSessions, *std
 	drv := ds.New(ShimIdentity{TaskID: "task-1", ActorID: "actor-1", RunID: "run-1"}).(*stdioDriver)
 	drv.transport.childPath = testBin
 	drv.transport.childArgs = []string{} // the mock agent needs no CLI args
-	t.Cleanup(func() { _ = drv.Close() })
+	// A send refused right after the start reports only a closed session.
+	// A failed test therefore leaves the recorded exit cause and the
+	// subscription failure behind in its log.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("fixture session after the failed test: %s", sessionEndState(drv))
+		}
+		_ = drv.Close()
+	})
 	if err := drv.Start(context.Background(), cfg); err != nil {
 		t.Fatalf("start detached session: %v", err)
 	}
@@ -235,6 +243,17 @@ func newDetachedDriver(t *testing.T, cfg SessionConfig) (*DetachedSessions, *std
 		t.Fatalf("session id = %q, want sess-mock", drv.SessionID())
 	}
 	return ds, drv
+}
+
+// sessionEndState names what ended a fixture session. The driver records
+// the exit cause when its frame pump finalizes the session, and the
+// journal subscription failure when that is what ended the pump; a send
+// refused afterwards says only that the session is closed.
+func sessionEndState(drv *stdioDriver) string {
+	drv.mu.Lock()
+	defer drv.mu.Unlock()
+	return fmt.Sprintf("terminal=%t exit cause=%v subscription error=%v",
+		drv.terminal, drv.terminalCause, drv.subErr)
 }
 
 func childAlive(meta shim.Meta) bool {
