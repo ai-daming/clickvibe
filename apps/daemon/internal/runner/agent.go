@@ -19,6 +19,7 @@ var workerContextEnv = map[string]bool{
 	"CLICKVIBE_WORKTREE":        true,
 	"CLICKVIBE_REPO":            true,
 	"CLICKVIBE_WORKER_ROOT":     true,
+	"CLICKVIBE_WORKER_HOME":     true,
 	"CLICKVIBE_WORKER_ENDPOINT": true,
 	"CLICKVIBE_WORKER_SOCKET":   true,
 	"CLICKVIBE_WORKER_CONTEXT":  true,

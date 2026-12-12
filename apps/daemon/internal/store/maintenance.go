@@ -5,6 +5,16 @@ import (
 	"time"
 )
 
+const disposableLog = `NOT EXISTS (SELECT 1 FROM task_actors retained WHERE retained.id=actor_id AND retained.role='worker' AND retained.worker_identity<>'')`
+
+func (s *Store) DisposableRuns(ctx context.Context, taskID string) ([]Run, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+runFields+` FROM run_history WHERE task_id=? AND log_path<>'' AND `+disposableLog, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return collectRuns(rows)
+}
+
 func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
 	// The holds mutex spans the query so a task whose synchronized scheduling
 	// hold is being registered or released concurrently is never half-seen:
@@ -16,7 +26,7 @@ func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+
 		` FROM tasks WHERE (state='cancelled' AND worktree_cleaned=0) OR
 		(state='merged' AND NOT EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running'))
-		 AND (worktree_cleaned=0 OR EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND log_path<>'')))
+		 AND (worktree_cleaned=0 OR EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND log_path<>'' AND `+disposableLog+`)))
 		ORDER BY updated_at`)
 	if err != nil {
 		return nil, err
@@ -72,13 +82,13 @@ func (s *Store) MarkTerminalResourcesCleaned(ctx context.Context, task Task) err
 		if _, err := tx.Exec("UPDATE task_runs SET log_path='' WHERE task_id=?", task.ID); err != nil {
 			return err
 		}
-		_, err = tx.Exec("UPDATE actor_turns SET log_path='' WHERE task_id=?", task.ID)
+		_, err = tx.Exec("UPDATE actor_turns SET log_path='' WHERE task_id=? AND "+disposableLog, task.ID)
 		return err
 	})
 }
 
 func (s *Store) ExpiredLogFiles(ctx context.Context, before time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN tasks.state='cancelled' THEN runs.log_path ELSE '' END,
+	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN tasks.state='cancelled' AND `+disposableLog+` THEN runs.log_path ELSE '' END,
 		runs.prompt_path FROM run_history runs
 		JOIN tasks ON tasks.id=runs.task_id
 		WHERE tasks.state IN ('merged','cancelled') AND runs.finished_at>0 AND runs.finished_at<?

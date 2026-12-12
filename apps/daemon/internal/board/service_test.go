@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
@@ -51,6 +52,55 @@ func createActor(t *testing.T, db *store.Store, id, taskID, role string) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadMineAcrossWorkerAssignments(t *testing.T) {
+	database := openStore(t)
+	ctx := t.Context()
+	seedTask(t, database, "first", "org/repo", 1)
+	seedTask(t, database, "second", "org/repo", 2)
+	service := New(database, nil)
+	for _, actor := range []store.Actor{
+		{ID: "w-first", Role: "worker", TaskID: "first", WorkerIdentity: "W-123"},
+		{ID: "w-other", Role: "worker", TaskID: "second", WorkerIdentity: "W-456"},
+		{ID: "w-return", Role: "worker", TaskID: "second", WorkerIdentity: "W-123"},
+	} {
+		if err := database.Change(ctx, func(tx *store.Tx) error { return tx.CreateActor(&actor) }); err != nil {
+			t.Fatal(err)
+		}
+		token, release, err := service.Register(ctx, Identity{Role: actor.Role, TaskID: actor.TaskID, ActorID: actor.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if _, err := service.Handle(ctx, token, json.RawMessage(`{"op":"post","body":"note"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if actor.ID == "w-return" {
+			result, err := service.Handle(ctx, token, json.RawMessage(`{"op":"read","mine":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			posts := result.(Page).Posts
+			if len(posts) != 2 || posts[0].AuthorID != "w-return" || posts[1].AuthorID != "w-first" {
+				t.Fatalf("my posts: %+v", posts)
+			}
+		}
+		actor.State = store.ActorClosed
+		if err := database.Change(ctx, func(tx *store.Tx) error { return tx.SaveActor(&actor) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createActor(t, database, "second:lead", "second", "lead")
+	token, release, err := service.Register(ctx, Identity{TaskID: "second", Role: "lead", ActorID: "second:lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	result, err := service.Handle(ctx, token, json.RawMessage(`{"op":"read","worker":"W-123"}`))
+	if err != nil || len(result.(Page).Posts) != 2 {
+		t.Fatalf("public Worker posts: %+v %v", result, err)
 	}
 }
 
@@ -523,5 +573,187 @@ func TestReadDisplaysAuthorIDWithoutStoredLabel(t *testing.T) {
 	post := page.Posts[0]
 	if post.AuthorLabel != "" || post.AuthorID != "w-legacy" || post.AuthorDisplay != "w-legacy" {
 		t.Fatalf("legacy post should display its original author ID: %+v", post)
+	}
+}
+
+type readDelivery struct {
+	calls  int
+	id     Identity
+	origin store.BoardOrigin
+	repo   string
+	issue  int
+	query  string
+	ids    []int64
+}
+
+func (r *readDelivery) record(id Identity, origin store.BoardOrigin, repo string, issue int, query string, ids []int64) {
+	r.calls++
+	r.id, r.origin, r.repo, r.issue, r.query, r.ids = id, origin, repo, issue, query, ids
+}
+
+func TestReadDeliveryOnHandle(t *testing.T) {
+	db := openStore(t)
+	ctx := context.Background()
+	seedTask(t, db, "t-1", "acme/widget", 7)
+	createActor(t, db, "t-1:lead", "t-1", "lead")
+	seedTask(t, db, "t-2", "acme/other", 8)
+	svc := New(db, func(repo string) bool { return strings.EqualFold(repo, "acme/other") })
+	delivery := &readDelivery{}
+	svc.onRead = delivery.record
+	identity := Identity{TaskID: "t-1", Role: "lead", ActorID: "t-1:lead"}
+	token, release, err := svc.Register(ctx, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for i := 0; i < 3; i++ {
+		if _, err := svc.Handle(ctx, token, mustJSON(t, map[string]any{"op": "post", "body": "note " + strconv.Itoa(i)})); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page, err := readPage(svc, ctx, token, `{"op":"read","limit":2}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Posts) != 2 || page.NextBefore == 0 {
+		t.Fatalf("page wrong: %+v next=%d", page.Posts, page.NextBefore)
+	}
+	if delivery.calls != 0 {
+		t.Fatalf("Handle alone must not deliver, got %d calls", delivery.calls)
+	}
+	raw, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "deliver") {
+		t.Fatalf("Page JSON changed: %s", raw)
+	}
+	page.Delivered()
+	if delivery.calls != 1 {
+		t.Fatalf("expected exactly one delivery, got %d", delivery.calls)
+	}
+	if delivery.id != identity {
+		t.Fatalf("identity wrong: %+v", delivery.id)
+	}
+	if delivery.origin != (store.BoardOrigin{Repo: "acme/widget", Issue: 7}) {
+		t.Fatalf("origin wrong: %+v", delivery.origin)
+	}
+	if delivery.repo != "acme/widget" || delivery.issue != 0 || delivery.query != "" {
+		t.Fatalf("target wrong: repo=%q issue=%d query=%q", delivery.repo, delivery.issue, delivery.query)
+	}
+	if len(delivery.ids) != 2 || delivery.ids[0] != page.Posts[0].ID || delivery.ids[1] != page.Posts[1].ID {
+		t.Fatalf("page ids wrong: %v vs %+v", delivery.ids, page.Posts)
+	}
+
+	delivery.calls = 0
+	page, err = readPage(svc, ctx, token, `{"op":"read","repo":"acme/other","query":"needle","issue":8}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page.Delivered()
+	if delivery.calls != 1 || delivery.repo != "acme/other" || delivery.query != "needle" || delivery.issue != 8 {
+		t.Fatalf("explicit read delivery wrong: calls=%d repo=%q query=%q issue=%d", delivery.calls, delivery.repo, delivery.query, delivery.issue)
+	}
+
+	delivery.calls = 0
+	page, err = readPage(svc, ctx, token, `{"op":"read","query":"nomatch"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Posts) != 0 {
+		t.Fatalf("unexpected posts: %+v", page.Posts)
+	}
+	page.Delivered()
+	if delivery.calls != 1 || len(delivery.ids) != 0 {
+		t.Fatalf("empty page delivery wrong: calls=%d ids=%v", delivery.calls, delivery.ids)
+	}
+
+	delivery.calls = 0
+	if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"read","repo":"acme/nowhere"}`)); err == nil {
+		t.Fatal("expected unmanaged repo read to fail")
+	}
+	if _, err := svc.Handle(ctx, token, mustJSON(t, map[string]any{"op": "post", "body": "one more"})); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if _, err := svc.Handle(ctx, token, json.RawMessage(`{"op":"read"}`)); err == nil {
+		t.Fatal("expected revoked token to fail")
+	}
+	if delivery.calls != 0 {
+		t.Fatalf("failures and posts must not deliver, got %d calls", delivery.calls)
+	}
+}
+
+type failingWriter struct {
+	code int
+}
+
+func (w *failingWriter) Header() http.Header { return http.Header{} }
+
+func (w *failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func (w *failingWriter) WriteHeader(code int) { w.code = code }
+
+func TestReadDeliveryOnHTTP(t *testing.T) {
+	db := openStore(t)
+	ctx := t.Context()
+	seedTask(t, db, "t-1", "acme/widget", 7)
+	createActor(t, db, "t-1:lead", "t-1", "lead")
+	svc := New(db, func(repo string) bool { return strings.EqualFold(repo, "acme/widget") })
+	delivery := &readDelivery{}
+	svc.onRead = delivery.record
+	token, release, err := svc.Register(ctx, Identity{TaskID: "t-1", Role: "lead", ActorID: "t-1:lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := svc.Handle(ctx, token, mustJSON(t, map[string]any{"op": "post", "body": "hello board"})); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "/board?q=hello&issue=7&limit=5", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET: got %d body %s", rec.Code, rec.Body.String())
+	}
+	if delivery.calls != 1 {
+		t.Fatalf("successful GET must deliver once, got %d", delivery.calls)
+	}
+	if delivery.repo != "acme/widget" || delivery.issue != 7 || delivery.query != "hello" || len(delivery.ids) != 1 {
+		t.Fatalf("GET delivery wrong: repo=%q issue=%d query=%q ids=%v", delivery.repo, delivery.issue, delivery.query, delivery.ids)
+	}
+
+	delivery.calls = 0
+	req = httptest.NewRequest("GET", "/board", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	fail := &failingWriter{}
+	svc.ServeHTTP(fail, req)
+	if delivery.calls != 0 {
+		t.Fatalf("failed encode must not deliver: calls=%d", delivery.calls)
+	}
+
+	req = httptest.NewRequest("GET", "/board", nil)
+	req.Header.Set("Authorization", "Bearer nope")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || delivery.calls != 0 {
+		t.Fatalf("bad token must not deliver: code=%d calls=%d", rec.Code, delivery.calls)
+	}
+	req = httptest.NewRequest("GET", "/board?repo=acme/elsewhere", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || delivery.calls != 0 {
+		t.Fatalf("forbidden repo must not deliver: code=%d calls=%d", rec.Code, delivery.calls)
+	}
+	req = httptest.NewRequest("POST", "/board", strings.NewReader("text post"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || delivery.calls != 0 {
+		t.Fatalf("post must not deliver: code=%d calls=%d", rec.Code, delivery.calls)
 	}
 }

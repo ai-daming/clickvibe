@@ -49,6 +49,20 @@ func info(t *testing.T, op, payload string) (any, error) {
 	return map[string]any{"op": op, "payload": payload}, nil
 }
 
+func TestReadMineFilter(t *testing.T) {
+	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return raw, nil
+	})
+	out, _, err := runCLI(t, endpoint, []string{"read", "--mine"}, "")
+	if err != nil || !strings.Contains(out, `"mine":true`) {
+		t.Fatalf("read --mine: %s %v", out, err)
+	}
+	out, _, err = runCLI(t, endpoint, []string{"read", "--worker", "W-123"}, "")
+	if err != nil || !strings.Contains(out, `"worker":"W-123"`) {
+		t.Fatalf("read --worker: %s %v", out, err)
+	}
+}
+
 func TestRoundTripRead(t *testing.T) {
 	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
 		if token != testToken {
@@ -681,5 +695,140 @@ func TestServerCloseIsIdempotent(t *testing.T) {
 		return nil, nil
 	}); err == nil {
 		t.Fatal("Open succeeded after server close")
+	}
+}
+
+type deliveryProbe struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *deliveryProbe) hit() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+}
+
+func (p *deliveryProbe) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+type deliveredReply struct {
+	Value string `json:"value"`
+	probe *deliveryProbe
+}
+
+func (d deliveredReply) Delivered() { d.probe.hit() }
+
+func syncEndpoint(t *testing.T, handler func(context.Context, string, json.RawMessage) (any, error)) *boardEndpoint {
+	t.Helper()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return &boardEndpoint{root: root, token: testToken, handler: handler}
+}
+
+func writeClaim(t *testing.T, ep *boardEndpoint, id string, payload json.RawMessage) {
+	t.Helper()
+	_, claim, _ := names(id)
+	wire, err := json.Marshal(envelope{Proof: signProof(ep.token, id, payload), Request: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(ep.root, claim, wire); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readReply(t *testing.T, ep *boardEndpoint, id string) string {
+	t.Helper()
+	_, _, response := names(id)
+	data, err := ep.root.ReadFile(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestDeliveredAfterReplyWritten(t *testing.T) {
+	probe := &deliveryProbe{}
+	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return deliveredReply{Value: "ok", probe: probe}, nil
+	})
+	out, stderr, err := runCLI(t, endpoint, []string{"read"}, "")
+	if err != nil {
+		t.Fatalf("Run: %v (stderr: %s)", err, stderr)
+	}
+	if !strings.Contains(out, `"ok"`) {
+		t.Fatalf("unexpected output: %q", out)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for probe.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if probe.count() != 1 {
+		t.Fatalf("Delivered calls after the reply write: %d", probe.count())
+	}
+}
+
+func TestDeliveredSkippedOnHandlerError(t *testing.T) {
+	probe := &deliveryProbe{}
+	ep := syncEndpoint(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return deliveredReply{Value: "ok", probe: probe}, errors.New("handler failed")
+	})
+	id := uuid.NewString()
+	writeClaim(t, ep, id, json.RawMessage(`{"op":"read"}`))
+	_, claim, response := names(id)
+	ep.handle(context.Background(), id, claim, response)
+	if reply := readReply(t, ep, id); !strings.Contains(reply, "handler failed") {
+		t.Fatalf("reply lost the handler error: %s", reply)
+	}
+	if probe.count() != 0 {
+		t.Fatal("Delivered was called after a handler error")
+	}
+}
+
+func TestDeliveredSkippedOnReplyOverLimit(t *testing.T) {
+	probe := &deliveryProbe{}
+	ep := syncEndpoint(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return deliveredReply{Value: strings.Repeat("a", replyMax), probe: probe}, nil
+	})
+	id := uuid.NewString()
+	writeClaim(t, ep, id, json.RawMessage(`{"op":"read"}`))
+	_, claim, response := names(id)
+	ep.handle(context.Background(), id, claim, response)
+	if reply := readReply(t, ep, id); reply != `{"error":"reply exceeds the transport limit"}` {
+		t.Fatalf("reply is not the transport-limit error: %s", reply)
+	}
+	if probe.count() != 0 {
+		t.Fatal("Delivered was called for an over-limit reply")
+	}
+}
+
+func TestDeliveredSkippedWhenReplyWriteFails(t *testing.T) {
+	probe := &deliveryProbe{}
+	ran := make(chan struct{}, 1)
+	ep := syncEndpoint(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		ran <- struct{}{}
+		return deliveredReply{Value: "ok", probe: probe}, nil
+	})
+	id := uuid.NewString()
+	writeClaim(t, ep, id, json.RawMessage(`{"op":"read"}`))
+	_, claim, response := names(id)
+	if err := ep.root.Mkdir(response, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ep.handle(context.Background(), id, claim, response)
+	select {
+	case <-ran:
+	default:
+		t.Fatal("handler never ran")
+	}
+	if probe.count() != 0 {
+		t.Fatal("Delivered was called after a failed reply write")
 	}
 }

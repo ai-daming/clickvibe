@@ -122,7 +122,12 @@ change-appropriate verification using cv-worker spawn --label LABEL --task-file 
 --files a,b. Put task briefs in $CLICKVIBE_WORKER_ROOT outside Git. You coordinate and
 decide: integrate verified Worker commits and check the integrated result. Delegate all
 code and test edits, including small interface fixes and baseline or cherry-pick conflict
-fixes, to Workers.
+fixes, to Workers. Spawn creates a new Worker by default. To invite a returning Worker,
+cv-worker roster lists available identities in this project; spawn --identity ID starts
+a fresh assignment for one of them. Use the returned worker_id for task commands.
+You can search previous work with cv-worker roster --search TEXT, cv-worker profile ID
+and cv-worker history ID. If you want the company to keep an intern you worked with,
+you can recommend them for human approval with cv-worker recommend ID --reason TEXT.
 
 %s
 

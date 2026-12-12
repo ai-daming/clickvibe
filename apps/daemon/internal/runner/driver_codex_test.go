@@ -32,6 +32,7 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 	common := gitT(t, lead.Dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	leadGit := gitT(t, lead.Dir, "rev-parse", "--absolute-git-dir")
 	workerGit := gitT(t, worker.Dir, "rev-parse", "--absolute-git-dir")
+	home := t.TempDir()
 	gitT(t, common, "pack-refs", "--all", "--prune")
 	logs := filepath.Join(common, "logs", "refs", "heads", "clickvibe")
 	if err := os.MkdirAll(logs, 0700); err != nil {
@@ -53,6 +54,8 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 		},
 		{name: "worker", config: SessionConfig{WorkDir: worker.Dir},
 			writable: []string{workerGit, filepath.Join(common, "objects")}},
+		{name: "worker with personal space", config: SessionConfig{WorkDir: worker.Dir, Env: map[string]string{"CLICKVIBE_WORKER_HOME": home}},
+			writable: []string{workerGit, filepath.Join(common, "objects"), home}},
 		{name: "reviewer", config: SessionConfig{WorkDir: review.Dir}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

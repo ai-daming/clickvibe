@@ -840,15 +840,17 @@ func TestNextExternalWaitDue(t *testing.T) {
 	}
 }
 
-// A pre-29 database migrates additively: legacy rows keep their data, the
-// wait columns start empty, a legacy queued task is claimable through the
-// due gate, and reopening stays stable.
+// A pre-wait database (dev v30, before the #454 substrate at v31) migrates
+// additively: legacy rows keep their data, the wait columns start empty, a
+// legacy queued task is claimable through the due gate, and reopening stays
+// stable.
 func TestExternalWaitMigrationFromLegacyDatabase(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy-wait.sqlite")
 
-	// Shape a real v28 database: migrate a fresh store, then drop the v29
-	// substrate and rewind the version stamp.
+	// Shape a real dev v30 database: migrate a fresh store, then drop the
+	// v31 wait substrate and rewind the version stamp (dev's v29/v30 board
+	// read history and Worker identity substrate stay in place).
 	seeded := func() string {
 		db, err := Open(path, 100)
 		if err != nil {
@@ -869,10 +871,11 @@ func TestExternalWaitMigrationFromLegacyDatabase(t *testing.T) {
 		`ALTER TABLE tasks DROP COLUMN wait_episode_json`,
 		`ALTER TABLE tasks DROP COLUMN wait_next_attempt_at`,
 		`DROP TABLE wait_cause_groups`,
-		`PRAGMA user_version = 28`,
+		`DROP TABLE audit_attempts`,
+		`PRAGMA user_version = 30`,
 	} {
 		if _, err := raw.db.Exec(ddl); err != nil {
-			t.Fatalf("shape v28: %v", err)
+			t.Fatalf("shape dev v30: %v", err)
 		}
 	}
 	if err := raw.Close(); err != nil {

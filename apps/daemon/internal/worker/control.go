@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 const (
@@ -14,6 +15,14 @@ const (
 	recordOp      = "record"
 	talkOp        = "talk"
 	teamOp        = "team"
+	historyOp     = "history"
+	rosterOp      = "roster"
+	resumeOp      = "resume-history"
+	sessionsOp    = "session"
+	profileOp     = "profile"
+	nameOp        = "name"
+	introOp       = "intro"
+	recommendOp   = "recommend"
 	artifactPutOp = "artifact-put"
 	artifactGetOp = "artifact-get"
 	artifactsOp   = "artifacts"
@@ -22,24 +31,30 @@ const (
 // workerBoundOp reports the commands a Worker may authenticate with its
 // HMAC-bound identity. Every other command accepts only the Lead token.
 func workerBoundOp(op string) bool {
-	return op == recordOp || op == talkOp || op == teamOp || op == artifactPutOp
+	return op == recordOp || op == talkOp || op == teamOp || personalOp(op) || op == artifactPutOp
+}
+
+func personalOp(op string) bool {
+	return op == historyOp || op == sessionsOp || op == nameOp || op == introOp
 }
 
 type Request struct {
-	TurnID     int64    `json:"turn_id,omitempty"`
-	Op         string   `json:"op"`
-	WorkerID   string   `json:"worker_id,omitempty"`
-	RequestID  string   `json:"request_id,omitempty"`
-	Label      string   `json:"label,omitempty"`
-	Prompt     string   `json:"prompt,omitempty"`
-	Files      []string `json:"files,omitempty"`
-	Interrupt  bool     `json:"interrupt,omitempty"`
-	Tail       int      `json:"tail,omitempty"`
-	Types      []string `json:"types,omitempty"`
-	Raw        bool     `json:"raw,omitempty"`
-	Offset     int64    `json:"offset,omitempty"`
-	Head       string   `json:"head,omitempty"`
-	DeadlineMS int64    `json:"deadline_ms,omitempty"`
+	Filter     *store.WorkerFilter `json:"filter,omitempty"`
+	TurnID     int64               `json:"turn_id,omitempty"`
+	Op         string              `json:"op"`
+	WorkerID   string              `json:"worker_id,omitempty"`
+	Identity   string              `json:"identity,omitempty"`
+	RequestID  string              `json:"request_id,omitempty"`
+	Label      string              `json:"label,omitempty"`
+	Prompt     string              `json:"prompt,omitempty"`
+	Files      []string            `json:"files,omitempty"`
+	Interrupt  bool                `json:"interrupt,omitempty"`
+	Tail       int                 `json:"tail,omitempty"`
+	Types      []string            `json:"types,omitempty"`
+	Raw        bool                `json:"raw,omitempty"`
+	Offset     int64               `json:"offset,omitempty"`
+	Head       string              `json:"head,omitempty"`
+	DeadlineMS int64               `json:"deadline_ms,omitempty"`
 	// Path, Name, Ref and Length carry the bounded arguments of the
 	// artifact commands. Only references and byte ranges cross the IPC;
 	// content itself never does.
@@ -178,16 +193,19 @@ type ArtifactResult struct {
 }
 
 type Response struct {
-	CIDiagnostics  string                `json:"ci_diagnostics,omitempty"`
-	VerificationID int64                 `json:"verification_id,omitempty"`
-	Talk           *runner.TalkReceipt   `json:"talk,omitempty"`
-	Team           *runner.TeamSnapshot  `json:"team,omitempty"`
-	Error          string                `json:"error,omitempty"`
-	Retryable      bool                  `json:"retryable,omitempty"`
-	Results        []runner.WorkerStatus `json:"results,omitempty"`
-	Logs           []string              `json:"logs,omitempty"`
-	RawLog         string                `json:"raw_log,omitempty"`
-	LogNotice      string                `json:"log_notice,omitempty"`
+	Sessions       []store.WorkerSession    `json:"sessions,omitempty"`
+	Profile        *store.WorkerProfile     `json:"profile,omitempty"`
+	Assignments    []store.WorkerAssignment `json:"assignments,omitempty"`
+	CIDiagnostics  string                   `json:"ci_diagnostics,omitempty"`
+	VerificationID int64                    `json:"verification_id,omitempty"`
+	Talk           *runner.TalkReceipt      `json:"talk,omitempty"`
+	Team           *runner.TeamSnapshot     `json:"team,omitempty"`
+	Error          string                   `json:"error,omitempty"`
+	Retryable      bool                     `json:"retryable,omitempty"`
+	Results        []runner.WorkerStatus    `json:"results,omitempty"`
+	Logs           []string                 `json:"logs,omitempty"`
+	RawLog         string                   `json:"raw_log,omitempty"`
+	LogNotice      string                   `json:"log_notice,omitempty"`
 	// Artifact reports one completed retention: the managed reference and
 	// its recorded size. ArtifactData carries one bounded range read as
 	// base64 so binary evidence stays transport-safe.

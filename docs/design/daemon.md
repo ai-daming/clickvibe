@@ -292,6 +292,32 @@ stateDiagram-v2
 | `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
 | `lead_public_replies` | `turn_id (PK)`, `task_id`, `status`, `text`, `accepted_at` | 与 Lead 决策同事务接受的公开答复，独立于 SSE 保留窗口 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
+| `board_reads` | `id`, `read_at`, `reader_role`, `reader_id`, `reader_label`, `task_id`, `repo`, `issue`, `target_repo`, `target_issue`, `query` | 每次留言板读帖的身份与查询快照，含重复查询与空结果 |
+| `board_read_posts` | `read_id`, `position`, `post_id` | 按响应顺序关联实际返回的帖子，不复制正文 |
+
+### 5.3 留言板阅读流水
+
+`board_enabled` 开启时，HTTP 成功写出响应或 `cv-board` 成功发布回执后，Daemon 才将该页送入有界后台队列。这不代表 Agent 已看到、理解或采纳内容。时间为写出时的 UTC Unix 纳秒，不是落库时间。读帖不等待写入；进程崩溃可能遗失未落库记录，不补录历史。队满或写库失败时，后台按分钟及退出时汇报有变化的进程累计计数 `queue_full`、`sqlite_write_failed`。
+
+用 `sqlite3 -readonly <state_dir>/daemon.sqlite` 查询。按帖子查谁在何时取得过它（将 `5` 换为帖子 ID）：
+
+```sql
+SELECT datetime(r.read_at / 1000000000, 'unixepoch') AS utc, r.id, r.repo, r.issue,
+       r.task_id, r.reader_role, r.reader_id, r.reader_label
+FROM board_read_posts AS p JOIN board_reads AS r ON r.id = p.read_id
+WHERE p.post_id = 5
+ORDER BY r.read_at, r.id;
+```
+
+按读者查每次返回的帖子（替换角色和 ID；Lead、Worker 用 Actor ID，Reviewer 用 Run ID）。同一次请求共享 `r.id`，`post_id` 为空表示该次没有匹配帖子：
+
+```sql
+SELECT r.id, datetime(r.read_at / 1000000000, 'unixepoch') AS utc,
+       r.target_repo, r.target_issue, r.query, p.position, p.post_id
+FROM board_reads AS r LEFT JOIN board_read_posts AS p ON p.read_id = r.id
+WHERE r.reader_role = 'worker' AND r.reader_id = 'w-example'
+ORDER BY r.read_at, r.id, p.position;
+```
 
 ---
 
@@ -373,7 +399,7 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - **直接 Pi Worker** 等待 Daemon 槽位时记录排队时长，允许随时取消。拿到槽位后，从准入时刻开始计算执行预算和无活动时长。运行中的实际活动只刷新无活动计时。取消仍在排队的轮次后，释放槽位也不会派发该轮 prompt。热重启接管已执行的轮次时沿用原执行截止时间，已发出的 prompt 继续由原会话处理。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
-  - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
+  - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。例外：有长期编号的 Worker 的 NDJSON 与个人目录不随合并或取消过期，供本人按需查阅；原始提示词仍按原规则清理。规划磁盘和备份时应包含这些持续增长的日志和个人文件，不能只备份 SQLite。
 
 ### 6.6 已合并 PR 启动预检与无改动收口
 

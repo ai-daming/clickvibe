@@ -660,6 +660,23 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *
 				return store.ErrConflict
 			}
 		}
+		if identity := rt.actor.WorkerIdentity; rt.actor.Role == "worker" && identity != "" {
+			name, approved, err := tx.WorkerName(identity)
+			if err != nil {
+				return err
+			}
+			switch {
+			case name != "" && create:
+				*prompt += fmt.Sprintf("\n\n你的名字是 %q，编号是 %s。可以用 cv-worker intro TEXT 维护公开个人介绍。", name, identity)
+			case approved && name == "":
+				*prompt += "\n\n你已转正，编号是 " + identity + "。可以用 cv-worker name NAME 为自己取名，之后可以用 cv-worker intro TEXT 维护公开个人介绍。"
+			case create:
+				*prompt += "\n\n你的实习编号是 " + identity + "。"
+			}
+			if create {
+				*prompt += "\n$CLICKVIBE_WORKER_HOME 是你的持久个人目录。可用 cv-worker history 和 cv-worker session list 查阅自己的经历和会话。留言板开放时可用 cv-board read --mine 查看自己的留言。如何使用由你决定。"
+			}
+		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {
 				return err

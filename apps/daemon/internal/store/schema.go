@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 30
+const schemaVersion = 32
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -914,6 +914,16 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 30:
+			if err := migrateV31(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 31:
+			if err := migrateV32(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1121,7 +1131,64 @@ func migrateV28(tx *Tx) error {
 	return err
 }
 
-// migrateV29 adds the durable external-wait substrate (issue #454), all
+func migrateV29(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_reads (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	read_at INTEGER NOT NULL,
+	reader_role TEXT NOT NULL,
+	reader_id TEXT NOT NULL,
+	reader_label TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL,
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue INTEGER NOT NULL,
+	target_repo TEXT NOT NULL COLLATE NOCASE,
+	target_issue INTEGER NOT NULL,
+	query TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS board_reads_reader_idx ON board_reads(reader_role,reader_id,read_at,id);
+CREATE TABLE IF NOT EXISTS board_read_posts (
+	read_id INTEGER NOT NULL REFERENCES board_reads(id),
+	position INTEGER NOT NULL,
+	post_id INTEGER NOT NULL,
+	PRIMARY KEY (read_id, position)
+);
+CREATE INDEX IF NOT EXISTS board_read_posts_post_idx ON board_read_posts(post_id,read_id);`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`PRAGMA user_version = 29`)
+	return err
+}
+
+func migrateV30(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_actors') WHERE name='worker_identity')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE task_actors ADD COLUMN worker_identity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`CREATE INDEX IF NOT EXISTS worker_history ON task_actors(worker_identity,created_at DESC);
+		CREATE UNIQUE INDEX IF NOT EXISTS one_open_worker_assignment ON task_actors(worker_identity)
+		WHERE worker_identity<>'' AND state<>'closed';
+		CREATE TABLE IF NOT EXISTS worker_profiles (
+			identity TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '' COLLATE NOCASE, intro TEXT NOT NULL DEFAULT ''
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS worker_names ON worker_profiles(name) WHERE name<>'';
+		CREATE TABLE IF NOT EXISTS worker_recommendations (
+			id INTEGER PRIMARY KEY, identity TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
+			reason TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER,
+			status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','declined'))
+		);
+		CREATE UNIQUE INDEX IF NOT EXISTS worker_pending ON worker_recommendations(identity,task_id) WHERE status='pending';
+		CREATE INDEX IF NOT EXISTS worker_decisions ON worker_recommendations(status,id DESC);
+		PRAGMA user_version = 30;`)
+	return err
+}
+
+// migrateV31 adds the durable external-wait substrate (issue #454), all
 // additive. external_wait_json holds the client-facing overlay of a parked
 // task ({phase,class,reason,attempts,first_failed_at,next_attempt_at}) while
 // the task stays in the legacy `queued` state; an empty column preserves the
@@ -1132,8 +1199,17 @@ func migrateV28(tx *Tx) error {
 // running; wait_next_attempt_at (nanoseconds, 0 when not waiting) is the
 // claim-path due gate column. wait_cause_groups persists the needs-human
 // notification group identity (the normalized actionable cause) and
-// membership across restarts.
-func migrateV29(tx *Tx) error {
+// membership across restarts. The step was previously published at version
+// 29 in the issue-454 candidate lineage and moves to 31 because dev v29/v30
+// now own the board read history (#464) and Worker identity/history (#466)
+// migrations; the guarded column/table steps keep databases from the earlier
+// candidate lineage from re-adding wait substrate they already carry. A
+// database stamped by a pre-merge candidate build at or above the
+// candidate's own v30 ascends without dev's Worker identity/history
+// substrate — those builds were never published, production dev migration
+// boundaries are authoritative, and every genuine dev v29/v30 database
+// converges to the full terminal schema.
+func migrateV31(tx *Tx) error {
 	for _, column := range []struct{ name, definition string }{
 		{"external_wait_json", "TEXT NOT NULL DEFAULT ''"},
 		{"wait_episode_json", "TEXT NOT NULL DEFAULT ''"},
@@ -1159,22 +1235,25 @@ func migrateV29(tx *Tx) error {
 	)`); err != nil {
 		return err
 	}
-	_, err := tx.Exec("PRAGMA user_version = 29")
+	_, err := tx.Exec("PRAGMA user_version = 31")
 	return err
 }
 
-// migrateV30 adds the durable audit redelivery substrate (issue #454), all
+// migrateV32 adds the durable audit redelivery substrate (issue #454), all
 // additive: one new table, no changes to audit_events, audit_comments or any
 // stored row. audit_attempts retains one row per claimed milestone write
 // stage (the native PR review and its companion issue comment stay
 // independently durable), opened in the same transaction that claims the
 // milestone, holding the already-sanitized evidence, routing metadata and
 // the progress state {state,attempts,first_failed_at,next_attempt_at,cause,
-// phase}. Claims journaled by pre-30 binaries carry no payload anywhere;
+// phase}. Claims journaled by pre-32 binaries carry no payload anywhere;
 // the migration deliberately fabricates no attempt rows for them, so an old
 // missing payload is never re-attempted and those identities stay terminal
-// tombstones through the journal gate alone.
-func migrateV30(tx *Tx) error {
+// tombstones through the journal gate alone. The step was previously
+// published at version 30 in the issue-454 candidate lineage and moves to
+// 32 behind the dev v29/v30 board read history (#464) and Worker
+// identity/history (#466) migrations.
+func migrateV32(tx *Tx) error {
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS audit_attempts (
 		task_id TEXT NOT NULL REFERENCES tasks(id),
 		marker_key TEXT NOT NULL,
@@ -1198,7 +1277,7 @@ func migrateV30(tx *Tx) error {
 	)`); err != nil {
 		return err
 	}
-	_, err := tx.Exec("PRAGMA user_version = 30")
+	_, err := tx.Exec("PRAGMA user_version = 32")
 	return err
 }
 
