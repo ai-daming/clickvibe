@@ -180,17 +180,6 @@ func TestGitHubWaitNoticeDisabledRepoStaysPending(t *testing.T) {
 	}
 }
 
-// waitNoticeFixtureTaskID reads the single waiting task's id back.
-func waitNoticeFixtureTaskID(t *testing.T, db *store.Store) string {
-	t.Helper()
-	due, err := db.GitHubWaitNoticeDue(t.Context())
-	if err != nil || len(due) != 1 {
-		t.Fatalf("due selection: %+v (%v)", due, err)
-	}
-	return due[0].ID
-}
-
-
 // A POST whose outcome stayed unknown is reconciled through the marker
 // read-back: when GitHub actually accepted the comment, the next pass
 // settles on the found marker and never posts a duplicate.
