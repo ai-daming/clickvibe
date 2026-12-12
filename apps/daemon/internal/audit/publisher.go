@@ -295,7 +295,7 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 		return false
 	}
 	for event := pending[0]; ctx.Err() == nil; {
-		stages, ready := p.prepare(ctx, event, false)
+		stages, _, ready := p.prepare(ctx, event, false)
 		if !ready || ctx.Err() != nil {
 			return false
 		}
@@ -352,18 +352,19 @@ func (p *Publisher) dispatchNext(ctx context.Context) bool {
 
 // prepare resolves local inputs before the durable attempt. A ready event
 // with no stage is permanently invalid and can be retired; a ready event
-// carries one stage per remote write, ordered by delivery. In reconciliation
+// carries one stage per remote write, ordered by delivery, plus the local
+// delivery target its read-back and write both resolve to. In reconciliation
 // mode (reconcile) the companion review status resolves through the
 // read-back instead of an in-memory write result.
-func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent, reconcile bool) ([]auditStage, bool) {
+func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent, reconcile bool) ([]auditStage, deliveryTarget, bool) {
 	task, err := p.store.Task(ctx, event.TaskID)
 	if err != nil {
 		p.warn("read task", event.ID, err)
-		return nil, errors.Is(err, store.ErrNotFound)
+		return nil, deliveryTarget{}, errors.Is(err, store.ErrNotFound)
 	}
 	if err := validateTarget(task); err != nil {
 		p.logger.Warn("audit delivery skipped: invalid task or issue identity", "event", event.ID)
-		return nil, true
+		return nil, deliveryTarget{}, true
 	}
 
 	repo := config.Repo{Repo: task.Repo}
@@ -372,22 +373,23 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent, reconci
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				p.logger.Warn("audit delivery skipped: repository is not configured", "event", event.ID)
-				return nil, true
+				return nil, deliveryTarget{}, true
 			}
 			p.warn("resolve repository", event.ID, err)
-			return nil, false
+			return nil, deliveryTarget{}, false
 		}
 	}
 	if !validRepo(repo.Repo) || !strings.EqualFold(repo.Repo, task.Repo) {
 		p.logger.Warn("audit delivery skipped: invalid repository routing", "event", event.ID)
-		return nil, true
+		return nil, deliveryTarget{}, true
 	}
+	target := deliveryTarget{repo: repo, issue: task.IssueNumber}
 	if event.Kind == store.AuditReview {
-		return p.prepareReview(ctx, event, repo, task.IssueNumber, reconcile), true
+		return p.prepareReview(ctx, event, repo, task.IssueNumber, reconcile), target, true
 	}
 	body := renderEvent(event, task, repo.Repo)
 	if body == "" {
-		return nil, true
+		return nil, target, true
 	}
 	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
 	return []auditStage{{
@@ -398,7 +400,7 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent, reconci
 		read: func(ctx context.Context) (bool, error) {
 			return p.readBackComment(ctx, repo, task.IssueNumber, marker)
 		},
-	}}, true
+	}}, target, true
 }
 
 func (p *Publisher) warn(phase string, id int64, err error) {

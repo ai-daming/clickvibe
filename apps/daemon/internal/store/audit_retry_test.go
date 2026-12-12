@@ -295,3 +295,63 @@ func stringsRepeat(text string, n int) string {
 	}
 	return string(out)
 }
+
+// TestAuditReconcileAuthorizedPinsTheStoredClaimPredicate pins the predicate
+// the dispatcher's claim and the durable replay share: only the exact open
+// reconcile revision authorizes a milestone; a resolved attention, a
+// replacement at a later revision, or an unrelated open kind all refuse.
+func TestAuditReconcileAuthorizedPinsTheStoredClaimPredicate(t *testing.T) {
+	ctx := t.Context()
+	db := openAuditRetryStore(t, filepath.Join(t.TempDir(), "reconcile-gate.db"))
+	seedAuditTask(t, db, "t-gate")
+	requireNoErr := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireNoErr(db.SetAttention(ctx, "t-gate", Reviewing, Reconcile, AttentionReconcile, "pending operation"))
+	attention, err := db.OpenAttention(ctx, "t-gate")
+	if err != nil || attention.Kind != AttentionReconcile || attention.Revision <= 0 {
+		t.Fatalf("seeded attention: %+v, %v", attention, err)
+	}
+	authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", attention.Revision)
+	requireNoErr(err)
+	if !authorized {
+		t.Fatal("the exact open revision refused its own milestone")
+	}
+	// A different revision refuses.
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", attention.Revision+1); err != nil || authorized {
+		t.Fatalf("wrong revision authorized: %v %v", authorized, err)
+	}
+	// Zero or negative revisions never authorize.
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", 0); err != nil || authorized {
+		t.Fatalf("zero revision authorized: %v %v", authorized, err)
+	}
+	// Resolving the attention refuses the milestone.
+	requireNoErr(db.Change(ctx, func(tx *Tx) error {
+		return tx.ResolveAttention(attention, "fixture", "closed")
+	}))
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", attention.Revision); err != nil || authorized {
+		t.Fatalf("closed attention authorized: %v %v", authorized, err)
+	}
+	// A replacement at a later revision refuses the older milestone but
+	// authorizes its own.
+	requireNoErr(db.SetAttention(ctx, "t-gate", Reconcile, Reconcile, AttentionReconcile, "a different pending operation"))
+	replacement, err := db.OpenAttention(ctx, "t-gate")
+	requireNoErr(err)
+	if replacement.Revision <= attention.Revision {
+		t.Fatalf("replacement did not move the revision: %d", replacement.Revision)
+	}
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", attention.Revision); err != nil || authorized {
+		t.Fatalf("superseded revision authorized: %v %v", authorized, err)
+	}
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", replacement.Revision); err != nil || !authorized {
+		t.Fatalf("replacement revision refused: %v %v", authorized, err)
+	}
+	// An unrelated open kind refuses a reconcile milestone.
+	requireNoErr(db.SetAttention(ctx, "t-gate", Reconcile, NeedsInput, NeedsInput, "needs input"))
+	if authorized, err := db.AuditReconcileAuthorized(ctx, "t-gate", replacement.Revision); err != nil || authorized {
+		t.Fatalf("unrelated attention kind authorized: %v %v", authorized, err)
+	}
+}

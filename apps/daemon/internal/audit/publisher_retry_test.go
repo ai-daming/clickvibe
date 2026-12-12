@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
@@ -925,4 +926,377 @@ func TestPublisherRunDrainsDeferredRedelivery(t *testing.T) {
 	requireJournalHolds(t, db, task.ID, mergeKey)
 	stop()
 	<-done
+}
+
+// seedReconcileMilestone pauses the task behind an open reconcile attention
+// and returns the exact milestone identity the pause claims: the attention
+// revision is the milestone's round, and the stored claim predicate matches
+// on exactly that pair.
+func seedReconcileMilestone(t *testing.T, db *store.Store, taskID string) (store.AuditEvent, int64) {
+	t.Helper()
+	ctx := t.Context()
+	requirePublisherOK(t, db.SetAttention(ctx, taskID, store.Reviewing, store.Reconcile, store.AttentionReconcile, "pending remote operation"))
+	attention, err := db.OpenAttention(ctx, taskID)
+	requirePublisherOK(t, err)
+	if attention.Kind != store.AttentionReconcile || attention.Revision <= 0 {
+		t.Fatalf("seeded attention drifted: %+v", attention)
+	}
+	return store.AuditEvent{TaskID: taskID, Key: ReconcileMarkerKey(attention.Revision),
+		Kind: store.AuditReconcile, Round: attention.Revision}, attention.Revision
+}
+
+// resolveOpenAttention closes the task's open attention the way a human
+// decision would, without creating a replacement.
+func resolveOpenAttention(t *testing.T, db *store.Store, taskID, response string) {
+	t.Helper()
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		attention, err := tx.OpenAttention(taskID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "fixture", response)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPublisherReconcileReplayGatesOnExactOpenAttention pins the stored
+// reconcile claim predicate on the replay path: a milestone whose exact open
+// attention was closed or replaced never reads back against the venue a
+// second time and never replays its POST, both when the attention moved
+// before the retry and while the lookup itself was running.
+func TestPublisherReconcileReplayGatesOnExactOpenAttention(t *testing.T) {
+	t.Run("closed between failed claim and retry", func(t *testing.T) {
+		db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+		task := seedPublisherTask(t, db)
+		ctx := t.Context()
+		clock := newFakeClock()
+		event, _ := seedReconcileMilestone(t, db, task.ID)
+		var posts, lookups int
+		p := newRetryPublisher(db, retryTransport{
+			commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+				posts++
+				return github.Comment{}, gitexec.WithFailureClass(
+					errors.New("gh: connection reset by peer"), gitexec.FailureWaitable)
+			},
+			comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+				lookups++
+				return github.AuditCommentLookup{}, nil
+			},
+		}, clock, nil)
+		requirePublisherOK(t, db.EnqueueAuditEvent(ctx, event))
+		if !p.dispatchNext(ctx) {
+			t.Fatal("expected the pause milestone to be claimed and deferred")
+		}
+		if posts != 1 || lookups != 0 {
+			t.Fatalf("posts=%d lookups=%d, want the single failed POST", posts, lookups)
+		}
+		requireAttempts(t, db, task.ID, event.Key, store.AuditStageComment, store.AuditAttemptDeferred, 1)
+		// The human closes the pause; the milestone's exact attention is gone.
+		resolveOpenAttention(t, db, task.ID, "resolved by hand")
+		clock.Advance(retryBackoff(1))
+		if !p.ReconcileDue(ctx) {
+			t.Fatal("the stale pause milestone was not retired")
+		}
+		if posts != 1 || lookups != 0 {
+			t.Fatalf("second POST or lookup after the attention closed: posts=%d lookups=%d", posts, lookups)
+		}
+		// The consumed retry cycle that discovered the closed attention is
+		// counted like any other attempt; nothing else runs afterwards.
+		row := requireAttempts(t, db, task.ID, event.Key, store.AuditStageComment, store.AuditAttemptRefused, 2)
+		if row.Cause == "" || row.Phase != "audit redelivery" {
+			t.Fatalf("stale-milestone refusal diagnostics drifted: %+v", row)
+		}
+		requireJournalHolds(t, db, task.ID, event.Key)
+		clock.Advance(time.Hour)
+		if p.ReconcileDue(ctx) || posts != 1 {
+			t.Fatalf("refused pause milestone replayed: posts=%d", posts)
+		}
+	})
+
+	t.Run("replaced between failed claim and retry", func(t *testing.T) {
+		db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+		task := seedPublisherTask(t, db)
+		ctx := t.Context()
+		clock := newFakeClock()
+		event, revision := seedReconcileMilestone(t, db, task.ID)
+		var posts int
+		p := newRetryPublisher(db, retryTransport{
+			commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+				posts++
+				return github.Comment{}, gitexec.WithFailureClass(
+					errors.New("gh: connection reset by peer"), gitexec.FailureWaitable)
+			},
+			comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+				return github.AuditCommentLookup{}, nil
+			},
+		}, clock, nil)
+		requirePublisherOK(t, db.EnqueueAuditEvent(ctx, event))
+		if !p.dispatchNext(ctx) {
+			t.Fatal("expected the pause milestone to be claimed and deferred")
+		}
+		// A new pause replaces the old blocker at a later revision.
+		requirePublisherOK(t, db.SetAttention(ctx, task.ID, store.Reconcile, store.Reconcile, store.AttentionReconcile, "a different pending operation"))
+		attention, err := db.OpenAttention(ctx, task.ID)
+		requirePublisherOK(t, err)
+		if attention.Revision <= revision {
+			t.Fatalf("replacement did not move the revision: %d", attention.Revision)
+		}
+		clock.Advance(retryBackoff(1))
+		if !p.ReconcileDue(ctx) {
+			t.Fatal("the superseded pause milestone was not retired")
+		}
+		if posts != 1 {
+			t.Fatalf("superseded pause milestone replayed: posts=%d", posts)
+		}
+		requireAttempts(t, db, task.ID, event.Key, store.AuditStageComment, store.AuditAttemptRefused, 2)
+	})
+
+	t.Run("replaced during the lookup", func(t *testing.T) {
+		db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+		task := seedPublisherTask(t, db)
+		ctx := t.Context()
+		clock := newFakeClock()
+		event, _ := seedReconcileMilestone(t, db, task.ID)
+		var posts, lookups int
+		p := newRetryPublisher(db, retryTransport{
+			commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+				posts++
+				return github.Comment{ID: 1}, nil
+			},
+			comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+				lookups++
+				// The attention moves while the read-back is in flight; the
+				// conclusive absence below must not authorize the write.
+				requirePublisherOK(t, db.SetAttention(ctx, task.ID, store.Reconcile, store.Reconcile, store.AttentionReconcile, "moved during lookup"))
+				return github.AuditCommentLookup{}, nil
+			},
+		}, clock, nil)
+		crashAfterClaim(t, db, clock, event, []string{store.AuditStageComment})
+		if !p.ReconcileDue(ctx) {
+			t.Fatal("the attempt was not reconciled")
+		}
+		if posts != 0 || lookups != 1 {
+			t.Fatalf("posts=%d lookups=%d, want the read-back to run and the write to be refused", posts, lookups)
+		}
+		requireAttempts(t, db, task.ID, event.Key, store.AuditStageComment, store.AuditAttemptRefused, 1)
+		requireJournalHolds(t, db, task.ID, event.Key)
+	})
+
+	t.Run("matching attention still replays once", func(t *testing.T) {
+		db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+		task := seedPublisherTask(t, db)
+		ctx := t.Context()
+		clock := newFakeClock()
+		event, _ := seedReconcileMilestone(t, db, task.ID)
+		var posts, lookups int
+		p := newRetryPublisher(db, retryTransport{
+			commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+				posts++
+				return github.Comment{ID: 2}, nil
+			},
+			comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+				lookups++
+				return github.AuditCommentLookup{}, nil
+			},
+		}, clock, nil)
+		crashAfterClaim(t, db, clock, event, []string{store.AuditStageComment})
+		if !p.ReconcileDue(ctx) {
+			t.Fatal("the authorized pause milestone was not reconciled")
+		}
+		if posts != 1 || lookups != 1 {
+			t.Fatalf("posts=%d lookups=%d, want the gated single write", posts, lookups)
+		}
+		requireNoAttempts(t, db, task.ID, event.Key)
+		requireJournalHolds(t, db, task.ID, event.Key)
+	})
+}
+
+// TestPublisherReplayNeverSubstitutesDriftedTarget pins the no-substitution
+// rule: when the resolved routing drifts while the read-back runs, the
+// replay refuses instead of writing to a different target than the one the
+// read-back proved absent.
+func TestPublisherReplayNeverSubstitutesDriftedTarget(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	mergeKey := fmt.Sprintf("merge/pr=%d:head=%s", 7, publisherHead)
+	crashAfterClaim(t, db, clock, store.AuditEvent{TaskID: task.ID, Key: mergeKey,
+		Kind: store.AuditMerge, PRNumber: 7, HeadSHA: publisherHead}, []string{store.AuditStageComment})
+	var posts, lookups, resolves int
+	var logger bytes.Buffer
+	p := NewPublisher(db, retryTransport{
+		commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+			posts++
+			t.Error("the replay wrote to a target the read-back did not prove")
+			return github.Comment{ID: 1}, nil
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			lookups++
+			return github.AuditCommentLookup{}, nil
+		},
+	}, func(context.Context, string) (config.Repo, error) {
+		resolves++
+		if resolves == 1 {
+			return config.Repo{Repo: "org/repo"}, nil
+		}
+		// The routing moves while the lookup runs.
+		return config.Repo{Repo: "other/repo"}, nil
+	}, slog.New(slog.NewTextHandler(&logger, nil)))
+	p.ExternalBackoff = retryBackoff
+	p.now = clock.Now
+	if !p.ReconcileDue(ctx) {
+		t.Fatal("the drifted replay was not retired")
+	}
+	if posts != 0 || lookups != 1 {
+		t.Fatalf("posts=%d lookups=%d, want the lookup to run and the write to be refused", posts, lookups)
+	}
+	requireAttempts(t, db, task.ID, mergeKey, store.AuditStageComment, store.AuditAttemptRefused, 1)
+}
+
+// denialFixture runs one native PR review submission through the production
+// GitHub adapter over a fake gh whose reviews POST answers HTTP 422 with a
+// non-restriction validation message, and returns the result, the error and
+// the recorded gh calls.
+func denialFixture(t *testing.T, exitZero bool) (github.PRReviewResult, error, string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("DENIAL_CALLS", filepath.Join(dir, "calls"))
+	framing := `printf 'HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n{"message":"Validation Failed","errors":[{"message":"required status check is failing"}]}'`
+	ghBody := `
+printf '%s %s\n' "$6" "$4" >> "$DENIAL_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"` + publisherHead + `"},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    ` + framing + `
+    printf '%s\n' 'gh: HTTP 422: Validation Failed' >&2
+    exit 1 ;;
+  *) exit 21 ;;
+esac
+`
+	if exitZero {
+		// A venue that acknowledges the denial but exits zero: no CLI failure
+		// evidence exists, only the included response status.
+		ghBody = strings.Replace(ghBody, "    exit 1 ;;", "    ;;", 1)
+		ghBody = strings.Replace(ghBody, "printf '%s\\n' 'gh: HTTP 422: Validation Failed' >&2\n", "", 1)
+	}
+	fakeGH(t, ghBody)
+	client := github.New(nil)
+	marker := MarkerLine("task-1", store.AuditReview, "review/run=24")
+	request := codehost.ChangeReviewRequest{Head: publisherHead, Event: "APPROVE",
+		Body: "fixture review body", Marker: marker}
+	result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "org/repo"}, 7, request)
+	calls, readErr := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, readErr)
+	return result, err, string(calls)
+}
+
+// TestPRReviewDenialClassSurvivesThroughAdapter pins how the deterministic
+// HTTP status of a rejected review submission reaches the durable
+// classifier through prReviewDenial, without altering the own-PR fallback.
+func TestPRReviewDenialClassSurvivesThroughAdapter(t *testing.T) {
+	t.Run("typed 422 denial via the CLI failure evidence", func(t *testing.T) {
+		result, err, calls := denialFixture(t, false)
+		if err == nil || result.ID != 0 {
+			t.Fatalf("denial not surfaced: result=%+v err=%v", result, err)
+		}
+		var uncertain *github.PRReviewUncertainError
+		if errors.As(err, &uncertain) {
+			t.Fatalf("a definitive 4xx rejection surfaced as an uncertain write: %v", err)
+		}
+		// The typed CLI failure rides the combined cause chain, so the
+		// durable classifier sees the deterministic class and refuses
+		// instead of cycling.
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("422 denial lost its deterministic class: class=%q ok=%v (%v)", class, ok, err)
+		}
+		if strings.Count(calls, "POST repos/org/repo/pulls/7/reviews") != 1 {
+			t.Fatalf("the non-restriction denial ran the fallback POSTs: %q", calls)
+		}
+		if !strings.Contains(calls, "GET repos/org/repo/pulls/7") {
+			t.Fatalf("submission skipped its revision snapshot read: %q", calls)
+		}
+	})
+
+	t.Run("acknowledged 422 without a CLI exit status", func(t *testing.T) {
+		_, err, _ := denialFixture(t, true)
+		if err == nil {
+			t.Fatal("acknowledged denial not surfaced")
+		}
+		// Limitation pin: an exit-zero acknowledged denial carries only the
+		// included response status, so no external-failure evidence rides
+		// the error and the durable publisher treats it as uncertain — it
+		// defers and stays marker-read-back-gated, never replaying blind.
+		// Production gh exits non-zero on a 4xx response, so the typed shape
+		// above is the production path; this shape is defensive only.
+		if class, ok := gitexec.FailureClassOf(err); ok {
+			t.Fatalf("exit-zero denial unexpectedly carried a class: class=%q (%v)", class, err)
+		}
+	})
+}
+
+// TestPublisherReviewDeterministic422RefusesWithoutReplay drives the whole
+// durable stage path through the production adapter: a rejected review POST
+// (HTTP 422, non-restriction message) refuses the review stage — the
+// companion still posts its unconfirmed status — and no lookup or replay
+// ever runs for the refused stage.
+func TestPublisherReviewDeterministic422RefusesWithoutReplay(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	reviewKey := "review/run=24"
+	t.Setenv("DENIAL_CALLS", filepath.Join(dir, "calls"))
+	fakeGH(t, `
+printf '%s %s\n' "$6" "$4" >> "$DENIAL_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"`+publisherHead+`"},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    printf 'HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n{"message":"Validation Failed","errors":[{"message":"required status check is failing"}]}'
+    printf '%s\n' 'gh: HTTP 422: Validation Failed' >&2
+    exit 1 ;;
+  'repos/org/repo/issues/8/comments:POST')
+    printf '%s' '{"id":410}' ;;
+  *) exit 21 ;;
+esac
+`)
+	p := newRetryPublisher(db, github.New(nil), clock, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead,
+		review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	// The review stage refused on the typed denial; the companion posted its
+	// unconfirmed status exactly like the single-shot dispatch. The refused
+	// review row stays as the terminal diagnostic tombstone.
+	requireAttemptStages(t, db, task.ID, reviewKey, map[string]string{
+		store.AuditStageReview: store.AuditAttemptRefused,
+	})
+	requireAttempts(t, db, task.ID, reviewKey, store.AuditStageReview, store.AuditAttemptRefused, 1)
+	requireJournalHolds(t, db, task.ID, reviewKey)
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 {
+		t.Fatalf("review POST count = %q", calls)
+	}
+	// No read-back lookup ran: the refused stage is terminal and the settled
+	// companion needs none. (The revision snapshot read before the POST is
+	// the submission's own read, not a reconciliation lookup.)
+	if strings.Contains(string(calls), "reviews?per_page=") {
+		t.Fatalf("refused stage was read back: %q", calls)
+	}
+	// Nothing replays across clocks or reconciliation passes.
+	clock.Advance(24 * time.Hour)
+	if p.ReconcileDue(ctx) {
+		t.Fatal("a refused stage came due")
+	}
+	calls, err = os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	if strings.Contains(string(calls), "reviews?per_page=") || strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 {
+		t.Fatalf("refused stage replayed after the clock advanced: %q", calls)
+	}
 }

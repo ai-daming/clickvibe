@@ -361,20 +361,15 @@ func (t *Tx) ClaimAuditMarker() (AuditEvent, bool, error) {
 // retires its row and claims the same identity in one transaction. Direct
 // callers must set their attempted ref in the same transaction as the claim.
 func (t *Tx) ClaimReconcileAuditMarker(taskID string, revision int64) (bool, error) {
-	if revision <= 0 {
-		return false, nil
+	authorized, err := t.reconcileMilestoneAuthorized(taskID, revision)
+	if err != nil || !authorized {
+		return false, err
 	}
+	key := "reconcile/rev=" + strconv.FormatInt(revision, 10)
 	attention, err := t.OpenAttention(taskID)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
-	}
 	if err != nil {
 		return false, err
 	}
-	if attention.Kind != AttentionReconcile || attention.Revision != revision {
-		return false, nil
-	}
-	key := "reconcile/rev=" + strconv.FormatInt(revision, 10)
 	if attention.ExternalRefs[AttentionCommentRef] != "" {
 		// Carry legacy refs into the journal without attempting another POST.
 		_, err := t.journalMarker(taskID, key)
@@ -386,6 +381,41 @@ func (t *Tx) ClaimReconcileAuditMarker(taskID string, revision int64) (bool, err
 		return false, err
 	}
 	return t.journalMarker(taskID, key)
+}
+
+// reconcileMilestoneAuthorized is the stored claim predicate, shared by the
+// dispatcher's claim and the durable replay: the task's current open
+// attention must be exactly this reconcile revision. No open attention, or
+// one for a different revision, refuses the milestone — a pause that was
+// closed or replaced no longer wants its pause milestone, and no replay may
+// resurrect it.
+func (t *Tx) reconcileMilestoneAuthorized(taskID string, revision int64) (bool, error) {
+	if revision <= 0 {
+		return false, nil
+	}
+	attention, err := t.OpenAttention(taskID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attention.Kind == AttentionReconcile && attention.Revision == revision, nil
+}
+
+// AuditReconcileAuthorized reads the stored reconcile claim predicate for a
+// replay: the exact open attention (reconcile_required, same revision) must
+// still stand. It is a pure local read the audit reconciliation runs both
+// before its read-back and again between a conclusive absent result and the
+// single replay write.
+func (s *Store) AuditReconcileAuthorized(ctx context.Context, taskID string, revision int64) (bool, error) {
+	var authorized bool
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		authorized, err = tx.reconcileMilestoneAuthorized(taskID, revision)
+		return err
+	})
+	return authorized, err
 }
 
 // AuditEvent returns one outbox row by id.

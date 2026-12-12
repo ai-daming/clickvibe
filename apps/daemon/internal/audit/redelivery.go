@@ -32,6 +32,8 @@ package audit
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -76,6 +78,16 @@ type auditStage struct {
 	// (the rich PR review shapes); the outcome machinery then persists the
 	// cause without repeating the log line.
 	warns bool
+}
+
+// deliveryTarget is the local routing a milestone's read-back and write
+// resolve to: the resolved repository and the target issue. The replay path
+// re-reads it after a conclusive absent lookup and refuses any drift, so a
+// replay can never substitute a different target or identity than the one
+// the read-back proved absent.
+type deliveryTarget struct {
+	repo  config.Repo
+	issue int
 }
 
 // reconcileBatch bounds one reconciliation pass; the loop drains more on the
@@ -193,10 +205,23 @@ func (p *Publisher) ReconcileDue(ctx context.Context) bool {
 	return worked
 }
 
+// replayGate is the outcome of the live gate re-validation between a
+// conclusive absent read-back and the single replay write.
+type replayGate int
+
+const (
+	gateProceed replayGate = iota
+	gateRefuse
+	gateWait
+)
+
 // reconcileAttempt drives one due attempt row through its conclusive
 // read-back and, when proven absent behind the live gates, exactly one
-// write. It re-runs the same preparation gates as the original dispatch, so
-// a milestone whose authorization or routing expired never replays.
+// write. It re-runs the same preparation gates as the original dispatch
+// before the read-back and again after a conclusive absence — the lookup
+// takes time and routing or authorization may move — so a milestone whose
+// authorization or routing expired never replays, and the write can never
+// substitute a different target or identity than the one proved absent.
 func (p *Publisher) reconcileAttempt(ctx context.Context, row store.AuditAttempt) bool {
 	// A companion comment stage waits until its review stage reached a
 	// terminal state: a settled review row is deleted, a refused review row
@@ -211,8 +236,22 @@ func (p *Publisher) reconcileAttempt(ctx context.Context, row store.AuditAttempt
 			return false
 		}
 	}
+	// The stored reconcile claim predicate gates the replay ahead of any
+	// read: a closed or replaced attention retires the milestone without a
+	// lookup, exactly like the dispatcher's claim would have.
+	if row.Kind == store.AuditReconcile {
+		authorized, err := p.store.AuditReconcileAuthorized(ctx, row.TaskID, row.Round)
+		if err != nil {
+			p.warn("read reconcile attention", 0, err)
+			return false
+		}
+		if !authorized {
+			p.refuseAttempt(ctx, row, auditPhase{label: "audit redelivery"}, FreshCause{Detail: "the open reconcile attention no longer matches this milestone"}, 0)
+			return true
+		}
+	}
 	event := row.Event()
-	stages, ready := p.prepare(ctx, event, true)
+	stages, proved, ready := p.prepare(ctx, event, true)
 	if !ready {
 		// A local read failed; the row stays due and the next tick re-runs
 		// the same gates, like the dispatcher keeps a queue head.
@@ -247,6 +286,16 @@ func (p *Publisher) reconcileAttempt(ctx context.Context, row store.AuditAttempt
 		p.settleAttempt(ctx, row, 0)
 		return true
 	}
+	// Revalidate the live gates behind the conclusive absence, before the
+	// single write: the replay may only proceed when the fresh gates still
+	// resolve to the exact target the read-back proved absent.
+	switch p.revalidateReplay(ctx, event, proved) {
+	case gateRefuse:
+		p.refuseAttempt(ctx, row, auditPhase{label: "audit redelivery"}, FreshCause{Detail: "the replay gates moved while the read-back ran"}, 0)
+		return true
+	case gateWait:
+		return false
+	}
 	writeErr := st.write(ctx)
 	switch classifyOutcome(writeErr) {
 	case outcomeSuccess:
@@ -257,6 +306,58 @@ func (p *Publisher) reconcileAttempt(ctx context.Context, row store.AuditAttempt
 		p.deferAttempt(ctx, row, auditPhase{label: st.phase, warned: st.warns}, writeErr, 0)
 	}
 	return true
+}
+
+// revalidateReplay re-runs the live gates between a conclusive absent
+// read-back and the single replay write: the task identity and routing must
+// still resolve to the exact target the read-back proved absent, and a
+// reconcile milestone must still stand behind its exact open attention.
+// Any drift refuses the replay; only a failed local read keeps it pending.
+func (p *Publisher) revalidateReplay(ctx context.Context, event store.AuditEvent, proved deliveryTarget) replayGate {
+	task, err := p.store.Task(ctx, event.TaskID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return gateRefuse
+		}
+		p.warn("read task", 0, err)
+		return gateWait
+	}
+	if err := validateTarget(task); err != nil {
+		return gateRefuse
+	}
+	repo := config.Repo{Repo: task.Repo}
+	if p.resolve != nil {
+		repo, err = p.resolve(ctx, task.Repo)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return gateRefuse
+			}
+			p.warn("resolve repository", 0, err)
+			return gateWait
+		}
+	}
+	if !validRepo(repo.Repo) || !strings.EqualFold(repo.Repo, task.Repo) {
+		return gateRefuse
+	}
+	// No substitution: the replay may only hit the exact resolved target the
+	// read-back proved absent — the same repository identity and the same
+	// credential scope (gh config dir). Other routing members gate admission
+	// elsewhere and cannot redirect a milestone write.
+	if !strings.EqualFold(repo.Repo, proved.repo.Repo) || repo.GHConfigDir != proved.repo.GHConfigDir ||
+		task.IssueNumber != proved.issue {
+		return gateRefuse
+	}
+	if event.Kind == store.AuditReconcile {
+		authorized, err := p.store.AuditReconcileAuthorized(ctx, task.ID, event.Round)
+		if err != nil {
+			p.warn("read reconcile attention", 0, err)
+			return gateWait
+		}
+		if !authorized {
+			return gateRefuse
+		}
+	}
+	return gateProceed
 }
 
 // settleAttempt deletes a settled row; the journal keeps the identity
