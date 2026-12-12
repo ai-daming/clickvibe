@@ -456,6 +456,7 @@ export function toControlSnapshot(
     pr_number?: number
     reviewed_base_sha?: string
     effective_base_branch?: string | undefined
+    external_wait?: ExternalWait | undefined
   },
   reviewAdmin = false,
 ): ControlSnapshot {
@@ -469,6 +470,7 @@ export function toControlSnapshot(
       pr_number: detail.pr_number ?? 0,
       reviewed_base_sha: detail.reviewed_base_sha ?? '',
       effective_base_branch: detail.effective_base_branch ?? '',
+      external_wait: detail.external_wait,
     },
     attention: detail.attention,
     leadConversation: detail.lead_conversation === true,
@@ -526,6 +528,7 @@ export interface ControlSnapshot {
     | 'pr_number'
     | 'reviewed_base_sha'
     | 'effective_base_branch'
+    | 'external_wait'
   >
   reviewAdmin?: boolean
   /** Live open attention wire fields: the plan checks owner, status, kind, revision. */
@@ -703,7 +706,19 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
     }
     case 'queued':
     case 'waiting_deps': {
-      const cancelReason = effect.kind === '' ? null : PENDING
+      // Ordinary queued cancel keeps the daemon's journal conflict (a pending
+      // effect must be reconciled first). A genuine external wait lifts
+      // exactly that guard — hitl.Apply's Cancel case accepts the cancel and
+      // rides the journal to the terminal state as evidence — so suppressing
+      // the control here would block a valid wait cancellation. The lift
+      // mirrors hitl.externalWaitWaiting: the producer's overlay on the
+      // queued row is the client-visible shape of a genuine wait (the due
+      // instant itself is not projected). It never widens to waiting_deps or
+      // to a row without the overlay, and a malformed overlay never reaches
+      // the snapshot at all (readExternalWait drops it), so absent metadata
+      // keeps the ordinary, more restrictive queued behavior.
+      const waitingExternally = task.state === 'queued' && task.external_wait !== undefined
+      const cancelReason = effect.kind === '' || waitingExternally ? null : PENDING
       const plan: PlannedAction[] = [
         {
           id: 'cancel',
