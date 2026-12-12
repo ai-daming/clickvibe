@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -30,7 +31,9 @@ type WaitGroupMember struct {
 	Reason string `json:"reason"`
 }
 
-// WaitCauseGroup is the bridge-local state of one daemon cause group.
+// WaitCauseGroup is the bridge-local state of one daemon cause group,
+// scoped to one daemon node: the group hash is identical across nodes, and
+// their event ids are node-local counters, so neither is unique alone.
 type WaitCauseGroup struct {
 	GroupKey      string
 	Class         string
@@ -38,7 +41,12 @@ type WaitCauseGroup struct {
 	Members       []WaitGroupMember
 	CreationEvent string
 	NoticeKeys    []string
-	UpdatedAt     time.Time
+	// LastEvent is the node-local SSE event id of the newest processed
+	// group event. An equal or older event id is a replay or an
+	// out-of-order delivery: it never moves membership backwards, reissues
+	// the notice or cancels a live group.
+	LastEvent   string
+	UpdatedAt   time.Time
 }
 
 func waitGroupMembersJSON(members []WaitGroupMember) string {
@@ -63,8 +71,8 @@ func waitGroupNoticeKeysJSON(keys []string) string {
 	return string(encoded)
 }
 
-func scanWaitGroup(group *WaitCauseGroup, class, cause, members, creation, keys string, updated int64) error {
-	group.Class, group.Cause, group.CreationEvent = class, cause, creation
+func scanWaitGroup(group *WaitCauseGroup, class, cause, members, creation, keys, lastEvent string, updated int64) error {
+	group.Class, group.Cause, group.CreationEvent, group.LastEvent = class, cause, creation, lastEvent
 	if err := json.Unmarshal([]byte(members), &group.Members); err != nil {
 		group.Members = nil
 	}
@@ -75,20 +83,20 @@ func scanWaitGroup(group *WaitCauseGroup, class, cause, members, creation, keys 
 	return nil
 }
 
-const waitGroupColumns = "class,cause,members_json,creation_event,notice_keys_json,updated_at"
+const waitGroupColumns = "class,cause,members_json,creation_event,notice_keys_json,last_event,updated_at"
 
 // WaitCauseGroup loads one group's durable state; ErrNotFound when the
 // bridge has never recorded it.
 func (s *Store) WaitCauseGroup(ctx context.Context, key string) (*WaitCauseGroup, error) {
-	var class, cause, members, creation, keys string
+	var class, cause, members, creation, keys, lastEvent string
 	var updated int64
 	row := s.db.QueryRowContext(ctx,
 		"SELECT "+waitGroupColumns+" FROM wait_cause_groups WHERE group_key=?", key)
 	group := &WaitCauseGroup{GroupKey: key}
-	if err := row.Scan(&class, &cause, &members, &creation, &keys, &updated); err != nil {
+	if err := row.Scan(&class, &cause, &members, &creation, &keys, &lastEvent, &updated); err != nil {
 		return nil, ifMissing(err)
 	}
-	if err := scanWaitGroup(group, class, cause, members, creation, keys, updated); err != nil {
+	if err := scanWaitGroup(group, class, cause, members, creation, keys, lastEvent, updated); err != nil {
 		return nil, err
 	}
 	return group, nil
@@ -102,28 +110,30 @@ func (s *Store) SaveWaitCauseGroup(ctx context.Context, group WaitCauseGroup) (b
 	keys := waitGroupNoticeKeysJSON(group.NoticeKeys)
 	changed := false
 	err := s.Change(ctx, func(tx *Tx) error {
-		var class, cause, priorMembers, creation, priorKeys string
+		var class, cause, priorMembers, creation, priorKeys, priorLastEvent string
 		var updated int64
 		err := tx.QueryRow("SELECT "+waitGroupColumns+" FROM wait_cause_groups WHERE group_key=?",
-			group.GroupKey).Scan(&class, &cause, &priorMembers, &creation, &priorKeys, &updated)
+			group.GroupKey).Scan(&class, &cause, &priorMembers, &creation, &priorKeys, &priorLastEvent, &updated)
 		switch {
 		case err == nil:
 			changed = class != group.Class || cause != group.Cause ||
-				priorMembers != members || creation != group.CreationEvent || priorKeys != keys
+				priorMembers != members || creation != group.CreationEvent ||
+				priorKeys != keys || priorLastEvent != group.LastEvent
 			if !changed {
 				return nil
 			}
 			_, err = tx.Exec(`UPDATE wait_cause_groups SET class=?,cause=?,members_json=?,
-				creation_event=?,notice_keys_json=?,updated_at=? WHERE group_key=?`,
-				group.Class, group.Cause, members, group.CreationEvent, keys, ms(s.now()), group.GroupKey)
+				creation_event=?,notice_keys_json=?,last_event=?,updated_at=? WHERE group_key=?`,
+				group.Class, group.Cause, members, group.CreationEvent, keys, group.LastEvent,
+				ms(s.now()), group.GroupKey)
 			return err
 		case errors.Is(err, sql.ErrNoRows):
 			changed = true
 			_, err = tx.Exec(`INSERT INTO wait_cause_groups
-				(group_key,class,cause,members_json,creation_event,notice_keys_json,created_at,updated_at)
-				VALUES (?,?,?,?,?,?,?,?)`,
+				(group_key,class,cause,members_json,creation_event,notice_keys_json,last_event,created_at,updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?)`,
 				group.GroupKey, group.Class, group.Cause, members, group.CreationEvent, keys,
-				ms(s.now()), ms(s.now()))
+				group.LastEvent, ms(s.now()), ms(s.now()))
 			return err
 		default:
 			return err
@@ -195,6 +205,98 @@ func (s *Store) CancelPendingOutboxRows(ctx context.Context, keys []string) ([]s
 				cancelled = append(cancelled, key)
 			}
 		}
+		return nil
+	})
+	return cancelled, err
+}
+
+// MarkWaitNoticeDispatching flips the first-send marker on a pending
+// wait-notice row in one transaction (issue #455 release hardening). The
+// freshness gate never re-runs past it: an attempted send keeps the
+// generic outbox policy — same payload, same stable Feishu UUID, park on
+// uncertainty — and is never reinterpreted as unsent. false reports the
+// marker was already set by a prior claim.
+func (s *Store) MarkWaitNoticeDispatching(ctx context.Context, key string) (bool, error) {
+	claimed := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		var status string
+		var payload []byte
+		err := tx.QueryRow("SELECT status,payload FROM outbox WHERE key=?", key).Scan(&status, &payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("wait notice row %s: %w", key, ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if status != OutboxPending {
+			return nil
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return fmt.Errorf("decode wait notice payload %s: %w", key, err)
+		}
+		if p.WaitNoticeDispatching {
+			return nil
+		}
+		p.WaitNoticeDispatching = true
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			return fmt.Errorf("encode wait notice payload %s: %w", key, err)
+		}
+		result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+			encoded, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		claimed = n > 0
+		return nil
+	})
+	return claimed, err
+}
+
+// CancelWaitNoticeRow silently completes a pending wait-notice row whose
+// episode provably ended or was superseded before its first send attempt.
+// The caller verified the payload carries a WaitNotice journal and the
+// dispatching marker is absent; the transactional marker re-check keeps
+// rows whose first send already began — attempted or delivered sends are
+// never reinterpreted as unsent — and the pending status guard keeps every
+// other row kind out of reach.
+func (s *Store) CancelWaitNoticeRow(ctx context.Context, key string) (bool, error) {
+	cancelled := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		var status string
+		var payload []byte
+		err := tx.QueryRow("SELECT status,payload FROM outbox WHERE key=?", key).Scan(&status, &payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // nothing left to cancel
+		}
+		if err != nil {
+			return err
+		}
+		if status != OutboxPending {
+			return nil
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return fmt.Errorf("decode wait notice payload %s: %w", key, err)
+		}
+		if p.WaitNoticeDispatching {
+			return nil // the first send began; the generic policy owns the row
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxSent, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		cancelled = n > 0
 		return nil
 	})
 	return cancelled, err

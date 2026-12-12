@@ -1715,17 +1715,32 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 				if reply == nil && final == "" && !waiting {
 					if waitParked {
 						// Issue #455: admission out of a parked wait resumes
-						// execution on the same card with exactly one
-						// truthful line — no separate message.
-						appendExecutionStep(&card, store.ExecutionStep{Text: autoResumeStepText(old.WaitSince, at), At: at})
+						// execution on the same card. The line is announced
+						// once per episode: a same-episode retry or re-park
+						// (a later claim of the same durable episode identity,
+						// scoped to this card's own task) stays silent — the
+						// park summary's 第 N 次 distinguished the repeated
+						// attempts — while a genuinely new episode announces
+						// itself again.
+						if old.WaitResumed == "" || old.WaitResumed != old.WaitEpisode {
+							appendExecutionStep(&card, store.ExecutionStep{Text: autoResumeStepText(old.WaitSince, at), At: at})
+							card.WaitResumed = old.WaitEpisode
+						}
 					} else if step := executionPhaseStep(old.Phase, ref.state); step != "" {
 						appendExecutionStep(&card, store.ExecutionStep{Text: step, At: at})
 					}
 				}
 				if waitParked {
 					// The park ended (admission, terminal or deterministic
-					// pause): the wait summary leaves the card with it.
+					// pause): the wait summary leaves the card with it. The
+					// episode identity rides on for repeat suppression; a
+					// final closure below clears everything.
 					card.WaitSummary, card.WaitSince = "", time.Time{}
+				}
+				if waitParked && final != "" {
+					// Terminal and human-hand closures leave nothing behind:
+					// no wait bookkeeping survives on a closed card.
+					card.WaitEpisode, card.WaitResumed = "", ""
 				}
 				// The reply patch marks its card so running/reviewing keep
 				// updating it; a queued pause patch clears the marker again.
@@ -1943,33 +1958,32 @@ func (s *Service) enqueueExecutionWait(ctx context.Context, ref taskRef, task *d
 	if since.IsZero() {
 		since = task.UpdatedAt
 	}
+	// The durable episode identity (issue #455 release hardening): the
+	// exact RFC3339Nano first-failure instant. It scopes the one-resume-line
+	// contract to this episode and task.
+	episode := since.UTC().Format(time.RFC3339Nano)
 	card := store.IntakeCard{Anchor: firstAnchor, CardOnly: true, Phase: stateQueued}
 	key := firstAnchor
 	if !first && old != nil && !old.Finished && old.Anchor != "" {
-		// The open card keeps being updated in place. A newer visible topic
-		// message below it starts a fresh card instead (issue #417).
-		below, err := s.executionCardBelowVisible(ctx, ref, old.Anchor)
-		if err != nil {
-			return false, err
-		}
-		if below {
-			card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
-			key = card.Anchor
-		} else {
-			cloned := cloneExecutionCard(old)
-			card = cloned
-			card.Anchor = old.Anchor
-			key = old.Anchor + "/update/" + eventID
-		}
+		// Issue #455 requires the ORIGINAL progress card to stay open when
+		// the task enters waiting — even when a newer visible topic message
+		// sits below it: the wait patch is progress on the card's own
+		// lifecycle, not new activity jumping above a conversation (#417's
+		// below-visible rule still governs every other update). The card is
+		// patched in place at its original anchor.
+		cloned := cloneExecutionCard(old)
+		card = cloned
+		card.Anchor = old.Anchor
+		key = old.Anchor + "/update/" + eventID
 	} else if !first {
 		// A closed card is a frozen record: the wait opens a fresh anchor
-		// below it instead of repainting history.
+		// below it instead of repainting history (#417 unchanged).
 		card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
 		key = card.Anchor
 	}
 	card.Phase, card.CardOnly = stateQueued, true
 	card.Finished, card.WaitingForInput, card.ReplyCard, card.Heartbeat = false, false, false, false
-	card.WaitSummary, card.WaitSince = summary, since
+	card.WaitSummary, card.WaitSince, card.WaitEpisode = summary, since, episode
 	if wait.Phase == stateMerging {
 		step := store.ExecutionStep{Text: "合并交付阶段等待外部恢复", At: task.UpdatedAt}
 		if len(card.ExecutionSteps) == 0 || card.ExecutionSteps[len(card.ExecutionSteps)-1].Text != step.Text {

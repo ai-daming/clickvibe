@@ -129,3 +129,76 @@ func TestPendingNoticeMutationsGuardAttempts(t *testing.T) {
 		t.Fatalf("cancelled row = %+v err=%v", item, err)
 	}
 }
+
+// TestWaitNoticeRowMarkers covers the first-send boundary of issue #455:
+// the dispatching marker flips exactly once on a pending row, and the
+// stale-row cancellation can never touch a row whose first send began — an
+// attempted send is never reinterpreted as unsent.
+func TestWaitNoticeRowMarkers(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	seed := func(key string, dispatching bool) {
+		t.Helper()
+		payload := OutboundPayload{
+			Text:                  "notice",
+			WaitNotice:            &WaitNoticeJournal{NodeID: "n", TaskID: "t", IssueKey: "o/r#1", EpisodeStartedAt: "2026-12-11T08:00:00Z"},
+			WaitNoticeDispatching: dispatching,
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(ctx, Outbox{
+			Key: key, Bot: "b", ChatID: "c", RootMessageID: "root", Payload: encoded,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seed("wn-pending", false)
+	claimed, err := st.MarkWaitNoticeDispatching(ctx, "wn-pending")
+	if err != nil || !claimed {
+		t.Fatalf("first claim claimed=%v err=%v", claimed, err)
+	}
+	claimed, err = st.MarkWaitNoticeDispatching(ctx, "wn-pending")
+	if err != nil || claimed {
+		t.Fatalf("second claim must be a no-op: claimed=%v err=%v", claimed, err)
+	}
+	item, err := st.OutboxItem(ctx, "wn-pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload OutboundPayload
+	if json.Unmarshal(item.Payload, &payload) != nil || !payload.WaitNoticeDispatching {
+		t.Fatalf("marker not persisted: %+v", payload)
+	}
+	cancelled, err := st.CancelWaitNoticeRow(ctx, "wn-pending")
+	if err != nil || cancelled {
+		t.Fatalf("attempted row cancelled: %v %v", cancelled, err)
+	}
+
+	seed("wn-fresh", false)
+	cancelled, err = st.CancelWaitNoticeRow(ctx, "wn-fresh")
+	if err != nil || !cancelled {
+		t.Fatalf("fresh stale row not cancelled: %v %v", cancelled, err)
+	}
+	cancelled, err = st.CancelWaitNoticeRow(ctx, "wn-fresh")
+	if err != nil || cancelled {
+		t.Fatalf("double cancel reported progress: %v %v", cancelled, err)
+	}
+	// A delivered row is out of reach for both operations.
+	seed("wn-sent", false)
+	if err := st.CompleteOutbox(ctx, "wn-sent", "om_1"); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled, err := st.CancelWaitNoticeRow(ctx, "wn-sent"); err != nil || cancelled {
+		t.Fatalf("sent row cancelled: %v %v", cancelled, err)
+	}
+	if claimed, err := st.MarkWaitNoticeDispatching(ctx, "wn-sent"); err != nil || claimed {
+		t.Fatalf("sent row claimed: %v %v", claimed, err)
+	}
+}

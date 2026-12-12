@@ -244,17 +244,29 @@ CREATE TABLE IF NOT EXISTS wait_cause_groups (
 	members_json TEXT NOT NULL DEFAULT '[]',
 	creation_event TEXT NOT NULL DEFAULT '',
 	notice_keys_json TEXT NOT NULL DEFAULT '[]',
+	last_event TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
 `
 
 // ensureWaitCauseGroupsSchema re-applies the wait_cause_groups DDL inside
-// an existing writable open so databases already stamped at the current
-// schema version gain the table without a snapshot-bearing version bump.
-// Every statement is idempotent.
+// an existing writable open and adds the last_event column additively
+// (duplicate-column errors are the already-migrated case). last_event is
+// the node-local SSE event id of the newest processed group event (issue
+// #455 release hardening): a replayed or out-of-order older event must
+// never move membership backwards, reissue a notice or cancel a live
+// group. Databases created by the unreleased ee0e3f8a candidate carry
+// node-unscoped rows without last_event; those rows are orphaned by the
+// node-scoped state keys and are never read again.
 func ensureWaitCauseGroupsSchema(tx *Tx) error {
-	_, err := tx.Exec(waitCauseGroupsSchema)
+	if _, err := tx.Exec(waitCauseGroupsSchema); err != nil {
+		return err
+	}
+	_, err := tx.Exec("ALTER TABLE wait_cause_groups ADD COLUMN last_event TEXT NOT NULL DEFAULT ''")
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		err = nil
+	}
 	return err
 }
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -328,7 +329,7 @@ func TestWaitNoticeRendersOncePerEpisode(t *testing.T) {
 	next := waitNextAt
 	sendWaitEvent(t, svc, node, "90", "task.wait_notice", waitNotice(3, &next))
 
-	key := outboxKey("wait-notice", testIssue, "t1", strconv.FormatInt(waitFailedAt.Unix(), 10))
+	key := waitNoticeKey(testIssue, "t1", waitFailedAt)
 	item, err := st.OutboxItem(t.Context(), key)
 	if err != nil {
 		t.Fatalf("wait notice row: %v", err)
@@ -361,7 +362,7 @@ func TestWaitNoticeInFlightAttemptHasNoSchedule(t *testing.T) {
 	daemon.setTask(parkedWaitTask(11, 4, stateRunning), nil)
 	svc.Now = func() time.Time { return waitFailedAt.Add(2 * time.Hour) }
 	sendWaitEvent(t, svc, node, "91", "task.wait_notice", waitNotice(4, nil))
-	text := outboxText(t, st, outboxKey("wait-notice", testIssue, "t1", strconv.FormatInt(waitFailedAt.Unix(), 10)))
+	text := outboxText(t, st, waitNoticeKey(testIssue, "t1", waitFailedAt))
 	if !strings.Contains(text, "当前尝试进行中，暂无计划时间") {
 		t.Fatalf("in-flight attempt must say so truthfully: %q", text)
 	}
@@ -400,10 +401,22 @@ func TestWaitNoticeSuppressedAfterEpisodeEnded(t *testing.T) {
 			return daemon.transport(nil)(r)
 		}),
 	})
+	// A repeated read failure never holds the cursor: the durable row and
+	// its dispatch gate take responsibility.
 	err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: "93", Type: "task.wait_notice",
 		Data: mustJSON(t, waitNotice(3, &waitNextAt))})
-	if err == nil || reads != 1 {
-		t.Fatalf("undecided wait notice must not advance the cursor: err=%v reads=%d", err, reads)
+	if err != nil || reads != 1 {
+		t.Fatalf("undecided wait notice must not hold the cursor: err=%v reads=%d", err, reads)
+	}
+	item, err := st.OutboxItem(t.Context(), waitNoticeKey(testIssue, "t1", waitFailedAt))
+	if err != nil {
+		t.Fatalf("undecided evidence must still enqueue the responsible row: %v", err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil || payload.WaitNotice == nil ||
+		payload.WaitNotice.NodeID != testNode || payload.WaitNotice.TaskID != "t1" ||
+		payload.WaitNotice.EpisodeStartedAt != waitFailedAt.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("wait notice journal missing: %+v err=%v", payload.WaitNotice, err)
 	}
 }
 
@@ -445,21 +458,21 @@ func TestWaitNeedsHumanScopedPerRoute(t *testing.T) {
 	sendWaitEvent(t, svc, node, "100", "task.wait_needs_human",
 		waitGroup("g1", "credential", waitMember("t1"), waitMember("t2")))
 
-	own := outboxText(t, st, outboxKey("wait-group", "g1", "100", testBot, testChat))
+	own := outboxText(t, st, waitGroupKey("g1", "100", testBot, testChat))
 	if !strings.Contains(own, "凭据失效") || !strings.Contains(own, "#7") || strings.Contains(own, "#455") {
 		t.Fatalf("own-route notice leaked or lost content: %q", own)
 	}
-	if !slicesContains(decodeMentions(t, st, outboxKey("wait-group", "g1", "100", testBot, testChat)), testApprover) {
+	if !slicesContains(decodeMentions(t, st, waitGroupKey("g1", "100", testBot, testChat)), testApprover) {
 		t.Fatalf("own-route notice missed its approver mention")
 	}
-	other := outboxText(t, st, outboxKey("wait-group", "g1", "100", ext.Bot, ext.ChatID))
+	other := outboxText(t, st, waitGroupKey("g1", "100", ext.Bot, ext.ChatID))
 	if !strings.Contains(other, "#455") || strings.Contains(other, "#7") {
 		t.Fatalf("other-route notice leaked across routes: %q", other)
 	}
 	if n := countKeys(t, st, "wait-group:"); n != 2 {
 		t.Fatalf("group notice rows = %d, want exactly one per route", n)
 	}
-	group, err := st.WaitCauseGroup(t.Context(), "g1")
+	group, err := st.WaitCauseGroup(t.Context(), waitGroupStateKey(testNode, "g1"))
 	if err != nil || len(group.Members) != 2 || group.CreationEvent != "100" {
 		t.Fatalf("group state = %+v err=%v", group, err)
 	}
@@ -470,7 +483,7 @@ func TestWaitNeedsHumanReplayJoinAndOneNotice(t *testing.T) {
 	bindSameChatTask(t, st, "t2", "1b-coach/mr-1b#9", "omroot_9", "ot_thread_9")
 	sendWaitEvent(t, svc, node, "110", "task.wait_needs_human",
 		waitGroup("g2", "certificate", waitMember("t1")))
-	key := outboxKey("wait-group", "g2", "110", testBot, testChat)
+	key := waitGroupKey("g2", "110", testBot, testChat)
 	before := outboxText(t, st, key)
 
 	// A member joins before the notice dispatched: the single notice is
@@ -505,7 +518,7 @@ func TestWaitNeedsHumanDeliveredJoinDoesNotResend(t *testing.T) {
 	bindSameChatTask(t, st, "t2", "1b-coach/mr-1b#9", "omroot_9", "ot_thread_9")
 	sendWaitEvent(t, svc, node, "120", "task.wait_needs_human",
 		waitGroup("g3", "proxy-auth", waitMember("t1")))
-	key := outboxKey("wait-group", "g3", "120", testBot, testChat)
+	key := waitGroupKey("g3", "120", testBot, testChat)
 	// The notice dispatched: a Feishu plain text can no longer be edited.
 	if err := st.CompleteOutbox(t.Context(), key, "om_delivered_1", ""); err != nil {
 		t.Fatal(err)
@@ -525,7 +538,7 @@ func TestWaitNeedsHumanDisbandAndRecreation(t *testing.T) {
 	svc, st, _, node := waitHarness(t, "compact")
 	sendWaitEvent(t, svc, node, "130", "task.wait_needs_human",
 		waitGroup("g4", "certificate", waitMember("t1")))
-	key := outboxKey("wait-group", "g4", "130", testBot, testChat)
+	key := waitGroupKey("g4", "130", testBot, testChat)
 
 	// Disband before dispatch: the pending notice is cancelled silently and
 	// the group forgotten.
@@ -537,13 +550,13 @@ func TestWaitNeedsHumanDisbandAndRecreation(t *testing.T) {
 	if item.Status != store.OutboxSent || item.MessageID != "" {
 		t.Fatalf("disband did not silently complete the pending notice: %+v", item)
 	}
-	if _, err := st.WaitCauseGroup(t.Context(), "g4"); !isNotFound(err) {
+	if _, err := st.WaitCauseGroup(t.Context(), waitGroupStateKey(testNode, "g4")); !isNotFound(err) {
 		t.Fatalf("disband kept the group state: %v", err)
 	}
 	// A genuine later re-creation notices again under its own identity.
 	sendWaitEvent(t, svc, node, "132", "task.wait_needs_human",
 		waitGroup("g4", "certificate", waitMember("t1")))
-	reborn := outboxText(t, st, outboxKey("wait-group", "g4", "132", testBot, testChat))
+	reborn := outboxText(t, st, waitGroupKey("g4", "132", testBot, testChat))
 	if !strings.Contains(reborn, "证书") {
 		t.Fatalf("re-created group lost its notice: %q", reborn)
 	}
@@ -563,11 +576,11 @@ func TestWaitNeedsHumanDegradesWithoutApprovers(t *testing.T) {
 	}
 	sendWaitEvent(t, svc, waitNode(client), "140", "task.wait_needs_human",
 		waitGroup("g5", "needs-human:/etc/clickvibe/gh", waitMember("t1")))
-	text := outboxText(t, st, outboxKey("wait-group", "g5", "140", testBot, testChat))
+	text := outboxText(t, st, waitGroupKey("g5", "140", testBot, testChat))
 	if !strings.Contains(text, "需要人工修复") || !strings.Contains(text, "#7") {
 		t.Fatalf("degraded notice lost content: %q", text)
 	}
-	if mentions := decodeMentions(t, st, outboxKey("wait-group", "g5", "140", testBot, testChat)); len(mentions) != 0 {
+	if mentions := decodeMentions(t, st, waitGroupKey("g5", "140", testBot, testChat)); len(mentions) != 0 {
 		t.Fatalf("no approvers configured, yet mentions = %v", mentions)
 	}
 }
@@ -610,6 +623,23 @@ func waitInboundHarness(t *testing.T, attempts int) (*Service, *store.Store, *mo
 	parked := parkedWaitTask(11, attempts, stateRunning)
 	daemon.setTask(parked, nil)
 	return svc, st, daemon
+}
+
+// waitNoticeKey mirrors the production delivery identity: node-scoped,
+// full nanosecond episode precision.
+func waitNoticeKey(issueKey, taskID string, firstFailed time.Time) string {
+	return outboxKey("wait-notice", issueKey, testNode, taskID,
+		strconv.FormatInt(firstFailed.UnixNano(), 10))
+}
+
+// waitGroupKey mirrors the production delivery identity: node, group,
+// creation event, route.
+func waitGroupKey(group, creation, bot, chat string) string {
+	return waitGroupKeyForNode(testNode, group, creation, bot, chat)
+}
+
+func waitGroupKeyForNode(node, group, creation, bot, chat string) string {
+	return outboxKey("wait-group", node, group, creation, bot, chat)
 }
 
 // taskEnvelope shapes a mutation result the way the daemon does: the flat
@@ -889,4 +919,242 @@ func TestLegacyQueuedKeepsGenericGuidance(t *testing.T) {
 	if !strings.Contains(text, "任务正在排队") || strings.Contains(text, "自动等待") || hasPlainResume(text) {
 		t.Fatalf("legacy queued guidance = %q", text)
 	}
+}
+
+// --- gap 1: enqueue-side episode identity gates ---
+
+func TestWaitNoticeLaterEpisodeSuppressedAtEnqueue(t *testing.T) {
+	svc, st, daemon, node := waitHarness(t, "compact")
+	svc.Now = func() time.Time { return waitFailedAt.Add(3 * time.Hour) }
+	// The daemon's live episode moved on: a later failure formed a new
+	// episode with a different identity.
+	later := waitFailedAt.Add(2 * time.Hour)
+	daemon.setTask(parkedWaitTask(30, 5, stateRunning), nil)
+	daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{FirstFailedAt: later})
+	stale := waitNotice(3, &waitNextAt)
+	sendWaitEvent(t, svc, node, "150", "task.wait_notice", stale)
+	if n := countKeys(t, st, "wait-notice:"); n != 0 {
+		t.Fatalf("superseded episode still queued a notice: %v", pendingKeys(t, st))
+	}
+	// The notice of the CURRENT episode delivers under its own identity.
+	current := waitNotice(5, &waitNextAt)
+	current.FirstFailedAt = later
+	sendWaitEvent(t, svc, node, "151", "task.wait_notice", current)
+	if _, err := st.OutboxItem(t.Context(), waitNoticeKey(testIssue, "t1", later)); err != nil {
+		t.Fatalf("current episode notice missing: %v", err)
+	}
+}
+
+func TestWaitNoticeActiveAttemptWithLiveEpisodeDelivers(t *testing.T) {
+	svc, st, daemon, node := waitHarness(t, "compact")
+	svc.Now = func() time.Time { return waitFailedAt.Add(2 * time.Hour) }
+	// The notice stamped while the attempt was in flight: no overlay, but
+	// the daemon still knows the live episode — deliver.
+	active := testTask(stateRunning)
+	active.Revision = 20
+	daemon.setTask(active, nil)
+	daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{FirstFailedAt: waitFailedAt})
+	sendWaitEvent(t, svc, node, "152", "task.wait_notice", waitNotice(3, nil))
+	if _, err := st.OutboxItem(t.Context(), waitNoticeKey(testIssue, "t1", waitFailedAt)); err != nil {
+		t.Fatalf("in-flight episode notice suppressed: %v", err)
+	}
+	// The same frame with the daemon reporting NO live episode is stale.
+	daemon.setEpisode("t1", &daemonclient.ExternalWaitEpisode{})
+	sendWaitEvent(t, svc, node, "153", "task.wait_notice", waitNotice(3, nil))
+	if n := countKeys(t, st, "wait-notice:"); n != 1 {
+		t.Fatalf("ended episode requeued a notice: %v", pendingKeys(t, st))
+	}
+}
+
+// --- gap 2: node scoping and monotonic ordering ---
+
+func secondNodeService(t *testing.T, st *store.Store, routes ...config.Route) (*Service, *nodeState) {
+	t.Helper()
+	daemon := newMockDaemon()
+	t.Cleanup(daemon.close)
+	second := daemon.roundTripperClientWithNode("other-node")
+	svc := &Service{Config: &config.Config{Routes: routes}, Store: st, Owners: map[string]*daemonclient.Client{}}
+	return svc, &nodeState{client: second, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
+}
+
+func TestWaitGroupSameCauseAcrossNodesStaysDistinct(t *testing.T) {
+	svc, st, _, node := waitHarness(t, "compact")
+	// Another daemon node owns a second repo bound to another route; its
+	// group hash for the same cause is identical and its event counter is
+	// independent (same numeric id).
+	ext := externalRoute()
+	svc.Config.Routes = append(svc.Config.Routes, ext)
+	if _, err := st.ReserveExternalBinding(t.Context(), store.Binding{
+		IssueKey: "ai-daming/clickvibe#455", TaskID: "t2", DaemonNodeID: "other-node",
+		Bot: ext.Bot, ChatID: ext.ChatID, RootMessageID: "om_ext_root", ThreadID: "ot_ext",
+	}, store.Outbox{Key: "root:ai-daming/clickvibe#455", Payload: []byte(`{"text":"root"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	svc2, node2 := secondNodeService(t, st, svc.Config.Routes...)
+
+	sendWaitEvent(t, svc, node, "200", "task.wait_needs_human",
+		waitGroup("g9", "credential", waitMember("t1")))
+	sendWaitEvent(t, svc2, node2, "200", "task.wait_needs_human",
+		waitGroup("g9", "credential", waitMember("t2")))
+
+	if _, err := st.OutboxItem(t.Context(), waitGroupKey("g9", "200", testBot, testChat)); err != nil {
+		t.Fatalf("first node notice missing: %v", err)
+	}
+	if _, err := st.OutboxItem(t.Context(), waitGroupKeyForNode("other-node", "g9", "200", ext.Bot, ext.ChatID)); err != nil {
+		t.Fatalf("second node notice missing: %v", err)
+	}
+	own := outboxText(t, st, waitGroupKey("g9", "200", testBot, testChat))
+	other := outboxText(t, st, waitGroupKeyForNode("other-node", "g9", "200", ext.Bot, ext.ChatID))
+	if strings.Contains(own, "#455") || strings.Contains(other, "#7") {
+		t.Fatalf("node group notices leaked across routes: %q / %q", own, other)
+	}
+	// Each node's membership moved independently.
+	first, err := st.WaitCauseGroup(t.Context(), waitGroupStateKey(testNode, "g9"))
+	if err != nil || len(first.Members) != 1 || first.Members[0].TaskID != "t1" {
+		t.Fatalf("first node state = %+v err=%v", first, err)
+	}
+	second, err := st.WaitCauseGroup(t.Context(), waitGroupStateKey("other-node", "g9"))
+	if err != nil || len(second.Members) != 1 || second.Members[0].TaskID != "t2" {
+		t.Fatalf("second node state = %+v err=%v", second, err)
+	}
+	if n := countKeys(t, st, "wait-group:"); n != 2 {
+		t.Fatalf("overlapping node-local ids collapsed or duplicated: %v", pendingKeys(t, st))
+	}
+}
+
+func TestWaitGroupOutOfOrderReplaysAreInert(t *testing.T) {
+	svc, st, _, node := waitHarness(t, "compact")
+	bindSameChatTask(t, st, "t2", "1b-coach/mr-1b#9", "omroot_9", "ot_thread_9")
+	sendWaitEvent(t, svc, node, "210", "task.wait_needs_human",
+		waitGroup("g8", "certificate", waitMember("t1")))
+	key := waitGroupKey("g8", "210", testBot, testChat)
+	// Members join (event 211): full membership rendered in the pending row.
+	sendWaitEvent(t, svc, node, "211", "task.wait_needs_human_members",
+		waitGroup("g8", "certificate", waitMember("t1"), waitMember("t2")))
+	if after := outboxText(t, st, key); !strings.Contains(after, "（共 2 个）") {
+		t.Fatalf("join did not re-render: %q", after)
+	}
+	// A replayed CREATION (event 210, older) is inert: no membership
+	// regression, no second row, no re-render churn.
+	sendWaitEvent(t, svc, node, "210", "task.wait_needs_human",
+		waitGroup("g8", "certificate", waitMember("t1")))
+	if again := outboxText(t, st, key); !strings.Contains(again, "（共 2 个）") {
+		t.Fatalf("out-of-order creation regressed the notice: %q", again)
+	}
+	// A replayed DISBAND (older empty event) is inert: the live group and
+	// its pending row stay untouched.
+	sendWaitEvent(t, svc, node, "209", "task.wait_needs_human_members",
+		waitGroup("g8", "certificate"))
+	if _, err := st.OutboxItem(t.Context(), key); err != nil {
+		t.Fatalf("disband replay cancelled a live notice: %v", err)
+	}
+	if _, err := st.WaitCauseGroup(t.Context(), waitGroupStateKey(testNode, "g8")); err != nil {
+		t.Fatalf("disband replay deleted a live group: %v", err)
+	}
+	// A genuinely NEWER disband still works.
+	sendWaitEvent(t, svc, node, "212", "task.wait_needs_human_members",
+		waitGroup("g8", "certificate"))
+	if n := countKeys(t, st, "wait-group:"); n != 0 {
+		t.Fatalf("newer disband left pending rows: %v", pendingKeys(t, st))
+	}
+}
+
+// --- gap 3: original anchor below conversation, single resume line per episode ---
+
+func TestExternalWaitPatchKeepsOriginalAnchorBelowConversation(t *testing.T) {
+	svc, st, _, node := waitHarness(t, "compact")
+	startRunningCard(t, svc, node, 10)
+	// A visible member message lands below the card after its creation.
+	if err := st.RecordTopicMessage(t.Context(), store.TopicMessage{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_member_1", Source: "inbound",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	anchorCard := store.Outbox{}
+	// Mark the anchor row's message id so the below-card probe can resolve
+	// the card's timeline position.
+	item, err := st.OutboxItem(t.Context(), executionCardKey(testIssue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorCard = item
+	if err := st.CompleteOutboxCreate(t.Context(), anchorCard.Key, "om_card_anchor", "ot_thread_7",
+		time.Now().Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	sendTaskUpdated(t, svc, node, "160", parkedWaitTask(11, 1, stateRunning))
+	latest, payload := latestWaitCard(t, st)
+	if !strings.HasPrefix(latest.Key, executionCardKey(testIssue)+"/update/") {
+		t.Fatalf("wait patch must keep the original anchor with a message below: %s", latest.Key)
+	}
+	if payload.IntakeCard.WaitSummary == "" || payload.IntakeCard.WaitEpisode == "" {
+		t.Fatalf("wait patch lost its overlay: %+v", payload.IntakeCard)
+	}
+}
+
+func TestExternalWaitRepeatClaimsSingleResumeLinePerEpisode(t *testing.T) {
+	svc, st, _, node := waitHarness(t, "compact")
+	startRunningCard(t, svc, node, 10)
+	anchor := ""
+	// Episode 1: park → claim (resume line) → re-park → claim (silent).
+	sendTaskUpdated(t, svc, node, "170", parkedWaitTask(11, 1, stateRunning))
+	sendTaskUpdated(t, svc, node, "171", withRevision(testTask(stateRunning), 12, waitFailedAt.Add(30*time.Minute)))
+	_, card := latestWaitCard(t, st)
+	anchor = card.IntakeCard.Anchor
+	if n := countResumeSteps(card.IntakeCard); n != 1 {
+		t.Fatalf("first claim resume lines = %d", n)
+	}
+	sendTaskUpdated(t, svc, node, "172", parkedWaitTask(13, 2, stateRunning))
+	_, card = latestWaitCard(t, st)
+	if card.IntakeCard.WaitEpisode == "" || card.IntakeCard.WaitEpisode != card.IntakeCard.WaitResumed {
+		t.Fatalf("re-park lost the episode identity pair: %+v", card.IntakeCard)
+	}
+	if !strings.Contains(card.IntakeCard.WaitSummary, "第 2 次") {
+		t.Fatalf("re-park summary = %q", card.IntakeCard.WaitSummary)
+	}
+	sendTaskUpdated(t, svc, node, "173", withRevision(testTask(stateRunning), 14, waitFailedAt.Add(50*time.Minute)))
+	_, card = latestWaitCard(t, st)
+	if n := countResumeSteps(card.IntakeCard); n != 1 {
+		t.Fatalf("same-episode re-claim repeated the resume line: %d lines", n)
+	}
+	if card.IntakeCard.Anchor != anchor {
+		t.Fatalf("re-claim moved the card anchor: %s vs %s", card.IntakeCard.Anchor, anchor)
+	}
+
+	// Episode 2 (a genuinely new failure identity): its admission announces
+	// itself again.
+	newFailure := waitFailedAt.Add(2 * time.Hour)
+	episode2 := parkedWaitTask(15, 1, stateRunning)
+	episode2.ExternalWait.FirstFailedAt = newFailure
+	episode2.ExternalWait.Attempts = 1
+	sendTaskUpdated(t, svc, node, "174", episode2)
+	_, card = latestWaitCard(t, st)
+	if card.IntakeCard.WaitEpisode == card.IntakeCard.WaitResumed {
+		t.Fatalf("new episode inherited the old resume marker: %+v", card.IntakeCard)
+	}
+	resumed := withRevision(testTask(stateRunning), 16, newFailure.Add(10*time.Minute))
+	sendTaskUpdated(t, svc, node, "175", resumed)
+	_, card = latestWaitCard(t, st)
+	if n := countResumeSteps(card.IntakeCard); n != 2 {
+		t.Fatalf("new episode admission lines = %d, want a fresh line", n)
+	}
+}
+
+func countResumeSteps(card *store.IntakeCard) int {
+	n := 0
+	for _, step := range card.ExecutionSteps {
+		if strings.HasPrefix(step.Text, "已自动恢复，等待") {
+			n++
+		}
+	}
+	return n
+}
+
+func withRevision(task daemonclient.Task, revision int64, at time.Time) daemonclient.Task {
+	task.Revision = revision
+	task.UpdatedAt = at
+	return task
 }

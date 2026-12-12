@@ -90,6 +90,11 @@ type mockDaemon struct {
 	snapStatus       int
 	leadReplies      []daemonclient.LeadReply
 	leadConversation bool
+	// episodes carries the read-only external_wait_episode detail projection
+	// of the agreed #455 release wire: a present entry renders on the task
+	// detail (zero time = no live episode), an absent entry means an older
+	// daemon. Nil map = all tasks older daemon.
+	episodes map[string]*daemonclient.ExternalWaitEpisode
 }
 
 func newMockDaemon() *mockDaemon {
@@ -137,7 +142,13 @@ func (m *mockDaemon) client() *daemonclient.Client {
 // roundTripperClient serves the same mock daemon entirely in-memory (no
 // TCP, no httptest.NewServer), so tests run without loopback networking.
 func (m *mockDaemon) roundTripperClient() *daemonclient.Client {
-	return daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: m.transport(nil)})
+	return m.roundTripperClientWithNode(testNode)
+}
+
+// roundTripperClientWithNode is roundTripperClient under another node id,
+// for multi-node fixtures (issue #455: node-local event ids and keys).
+func (m *mockDaemon) roundTripperClientWithNode(node string) *daemonclient.Client {
+	return daemonclient.New(node, "http://in-memory", "test-token", &http.Client{Transport: m.transport(nil)})
 }
 
 // postFailClient is an in-memory client whose transport fails every
@@ -245,6 +256,21 @@ func (m *mockDaemon) setRuns(taskID string, runs []daemonclient.TaskRun, present
 	} else {
 		delete(m.runs, taskID)
 	}
+}
+
+// setEpisode configures the task detail's external_wait_episode projection;
+// nil clears it (older-daemon wire).
+func (m *mockDaemon) setEpisode(taskID string, episode *daemonclient.ExternalWaitEpisode) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.episodes == nil {
+		m.episodes = map[string]*daemonclient.ExternalWaitEpisode{}
+	}
+	if episode == nil {
+		delete(m.episodes, taskID)
+		return
+	}
+	m.episodes[taskID] = episode
 }
 
 func (m *mockDaemon) setSnapshot(tasks []daemonclient.Task, cursor string) {
@@ -365,6 +391,16 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if conversation {
 		body["lead_conversation"] = true
+	}
+	m.mu.Lock()
+	episode := m.episodes[taskID]
+	m.mu.Unlock()
+	if episode != nil {
+		if episode.FirstFailedAt.IsZero() {
+			body["external_wait_episode"] = struct{}{}
+		} else {
+			body["external_wait_episode"] = episode
+		}
 	}
 	if runsPresent {
 		body["runs"] = runs

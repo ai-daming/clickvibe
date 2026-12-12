@@ -83,6 +83,26 @@ type OutboundPayload struct {
 	// card dispatch keys off IntakeCard and the patch marker, and the
 	// conversion removes both.
 	ArchivedExecutionCard *IntakeCard `json:"archived_execution_card,omitempty"`
+	// WaitNotice journals a wait-notice row's exact delivery identity
+	// (issue #455): the daemon node, the bound task, the issue and the full
+	// RFC3339Nano episode first-failure instant the notice was rendered
+	// for. The enqueue-side and first-send gates compare this identity
+	// against the daemon's live external_wait_episode projection before any
+	// delivery.
+	WaitNotice *WaitNoticeJournal `json:"wait_notice,omitempty"`
+	// WaitNoticeDispatching marks that the first send attempt of a
+	// wait-notice row has begun. The freshness gate never re-runs past it;
+	// retries keep the same payload and stable Feishu UUID per the generic
+	// outbox policy and are never reinterpreted as unsent.
+	WaitNoticeDispatching bool `json:"wait_notice_dispatching,omitempty"`
+}
+
+// WaitNoticeJournal is the durable episode identity of one wait-notice row.
+type WaitNoticeJournal struct {
+	NodeID           string `json:"node_id"`
+	TaskID           string `json:"task_id"`
+	IssueKey         string `json:"issue_key"`
+	EpisodeStartedAt string `json:"episode_started_at"` // RFC3339Nano
 }
 
 // CardPatchFallback is the optional durable fallback carried into a
@@ -250,12 +270,17 @@ type IntakeCard struct {
 	ReplyCard bool `json:"execution_reply_card,omitempty"`
 	// WaitSummary carries the parked external-wait overlay's top summary
 	// line (issue #455), and WaitSince the durable wait start the automatic
-	// admission renders its “已自动恢复，等待 X 分钟” line from. Both are set
-	// only while the task is parked; the transition that ends the park
-	// clears them in the same snapshot. Optional so legacy payloads decode
-	// unchanged and never look parked.
+	// admission renders its “已自动恢复，等待 X 分钟” line from. WaitEpisode is
+	// the exact RFC3339Nano episode identity (the overlay's first failure
+	// instant) the card was parked for, and WaitResumed records the episode
+	// whose resume line was already appended: a same-episode retry or
+	// re-park never repeats the line, while a genuinely new episode's
+	// admission announces itself again. All four are scoped to the card's
+	// own task; legacy payloads decode unchanged and never look parked.
 	WaitSummary string    `json:"wait_summary,omitempty"`
 	WaitSince   time.Time `json:"wait_since,omitzero"`
+	WaitEpisode string    `json:"wait_episode,omitempty"`
+	WaitResumed string    `json:"wait_resumed,omitempty"`
 }
 
 // ExecutionRunLimit bounds the active projection and its rendered summary.

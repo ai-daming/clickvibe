@@ -180,9 +180,35 @@ type TaskDetail struct {
 	Attention        *Attention  `json:"attention"`
 	LeadReplies      []LeadReply `json:"lead_replies,omitempty"`
 	LeadConversation bool        `json:"lead_conversation,omitempty"`
+	// ExternalWaitEpisode is the read-only projection of the daemon's live
+	// wait episode (issue #455 release fixture). A present object with a
+	// zero FirstFailedAt means the daemon knows no live episode; a present
+	// object with a timestamp carries the live episode's identity even
+	// during an active attempt (the parked external_wait overlay is gone
+	// then, so this is the only wire evidence an attempt rides an episode).
+	// An absent object means an older daemon.
+	ExternalWaitEpisode *ExternalWaitEpisode `json:"external_wait_episode,omitempty"`
 	// An empty array confirms there are no runs. An omitted or null field
 	// leaves the run history unknown.
 	Runs []TaskRun `json:"runs"`
+}
+
+// ExternalWaitEpisode carries the live wait episode's identity: the exact
+// first-failure instant the episode started from, full RFC3339Nano
+// precision on the wire.
+type ExternalWaitEpisode struct {
+	FirstFailedAt time.Time `json:"first_failed_at"`
+}
+
+// WaitEpisodeIdentity resolves the detail's episode evidence. known=false
+// means the daemon predates the projection; otherwise live=false means no
+// live episode and live=true carries the exact episode identity.
+func (d *TaskDetail) WaitEpisodeIdentity() (firstFailed time.Time, live, known bool) {
+	if d.ExternalWaitEpisode == nil {
+		return time.Time{}, false, false
+	}
+	first := d.ExternalWaitEpisode.FirstFailedAt
+	return first, !first.IsZero(), true
 }
 
 // TaskRun contains status and execution statistics from a task's run history.

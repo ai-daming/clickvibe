@@ -175,6 +175,11 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 		return
 	}
+	if p.WaitNotice != nil && !a.deliverWaitNoticeGate(ctx, item, &p) {
+		// Issue #455 release hardening: the wait-notice freshness gate kept,
+		// cancelled or already claimed this row — nothing to send now.
+		return
+	}
 	if p.AttentionCard != nil {
 		a.deliverAttention(ctx, item, client, p)
 		return

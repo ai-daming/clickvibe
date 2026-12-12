@@ -22,11 +22,12 @@ import (
 //     direction of issue #440: the notice is text but explicitly requires
 //     no action.
 //   - task.wait_needs_human / task.wait_needs_human_members become one
-//     actionable text per (group, route): the cause group may span repos,
-//     so each bound route only ever sees its own tasks and its own
-//     approvers — merged member display never leaks tasks across chats, and
-//     the mentioned handlers are exactly the people with authority over the
-//     listed tasks.
+//     actionable text per (node, group, route): the group hash is identical
+//     across daemon nodes while SSE event ids are node-local, so the
+//     durable group state and every delivery identity are scoped by node
+//     and route — each bound route only ever sees its own tasks and its own
+//     approvers, and the mentioned handlers are exactly the people with
+//     authority over the listed tasks.
 //
 // Delivery keeps the shared outbox semantics: stable semantic keys collapse
 // replays, reconnects and restarts onto one send; uncertain outcomes park
@@ -72,16 +73,20 @@ func (s *Service) handleWaitEvent(ctx context.Context, st *nodeState, ev daemonc
 
 // handleWaitNotice renders the once-per-episode informational notice
 // (task.wait_notice) into the bound topic. Delivery identity is the
-// episode's first failure instant, so replays, reconnects and restarts
-// collapse onto one row while a genuinely new episode notices again. The
-// event is authoritative for the facts; the live task read is the only
-// authoritative evidence that the episode has since ended, so a stale
-// notice is suppressed only when that read succeeds and proves it.
+// episode's first failure instant at full RFC3339Nano precision plus the
+// daemon node id, so replays, reconnects and restarts collapse onto one row
+// while a genuinely new episode — or another node's episode — notices
+// again. The row journals the exact episode identity; the enqueue-side gate
+// compares it against the daemon's live episode projection, and the
+// dispatch-side gate re-compares it immediately before the first outbound
+// send. A read failure never holds the SSE cursor: the durable row and its
+// dispatch gate take responsibility.
 func (s *Service) handleWaitNotice(ctx context.Context, st *nodeState, evID string, notice daemonclient.WaitNotice) error {
 	if !validEventID(evID) || notice.TaskID == "" || notice.FirstFailedAt.IsZero() {
 		return nil // malformed frames carry no notification
 	}
-	binding, err := s.Store.BindingByDaemonTask(ctx, st.client.ID(), notice.TaskID)
+	node := st.client.ID()
+	binding, err := s.Store.BindingByDaemonTask(ctx, node, notice.TaskID)
 	if isNotFound(err) {
 		return nil // unbound task has no topic to inform
 	}
@@ -96,33 +101,89 @@ func (s *Service) handleWaitNotice(ctx context.Context, st *nodeState, evID stri
 		s.logger().Warn("wait notice has no matching route; skipping", "issue_key", binding.IssueKey)
 		return nil
 	}
-	// Authoritative staleness gate: only a successful live read proving a
-	// state that ends the episode suppresses the notice. A read failure is
-	// not evidence either way — the notice stays eligible and the failure
-	// propagates so the cursor never advances past an undecided delivery.
-	detail, err := st.client.Task(ctx, notice.TaskID)
-	if err != nil {
-		if isMissingTask(err) {
-			return nil // the task is gone; nothing left to inform
-		}
-		return err
+	journal := store.WaitNoticeJournal{
+		NodeID:           node,
+		TaskID:           notice.TaskID,
+		IssueKey:         binding.IssueKey,
+		EpisodeStartedAt: notice.FirstFailedAt.UTC().Format(time.RFC3339Nano),
 	}
-	if waitEpisodeEndedStates[detail.State] {
-		s.logger().Info("stale wait notice suppressed; episode provably ended",
-			"issue_key", binding.IssueKey, "task_id", notice.TaskID, "state", detail.State)
+	// Enqueue-side freshness gate (issue #455 release hardening). The
+	// authoritative evidence is the daemon's live episode projection; an
+	// older daemon falls back to terminal states and the parked overlay
+	// identity. A failed or missing task, a terminal/reconcile state, an
+	// ended episode and a different episode identity all suppress here;
+	// anything undecided still enqueues — the durable row re-checks right
+	// before its first send, so a transient read failure never blocks the
+	// stream and never needs to hold the cursor.
+	detail, readErr := s.boundedTaskDetail(ctx, st.client, notice.TaskID)
+	switch {
+	case readErr != nil && isMissingTask(readErr):
+		return nil // the task is gone; nothing left to inform
+	case readErr != nil:
+		// Undecided evidence: the durable row and its dispatch gate take
+		// responsibility, so a repeated read failure never holds the cursor.
+		s.logger().Warn("wait notice enqueue gate undecided; row stays responsible",
+			"issue_key", binding.IssueKey, "phase", "wait-notice:enqueue",
+			"cause", st.client.ErrorSummary(readErr))
+	case !sameIssueKey(detail.IssueKey, binding.IssueKey):
+		s.logger().Info("wait notice suppressed; live read names another issue",
+			"issue_key", binding.IssueKey, "task_id", notice.TaskID)
+		return nil
+	case waitNoticeStale(detail, journal.EpisodeStartedAt):
+		s.logger().Info("stale wait notice suppressed at enqueue",
+			"issue_key", binding.IssueKey, "task_id", notice.TaskID)
 		return nil
 	}
-	if !sameIssueKey(detail.IssueKey, binding.IssueKey) {
-		return nil // the live read names another issue: never render across topics
-	}
-	_, number, _ := strings.Cut(binding.IssueKey, "#")
-	text := waitNoticeText(strings.TrimSpace(number), notice, s.now())
-	item := s.notification(binding, detail.Task,
-		outboxKey("wait-notice", binding.IssueKey, notice.TaskID,
-			strconv.FormatInt(notice.FirstFailedAt.Unix(), 10)),
-		composeOutbound(text, issueURL(detail.Task), nil))
+	// The payload link derives from the binding, never from a possibly
+	// failed live read.
+	number := bindingIssueNumber(binding.IssueKey)
+	payload := composeOutbound(waitNoticeText(number, notice, s.now()),
+		issueURL(daemonclient.Task{
+			Repo: repoOfIssueKey(binding.IssueKey), IssueKey: binding.IssueKey,
+			IssueNumber: issueNumberOf(binding.IssueKey),
+		}), nil)
+	payload.WaitNotice = &journal
+	item := s.notification(binding, daemonclient.Task{IssueKey: binding.IssueKey},
+		outboxKey("wait-notice", binding.IssueKey, node, notice.TaskID,
+			strconv.FormatInt(notice.FirstFailedAt.UnixNano(), 10)),
+		payload)
 	_, err = s.Store.EnqueueOutbox(ctx, item)
 	return err
+}
+
+// waitNoticeStale classifies one live task detail against the notice's
+// exact episode identity (RFC3339Nano strings). It reports stale only on
+// evidence; an older daemon without contradicting evidence stays fresh and
+// the compatibility limit is documented on the type.
+func waitNoticeStale(detail *daemonclient.TaskDetail, episodeStartedAt string) bool {
+	if waitEpisodeEndedStates[detail.State] {
+		return true
+	}
+	first, live, known := detail.WaitEpisodeIdentity()
+	if known {
+		if !live {
+			return true // the daemon knows no live episode anymore
+		}
+		return first.UTC().Format(time.RFC3339Nano) != episodeStartedAt
+	}
+	// Older daemon fallback: the parked overlay is the only identity
+	// evidence. An active attempt (no overlay) cannot be distinguished from
+	// a recovered task — disclosed compatibility limit.
+	if overlay := detail.ExternalWait; overlay != nil {
+		return overlay.FirstFailedAt.UTC().Format(time.RFC3339Nano) != episodeStartedAt
+	}
+	return false
+}
+
+// boundedTaskDetail is the single bounded pure read both wait gates share.
+func (s *Service) boundedTaskDetail(ctx context.Context, client *daemonclient.Client, taskID string) (*daemonclient.TaskDetail, error) {
+	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer cancel()
+	detail, err := client.Task(readCtx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return &detail, nil
 }
 
 // waitNoticeText renders the informational notice: issue number, elapsed
@@ -138,7 +199,7 @@ func waitNoticeText(number string, notice daemonclient.WaitNotice, now time.Time
 	if notice.NextAttemptAt != nil && !notice.NextAttemptAt.IsZero() {
 		next = "下次尝试：" + notice.NextAttemptAt.In(waitNoticeZone).Format("15:04") + "（北京时间）。"
 	}
-	return fmt.Sprintf("⏳ Issue #%s 已自动等待%s（第 %d 次尝试）。\n原因：%s\n%s\n不需要操作，恢复后自动继续。",
+	return fmt.Sprintf("⏳ Issue #%s 已自动等待 %s（第 %d 次尝试）。\n原因：%s\n%s\n不需要操作，恢复后自动继续。",
 		number, waitDurationText(elapsed), notice.Attempts,
 		waitCauseText(notice.Reason), next)
 }
@@ -156,16 +217,32 @@ func waitDurationText(d time.Duration) string {
 	return fmt.Sprintf("%d 小时 %d 分钟", minutes/60, minutes%60)
 }
 
-// handleWaitNeedsHuman consumes both needs-human group event types. The
-// payload always carries the FULL current membership; the bridge keeps one
-// notice row per (group, route), re-renders rows that never dispatched, and
-// silently completes rows whose route lost all its members before their
-// first dispatch.
+// handleWaitNeedsHuman consumes both needs-human group event types. State
+// and delivery identities are scoped by daemon node (the group hash is
+// identical across nodes, event ids are node-local). The payload always
+// carries the FULL current membership; a monotonic per-group event anchor
+// makes replays and out-of-order deliveries inert, and one notice row per
+// (node, group, route) is re-rendered only while it never dispatched.
 func (s *Service) handleWaitNeedsHuman(ctx context.Context, st *nodeState, evID string, group daemonclient.WaitNeedsHuman) error {
 	if !validEventID(evID) || group.Group == "" || group.Class == "" || group.Cause == "" {
 		return nil // malformed frames carry no notification
 	}
-	prior, err := s.Store.WaitCauseGroup(ctx, group.Group)
+	node := st.client.ID()
+	// Monotonic per-group anchor: SSE event ids are node-local decimals, so
+	// the numeric comparison is well-defined. An equal or older id is a
+	// replay or an out-of-order delivery — a disband replay must not cancel
+	// a live group and a creation replay must not regress membership.
+	if eventID, err := strconv.ParseInt(evID, 10, 64); err == nil {
+		if prior, err := s.Store.WaitCauseGroup(ctx, waitGroupStateKey(node, group.Group)); err == nil &&
+			prior.LastEvent != "" {
+			if lastID, err := strconv.ParseInt(prior.LastEvent, 10, 64); err == nil && eventID <= lastID {
+				return nil
+			}
+		} else if err != nil && !isNotFound(err) {
+			return err
+		}
+	}
+	prior, err := s.Store.WaitCauseGroup(ctx, waitGroupStateKey(node, group.Group))
 	if err != nil && !isNotFound(err) {
 		return err
 	}
@@ -202,7 +279,7 @@ func (s *Service) handleWaitNeedsHuman(ctx context.Context, st *nodeState, evID 
 			s.logger().Info("wait cause group disbanded before notice dispatch; rows cancelled",
 				"group", group.Group, "keys", len(cancelled))
 		}
-		return s.Store.DeleteWaitCauseGroup(ctx, group.Group)
+		return s.Store.DeleteWaitCauseGroup(ctx, waitGroupStateKey(node, group.Group))
 	}
 
 	// Scope the members by bound route: each route sees only its own tasks.
@@ -212,7 +289,7 @@ func (s *Service) handleWaitNeedsHuman(ctx context.Context, st *nodeState, evID 
 	}
 	var noticeKeys []string
 	for _, scope := range scopes {
-		key := outboxKey("wait-group", group.Group, creation, scope.bot, scope.chat)
+		key := waitGroupNoticeKey(node, group.Group, creation, scope.bot, scope.chat)
 		item := s.waitGroupNoticeItem(scope, group, key)
 		if _, err := s.Store.EnqueueOutbox(ctx, item); err != nil {
 			return err
@@ -247,10 +324,23 @@ func (s *Service) handleWaitNeedsHuman(ctx context.Context, st *nodeState, evID 
 		}
 	}
 	_, err = s.Store.SaveWaitCauseGroup(ctx, store.WaitCauseGroup{
-		GroupKey: group.Group, Class: group.Class, Cause: group.Cause,
-		Members: members, CreationEvent: creation, NoticeKeys: noticeKeys,
+		GroupKey: waitGroupStateKey(node, group.Group), Class: group.Class, Cause: group.Cause,
+		Members: members, CreationEvent: creation, NoticeKeys: noticeKeys, LastEvent: evID,
 	})
 	return err
+}
+
+// waitGroupStateKey scopes the durable group state by daemon node: the
+// group hash is a SHA of the cause and identical across nodes, while event
+// ids and memberships are node-local.
+func waitGroupStateKey(node, group string) string {
+	return node + "\x00" + group
+}
+
+// waitGroupNoticeKey scopes the delivery identity by node, group, the
+// creation event that first announced it, and the route.
+func waitGroupNoticeKey(node, group, creation, bot, chat string) string {
+	return outboxKey("wait-group", node, group, creation, bot, chat)
 }
 
 // waitGroupScope is one route's view of a cause group: only this route's
@@ -293,8 +383,7 @@ func (s *Service) waitGroupScopes(ctx context.Context, st *nodeState, group daem
 			byRoute[scopeKey] = scope
 			order = append(order, scopeKey)
 		}
-		_, number, _ := strings.Cut(binding.IssueKey, "#")
-		scope.issueNumbers = append(scope.issueNumbers, "#"+strings.TrimSpace(number))
+		scope.issueNumbers = append(scope.issueNumbers, "#"+bindingIssueNumber(binding.IssueKey))
 	}
 	sort.Strings(order) // deterministic row set independent of map order
 	scopes := make([]waitGroupScope, 0, len(order))
@@ -308,7 +397,8 @@ func (s *Service) waitGroupScopes(ctx context.Context, st *nodeState, group daem
 // what to fix (plain-language cause), the impacted tasks, the no-resume
 // sentence and the route's own approvers as the only native mentions. A
 // route without configured approvers degrades to an unmentioned notice —
-// no invented audience.
+// no invented audience. The routing columns pin the ORIGINAL topic; later
+// membership events only re-render the payload of a never-dispatched row.
 func (s *Service) waitGroupNoticeItem(scope waitGroupScope, group daemonclient.WaitNeedsHuman, key string) store.Outbox {
 	body := fmt.Sprintf("⚠️ 外部依赖需要人工处理：%s。\n受影响任务：%s（共 %d 个）。\n修复后任务会在下次尝试自动继续，无需恢复指令。",
 		waitNeedsHumanCauseText(group.Cause),
@@ -370,6 +460,19 @@ func waitCauseText(cause string) string {
 		return "（原因未提供）"
 	}
 	return line
+}
+
+// bindingIssueNumber returns the issue number part of an owner/repo#N key.
+func bindingIssueNumber(issueKey string) string {
+	_, number, _ := strings.Cut(issueKey, "#")
+	return strings.TrimSpace(number)
+}
+
+// issueNumberOf parses the numeric issue number of an issue key, 0 when
+// malformed (the link renderer falls back to the issue key path).
+func issueNumberOf(issueKey string) int {
+	number, _ := strconv.Atoi(bindingIssueNumber(issueKey))
+	return number
 }
 
 // feishuValidMentions keeps only well-formed open ids; empty result means no
