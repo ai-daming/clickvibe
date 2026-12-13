@@ -1430,9 +1430,15 @@ describe('TaskDetailPage partial delivery (issue #478)', () => {
     // The remaining work renders verbatim as preformatted text, never through
     // the Markdown component.
     expect(panel).not.toContain('markdown-stub')
-    // Terminal classification is unchanged: merged still accepts no writes.
-    expect(textOf(html)).toContain('No human actions are available while the task is merged.')
-    expect(html).not.toContain('data-testid="controls-list"')
+    // The merged partial delivery is the one merged shape with a write: the
+    // next-round control, and nothing else.
+    expect(textOf(html)).not.toContain('No human actions are available while the task is merged.')
+    expect(html).toContain('data-testid="controls-list"')
+    expect(html).toContain('data-testid="action-continue"')
+    expect(html).not.toContain('data-testid="action-cancel"')
+    const button = /<button[^>]*data-testid="action-continue"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).not.toBe('')
+    expect(button).not.toContain(' disabled=')
   })
 
   it('keeps an ordinary merged task label and detail unchanged', () => {

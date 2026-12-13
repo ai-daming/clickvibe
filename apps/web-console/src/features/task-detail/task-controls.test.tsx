@@ -159,6 +159,82 @@ describe('TaskControls rendering', () => {
     )
     expect(html).toContain('data-testid="controls-none"')
     expect(html).toContain('Merged')
+    expect(html).not.toContain('data-testid="action-continue"')
+  })
+
+  it('offers continue as an immediate unbound action for a merged partial delivery', () => {
+    const state = snapshot({
+      task: {
+        id: 't-1',
+        state: 'merged',
+        revision: 9,
+        pending_effect: '',
+        reviewed_sha: 'abc',
+        partial_delivery: { turn_id: 12 },
+      },
+    })
+    const html = renderControls(state)
+    expect(html).toContain('data-testid="action-continue"')
+    expect(html).toContain('Start next round')
+    expect(html).toContain('same Issue')
+    // Immediate action: no text input, no confirm literal anywhere.
+    expect(html).not.toContain('data-testid="action-text-continue"')
+    expect(html).not.toContain('--confirm')
+    const button = /<button[^>]*data-testid="action-continue"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).not.toBe('')
+    expect(button).not.toContain(' disabled=')
+  })
+
+  it('labels continue as working and disables every control while it is in flight', () => {
+    const state = snapshot({
+      task: {
+        id: 't-1',
+        state: 'merged',
+        revision: 9,
+        pending_effect: '',
+        reviewed_sha: 'abc',
+        partial_delivery: { turn_id: 12 },
+      },
+    })
+    const html = renderControls(state, { busyAction: 'continue' })
+    expect(html).toContain('Working…')
+    const button = /<button[^>]*data-testid="action-continue"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).toContain(' disabled=""')
+  })
+
+  it('announces the typed 409 continue_unavailable refusal with the daemon message naming the state', () => {
+    const state = snapshot({
+      task: {
+        id: 't-1',
+        state: 'merged',
+        revision: 9,
+        pending_effect: '',
+        reviewed_sha: 'abc',
+        partial_delivery: { turn_id: 12 },
+      },
+    })
+    const message = describeActionFailure('Start next round', {
+      kind: 'server',
+      status: 409,
+      code: 'continue_unavailable',
+      message: 'Only a merged partial delivery can start another round; this task is queued.',
+    })
+    const html = renderControls(state, {
+      failure: {
+        actionId: 'continue',
+        actionLabel: 'Start next round',
+        message,
+        recovery: null,
+        ambiguous: false,
+        hold: null,
+      },
+    })
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('data-testid="action-error"')
+    expect(html).toContain('data-action="continue"')
+    expect(html).toContain('continue_unavailable')
+    expect(html).toContain('this task is queued')
+    expect(html).toContain('data-testid="action-error-dismiss"')
   })
 
   it('disables every control while an action is busy and labels it as working', () => {

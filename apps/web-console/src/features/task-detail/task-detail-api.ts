@@ -243,6 +243,7 @@ const WRITE_ENDPOINTS: ReadonlySet<string> = new Set([
   'resolve_unmerged',
   'cancel',
   'review_takeover',
+  'continue',
 ])
 
 export interface TaskActionInput {

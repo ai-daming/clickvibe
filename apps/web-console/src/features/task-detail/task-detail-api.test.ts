@@ -509,10 +509,42 @@ describe('postTaskAction', () => {
     ['resume', '/api/v1/tasks/t-abc/actions/resume'],
     ['resolve_unmerged', '/api/v1/tasks/t-abc/actions/resolve_unmerged'],
     ['cancel', '/api/v1/tasks/t-abc/actions/cancel'],
+    ['continue', '/api/v1/tasks/t-abc/actions/continue'],
   ])('routes %s through /actions/', async (endpoint, path) => {
     const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: DETAIL }))
     await postTaskAction({ taskId: 't-abc', endpoint, body: '{}', idempotencyKey: 'k', fetchImpl })
     expect(calls[0]?.path).toBe(path)
+  })
+
+  it('POSTs the continue action once with the idempotency header and an empty JSON body', async () => {
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { task: { ...DETAIL, state: 'queued' } }))
+    const task = await postTaskAction({
+      taskId: 't-abc',
+      endpoint: 'continue',
+      body: '{}',
+      idempotencyKey: 'continue-key',
+      fetchImpl,
+    })
+    expect(task.id).toBe('t-abc')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.path).toBe('/api/v1/tasks/t-abc/actions/continue')
+    expect(calls[0]?.init.method).toBe('POST')
+    const headers = new Headers(calls[0]?.init.headers)
+    expect(headers.get('Idempotency-Key')).toBe('continue-key')
+    expect(headers.get('Content-Type')).toBe('application/json')
+    expect(calls[0]?.init.body).toBe('{}')
+    // Cookie transport: same-origin credentials, never a Bearer header.
+    expect(calls[0]?.init.credentials).toBe('same-origin')
+    expect(headers.get('Authorization')).toBeNull()
+  })
+
+  it('surfaces the typed 409 continue_unavailable refusal verbatim after a single attempt', async () => {
+    const message = 'Only a merged partial delivery can start another round; this task is queued.'
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(409, { error: { code: 'continue_unavailable', message } }))
+    await expect(
+      postTaskAction({ taskId: 't-abc', endpoint: 'continue', body: '{}', idempotencyKey: 'k', fetchImpl }),
+    ).rejects.toMatchObject({ kind: 'server', status: 409, code: 'continue_unavailable', message })
+    expect(calls).toHaveLength(1)
   })
 
   it('steer stays on the direct endpoint', async () => {
