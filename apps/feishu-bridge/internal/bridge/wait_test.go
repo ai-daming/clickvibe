@@ -28,7 +28,7 @@ var (
 func parkedWait(attempts int, firstFailed, next time.Time) *daemonclient.ExternalWait {
 	return &daemonclient.ExternalWait{
 		Phase: stateRunning, Class: "waitable",
-		Reason: "push to remote timed out after 90s",
+		Reason:   "push to remote timed out after 90s",
 		Attempts: attempts, FirstFailedAt: firstFailed, NextAttemptAt: next,
 	}
 }
@@ -305,7 +305,7 @@ func TestExternalWaitOverlayQuietRouteSilent(t *testing.T) {
 func waitNotice(attempts int, next *time.Time) daemonclient.WaitNotice {
 	return daemonclient.WaitNotice{
 		TaskID: "t1", Phase: stateRunning, Class: "waitable",
-		Reason: "push to remote timed out after 90s",
+		Reason:   "push to remote timed out after 90s",
 		Attempts: attempts, FirstFailedAt: waitFailedAt, NextAttemptAt: next,
 	}
 }

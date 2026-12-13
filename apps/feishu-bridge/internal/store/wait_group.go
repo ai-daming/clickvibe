@@ -45,8 +45,8 @@ type WaitCauseGroup struct {
 	// group event. An equal or older event id is a replay or an
 	// out-of-order delivery: it never moves membership backwards, reissues
 	// the notice or cancels a live group.
-	LastEvent   string
-	UpdatedAt   time.Time
+	LastEvent string
+	UpdatedAt time.Time
 }
 
 func waitGroupMembersJSON(members []WaitGroupMember) string {
