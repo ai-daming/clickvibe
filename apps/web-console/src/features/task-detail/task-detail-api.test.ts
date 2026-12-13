@@ -156,6 +156,35 @@ describe('fetchTaskDetail', () => {
     })
   })
 
+  it('carries the delivery_history rounds and degrades a malformed one to absent', async () => {
+    const HISTORY = [
+      {
+        round: 1,
+        pr_number: 279,
+        pr_url: 'https://github.com/ai-daming/clickvibe/pull/279',
+        remaining: '- [ ] 真实第二家机构全链路端到端验收',
+        deferred: ['真实机构验收'],
+        merged_at: '2026-02-10T08:00:00Z',
+      },
+    ]
+    const kept = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued', delivery_history: HISTORY }))
+    await expect(fetchTaskDetail(DETAIL.id, kept.fetchImpl)).resolves.toMatchObject({
+      state: 'queued',
+      delivery_history: HISTORY,
+    })
+    const dropped = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued', delivery_history: [{ round: 0 }] }))
+    await expect(fetchTaskDetail(DETAIL.id, dropped.fetchImpl)).resolves.toMatchObject({
+      state: 'queued',
+      delivery_history: undefined,
+    })
+    // Omitted history: exactly the pre-history snapshot shape.
+    const omitted = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'queued' }))
+    await expect(fetchTaskDetail(DETAIL.id, omitted.fetchImpl)).resolves.toMatchObject({
+      state: 'queued',
+      delivery_history: undefined,
+    })
+  })
+
   it.each([
     {
       branch: 'work/270',

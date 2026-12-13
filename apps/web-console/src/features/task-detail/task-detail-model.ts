@@ -15,7 +15,7 @@
  */
 
 import { type ApiFailure, MAX_DIAGNOSTIC_CHARS, toSingleLine } from '@/lib/api-error'
-import type { ExternalWait, PartialDelivery } from '@/lib/wire-fields'
+import type { DeliveryHistoryRound, ExternalWait, PartialDelivery } from '@/lib/wire-fields'
 
 /** Task states exactly as the daemon's `store.TaskState` enum. */
 export type TaskState =
@@ -228,9 +228,16 @@ export interface TaskSnapshot {
   /**
    * Optional partial-delivery record; present only when the human agreed this
    * round delivers only part of the source Issue. A merged task carrying it is
-   * a partial delivery — the source Issue stays open and work remains.
+   * a partial delivery — the source Issue stays open and work remains, and it
+   * is the only shape that can start the next round.
    */
   partial_delivery?: PartialDelivery | undefined
+  /**
+   * Finished partial rounds of this task, oldest first; omitted for every
+   * task that never continued. The record of delivered rounds survives the
+   * next round and every later state.
+   */
+  delivery_history?: DeliveryHistoryRound[] | undefined
   created_at: string
   updated_at: string
   revision: number

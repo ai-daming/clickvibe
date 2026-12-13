@@ -3,6 +3,7 @@ import {
   readAttentionRefs,
   readBranchMarker,
   readBranchName,
+  readDeliveryHistory,
   readExternalWait,
   readPartialDelivery,
   readTaskBranches,
@@ -324,6 +325,61 @@ describe('readPartialDelivery (issue #478)', () => {
     ]
     for (const value of invalid) {
       expect(readPartialDelivery(value)).toBeUndefined()
+    }
+  })
+})
+
+describe('readDeliveryHistory (issue #478 second half)', () => {
+  const ROUND1 = {
+    round: 1,
+    pr_number: 279,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/279',
+    remaining: '- [ ] 真实第二家机构全链路端到端验收',
+    deferred: ['真实机构验收'],
+    merged_at: '2026-02-10T08:00:00Z',
+  }
+  const ROUND2 = {
+    round: 2,
+    pr_number: 301,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/301',
+    remaining: '',
+    deferred: [],
+    merged_at: '2026-12-01T09:30:00Z',
+  }
+
+  it('accepts a well-formed array of finished rounds and keeps absent optional fields absent', () => {
+    expect(readDeliveryHistory([ROUND1, ROUND2])).toEqual([ROUND1, { ...ROUND2, remaining: undefined }])
+    // Extra unknown fields ride along with a valid shape.
+    expect(readDeliveryHistory([{ ...ROUND1, future_field: true }])).toEqual([ROUND1])
+  })
+
+  it('treats an absent or empty history as absent', () => {
+    for (const value of [undefined, null, []]) {
+      expect(readDeliveryHistory(value)).toBeUndefined()
+    }
+  })
+
+  it('drops the whole array when one entry is malformed so history never renders half-truths', () => {
+    const invalid = [
+      42,
+      'history',
+      {},
+      [ROUND1, 'not-a-round'],
+      { ...ROUND1, round: 0 },
+      { ...ROUND1, round: 1.5 },
+      { ...ROUND1, round: Number.MAX_SAFE_INTEGER + 1 },
+      { ...ROUND1, pr_number: '279' },
+      { ...ROUND1, pr_number: 0 },
+      { ...ROUND1, pr_url: '' },
+      { ...ROUND1, merged_at: '' },
+      { ...ROUND1, merged_at: undefined },
+      { ...ROUND1, remaining: 42 },
+      { ...ROUND1, deferred: '真实机构验收' },
+      { ...ROUND1, deferred: [''] },
+      { ...ROUND1, deferred: [42] },
+    ]
+    for (const value of invalid) {
+      expect(readDeliveryHistory(value)).toBeUndefined()
     }
   })
 })
