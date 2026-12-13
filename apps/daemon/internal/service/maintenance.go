@@ -37,6 +37,11 @@ type Maintenance struct {
 	sweepSockets func() (int, error)
 	// tickEvery is an unexported hook overriding cleanTickInterval in tests.
 	tickEvery time.Duration
+	// recheckTerminal is an unexported hook replacing the store-backed
+	// terminal recheck, letting tests drive the continue transition between
+	// the cleanup's selection and its locked removal. Nil keeps the
+	// store-backed recheck.
+	recheckTerminal func(store.Task) func(context.Context) (bool, error)
 }
 
 // cleanFailureState remembers the last reported terminal cleanup failure so
@@ -168,7 +173,16 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	} else if err != nil {
 		return err
 	}
-	if err := m.Worktrees.Cleanup(ctx, repo, task.IssueNumber); err != nil {
+	// The cleanup re-checks the selected terminal revision under its own
+	// repository locks before removing anything (runner.CleanupTerminal), so
+	// a task that started its next round keeps that round's live worktree
+	// and temp storage; this step then reports no failure.
+	recheck := m.terminalRecheck
+	if m.recheckTerminal != nil {
+		recheck = m.recheckTerminal
+	}
+	cleaned, err := m.Worktrees.CleanupTerminal(ctx, repo, task.IssueNumber, recheck(task))
+	if err != nil || !cleaned {
 		return err
 	}
 	if m.CleanupRuntime != nil {
@@ -193,6 +207,25 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return fmt.Errorf("remove merge check diagnostics: %s", github.SummarizeDiagnostic(err.Error()))
 	}
 	return m.Repos.Store.MarkTerminalResourcesCleaned(ctx, task)
+}
+
+// terminalRecheck re-reads the selected task and reports whether it is still
+// the same terminal revision. The cleanup runs it under its repository locks,
+// so a continue that starts the task's next round between the selection and
+// the locked removal makes the cleanup skip: the next round's live resources
+// stay intact and the earlier round's leftovers are cleaned at the next
+// terminal state.
+func (m Maintenance) terminalRecheck(task store.Task) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		current, err := m.Repos.Store.Task(ctx, task.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return current.State == task.State && current.Revision == task.Revision, nil
+	}
 }
 
 func (m Maintenance) expireLogs(ctx context.Context, now time.Time) error {

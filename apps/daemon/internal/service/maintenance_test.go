@@ -306,3 +306,125 @@ func TestStorageSweepExpiresWebSessions(t *testing.T) {
 		t.Fatal("hourly storage sweep removed an active session")
 	}
 }
+
+// TestContinueDuringCleanupSkipsTheNextRoundsResources pins the cleanup race
+// a continued task must not lose: the continue transition commits while the
+// terminal cleanup already holds the repository lock and is about to remove
+// the issue's worktrees. The recheck under the lock then finds the task no
+// longer terminal at the selected revision, removes nothing, and the step
+// reports no failure. The next terminal state cleans every round's leftovers.
+func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	const repo = "fixture/continue"
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: store.Queued, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	merged, claimed, err := db.Claim(ctx, 3, []string{repo})
+	if err != nil || !claimed {
+		t.Fatalf("claim: %t %v", claimed, err)
+	}
+	workRoot, logRoot := filepath.Join(root, "work"), filepath.Join(root, "logs")
+	cache := filepath.Join(workRoot, "fixture__continue", "repo.git")
+	worktreeRoot := filepath.Join(filepath.Dir(cache), "worktrees")
+	git := func(args ...string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s %v", args, output, err)
+		}
+	}
+	git("init", "--bare", cache)
+	source := filepath.Join(root, "source")
+	git("init", source)
+	git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
+	git("-C", source, "push", cache, "HEAD:refs/heads/main")
+	git("--git-dir="+cache, "config", "remote.origin.url", "https://github.com/fixture/continue.git")
+	round1 := filepath.Join(worktreeRoot, "issue-1")
+	git("--git-dir="+cache, "worktree", "add", "--detach", round1, "refs/heads/main")
+	if _, err := db.UpdateTask(ctx, merged.ID, store.Running, func(task *store.Task) error {
+		task.State = store.Merged
+		task.Branch = "clickvibe/issue-1"
+		task.PRNumber = 47
+		task.PRURL = "https://github.com/fixture/continue/pull/47"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var runtimeCleanups int
+	m := Maintenance{
+		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
+		Worktrees: &runner.Worktrees{Root: workRoot},
+		CleanupRuntime: func(context.Context, store.Task) error {
+			runtimeCleanups++
+			return nil
+		},
+	}
+	// The hook drives the interleaving: the continue transition commits
+	// inside the locked recheck, before the store-backed verdict is read.
+	productionRecheck := m.terminalRecheck(merged)
+	m.recheckTerminal = func(task store.Task) func(context.Context) (bool, error) {
+		return func(recheckCtx context.Context) (bool, error) {
+			if _, err := db.UpdateTask(recheckCtx, task.ID, store.Merged, func(latest *store.Task) error {
+				latest.State = store.Queued
+				latest.Branch, latest.PRNumber, latest.PRURL = "", 0, ""
+				return nil
+			}); err != nil {
+				return false, err
+			}
+			return productionRecheck(recheckCtx)
+		}
+	}
+	selected, err := db.TerminalResources(ctx)
+	if err != nil || len(selected) != 1 || selected[0].ID != merged.ID {
+		t.Fatalf("terminal selection = %+v (%v)", selected, err)
+	}
+	if err := m.cleanTask(ctx, selected[0]); err != nil {
+		t.Fatalf("a continued task turned the terminal cleanup into a failure: %v", err)
+	}
+	m.recheckTerminal = nil // later steps take the store-backed recheck
+	if runtimeCleanups != 0 {
+		t.Fatalf("a stale terminal cleanup still ran %d runtime cleanups", runtimeCleanups)
+	}
+	if _, err := os.Stat(round1); err != nil {
+		t.Fatalf("stale cleanup removed the earlier round's worktree %s: %v", round1, err)
+	}
+	// The next round starts on its fresh branch while the leftover of the
+	// first round is still in place.
+	round2 := filepath.Join(worktreeRoot, "issue-1-r2")
+	git("--git-dir="+cache, "worktree", "add", "-b", "clickvibe/issue-1-r2", round2, "refs/heads/main")
+	stored, err := db.Task(ctx, merged.ID)
+	if err != nil || stored.State != store.Queued {
+		t.Fatalf("continued task = %+v (%v)", stored, err)
+	}
+	// The continued round reaches its own terminal state: the maintenance
+	// tick then cleans every round's worktree of the issue and marks the
+	// task cleaned.
+	if _, err := db.UpdateTask(ctx, merged.ID, store.Queued, func(task *store.Task) error {
+		task.State = store.Merged
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cleanTerminalResources(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{round1, round2} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("terminal cleanup left %s in place: %v", path, err)
+		}
+	}
+	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 0 {
+		t.Fatalf("terminal resources after the cleanup: %+v (%v)", tasks, err)
+	}
+}
