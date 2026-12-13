@@ -833,12 +833,10 @@ func parseLeadResult(text string) (leadResult, error) {
 		return leadResult{}, errors.New("lead returned no result")
 	}
 	if !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "```") && !json.Valid([]byte(text)) {
-		// Ordinary prose carries no verdict attempt: it keeps the plain decode
-		// failure, and the raw detail never surfaces. json.Valid already
-		// failed, so the strict decode below always errors.
-		var res leadResult
-		return leadResult{}, fmt.Errorf("lead result is not a single JSON object: %w",
-			json.Unmarshal([]byte(text), &res))
+		// Ordinary prose carries no verdict attempt: json.Valid already
+		// failed, so nothing can decode here. The plain fixed failure never
+		// reaches the plain nudge or the three-turn pause cause.
+		return leadResult{}, errors.New("lead result is not a single JSON object")
 	}
 	if strings.HasPrefix(text, "```") {
 		fence, body, ok := strings.Cut(text, "\n")
