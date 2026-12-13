@@ -1289,11 +1289,13 @@ func migrateV32(tx *Tx) error {
 
 // migrateV33 closes the attentions that merged and cancelled tasks had kept
 // open: before saveTask closed them with the state, such rows outlived their
-// task and were still polled for an answer. The closure carries no channel and
-// no reply, as the one saveTask writes does, so nothing reads it as a person's
-// answer. A task that is still waiting keeps its attention.
+// task and were still polled for an answer. The row comes out as the one
+// saveTask writes: no channel and no reply, so nothing reads it as a person's
+// answer. A row a legacy repair reopened still carries the channel and the
+// reply of its earlier closure, and they leave with it. A task that is still
+// waiting keeps its attention.
 func migrateV33(tx *Tx) error {
-	if _, err := tx.Exec(`UPDATE attentions SET status='resolved',resolved_at=?
+	if _, err := tx.Exec(`UPDATE attentions SET status='resolved',resolved_by_channel='',response_text='',resolved_at=?
 		WHERE status='open' AND task_id IN (SELECT id FROM tasks WHERE state IN (?,?))`,
 		ns(time.Now().UTC()), Merged, Cancelled); err != nil {
 		return err

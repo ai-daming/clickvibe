@@ -246,6 +246,13 @@ func (tx *Tx) NewReviewerCIAttention(task Task, prompt, handoff string) error {
 }
 
 func (tx *Tx) newAttention(task Task, kind, prompt string, refs map[string]string) error {
+	// Nobody is left to answer a finished task, and saveTask closes what it
+	// still asked, so none opens on one either: a caller that ends a task and
+	// asks in the same transaction fails here instead of leaving the question
+	// behind for good.
+	if task.State == Merged || task.State == Cancelled {
+		return ErrConflict
+	}
 	// A substantive transition replaces only an older blocker. Retiring it
 	// with an empty channel and reply preserves history without human consent.
 	open, err := tx.OpenAttention(task.ID)
@@ -317,10 +324,12 @@ func (tx *Tx) ReopenLeadReplyAttention(attention Attention, reply LeadReply) err
 		attention.ResolvedAt == nil || attention.Response != reply.Message {
 		return ErrConflict
 	}
+	// A finished task is never asked again either.
 	result, err := tx.Exec(`UPDATE attentions SET status='open'
 		WHERE id=? AND task_id=? AND status='resolved'
-		AND NOT EXISTS (SELECT 1 FROM attentions WHERE task_id=? AND status='open')`,
-		attention.ID, attention.TaskID, attention.TaskID)
+		AND NOT EXISTS (SELECT 1 FROM attentions WHERE task_id=? AND status='open')
+		AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND state NOT IN (?,?))`,
+		attention.ID, attention.TaskID, attention.TaskID, attention.TaskID, Merged, Cancelled)
 	if err != nil {
 		return err
 	}

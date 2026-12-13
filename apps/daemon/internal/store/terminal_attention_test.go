@@ -257,17 +257,19 @@ func TestMigrateV33ClosesTheAttentionsOfFinishedTasks(t *testing.T) {
 		if err := db.Change(ctx, func(tx *Tx) error {
 			now := ns(time.Now().UTC())
 			askedAt = now
-			for _, row := range []struct{ id, state, kind string }{
-				{"t-merged", Merged, NeedsInput},
-				{"t-cancelled", Cancelled, AttentionReconcile},
-				{"t-waiting", NeedsInput, NeedsInput},
+			// The merged task's row is one a legacy repair reopened: it is open
+			// and still carries the channel and the reply of its earlier closure.
+			for _, row := range []struct{ id, state, kind, channel, reply string }{
+				{"t-merged", Merged, NeedsInput, "github_comment", "an answer it keeps while open"},
+				{"t-cancelled", Cancelled, AttentionReconcile, "", ""},
+				{"t-waiting", NeedsInput, NeedsInput, "", ""},
 			} {
 				if _, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
 					VALUES (?,?,'org/legacy',1,'legacy attention',?,?,?)`, row.id, "org/legacy#"+row.id, row.state, now, now); err != nil {
 					return err
 				}
-				if _, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at,external_refs_json)
-					VALUES (?,?,3,'left asking',?,'{"github_comment":"7526140641"}')`, row.id, row.kind, now); err != nil {
+				if _, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,resolved_by_channel,response_text,created_at,external_refs_json)
+					VALUES (?,?,3,'left asking',?,?,?,'{"github_comment":"7526140641"}')`, row.id, row.kind, row.channel, row.reply, now); err != nil {
 					return err
 				}
 			}
@@ -339,5 +341,109 @@ func TestMigrateV33ClosesTheAttentionsOfFinishedTasks(t *testing.T) {
 	again := latestAttention(t, db, "t-merged")
 	if again.Status != "resolved" || again.ResolvedAt == nil || !again.ResolvedAt.Equal(stamped) {
 		t.Fatalf("reopen disturbed the closed attention: %+v", again)
+	}
+}
+
+// seedQuietTask inserts a task in state that asks nothing.
+func seedQuietTask(t *testing.T, db *Store, id, state string) Task {
+	t.Helper()
+	ctx := t.Context()
+	now := ns(time.Now().UTC())
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
+			VALUES (?,?,'org/repo',1,'quiet fixture',?,?,?)`, id, "org/repo#"+id, state, now, now)
+		return err
+	}); err != nil {
+		t.Fatalf("seed the %s task: %v", state, err)
+	}
+	task, err := db.Task(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+// A reminder cannot open on a finished task either. A caller that ends a task
+// and asks in the same transaction fails as a whole, so the task stays as it
+// was and the question is not left behind for good. A task that can still be
+// answered asks as before.
+func TestNewAttentionRefusesAFinishedTask(t *testing.T) {
+	living := openTestStore(t, 100)
+	quiet := seedQuietTask(t, living, "t-quiet", Running)
+	if err := living.SetAttention(t.Context(), quiet.ID, Running, NeedsInput, NeedsInput, "a question somebody can answer"); err != nil {
+		t.Fatalf("a living task could not ask: %v", err)
+	}
+	asking, err := living.OpenAttention(t.Context(), quiet.ID)
+	if err != nil || asking.Kind != NeedsInput || asking.Prompt != "a question somebody can answer" {
+		t.Fatalf("the living task's attention: %+v (%v)", asking, err)
+	}
+	for _, end := range []string{Merged, Cancelled} {
+		t.Run(end, func(t *testing.T) {
+			ctx := t.Context()
+			db := openTestStore(t, 100)
+			task := seedQuietTask(t, db, "t-quiet", Running)
+			_, cursor, _, err := db.Events(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = db.SetAttention(ctx, task.ID, Running, end, NeedsInput, "a question nobody can answer")
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("ending the task and asking in one transaction did not refuse: %v", err)
+			}
+			kept, err := db.Task(ctx, task.ID)
+			if err != nil || kept.State != Running || kept.Revision != task.Revision {
+				t.Fatalf("the refused transaction moved the task: %+v (%v)", kept, err)
+			}
+			if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("the refused transaction left an attention behind: %v", err)
+			}
+			if published := attentionEvents(t, db, cursor, task.ID); len(published) != 0 {
+				t.Fatalf("the refused transaction published an attention event: %+v", published)
+			}
+		})
+	}
+}
+
+// A reminder cannot come back on a finished task either: the repair that
+// reopens a question a reply had closed refuses there, and still reopens it
+// for a task that can be answered.
+func TestReopenLeadReplyAttentionRefusesAFinishedTask(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		reopens     bool
+	}{
+		{"a waiting task", NeedsInput, true},
+		{"a merged task", Merged, false},
+		{"a cancelled task", Cancelled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := openTestStore(t, 100)
+			task, open := seedAskingTask(t, db, "t-ask", tc.state, NeedsInput)
+			const answer = "PR 我已经合了，收尾吧"
+			if err := db.Change(ctx, func(tx *Tx) error {
+				return tx.ResolveAttention(open, "control_api", answer)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			closed := latestAttention(t, db, task.ID)
+			if closed.Status != "resolved" || closed.Response != answer || closed.ResolvedAt == nil {
+				t.Fatalf("the answer was not recorded: %+v", closed)
+			}
+			reply := LeadReply{Message: answer, Phase: NeedsInput, ResumePhase: Running, AttentionID: &closed.ID}
+			err := db.Change(ctx, func(tx *Tx) error {
+				return tx.ReopenLeadReplyAttention(closed, reply)
+			})
+			after := latestAttention(t, db, task.ID)
+			if !tc.reopens {
+				if !errors.Is(err, ErrConflict) || after.Status != "resolved" || after.Response != answer {
+					t.Fatalf("the finished task's question came back: status %s, err %v", after.Status, err)
+				}
+				return
+			}
+			if err != nil || after.Status != "open" {
+				t.Fatalf("the waiting task's question did not come back: status %s, err %v", after.Status, err)
+			}
+		})
 	}
 }
