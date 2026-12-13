@@ -469,3 +469,36 @@ func safeAttentionReport(report string) string {
 		return r
 	}, strings.TrimSpace(report))
 }
+
+// Documented single-JSON verdict shapes, verbatim from the Lead prompt. They
+// ride in rejection nudges and fixed pause causes, so they are daemon-owned
+// constant vocabulary.
+const (
+	leadShapeDone       = `{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}`
+	leadShapeNeedsInput = `{"status":"needs_input","question":"<question>","options":["<option>"]}`
+	leadShapeAnswer     = `{"status":"answer","summary":"<summary>"}`
+	leadShapeReview     = `{"status":"review","summary":"<why the recorded candidate is ready>"}`
+	leadShapeNoChanges  = `{"status":"no_changes","summary":"<why no code changes were made>"}`
+)
+
+// leadVerdictShapeGuide renders every supported verdict shape for an unknown
+// or malformed verdict.
+func leadVerdictShapeGuide() string {
+	return "- done: " + leadShapeDone + "\n" +
+		"- needs_input: " + leadShapeNeedsInput + "\n" +
+		"- answer: " + leadShapeAnswer + "\n" +
+		"- review: " + leadShapeReview + "\n" +
+		"- no_changes: " + leadShapeNoChanges
+}
+
+// leadRequestLine folds one already-safe judged excerpt into a single bounded
+// appendix line. The audit field policy redacted and bounded the intact text
+// before this display cut, so the cut can never split a secret shape.
+func leadRequestLine(text string) string {
+	line := strings.Join(strings.Fields(safeAttentionReport(text)), " ")
+	runes := []rune(line)
+	if len(runes) > leadRequestLineRunes {
+		return string(runes[:leadRequestLineRunes]) + "..."
+	}
+	return line
+}

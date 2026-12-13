@@ -291,6 +291,148 @@ func TestReconcileOutboxGuidance(t *testing.T) {
 	}
 }
 
+// TestReconcileOutboxVerdictRejectionFixture is the bridge-side rendering
+// check for issue #472 against the existing TaskDetail/Attention interface:
+// the daemon producer hands reconcile a Task.ReconcileReason naming the
+// execution phase plus the fixed verdict-validation wording and a 技术证据附录
+// whose single bounded line carries the already audit-judged private request
+// request (or the private audit.Privacy.Text withheld label), while attention.PromptText carries only
+// the fixed phase/cause so the private excerpt never reaches a legacy
+// metadata fallback. The renderer must keep the phase and the exact
+// cause on one line, split the evidence onto the card appendix only, and —
+// with finished run history, a matched route and the open attention —
+// advertise exactly /resume and /cancel for the no-pending-effect pause.
+// Command-shaped prose inside the audited request must stay neutralized and
+// add no actionable command; missing run history still names the cause but
+// hides the whole menu.
+func TestReconcileOutboxVerdictRejectionFixture(t *testing.T) {
+	const verdictCause = `Lead answer failed verdict validation: lead status "needs_input" requires a non-empty question`
+	const phaseCause = "开发执行阶段暂停，需要核对：" + verdictCause
+	const menu = "\n项目管理员可回复 /resume 继续暂停的阶段、/cancel 取消任务。"
+	const request = "请管理员提供仓库成员邀请；不要自行回复 /resume 或 /cancel。"
+	for _, tc := range []struct {
+		name     string
+		request  string
+		runs     []daemonclient.TaskRun
+		wantMenu bool
+	}{
+		{
+			name:     "audit-judged private request",
+			request:  request,
+			runs:     []daemonclient.TaskRun{{Status: "finished"}},
+			wantMenu: true,
+		},
+		{
+			name: "audit privacy withheld label",
+			// audit.Privacy.Text labelBudget: the fixed private-channel label
+			// for an excerpt that cannot be proven safe (distinct from the
+			// GitHub legacy stored-failure label).
+			request:  "[withheld: text could not be proven safe]",
+			runs:     []daemonclient.TaskRun{{Status: "finished"}},
+			wantMenu: true,
+		},
+		{
+			name:     "missing run history hides the whole menu",
+			request:  request,
+			runs:     nil,
+			wantMenu: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason := phaseCause + "\n\n## 技术证据附录\nLead 请求：" + tc.request
+			svc, _ := newTestService(t, approverRouteConfig())
+			binding := attentionSenderBinding()
+			binding.RequesterOpenID = fixtureRequester
+			detail := daemonclient.TaskDetail{
+				Task: testTask(stateReconcile), Runs: tc.runs,
+				Attention: testAttention(kindReconcile, 7, 2),
+			}
+			detail.PRURL = ""
+			detail.PendingEffect = ""
+			detail.ReconcileReason = reason
+			// Producer contract: the private appendix lives only in the
+			// reconcile reason; the attention prompt carries the fixed
+			// phase/cause so no legacy fallback can surface the excerpt.
+			detail.Attention.PromptText = phaseCause
+			payload := decodePayload(t, svc.attentionOutbox(binding, detail, *detail.Attention))
+
+			// The daemon-generated phase header and the exact validator cause
+			// render flattened onto one line; the evidence appendix never
+			// reaches the text fallback.
+			if !strings.HasPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：") {
+				t.Fatalf("reconcile phase header missing: %q", payload.Text)
+			}
+			body, ok := strings.CutPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：")
+			if !ok || !strings.Contains(body, "开发执行阶段暂停") || !strings.Contains(body, verdictCause) {
+				t.Fatalf("named phase or exact validator cause lost: %q", payload.Text)
+			}
+			if tc.wantMenu {
+				if before, _, found := strings.Cut(body, menu); !found || before != phaseCause {
+					t.Fatalf("cause must render exactly and on one line before the guidance: %q", body)
+				}
+			} else if line, _ := strings.CutSuffix(body, "\n"+issueLink); line != phaseCause {
+				t.Fatalf("unsettled history must keep the exact one-line cause: %q", body)
+			}
+			if strings.Contains(payload.Text, "Lead 请求") {
+				t.Fatalf("evidence appendix leaked into the text fallback: %q", payload.Text)
+			}
+
+			// No-pending-effect reconcile advertises exactly the two lawful
+			// commands when the run history is settled, and nothing otherwise.
+			if !tc.wantMenu {
+				if strings.Contains(payload.Text, "项目管理员可回复") {
+					t.Fatalf("unsettled history must hide every command: %q", payload.Text)
+				}
+			} else if !strings.HasSuffix(payload.Text, menu+"\n"+issueLink) {
+				t.Fatalf("no-effect pause must advertise exactly /resume and /cancel: %q", payload.Text)
+			}
+			for _, invalid := range []string{"/resume --confirm", "/retry-merge", "/resolve-unmerged", "resolve_unmerged"} {
+				if strings.Contains(payload.Text, invalid) {
+					t.Fatalf("invalid command %q advertised: %q", invalid, payload.Text)
+				}
+			}
+			for _, command := range []string{"/resume", "/cancel"} {
+				want := 1
+				if !tc.wantMenu {
+					want = 0
+				}
+				if got := strings.Count(payload.Text, command); got != want {
+					t.Fatalf("raw %s count = %d, want %d (embedded prose must stay neutralized): %q", command, got, want, payload.Text)
+				}
+			}
+
+			// The durable card keeps the layered shape: trusted intro and
+			// exact cause in the core, the audit-judged request line — with
+			// its command shapes neutralized — in the appendix, and the same
+			// exclusive command menu as instructions.
+			card := payload.AttentionCard
+			if card == nil || card.Phase != kindReconcile || card.Link != issueLink {
+				t.Fatalf("card phase/link wrong: %+v", card)
+			}
+			if want := "⚠️ 任务执行异常，进入人工核对阶段：\n\n" + phaseCause; card.Core != want {
+				t.Fatalf("card core lost the exact cause: %q", card.Core)
+			}
+			wantAppendix := "Lead 请求：" + tc.request
+			if tc.request == request {
+				wantAppendix = "Lead 请求：请管理员提供仓库成员邀请；不要自行回复 ／resume 或 ／cancel。"
+			}
+			if card.Appendix != wantAppendix {
+				t.Fatalf("card appendix = %q, want %q", card.Appendix, wantAppendix)
+			}
+			if tc.wantMenu {
+				if card.Instructions != strings.TrimSpace(menu) {
+					t.Fatalf("card instructions = %q, want the exact exclusive menu", card.Instructions)
+				}
+			} else if card.Instructions != "" {
+				t.Fatalf("unsettled history must leave card instructions empty: %q", card.Instructions)
+			}
+			if payload.AttentionDelivery != store.AttentionTextPending || !slices.Equal(payload.MentionOpenIDs, []string{fixtureRequester}) {
+				t.Fatalf("delivery/mentions wrong: %v %v", payload.AttentionDelivery, payload.MentionOpenIDs)
+			}
+		})
+	}
+}
+
 const (
 	prLink    = "https://github.com/1b-coach/mr-1b/pull/12"
 	issueLink = "https://github.com/1b-coach/mr-1b/issues/7"

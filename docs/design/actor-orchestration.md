@@ -268,6 +268,8 @@ Daemon 管理任务状态、执行进程与远端副作用。Lead 在任务启�
      - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
    - **分支 E：Lead 未输出终态 JSON，且已无任何 `running` Worker**
      - 防止任务永久死挂：Daemon 向 Lead Mailbox 投递一条 `system_nudge`（告知当前已无活跃 Worker，请继续 `spawn`/`send`、或合并验证后输出 `done`/`needs_input`）。若连续 N 次（如 3 次）无实质进展则转入 `reconcile`。
+     - 分支 E 区分两类“未输出终态 JSON”的内容，二者都计入同一无进展轮数；分支 D（存在 `running` Worker）不受影响，仍是正常休眠路径：**纯非终态输出**（无结论可校验）沿用上述固定 `system_nudge`；**尝试输出 JSON 结论但未通过结论校验**（JSON 格式不合法、末尾有多余正文，或缺少必填字段，如 `needs_input` 缺非空 `question`）时，`system_nudge` 另行写明“上一轮答案未被接受”、校验器固定措辞的拒绝原因和文档化的合规输出形状，使 Lead 能在一轮内自行纠正。回传原因只取自校验器固定措辞与文档化形状；回合原文仍按既有规则清空（其中可能含私有草稿或计划），不写入持久化摘要。严格 JSON 协议不放宽，不新增别名、命令或状态。
+     - 无进展轮数耗尽转入 `reconcile` 时，暂停原因按最后一次未通过的内容区分：最后一次是**纯非终态输出**时，沿用既有通用暂停措辞（未给出结论或活跃工作），不附结论校验细节；最后一次是**尝试输出 JSON 结论但被拒**时，存储的原因由 Daemon 用固定措辞生成并点名阶段——写明“Lead 的答案没有通过结论校验”和最后一次被拒的原因（如 `lead status "needs_input" requires a non-empty question`），GitHub 等公开渠道出现的这段原因由守护进程用可证明安全的输入生成；私有渠道在该被拒答案是可解析且 `status` 为 `needs_input` 的 JSON 对象时，再附上经 `audit` 出站策略判定的请求文本摘录（有界），判定不了时沿用既有的 withheld 固定标签。恢复指令仍是 `reconcile` 态既有合法集合（无待确认写入时为 `/resume`、`/cancel`）。
 4. **Watchdog（替代人工轮询）**：
    - 单个 Worker 连续 10 分钟无事件输出时由 Watchdog 终止。单轮最长执行时间由 `worker_turn_timeout_minutes` 配置，默认 20 分钟。
    - 触发后 Daemon 主动调用该 Worker 的 `driver.Abort()`，将其置为 `failed`，向 Lead Mailbox 投递 `worker_stalled` 事件唤醒 Lead 决策。
