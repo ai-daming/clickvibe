@@ -220,27 +220,73 @@ func (s *Service) recordAttentionNotification(ctx context.Context, binding *stor
 	return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, detail.Attention.ID, item)
 }
 
-// startOutbox is the short start message with the issue link.
+// continueRoundNumber reports which round a task with delivery history is
+// entering (issue #478): the finished rounds plus one, per the daemon
+// contract. 0 means no history — the first round, whose notices stay
+// byte-identical to the default behaviour.
+func continueRoundNumber(task daemonclient.Task) int {
+	if len(task.DeliveryHistory) == 0 {
+		return 0
+	}
+	return len(task.DeliveryHistory) + 1
+}
+
+// deliveryHistoryPRSummary renders the earlier rounds' merged PRs as
+// "#12、#34" for the continued-round notices; empty when the history
+// carries no PR numbers.
+func deliveryHistoryPRSummary(task daemonclient.Task) string {
+	numbers := make([]string, 0, len(task.DeliveryHistory))
+	for _, record := range task.DeliveryHistory {
+		if record.PRNumber > 0 {
+			numbers = append(numbers, "#"+strconv.Itoa(record.PRNumber))
+		}
+	}
+	return strings.Join(numbers, "、")
+}
+
+// roundScopedRef builds a notification key ref that keeps first-round keys
+// unchanged and gives a continued round (issue #478) its own key space —
+// otherwise the round-once lifecycle keys (start, merged, rework) would
+// collide with round one's delivered rows and the continued round's notices
+// would be silently dropped. rest discriminates within one round.
+func roundScopedRef(task daemonclient.Task, rest ...string) string {
+	parts := rest
+	if len(task.DeliveryHistory) > 0 {
+		parts = append([]string{fmt.Sprintf("r%d", len(task.DeliveryHistory)+1)}, rest...)
+	}
+	return strings.Join(parts, ":")
+}
+
+// startOutbox is the short start message with the issue link. A continued
+// round (issue #478) names the round number and the earlier rounds' PRs, so
+// a reader of the topic can tell it apart from a duplicate task.
 func (s *Service) startOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
 	body := fmt.Sprintf("🚀 已开始处理 #%d：%s", task.IssueNumber, oneLine(task.Title, 120))
+	if round := continueRoundNumber(task); round > 0 {
+		body = fmt.Sprintf("🚀 已开始处理 #%d（第 %d 轮）：%s", task.IssueNumber, round, oneLine(task.Title, 120))
+		if prs := deliveryHistoryPRSummary(task); prs != "" {
+			body += "\n此前各轮 PR：" + prs + "。"
+		}
+	}
 	if branch := s.taskBranchHighlight(task); branch != "" {
 		body += "\n" + branch
 	}
-	return s.notification(binding, task, notifyKey(task.IssueKey, "start", ""),
+	return s.notification(binding, task, notifyKey(task.IssueKey, "start", roundScopedRef(task)),
 		composeOutbound(body, issueURL(task), nil))
 }
 
 // reworkOutbox is the verbose-only auto-review rejection summary.
 func (s *Service) reworkOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
 	body := fmt.Sprintf("🔄 独立审查第 %d 轮未通过，已自动打回继续修复。", task.ReviewRounds)
-	return s.notification(binding, task, notifyKey(task.IssueKey, "rework", strconv.Itoa(task.ReviewRounds)),
+	return s.notification(binding, task, notifyKey(task.IssueKey, "rework", roundScopedRef(task, strconv.Itoa(task.ReviewRounds))),
 		composeOutbound(body, issueURL(task), nil))
 }
 
 // mergedOutbox is the delivery confirmation (all modes). A task carrying a
 // partial-delivery record (issue #478) gets its own wording: the PR merged,
-// the source Issue stays open and the remaining work is listed in the PR
-// description — never that the requirement is finished.
+// the source Issue stays open, the remaining work is listed in the PR
+// description and /continue can start the next round — never that the
+// requirement is finished.
 func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
 	link := task.PRURL
 	if link == "" {
@@ -248,9 +294,9 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 	}
 	body := "🎉 已合并交付，本次需求完成。"
 	if task.PartialDelivery != nil {
-		body = "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。"
+		body = "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述；如需开始下一轮，请回复 /continue。"
 	}
-	return s.notification(binding, task, notifyKey(task.IssueKey, "merged", ""),
+	return s.notification(binding, task, notifyKey(task.IssueKey, "merged", roundScopedRef(task)),
 		composeOutbound(body, link, nil))
 }
 

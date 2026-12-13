@@ -67,6 +67,39 @@ func (s *Service) recordReplyFailure(ctx context.Context, binding *store.Binding
 	return s.recordActionOutcome(ctx, binding, msg, plan, text)
 }
 
+// staticContinueUnavailable is the refusal notice when no live detail can
+// ground the phase claim: it names the action's precondition without
+// inventing a state and offers no commands.
+const staticContinueUnavailable = "继续指令未生效：只有已合并的部分交付能开始下一轮，任务当前不接受该指令。请查看话题内最新进展。"
+
+// recordContinueRefusal answers the daemon's typed 409 continue_unavailable
+// refusal (issue #478): the continue write only wakes a merged partial
+// delivery, so the notice names the state the daemon refused in and offers
+// only that state's valid recovery commands, reusing the shared recovery
+// matrix. A bounded live read backs the phase claim; a failed read keeps a
+// bounded redacted cause, and a read that no longer matches the binding
+// never quotes a foreign task's phase.
+func (s *Service) recordContinueRefusal(ctx context.Context, binding *store.Binding, msg Message,
+	client *daemonclient.Client, plan *actionPlan) error {
+	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer cancel()
+	detail, err := client.Task(readCtx, plan.TaskID)
+	if err == nil {
+		if route, ok := s.Config.Route(binding.Bot, binding.ChatID); ok &&
+			taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
+			phase := s.recoveryDiagnostic(stateLabelFor(detail.State, detail.PartialDelivery != nil), 40)
+			text := recoveryNotice("继续指令未生效：任务当前阶段（"+phase+"）不能开始下一轮。", route, binding, &detail, &msg)
+			return s.recordActionOutcome(ctx, binding, msg, plan, text)
+		}
+		return s.recordActionOutcome(ctx, binding, msg, plan, staticContinueUnavailable)
+	}
+	s.logger().Warn("continue refusal cannot verify live state", "task_id", plan.TaskID, "key", plan.Key,
+		"cause", s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget))
+	cause := reconcileDiagnostic(s.recoveryDiagnostic("任务核对失败："+client.ErrorSummary(err), recoveryCauseBudget))
+	return s.recordActionOutcome(ctx, binding, msg, plan,
+		"这条指令没能生效（继续指令只对已合并的部分交付可用，"+cause+"）。请查看话题内最新进展。")
+}
+
 // refreshReplyAttention checks whether correction is still possible for
 // the same binding and attention after the daemon rejected a reply.
 func (s *Service) refreshReplyAttention(ctx context.Context, client *daemonclient.Client,
@@ -193,6 +226,13 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 			return nil
 		}
 		return []string{"/cancel 取消任务"}
+	}
+	// Issue #478: a merged task carrying a partial-delivery record can
+	// start the next round from the topic; every group member may send it
+	// (the daemon gates the write on the exact state). A plain merged task
+	// is terminal and accepts nothing.
+	if detail.State == stateMerged && detail.PartialDelivery != nil {
+		return []string{"/continue 开始下一轮"}
 	}
 	// queued / waiting_deps: Feishu cancellation is disabled in these
 	// phases, so the guidance has no command menu.

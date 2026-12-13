@@ -14,7 +14,7 @@ func TestIsDeterministicSlash(t *testing.T) {
 	for _, text := range []string{
 		" /StEeR\u3000缩短标题 ", "/reply 蓝色", "/cancel", "/resume",
 		" /Retry-Merge ", "/retry-merge?", "/resolve-unmerged", "/resolve_unmerged", "/approve", "/merge",
-		"/steer", "/reply?", "/resume？", "/cancel extra",
+		"/steer", "/reply?", "/resume？", "/cancel extra", "/continue", "/Continue？",
 	} {
 		if !IsDeterministicSlash(text) {
 			t.Errorf("%q should use deterministic slash routing", text)

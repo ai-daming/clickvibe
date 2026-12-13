@@ -1430,9 +1430,10 @@ func TestAttentionNoticeIdentity(t *testing.T) {
 // TestMergedOutboxPartialDeliveryWording pins the merged confirmation per
 // task record (issue #478): an ordinary task keeps the completed-delivery
 // line, while a task carrying a partial_delivery record announces the
-// partial delivery — the PR merged, the source Issue stays open and the
-// remaining work is listed in the PR description — and never claims the
-// requirement is finished. The link keeps its PR-first, Issue-fallback logic.
+// partial delivery — the PR merged, the source Issue stays open, the
+// remaining work is listed in the PR description and /continue can start
+// the next round — and never claims the requirement is finished. The link
+// keeps its PR-first, Issue-fallback logic.
 func TestMergedOutboxPartialDeliveryWording(t *testing.T) {
 	svc, _ := newTestService(t, testRoute("compact"))
 	const prLink = "https://github.com/1b-coach/mr-1b/pull/12"
@@ -1455,12 +1456,12 @@ func TestMergedOutboxPartialDeliveryWording(t *testing.T) {
 		},
 		{
 			name: "partial delivery keeps the PR link", partial: true, prURL: prLink,
-			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。",
+			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述；如需开始下一轮，请回复 /continue。",
 			wantAbsent: []string{"本次需求完成", "已合并交付"}, wantLinkEnd: prLink,
 		},
 		{
 			name: "partial delivery falls back to the issue link", partial: true, prURL: "",
-			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。",
+			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述；如需开始下一轮，请回复 /continue。",
 			wantAbsent: []string{"本次需求完成", "已合并交付"}, wantLinkEnd: issueLink,
 		},
 	} {
