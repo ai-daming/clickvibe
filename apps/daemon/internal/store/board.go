@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -38,6 +41,12 @@ type BoardQuery struct {
 // InsertBoardPost atomically stores one post, assigning its ID and UTC
 // publish time.
 func (s *Store) InsertBoardPost(ctx context.Context, post BoardPost) (BoardPost, error) {
+	return s.InsertBoardPostWithQuotes(ctx, post, nil, nil)
+}
+
+var ErrBoardQuoteUnavailable = errors.New("board: quoted post not found or unavailable")
+
+func (s *Store) InsertBoardPostWithQuotes(ctx context.Context, post BoardPost, ids []int64, managed func(string) bool) (BoardPost, error) {
 	err := s.Change(ctx, func(tx *Tx) error {
 		post.PublishedAt = time.Now().UTC()
 		res, err := tx.Exec(`INSERT INTO board_posts(body,repo,issue,task_id,author_role,author_id,author_label,published_at)
@@ -47,12 +56,71 @@ func (s *Store) InsertBoardPost(ctx context.Context, post BoardPost) (BoardPost,
 			return err
 		}
 		post.ID, err = res.LastInsertId()
-		return err
+		if err != nil {
+			return err
+		}
+		for position, source := range ids {
+			var repo string
+			err := tx.QueryRow(`SELECT repo FROM board_posts WHERE id=? AND id<?`, source, post.ID).Scan(&repo)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err != nil || (!strings.EqualFold(repo, post.Repo) && (managed == nil || !managed(repo))) {
+				return fmt.Errorf("quote %d: %w", position+1, ErrBoardQuoteUnavailable)
+			}
+			if _, err := tx.Exec(`INSERT INTO board_quotes(post_id,position,quoted_post_id) VALUES(?,?,?)`, post.ID, position, source); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return BoardPost{}, err
 	}
 	return post, nil
+}
+
+type BoardQuote struct {
+	ID            int64  `json:"id"`
+	Repo          string `json:"repo"`
+	Issue         int    `json:"issue"`
+	AuthorID      string `json:"author_id"`
+	AuthorRole    string `json:"author_role"`
+	AuthorDisplay string `json:"author_display"`
+	Excerpt       string `json:"excerpt"`
+}
+
+func (s *Store) BoardQuotes(ctx context.Context, ids []int64) (map[int64][]BoardQuote, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	page, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	const excerptLimit = 120
+	rows, err := s.db.QueryContext(ctx, `SELECT q.post_id,p.id,p.repo,p.issue,p.author_id,p.author_role,
+		coalesce(nullif(p.author_label,''),p.author_id),substr(p.body,1,?)
+		FROM board_quotes q JOIN board_posts p ON p.id=q.quoted_post_id
+		WHERE q.post_id IN (SELECT value FROM json_each(?))
+		ORDER BY q.post_id,q.position`, excerptLimit+1, string(page))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	quotes := make(map[int64][]BoardQuote)
+	for rows.Next() {
+		var postID int64
+		var quote BoardQuote
+		if err := rows.Scan(&postID, &quote.ID, &quote.Repo, &quote.Issue, &quote.AuthorID, &quote.AuthorRole, &quote.AuthorDisplay, &quote.Excerpt); err != nil {
+			return nil, err
+		}
+		if chars := []rune(quote.Excerpt); len(chars) > excerptLimit {
+			quote.Excerpt = string(chars[:excerptLimit]) + "…"
+		}
+		quotes[postID] = append(quotes[postID], quote)
+	}
+	return quotes, rows.Err()
 }
 
 // BoardOrigin is the project, issue and optional worker label resolved for a

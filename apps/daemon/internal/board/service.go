@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ const (
 	maxBodyBytes = 65536
 	defaultLimit = 20
 	maxLimit     = 100
+	maxQuotes    = 20
 )
 
 // Identity names the verified source of a board session. Role is "lead",
@@ -52,7 +54,8 @@ func (page Page) Delivered() {
 }
 
 type readPost struct {
-	AuthorDisplay string `json:"author_display"`
+	AuthorDisplay string             `json:"author_display"`
+	Quotes        []store.BoardQuote `json:"quotes,omitempty"`
 	store.BoardPost
 }
 
@@ -68,15 +71,16 @@ var (
 )
 
 type request struct {
-	Op     string `json:"op"`
-	Mine   bool   `json:"mine"`
-	Worker string `json:"worker"`
-	Body   string `json:"body"`
-	Repo   string `json:"repo"`
-	Issue  int    `json:"issue"`
-	Query  string `json:"query"`
-	Limit  int    `json:"limit"`
-	Before int64  `json:"before"`
+	Op       string  `json:"op"`
+	Mine     bool    `json:"mine"`
+	Worker   string  `json:"worker"`
+	Body     string  `json:"body"`
+	QuoteIDs []int64 `json:"quote_ids"`
+	Repo     string  `json:"repo"`
+	Issue    int     `json:"issue"`
+	Query    string  `json:"query"`
+	Limit    int     `json:"limit"`
+	Before   int64   `json:"before"`
 }
 
 // Service holds board sessions and shared store access.
@@ -171,7 +175,7 @@ func (s *Service) Handle(ctx context.Context, token string, raw json.RawMessage)
 	}
 	switch req.Op {
 	case "post":
-		return s.post(ctx, id, origin, req.Body)
+		return s.post(ctx, id, origin, req.Body, req.QuoteIDs)
 	case "read":
 		return s.read(ctx, id, origin, req)
 	default:
@@ -186,11 +190,19 @@ func (id Identity) boardID() string {
 	return id.ActorID
 }
 
-func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigin, body string) (postResult, error) {
+func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigin, body string, quoteIDs []int64) (postResult, error) {
 	if len(body) == 0 || len(body) > maxBodyBytes || !utf8.ValidString(body) {
 		return postResult{}, ErrBadBody
 	}
-	post, err := s.db.InsertBoardPost(ctx, store.BoardPost{
+	if len(quoteIDs) > maxQuotes {
+		return postResult{}, fmt.Errorf("%w: at most %d quotes per post", ErrBadRequest, maxQuotes)
+	}
+	for _, source := range quoteIDs {
+		if source <= 0 {
+			return postResult{}, fmt.Errorf("%w: quote requires a positive post ID", ErrBadRequest)
+		}
+	}
+	post, err := s.db.InsertBoardPostWithQuotes(ctx, store.BoardPost{
 		Body:        body,
 		Repo:        origin.Repo,
 		Issue:       origin.Issue,
@@ -198,7 +210,10 @@ func (s *Service) post(ctx context.Context, id Identity, origin store.BoardOrigi
 		AuthorRole:  id.Role,
 		AuthorLabel: origin.AuthorLabel,
 		AuthorID:    id.boardID(),
-	})
+	}, quoteIDs, s.managed)
+	if errors.Is(err, store.ErrBoardQuoteUnavailable) {
+		return postResult{}, fmt.Errorf("%w: %s", ErrBadRequest, err)
+	}
 	if err != nil {
 		return postResult{}, fmt.Errorf("%w: SQLite write failed", ErrInternal)
 	}
@@ -248,14 +263,26 @@ func (s *Service) read(ctx context.Context, id Identity, origin store.BoardOrigi
 		page.NextBefore = posts[limit-1].ID
 	}
 	ids := make([]int64, 0, len(posts))
+	for _, post := range posts {
+		ids = append(ids, post.ID)
+	}
+	quotes, err := s.db.BoardQuotes(ctx, ids)
+	if err != nil {
+		return Page{}, fmt.Errorf("%w: SQLite quote read failed", ErrInternal)
+	}
 	page.Posts = make([]readPost, 0, len(posts))
 	for _, post := range posts {
 		display := post.AuthorLabel
 		if display == "" {
 			display = post.AuthorID
 		}
-		page.Posts = append(page.Posts, readPost{AuthorDisplay: display, BoardPost: post})
-		ids = append(ids, post.ID)
+		entry := readPost{AuthorDisplay: display, BoardPost: post}
+		for _, quote := range quotes[post.ID] {
+			if strings.EqualFold(quote.Repo, origin.Repo) || s.managed(quote.Repo) {
+				entry.Quotes = append(entry.Quotes, quote)
+			}
+		}
+		page.Posts = append(page.Posts, entry)
 	}
 	if s.onRead != nil {
 		deliver := s.onRead
@@ -310,6 +337,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		page, err := s.read(ctx, id, origin, req)
 		s.serveResult(w, r, page, err)
 	case http.MethodPost:
+		params, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			http.Error(w, "board: malformed post query or quote", http.StatusBadRequest)
+			return
+		}
+		var quoteIDs []int64
+		for _, value := range params["quote"] {
+			source, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				http.Error(w, "board: quote requires a positive post ID", http.StatusBadRequest)
+				return
+			}
+			quoteIDs = append(quoteIDs, source)
+		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 		if err != nil {
 			var maxErr *http.MaxBytesError
@@ -320,7 +361,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, ErrBadRequest.Error(), http.StatusBadRequest)
 			return
 		}
-		res, err := s.post(ctx, id, origin, string(raw))
+		res, err := s.post(ctx, id, origin, string(raw), quoteIDs)
 		s.serveResult(w, r, res, err)
 	default:
 		http.Error(w, "board: method not allowed", http.StatusMethodNotAllowed)

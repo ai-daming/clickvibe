@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,57 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+func TestBoardQuoteCLI(t *testing.T) {
+	ctx := t.Context()
+	database, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	first := boardTestActor(t, database, "test/first", 17, "first")
+	second := boardTestActor(t, database, "test/second", 32, "second")
+	files := boardipc.NewServer()
+	defer files.Close()
+	service := board.New(database, func(repo string) bool { return repo == "test/first" || repo == "test/second" })
+	open := boardSession(service, files, buildReviewDaemon(t))
+	run := func(actor runner.BoardIdentity, body string, args ...string) (string, error) {
+		t.Helper()
+		session, err := open(ctx, t.TempDir(), actor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		command := exec.CommandContext(ctx, session.Command, args...)
+		for key, value := range session.Env {
+			command.Env = append(command.Env, key+"="+value)
+		}
+		command.Stdin = strings.NewReader(body)
+		output, err := command.CombinedOutput()
+		return string(output), err
+	}
+	for _, actor := range []runner.BoardIdentity{first, second} {
+		if out, err := run(actor, actor.ActorID, "post"); err != nil {
+			t.Fatalf("plain post: %s, %v", out, err)
+		}
+	}
+	if out, err := run(first, "must roll back", "post", "--quote", "2", "--quote", "99"); err == nil || !strings.Contains(out, "quoted post") {
+		t.Fatalf("missing source: %s, %v", out, err)
+	}
+	if out, err := run(first, "my note\n", "post", "--quote", "2", "--quote", "1"); err != nil {
+		t.Fatalf("quote post: %s, %v", out, err)
+	}
+	out, err := run(first, "", "read")
+	var page board.Page
+	if err != nil || json.Unmarshal([]byte(out), &page) != nil || len(page.Posts) != 2 {
+		t.Fatalf("read: %s, %v", out, err)
+	}
+	quotes := page.Posts[0].Quotes
+	if page.Posts[0].Body != "my note\n" || len(quotes) != 2 || quotes[0].ID != 2 || quotes[0].Excerpt != second.ActorID ||
+		quotes[1].ID != 1 || quotes[1].Excerpt != first.ActorID || len(page.Posts[1].Quotes) != 0 {
+		t.Fatalf("unexpected page: %s", out)
+	}
+}
 
 func TestBoardHTTPAndSessionFileTransportShareAttribution(t *testing.T) {
 	ctx := t.Context()

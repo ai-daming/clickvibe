@@ -435,6 +435,71 @@ func TestSearchFilterPaging(t *testing.T) {
 	}
 }
 
+func TestBoardQuotes(t *testing.T) {
+	database := openStore(t)
+	ctx := t.Context()
+	seedTask(t, database, "home", "acme/home", 1)
+	createActor(t, database, "self", "home", "worker")
+	managed := true
+	service := New(database, func(repo string) bool { return managed && repo == "acme/other" })
+	delivery := &readDelivery{}
+	service.onRead = delivery.record
+	token, release, err := service.Register(ctx, Identity{TaskID: "home", Role: "worker", ActorID: "self"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := database.InsertBoardPost(ctx, store.BoardPost{
+		Repo: "acme/other", Issue: 8, AuthorID: "old", AuthorRole: "worker", AuthorLabel: "legacy",
+		Body: strings.Repeat("字", 121),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(query string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/board?"+query, strings.NewReader("  new\n"))
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		service.ServeHTTP(response, request)
+		return response
+	}
+	for _, query := range []string{"quote=bad", "quote=0", "quote=1&quote=2", "quote=1&quote=99", "quote=1&quote=%zz", strings.Repeat("quote=1&", 21)} {
+		response := post(query)
+		if response.Code != 400 || !strings.Contains(response.Body.String(), "quote") {
+			t.Fatalf("invalid quote %s: %d %s", query, response.Code, response.Body)
+		}
+	}
+	if _, err := service.Handle(ctx, token, json.RawMessage(`{"op":"post","body":"mine","quote_ids":[1]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if response := post("quote=2&quote=1"); response.Code != 201 || !strings.Contains(response.Body.String(), `"id":3`) {
+		t.Fatalf("post: %d %s", response.Code, response.Body)
+	}
+	page, err := readPage(service, ctx, token, `{"op":"read","mine":true,"limit":1}`)
+	if err != nil || len(page.Posts) != 1 || page.NextBefore != 3 || page.Posts[0].Body != "  new\n" {
+		t.Fatalf("page: %+v %v", page, err)
+	}
+	raw := mustJSON(t, page)
+	quotes := page.Posts[0].Quotes
+	if len(quotes) != 2 || quotes[0].ID != 2 || quotes[0].AuthorDisplay != "self" || quotes[0].Excerpt != "mine" ||
+		quotes[1].ID != 1 || quotes[1].AuthorDisplay != "legacy" || quotes[1].Repo != "acme/other" || quotes[1].Issue != 8 ||
+		quotes[1].Excerpt != strings.Repeat("字", 120)+"…" || strings.Count(string(raw), `"quotes"`) != 1 {
+		t.Fatalf("ordered one-level quotes: %s", raw)
+	}
+	page.Delivered()
+	if delivery.calls != 1 || len(delivery.ids) != 1 || delivery.ids[0] != 3 {
+		t.Fatalf("unexpected read history: %+v", delivery)
+	}
+	managed = false
+	if response := post("quote=2&quote=1"); response.Code != 400 || strings.Contains(response.Body.String(), "acme/other") {
+		t.Fatalf("unmanaged post: %d %s", response.Code, response.Body)
+	}
+	page, err = readPage(service, ctx, token, `{"op":"read"}`)
+	raw = mustJSON(t, page)
+	if err != nil || len(page.Posts) != 2 || strings.Contains(string(raw), "legacy") || strings.Count(string(raw), `"quotes"`) != 1 {
+		t.Fatalf("visibility after removal: %s %v", raw, err)
+	}
+}
+
 func TestServeHTTP(t *testing.T) {
 	db := openStore(t)
 	ctx := context.Background()

@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 33
+const schemaVersion = 34
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -930,6 +930,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 33:
+			if err := migrateV34(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1301,6 +1306,18 @@ func migrateV33(tx *Tx) error {
 		return err
 	}
 	_, err := tx.Exec("PRAGMA user_version = 33")
+	return err
+}
+
+func migrateV34(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_quotes (
+		post_id INTEGER NOT NULL REFERENCES board_posts(id),
+		position INTEGER NOT NULL,
+		quoted_post_id INTEGER NOT NULL REFERENCES board_posts(id) CHECK(quoted_post_id < post_id),
+		PRIMARY KEY (post_id, position)
+	);
+	CREATE INDEX IF NOT EXISTS board_quotes_source_idx ON board_quotes(quoted_post_id, post_id);
+	PRAGMA user_version = 34;`)
 	return err
 }
 

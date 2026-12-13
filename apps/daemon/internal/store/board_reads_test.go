@@ -103,6 +103,42 @@ func TestInsertBoardReadRollsBackWhenPostWriteFails(t *testing.T) {
 	}
 }
 
+func TestMigrateBoardQuotesFromV33(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	database, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := boardTestPost(t, database, "acme/widget", 7)
+	if _, err := database.db.Exec("DROP TABLE IF EXISTS board_quotes; PRAGMA user_version=33"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post, err := database.InsertBoardPostWithQuotes(ctx, BoardPost{Repo: "acme/widget", Body: "new"}, []int64{source}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	quotes, err := database.BoardQuotes(ctx, []int64{source, post.ID})
+	if err != nil || len(quotes) != 1 || len(quotes[post.ID]) != 1 || quotes[post.ID][0].ID != source || quotes[post.ID][0].Excerpt != "board read fixture" {
+		t.Fatalf("quotes after restart: %+v, %v", quotes, err)
+	}
+}
+
 func TestMigrateBoardReadsFromV28KeepsLegacyPosts(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "daemon.sqlite")
