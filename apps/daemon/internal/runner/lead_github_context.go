@@ -90,7 +90,7 @@ func (e *Engine) leadGitHubEditContext(ctx context.Context, task *store.Task, re
 		"\nOn an answer to a newly delivered human reply that authorizes metadata changes, record github_authorization as an array of only its explicitly confirmed fields (issue_body, pr_title). " +
 		"Use an empty array on an answer interpreting human input that withdraws that authorization. Omit the property for ordinary dialogue. " +
 		"In a later done verdict cite the applicable authorization_turn_id inside github_edits. Tasks without a recorded scope can cite attention_id for an immediate change explicitly authorized by this turn's linked Attention reply. " +
-		"For each field include an expected and desired string, using the current GitHub text as expected. Preserve the current PR body unless it needs a separate change. " +
+		"For each field include an expected and desired string, using the current GitHub text as expected. The PR description is not one of these fields: the daemon writes it from your pr_body, so propose no edit to it here. " +
 		"Verify any claim that GitHub content already changed and keep private replies out of GitHub writes.\n"
 }
 

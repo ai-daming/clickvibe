@@ -161,9 +161,13 @@ func testLeadMetadataHandoff(t *testing.T, mode string) {
 					"summary": "The Issue and PR still show the prior text. The recorded blocker remains open.",
 				})
 			case 3:
+				// The round that authorizes an edit is the only one that sees
+				// the metadata context: the PR description must be ruled out
+				// in the prompt the Lead really receives.
 				if (!carried || f.leadCalls == 3) && (!strings.Contains(req.Prompt, authorizeUpdate) || authorizationID == 0 ||
 					!strings.Contains(req.Prompt, fmt.Sprintf("Task attention for this human reply: %d.", authorizationID)) ||
-					!strings.Contains(req.Prompt, fmt.Sprintf("Current GitHub PR title (read back): %q.", oldTitle))) {
+					!strings.Contains(req.Prompt, fmt.Sprintf("Current GitHub PR title (read back): %q.", oldTitle)) ||
+					!strings.Contains(req.Prompt, "The PR description is not one of these fields")) {
 					return Result{}, fmt.Errorf("Lead did not receive the authorized change")
 				}
 				if carried && f.leadCalls == 3 {

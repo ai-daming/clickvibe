@@ -205,6 +205,29 @@ func TestLeadGitHubMetadataPersistRejectsStaleReply(t *testing.T) {
 	}
 }
 
+// The PR description is not an authorized field. The context handed to the
+// Lead must say so instead of reading as leave to propose that edit.
+func TestLeadGitHubEditContextRulesOutThePRDescription(t *testing.T) {
+	engine, _, task, repo, _ := metadataFixture(t, "把正文里的两项待办改为由后续 issue 跟踪")
+	got := engine.leadGitHubEditContext(t.Context(), &task, repo)
+	if got == "" {
+		t.Fatal("an authorized round handed the Lead no metadata context")
+	}
+	for _, want := range []string{
+		"explicitly confirmed fields (issue_body, pr_title)",
+		"The PR description is not one of these fields",
+		"the daemon writes it from your pr_body, so propose no edit to it here",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("lead metadata context is missing %q", want)
+		}
+	}
+	const retired = "Preserve the current PR body unless it needs a separate change."
+	if strings.Contains(got, retired) {
+		t.Fatal("lead metadata context still carries the retired wording that reads as leave to change the PR description")
+	}
+}
+
 func TestLeadGitHubMetadataRemoteConflictWritesNothing(t *testing.T) {
 	engine, host, task, repo, head := metadataFixture(t, "改成新的描述")
 	persistEdits(t, engine.Store, task, &leadGitHubEdits{

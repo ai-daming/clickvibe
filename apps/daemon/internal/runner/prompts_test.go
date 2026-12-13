@@ -52,6 +52,35 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 	}
 }
 
+// A Lead that is only told to omit the closing line cannot know who writes
+// it or who closes the Issue, and asks a person to delete it by hand. Work
+// the merge would bury in a closed Issue is raised once, before done, and
+// only work nothing else in the pipeline can settle.
+func TestLeadPromptStatesWhoClosesTheSourceIssue(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		`Omit the issue-closing line: the daemon publishes the PR description with "Closes #<issue>" as its fixed first line`,
+		// Both reasons a hand edit is pointless: a later delivery writes the
+		// line back, and the merge closes the Issue whatever it says.
+		"Never ask anyone to edit or remove that line: a later delivery writes it back, and a merge the daemon performs closes the source Issue whatever the description says",
+		// The question is bounded to work neither the task nor the review gate
+		// can settle, and asked only until the human has decided once.
+		"So acceptance work that neither the task can deliver nor the review gate can settle (for example a check that needs an environment or a counterpart only a person can arrange) must not be left in the source Issue",
+		"when the human has not yet decided how it is tracked, do not return done yet",
+		"raise it as a needs_input decision on how it is tracked and ask the human to open a follow-up Issue, which you cannot create",
+		// The Issue-body change keeps the existing authorization rules, and only
+		// a follow-up Issue the human opened is named, without closing it.
+		"An Issue-body change the human's reply explicitly authorizes follows the existing authorization rules",
+		"Name a follow-up Issue the human has opened in pr_body as a plain reference, without a closing keyword",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing guidance on the closing line and the source Issue %q", want)
+		}
+	}
+}
+
 func TestReviewerPromptUsesCIEvidenceInsteadOfBlanketReruns(t *testing.T) {
 	pr := merge.PullRequest{
 		HeadSHA: "head-sha", BaseSHA: "base-sha", ChecksGreen: true,
