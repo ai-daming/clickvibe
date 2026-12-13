@@ -583,7 +583,7 @@ func TestFetchBaseMalformedProxyDoesNotRetry(t *testing.T) {
 			repo.Repo = "octo/" + name
 			w := newWorktrees(t, origin)
 			useRetryDelays(w, time.Millisecond, time.Millisecond)
-			ws, err := w.Prepare(ctx, repo, 21)
+			ws, err := w.Prepare(ctx, repo, 21, 1)
 			if err != nil {
 				t.Fatalf("Prepare: %v", err)
 			}
@@ -763,7 +763,7 @@ func TestPrepareRetriesTransientFetchFailureToExactSHA(t *testing.T) {
 	t.Setenv("CV_SHIM_FETCH_FAILS", "2")
 	writeShimMessage(t, state, 0, "fatal: unable to access 'https://github.com/octo/demo.git/': Connection was reset")
 
-	ws, err := w.Prepare(context.Background(), testRepo("unused"), 25)
+	ws, err := w.Prepare(context.Background(), testRepo("unused"), 25, 1)
 	if err != nil {
 		t.Fatalf("Prepare did not recover from transient fetch failures: %v", err)
 	}
@@ -866,7 +866,7 @@ func TestFetchBaseDeletedTargetIgnoresCachedRef(t *testing.T) {
 	const branch = "release/ghp_a12345678901234567890123456789012345"
 	repo.BaseBranch = branch
 	gitT(t, origin, "update-ref", "refs/heads/"+branch, originTip(t, origin))
-	ws, err := w.Prepare(ctx, repo, 27)
+	ws, err := w.Prepare(ctx, repo, 27, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

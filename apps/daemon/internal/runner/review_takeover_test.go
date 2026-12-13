@@ -28,7 +28,7 @@ type takeoverWorktrees struct {
 	dir string
 }
 
-func (w takeoverWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (w takeoverWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	return Workspace{Dir: w.dir, BaseSHA: reviewFrozenBase}, nil
 }
 func (w takeoverWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {

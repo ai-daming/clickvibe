@@ -383,7 +383,7 @@ func TestRunnerReturnsBodyReadbackStopToLead(t *testing.T) {
 			db, task, repo, root := newDetachedStore(t)
 			w := newWorktrees(t, newOriginRepo(t))
 			repo.BaseBranch = "main"
-			ws, err := w.Prepare(ctx, repo, task.IssueNumber)
+			ws, err := w.Prepare(ctx, repo, task.IssueNumber, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

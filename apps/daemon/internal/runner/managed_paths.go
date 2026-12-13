@@ -25,7 +25,11 @@ const (
 
 var (
 	managedOwnerPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
-	reviewPathPattern   = regexp.MustCompile(`^issue-([1-9][0-9]*)-[0-9]+$`)
+	// reviewPathPattern matches the detached review scratch under .reviews:
+	// the leaf of the task workspace it reviews (issue-<n> for the first
+	// round, issue-<n>-r<k> for a continued round) plus MkdirTemp's numeric
+	// suffix. The issue number stays the storage key across rounds.
+	reviewPathPattern = regexp.MustCompile(`^issue-([1-9][0-9]*)(?:-r(?:[2-9]|[1-9][0-9]+))?-([0-9]+)$`)
 )
 
 type managedPaths struct {
@@ -146,7 +150,12 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 		number, temp = match[1], leaf
 	case len(parts) == 3:
 		var ok bool
-		if number, ok = strings.CutPrefix(leaf, "issue-"); !ok {
+		if parsed, _, parsedOK := parseTaskWorktreeLeaf(leaf); parsedOK {
+			// A continued round's task leaf issue-<n>-r<k> shares the
+			// issue's identity and temp storage with round 1.
+			number, ok = strconv.Itoa(parsed), true
+		}
+		if !ok {
 			var id string
 			number, id, ok = strings.Cut(leaf, "-sub-")
 			if !ok || !subtaskRe.MatchString(id) {

@@ -173,7 +173,7 @@ func newWorktrees(t *testing.T, origin string) *Worktrees {
 
 func mustPrepare(t *testing.T, w *Worktrees, number int) Workspace {
 	t.Helper()
-	ws, err := w.Prepare(context.Background(), testRepo("unused"), number)
+	ws, err := w.Prepare(context.Background(), testRepo("unused"), number, 1)
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestPrepareRetainedBranchNotReset(t *testing.T) {
 	if _, err := w.Commit(ctx, ws); err != nil {
 		t.Fatal(err)
 	}
-	ws2, err := w.Prepare(ctx, testRepo("unused"), 4)
+	ws2, err := w.Prepare(ctx, testRepo("unused"), 4, 1)
 	if err != nil {
 		t.Fatalf("re-Prepare: %v", err)
 	}
@@ -355,14 +355,14 @@ func TestPrepareCacheOriginMismatchFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	repo := testRepo("unused")
 
-	if _, err := w.Prepare(ctx, repo, 5); err != nil {
+	if _, err := w.Prepare(ctx, repo, 5, 1); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
 	// Tamper with origin URL inside the cache to simulate a collision.
 	owner, name := repoOwner(repo), repoName(repo)
 	cache := w.cacheDir(filepath.Clean(w.Root), owner, name)
 	gitT(t, cache, "remote", "set-url", "origin", "https://github.com/evil/other.git")
-	if _, err := w.Prepare(ctx, repo, 5); err == nil || !strings.Contains(err.Error(), "origin mismatch") {
+	if _, err := w.Prepare(ctx, repo, 5, 1); err == nil || !strings.Contains(err.Error(), "origin mismatch") {
 		t.Fatalf("want origin mismatch error, got %v", err)
 	}
 }
@@ -382,7 +382,7 @@ func TestConcurrentPrepare(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ws, err := w.Prepare(context.Background(), repo, number)
+			ws, err := w.Prepare(context.Background(), repo, number, 1)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -456,11 +456,11 @@ func TestPathTraversalRejected(t *testing.T) {
 	w := newWorktrees(t, origin)
 	ctx := context.Background()
 	bad := testRepoRepo("../../../etc")
-	if _, err := w.Prepare(ctx, bad, 7); err == nil {
+	if _, err := w.Prepare(ctx, bad, 7, 1); err == nil {
 		t.Fatal("want traversal rejection")
 	}
 	badNum := testRepo("unused")
-	if _, err := w.Prepare(ctx, badNum, -1); err == nil {
+	if _, err := w.Prepare(ctx, badNum, -1, 1); err == nil {
 		t.Fatal("want negative number rejection")
 	}
 }
@@ -756,5 +756,110 @@ func TestLeadClosingCommits(t *testing.T) {
 	}
 	if _, err = w.LeadClosingCommits(ctx, Workspace{Dir: filepath.Join(ws.Dir, "missing"), BaseSHA: ws.BaseSHA}, ws.BaseSHA, 1); err == nil {
 		t.Fatal("a missing workspace was read")
+	}
+}
+
+// TestTaskRoundNames pins the per-round task names: round 1 stays
+// byte-identical to the historical names, a later round suffixes the round,
+// and only real continued-round leaves parse back to their issue.
+func TestTaskRoundNames(t *testing.T) {
+	for _, tc := range []struct {
+		number, round int
+		branch, leaf  string
+	}{
+		{7, 1, "clickvibe/issue-7", "issue-7"},
+		{7, 2, "clickvibe/issue-7-r2", "issue-7-r2"},
+		{70, 10, "clickvibe/issue-70-r10", "issue-70-r10"},
+	} {
+		if got := taskBranchName(tc.number, tc.round); got != tc.branch {
+			t.Errorf("taskBranchName(%d, %d) = %q, want %q", tc.number, tc.round, got, tc.branch)
+		}
+		if got := taskWorktreeLeaf(tc.number, tc.round); got != tc.leaf {
+			t.Errorf("taskWorktreeLeaf(%d, %d) = %q, want %q", tc.number, tc.round, got, tc.leaf)
+		}
+		number, round, ok := parseTaskWorktreeLeaf(tc.leaf)
+		if !ok || number != tc.number || round != tc.round {
+			t.Errorf("parseTaskWorktreeLeaf(%q) = (%d, %d, %v), want (%d, %d, true)", tc.leaf, number, round, ok, tc.number, tc.round)
+		}
+	}
+	for _, leaf := range []string{
+		"issue-7-r1", "issue-7-r0", "issue-7-r01", "issue-7-rx", "issue-7-r2-x",
+		"issue-7-r2-sub-w", "issue-0", "issue-007", "issue-", "issue-99999999999999999999999",
+	} {
+		if _, _, ok := parseTaskWorktreeLeaf(leaf); ok {
+			t.Errorf("parseTaskWorktreeLeaf(%q) unexpectedly parsed", leaf)
+		}
+	}
+	for branch, want := range map[string]string{
+		"clickvibe/issue-7":    "7",
+		"clickvibe/issue-7-r2": "7",
+		"clickvibe/issue-70":   "70",
+	} {
+		if got := issueNumber(branch); got != want {
+			t.Errorf("issueNumber(%q) = %q, want %q", branch, got, want)
+		}
+	}
+}
+
+// TestPrepareContinuedRoundStartsAFreshWorktree proves a continued round
+// owns its own branch and leaf, is created from the fetched base tip, and
+// leaves the merged round's retained worktree and branch untouched, with
+// sub-worktrees still keyed by the issue number.
+func TestPrepareContinuedRoundStartsAFreshWorktree(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+
+	round1 := mustPrepare(t, w, 7)
+	if round1.Branch != "clickvibe/issue-7" || !strings.HasSuffix(filepath.Clean(round1.Dir), filepath.Join("worktrees", "issue-7")) {
+		t.Fatalf("round 1 workspace = %+v", round1)
+	}
+	// The partial delivery lands, and origin's base advances past the round.
+	if err := os.WriteFile(filepath.Join(round1.Dir, "partial.txt"), []byte("partial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	head, err := w.Commit(ctx, round1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pushed, err := w.Push(ctx, testRepo("unused"), round1); err != nil || pushed != head {
+		t.Fatalf("Push round 1 = %s (%v), want %s", pushed, err, head)
+	}
+	gitT(t, round1.Dir, "push", origin, "HEAD:refs/heads/main")
+
+	round2, err := w.Prepare(ctx, testRepo("unused"), 7, 2)
+	if err != nil {
+		t.Fatalf("Prepare round 2: %v", err)
+	}
+	if round2.Branch != "clickvibe/issue-7-r2" || !strings.HasSuffix(filepath.Clean(round2.Dir), filepath.Join("worktrees", "issue-7-r2")) {
+		t.Fatalf("round 2 workspace = %+v", round2)
+	}
+	if got := gitT(t, round2.Dir, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("round 2 HEAD = %s, want the fetched base tip %s", got, head)
+	}
+	if round2.BaseSHA != head {
+		t.Fatalf("round 2 base = %s, want %s", round2.BaseSHA, head)
+	}
+	// The merged round's worktree and branch are neither reused nor reset.
+	if got, err := w.Head(ctx, round1); err != nil || got != head {
+		t.Fatalf("round 1 worktree HEAD = %s (%v), want %s", got, err, head)
+	}
+	if got := gitT(t, round1.Dir, "rev-parse", "--abbrev-ref", "HEAD"); got != "clickvibe/issue-7" {
+		t.Fatalf("round 1 branch = %q", got)
+	}
+	if got := gitT(t, origin, "rev-parse", "refs/heads/clickvibe/issue-7"); got != head {
+		t.Fatalf("round 1 branch on origin = %s, want %s", got, head)
+	}
+	// Sub-worktrees stay keyed by the issue number across rounds.
+	sub, err := w.CreateSubtask(ctx, round2, "w-round")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base := filepath.Base(sub.Dir); base != "7-sub-w-round" {
+		t.Fatalf("round 2 sub-worktree leaf = %q, want issue-keyed 7-sub-w-round", base)
+	}
+	// A delivery round below one is refused.
+	if _, err := w.Prepare(ctx, testRepo("unused"), 7, 0); err == nil {
+		t.Fatal("Prepare accepted a delivery round below one")
 	}
 }

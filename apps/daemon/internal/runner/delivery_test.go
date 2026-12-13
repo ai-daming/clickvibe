@@ -1850,7 +1850,7 @@ func TestResumeDeliveryEffects(t *testing.T) {
 				f.advanceOrigin("stale")
 			}
 			if tc.movedHead {
-				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
+				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1, 1)
 				if err != nil {
 					t.Fatal(err)
 				}

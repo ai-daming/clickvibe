@@ -95,7 +95,7 @@ func (w *queueWorktrees) fail(what string) error {
 	w.t.Fatalf("queue delivery must not touch the worktree: %s", what)
 	return errors.New(what)
 }
-func (w *queueWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (w *queueWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	return Workspace{}, w.fail("Prepare")
 }
 func (w *queueWorktrees) PrepareReview(context.Context, Workspace, string) (Workspace, error) {

@@ -49,7 +49,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if routed {
 		return nil
 	}
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
 	}

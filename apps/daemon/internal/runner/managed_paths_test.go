@@ -259,7 +259,14 @@ func TestManagedPathsRejectInvalidCheckoutIdentity(t *testing.T) {
 	for _, dir := range []string{
 		"", t.TempDir(), filepath.Join(base, "issue-0"), filepath.Join(base, "issue-01"),
 		filepath.Join(base, "issue-99999999999999999999999"), filepath.Join(base, "issue-4-sub-w"),
-		filepath.Join(base, ".reviews", "issue-3-unmanaged"), filepath.Join(w.Root, "octo", "worktrees", "issue-4"),
+		// A round suffix must name a real continued round; issue-4-r1 and
+		// friends name no round the runner ever prepares.
+		filepath.Join(base, "issue-4-r1"), filepath.Join(base, "issue-4-r0"),
+		filepath.Join(base, "issue-4-r01"), filepath.Join(base, "issue-4-rx"),
+		filepath.Join(base, "issue-4-r2-x"), filepath.Join(base, "issue-4-r2-sub-w-1"),
+		filepath.Join(base, ".reviews", "issue-3-unmanaged"), filepath.Join(base, ".reviews", "issue-3-rx-9"),
+		filepath.Join(base, ".reviews", "issue-3-r1-9"),
+		filepath.Join(w.Root, "octo", "worktrees", "issue-4"),
 		filepath.Join(w.Root, "octo_bad__demo", "worktrees", "issue-4"),
 	} {
 		if _, _, err := cli.prepareManagedPaths(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "checkout identity") {
@@ -473,5 +480,100 @@ func TestManagedPathErrorKeepsCausePastLongTargets(t *testing.T) {
 	}
 	if !strings.HasSuffix(msg, ": not a directory") {
 		t.Fatalf("diagnostic lost its cause: %q", msg)
+	}
+}
+
+// TestManagedPathsRoundTwoCheckoutSharesTheIssueTemp proves a continued
+// round's task leaf issue-<n>-r<k> identifies as the same issue as round 1:
+// same temp directory, same cleanup ownership.
+func TestManagedPathsRoundTwoCheckoutSharesTheIssueTemp(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	round1, err := w.Prepare(ctx, testRepo(""), 9, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round2, err := w.Prepare(ctx, testRepo(""), 9, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := CLI{StateDir: w.StateDir}
+	round1Paths, _, err := cli.prepareManagedPaths(ctx, round1.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	round2Paths, _, err := cli.prepareManagedPaths(ctx, round2.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if round2Paths.tempDir != round1Paths.tempDir {
+		t.Fatalf("round 2 temp %s differs from round 1 temp %s", round2Paths.tempDir, round1Paths.tempDir)
+	}
+	if want := filepath.Join(w.StateDir, "agent-tmp", "octo__demo", "issue-9"); filepath.Dir(round1Paths.tempDir) != want {
+		t.Fatalf("issue temp dir = %s, want %s", filepath.Dir(round1Paths.tempDir), want)
+	}
+	state, err := openManagedState(w.StateDir, config.Proxy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	checkout, _, err := identifyManagedCheckout(state, w.StateDir, round2.Dir)
+	if err != nil {
+		t.Fatalf("round 2 checkout did not identify: %v", err)
+	}
+	if checkout.repoKey != "octo__demo" || checkout.issue != "issue-9" || checkout.temp != taskTempName {
+		t.Fatalf("round 2 identity = %+v, want octo__demo/issue-9/task", checkout)
+	}
+}
+
+// TestManagedPathsRoundTwoReviewScratchStaysIssueKeyed proves a continued
+// round's detached review scratch identifies as the same issue, shares the
+// issue's temp storage, and its managed cleanup still accepts the round leaf.
+func TestManagedPathsRoundTwoReviewScratchStaysIssueKeyed(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	round2, err := w.Prepare(ctx, testRepo(""), 9, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head := gitT(t, round2.Dir, "commit", "--allow-empty", "-m", "candidate"); head == "" {
+		t.Fatal("empty candidate commit")
+	}
+	review := prepareManagedReview(t, w, round2)
+	if base := filepath.Base(review.Dir); !strings.HasPrefix(base, "issue-9-r2-") {
+		t.Fatalf("round 2 review scratch leaf = %q, want an issue-keyed prefix issue-9-r2-", base)
+	}
+	state, err := openManagedState(w.StateDir, config.Proxy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkout, _, err := identifyManagedCheckout(state, w.StateDir, review.Dir)
+	if err != nil {
+		t.Fatalf("round 2 review scratch did not identify: %v", err)
+	}
+	state.Close()
+	if checkout.repoKey != "octo__demo" || checkout.issue != "issue-9" || checkout.temp != filepath.Base(review.Dir) {
+		t.Fatalf("round 2 review identity = %+v, want octo__demo/issue-9", checkout)
+	}
+	cli := CLI{StateDir: w.StateDir}
+	taskPaths, _, err := cli.prepareManagedPaths(ctx, round2.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewPaths, _, err := cli.prepareManagedPaths(ctx, review.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(reviewPaths.tempDir) != filepath.Join(w.StateDir, "agent-tmp", "octo__demo", "issue-9") {
+		t.Fatalf("round 2 review temp storage = %s, want the issue-9 directory", reviewPaths.tempDir)
+	}
+	if err := w.CleanupReview(ctx, round2, review); err != nil {
+		t.Fatalf("round 2 review cleanup: %v", err)
+	}
+	if _, err := os.Lstat(reviewPaths.tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("round 2 review temp survived the review cleanup: %v", err)
+	}
+	if _, err := os.Stat(taskPaths.tempDir); err != nil {
+		t.Fatalf("review cleanup touched the task temp storage: %v", err)
 	}
 }

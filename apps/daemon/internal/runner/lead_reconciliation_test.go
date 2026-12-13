@@ -145,9 +145,11 @@ func (h *reconHost) DeleteBranch(ctx context.Context, repo config.Repo, branch s
 // reconWorktrees counts delivery mutations around the real local Worktrees.
 type reconWorktrees struct {
 	*Worktrees
-	commits  int
-	pushes   int
-	prepares int
+	commits   int
+	pushes    int
+	prepares  int
+	rounds    []int
+	workspace Workspace
 }
 
 func (w *reconWorktrees) Commit(ctx context.Context, ws Workspace) (string, error) {
@@ -160,9 +162,14 @@ func (w *reconWorktrees) PushSHA(ctx context.Context, repo config.Repo, ws Works
 	return w.Worktrees.PushSHA(ctx, repo, ws, sha)
 }
 
-func (w *reconWorktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
+func (w *reconWorktrees) Prepare(ctx context.Context, repo config.Repo, number, round int) (Workspace, error) {
 	w.prepares++
-	return w.Worktrees.Prepare(ctx, repo, number)
+	w.rounds = append(w.rounds, round)
+	ws, err := w.Worktrees.Prepare(ctx, repo, number, round)
+	if err == nil {
+		w.workspace = ws
+	}
+	return ws, err
 }
 
 // issueNumberOfBranch extracts the trailing issue number of a

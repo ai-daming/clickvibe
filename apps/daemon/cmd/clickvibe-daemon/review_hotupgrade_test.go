@@ -310,7 +310,7 @@ func newReviewFixture(t *testing.T, exitAfter bool) *reviewFixture {
 	wt := &runner.Worktrees{Root: fx.workRoot, Env: func(config.Repo) []string {
 		return append(os.Environ(), "HOME="+root, "GIT_CONFIG_NOSYSTEM=1")
 	}}
-	ws, err := wt.Prepare(context.Background(), repoCfg, 1)
+	ws, err := wt.Prepare(context.Background(), repoCfg, 1, 1)
 	if err != nil {
 		t.Fatalf("prepare managed worktree: %v", err)
 	}

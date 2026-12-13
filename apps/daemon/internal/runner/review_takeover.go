@@ -102,7 +102,7 @@ func (e *Engine) CheckReviewTakeover(ctx context.Context, task store.Task, b sto
 		if worktrees, ok := e.Worktrees.(*Worktrees); ok {
 			return worktrees.fetchTarget(ctx, repo)
 		}
-		ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+		ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(&task))
 		if err != nil {
 			return "", err
 		}

@@ -165,7 +165,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
 	}

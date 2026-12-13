@@ -328,7 +328,7 @@ type reviewedPathsWorktrees struct {
 	calls int
 }
 
-func (w *reviewedPathsWorktrees) ReviewedPaths(context.Context, config.Repo, int, string, string) ([]string, error) {
+func (w *reviewedPathsWorktrees) ReviewedPaths(context.Context, config.Repo, int, int, string, string) ([]string, error) {
 	w.calls++
 	return w.paths, w.err
 }

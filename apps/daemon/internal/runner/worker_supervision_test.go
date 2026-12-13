@@ -119,7 +119,7 @@ func initTestRepoForActorWorktree(t *testing.T) (Worktrees, Workspace) {
 		Root:       filepath.Join(root, "wt"),
 		resolveURL: func(config.Repo) string { return remote },
 	}
-	ws, err := worktrees.Prepare(ctx, config.Repo{Repo: "ai-daming/demo", BaseBranch: "main"}, 1)
+	ws, err := worktrees.Prepare(ctx, config.Repo{Repo: "ai-daming/demo", BaseBranch: "main"}, 1, 1)
 	if err != nil {
 		t.Fatalf("Prepare() err = %v", err)
 	}

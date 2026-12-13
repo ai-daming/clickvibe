@@ -342,7 +342,7 @@ func (e *Engine) deliverOneLeadEdit(ctx context.Context, mc leadMetadataClient, 
 // Confirm the frozen candidate and base before a recovered write. Preserve
 // an unknown journal if the old candidate no longer qualifies for replay.
 func (e *Engine) verifyMetadataReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
 	}

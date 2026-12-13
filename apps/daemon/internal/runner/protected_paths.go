@@ -90,12 +90,12 @@ func (e *Engine) checkProtectedPaths(ctx context.Context, task *store.Task, repo
 // Movement of the destination branch does not change the reviewed paths.
 func (e *Engine) checkQueueProtectedPaths(ctx context.Context, task *store.Task, repo config.Repo) error {
 	reader, ok := e.Worktrees.(interface {
-		ReviewedPaths(context.Context, config.Repo, int, string, string) ([]string, error)
+		ReviewedPaths(context.Context, config.Repo, int, int, string, string) ([]string, error)
 	})
 	if !ok {
 		return changedFilesUnavailable(fmt.Errorf("reviewed Git paths reader is unavailable"))
 	}
-	paths, err := reader.ReviewedPaths(ctx, repo, task.IssueNumber, task.ReviewedBaseSHA, task.ReviewedSHA)
+	paths, err := reader.ReviewedPaths(ctx, repo, task.IssueNumber, taskDeliveryRound(task), task.ReviewedBaseSHA, task.ReviewedSHA)
 	if err != nil {
 		return changedFilesUnavailable(err)
 	}

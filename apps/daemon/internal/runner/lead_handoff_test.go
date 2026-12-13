@@ -37,7 +37,7 @@ type fakeWorktrees struct {
 	t *testing.T
 }
 
-func (f *fakeWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (f *fakeWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	f.t.Fatal("resume must not re-prepare a worktree")
 	return Workspace{}, errors.New("unexpected Prepare")
 }
