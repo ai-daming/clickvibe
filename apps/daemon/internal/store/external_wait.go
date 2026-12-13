@@ -565,7 +565,7 @@ func (s *Store) NoticeDueExternalWaits(ctx context.Context, now time.Time, horiz
 // its once-per-episode informational notice and whose GitHub comment
 // delivery is still live: not attempted, an unknown-outcome initial write,
 // or a claimed replay awaiting its read-back, ordered by task id for
-// deterministic processing. The query's wait_episode_json<>'' predicate
+// deterministic processing. The query's non-empty wait_episode_json predicate
 // bounds the scan in SQLite to rows carrying a live episode — parked or
 // mid-attempt tasks only, since recovery, terminal states and
 // deterministic pauses clear the episode together with its delivery state
