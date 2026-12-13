@@ -110,6 +110,46 @@ export function readExternalWait(value: unknown): ExternalWait | undefined {
 }
 
 /**
+ * `task.partial_delivery` overlay: the daemon's projection of a recorded,
+ * human-approved partial delivery. Present only when the human agreed that
+ * this round delivers only part of the source Issue; absent (or malformed —
+ * dropped) for every ordinary task. `turn_id` is the Lead turn that recorded
+ * the decision, `deferred` names the declared evidence the human agreed not
+ * to require this round (may be absent or empty), and `remaining` lists the
+ * acceptance work still open (Lead-written Markdown; absent until the first
+ * delivery). Display-only: a merged task carrying it is still terminal — the
+ * record never widens the state machine or the control policy.
+ */
+export interface PartialDelivery {
+  /** Lead turn that recorded the human's partial-delivery decision. */
+  turn_id: number
+  /** Declared evidence names the human agreed not to require this round. */
+  deferred?: string[] | undefined
+  /** Still-open acceptance work (Markdown), absent until the first delivery. */
+  remaining?: string | undefined
+}
+
+export function readPartialDelivery(value: unknown): PartialDelivery | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  if (
+    typeof raw.turn_id !== 'number' ||
+    !Number.isSafeInteger(raw.turn_id) ||
+    raw.turn_id <= 0 ||
+    (raw.deferred !== undefined &&
+      (!Array.isArray(raw.deferred) || raw.deferred.some((name) => typeof name !== 'string' || name === ''))) ||
+    (raw.remaining !== undefined && typeof raw.remaining !== 'string')
+  ) {
+    return undefined
+  }
+  return {
+    turn_id: raw.turn_id,
+    deferred: raw.deferred === undefined ? undefined : [...raw.deferred],
+    remaining: raw.remaining === '' ? undefined : (raw.remaining as string),
+  }
+}
+
+/**
  * The daemon persists the protected approval target as the redacted summary
  * of a validated base branch: a plain short ref ('release/v2'), a
  * credential-redacted marker ('release/[REDACTED]'), or the summarizer's

@@ -19,6 +19,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -1478,6 +1479,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if ref.state == stateMerged {
 		card.MergedTitle = oneLine(ref.title, executionMergedTitleMax)
 		card.PRURL = strings.TrimSpace(ref.prURL)
+		card.PartialDelivery = ref.partialDelivery
 	}
 
 	old := previous.IntakeCard
@@ -1900,7 +1902,7 @@ func waitCardSummary(wait daemonclient.ExternalWait) string {
 // from the persisted wait start.
 func autoResumeStepText(since, at time.Time) string {
 	minutes := int(at.Sub(since) / time.Minute)
-	if at.Sub(since) - time.Duration(minutes)*time.Minute > 0 {
+	if at.Sub(since)-time.Duration(minutes)*time.Minute > 0 {
 		minutes++
 	}
 	if minutes < 1 {
@@ -2015,7 +2017,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateReconcile:
 		final = "本轮执行暂停 · 等待人工核对"
 	case stateMerged:
-		final = "已合并交付"
+		final = feishu.MergedFinalText(task.PartialDelivery != nil)
 	case stateCancelled:
 		final = "任务已取消"
 	case stateQueued, stateWaitingDeps:

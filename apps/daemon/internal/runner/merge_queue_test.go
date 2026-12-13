@@ -40,11 +40,13 @@ func (q *fakeQueue) Submit(_ context.Context, req mergequeue.Request) (mergequeu
 // or trust hosted merge evidence.
 type queueGitHub struct {
 	issueState string
+	issueReads int
 	closeCalls int
 	lifecycle  int
 }
 
 func (g *queueGitHub) GetIssue(_ context.Context, r config.Repo, _ string) (issue.Issue, error) {
+	g.issueReads++
 	return issue.Issue{Repo: r.Repo, Number: 1, State: g.issueState}, nil
 }
 
@@ -331,6 +333,48 @@ func TestQueueMergeLandsAndClosesIssue(t *testing.T) {
 	}
 	if final.PRURL != task.PRURL || final.PRNumber != task.PRNumber {
 		t.Fatalf("terminal write lost the hosted PR identity: %+v", final)
+	}
+}
+
+// A partial delivery lands without touching the source Issue: the human
+// agreed that the merge leaves it open, so the landing neither reads nor
+// writes it and never journals a closure.
+func TestQueueMergeLandsPartialDeliveryWithoutIssueIO(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	record := &store.TaskPartialDelivery{TurnID: 4, Deferred: []string{"真实机构验收"}, Remaining: "- [ ] 真实机构验收"}
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.PartialDelivery = record
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		task.Revision = current.Revision
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task.PartialDelivery = record
+	before := f.host.issueState
+	if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
+		t.Fatalf("queue merge: %v", err)
+	}
+	if len(f.queue.requests) != 1 {
+		t.Fatalf("exactly one Submit expected, got %d", len(f.queue.requests))
+	}
+	if f.host.issueReads != 0 || f.host.closeCalls != 0 || f.host.issueState != before {
+		t.Fatalf("a partial delivery touched the source issue: reads=%d closes=%d state=%q",
+			f.host.issueReads, f.host.closeCalls, f.host.issueState)
+	}
+	final := f.load()
+	if final.State != store.Merged || final.PendingEffect != "" || final.PRNumber != task.PRNumber {
+		t.Fatalf("landing did not converge terminally: %+v", final)
+	}
+	if fmt.Sprint(final.PartialDelivery) != fmt.Sprint(record) {
+		t.Fatalf("landing lost the partial-delivery record: %+v", final.PartialDelivery)
 	}
 }
 

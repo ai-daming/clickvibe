@@ -2475,6 +2475,94 @@ func TestMergedCardLifecycleStatsGuards(t *testing.T) {
 	}
 }
 
+// TestMergedPartialDeliveryNoticeAndCard pins the partial-delivery wording
+// end to end (issue #478): a merged task carrying a partial_delivery record
+// announces the partial delivery — the PR merged, the source Issue stays
+// open — and its execution card closes with the partial-delivery final text
+// plus the partial flag on the persisted snapshot, while an ordinary merged
+// task keeps the completed-delivery wording and leaves the flag unset.
+func TestMergedPartialDeliveryNoticeAndCard(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		partial       bool
+		wantFinal     string
+		wantNotice    string
+		wantNoticeNot string
+	}{
+		{
+			name: "ordinary merged", wantFinal: "已合并交付",
+			wantNotice: "🎉 已合并交付，本次需求完成。", wantNoticeNot: "部分交付",
+		},
+		{
+			name: "partial delivery", partial: true, wantFinal: "已合并（部分交付）",
+			wantNotice: "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。", wantNoticeNot: "本次需求完成",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, st := newTestService(t, testRoute("compact"))
+			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+			running := testTask(stateRunning)
+			if err := st.UpdateBindingTask(ctx, testIssue, testNode, running.ID); err != nil {
+				t.Fatal(err)
+			}
+			// A merged final only renders onto an existing progress card; a
+			// merged task with no card history stays notice-only (issue #417).
+			ref := boundTaskRef(testRoute("compact"), binding, &running)
+			if err := svc.recordExecutionLine(ctx, ref, "1", "started", "", time.Time{}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			merged := testTask(stateMerged)
+			merged.Revision = running.Revision + 1
+			if tc.partial {
+				merged.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12, Remaining: "- [ ] 真实机构验收"}
+			}
+			client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
+						Task: merged, Runs: []daemonclient.TaskRun{{Role: "lead", DurationMS: 60_000}},
+					})
+				}),
+			})
+			svc.Owners[testRepo] = client
+			node := &nodeState{
+				client: client, taskIndex: make(map[string]taskRef),
+				revs: make(map[string]int64), progress: make(map[string]*progressWindow),
+			}
+			send := func(id, kind string, payload any) {
+				t.Helper()
+				data, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.handleEvent(ctx, node, daemonclient.Event{ID: id, Type: kind, Data: data}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send("2", "task.updated", running)
+			send("3", "task.updated", merged)
+
+			notice, err := st.OutboxItem(ctx, notifyKey(testIssue, "merged", ""))
+			if err != nil {
+				t.Fatalf("merged delivery notice: %v", err)
+			}
+			text := decodePayload(t, notice).Text
+			if !strings.Contains(text, tc.wantNotice) || strings.Contains(text, tc.wantNoticeNot) {
+				t.Fatalf("merged notice = %q, want %q without %q", text, tc.wantNotice, tc.wantNoticeNot)
+			}
+
+			_, card := latestExecutionCard(t, st, executionCardKey(testIssue))
+			if card.Text != tc.wantFinal {
+				t.Fatalf("merged final text = %q, want %q", card.Text, tc.wantFinal)
+			}
+			if card.IntakeCard == nil || card.IntakeCard.Phase != stateMerged || !card.IntakeCard.Finished ||
+				card.IntakeCard.PartialDelivery != tc.partial {
+				t.Fatalf("merged snapshot = %+v, want a finished merged card with partial=%t", card.IntakeCard, tc.partial)
+			}
+		})
+	}
+}
+
 func TestExecutionUsageOnlyProgressSnapshot(t *testing.T) {
 	svc, db := newTestService(t, testRoute("compact"))
 	anchor := executionCardKey(testIssue)

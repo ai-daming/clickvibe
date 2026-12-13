@@ -64,6 +64,9 @@ type Task struct {
 
 	ExternalMerge        *ExternalMerge        `json:"external_merge,omitempty"`
 	ReviewerVerification *ReviewerVerification `json:"-"`
+	// PartialDelivery is present while the human-agreed partial delivery of
+	// this round is in effect and stays on the merged task as its record.
+	PartialDelivery *TaskPartialDelivery `json:"partial_delivery,omitempty"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
@@ -73,7 +76,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
 	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation,
-	external_wait_json, wait_episode_json, wait_next_attempt_at`
+	external_wait_json, wait_episode_json, wait_next_attempt_at, partial_delivery_json`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -83,7 +86,7 @@ func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
 	var dependencies, steering, externalMerge, reviewerVerification string
-	var externalWait, waitEpisode string
+	var externalWait, waitEpisode, partialDelivery string
 	var waitDue int64
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
@@ -95,7 +98,7 @@ func readTask(row rowScanner) (Task, error) {
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
 		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
 		&task.ExecutionGeneration,
-		&externalWait, &waitEpisode, &waitDue)
+		&externalWait, &waitEpisode, &waitDue, &partialDelivery)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -124,6 +127,11 @@ func readTask(row rowScanner) (Task, error) {
 	}
 	if reviewerVerification != "" {
 		if err := decode("reviewer verification", reviewerVerification, &task.ReviewerVerification); err != nil {
+			return Task{}, err
+		}
+	}
+	if partialDelivery != "" {
+		if err := decode("partial delivery", partialDelivery, &task.PartialDelivery); err != nil {
 			return Task{}, err
 		}
 	}
@@ -356,6 +364,13 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 			return err
 		}
 	}
+	partialDelivery := ""
+	if task.PartialDelivery != nil {
+		partialDelivery, err = encode(task.PartialDelivery)
+		if err != nil {
+			return err
+		}
+	}
 	// A claim, phase transition, or pending operation change invalidates
 	// earlier execution snapshots, including round trips to the same values.
 	// The Lead wait and retained reply also keep ownership when they only
@@ -369,7 +384,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
-		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,
+		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,partial_delivery_json=?,
 		execution_generation=execution_generation+CASE
 			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
 			WHEN ? AND state=? AND resume_state='' THEN 0
@@ -383,7 +398,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
-		externalWait, waitEpisode, ns(task.WaitDue),
+		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery,
 		task.PendingEffect, task.ReconcileAction,
 		leadWait, Running, retainedReply, NeedsInput, Running,
 		task.State, task.ResumeState, task.ID, task.Revision).

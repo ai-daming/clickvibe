@@ -134,7 +134,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	// A natural reply can send work to Lead, but the same frozen
 	// candidate still belongs to the authorized takeover.
 	issueDigest := issueReviewDigest(liveIssue.Body)
-	requirements := redactReviewRequirements(review.Requirements(liveIssue.Body))
+	requirements := taskRequirements(task, liveIssue.Body)
 	binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen,
 		BaseBranch: repo.BaseBranch, IssueDigest: issueDigest}
 	previous, err := e.Store.PreviousReviewTakeover(ctx, task.ID, binding)
@@ -271,7 +271,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 		if issueReviewDigest(live.Body) != issueDigest {
 			return nil
 		}
-		requirements = review.Requirements(live.Body)
+		requirements = taskRequirements(task, live.Body)
 	}
 	waitedForApprovalChecks := false
 	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {

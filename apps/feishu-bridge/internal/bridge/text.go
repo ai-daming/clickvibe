@@ -169,6 +169,18 @@ func stateLabel(state string) string {
 	}
 }
 
+// stateLabelFor renders the label a hint quotes for a task state: a merged
+// task carrying a partial-delivery record (issue #478) reads 已合并，部分交付
+// — the PR merged, but the round ended with the source Issue still open and
+// the requirement not finished. The hints wrap the label, so it carries no
+// parentheses of its own.
+func stateLabelFor(state string, partialDelivery bool) string {
+	if state == stateMerged && partialDelivery {
+		return "已合并，部分交付"
+	}
+	return stateLabel(state)
+}
+
 const (
 	// maxFeishuText is the hard per-message limit (design §4).
 	maxFeishuText = 3500

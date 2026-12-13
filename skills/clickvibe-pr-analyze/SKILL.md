@@ -34,6 +34,14 @@ For local pre-PR ClickVibe deliveries, save under `~/.clickvibe/pr-reports/local
   - `UNKNOWN`: unresolved, never equivalent to clean
 - If the candidate head or base moves mid-review, or the metadata source cannot be validated, never mix evidence across heads and never reuse coverage computed against stale refs: standalone reviews refresh live facts themselves; in Daemon mode report the stale/unverifiable evidence and leave refreshing and final gating to the Daemon.
 
+### 2.1 Partial delivery（部分交付）
+
+A PR description that starts with `Refs #<issue>` and carries the quoted `**部分交付 / Partial delivery**` statement is a human-agreed partial delivery: the merge intentionally leaves the source Issue open.
+
+- Do not report the work listed under `剩余验收事项 / Remaining acceptance work`, or the source Issue staying open, as a defect or a missing result.
+- Evidence the review prompt names as deferred（人已同意本轮不再必需的 `- CI:` / `- Manual:` 证据）must not be demanded this round; every other declared requirement is still required.
+- Do report `CHANGES_REQUIRED` when the description misstates the scope — work the candidate does not deliver is missing from the remaining list, or work it does deliver is listed there — or when the description closes the source Issue with a closing keyword（`Closes/Fixes/Resolves #<issue>`）.
+
 ## 3. First-review vs Re-review & Circuit Breaker Preflight
 
 Determine the mode explicitly:

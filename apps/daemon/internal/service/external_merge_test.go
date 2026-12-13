@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -90,6 +91,67 @@ func TestExternalMergeReviewRecoveryRuntime(t *testing.T) {
 	t.Logf("feedback ticks=%d, lifecycle reads=%d, remote=%s, task=%s", ticks, reads, pr.State, got.State)
 	if ticks != 3 || reads != 2 || got.State != store.Merged {
 		t.Fatalf("after PR #616 merged: task state=%s, want %s", got.State, store.Merged)
+	}
+}
+
+// A PR that merges outside the daemon settles a partial delivery like any
+// other merged PR: the record survives, which is what keeps the Issue
+// labelled as partially delivered, and the Issue is never written.
+func TestExternalMergeKeepsPartialDeliveryRecord(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repo := config.Repo{Repo: "fixture/mamamate", Enabled: true, BaseBranch: "main"}
+	cfg := configForTest()
+	cfg.Repos = []config.Repo{repo}
+	rt, db := newTestRuntime(t, cfg)
+	rt.Interval = time.Millisecond
+	task := commitTask(t, db, repo.Repo, 611, store.Reviewing)
+	if _, err := db.BindBaseBranch(ctx, task.ID, "release"); err != nil {
+		t.Fatal(err)
+	}
+	record := &store.TaskPartialDelivery{TurnID: 9, Deferred: []string{"真实机构验收"}, Remaining: "- [ ] 真实机构验收"}
+	task, err := db.UpdateTask(ctx, task.ID, store.Reviewing, func(task *store.Task) error {
+		task.PRNumber, task.PRURL, task.Branch = 626, "https://github.com/fixture/mamamate/pull/626", "cv/611"
+		task.PartialDelivery = record
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAttention(ctx, task.ID, store.Reviewing, store.Reconcile, store.AttentionReconcile, "Review recovery is waiting for human input."); err != nil {
+		t.Fatal(err)
+	}
+	pr := merge.PullRequest{Number: 626, URL: task.PRURL, HeadBranch: task.Branch, BaseBranch: "release", SameRepositoryHead: true,
+		HeadSHA: externalHead, State: "merged", MergeCommitOID: externalCommit}
+	// The fixture has no Issue writer or reader: any Issue operation fails.
+	host := externalPRFixture{read: func(_ context.Context, route config.Repo, number int) (merge.PullRequest, error) {
+		if route.Repo != repo.Repo || number != 626 {
+			t.Fatalf("lifecycle read route=%+v, PR=%d", route, number)
+		}
+		return pr, nil
+	}}
+	engine := runner.Engine{Store: db, ResolveRepo: rt.Repos.Resolve, GitHub: host}
+	rt.ObserveExternalMerge = engine.ObserveExternalMerge
+	ticks := 0
+	rt.Feedback = func(context.Context) error {
+		ticks++
+		if ticks == 3 {
+			cancel()
+		}
+		return nil
+	}
+	rt.observe(ctx)
+	got, err := db.Task(t.Context(), task.ID)
+	if err != nil || ticks != 3 || got.State != store.Merged {
+		t.Fatalf("after PR #626 merged: task=%+v ticks=%d, error=%v", got, ticks, err)
+	}
+	if !reflect.DeepEqual(got.PartialDelivery, record) || got.ExternalMerge == nil ||
+		got.ExternalMerge.Source != store.ExternalMergeSource {
+		t.Fatalf("external merge lost the partial-delivery record or its own evidence: record=%+v external=%+v",
+			got.PartialDelivery, got.ExternalMerge)
+	}
+	if target, _ := taskLifecycleTarget(got); target != partialDeliveryLabel.name {
+		t.Fatalf("externally merged partial delivery projects label %q, want %q", target, partialDeliveryLabel.name)
 	}
 }
 

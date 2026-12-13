@@ -168,6 +168,13 @@ func IsNoChangesConfirmation(text string) bool {
 	return text == "无需继续改动，结单" || text == "暂不修复"
 }
 
+// IsPartialDeliveryWithdrawal is the exact human vocabulary that ends a
+// partial delivery. Withdrawing lets the next merge close the source Issue
+// again, so it is held to the human's own words like a no-changes closure.
+func IsPartialDeliveryWithdrawal(text string) bool {
+	return text == "取消部分交付"
+}
+
 func (tx *Tx) LatestLeadReply(taskID string) (LeadReply, error) {
 	return tx.latestLeadReply(taskID, " AND status IN ('pending','delivered')")
 }

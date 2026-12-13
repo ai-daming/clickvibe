@@ -26,6 +26,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// partialDeliveryReply is the human's agreement in the partial-delivery
+// scenario of TestDeliveryLocalGit.
+const partialDeliveryReply = "同意本轮部分交付，真实机构验收留到下一轮"
+
 type fakePRHost struct {
 	branchHead         func(string) string
 	onRead             func()
@@ -40,6 +44,7 @@ type fakePRHost struct {
 	loseMerge          bool
 	failChecks         bool
 	issueState         string
+	issueBody          string
 	issueIsPR          bool
 	issueClosedByMerge bool
 	issueCloseCalls    int
@@ -54,7 +59,7 @@ func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (disco
 	if state == "" {
 		state = "open"
 	}
-	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: state,
+	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: state, Body: h.issueBody,
 		IsPullRequest: h.issueIsPR}, nil
 }
 
@@ -224,6 +229,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		autoClosed     bool
 		sealOnMerge    bool
 		wrongMergeHead bool
+		partial        bool
 	}{
 		{name: "manual-approval", mode: "manual"},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -234,6 +240,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "recover-interrupted-lead", mode: "auto-if-green", interruptCall: 1},
 		{name: "recover-interrupted-review-rework", mode: "auto-if-green", interruptCall: 2},
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
+		{name: "partial-delivery-keeps-source-issue-open", mode: "auto-if-green", partial: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
 		{name: "review-wait-returns-to-lead-before-review", mode: "auto-if-green", reviewWait: true},
@@ -280,6 +287,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 				origin:     origin, git: git,
 				loseMerge: scenario.lostMerge, loseEdit: scenario.lostBodyEdit, failChecks: scenario.ciAction != "",
 				issueClosedByMerge: scenario.autoClosed}
+			if scenario.partial {
+				remote.issueBody = "## Verification\n- Manual: 真实机构验收 | ./verify-real-tenant.sh\n"
+			}
 			if scenario.ciAction != "" {
 				remote.pr.Checks = []merge.CheckEvidence{
 					{Name: "build and typecheck", Conclusion: "FAILURE"},
@@ -320,6 +330,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			const leadSession = "8fbce9cb-bff9-4c5e-8aa2-b08809daf18c"
 			var leadCalls, reviews int
+			var closingSHA string
 			var cleaned int
 			var leadDir string
 			var reviewDirs []string
@@ -364,6 +375,68 @@ func TestDeliveryLocalGit(t *testing.T) {
 						}
 						if scenario.asks && !strings.Contains(req.Prompt, "Use the fixed outcome") {
 							return Result{}, errors.New("the human answer was not supplied to the resumed Lead")
+						}
+						if scenario.partial && leadCalls == 1 {
+							// Before any decision every declared requirement is verified.
+							if !strings.Contains(req.Prompt, `"identifier":"真实机构验收","command":"./verify-real-tenant.sh"`) {
+								return Result{}, errors.New("the Lead was not asked to verify the declared manual evidence before any decision")
+							}
+							return Result{Text: `{"status":"needs_input","question":"真实机构验收需要真实环境，本轮是否按部分交付？"}`}, nil
+						}
+						if scenario.partial && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, partialDeliveryReply) {
+								return Result{}, errors.New("the human's agreement was not supplied to the resumed Lead")
+							}
+							if strings.Contains(req.Prompt, "A partial delivery is in effect") {
+								return Result{}, errors.New("the reminder preceded the recorded decision")
+							}
+							// Only evidence the Issue declares can be deferred.
+							return Result{Text: `{"status":"answer","summary":"本轮按部分交付。","delivery_decision":"partial","deferred_evidence":["真实机构 验收"],"continue_work":true}`}, nil
+						}
+						if scenario.partial && leadCalls == 3 {
+							if !strings.Contains(req.Prompt, "deferred_evidence must name evidence the Issue declares (真实机构 验收 is not declared)") {
+								return Result{}, errors.New("the undeclared evidence name was not explained to the Lead")
+							}
+							return Result{Text: `{"status":"answer","summary":"本轮按部分交付。","delivery_decision":"partial","deferred_evidence":["真实机构验收"],"continue_work":true}`}, nil
+						}
+						// Three refused verdicts in a row pause the task, so this scenario
+						// spends its two on the evidence name and on the commit below; a done
+						// without the declaration is refused by the controller tests.
+						if scenario.partial && leadCalls == 4 &&
+							!strings.Contains(req.Prompt, "The human's partial-delivery decision was recorded in turn 3") {
+							return Result{}, errors.New("the recorded decision was not confirmed to the Lead")
+						}
+						if scenario.partial && leadCalls == 5 &&
+							!strings.Contains(req.Prompt,
+								"commit "+closingSHA+" carries a closing keyword for the source Issue #1, and a partial delivery leaves it open") {
+							return Result{}, errors.New("a commit that would close the source Issue was not refused before publishing")
+						}
+						if scenario.partial && leadCalls >= 4 && !strings.Contains(req.Prompt,
+							"A partial delivery is in effect: the human agreed in Lead turn 2.") {
+							return Result{}, errors.New("a Lead turn after the recorded decision lost its reminder")
+						}
+						if scenario.partial && (leadCalls == 4 || leadCalls == 5) {
+							// A commit message closes the Issue as surely as the description
+							// does, and a published history is never rewritten: the done is
+							// refused until the commit refers to the Issue without a closing
+							// keyword.
+							if err := os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("first slice\n"), 0600); err != nil {
+								return Result{}, err
+							}
+							git(req.WorkDir, "add", ".")
+							identity := []string{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false"}
+							if leadCalls == 4 {
+								git(req.WorkDir, append(identity, "commit", "-m", "feat: first slice (fixes #1)")...)
+								closingSHA = git(req.WorkDir, "log", "-1", "--format=%h")
+							} else {
+								git(req.WorkDir, append(identity, "commit", "--amend", "-m", "feat: first slice (refs #1)")...)
+							}
+							result, err := json.Marshal(leadResult{Status: "done", Summary: deliverySummary,
+								PartialDelivery: &leadPartialDelivery{Remaining: "- [ ] 真实机构验收"}})
+							if err != nil {
+								return Result{}, err
+							}
+							return Result{Text: string(result)}, nil
 						}
 						path := filepath.Join(req.WorkDir, "readme.txt")
 						if scenario.interruptCall > 0 && leadCalls == scenario.interruptCall+1 {
@@ -439,6 +512,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 							if !strings.Contains(req.Prompt, "review verdict") {
 								return Result{}, errors.New("the review verdict was not supplied to the resumed Lead")
 							}
+							// The rework Lead starts after the decision was recorded: the
+							// verification context of that start no longer asks for the
+							// deferred evidence.
+							if scenario.partial && strings.Contains(req.Prompt, `"command":"./verify-real-tenant.sh"`) {
+								return Result{}, errors.New("a Lead started after the recorded decision still verifies the deferred evidence")
+							}
 						}
 						if scenario.reviewCap {
 							patch = fmt.Sprintf("review-attempt-%d\n", leadCalls)
@@ -452,6 +531,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 						verdict := leadResult{Status: "done", Summary: deliverySummary}
 						if scenario.bodyOnly {
 							verdict.PRBody, patch = description(), "draft\n"
+						}
+						if scenario.partial {
+							verdict.PartialDelivery = &leadPartialDelivery{Remaining: "- [ ] 真实机构验收"}
 						}
 						result, err := json.Marshal(verdict)
 						if err != nil {
@@ -477,6 +559,23 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 						}
 						expectedBody := "Closes #1\n\n" + description()
+						if scenario.partial {
+							expectedBody = "Refs #1\n\n" +
+								"> **部分交付 / Partial delivery** — 本 PR 合并后不关闭 #1，来源 Issue 保持打开。\n" +
+								">\n" +
+								"> **剩余验收事项 / Remaining acceptance work**（人已确认本轮不交付）:\n" +
+								">\n" +
+								"> - [ ] 真实机构验收\n\n" + description()
+							if !strings.Contains(req.Prompt, "This PR is a partial delivery the human agreed to") ||
+								strings.Contains(req.Prompt, "provide a `manual_evidence` entry") {
+								return Result{}, errors.New("the reviewer was not told about the agreed partial delivery and its deferred evidence")
+							}
+							// The published history is the reworded one.
+							history := git(req.WorkDir, "log", "--format=%B", remote.pr.BaseSHA+".."+head)
+							if !strings.Contains(history, "first slice (refs #1)") || strings.Contains(strings.ToLower(history), "fixes #1") {
+								return Result{}, errors.New("the reviewed candidate does not carry the reworded history:\n" + history)
+							}
+						}
 						if remote.pr.Body != expectedBody || !strings.Contains(req.Prompt, "PR Title: Update docs\nPR Body:\n"+expectedBody+"\n\nFrozen base SHA:") {
 							return Result{}, errors.New("the delivered PR title and body are missing from the frozen review prompt")
 						}
@@ -517,7 +616,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					t.Fatalf("claim: %v %v", found, err)
 				}
 				var replyDone chan error
-				if scenario.asks && leadCalls == 0 {
+				if (scenario.asks || scenario.partial) && leadCalls == 0 {
 					replyDone = make(chan error, 1)
 					watch, stop := db.WatchTask(task.ID)
 					go func() {
@@ -539,7 +638,11 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 						}
 						err := db.Change(ctx, func(tx *store.Tx) error {
-							_, err := hitl.Apply(ctx, tx, task.ID, "reply", "control_api", []byte(`{"text":"Use the fixed outcome"}`))
+							reply := `{"text":"Use the fixed outcome"}`
+							if scenario.partial {
+								reply = `{"text":"` + partialDeliveryReply + `"}`
+							}
+							_, err := hitl.Apply(ctx, tx, task.ID, "reply", "control_api", []byte(reply))
 							return err
 						})
 						if err == nil {
@@ -781,12 +884,26 @@ func TestDeliveryLocalGit(t *testing.T) {
 			if final.State != store.Merged || final.PendingEffect != "" || remote.published != 1 || remote.merged != 1 || final.ReviewRounds != wantRounds {
 				t.Fatalf("final=%+v PRs=%d merges=%d", final, remote.published, remote.merged)
 			}
-			wantCloses := 1
+			wantCloses, wantIssueState := 1, "closed"
 			if scenario.autoClosed {
 				wantCloses = 0
 			}
-			if remote.issueCloseCalls != wantCloses || remote.issueState != "closed" {
-				t.Fatalf("source issue state=%s, close calls=%d, want closed with %d calls", remote.issueState, remote.issueCloseCalls, wantCloses)
+			if scenario.partial {
+				// The human agreed that this round leaves the Issue open: the
+				// merge neither read nor wrote it, and the record survives.
+				// The fixture leaves an Issue nobody touched unstated; it reads
+				// as open.
+				wantCloses, wantIssueState = 0, ""
+				record := final.PartialDelivery
+				// The record names the turn that carried the human's reply (the
+				// second), not the turn that wrote the decision down (the third).
+				if record == nil || strings.Join(record.Deferred, "|") != "真实机构验收" ||
+					record.Remaining != "- [ ] 真实机构验收" || record.TurnID != 2 || leadCalls != 6 || reviews != 2 {
+					t.Fatalf("merged task lost the partial-delivery record: %+v (Lead calls %d, reviews %d)", record, leadCalls, reviews)
+				}
+			}
+			if remote.issueCloseCalls != wantCloses || remote.issueState != wantIssueState {
+				t.Fatalf("source issue state=%s, close calls=%d, want %s with %d calls", remote.issueState, remote.issueCloseCalls, wantIssueState, wantCloses)
 			}
 			if scenario.sealOnMerge {
 				select {
@@ -798,6 +915,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 			wantCleaned := leadCalls
 			if scenario.asks {
 				wantCleaned--
+			}
+			if scenario.partial {
+				// The reply resumes the same controller and the rejections
+				// only nudge its session: one endpoint for the six turns up
+				// to the first accepted done, one for the review feedback.
+				wantCleaned = 2
 			}
 			if cleaned != wantCleaned {
 				t.Fatalf("task endpoints cleaned %d times, want %d", cleaned, wantCleaned)

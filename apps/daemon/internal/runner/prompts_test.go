@@ -55,28 +55,62 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 // A Lead that is only told to omit the closing line cannot know who writes
 // it or who closes the Issue, and asks a person to delete it by hand. Work
 // the merge would bury in a closed Issue is raised once, before done, and
-// only work nothing else in the pipeline can settle.
+// only work nothing else in the pipeline can settle; the human then tracks it
+// in a follow-up Issue or agrees to a partial delivery that keeps the source
+// Issue open.
 func TestLeadPromptStatesWhoClosesTheSourceIssue(t *testing.T) {
 	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
 	issue := discovery.Issue{Repo: repo.Repo, Number: 7, Title: "Fixture", Body: "Fix it.", State: "open"}
 	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
 	for _, want := range []string{
-		`Omit the issue-closing line: the daemon publishes the PR description with "Closes #<issue>" as its fixed first line`,
-		// Both reasons a hand edit is pointless: a later delivery writes the
-		// line back, and the merge closes the Issue whatever it says.
-		"Never ask anyone to edit or remove that line: a later delivery writes it back, and a merge the daemon performs closes the source Issue whatever the description says",
-		// The question is bounded to work neither the task nor the review gate
-		// can settle, and asked only until the human has decided once.
-		"So acceptance work that neither the task can deliver nor the review gate can settle (for example a check that needs an environment or a counterpart only a person can arrange) must not be left in the source Issue",
-		"when the human has not yet decided how it is tracked, do not return done yet",
-		"raise it as a needs_input decision on how it is tracked and ask the human to open a follow-up Issue, which you cannot create",
+		// An ordinary delivery keeps its closing line and its closure; only a
+		// partial delivery is exempt from each.
+		`Omit the issue-closing line: the daemon publishes the PR description, with "Closes #<issue>" as its fixed first line unless a partial delivery is in effect`,
+		"Never ask anyone to edit or remove the PR description: a later delivery writes it back",
+		"A merge the daemon performs closes the source Issue whatever the description says, again unless a partial delivery is in effect",
+		// The question is bounded to work nothing in the pipeline can settle,
+		// and asked before done.
+		"When acceptance work cannot be delivered this round (for example a check that needs an environment or a counterpart only a person can arrange), do not return done yet and do not leave it untracked",
+		"raise it as a needs_input decision on how it is tracked",
+		// The human picks how the work is tracked.
+		"The human has two ways to track it. Either the human opens a follow-up Issue, which you cannot create",
+		// A partial delivery is recorded only on the answer to the human's own
+		// reply, with the evidence the human agreed to defer, and can be withdrawn.
+		"Or the human agrees to a partial delivery, which keeps the source Issue open for the remaining work: on the answer to that reply return",
+		`{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}`,
+		"naming each declared CI or Manual evidence the human agreed not to require this round",
+		// The human's agreement already lets the work go on: recording it
+		// must not park the task on its question again.
+		"and keep working",
+		// A withdrawal lets the next merge close the Issue again: it stands on
+		// the human's exact words, never on a reading of another reply.
+		`Use "delivery_decision":"complete" when the human withdraws that agreement`,
+		"only when the human's reply bound to that turn is exactly 取消部分交付",
+		// Every later done declares the work that remains; the daemon then
+		// publishes and merges without closing the Issue.
+		"While the agreement is in effect every done verdict must also declare",
+		`{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}}`,
+		"the daemon then publishes the PR without a closing line and leaves the source Issue open after the merge",
+		// GitHub also closes an Issue from a commit message, and a published
+		// history is never rewritten.
+		"Never write a closing keyword for the source Issue in pr_body, in remaining or in a commit message",
+		"the daemon never force-pushes a reworded history",
+		`Have every commit refer to the Issue as "Refs #<issue>"`,
 		// The Issue-body change keeps the existing authorization rules, and only
 		// a follow-up Issue the human opened is named, without closing it.
 		"An Issue-body change the human's reply explicitly authorizes follows the existing authorization rules",
 		"Name a follow-up Issue the human has opened in pr_body as a plain reference, without a closing keyword",
+		"Keep private human replies and steering out of pr_body, summary and remaining",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lead prompt is missing guidance on the closing line and the source Issue %q", want)
+		}
+	}
+	// The two partial-delivery shapes are daemon-owned vocabulary: the
+	// rejection nudges quote exactly what the prompt documents.
+	for _, shape := range []string{leadShapeAnswerPartial, leadShapeDonePartial} {
+		if !strings.Contains(prompt, shape) {
+			t.Fatalf("lead prompt does not document the verdict shape %s", shape)
 		}
 	}
 }

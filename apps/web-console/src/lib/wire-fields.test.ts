@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { readAttentionRefs, readBranchMarker, readBranchName, readExternalWait, readTaskBranches } from './wire-fields'
+import {
+  readAttentionRefs,
+  readBranchMarker,
+  readBranchName,
+  readExternalWait,
+  readPartialDelivery,
+  readTaskBranches,
+} from './wire-fields'
 
 describe('readBranchName', () => {
   it('accepts short refs and rejects globs, option-like, ref-like and dotted names', () => {
@@ -266,6 +273,57 @@ describe('readExternalWait', () => {
     expect(readExternalWait(invalid.at(-1))).toEqual(WAIT)
     for (const value of invalid.slice(0, -1)) {
       expect(readExternalWait(value)).toBeUndefined()
+    }
+  })
+})
+
+describe('readPartialDelivery (issue #478)', () => {
+  const PARTIAL = {
+    turn_id: 12,
+    deferred: ['真实机构验收'],
+    remaining: '- [ ] 真实第二家机构全链路端到端验收\n- [ ] 礼玥实际环境核心流程回归',
+  }
+
+  it('accepts the producer shape and keeps absent optional fields absent', () => {
+    expect(readPartialDelivery(PARTIAL)).toEqual(PARTIAL)
+    // deferred may be absent or empty; remaining is absent until the first
+    // delivery. An empty remaining string is not an absent field on the wire,
+    // but it carries nothing to display, so it degrades to absent.
+    expect(readPartialDelivery({ turn_id: 3 })).toEqual({ turn_id: 3, deferred: undefined, remaining: undefined })
+    expect(readPartialDelivery({ turn_id: 3, deferred: [] })).toEqual({
+      turn_id: 3,
+      deferred: [],
+      remaining: undefined,
+    })
+    expect(readPartialDelivery({ ...PARTIAL, remaining: '' })).toEqual({ ...PARTIAL, remaining: undefined })
+    // Extra unknown fields ride along with a valid shape.
+    expect(readPartialDelivery({ ...PARTIAL, future_field: true })).toEqual(PARTIAL)
+  })
+
+  it('treats an absent record as absent', () => {
+    expect(readPartialDelivery(undefined)).toBeUndefined()
+  })
+
+  it('drops malformed records so the task renders as the ordinary delivery', () => {
+    const invalid = [
+      null,
+      12,
+      'partial',
+      ['partial'],
+      {},
+      { turn_id: '12' },
+      { turn_id: 0 },
+      { turn_id: -1 },
+      { turn_id: 1.5 },
+      { turn_id: Number.MAX_SAFE_INTEGER + 1 },
+      { ...PARTIAL, deferred: '真实机构验收' },
+      { ...PARTIAL, deferred: [42] },
+      { ...PARTIAL, deferred: [''] },
+      { ...PARTIAL, remaining: 42 },
+      { ...PARTIAL, turn_id: undefined },
+    ]
+    for (const value of invalid) {
+      expect(readPartialDelivery(value)).toBeUndefined()
     }
   })
 })

@@ -104,7 +104,13 @@ type leadResult struct {
 	ContinueWork        bool             `json:"continue_work,omitempty"`
 	GitHubEdits         *leadGitHubEdits `json:"github_edits,omitempty"`
 	GitHubAuthorization *[]string        `json:"github_authorization,omitempty"`
-	turnID              int64
+	// DeliveryDecision and DeferredEvidence record the human's partial
+	// delivery decision on an answer; PartialDelivery declares the work that
+	// remains on a done verdict while that decision is in effect.
+	DeliveryDecision string               `json:"delivery_decision,omitempty"`
+	DeferredEvidence []string             `json:"deferred_evidence,omitempty"`
+	PartialDelivery  *leadPartialDelivery `json:"partial_delivery,omitempty"`
+	turnID           int64
 }
 
 // errTaskParked signals that the controller parked the task for a drain at
@@ -220,6 +226,9 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	// it alone; a later phase re-publishes them from its own reads.
 	defer clearLeadSnapshotProofs(task.ID)
 	var prompt, verificationDigest string
+	// declaredEvidence is nil on hot takeover: that controller cannot check a
+	// deferred evidence name against the Issue's declarations.
+	var declaredEvidence []review.Requirement
 	if issue != nil {
 		identityValid := validateReviewIssue(*issue, task, repo) == nil
 		if identityValid {
@@ -234,16 +243,27 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		}
 		candidate := verification.Candidate{Commit: before, IssueDigest: verificationDigest}
 		prompt += e.observeCandidateVerification(ctx, task.ID, ws.Dir, candidate,
-			redactReviewRequirements(review.Requirements(issue.Body)), nil).prompt()
+			taskRequirements(task, issue.Body), nil).prompt()
+		if identityValid {
+			declaredEvidence = review.Requirements(issue.Body)
+		}
 	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
-		DrainMode:               e.DrainMode,
-		LogRoot:                 e.LogRoot,
-		Detached:                det,
-		Adopted:                 adopted,
-		CheckPendingDelivery:    checkPendingDelivery,
-		Ready:                   ready,
+		DrainMode:            e.DrainMode,
+		LogRoot:              e.LogRoot,
+		Detached:             det,
+		Adopted:              adopted,
+		CheckPendingDelivery: checkPendingDelivery,
+		Ready:                ready,
+		DeclaredEvidence:     declaredEvidence,
+		LeadClosingCommits: func(commitCtx context.Context, base string, issueNumber int) ([]string, error) {
+			w, ok := e.Worktrees.(*Worktrees)
+			if !ok {
+				return nil, errLeadCandidateUnavailable
+			}
+			return w.LeadClosingCommits(commitCtx, ws, base, issueNumber)
+		},
 		LeadSessionDir:          filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
 		LeadPrompt:              prompt,
 		LeadBefore:              before,
@@ -869,6 +889,9 @@ func validateLeadVerdict(res leadResult) error {
 	}
 	if res.ContinueWork && res.Status != "answer" {
 		return &leadVerdictRejectionError{reason: "continue_work requires an answer verdict", shape: leadShapeAnswer}
+	}
+	if err := validateLeadDeliveryProperties(res); err != nil {
+		return err
 	}
 	switch res.Status {
 	case "done":

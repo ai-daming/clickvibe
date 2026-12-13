@@ -244,6 +244,11 @@ type IntakeCard struct {
 	// Merged statistics appear between the title and collapsed detail panel.
 	MergedTiming string `json:"merged_timing,omitempty"`
 	MergedTokens string `json:"merged_tokens,omitempty"`
+	// PartialDelivery marks a merged snapshot of a partial delivery (issue
+	// #478): the PR merged but the source Issue stays open and work remains.
+	// Optional with omitempty so legacy persisted payloads decode unchanged
+	// and keep rendering the ordinary completed-delivery wording.
+	PartialDelivery bool `json:"partial_delivery,omitempty"`
 	// Groups carries the per-actor rolling detail windows of issue #288:
 	// Lead, every worker and the reviewer each keep their own bounded list
 	// of detailed activities instead of interleaving in ExecutionSteps.

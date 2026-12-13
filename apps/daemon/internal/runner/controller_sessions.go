@@ -397,6 +397,9 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 			digest = *refreshedDigest
 		}
 		prompt += c.leadWorkerHandoff(messages, digest)
+		// A recorded partial delivery changes what every later done verdict
+		// must declare, so each Lead turn carries the reminder.
+		prompt += partialDeliveryContext(&c.task)
 	}
 	if rt.turn == nil {
 		var recap bool

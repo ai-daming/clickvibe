@@ -373,8 +373,31 @@ func TestLifecycleTargetMappings(t *testing.T) {
 			t.Errorf("state %q maps to unmanaged label %q", c.state, target)
 		}
 	}
-	if len(managedLabels) != 6 {
-		t.Errorf("machine-managed vocabulary = %d labels, want exactly 6", len(managedLabels))
+	if len(managedLabels) != 7 {
+		t.Errorf("machine-managed vocabulary = %d labels, want exactly 7", len(managedLabels))
+	}
+	// A merged partial delivery is the one merged task whose Issue stays
+	// open: its label wins over how the PR was merged, and no other state
+	// changes its label.
+	external := &store.ExternalMerge{Source: store.ExternalMergeSource}
+	partial := &store.TaskPartialDelivery{TurnID: 3}
+	for _, c := range []struct {
+		task store.Task
+		want string
+	}{
+		{store.Task{State: store.Merged}, "clickvibe:merged"},
+		{store.Task{State: store.Merged, ExternalMerge: external}, "clickvibe:externally-merged"},
+		{store.Task{State: store.Merged, PartialDelivery: partial}, "clickvibe:partial"},
+		{store.Task{State: store.Merged, ExternalMerge: external, PartialDelivery: partial}, "clickvibe:partial"},
+		{store.Task{State: store.Running, PartialDelivery: partial}, "clickvibe:in-progress"},
+		{store.Task{State: store.NeedsInput, PartialDelivery: partial}, "clickvibe:blocked"},
+		{store.Task{State: store.Cancelled, PartialDelivery: partial}, ""},
+	} {
+		target, known := taskLifecycleTarget(c.task)
+		if !known || target != c.want {
+			t.Errorf("taskLifecycleTarget(%s, partial=%t, external=%t) = (%q, %t), want %q",
+				c.task.State, c.task.PartialDelivery != nil, c.task.ExternalMerge != nil, target, known, c.want)
+		}
 	}
 	for _, def := range bootstrapDefs {
 		if len(def.color) != 6 || def.description == "" {
@@ -417,7 +440,7 @@ func TestBootstrapPreservesExistingDefinitionsMixedCase(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"clickvibe:in-progress", "clickvibe:ready-to-merge", "clickvibe:blocked",
-		"clickvibe:merged", "clickvibe:externally-merged", "clickvibe:ignore"} {
+		"clickvibe:merged", "clickvibe:externally-merged", "clickvibe:partial", "clickvibe:ignore"} {
 		if client.exactCount(labelCallID("ensure", "fixture/labels", want)) != 1 {
 			t.Errorf("missing definition %s was not created (mixed-case alias must not satisfy the canonical name)", want)
 		}
@@ -585,13 +608,22 @@ func TestFullPassProjectsCurrentStatesAndCleansCancelled(t *testing.T) {
 		"Bug", "clickvibe:ignore", "clickvibe:ignored")
 	transitionTask(t, db, cancelled, store.Queued, store.Cancelled)
 	commitTask(t, db, "fixture/labels", 11, "future_state")
+	// A merged partial delivery replaces both merged labels on its Issue.
+	partial := commitTask(t, db, "fixture/labels", 12, store.Merged)
+	if _, err := db.UpdateTask(context.Background(), partial.ID, store.Merged, func(task *store.Task) error {
+		task.PartialDelivery = &store.TaskPartialDelivery{TurnID: 4, Remaining: "- [ ] 其余"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client.setIssueLabels("fixture/labels", 12, "clickvibe:merged", "clickvibe:externally-merged")
 
 	projector.fallback(context.Background())
 
 	want := map[int]string{
 		1: "clickvibe:queued", 2: "clickvibe:queued", 3: "clickvibe:in-progress", 4: "clickvibe:in-progress",
 		5: "clickvibe:in-progress", 6: "clickvibe:ready-to-merge", 7: "clickvibe:blocked",
-		8: "clickvibe:blocked", 9: "clickvibe:merged",
+		8: "clickvibe:blocked", 9: "clickvibe:merged", 12: "clickvibe:partial",
 	}
 	for number, label := range want {
 		got := client.currentIssueLabels("fixture/labels", number)

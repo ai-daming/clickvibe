@@ -138,7 +138,7 @@ func (e *Engine) checkReviewContract(ctx context.Context, task *store.Task, repo
 		// Legacy approvals cannot prove that newly declared requirements
 		// belonged to the review. Preserve the old path for Issues with
 		// no machine-verifiable requirements.
-		requirements := redactReviewRequirements(review.Requirements(live.Body))
+		requirements := taskRequirements(task, live.Body)
 		if len(requirements) == 0 {
 			return true, nil
 		}
@@ -159,7 +159,7 @@ func (e *Engine) checkReviewContract(ctx context.Context, task *store.Task, repo
 		if !landing {
 			return true, nil
 		}
-		requirements := review.Requirements(live.Body)
+		requirements := taskRequirements(task, live.Body)
 		if len(requirements) == 0 && task.ReviewReport != "" {
 			return true, nil
 		}

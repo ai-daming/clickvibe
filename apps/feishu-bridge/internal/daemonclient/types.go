@@ -72,6 +72,13 @@ type Task struct {
 	// external dependency recovered. Older daemons omit the field entirely.
 	ExternalWait *ExternalWait `json:"external_wait,omitempty"`
 
+	// PartialDelivery is present only when the human agreed that this round
+	// delivers part of the Issue (issue #478). A merged task carrying it
+	// means the PR merged, the source Issue stays open and work remains —
+	// never that the requirement is finished. Older daemons omit the field
+	// entirely, leaving the pointer nil (ordinary delivery).
+	PartialDelivery *PartialDelivery `json:"partial_delivery,omitempty"`
+
 	// BaseBranch is the Issue declaration. EffectiveBaseBranch is the target
 	// the daemon has validated and bound to the task.
 	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
@@ -107,6 +114,18 @@ type ExternalWait struct {
 	Attempts      int       `json:"attempts"`
 	FirstFailedAt time.Time `json:"first_failed_at"`
 	NextAttemptAt time.Time `json:"next_attempt_at"`
+}
+
+// PartialDelivery mirrors the optional partial_delivery object of the
+// contract Task schema (issue #478). TurnID is the Lead turn that recorded
+// the human's decision; Deferred names the declared evidence the human
+// agreed not to require this round (absent or empty when none); Remaining
+// is the Lead-written Markdown listing the acceptance work still open
+// (absent until the first delivery).
+type PartialDelivery struct {
+	TurnID    int64    `json:"turn_id"`
+	Deferred  []string `json:"deferred,omitempty"`
+	Remaining string   `json:"remaining,omitempty"`
 }
 
 // WaitNotice is the once-per-episode informational wait notice (issue #454).

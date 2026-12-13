@@ -178,17 +178,30 @@ and confirming that no worker is running. Return {"status":"done","summary":"<ch
 In pr_body, record reproducible commands or steps and actual evidence. Include the change
 summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line:
-the daemon publishes the PR description with "Closes #<issue>" as its fixed first line. Never
-ask anyone to edit or remove that line: a later delivery writes it back, and a merge the daemon
-performs closes the source Issue whatever the description says. So acceptance work that neither
-the task can deliver nor the review gate can settle (for example a check that needs an
-environment or a counterpart only a person can arrange) must not be left in the source Issue:
-when the human has not yet decided how it is tracked, do not return done yet; raise it as a
-needs_input decision on how it is tracked and ask the human to open a follow-up Issue, which
-you cannot create. An Issue-body change the human's reply explicitly authorizes follows the
-existing authorization rules. Name a follow-up Issue the human has opened in pr_body as a plain
+the daemon publishes the PR description, with "Closes #<issue>" as its fixed first line unless
+a partial delivery is in effect. Never ask anyone to edit or remove the PR description: a later
+delivery writes it back. A merge the daemon performs closes the source Issue whatever the
+description says, again unless a partial delivery is in effect. When acceptance work cannot be
+delivered this round (for example a check that needs an environment or a counterpart only a
+person can arrange), do not return done yet and do not leave it untracked: raise it as a
+needs_input decision on how it is tracked. The human has two ways to track it. Either the human
+opens a follow-up Issue, which you cannot create. Or the human agrees to a partial delivery,
+which keeps the source Issue open for the remaining work: on the answer to that reply return
+{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}
+naming each declared CI or Manual evidence the human agreed not to require this round, and keep
+working. Use "delivery_decision":"complete" when the human withdraws that agreement: it is accepted
+only when the human's reply bound to that turn is exactly 取消部分交付, so ask for that reply when the
+human wants this round to close the Issue, for example because the remaining work got done after all.
+While the agreement is in effect every done verdict must also declare
+{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}},
+and the daemon then publishes the PR without a closing line and leaves the source Issue open after
+the merge. Never write a closing keyword for the source Issue in pr_body, in remaining or in a
+commit message: GitHub also closes an Issue from a commit that reaches the default branch, and the
+daemon never force-pushes a reworded history. Have every commit refer to the Issue as "Refs #<issue>".
+An Issue-body change the human's reply explicitly authorizes follows the existing authorization
+rules. Name a follow-up Issue the human has opened in pr_body as a plain
 reference, without a closing keyword.
-Keep private human replies and steering out of both pr_body and summary.
+Keep private human replies and steering out of pr_body, summary and remaining.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
 Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
 Use the same needs_input shape when a cherry-pick or baseline merge conflict or a failed
@@ -354,7 +367,7 @@ this exact base and HEAD. Use it for remote metadata, CI and PR description crit
 Use the attached Issue body as the active acceptance contract. The human reply
 provides context for the Lead's handoff. For a change to the acceptance criteria,
 verify the agreed meaning against the current Issue body.
-You are in an independent writable temporary worktree at the exact HEAD, and temporary
+%sYou are in an independent writable temporary worktree at the exact HEAD, and temporary
 outputs are allowed. %s For relevant passing jobs, read the candidate workflow
 steps or available run evidence to confirm what they cover. Cite the job that covers
 each build, typecheck, or test check instead of rerunning it. A green rollup,
@@ -441,10 +454,28 @@ If a Git command fails or the evidence is missing or unreadable, report the
 exact command with a bounded, single-line, redacted cause as MISSING evidence
 plus the effective next step. Never fabricate results, never treat missing
 evidence as verified, and never bypass an approval or merge gate because of it.
-`, checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+`, partialDeliveryReviewContext(&task), checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
 		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
 		base, head, base, head, base, head, head, base, head, head)
+}
+
+// partialDeliveryReviewContext tells the reviewer which part of the
+// acceptance contract a human-agreed partial delivery leaves open. It ends
+// with a newline, so an ordinary delivery keeps its prompt byte for byte.
+func partialDeliveryReviewContext(task *store.Task) string {
+	if task.PartialDelivery == nil {
+		return ""
+	}
+	context := "This PR is a partial delivery the human agreed to: it carries no closing line and its merge leaves the source Issue open. " +
+		"Review the scope this candidate delivers. The acceptance work it does not deliver is listed in the PR description under " +
+		"Remaining acceptance work: do not report that work, or the Issue staying open, as a defect or a missing result. "
+	if len(task.PartialDelivery.Deferred) > 0 {
+		context += "The human also agreed not to require this declared evidence this round: " +
+			strings.Join(task.PartialDelivery.Deferred, ", ") + ". Every other declared requirement is still required. "
+	}
+	return context + "Use CHANGES_REQUIRED when the PR description misstates the scope: work the candidate does not deliver is " +
+		"missing from the remaining list, or work it does deliver is listed there.\n"
 }
 
 // reviewerOutputSchema returns the daemon-owned structured-output schema
@@ -464,11 +495,47 @@ func requirements(issue issue.Issue, steering []string, reply string) string {
 }
 
 func buildPRBody(task *store.Task) string {
+	if task.PartialDelivery != nil {
+		return buildPartialPRBody(task)
+	}
 	body := fmt.Sprintf("Closes #%d", task.IssueNumber)
 	if task.PRBody != "" {
 		body += "\n\n" + task.PRBody
 	}
 	return body
+}
+
+// buildPartialPRBody is the description of a partial delivery: a plain
+// reference instead of the closing line, so a merge into the default branch
+// leaves the source Issue open, followed by the work this round does not
+// deliver.
+func buildPartialPRBody(task *store.Task) string {
+	body := fmt.Sprintf("Refs #%d\n\n> **部分交付 / Partial delivery** — 本 PR 合并后不关闭 #%d，来源 Issue 保持打开。",
+		task.IssueNumber, task.IssueNumber)
+	if remaining := strings.TrimSpace(task.PartialDelivery.Remaining); remaining != "" {
+		body += "\n>\n> **剩余验收事项 / Remaining acceptance work**（人已确认本轮不交付）:\n>\n" +
+			"> " + strings.Join(strings.Split(remaining, "\n"), "\n> ")
+	}
+	if task.PRBody != "" {
+		body += "\n\n" + task.PRBody
+	}
+	return body
+}
+
+// partialDeliveryContext rides on every Lead turn of a task with a recorded
+// decision: it says what every later done verdict must declare.
+func partialDeliveryContext(task *store.Task) string {
+	if task.PartialDelivery == nil {
+		return ""
+	}
+	context := fmt.Sprintf("\nA partial delivery is in effect: the human agreed in Lead turn %d. "+
+		"Every done verdict must declare partial_delivery with the acceptance work that remains. "+
+		"Never close #%d with a closing keyword in pr_body, in remaining or in a commit message.", task.PartialDelivery.TurnID, task.IssueNumber)
+	if len(task.PartialDelivery.Deferred) > 0 {
+		context += " The human agreed not to require this declared evidence this round: " +
+			strings.Join(task.PartialDelivery.Deferred, ", ") + "."
+	}
+	return context
 }
 
 func safeAttentionReport(report string) string {
@@ -489,6 +556,9 @@ const (
 	leadShapeAnswer     = `{"status":"answer","summary":"<summary>"}`
 	leadShapeReview     = `{"status":"review","summary":"<why the recorded candidate is ready>"}`
 	leadShapeNoChanges  = `{"status":"no_changes","summary":"<why no code changes were made>"}`
+	// The two shapes a partial delivery adds to an answer and to a done verdict.
+	leadShapeAnswerPartial = `{"status":"answer","summary":"<summary>","delivery_decision":"partial","deferred_evidence":["<declared evidence name>"],"continue_work":true}`
+	leadShapeDonePartial   = `{"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>","partial_delivery":{"remaining":"<the acceptance work still open>"}}`
 )
 
 // leadVerdictShapeGuide renders every supported verdict shape for an unknown

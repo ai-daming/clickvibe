@@ -64,6 +64,7 @@ type taskRef struct {
 	lastAttentionID   int64
 	lastNotifiedState string
 	localProgress     bool // local reconnect proof required before a card write
+	partialDelivery   bool // merged task with a recorded partial delivery (issue #478)
 }
 
 // nodeWork is one unit of serialized work. All store mutations for a node —
@@ -854,6 +855,7 @@ func boundTaskRef(route config.Route, binding *store.Binding, task *daemonclient
 		rootMessage:       binding.RootMessageID,
 		lastAttentionID:   binding.LastAttentionID,
 		lastNotifiedState: binding.LastNotifiedState,
+		partialDelivery:   task.PartialDelivery != nil,
 	}
 }
 

@@ -34,13 +34,14 @@ import { ArrowLeft, ExternalLink } from 'lucide-react'
 import type { ComponentType, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, useSearchParams } from 'react-router'
-import { externalWaitSummary } from '@/features/cockpit/task-bits'
+import { externalWaitSummary, PartialDeliveryBadge, showsPartialDelivery } from '@/features/cockpit/task-bits'
 import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
 import { ExternalMergeEvidence } from './external-merge-evidence'
+import { PartialDeliveryPanel } from './partial-delivery-panel'
 import { ProtectedPathsEvidence } from './protected-paths'
 import { ReviewEvidence } from './review-evidence'
 import { parseReviewReport } from './review-report'
@@ -55,7 +56,6 @@ import {
   formatTimestamp,
   formatTokens,
   httpsReviewLink,
-  humanizeTaskState,
   latestActorRunId,
   matchTaskEvent,
   planTaskActions,
@@ -63,6 +63,7 @@ import {
   reviewReportBaseline,
   runIsActive,
   selectRunId,
+  stateBadgeLabel,
   stripLegacyDiagnostic,
   type TaskActionId,
   type TaskDetailData,
@@ -399,8 +400,13 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                     BADGE_TONES[taskStateTone(detail.state)],
                   )}
                 >
-                  {humanizeTaskState(detail.state)}
+                  {stateBadgeLabel(detail.state, detail.partial_delivery)}
                 </span>
+                {/* Decision recorded but not delivered yet: the state label
+                    stays ordinary, the marker alone signals the agreement. */}
+                {detail.state !== 'merged' && showsPartialDelivery(detail.state, detail.partial_delivery) && (
+                  <PartialDeliveryBadge />
+                )}
                 <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline" data-testid="task-revision">
                   rev {detail.revision}
                 </span>
@@ -645,6 +651,7 @@ function TaskOverview({
   const prLink = httpsReviewLink(detail.pr_url)
   const externalMerge =
     detail.state === 'merged' && detail.external_merge?.source === 'github_external' ? detail.external_merge : undefined
+  const partialDelivery = detail.partial_delivery
   const report = detail.review_report
   const reportCandidate = externalMerge && report ? reviewReportBaseline(report) : null
   return (
@@ -702,6 +709,9 @@ function TaskOverview({
           </p>
         )}
         {externalMerge && <ExternalMergeEvidence merge={externalMerge} reviewedSha={detail.reviewed_sha} />}
+        {partialDelivery !== undefined && showsPartialDelivery(detail.state, partialDelivery) && (
+          <PartialDeliveryPanel partial={partialDelivery} merged={detail.state === 'merged'} />
+        )}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"

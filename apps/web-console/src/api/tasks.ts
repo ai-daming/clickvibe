@@ -1,6 +1,13 @@
 import type { ApiFailure } from '@/lib/api-error'
 import { getJson } from '@/lib/http'
-import { type ExternalWait, readAttentionRefs, readExternalWait, readTaskBranches } from '@/lib/wire-fields'
+import {
+  type ExternalWait,
+  type PartialDelivery,
+  readAttentionRefs,
+  readExternalWait,
+  readPartialDelivery,
+  readTaskBranches,
+} from '@/lib/wire-fields'
 
 export const TASKS_PATH = '/api/v1/tasks'
 const TASKS_TIMEOUT_MS = 30_000
@@ -48,6 +55,13 @@ export interface TaskRecord {
    * waiting; the record itself never depends on it.
    */
   external_wait?: ExternalWait | undefined
+  /**
+   * Optional partial-delivery record: present only when the human agreed this
+   * round delivers only part of the source Issue. A merged task carrying it is
+   * a partial delivery — the source Issue stays open and work remains — not a
+   * finished requirement; malformed projections drop like external_wait.
+   */
+  partial_delivery?: PartialDelivery | undefined
   pr_number: number
   pr_url: string
   created_at: string
@@ -189,6 +203,7 @@ export function parseTaskRecord(value: unknown): TaskRecord | undefined {
     pr_number: Number.isSafeInteger(value.pr_number) ? value.pr_number : 0,
     pr_url: typeof value.pr_url === 'string' ? value.pr_url : '',
     external_wait: readExternalWait(value.external_wait),
+    partial_delivery: readPartialDelivery(value.partial_delivery),
     created_at: value.created_at,
     updated_at: value.updated_at,
     revision: value.revision,

@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -1892,5 +1893,40 @@ func TestRecoveredBodyUpdateSettlesMergeArrivingBetweenReads(t *testing.T) {
 	if host.bodyEdits != 0 || host.published != 0 || rw.pushes != 0 {
 		t.Fatalf("settling between reads wrote: edits=%d creates=%d pushes=%d",
 			host.bodyEdits, host.published, rw.pushes)
+	}
+}
+
+// A partial delivery keeps its record when the Lead finds its PR already
+// merged: the convergence writes no Issue, and the record is what labels the
+// Issue as partially delivered instead of delivered.
+func TestLeadPreflightKeepsPartialDeliveryRecord(t *testing.T) {
+	ctx := t.Context()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ws := mustPrepare(t, w, 23)
+	repo := testRepo("unused")
+	// failIssue makes any Issue read fail loudly.
+	host := &reconHost{t: t, pr: mergedPR(23, ws.Branch, repo.BaseBranch), failIssue: true}
+	record := &store.TaskPartialDelivery{TurnID: 3, Deferred: []string{"真实机构验收"}, Remaining: "- [ ] 真实机构验收"}
+	task := newReconTask(t, db, ws.Branch, func(latest *store.Task) {
+		latest.PRNumber = 23
+		latest.PartialDelivery = record
+	})
+	repo.Repo = task.Repo
+	engine := &Engine{Store: db, GitHub: host, Worktrees: &reconWorktrees{Worktrees: w}, LogRoot: logs}
+	if err := engine.lead(ctx, &task, repo); err != nil {
+		t.Fatalf("lead preflight: %v", err)
+	}
+	if task.State != store.Merged || !reflect.DeepEqual(task.PartialDelivery, record) {
+		t.Fatalf("proven merge lost the partial-delivery record: %+v", task)
+	}
+	if host.getIssues != 0 {
+		t.Fatalf("the convergence of a partial delivery read the Issue %d times", host.getIssues)
 	}
 }

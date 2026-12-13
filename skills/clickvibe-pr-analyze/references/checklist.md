@@ -121,6 +121,7 @@ Blocking finding 必须同时具备：
 - API、事件、命令、配置和持久化格式是否改变了对外契约
 - 设计级改动是否具备仓库要求的 ADR、迁移和回滚基线
 - 若设计缺失，是否停止实现并进入 design-only 确认轮，而不是由 reviewer 在评论里临时指定架构
+- **部分交付（partial delivery）**。PR 描述以 `Refs #<issue>` 开头并带「部分交付 / Partial delivery」引用块时，这是人已同意的部分交付：合并后来源 Issue 保持打开是既定决定，「剩余验收事项 / Remaining acceptance work」清单与 Issue 未关闭都不是缺陷；提示词列为人已同意推迟的证据本轮不得再要求，其余已声明的 `- CI:` / `- Manual:` 项照常必需。剩余清单与实际交付范围不符（候选未交付的工作缺席清单，或已交付的工作被列入清单），或描述用关闭关键字（`Closes` / `Fixes` / `Resolves` + `#<编号>`）关闭来源 Issue 时，按 `CHANGES_REQUIRED` 报告
 
 ## Pass 4：兼容性、性能、测试与运维
 

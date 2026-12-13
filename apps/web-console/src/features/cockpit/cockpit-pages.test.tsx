@@ -493,3 +493,58 @@ describe('external_wait overlay display (issue #454/#455)', () => {
     expect(markup).not.toContain('task-item-t-wait')
   })
 })
+
+describe('partial delivery markers (issue #478)', () => {
+  const PARTIAL = {
+    turn_id: 12,
+    deferred: ['真实机构验收'],
+    remaining: '- [ ] 真实第二家机构全链路端到端验收\n- [ ] 礼玥实际环境核心流程回归',
+  }
+
+  it('marks a merged partial delivery inside the Closed column and leaves an ordinary merged task unmarked', () => {
+    seed([
+      task({ id: 't-plain-merged', state: 'merged', title: 'Ordinary merged' }),
+      task({ id: 't-partial-merged', state: 'merged', title: 'Partial merged', partial_delivery: PARTIAL }),
+    ])
+    const markup = render(<TasksPage />)
+    const board = markup.slice(markup.indexOf('data-testid="tasks-board"'))
+    const closed = board.slice(board.indexOf('id="board-closed"'))
+    // Both stay in Closed (terminal states are unchanged); only the partial
+    // row carries the distinguishing marker.
+    expect(closed).toContain('task-item-t-plain-merged')
+    expect(closed).toContain('task-item-t-partial-merged')
+    expect(closed).toContain('data-testid="task-partial-t-partial-merged"')
+    expect(closed).toContain('部分交付')
+    expect(closed).not.toContain('data-testid="task-partial-t-plain-merged"')
+    // A partial delivery never lands in the attention queue.
+    const attentionQueue = markup.slice(
+      markup.indexOf('data-testid="attention-queue"'),
+      markup.indexOf('id="board-attention"'),
+    )
+    expect(attentionQueue).toContain('data-testid="attention-empty"')
+    expect(attentionQueue).not.toContain('task-item-t-partial-merged')
+  })
+
+  it('marks a non-merged task with a recorded decision without moving it out of its column', () => {
+    seed([task({ id: 't-decided', state: 'queued', branch: '', partial_delivery: { turn_id: 3 } })])
+    const markup = render(<TasksPage />)
+    const queuedBoard = markup.slice(markup.indexOf('id="board-queued"'), markup.indexOf('id="board-closed"'))
+    expect(queuedBoard).toContain('task-item-t-decided')
+    expect(queuedBoard).toContain('data-testid="task-partial-t-decided"')
+    expect(queuedBoard).toContain('部分交付')
+    // The state badge and column placement stay the known queued rendering.
+    expect(markup).toContain('data-state="queued"')
+    expect(markup).toContain('>Queued</span>')
+  })
+
+  it('shows no marker on a cancelled task that carries the record: that round ended without a merge', () => {
+    seed([
+      task({ id: 't-cancelled', state: 'cancelled', title: 'Cancelled after the decision', partial_delivery: PARTIAL }),
+    ])
+    const markup = render(<TasksPage />)
+    const closed = markup.slice(markup.indexOf('id="board-closed"'))
+    expect(closed).toContain('task-item-t-cancelled')
+    expect(closed).not.toContain('data-testid="task-partial-t-cancelled"')
+    expect(closed).not.toContain('部分交付')
+  })
+})

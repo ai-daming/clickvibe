@@ -1402,3 +1402,74 @@ describe('merged task evidence', () => {
     expect(html).not.toContain('Report candidate')
   })
 })
+
+describe('TaskDetailPage partial delivery (issue #478)', () => {
+  const PARTIAL = {
+    turn_id: 12,
+    deferred: ['真实机构验收'],
+    remaining: '- [ ] 真实第二家机构全链路端到端验收\n- [ ] 礼玥实际环境核心流程回归',
+  }
+
+  it('labels a merged partial delivery and shows the open-Issue panel with remaining work and deferred names', () => {
+    const html = renderWithDetail({ state: 'merged', attention: null, partial_delivery: PARTIAL })
+    // The state label itself says this is a merged partial delivery.
+    expect(html).toContain('data-state="merged"')
+    expect(textOf(html)).toContain('Merged · 部分交付')
+    const panel = /data-testid="partial-delivery-panel"[\s\S]*?<\/section>/.exec(textOf(html))?.[0] ?? ''
+    expect(panel).toContain('部分交付')
+    expect(panel).toContain('Lead 轮次 #12')
+    expect(panel).toContain('来源 Issue 保持打开')
+    expect(panel).toContain('不代表需求已完成')
+    expect(panel).toContain('经人同意本轮不再要求的验收证据')
+    expect(panel).toContain('真实机构验收')
+    expect(panel).toContain('剩余验收事项')
+    expect(panel).toContain('- [ ] 真实第二家机构全链路端到端验收')
+    expect(panel).toContain('- [ ] 礼玥实际环境核心流程回归')
+    // The remaining work renders verbatim as preformatted text, never through
+    // the Markdown component.
+    expect(panel).not.toContain('markdown-stub')
+    // Terminal classification is unchanged: merged still accepts no writes.
+    expect(textOf(html)).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('data-testid="controls-list"')
+  })
+
+  it('keeps an ordinary merged task label and detail unchanged', () => {
+    const html = renderWithDetail({ state: 'merged', attention: null })
+    expect(html).toContain('data-state="merged"')
+    expect(textOf(html)).toContain('Merged')
+    expect(textOf(html)).not.toContain('部分交付')
+    expect(html).not.toContain('data-testid="partial-delivery-panel"')
+    expect(html).not.toContain('data-testid="task-partial"')
+  })
+
+  it('marks a non-merged task carrying only the recorded decision without changing its label or actions', () => {
+    const html = renderWithDetail({
+      state: 'ready_to_merge',
+      attention: { ...DETAIL.attention!, kind: 'ready_to_merge', prompt_text: 'Confirm the merge.' },
+      partial_delivery: { turn_id: 7, deferred: ['真实机构验收'] },
+    })
+    // The state label stays ordinary; the compact marker badge signals the
+    // agreement, and the panel keeps its claim prospective (not yet merged).
+    expect(html).toContain('data-state="ready_to_merge"')
+    expect(textOf(html)).toContain('Ready to merge')
+    expect(html).toContain('data-testid="task-partial"')
+    expect(textOf(html)).toContain('部分交付')
+    const panel = /data-testid="partial-delivery-panel"[\s\S]*?<\/section>/.exec(textOf(html))?.[0] ?? ''
+    expect(panel).not.toContain('来源 Issue 保持打开')
+    expect(panel).toContain('本轮已同意部分交付')
+    expect(panel).toContain('真实机构验收')
+    // The decision alone adds no writes: the ready_to_merge plan is unchanged.
+    expect(html).toContain('data-testid="action-approve_merge"')
+    expect(html).toContain('data-testid="action-reply"')
+    expect(html).toContain('data-testid="action-cancel"')
+  })
+
+  it('shows nothing of the delivery on a cancelled task: no marker, no panel, the ordinary label', () => {
+    const html = renderWithDetail({ state: 'cancelled', attention: null, partial_delivery: PARTIAL })
+    expect(html).toContain('data-state="cancelled"')
+    expect(textOf(html)).toContain('Cancelled')
+    expect(html).not.toContain('data-testid="partial-delivery-panel"')
+    expect(html).not.toContain('data-testid="task-partial"')
+    expect(textOf(html)).not.toContain('部分交付')
+  })
+})
