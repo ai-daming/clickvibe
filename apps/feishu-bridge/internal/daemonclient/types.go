@@ -79,6 +79,14 @@ type Task struct {
 	// entirely, leaving the pointer nil (ordinary delivery).
 	PartialDelivery *PartialDelivery `json:"partial_delivery,omitempty"`
 
+	// DeliveryHistory lists the task's finished partial rounds, oldest
+	// first (issue #478 continued rounds). It is omitted by older daemons
+	// and by every task without history, leaving the slice nil; a present
+	// record is the finished round's PR, its remaining work and the
+	// deferred evidence of that round. PartialDelivery stays the agreement
+	// of the CURRENT round; the next round's number is len+1.
+	DeliveryHistory []DeliveryRecord `json:"delivery_history,omitempty"`
+
 	// BaseBranch is the Issue declaration. EffectiveBaseBranch is the target
 	// the daemon has validated and bound to the task.
 	BaseBranch          TaskBranch `json:"base_branch,omitempty"`
@@ -126,6 +134,20 @@ type PartialDelivery struct {
 	TurnID    int64    `json:"turn_id"`
 	Deferred  []string `json:"deferred,omitempty"`
 	Remaining string   `json:"remaining,omitempty"`
+}
+
+// DeliveryRecord is one entry of the optional delivery_history array of the
+// contract Task schema (issue #478 continued rounds): a finished partial
+// round with its 1-based Round number, the merged PR, the remaining work
+// written then and the evidence the human agreed to defer then. MergedAt is
+// the instant that round's PR merged.
+type DeliveryRecord struct {
+	Round     int       `json:"round"`
+	PRNumber  int       `json:"pr_number"`
+	PRURL     string    `json:"pr_url,omitempty"`
+	Remaining string    `json:"remaining,omitempty"`
+	Deferred  []string  `json:"deferred,omitempty"`
+	MergedAt  time.Time `json:"merged_at"`
 }
 
 // WaitNotice is the once-per-episode informational wait notice (issue #454).
