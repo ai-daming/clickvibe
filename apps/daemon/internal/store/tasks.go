@@ -67,6 +67,10 @@ type Task struct {
 	// PartialDelivery is present while the human-agreed partial delivery of
 	// this round is in effect and stays on the merged task as its record.
 	PartialDelivery *TaskPartialDelivery `json:"partial_delivery,omitempty"`
+	// DeliveryHistory records every finished partial-delivery round of this
+	// task, oldest first. Round numbers are one-based, so the round in
+	// flight is len(DeliveryHistory)+1.
+	DeliveryHistory []TaskDeliveryRound `json:"delivery_history,omitempty"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
@@ -76,7 +80,8 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
 	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation,
-	external_wait_json, wait_episode_json, wait_next_attempt_at, partial_delivery_json`
+	external_wait_json, wait_episode_json, wait_next_attempt_at, partial_delivery_json,
+	delivery_history_json`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -86,7 +91,7 @@ func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
 	var dependencies, steering, externalMerge, reviewerVerification string
-	var externalWait, waitEpisode, partialDelivery string
+	var externalWait, waitEpisode, partialDelivery, deliveryHistory string
 	var waitDue int64
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
@@ -98,7 +103,7 @@ func readTask(row rowScanner) (Task, error) {
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
 		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
 		&task.ExecutionGeneration,
-		&externalWait, &waitEpisode, &waitDue, &partialDelivery)
+		&externalWait, &waitEpisode, &waitDue, &partialDelivery, &deliveryHistory)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -132,6 +137,11 @@ func readTask(row rowScanner) (Task, error) {
 	}
 	if partialDelivery != "" {
 		if err := decode("partial delivery", partialDelivery, &task.PartialDelivery); err != nil {
+			return Task{}, err
+		}
+	}
+	if deliveryHistory != "" {
+		if err := decode("delivery history", deliveryHistory, &task.DeliveryHistory); err != nil {
 			return Task{}, err
 		}
 	}
@@ -371,6 +381,15 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 			return err
 		}
 	}
+	// An empty history column is a task without finished rounds, matching the
+	// migration default; an omitted round list is never persisted as "null".
+	deliveryHistory := ""
+	if len(task.DeliveryHistory) > 0 {
+		deliveryHistory, err = encode(task.DeliveryHistory)
+		if err != nil {
+			return err
+		}
+	}
 	// A claim, phase transition, or pending operation change invalidates
 	// earlier execution snapshots, including round trips to the same values.
 	// The Lead wait and retained reply also keep ownership when they only
@@ -385,6 +404,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
 		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,partial_delivery_json=?,
+		delivery_history_json=?,
 		execution_generation=execution_generation+CASE
 			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
 			WHEN ? AND state=? AND resume_state='' THEN 0
@@ -398,7 +418,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
-		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery,
+		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery, deliveryHistory,
 		task.PendingEffect, task.ReconcileAction,
 		leadWait, Running, retainedReply, NeedsInput, Running,
 		task.State, task.ResumeState, task.ID, task.Revision).
