@@ -130,6 +130,10 @@ type controllerHarness struct {
 	lead   chan *mockSession
 	worker chan *mockSession
 	exit   chan controllerExit
+	// runStarted reports that this fixture started the controller Run loop,
+	// so cleanup joins it via c.done before closing the store. A detached
+	// fixture never starts Run and must not wait on the never-closed done.
+	runStarted bool
 }
 
 type controllerExit struct {
@@ -148,6 +152,31 @@ func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewRepo
 
 func newControllerHarnessWithTimeout(t *testing.T, timeout, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
 	t.Helper()
+	h := newControllerHarnessFixture(t, timeout, idle, reviewReport, maxWorkers, reclaim...)
+	h.runStarted = true
+	go func() { result, err := h.c.Run(h.ctx); h.exit <- controllerExit{result, err} }()
+	return h
+}
+
+// newDetachedControllerHarness builds the same controller fixture without
+// starting the controller Run loop, for tests that call the controller's
+// unexported methods directly (wake and handoff rendering, run artifact
+// pages). Those methods read goroutine-owned controller state (ctx, task),
+// and the controller is owned by whichever goroutine drives it: with Run not
+// started, the test goroutine is that owner, so a direct call cannot race a
+// live controller loop writing ctx or task. The context is installed
+// synchronously before the harness is returned, so no readiness polling is
+// needed. No actor is seeded and no session starts; the Run-loop options
+// passed via reclaim only preset configuration fields.
+func newDetachedControllerHarness(t *testing.T, idle time.Duration, reclaim ...any) *controllerHarness {
+	t.Helper()
+	h := newControllerHarnessFixture(t, 8*time.Second, idle, "", 0, reclaim...)
+	h.c.ctx = h.ctx
+	return h
+}
+
+func newControllerHarnessFixture(t *testing.T, timeout, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 100)
@@ -158,7 +187,7 @@ func newControllerHarnessWithTimeout(t *testing.T, timeout, idle time.Duration, 
 	h := &controllerHarness{ctx: ctx, db: db, lead: make(chan *mockSession, 8), worker: make(chan *mockSession, 8), exit: make(chan controllerExit, 1)}
 	t.Cleanup(func() {
 		cancel()
-		if h.c != nil {
+		if h.runStarted {
 			<-h.c.done
 		}
 		if err := db.Close(); err != nil {
@@ -235,7 +264,6 @@ func newControllerHarnessWithTimeout(t *testing.T, timeout, idle time.Duration, 
 			v(h)
 		}
 	}
-	go func() { result, err := h.c.Run(ctx); h.exit <- controllerExit{result, err} }()
 	return h
 }
 
