@@ -69,7 +69,9 @@ func publishAndAdvance(t *testing.T, mq *Git, remote, seed string) (head, tip st
 }
 
 // writeFetchShim installs a pass-through git shim that counts every real
-// fetch invocation into a marker file and returns its path.
+// fetch invocation into a marker file and returns its path. With
+// CV_TEST_SLOW_GIT_SECONDS set, every other Git call is delayed by that many
+// seconds first, which is how a test reproduces a loaded machine.
 func writeFetchShim(t *testing.T, dir string) string {
 	t.Helper()
 	realGit, err := exec.LookPath("git")
@@ -79,6 +81,7 @@ func writeFetchShim(t *testing.T, dir string) string {
 	marker := filepath.Join(dir, "fetches")
 	script := fmt.Sprintf(`#!/bin/sh
 while [ "$1" = "-c" ]; do shift 2; done
+if [ "$1" != "fetch" ] && [ -n "$CV_TEST_SLOW_GIT_SECONDS" ]; then sleep "$CV_TEST_SLOW_GIT_SECONDS"; fi
 if [ "$1" = "fetch" ]; then
   marker="%s"
   first=
