@@ -217,6 +217,71 @@ func mergedPR(number int, branch, base string) merge.PullRequest {
 	}
 }
 
+// A question a person answers in ordinary words stays open while the task runs
+// on that answer. When the Lead then starts and finds the pull request already
+// merged, or the Issue closed, the task ends on that finding: the question
+// closes with it, or it would outlive the task and keep being polled for the
+// answer it already got.
+func TestLeadPreflightEndsTheTaskWithItsOpenAttentionClosed(t *testing.T) {
+	openPR := func(number int, branch, base string) merge.PullRequest {
+		return merge.PullRequest{Number: number, URL: fmt.Sprintf("https://example.test/pull/%d", number),
+			State: "open", HeadBranch: branch, BaseBranch: base,
+			HeadSHA: "abcdef1234567890", BaseSHA: "base9999shaft"}
+	}
+	for _, tc := range []struct {
+		name  string
+		pr    func(number int, branch, base string) merge.PullRequest
+		issue discovery.Issue
+		end   string
+	}{
+		{"merged pull request", mergedPR, discovery.Issue{}, store.Merged},
+		{"closed Issue", openPR, discovery.Issue{State: "closed"}, store.Cancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			root, logs := checkpointDir(t)
+			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			w := newWorktrees(t, newOriginRepo(t))
+			repo := testRepo("unused")
+			host := &reconHost{t: t, pr: tc.pr(47, "clickvibe/issue-47", repo.BaseBranch), issue: tc.issue}
+			task := newReconTask(t, db, "clickvibe/issue-47", func(latest *store.Task) {
+				latest.PRNumber = 47
+			})
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				return tx.NewAttention(task, store.NeedsInput, "审查暂停。请回复情况，Lead 会核对后决定是否复审。")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			engine := &Engine{Store: db, GitHub: host, Worktrees: &reconWorktrees{Worktrees: w}, LogRoot: logs}
+			if err := engine.lead(ctx, &task, repo); err != nil {
+				t.Fatalf("lead preflight: %v", err)
+			}
+			if task.State != tc.end {
+				t.Fatalf("preflight did not end the task: %+v", task)
+			}
+			if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("finished task kept its open attention: %v", err)
+			}
+			var closed store.Attention
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				var err error
+				closed, err = tx.LatestAttention(task.ID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if closed.Kind != store.NeedsInput || closed.Status != "resolved" ||
+				closed.ResolvedByChannel != "" || closed.Response != "" || closed.ResolvedAt == nil {
+				t.Fatalf("the attention left behind: %+v", closed)
+			}
+		})
+	}
+}
+
 func TestLeadPreflightConvergesProvenMerge(t *testing.T) {
 	ctx := t.Context()
 	root, logs := checkpointDir(t)

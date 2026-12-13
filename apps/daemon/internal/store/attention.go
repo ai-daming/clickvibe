@@ -359,6 +359,21 @@ func (tx *Tx) RetireLeadBlocker(taskID string) error {
 	return tx.ResolveAttention(attention, "", "")
 }
 
+// closeTerminalAttention settles whatever a merged or cancelled task still
+// asked. Nobody is left to answer such a question, and an open one keeps
+// every reader of open attentions working for a task that has ended. Like a
+// retired blocker it carries no human authorization and no reply.
+func (tx *Tx) closeTerminalAttention(taskID string) error {
+	attention, err := tx.OpenAttention(taskID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return tx.ResolveAttention(attention, "", "")
+}
+
 // ReviewerCIAttention finds the exact attention independently of later task updates.
 func (s *Store) ReviewerCIAttention(ctx context.Context, taskID, handoff string) (Attention, error) {
 	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+`

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/sqlitebackup"
 )
@@ -13,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 32
+const schemaVersion = 33
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -924,6 +925,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 32:
+			if err := migrateV33(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1278,6 +1284,21 @@ func migrateV32(tx *Tx) error {
 		return err
 	}
 	_, err := tx.Exec("PRAGMA user_version = 32")
+	return err
+}
+
+// migrateV33 closes the attentions that merged and cancelled tasks had kept
+// open: before saveTask closed them with the state, such rows outlived their
+// task and were still polled for an answer. The closure carries no channel and
+// no reply, as the one saveTask writes does, so nothing reads it as a person's
+// answer. A task that is still waiting keeps its attention.
+func migrateV33(tx *Tx) error {
+	if _, err := tx.Exec(`UPDATE attentions SET status='resolved',resolved_at=?
+		WHERE status='open' AND task_id IN (SELECT id FROM tasks WHERE state IN (?,?))`,
+		ns(time.Now().UTC()), Merged, Cancelled); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 33")
 	return err
 }
 

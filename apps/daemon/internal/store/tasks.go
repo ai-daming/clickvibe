@@ -332,6 +332,16 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 			return err
 		}
 	}
+	// A merged or cancelled task has nothing left to ask, whichever path ends
+	// it: the merge finalizations, a no-changes verdict and the Lead that
+	// starts on an already-merged pull request all come through here. The
+	// open attention closes in the same transaction as the state, or the
+	// question a person just answered outlives the task and keeps being polled.
+	if task.State == Merged || task.State == Cancelled {
+		if err := tx.closeTerminalAttention(task.ID); err != nil {
+			return err
+		}
+	}
 	externalWait := ""
 	if task.ExternalWait != nil {
 		externalWait, err = encode(task.ExternalWait)
