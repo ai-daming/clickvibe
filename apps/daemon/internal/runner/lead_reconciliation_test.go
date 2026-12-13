@@ -1937,3 +1937,58 @@ func TestLeadPreflightKeepsPartialDeliveryRecord(t *testing.T) {
 		t.Fatalf("the convergence of a partial delivery read the Issue %d times", host.getIssues)
 	}
 }
+
+// TestLeadPreflightLeavesAContinuedRoundAlone pins the start-up boundary a
+// continued task depends on: the continue transition clears the recorded PR
+// number, and a running task without one is never converged by the merged-PR
+// preflight — not even when a merged PR exists remotely — and proceeds into
+// the ordinary Lead flow, preparing the worktree under its round's names.
+// The fixture cannot set the delivery history yet, so the round here is the
+// task's current round (the first until the history lands).
+func TestLeadPreflightLeavesAContinuedRoundAlone(t *testing.T) {
+	ctx := t.Context()
+	_, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(logs, "..", "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	repo := testRepo("unused")
+	// A merged PR for the issue's branch waits behind the preflight: if the
+	// precheck ever read it, the task would converge straight to merged.
+	host := &reconHost{t: t, pr: mergedPR(47, "clickvibe/issue-47", repo.BaseBranch)}
+	// The failing worktree setup stops the flow deterministically right
+	// after the worktree preparation, before any Lead session starts.
+	repo.WorktreeSetupCmd = "exit 3"
+	task := newReconTask(t, db, "clickvibe/issue-47", func(latest *store.Task) {
+		latest.Branch = "" // the continue transition clears the recorded branch
+		latest.PRNumber = 0
+	})
+	repo.Repo = task.Repo
+	rw := &reconWorktrees{Worktrees: w}
+	engine := &Engine{Store: db, GitHub: host, Worktrees: rw, LogRoot: logs, Agent: &CLI{}}
+	if err := engine.lead(ctx, &task, repo); err != nil {
+		t.Fatalf("continued-round lead preflight: %v", err)
+	}
+	if task.State != store.NeedsInput {
+		t.Fatalf("continued round ended in %s, want the setup pause past the preflight", task.State)
+	}
+	if host.getPRs != 0 {
+		t.Fatalf("the preflight read %d PRs for a task without a recorded PR number", host.getPRs)
+	}
+	if host.getIssues != 1 {
+		t.Fatalf("issue reads = %d, want exactly 1 on the ordinary Lead flow", host.getIssues)
+	}
+	if rw.prepares != 1 || len(rw.rounds) != 1 {
+		t.Fatalf("worktree preparations = %d (%v), want exactly 1", rw.prepares, rw.rounds)
+	}
+	if rw.workspace.Branch != taskBranchName(task.IssueNumber, rw.rounds[0]) ||
+		!strings.HasSuffix(filepath.Clean(rw.workspace.Dir), filepath.Join("worktrees", taskWorktreeLeaf(task.IssueNumber, rw.rounds[0]))) {
+		t.Fatalf("continued round prepared %+v, want the round %d names", rw.workspace, rw.rounds[0])
+	}
+	if task.Branch != rw.workspace.Branch {
+		t.Fatalf("the prepared branch %q was not recorded on the task (%q)", rw.workspace.Branch, task.Branch)
+	}
+}
