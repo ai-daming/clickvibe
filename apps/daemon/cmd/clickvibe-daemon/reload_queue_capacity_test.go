@@ -477,20 +477,20 @@ func capEntryQueued(t *testing.T, database, lane, taskID string) bool {
 	return err == nil && entry.State == store.MergeQueued
 }
 
-func capTaskState(t *testing.T, database, id string) string {
+// capTaskMerged reports whether the managed task has settled merged. Like
+// capEntryQueued, a transient read failure is not evidence against the
+// merge: the caller's bounded await simply keeps polling.
+func capTaskMerged(t *testing.T, database, id string) bool {
 	t.Helper()
 	db, err := store.OpenReadOnly(database)
 	if err != nil {
-		t.Fatal(err)
+		return false
 	}
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), smokeTimeout)
 	defer cancel()
 	task, err := db.Task(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return task.State
+	return err == nil && task.State == store.Merged
 }
 
 // capRepoConfig reads the effective repository configuration the daemon
@@ -719,9 +719,15 @@ func TestDaemonSIGHUPQueueCapacityAndBatchAdmission(t *testing.T) {
 	if capAncestor(fixture.originB, fixture.heads["approved-b"]) {
 		t.Fatal("the refused managed entry must not land on the second remote")
 	}
-	if state := capTaskState(t, fixture.database, capTaskID(liveQueueRepo, 1)); state != store.Merged {
-		t.Fatalf("managed task state = %s, want merged", state)
-	}
+	// The landing the test observed is not the settlement: after the push,
+	// the queue still reads back its candidate, and the managed finalization
+	// closes the source issue through the fixture gh before the terminal
+	// write commits. That settlement starts only after the landing and runs
+	// several child processes, so its latency scales with machine load —
+	// await the merged state instead of reading it once.
+	liveAwait(t, child, "managed task to settle merged", liveSettleLimit, func() bool {
+		return capAlive(t, child, pid) && capTaskMerged(t, fixture.database, capTaskID(liveQueueRepo, 1))
+	})
 	if !liveLogHas(t, child, "queue_landing_observed") {
 		t.Fatal("daemon log lacks the queue landing observation")
 	}
