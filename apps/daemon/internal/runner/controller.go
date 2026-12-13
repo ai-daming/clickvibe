@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -76,6 +77,17 @@ type ControllerConfig struct {
 	// VerificationIssueDigest belongs to LeadPrompt. A resumed controller
 	// without a delivered Issue snapshot leaves new Worker bindings empty.
 	VerificationIssueDigest string
+
+	// DeclaredEvidence is the CI and Manual evidence the Issue declares, as
+	// read with the Lead prompt. A partial-delivery decision may defer only a
+	// declared name; nil means the declarations are unknown to this controller.
+	DeclaredEvidence []review.Requirement
+
+	// LeadClosingCommits lists the abbreviated SHAs of the workspace commits
+	// over the given base whose message carries a closing keyword for the
+	// Issue. A done verdict under a partial delivery is checked against it
+	// before the turn settles; without it no such verdict is accepted.
+	LeadClosingCommits func(context.Context, string, int) ([]string, error)
 }
 
 type ControllerResult struct {
@@ -92,29 +104,34 @@ type ControllerResult struct {
 // Backend calls use asynchronous operations so a tool on one actor never
 // prevents the daemon from receiving output or controlling another actor.
 type TaskController struct {
-	config           ControllerConfig
-	ctx              context.Context
-	task             store.Task
-	leadID           string
-	actors           map[string]*controllerActor
-	requests         chan workerCall
-	updates          chan actorUpdate
-	done             chan struct{}
-	seedLead         bool
-	result           *ControllerResult
-	noProgress       int
-	workerIdleLimit  time.Duration
-	workerTurnLimit  time.Duration
-	idleReclaimLimit time.Duration
-	drain            func(context.Context) (string, error)
-	drainMode        string
-	readyDone        bool
-	adoptionFailed   bool
-	initFailed       bool
-	handoffSignal    <-chan struct{}
-	handoffAck       chan struct{}
-	handoffAckClosed bool
-	quiescing        bool
+	config     ControllerConfig
+	ctx        context.Context
+	task       store.Task
+	leadID     string
+	actors     map[string]*controllerActor
+	requests   chan workerCall
+	updates    chan actorUpdate
+	done       chan struct{}
+	seedLead   bool
+	result     *ControllerResult
+	noProgress int
+	// deliveryRetryTurn is the Lead turn that consumed a human reply while
+	// a recording attempt on it was refused or superseded. The very next
+	// turn may record the corrected decision against that same reply, and
+	// passes the slot on only when its own recording meets the same fate.
+	deliveryRetryTurn int64
+	workerIdleLimit   time.Duration
+	workerTurnLimit   time.Duration
+	idleReclaimLimit  time.Duration
+	drain             func(context.Context) (string, error)
+	drainMode         string
+	readyDone         bool
+	adoptionFailed    bool
+	initFailed        bool
+	handoffSignal     <-chan struct{}
+	handoffAck        chan struct{}
+	handoffAckClosed  bool
+	quiescing         bool
 
 	workerEnv         func(store.Actor) map[string]string
 	workerIssueDigest string

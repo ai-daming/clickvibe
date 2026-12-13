@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 34
+const schemaVersion = 35
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -935,6 +935,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 34:
+			if err := migrateV35(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1311,13 +1316,30 @@ func migrateV33(tx *Tx) error {
 
 func migrateV34(tx *Tx) error {
 	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS board_quotes (
-		post_id INTEGER NOT NULL REFERENCES board_posts(id),
-		position INTEGER NOT NULL,
-		quoted_post_id INTEGER NOT NULL REFERENCES board_posts(id) CHECK(quoted_post_id < post_id),
-		PRIMARY KEY (post_id, position)
-	);
-	CREATE INDEX IF NOT EXISTS board_quotes_source_idx ON board_quotes(quoted_post_id, post_id);
-	PRAGMA user_version = 34;`)
+	post_id INTEGER NOT NULL REFERENCES board_posts(id),
+	position INTEGER NOT NULL,
+	quoted_post_id INTEGER NOT NULL REFERENCES board_posts(id) CHECK(quoted_post_id < post_id),
+	PRIMARY KEY (post_id, position)
+);
+CREATE INDEX IF NOT EXISTS board_quotes_source_idx ON board_quotes(quoted_post_id, post_id);
+PRAGMA user_version = 34;`)
+	return err
+}
+
+// migrateV35 adds the partial-delivery record of a task. An empty value is an
+// ordinary delivery; the column is added in place so every existing row keeps
+// its meaning.
+func migrateV35(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "partial_delivery_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN partial_delivery_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 35")
 	return err
 }
 

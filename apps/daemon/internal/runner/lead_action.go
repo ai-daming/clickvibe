@@ -138,6 +138,9 @@ func (e *Engine) claimLeadDecision(ctx context.Context, task *store.Task, decisi
 			if err := checkLeadGitHubEdits(tx, current, verdict.GitHubEdits, stored.TurnID, true, plan.Baselines); err != nil {
 				return err
 			}
+			if err := checkLeadPartialDelivery(&current, verdict, true); err != nil {
+				return err
+			}
 			if _, deferred := ctx.Value(sameHeadDeliveryKey{}).(sameHeadDelivery); !deferred {
 				if verdict.GitHubEdits == nil {
 					if err := tx.RetireLeadBlocker(task.ID); err != nil {

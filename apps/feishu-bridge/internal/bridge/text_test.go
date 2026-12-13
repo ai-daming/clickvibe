@@ -132,3 +132,23 @@ func TestAttentionOutboxDoesNotClipAtOldPromptMax(t *testing.T) {
 		}
 	}
 }
+
+// TestStateLabelForPartialDelivery pins the label a hint quotes for a task
+// state (issue #478): a merged task carrying a partial_delivery record reads
+// 已合并，部分交付 — the PR merged, but the round ended with the requirement
+// not finished — while every other state, and a merged task without the
+// record, keep stateLabel.
+func TestStateLabelForPartialDelivery(t *testing.T) {
+	merged := testTask(stateMerged)
+	if got := stateLabelFor(merged.State, merged.PartialDelivery != nil); got != "已合并交付" {
+		t.Fatalf("ordinary merged label = %q", got)
+	}
+	partial := testTask(stateMerged)
+	partial.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12}
+	if got := stateLabelFor(partial.State, partial.PartialDelivery != nil); got != "已合并，部分交付" {
+		t.Fatalf("partial merged label = %q", got)
+	}
+	if got := stateLabelFor(stateReconcile, true); got != stateLabel(stateReconcile) {
+		t.Fatalf("non-merged state label = %q, want the plain stateLabel", got)
+	}
+}

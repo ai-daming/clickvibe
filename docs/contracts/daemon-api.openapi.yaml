@@ -1603,6 +1603,8 @@ components:
         review_report: { type: string }
         external_wait:
           $ref: '#/components/schemas/ExternalWait'
+        partial_delivery:
+          $ref: '#/components/schemas/TaskPartialDelivery'
 
     TaskSnapshot:
       allOf:
@@ -1722,6 +1724,26 @@ components:
           type: string
           format: date-time
           description: 持久化的下次尝试时刻；retry_now 将它移至 now。
+
+    TaskPartialDelivery:
+      type: object
+      description: |
+        人同意的部分交付记录（issue #478）：本轮 PR 合并后不关闭来源 Issue。仅在 Lead 把一条已送达的
+        人工回复记录为该同意之后存在，普通交付省略该成员；已合并的部分交付任务保留它作为记录。
+      required: [turn_id]
+      additionalProperties: false
+      properties:
+        turn_id:
+          type: integer
+          format: int64
+          description: 记录该人工决定的 Lead turn 编号。
+        deferred:
+          type: array
+          items: { type: string }
+          description: 人同意本轮不作必需的、Issue 已声明的验收证据名；没有推迟任何证据时省略。
+        remaining:
+          type: string
+          description: 每个 done 结论声明的、本轮仍未完成的验收事项（Markdown），与 PR 描述中的「剩余验收事项」清单一致；Lead 尚未提交带该声明的 done 时省略。
 
     WaitNoticeEvent:
       type: object

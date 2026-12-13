@@ -237,14 +237,21 @@ func (s *Service) reworkOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound(body, issueURL(task), nil))
 }
 
-// mergedOutbox is the one-line delivery confirmation (all modes).
+// mergedOutbox is the delivery confirmation (all modes). A task carrying a
+// partial-delivery record (issue #478) gets its own wording: the PR merged,
+// the source Issue stays open and the remaining work is listed in the PR
+// description — never that the requirement is finished.
 func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) store.Outbox {
 	link := task.PRURL
 	if link == "" {
 		link = issueURL(task)
 	}
+	body := "🎉 已合并交付，本次需求完成。"
+	if task.PartialDelivery != nil {
+		body = "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。"
+	}
 	return s.notification(binding, task, notifyKey(task.IssueKey, "merged", ""),
-		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
+		composeOutbound(body, link, nil))
 }
 
 const (
@@ -322,7 +329,14 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			core, appendix = splitAttentionAppendix(attention.PromptText)
 		}
 	case kindReadyToMerge:
-		prefix = mergeReadyHeader
+		// A partial delivery asks the approver to merge a round that leaves
+		// the source Issue open, and the report below covers only the
+		// delivered scope: the intro says so before anything else.
+		intro := mergeReadyIntro
+		if detail.PartialDelivery != nil {
+			intro = mergeReadyPartialIntro(detail.IssueNumber, detail.PartialDelivery.Deferred)
+		}
+		prefix = intro + "\n" + mergeReadySummary
 		target := s.protectedApprovalTarget(attention)
 		var highlight string
 		if scoped {
@@ -341,7 +355,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			branchLine = label + "：`" + protectedPathEscapes.Replace(branch) + "`"
 		}
 		if branchLine != "" {
-			prefix = mergeReadyIntro + "\n" + branchLine + "\n" + mergeReadySummary
+			prefix = intro + "\n" + branchLine + "\n" + mergeReadySummary
 		}
 		// Reuse the scoped, valid approver mention audience: the approval
 		// prefix rides only with at least one valid configured approver,
@@ -542,9 +556,26 @@ const (
 	// standalone command. Degraded scopes therefore omit every approval
 	// command.
 	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复「批准」或 /approve 批准合并；"
-	mergeReadyRework         = "直接回复修改意见（或 /reply 意见）会打回返工。"
-	emptyReviewSummary       = "（审查报告为空）"
+	// mergeReadyPartialIntroHead opens the approval notice of a partial
+	// delivery; the Issue number and the agreed deferred evidence follow it.
+	mergeReadyPartialIntroHead = "✅ 本轮按部分交付完成，等待合并审批：合并后不关闭来源 Issue #"
+	mergeReadyPartialDeferred  = "人已同意本轮不要求的验收证据："
+	mergeReadyRework           = "直接回复修改意见（或 /reply 意见）会打回返工。"
+	emptyReviewSummary         = "（审查报告为空）"
 )
+
+// mergeReadyPartialIntro is the approval intro of a partial delivery: the
+// merge leaves the source Issue open, and the acceptance work this round
+// does not deliver is listed in the PR description. The evidence the human
+// agreed not to require is named, because the report below will not ask
+// for it.
+func mergeReadyPartialIntro(issueNumber int, deferred []string) string {
+	intro := fmt.Sprintf("%s%d，本轮未交付的验收事项见 PR 描述。", mergeReadyPartialIntroHead, issueNumber)
+	if len(deferred) > 0 {
+		intro += mergeReadyPartialDeferred + strings.Join(deferred, "、") + "。"
+	}
+	return intro
+}
 
 // reviewContentField is one review report content field decoded tolerantly:
 // a wrong-typed member never fails the surrounding object nor hides a valid

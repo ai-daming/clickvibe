@@ -436,7 +436,8 @@ func (e *Engine) routeQueueRepair(ctx context.Context, task *store.Task, repo co
 // Submit journals the closure intent before the single CloseIssue and its
 // authoritative readback; a closed issue completes without any write. No
 // verify_merge marker is written: Submit reopens the queue's durable
-// result safely after an inspection error.
+// result safely after an inspection error. A partial delivery skips the
+// Issue entirely: the human agreed that the landing leaves it open.
 func (e *Engine) finalizeQueueLanding(ctx context.Context, task *store.Task, repo config.Repo) error {
 	if task.State != store.Merging {
 		return fmt.Errorf("%w: queue landing finalization requires the merging phase", store.ErrConflict)
@@ -448,6 +449,11 @@ func (e *Engine) finalizeQueueLanding(ctx context.Context, task *store.Task, rep
 		return err
 	}
 	defer leave()
+	if task.PartialDelivery != nil {
+		// A partial delivery leaves the source Issue open by the human's
+		// decision: no Issue read, no closure journal, no write.
+		return e.commitMergedTask(ctx, task, pr)
+	}
 	state, err := e.sourceIssueState(ctx, task, repo)
 	if err != nil {
 		return fmt.Errorf("inspect source issue after queue landing: %w", err)

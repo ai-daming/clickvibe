@@ -387,6 +387,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		}
 		content.MergedTiming = safeExecutionCardText(card.MergedTiming)
 		content.MergedTokens = safeExecutionCardText(card.MergedTokens)
+		content.MergedPartial = card.PartialDelivery
 		if issueKey == "" && execution {
 			issueKey = anchorIssueKey(card.Anchor)
 		}

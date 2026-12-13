@@ -1187,6 +1187,46 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 	}
 }
 
+// TestMergedCardPatchPartialDeliveryHeader pins the partial-delivery merged
+// card through the delivery wiring (issue #478): a payload snapshot marked
+// PartialDelivery renders the 已合并（部分交付） green header — the PR
+// merged but the source Issue stays open — while an unmarked payload keeps
+// the completed-delivery header. The compact summary row is unchanged; one
+// PATCH, zero GETs.
+func TestMergedCardPatchPartialDeliveryHeader(t *testing.T) {
+	const pr = "https://github.com/octo/demo/pull/9"
+	for _, tc := range []struct {
+		name       string
+		partial    bool
+		wantHeader string
+	}{
+		{name: "ordinary merged keeps the completed header", wantHeader: mergedCardHeader},
+		{name: "partial delivery names the partial state", partial: true, wantHeader: "已合并（部分交付）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{patchAccept: tc.wantHeader}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			updateKey := queueMergedCardRow(t, ctx, h, store.IntakeCard{Anchor: execCardAnchor,
+				CardOnly: true, Phase: "merged", Finished: true, PRURL: pr, MergedTitle: "修复布局",
+				PartialDelivery: tc.partial}, mergedIssueKey)
+
+			h.pollOutbox(t, ctx)
+			requireMergedRowState(t, ctx, h, fx, updateKey)
+			var patch mergedCardPatchJSON
+			if err := json.Unmarshal([]byte(fx.lastPatchContent()), &patch); err != nil {
+				t.Fatalf("merged patch content invalid: %v", err)
+			}
+			if patch.Header.Title.Content != tc.wantHeader || patch.Header.Template != "green" {
+				t.Fatalf("merged header = (%q, %q), want (%q, green)", patch.Header.Title.Content, patch.Header.Template, tc.wantHeader)
+			}
+			if text := assertMergedSummaryRow(t, patch.Body.Elements[0], pr); text != "✅ #17：修复布局" {
+				t.Fatalf("merged summary text = %q", text)
+			}
+		})
+	}
+}
+
 // TestMergedCardPatchKeepsLiteralTitleEndToEnd pins the issue #240 F1
 // review finding end to end: the full stored title reaches the visible
 // native summary row verbatim — Feishu's single-line row bounds the display

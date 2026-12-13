@@ -31,6 +31,7 @@ import {
   retryGuardFromSnapshot,
   runIsActive,
   selectRunId,
+  stateBadgeLabel,
   stripLegacyDiagnostic,
   type TaskActor,
   type TaskRun,
@@ -708,6 +709,26 @@ describe('formatting helpers', () => {
     expect(taskStateTone('merged')).toBe('done')
     expect(taskStateTone('cancelled')).toBe('cancelled')
     expect(taskStateTone('mystery')).toBe('unknown')
+  })
+})
+
+describe('stateBadgeLabel (partial delivery, issue #478)', () => {
+  it('labels a merged task carrying the record as a merged partial delivery, never plain Merged', () => {
+    expect(stateBadgeLabel('merged', { turn_id: 12 })).toBe('Merged · 部分交付')
+    expect(
+      stateBadgeLabel('merged', {
+        turn_id: 12,
+        deferred: ['真实机构验收'],
+        remaining: '- [ ] 真实第二家机构全链路端到端验收',
+      }),
+    ).toBe('Merged · 部分交付')
+  })
+
+  it('keeps the ordinary labels for a merged task without the record and non-merged states', () => {
+    expect(stateBadgeLabel('merged', undefined)).toBe('Merged')
+    expect(stateBadgeLabel('ready_to_merge', { turn_id: 3 })).toBe('Ready to merge')
+    expect(stateBadgeLabel('needs_input', { turn_id: 3, deferred: ['真实机构验收'] })).toBe('Needs input')
+    expect(stateBadgeLabel('cancelled', { turn_id: 3 })).toBe('Cancelled')
   })
 })
 

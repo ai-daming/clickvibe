@@ -15,7 +15,7 @@
  */
 
 import { type ApiFailure, MAX_DIAGNOSTIC_CHARS, toSingleLine } from '@/lib/api-error'
-import type { ExternalWait } from '@/lib/wire-fields'
+import type { ExternalWait, PartialDelivery } from '@/lib/wire-fields'
 
 /** Task states exactly as the daemon's `store.TaskState` enum. */
 export type TaskState =
@@ -80,6 +80,18 @@ export function taskStateTone(state: string): StateTone {
     default:
       return 'unknown'
   }
+}
+
+/**
+ * Display state label. A merged task carrying a partial-delivery record is a
+ * merged PARTIAL delivery — the label must never read as a plain "Merged",
+ * because the source Issue stays open and work remains. Every other state
+ * (including non-merged tasks that only carry the recorded decision) keeps
+ * the ordinary label; those tasks show the partial marker badge instead.
+ */
+export function stateBadgeLabel(state: string, partialDelivery: PartialDelivery | undefined): string {
+  if (state === 'merged' && partialDelivery !== undefined) return 'Merged · 部分交付'
+  return humanizeTaskState(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +225,12 @@ export interface TaskSnapshot {
   reconcile_reason?: string
   /** Optional queued-state external-wait overlay; dropped when malformed. */
   external_wait?: ExternalWait | undefined
+  /**
+   * Optional partial-delivery record; present only when the human agreed this
+   * round delivers only part of the source Issue. A merged task carrying it is
+   * a partial delivery — the source Issue stays open and work remains.
+   */
+  partial_delivery?: PartialDelivery | undefined
   created_at: string
   updated_at: string
   revision: number

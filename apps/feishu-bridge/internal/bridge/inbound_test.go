@@ -70,22 +70,23 @@ func seedTaskBinding(t *testing.T, st *store.Store) {
 
 // inboundCase describes one message routed inside a bound thread.
 type inboundCase struct {
-	name           string
-	taskState      string
-	attention      *daemonclient.Attention
-	sender         string
-	text           string
-	unsupported    bool
-	emptyTaskID    bool
-	failStatus     int       // injected mutation failure
-	failBody       string    // raw non-2xx body override (injected upstream advice)
-	readFail       bool      // transport-level failure on GET reads
-	mentionsOthers bool      // @bot plus other people
-	hasAttachments bool      // file/image resources
-	dropTimestamp  bool      // leave CreatedAt zero on the message
-	msgAt          time.Time // overridden message creation time
-	pendingEffect  string    // task.PendingEffect (reconcile gates)
-	parentID       string    // Feishu parent_id the message quotes
+	name            string
+	taskState       string
+	attention       *daemonclient.Attention
+	sender          string
+	text            string
+	unsupported     bool
+	emptyTaskID     bool
+	failStatus      int       // injected mutation failure
+	failBody        string    // raw non-2xx body override (injected upstream advice)
+	readFail        bool      // transport-level failure on GET reads
+	mentionsOthers  bool      // @bot plus other people
+	hasAttachments  bool      // file/image resources
+	dropTimestamp   bool      // leave CreatedAt zero on the message
+	msgAt           time.Time // overridden message creation time
+	pendingEffect   string    // task.PendingEffect (reconcile gates)
+	partialDelivery bool      // task carries a partial_delivery record (issue #478)
+	parentID        string    // Feishu parent_id the message quotes
 	// oldNoticeKind + oldNoticeID seed one delivered attention notice
 	// receipt (message id oldNoticeMessageID) into the outbox before the
 	// message is handled, so the superseded-notice fence has durable
@@ -174,6 +175,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 	}
 	task := testTask(tc.taskState)
 	task.PendingEffect = tc.pendingEffect
+	if tc.partialDelivery {
+		task.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12}
+	}
 	daemon.setTask(task, tc.attention)
 	if tc.oldNoticeID != 0 {
 		noticeID := oldNoticeMessageID
@@ -568,6 +572,107 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runInboundCase(t, tc) })
+	}
+}
+
+// TestMergedPartialDeliveryRejectionNamesState pins the terminal-rejection
+// wording (issue #478): a merged task with a partial-delivery record still
+// accepts no commands; the rejection names the state as 已合并，部分交付,
+// says the round is over and that the source Issue keeps tracking the
+// remaining work, and asks for no wait — no further notice follows that
+// merge. An ordinary merged task keeps the generic hint.
+func TestMergedPartialDeliveryRejectionNamesState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		partial  bool
+		wantHint string
+	}{
+		{
+			name:     "ordinary merged",
+			wantHint: "任务当前状态（已合并交付）不接受新的指令，请等待下一步进展通知。",
+		},
+		{
+			name:     "partial delivery merged",
+			partial:  true,
+			wantHint: "任务当前状态（已合并，部分交付）不接受新的指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪。",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateMerged, partialDelivery: tc.partial,
+				sender: testApprover, text: "继续做剩下的部分",
+				wantMutations: 0, wantHintKey: "hint:" + testIssue + ":state:",
+				wantHintText: tc.wantHint,
+			})
+		})
+	}
+}
+
+// TestPartialDeliveryStateHintsQuoteThePhase pins the two recovery hints
+// that quote a task's phase (issue #478): for a task whose round ended in a
+// partial delivery, the wait-cancel refusal and the uncertain-action notice
+// both name the state as 已合并，部分交付 instead of the completed-delivery
+// label, and the refusal keeps a single pair of parentheses.
+func TestPartialDeliveryStateHintsQuoteThePhase(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		partial   bool
+		wantLabel string
+	}{
+		{name: "ordinary merged", wantLabel: "已合并交付"},
+		{name: "partial delivery merged", partial: true, wantLabel: "已合并，部分交付"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, st := newTestService(t, testRoute("compact"))
+			binding := seedBinding(t, st, testIssue, testRequester, "")
+			merged := testTask(stateMerged)
+			if tc.partial {
+				merged.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12}
+			}
+			if err := st.UpdateBindingTask(ctx, testIssue, testNode, merged.ID); err != nil {
+				t.Fatal(err)
+			}
+			// A bound task reads back on the binding the handlers receive.
+			binding.TaskID = merged.ID
+			client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
+						Task: merged, ExternalWaitEpisode: &daemonclient.ExternalWaitEpisode{},
+					})
+				}),
+			})
+			msg := Message{Bot: testBot, ChatID: testChat, MessageID: "om_recovery_1", SenderOpenID: testApprover}
+			plan := &actionPlan{NodeID: testNode, TaskID: merged.ID, Kind: actResume,
+				Key: store.ActionKey(testBot, msg.MessageID), SourceMessageID: msg.MessageID}
+
+			refusal, err := svc.waitCancelTargetState(ctx, client, plan)
+			if err != nil || refusal != "任务已不在自动等待（当前阶段："+tc.wantLabel+"），取消未执行；请以话题内最新进展为准。" {
+				t.Fatalf("wait-cancel refusal = %q, %v", refusal, err)
+			}
+
+			// The uncertain action: a saved plan whose attempt marker stands.
+			raw, err := json.Marshal(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveAction(ctx, plan.Key, raw); err != nil {
+				t.Fatal(err)
+			}
+			if acquired, err := st.BeginActionAttempt(ctx, plan.Key); err != nil || !acquired {
+				t.Fatalf("begin action attempt: acquired=%v %v", acquired, err)
+			}
+			if err := svc.reconcileActionAttempt(ctx, binding, msg, client, plan, "结果未能确认"); err != nil {
+				t.Fatal(err)
+			}
+			outcome, err := st.OutboxItem(ctx, actionOutcomeKey(testBot, msg.MessageID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text := decodePayload(t, outcome).Text; !strings.Contains(text, "当前任务阶段为"+tc.wantLabel+"。") {
+				t.Fatalf("uncertain-action notice = %q, want the phase %q quoted", text, tc.wantLabel)
+			}
+		})
 	}
 }
 

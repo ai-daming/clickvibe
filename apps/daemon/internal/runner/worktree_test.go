@@ -701,3 +701,60 @@ exec "$CV_TEST_REAL_GIT" "$@"
 		t.Fatalf("interrupted diff handed off partial stderr: state=%s source=%q", diagnostic.StderrState(), source)
 	}
 }
+
+// A partial delivery never publishes a commit whose message would close the
+// source Issue, so the candidate's commits are read over the workspace base:
+// oldest first, only for this very Issue, and without the base itself.
+func TestLeadClosingCommits(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+	ws := mustPrepare(t, w, 211)
+	var shas []string
+	for i, message := range []string{
+		"feat: a plain commit",
+		"fix: another issue, closes #2",
+		"fix: this issue, Fixes #1\n\nResolves #1 again in the body",
+		"docs: refer to it as Refs #1",
+		"chore: tidy up\n\nResolves #1 in the body only",
+	} {
+		file := fmt.Sprintf("file%d.txt", i)
+		if err := os.WriteFile(filepath.Join(ws.Dir, file), []byte(message+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, ws.Dir, "add", file)
+		gitT(t, ws.Dir, "commit", "-m", message)
+		shas = append(shas, gitT(t, ws.Dir, "log", "-1", "--format=%h"))
+	}
+	closing, err := w.LeadClosingCommits(ctx, ws, ws.BaseSHA, 1)
+	if err != nil || len(closing) != 2 || closing[0] != shas[2] || closing[1] != shas[4] {
+		t.Fatalf("commits closing #1 = %v, want exactly %s and %s (%v)", closing, shas[2], shas[4], err)
+	}
+	// Only the source Issue counts: the same history closes nothing else.
+	if closing, err = w.LeadClosingCommits(ctx, ws, ws.BaseSHA, 2); err != nil || len(closing) != 1 || closing[0] != shas[1] {
+		t.Fatalf("commits closing #2 = %v, want exactly %s (%v)", closing, shas[1], err)
+	}
+	if closing, err = w.LeadClosingCommits(ctx, ws, ws.BaseSHA, 3); err != nil || len(closing) != 0 {
+		t.Fatalf("commits closing #3 = %v, want none (%v)", closing, err)
+	}
+	// Several closing commits are listed oldest first.
+	gitT(t, ws.Dir, "commit", "--allow-empty", "-m", "chore: closed #1 for real")
+	if closing, err = w.LeadClosingCommits(ctx, ws, ws.BaseSHA, 1); err != nil || len(closing) != 3 ||
+		closing[0] != shas[2] || closing[1] != shas[4] || closing[2] != gitT(t, ws.Dir, "log", "-1", "--format=%h") {
+		t.Fatalf("commits closing #1 = %v, want the third, the fifth and the last (%v)", closing, err)
+	}
+	// The range starts above the base: a base commit is not part of the
+	// candidate, whatever its message says.
+	if closing, err = w.LeadClosingCommits(ctx, ws, shas[4], 1); err != nil || len(closing) != 1 || closing[0] == shas[4] {
+		t.Fatalf("commits over the fifth commit = %v, want only the last (%v)", closing, err)
+	}
+	if _, err = w.LeadClosingCommits(ctx, ws, "", 1); err == nil {
+		t.Fatal("a candidate without its base commit was read")
+	}
+	if _, err = w.LeadClosingCommits(ctx, ws, strings.Repeat("0", 40), 1); err == nil {
+		t.Fatal("an unknown base commit was accepted")
+	}
+	if _, err = w.LeadClosingCommits(ctx, Workspace{Dir: filepath.Join(ws.Dir, "missing"), BaseSHA: ws.BaseSHA}, ws.BaseSHA, 1); err == nil {
+		t.Fatal("a missing workspace was read")
+	}
+}

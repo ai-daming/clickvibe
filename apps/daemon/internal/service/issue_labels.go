@@ -32,7 +32,7 @@ type labelDef struct {
 	description string
 }
 
-// managedLabels is the machine-managed vocabulary: six mutually exclusive
+// managedLabels is the machine-managed vocabulary: seven mutually exclusive
 // lifecycle labels. Only these are ever added to or removed from an issue.
 var managedLabels = []labelDef{
 	{"clickvibe:queued", "BFD4F2", "ClickVibe 任务等待依赖满足或排队领取"},
@@ -41,11 +41,16 @@ var managedLabels = []labelDef{
 	{"clickvibe:blocked", "E99695", "ClickVibe 任务阻塞：等待人工输入或恢复核对"},
 	{"clickvibe:merged", "5319E7", "ClickVibe 任务已合并交付"},
 	externalMergedLabel,
+	partialDeliveryLabel,
 }
 
 // externalMergedLabel marks Merged tasks whose pull request was merged
 // outside the daemon delivery flow.
 var externalMergedLabel = labelDef{"clickvibe:externally-merged", "006B75", "关联 PR 已在 ClickVibe 交付流程之外合并"}
+
+// partialDeliveryLabel marks Merged tasks whose round delivered only part of
+// the Issue by the human's decision: the source Issue stays open.
+var partialDeliveryLabel = labelDef{"clickvibe:partial", "FBCA04", "ClickVibe 部分交付：PR 已合并，Issue 保持打开"}
 
 // ignoreLabel is the canonical discovery opt-out, seeded alongside the
 // lifecycle definitions for operator convenience. The clickvibe:ignored
@@ -79,6 +84,11 @@ func lifecycleTarget(state string) (target string, known bool) {
 }
 
 func taskLifecycleTarget(task store.Task) (string, bool) {
+	// A partial delivery is the one merged task whose Issue stays open, so
+	// its label wins over how the PR was merged.
+	if task.State == store.Merged && task.PartialDelivery != nil {
+		return partialDeliveryLabel.name, true
+	}
 	if task.State == store.Merged && task.ExternalMerge != nil && task.ExternalMerge.Source == store.ExternalMergeSource {
 		return externalMergedLabel.name, true
 	}

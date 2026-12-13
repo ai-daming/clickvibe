@@ -334,6 +334,54 @@ func TestIntakeCardJSONMergedCompactLayout(t *testing.T) {
 	}
 }
 
+// TestIntakeCardJSONMergedPartialDelivery pins the partial-delivery merged
+// card (issue #478): the header reads 已合并（部分交付） on the green
+// template, the partial final text never counts as detail, and the readable
+// completion fallback states the source Issue stays open instead of
+// claiming the requirement finished.
+func TestIntakeCardJSONMergedPartialDelivery(t *testing.T) {
+	const issue = "https://github.com/acme/widget/issues/240"
+	card := IntakeCardContent{
+		Phase: "merged", Finished: true, MergedPartial: true,
+		Result: mergedPartialFinalText, IssueURL: issue,
+		Timeline: []string{"🧑‍✈️ Lead 已开始"},
+	}
+	env := decodeCard(t, card)
+	if env.Header.Title.Content != "已合并（部分交付）" || env.Header.Template != "green" {
+		t.Fatalf("partial merged header = (%q, %q), want (已合并（部分交付）, green)", env.Header.Title.Content, env.Header.Template)
+	}
+	if body := joinedElements(env); strings.Contains(body, mergedFinalText) || strings.Contains(body, mergedPartialFinalText) {
+		t.Fatalf("partial merged body leaks the final text: %s", body)
+	}
+
+	// Without label, title or a valid destination the readable fallback
+	// names the partial delivery, never a completed requirement.
+	bare := IntakeCardContent{Phase: "merged", Finished: true, MergedPartial: true}
+	if fallback := decodeMergedSummary(t, decodeCard(t, bare), 0, ""); fallback != "✅ 已合并（部分交付），源 Issue 保持打开。" {
+		t.Fatalf("partial readable fallback = %q", fallback)
+	}
+}
+
+// TestMergedFinalText pins the final text the producer folds into a merged
+// snapshot: the partial-delivery wording when the task records one (issue
+// #478), the completed-delivery wording otherwise.
+func TestMergedFinalText(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		partial  bool
+		wantText string
+	}{
+		{name: "ordinary merged", wantText: "已合并交付"},
+		{name: "partial delivery", partial: true, wantText: "已合并（部分交付）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MergedFinalText(tc.partial); got != tc.wantText {
+				t.Fatalf("merged final text = %q, want %q", got, tc.wantText)
+			}
+		})
+	}
+}
+
 // TestIntakeCardJSONMergedSummaryFallbacks covers the readable degradations
 // of the compact summary row: missing title, missing issue label, unsafe or
 // absent link destinations (bare readable div), literal destinations kept

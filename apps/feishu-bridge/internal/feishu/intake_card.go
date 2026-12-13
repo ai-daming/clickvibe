@@ -39,6 +39,11 @@ type IntakeCardContent struct {
 	// fallback). Missing pieces degrade to readable text; they are ignored
 	// outside the merged phase.
 	MergedIssue, MergedTitle, MergedLink string
+	// MergedPartial marks a merged card of a partial delivery (issue #478):
+	// the PR merged but the source Issue stays open and work remains, so the
+	// header and readable fallbacks never claim the requirement is finished.
+	// Ignored outside the merged phase.
+	MergedPartial bool
 	// The merged layout renders each nonempty statistic as plain text.
 	MergedTiming string `json:"merged_timing,omitempty"`
 	MergedTokens string `json:"merged_tokens,omitempty"`
@@ -74,6 +79,9 @@ func intakeCardHeader(card IntakeCardContent) (title, template string) {
 	case "reconcile":
 		return "需要人工核对", "red"
 	case "merged":
+		if card.MergedPartial {
+			return "已合并（部分交付）", "green"
+		}
 		return "已完成并合并", "green"
 	case "cancelled":
 		return "本轮处理结束", "grey"
@@ -94,6 +102,20 @@ const mergedPhase = "merged"
 // mergedFinalText is the final text the producer folds into merged
 // snapshots; it repeats the green header, so it never counts as detail.
 const mergedFinalText = "已合并交付"
+
+// mergedPartialFinalText is the partial-delivery variant of that final text
+// (issue #478): the PR merged but the source Issue stays open and the
+// requirement is not finished.
+const mergedPartialFinalText = "已合并（部分交付）"
+
+// MergedFinalText returns the final text the producer folds into merged
+// snapshots: the partial-delivery wording when the task records one.
+func MergedFinalText(partial bool) string {
+	if partial {
+		return mergedPartialFinalText
+	}
+	return mergedFinalText
+}
 
 // cardPlainText builds one plain_text element.
 func cardPlainText(text string) map[string]string {
@@ -286,6 +308,8 @@ func mergedSummaryRow(card IntakeCardContent) map[string]any {
 	if text == "" {
 		if link != "" {
 			text = "查看详情"
+		} else if card.MergedPartial {
+			text = "已合并（部分交付），源 Issue 保持打开。"
 		} else {
 			text = "本次需求已完成合并。"
 		}
@@ -314,14 +338,17 @@ func mergedResultPadding(r rune) bool {
 // mergedResultDetail keeps the exact stored result text — punctuation,
 // whitespace and any embedded Issue URL included; the URL-stripped,
 // whitespace/punctuation-trimmed form only identifies filler-only or
-// header-repeating results, which yield no detail.
+// header-repeating results, which yield no detail. The partial-delivery
+// final text compares whitespace-trimmed only: its trailing full-width
+// bracket is punctuation the padding trim would eat.
 func mergedResultDetail(card IntakeCardContent) string {
 	detect := card.Result
 	if card.IssueURL != "" {
 		detect = strings.ReplaceAll(detect, card.IssueURL, "")
 	}
-	switch strings.TrimFunc(detect, mergedResultPadding) {
-	case "", legacyFinishedTitle(card.WaitingForInput), mergedFinalText:
+	switch trimmed := strings.TrimFunc(detect, mergedResultPadding); {
+	case trimmed == "", trimmed == legacyFinishedTitle(card.WaitingForInput), trimmed == mergedFinalText,
+		strings.TrimSpace(detect) == mergedPartialFinalText:
 		return ""
 	}
 	return card.Result

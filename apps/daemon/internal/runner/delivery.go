@@ -1118,7 +1118,9 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 // merging-phase task that has observed the merged PR identity may enter. The
 // exact ordered-parent proof and the source-issue closure gate below must run
 // before any durable reviewed merge completion, and the terminal write itself
-// goes through the common commitMergedTask transaction.
+// goes through the common commitMergedTask transaction. A partial delivery
+// skips the closure gate: the human agreed that the merge leaves the source
+// Issue open.
 func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
 	started := time.Now()
 	if task.State != store.Merging {
@@ -1161,31 +1163,35 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 	if !sameMergeOperation(&current, task) {
 		return fmt.Errorf("%w: the merging operation changed during delivery verification", store.ErrConflict)
 	}
-	state, err := e.sourceIssueState(ctx, task, repo)
-	if err != nil {
-		inspectErr := fmt.Errorf("inspect source issue before closure: %w", err)
-		// The PR is already merged. Record the recovery phase even though
-		// inspection failed before any PATCH could be attempted.
-		if recordErr := e.recordIssueClosure(ctx, task); recordErr != nil {
-			return fmt.Errorf("%w (record source issue closure phase: %w)", inspectErr, recordErr)
-		}
-		return inspectErr
-	}
-	if state == "open" {
-		if err := e.recordIssueClosure(ctx, task); err != nil {
-			return fmt.Errorf("record source issue closure intent: %w", err)
-		}
-		if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
-			return fmt.Errorf("close source issue after PR merge: %w", err)
-		}
-		state, err = e.sourceIssueState(ctx, task, repo)
+	if current.PartialDelivery == nil {
+		state, err := e.sourceIssueState(ctx, task, repo)
 		if err != nil {
-			return fmt.Errorf("read back source issue after closure: %w", err)
+			inspectErr := fmt.Errorf("inspect source issue before closure: %w", err)
+			// The PR is already merged. Record the recovery phase even though
+			// inspection failed before any PATCH could be attempted.
+			if recordErr := e.recordIssueClosure(ctx, task); recordErr != nil {
+				return fmt.Errorf("%w (record source issue closure phase: %w)", inspectErr, recordErr)
+			}
+			return inspectErr
 		}
-		if state != "closed" {
-			return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
+		if state == "open" {
+			if err := e.recordIssueClosure(ctx, task); err != nil {
+				return fmt.Errorf("record source issue closure intent: %w", err)
+			}
+			if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
+				return fmt.Errorf("close source issue after PR merge: %w", err)
+			}
+			state, err = e.sourceIssueState(ctx, task, repo)
+			if err != nil {
+				return fmt.Errorf("read back source issue after closure: %w", err)
+			}
+			if state != "closed" {
+				return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
+			}
 		}
 	}
+	// A partial delivery leaves the source Issue open by the human's decision:
+	// no Issue read, no closure journal, no write.
 	if err := e.commitMergedTask(ctx, task, pr); err != nil {
 		return fmt.Errorf("record merge and source issue closure: %w", err)
 	}
@@ -1432,6 +1438,10 @@ func (e *Engine) settleMergedTask(ctx context.Context, task *store.Task, pr merg
 // readyToMergePrompt is the manual approval prompt shared by the verdict
 // transaction and the readyForApproval entry.
 func readyToMergePrompt(task *store.Task) string {
+	if task.PartialDelivery != nil {
+		return "审查已通过。这是部分交付：合并后不关闭 Issue #" + strconv.Itoa(task.IssueNumber) +
+			"，剩余验收事项见 PR 描述。请确认是否合并 " + task.PRURL + "。"
+	}
 	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
 }
 

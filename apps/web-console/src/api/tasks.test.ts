@@ -201,6 +201,65 @@ describe('external_wait overlay (issue #454 client compatibility)', () => {
   })
 })
 
+describe('partial_delivery record (issue #478 client compatibility)', () => {
+  const PARTIAL = {
+    turn_id: 12,
+    deferred: ['真实机构验收'],
+    remaining: '- [ ] 真实第二家机构全链路端到端验收\n- [ ] 礼玥实际环境核心流程回归',
+  }
+
+  it('parses a merged task that carries the record from a snapshot or task.updated SSE frame', () => {
+    // The list snapshot and the task.updated SSE payload share parseTaskRecord:
+    // one validated record covers both transports.
+    const merged = { ...TASK, state: 'merged', partial_delivery: PARTIAL }
+    expect(parseTaskRecord(merged)).toMatchObject({ state: 'merged', partial_delivery: PARTIAL })
+    expect(parseTasksSnapshot({ tasks: [merged], stream_cursor: '12' }).tasks[0]).toMatchObject({
+      partial_delivery: PARTIAL,
+    })
+  })
+
+  it('keeps the record on a non-merged task (decision recorded, delivery not yet made)', () => {
+    expect(parseTaskRecord({ ...TASK, state: 'ready_to_merge', partial_delivery: { turn_id: 4 } })).toMatchObject({
+      state: 'ready_to_merge',
+      partial_delivery: { turn_id: 4 },
+    })
+  })
+
+  it('keeps the omitted-record shape exactly as today', () => {
+    for (const partial_delivery of [undefined, null]) {
+      expect(parseTaskRecord({ ...TASK, partial_delivery })?.partial_delivery).toBeUndefined()
+    }
+    expect(parseTaskRecord({ ...TASK })?.partial_delivery).toBeUndefined()
+  })
+
+  it('drops a malformed record without rejecting the task', () => {
+    const malformed = [
+      12,
+      'partial',
+      [],
+      { turn_id: '12' },
+      { turn_id: 0 },
+      { turn_id: 1.5 },
+      { turn_id: 12, deferred: '真实机构验收' },
+      { turn_id: 12, deferred: [42] },
+      { turn_id: 12, deferred: [''] },
+      { turn_id: 12, remaining: 42 },
+    ]
+    for (const partial_delivery of malformed) {
+      const task = parseTaskRecord({ ...TASK, state: 'merged', partial_delivery })
+      expect(task).toBeDefined()
+      expect(task?.partial_delivery).toBeUndefined()
+      expect(task?.state).toBe('merged')
+    }
+  })
+
+  it('keeps an empty deferred list and hides an empty remaining string', () => {
+    expect(
+      parseTaskRecord({ ...TASK, state: 'merged', partial_delivery: { turn_id: 3, deferred: [], remaining: '' } }),
+    ).toMatchObject({ partial_delivery: { turn_id: 3, deferred: [], remaining: undefined } })
+  })
+})
+
 describe('fetchTasks', () => {
   afterEach(() => {
     vi.useRealTimers()

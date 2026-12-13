@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { type AttentionRecoveryFailure, attentionForTask } from '@/features/cockpit/event-cache'
 import { type ApiFailure, describeSessionFailure } from '@/lib/api-error'
 import { cn } from '@/lib/utils'
-import type { ExternalWait } from '@/lib/wire-fields'
+import type { ExternalWait, PartialDelivery } from '@/lib/wire-fields'
 
 /** Display labels; unknown future states fall back to their raw value. */
 export const STATE_LABELS: Record<string, string> = {
@@ -32,6 +32,8 @@ const ATTENTION_BADGE_CLASS =
 const CLOSED_BADGE_CLASS = 'border-border bg-muted text-muted-foreground'
 const ACTIVE_BADGE_CLASS =
   'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300'
+const PARTIAL_BADGE_CLASS =
+  'border-violet-300 bg-violet-50 text-violet-800 dark:border-violet-500/40 dark:bg-violet-500/10 dark:text-violet-300'
 
 export function stateBadgeClass(state: string): string {
   if (ATTENTION_STATES.includes(state)) return ATTENTION_BADGE_CLASS
@@ -50,6 +52,36 @@ export function TaskStateBadge({ state }: { state: string }) {
       )}
     >
       {Object.hasOwn(STATE_LABELS, state) ? STATE_LABELS[state] : state}
+    </span>
+  )
+}
+
+/**
+ * Whether a task's recorded partial delivery is shown. Every state shows it
+ * but `cancelled`: that round ended without a merge, so nothing of the
+ * delivery remains to announce — the daemon projects no Issue label for it
+ * either.
+ */
+export function showsPartialDelivery(state: string, partialDelivery: PartialDelivery | undefined): boolean {
+  return partialDelivery !== undefined && state !== 'cancelled'
+}
+
+/**
+ * Compact partial-delivery marker for any task carrying the recorded human
+ * decision — merged or not yet delivered. A merged task with this marker is
+ * NOT a finished requirement: the PR merged without a closing line, the
+ * source Issue stays open and work remains on it.
+ */
+export function PartialDeliveryBadge({ testId = 'task-partial' }: { testId?: string }) {
+  return (
+    <span
+      data-testid={testId}
+      className={cn(
+        'inline-flex min-w-0 max-w-full wrap-anywhere items-center rounded-full border px-1.5 py-px text-xs font-medium',
+        PARTIAL_BADGE_CLASS,
+      )}
+    >
+      部分交付
     </span>
   )
 }
@@ -99,6 +131,9 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
       >
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <TaskStateBadge state={task.state} />
+          {showsPartialDelivery(task.state, task.partial_delivery) && (
+            <PartialDeliveryBadge testId={`task-partial-${task.id}`} />
+          )}
           <span className="min-w-0 flex-1 truncate text-sm font-medium">{task.title || task.issue_key}</span>
         </div>
         <p className="mt-1 truncate text-xs text-muted-foreground">

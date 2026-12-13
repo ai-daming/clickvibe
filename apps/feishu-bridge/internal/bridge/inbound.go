@@ -154,6 +154,12 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 		}
 		return s.handleQueuedReply(ctx, binding, route, msg, detail)
 	default:
+		if detail.State == stateMerged && detail.PartialDelivery != nil {
+			// The round is over and nothing follows it by itself: say where
+			// the remaining work is tracked instead of asking for a wait.
+			return s.enqueueHint(ctx, binding, msg, "任务当前状态（"+stateLabelFor(detail.State, true)+
+				"）不接受新的指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪。", "state")
+		}
 		return s.enqueueHint(ctx, binding, msg,
 			"任务当前状态（"+s.recoveryDiagnostic(stateLabel(detail.State), 40)+"）不接受新的指令，请等待下一步进展通知。", "state")
 	}
@@ -813,7 +819,7 @@ func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Bin
 	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 	if err == nil && ok && taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
-		text += "当前任务阶段为" + s.recoveryDiagnostic(stateLabel(detail.State), 40) + "。"
+		text += "当前任务阶段为" + s.recoveryDiagnostic(stateLabelFor(detail.State, detail.PartialDelivery != nil), 40) + "。"
 	}
 	return s.recordActionOutcome(ctx, binding, msg, plan, text)
 }
@@ -850,7 +856,7 @@ func (s *Service) waitCancelTargetState(ctx context.Context, client *daemonclien
 		return waitCancelUnverifiableNotice, nil
 	}
 	if detail.State != stateQueued || detail.ExternalWait == nil {
-		return "任务已不在自动等待（当前阶段：" + s.recoveryDiagnostic(stateLabel(detail.State), 40) + "），取消未执行；请以话题内最新进展为准。", nil
+		return "任务已不在自动等待（当前阶段：" + s.recoveryDiagnostic(stateLabelFor(detail.State, detail.PartialDelivery != nil), 40) + "），取消未执行；请以话题内最新进展为准。", nil
 	}
 	if plan.Command.WaitFirstFailedAt == "" {
 		return waitCancelUnverifiableNotice, nil

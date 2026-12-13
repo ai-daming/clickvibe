@@ -285,6 +285,95 @@ func (p *takeoverSnapshotProbe) GetIssue(context.Context, config.Repo, string) (
 	return issue.Issue{}, errors.New("fixture: takeover verification must not read the Issue contract")
 }
 
+// A takeover review asks for the evidence the Issue declares, minus the
+// names the human agreed to defer under a recorded partial delivery.
+func TestCheckReviewTakeoverDefersAgreedEvidence(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	body := "## Verification\n- CI: build\n- Manual: latency | ./measure"
+	host := &takeoverGitHub{
+		fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue:            issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: body},
+	}
+	host.pr.SameRepositoryHead = true
+	engine.GitHub = host
+	engine.Worktrees = takeoverWorktrees{worktrees, wsDir}
+	names := func(requirements []review.Requirement) string {
+		list := make([]string, len(requirements))
+		for i, requirement := range requirements {
+			list[i] = requirement.Kind + ":" + requirement.Name
+		}
+		return strings.Join(list, ", ")
+	}
+	for _, tc := range []struct {
+		name   string
+		record *store.TaskPartialDelivery
+		want   string
+	}{
+		{"ordinary task", nil, "ci:build, manual:latency"},
+		{"agreement without deferrals", &store.TaskPartialDelivery{TurnID: 3}, "ci:build, manual:latency"},
+		{"deferred manual evidence", &store.TaskPartialDelivery{TurnID: 3, Deferred: []string{"latency"}}, "ci:build"},
+		{"deferred named job", &store.TaskPartialDelivery{TurnID: 3, Deferred: []string{"build", "latency"}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := task
+			candidate.PartialDelivery = tc.record
+			binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: reviewCandidateHEAD,
+				BaseSHA: reviewFrozenBase, BaseBranch: repo.BaseBranch, IssueDigest: issueReviewDigest(body)}
+			observation, err := engine.CheckReviewTakeover(t.Context(), candidate, binding)
+			if err != nil {
+				t.Fatalf("takeover observation: %v", err)
+			}
+			if got := names(observation.Requirements); got != tc.want {
+				t.Fatalf("takeover requirements = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A legacy approval carries no frozen Issue contract, so the landing gate
+// evaluates the declarations it reads live. A recorded partial delivery
+// defers the agreed names there as well: with every declared requirement
+// deferred the legacy verdict lands, and with one still required it pauses
+// for verification exactly as before.
+func TestLandingLegacyApprovalDefersAgreedEvidence(t *testing.T) {
+	const body = "## Verification\n- CI: build\n- Manual: latency | ./measure"
+	for _, tc := range []struct {
+		name     string
+		deferred []string
+		proceed  bool
+	}{
+		{name: "every declared requirement is deferred", deferred: []string{"build", "latency"}, proceed: true},
+		{name: "a declared requirement is still required", deferred: []string{"latency"}, proceed: false},
+		{name: "nothing is deferred", proceed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, _ := newReviewerFixture(t)
+			bindContractGate(t, engine, body)
+			ctx := t.Context()
+			current, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(t *store.Task) error {
+				t.State = store.Merging
+				t.ReviewedSHA, t.ApprovedSHA = reviewCandidateHEAD, reviewCandidateHEAD
+				t.ReviewedBaseSHA = reviewFrozenBase
+				// The legacy verdict: approved before the contract was bound.
+				t.ReviewedIssueDigest = ""
+				t.ReviewReport = approveVerdictText()
+				if tc.deferred != nil {
+					t.PartialDelivery = &store.TaskPartialDelivery{TurnID: 3, Deferred: tc.deferred}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot := engine.GitHub.(*contractGateGitHub).pr
+			proceed, err := engine.validateLandingReview(ctx, &current, repo, &snapshot, "", false)
+			if err != nil || proceed != tc.proceed {
+				t.Fatalf("legacy landing under a partial delivery: proceed=%v err=%v, want %v", proceed, err, tc.proceed)
+			}
+		})
+	}
+}
+
 func TestCheckReviewTakeoverConvergenceClassification(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	const stale = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

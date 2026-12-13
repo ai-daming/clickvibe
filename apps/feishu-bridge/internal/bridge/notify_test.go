@@ -1426,3 +1426,141 @@ func TestAttentionNoticeIdentity(t *testing.T) {
 		}
 	}
 }
+
+// TestMergedOutboxPartialDeliveryWording pins the merged confirmation per
+// task record (issue #478): an ordinary task keeps the completed-delivery
+// line, while a task carrying a partial_delivery record announces the
+// partial delivery — the PR merged, the source Issue stays open and the
+// remaining work is listed in the PR description — and never claims the
+// requirement is finished. The link keeps its PR-first, Issue-fallback logic.
+func TestMergedOutboxPartialDeliveryWording(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	const prLink = "https://github.com/1b-coach/mr-1b/pull/12"
+	const issueLink = "https://github.com/1b-coach/mr-1b/issues/7"
+	for _, tc := range []struct {
+		name        string
+		partial     bool
+		prURL       string
+		wantBody    string
+		wantAbsent  []string
+		wantLinkEnd string
+	}{
+		{
+			name: "ordinary merged with a PR link", prURL: prLink,
+			wantBody: "🎉 已合并交付，本次需求完成。", wantLinkEnd: prLink,
+		},
+		{
+			name: "ordinary merged without a PR link", prURL: "",
+			wantBody: "🎉 已合并交付，本次需求完成。", wantLinkEnd: issueLink,
+		},
+		{
+			name: "partial delivery keeps the PR link", partial: true, prURL: prLink,
+			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。",
+			wantAbsent: []string{"本次需求完成", "已合并交付"}, wantLinkEnd: prLink,
+		},
+		{
+			name: "partial delivery falls back to the issue link", partial: true, prURL: "",
+			wantBody:   "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。",
+			wantAbsent: []string{"本次需求完成", "已合并交付"}, wantLinkEnd: issueLink,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := testTask(stateMerged)
+			task.PRURL = tc.prURL
+			if tc.partial {
+				task.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12, Remaining: "- [ ] 真实机构验收"}
+			}
+			binding := &store.Binding{IssueKey: testIssue, Bot: testBot, ChatID: testChat}
+			item := svc.mergedOutbox(binding, task)
+			if item.Key != notifyKey(testIssue, "merged", "") {
+				t.Fatalf("merged outbox key = %q", item.Key)
+			}
+			payload := decodePayload(t, item)
+			if !strings.Contains(payload.Text, tc.wantBody) || !strings.HasSuffix(payload.Text, "\n"+tc.wantLinkEnd) {
+				t.Fatalf("merged text = %q, want body %q with link suffix %q", payload.Text, tc.wantBody, tc.wantLinkEnd)
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(payload.Text, absent) {
+					t.Fatalf("merged text %q must not claim %q", payload.Text, absent)
+				}
+			}
+		})
+	}
+}
+
+// TestReadyToMergePartialDeliveryNotice pins the approval notice of a partial
+// delivery (issue #478): the approver is told, before the review report, that
+// the merge leaves the source Issue open and which declared evidence the
+// human agreed not to require, and is never told the task is simply done. An
+// ordinary delivery keeps its unchanged intro.
+func TestReadyToMergePartialDeliveryNotice(t *testing.T) {
+	const prLink = "https://github.com/1b-coach/mr-1b/pull/12"
+	const partialIntro = "✅ 本轮按部分交付完成，等待合并审批：合并后不关闭来源 Issue #7，本轮未交付的验收事项见 PR 描述。"
+	for _, tc := range []struct {
+		name       string
+		partial    *daemonclient.PartialDelivery
+		branch     daemonclient.TaskBranch
+		wantIntro  string
+		wantAbsent []string
+	}{
+		{name: "ordinary delivery", wantIntro: mergeReadyIntro, wantAbsent: []string{"部分交付"}},
+		{
+			name: "partial delivery above a non-default target branch",
+			partial: &daemonclient.PartialDelivery{
+				TurnID: 12, Remaining: "- [ ] 其余"},
+			branch:    daemonclient.TaskBranch("release/2.x"),
+			wantIntro: partialIntro + "\n🎯 非默认目标分支：`release/2.x`", wantAbsent: []string{mergeReadyIntro},
+		},
+		{
+			name: "partial delivery without deferred evidence",
+			partial: &daemonclient.PartialDelivery{
+				TurnID: 12, Remaining: "- [ ] 真实机构验收"},
+			wantIntro: partialIntro, wantAbsent: []string{mergeReadyPartialDeferred, mergeReadyIntro},
+		},
+		{
+			name: "partial delivery names the deferred evidence",
+			partial: &daemonclient.PartialDelivery{
+				TurnID: 12, Deferred: []string{"真实机构验收", "礼玥回归"}, Remaining: "- [ ] 真实机构验收\n- [ ] 礼玥回归"},
+			wantIntro:  partialIntro + "人已同意本轮不要求的验收证据：真实机构验收、礼玥回归。",
+			wantAbsent: []string{mergeReadyIntro},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
+			detail.PartialDelivery = tc.partial
+			detail.ReviewReport = "## A. 决策简报\n\n验证通过"
+			detail.PRURL = prLink
+			detail.DefaultBaseBranch = "main"
+			detail.EffectiveBaseBranch = tc.branch
+			binding := attentionSenderBinding()
+			svc, _ := newTestService(t, testRoute("compact"))
+			payload := decodePayload(t, svc.attentionOutbox(binding, detail,
+				daemonclient.Attention{ID: 12, Kind: kindReadyToMerge}))
+			card := payload.AttentionCard
+			if card == nil {
+				t.Fatal("the approval notice lost its card")
+			}
+			for _, surface := range []string{payload.Text, card.Core} {
+				if !strings.Contains(surface, tc.wantIntro+"\n"+mergeReadySummary) {
+					t.Fatalf("approval notice lost its intro %q: %q", tc.wantIntro, surface)
+				}
+				for _, absent := range tc.wantAbsent {
+					if strings.Contains(surface, absent) {
+						t.Fatalf("approval notice must not say %q: %q", absent, surface)
+					}
+				}
+				if !strings.Contains(surface, "验证通过") {
+					t.Fatalf("approval notice lost its summary: %q", surface)
+				}
+			}
+			// The partial intro replaces the first line only: the rework
+			// affordance stays on the text and on the card.
+			if !strings.Contains(payload.Text, "打回返工") || !strings.Contains(card.Instructions, "打回返工") {
+				t.Fatalf("approval notice lost its rework affordance: %q / %q", payload.Text, card.Instructions)
+			}
+			if card.Phase != kindReadyToMerge || card.Link != prLink {
+				t.Fatalf("a partial delivery must keep the attention kind and link: %+v", card)
+			}
+		})
+	}
+}

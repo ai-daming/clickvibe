@@ -132,6 +132,30 @@ describe('fetchTaskDetail', () => {
     })
   })
 
+  it('carries the partial_delivery record and degrades a malformed one to absent', async () => {
+    const PARTIAL = {
+      turn_id: 12,
+      deferred: ['真实机构验收'],
+      remaining: '- [ ] 真实第二家机构全链路端到端验收',
+    }
+    const kept = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'merged', partial_delivery: PARTIAL }))
+    await expect(fetchTaskDetail(DETAIL.id, kept.fetchImpl)).resolves.toMatchObject({
+      state: 'merged',
+      partial_delivery: PARTIAL,
+    })
+    const dropped = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'merged', partial_delivery: { turn_id: '12' } }))
+    await expect(fetchTaskDetail(DETAIL.id, dropped.fetchImpl)).resolves.toMatchObject({
+      state: 'merged',
+      partial_delivery: undefined,
+    })
+    // Omitted record: exactly the ordinary-delivery shape.
+    const omitted = fetchOnce(jsonResponse(200, { ...DETAIL, state: 'merged' }))
+    await expect(fetchTaskDetail(DETAIL.id, omitted.fetchImpl)).resolves.toMatchObject({
+      state: 'merged',
+      partial_delivery: undefined,
+    })
+  })
+
   it.each([
     {
       branch: 'work/270',

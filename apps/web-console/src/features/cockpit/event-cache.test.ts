@@ -252,6 +252,30 @@ describe('snapshot commit and live updates', () => {
     expect(cachedTasks()[0]).toMatchObject({ revision: 8, base_branch: 'clickvibe/issue-271' })
   })
 
+  it('keeps the partial_delivery record across snapshot commits and SSE folds (#478)', () => {
+    const PARTIAL = {
+      turn_id: 12,
+      deferred: ['真实机构验收'],
+      remaining: '- [ ] 真实第二家机构全链路端到端验收\n- [ ] 礼玥实际环境核心流程回归',
+    }
+    // Snapshot row carrying the record folds with it intact.
+    commitSnapshot({ tasks: [task({ state: 'merged', partial_delivery: PARTIAL })], streamCursor: '5' })
+    expect(cachedTasks()[0]).toMatchObject({ state: 'merged', partial_delivery: PARTIAL })
+    // A strictly newer task.updated frame replaces the whole row and must not
+    // lose the record; a malformed record degrades to absent like on GET.
+    ingestStreamEvent(
+      event('6', 'task.updated', { ...task({ state: 'merged', revision: 6, partial_delivery: PARTIAL }) }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'merged', partial_delivery: PARTIAL })
+    ingestStreamEvent(
+      event('7', 'task.updated', {
+        ...task({ state: 'merged', revision: 7 }),
+        partial_delivery: { turn_id: '12' },
+      }),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 7, state: 'merged', partial_delivery: undefined })
+  })
+
   it('commits a snapshot (null tasks normalized) and applies newer task events live', () => {
     commitSnapshot({ tasks: [], streamCursor: '5' })
     expect(cachedTasks()).toEqual([])
