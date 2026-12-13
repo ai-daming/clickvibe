@@ -859,6 +859,12 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 		return errors.Join(event.Err, c.finishTurn(c.ctx, rt, event, store.ActorFailed, "lead_failed", nil))
 	}
 	verdict, err := parseLeadResult(event.Text)
+	var rejected *leadVerdictRejectionError
+	if errors.As(err, &rejected) {
+		// The request excerpt is diagnostic context for the private-channel
+		// appendix only; the turn text itself is cleared before persistence.
+		rejected.request = rejectedLeadRequest(event.Text)
+	}
 	if err != nil {
 		// Unstructured output can contain private scratchpad or plan data.
 		event.Text = ""
@@ -893,11 +899,24 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 				exhausted = true
 				return nil
 			}
+			if rejected != nil {
+				// A rejected verdict explains itself: the fixed validation
+				// reason and the valid shape replace the generic idle nudge so
+				// the Lead can correct within one turn.
+				return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
+					"message": rejected.nudge(),
+				})
+			}
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
 				"message": "No Worker is running. Continue with spawn or send, integrate and verify the work before reporting done, or report needs_input if a human decision is required.",
 			})
 		})
 		if err == nil && exhausted {
+			if rejected != nil {
+				// The bounded three-turn pause reports the last rejection; the
+				// typed cause keeps its FreshCause provenance public-safe.
+				return rejected
+			}
 			return errors.New("Lead ended three turns without a verdict or active work")
 		}
 		return err

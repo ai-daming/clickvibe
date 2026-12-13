@@ -322,7 +322,17 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		return e.parkForExternalWait(ctx, &task, park)
 	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), detail)
-	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
+	// A rejected Lead verdict carries its audit-judged request excerpt only in
+	// the task's stored reconcile reason, which the private Feishu channel
+	// reads first. The attention prompt stays the fixed phase/cause: the
+	// public legacy fallback scans it for status metadata, and the excerpt
+	// must never reach GitHub evidence.
+	attentionPrompt := prompt
+	var rejected *leadVerdictRejectionError
+	if errors.As(cause, &rejected) {
+		prompt += rejected.privateAppendix()
+	}
+	err := e.commitTaskTx(ctx, &task, store.Reconcile, "reconcile_required", attentionPrompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
@@ -339,7 +349,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			return fmt.Errorf("%s: %w", detail, store.ErrConflict)
 		}
 		return store.PausePersistenceError{ExecutionGeneration: task.ExecutionGeneration,
-			Diagnostic: prompt + ". Persist reconcile pause: " + store.FinalizationDiagnostic(err)}
+			Diagnostic: attentionPrompt + ". Persist reconcile pause: " + store.FinalizationDiagnostic(err)}
 	}
 	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
 		e.enqueueAudit(ctx, "reconcile", func(ctx context.Context) error {

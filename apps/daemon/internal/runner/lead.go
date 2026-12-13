@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
@@ -27,6 +28,71 @@ const (
 	roleReview = "reviewer"
 	roleMerge  = "merge"
 )
+
+// Rejected-verdict fixtures. leadVerdictRejectedPrefix opens every fixed
+// cause for a Lead answer that failed the strict verdict validation;
+// leadRequestAppendixHeading and leadRequestLabel frame the private-channel
+// evidence appendix the Feishu bridge splits out of the stored reconcile
+// reason (the heading must keep matching the bridge's appendix detector).
+const (
+	leadVerdictRejectedPrefix  = "Lead answer failed verdict validation: "
+	leadRequestAppendixHeading = "## 技术证据附录"
+	leadRequestLabel           = "Lead 请求："
+	// leadRequestLineRunes bounds the one appendix line; the audit field
+	// policy already redacted and bounded the intact request before this
+	// final display cut.
+	leadRequestLineRunes = 400
+)
+
+// leadVerdictRejectionError reports one attempted Lead verdict — a bare JSON
+// object, a fenced JSON block, or any other valid JSON value emitted for the
+// protocol — that failed the strict parser. Reason is
+// fixed daemon-owned wording — never model text — so the typed value carries
+// audit.FreshCause provenance for the pause cause and renders on public
+// GitHub evidence through the existing bind path. The optional request
+// excerpt is diagnostic context for the private channel only: it never takes
+// part in Error(), so no public surface can retain it.
+type leadVerdictRejectionError struct {
+	reason  string
+	shape   string // applicable valid shape, "" for the supported-shape guide
+	request string
+}
+
+func (e *leadVerdictRejectionError) Error() string {
+	return leadVerdictRejectedPrefix + e.reason
+}
+
+// Unwrap provides audit.FreshCause provenance for the fixed cause only.
+func (e *leadVerdictRejectionError) Unwrap() error {
+	return audit.FreshCause{Detail: e.Error()}
+}
+
+// nudge is the mailbox system_nudge message after one rejected verdict: the
+// fixed validation reason plus the applicable valid shape, or every supported
+// shape for an unknown or malformed verdict. Only fixed vocabulary enters the
+// mailbox — the rejected model text is never retained there.
+func (e *leadVerdictRejectionError) nudge() string {
+	message := "Your previous answer was rejected: " + e.reason + ". Return one JSON object"
+	if e.shape != "" {
+		return message + ": " + e.shape
+	}
+	return message + " with one supported status:\n" + leadVerdictShapeGuide()
+}
+
+// privateAppendix renders the audit-judged request excerpt for the stored
+// reconcile reason: the intact model text is judged by the outbound privacy
+// policy first (credential shapes redact, unprovable fields stay withheld
+// with the fixed label), then folded into one bounded "Lead 请求" line under
+// the bridge's evidence-appendix heading. The appendix travels only in
+// task.ReconcileReason; callers keep it out of the attention prompt and every
+// public GitHub surface.
+func (e *leadVerdictRejectionError) privateAppendix() string {
+	if e.request == "" {
+		return ""
+	}
+	return "\n\n" + leadRequestAppendixHeading + "\n\n" + leadRequestLabel +
+		leadRequestLine((audit.Privacy{}).Text(e.request).String())
+}
 
 type leadResult struct {
 	Status              string           `json:"status"`
@@ -755,63 +821,122 @@ func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, 
 
 // parseLeadResult requires exactly one JSON object with an unambiguous
 // status verdict; prose, multiple objects or unknown statuses are rejected.
+// An attempted verdict — a bare JSON object, a fenced JSON block, or any
+// other valid JSON value the model emitted for the protocol — fails as a
+// typed leadVerdictRejectionError whose fixed reason and shape guidance feed
+// the Lead's recovery nudge and the bounded pause cause. Ordinary prose and
+// empty output stay plain parse failures with their unchanged branch-E
+// handling.
 func parseLeadResult(text string) (leadResult, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return leadResult{}, errors.New("lead returned no result")
 	}
+	if !strings.HasPrefix(text, "{") && !strings.HasPrefix(text, "```") && !json.Valid([]byte(text)) {
+		// Ordinary prose carries no verdict attempt: it keeps the plain decode
+		// failure, and the raw detail never surfaces. json.Valid already
+		// failed, so the strict decode below always errors.
+		var res leadResult
+		return leadResult{}, fmt.Errorf("lead result is not a single JSON object: %w",
+			json.Unmarshal([]byte(text), &res))
+	}
 	if strings.HasPrefix(text, "```") {
 		fence, body, ok := strings.Cut(text, "\n")
 		if !ok || (fence != "```" && fence != "```json") || !strings.HasSuffix(body, "\n```") {
-			return leadResult{}, errors.New("Lead result has an invalid JSON code fence")
+			return leadResult{}, &leadVerdictRejectionError{reason: "Lead result has an invalid JSON code fence"}
 		}
 		text = strings.TrimSuffix(body, "\n```")
 	}
 	var res leadResult
 	if err := json.Unmarshal([]byte(text), &res); err != nil {
-		return leadResult{}, fmt.Errorf("lead result is not a single JSON object: %w", err)
+		// Fixed wording only: JSON syntax and type detail would echo arbitrary
+		// model text into nudges, mailbox payloads and pause causes.
+		return leadResult{}, &leadVerdictRejectionError{reason: "Lead result is not a single JSON object"}
 	}
+	if err := validateLeadVerdict(res); err != nil {
+		return leadResult{}, err
+	}
+	return res, nil
+}
+
+// validateLeadVerdict enforces the strict cross-field and per-status rules.
+// Every failure is a typed rejection with the exact existing wording and the
+// applicable valid shape; an unknown status never quotes the model's value.
+func validateLeadVerdict(res leadResult) error {
 	if res.GitHubEdits != nil && res.Status != "done" {
-		return leadResult{}, errors.New("GitHub edits require a done verdict")
+		return &leadVerdictRejectionError{reason: "GitHub edits require a done verdict", shape: leadShapeDone}
 	}
 	if res.TakeOver && res.Status != "answer" {
-		return leadResult{}, errors.New("take_over requires an answer verdict")
+		return &leadVerdictRejectionError{reason: "take_over requires an answer verdict", shape: leadShapeAnswer}
 	}
 	if res.ContinueWork && res.Status != "answer" {
-		return leadResult{}, errors.New("continue_work requires an answer verdict")
+		return &leadVerdictRejectionError{reason: "continue_work requires an answer verdict", shape: leadShapeAnswer}
 	}
 	switch res.Status {
 	case "done":
 		if strings.TrimSpace(res.Summary) == "" || strings.TrimSpace(res.Question) != "" {
-			return leadResult{}, errors.New("Lead status done requires a summary and no open question")
+			return &leadVerdictRejectionError{reason: "Lead status done requires a summary and no open question", shape: leadShapeDone}
 		}
 	case "needs_input":
 		if strings.TrimSpace(res.Question) == "" {
-			return leadResult{}, errors.New(`lead status "needs_input" requires a non-empty question`)
+			return &leadVerdictRejectionError{reason: `lead status "needs_input" requires a non-empty question`, shape: leadShapeNeedsInput}
 		}
 	case "no_changes":
 		if strings.TrimSpace(res.Summary) == "" {
-			return leadResult{}, errors.New(`lead status "no_changes" requires a non-empty summary`)
+			return &leadVerdictRejectionError{reason: `lead status "no_changes" requires a non-empty summary`, shape: leadShapeNoChanges}
 		}
 		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
-			return leadResult{}, errors.New(`lead status "no_changes" rejects a question, options and a PR body`)
+			return &leadVerdictRejectionError{reason: `lead status "no_changes" rejects a question, options and a PR body`, shape: leadShapeNoChanges}
 		}
 	case "review":
 		if strings.TrimSpace(res.Summary) == "" {
-			return leadResult{}, errors.New(`lead status "review" requires a non-empty summary`)
+			return &leadVerdictRejectionError{reason: `lead status "review" requires a non-empty summary`, shape: leadShapeReview}
 		}
 		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
-			return leadResult{}, errors.New(`lead status "review" rejects a question, options and a PR body`)
+			return &leadVerdictRejectionError{reason: `lead status "review" rejects a question, options and a PR body`, shape: leadShapeReview}
 		}
 	case "answer":
 		if strings.TrimSpace(res.Summary) == "" {
-			return leadResult{}, errors.New(`lead status "answer" requires a non-empty summary`)
+			return &leadVerdictRejectionError{reason: `lead status "answer" requires a non-empty summary`, shape: leadShapeAnswer}
 		}
 		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
-			return leadResult{}, errors.New(`lead status "answer" rejects a question, options and a PR body`)
+			return &leadVerdictRejectionError{reason: `lead status "answer" rejects a question, options and a PR body`, shape: leadShapeAnswer}
 		}
 	default:
-		return leadResult{}, fmt.Errorf("lead returned an unknown status %q", res.Status)
+		// The raw status value is model text: state the fixed fact and point
+		// at every supported shape instead.
+		return &leadVerdictRejectionError{reason: "lead returned an unknown status"}
 	}
-	return res, nil
+	return nil
+}
+
+// rejectedLeadRequest extracts the diagnostic request context from one
+// rejected verdict: only a single decodable needs_input object contributes
+// its question (or the legacy required_input field, accepted solely as
+// diagnostic context — never as a protocol alias), and nothing else from the
+// payload is read. The result feeds only the private-channel appendix.
+func rejectedLeadRequest(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if strings.HasPrefix(text, "```") {
+		fence, body, ok := strings.Cut(text, "\n")
+		if !ok || (fence != "```" && fence != "```json") || !strings.HasSuffix(body, "\n```") {
+			return ""
+		}
+		text = strings.TrimSuffix(body, "\n```")
+	}
+	var probe struct {
+		Status        string `json:"status"`
+		Question      string `json:"question"`
+		RequiredInput string `json:"required_input"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &probe); err != nil || probe.Status != "needs_input" {
+		return ""
+	}
+	if question := strings.TrimSpace(probe.Question); question != "" {
+		return question
+	}
+	return strings.TrimSpace(probe.RequiredInput)
 }
