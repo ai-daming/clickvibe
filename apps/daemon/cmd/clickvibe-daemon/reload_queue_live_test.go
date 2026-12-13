@@ -59,6 +59,9 @@ const (
 	fakeGHHomeEnv   = "CLICKVIBE_TEST_FAKE_GH_HOME"
 	liveSettleLimit = 150 * time.Second
 	liveFastLimit   = 30 * time.Second
+	// attentionMarkerPrefix opens the reserved last line of a prompt the
+	// daemon posts (internal/hitl markerPrefix).
+	attentionMarkerPrefix = "<!-- clickvibe:attention "
 )
 
 // TestFakeGitHubAPI is the fake `gh` backend: every invocation parses one
@@ -725,31 +728,43 @@ func liveQueueEntry(t *testing.T, ctx context.Context, database, lane string) (s
 	return entry, true
 }
 
-// liveLatestCommentAt returns the newest fake-gh comment's creation time, so
-// a test-written reply sorts strictly after every daemon-posted prompt.
-func liveLatestCommentAt(t *testing.T, ghHome string) time.Time {
-	t.Helper()
+// liveLatestPromptAt returns the creation time of the newest attention prompt
+// the fake gh has persisted for the bot, so a test-written reply sorts
+// strictly after every daemon-posted prompt. The call log names a POST before
+// the comment exists, so it cannot stand in for the prompt: a reply timed
+// from a still-empty comment directory sorts before the prompt and is never
+// polled as a response. A comment still being written is skipped; the second
+// result is false while no prompt has been persisted.
+func liveLatestPromptAt(ghHome string) (time.Time, bool) {
 	entries, err := os.ReadDir(filepath.Join(ghHome, "comments"))
 	if err != nil {
-		t.Fatal(err)
+		return time.Time{}, false
 	}
 	var latest time.Time
 	for _, entry := range entries {
 		data, err := os.ReadFile(filepath.Join(ghHome, "comments", entry.Name()))
 		if err != nil {
-			t.Fatal(err)
+			continue
 		}
 		var comment struct {
+			User struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			Body      string    `json:"body"`
 			CreatedAt time.Time `json:"created_at"`
 		}
-		if err := json.Unmarshal(data, &comment); err != nil {
-			t.Fatal(err)
+		if json.Unmarshal(data, &comment) != nil || comment.User.Login != liveQueueBot {
+			continue
+		}
+		body := strings.TrimSpace(comment.Body)
+		if !strings.HasPrefix(strings.TrimSpace(body[strings.LastIndex(body, "\n")+1:]), attentionMarkerPrefix) {
+			continue
 		}
 		if comment.CreatedAt.After(latest) {
 			latest = comment.CreatedAt
 		}
 	}
-	return latest
+	return latest, !latest.IsZero()
 }
 
 // liveTaskState reads the seeded task's state from the store while the
@@ -1015,11 +1030,13 @@ func TestDaemonSIGHUPTightensQueueProtectionBeforePublish(t *testing.T) {
 
 	// The daemon prompts the existing approval flow on the source issue;
 	// one exact /approve from the still-authorized responder settles it.
+	var promptAt time.Time
 	liveAwait(t, child, "the approval prompt is posted", liveSettleLimit, func() bool {
-		data, err := os.ReadFile(filepath.Join(fixture.ghHome, "calls.log"))
-		return alive() && err == nil && bytes.Contains(data, []byte("POST repos/"+liveQueueRepo+"/issues/1/comments"))
+		var posted bool
+		promptAt, posted = liveLatestPromptAt(fixture.ghHome)
+		return alive() && posted
 	})
-	fixture.writeComment(t, 3000, "maintainer", "/approve", liveLatestCommentAt(t, fixture.ghHome).Add(time.Second))
+	fixture.writeComment(t, 3000, "maintainer", "/approve", promptAt.Add(time.Second))
 
 	// The exact approval re-dispatches the identical candidate; the queue
 	// re-checks it under the unchanged command (the released sentinel lets
