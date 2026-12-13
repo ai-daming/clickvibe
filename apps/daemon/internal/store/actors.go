@@ -237,6 +237,31 @@ func (tx *Tx) ResetActorSession(taskID, id string) error {
 	return requireOne(result)
 }
 
+// ResetLeadActorForNewRound turns a task's Lead actor row into a fresh idle
+// actor for the next delivery round (issue #478), inside the caller's
+// continue transaction. The row keeps its canonical ID — actor_turns
+// references it and the unique one_task_lead index admits exactly one Lead —
+// and its turn history, but drops everything a session carries: backend
+// binding, model, session, session directory, worktree, base SHA, last
+// action and summary, changed files and process identity. The resulting
+// blank idle row is the same shape a new task's Lead starts from, so the
+// controller binds the current round's configured identity and opens a fresh
+// backend session instead of resuming the closed round's session. Pending
+// mailbox input is dropped with the closed round. A missing Lead row stays a
+// no-op: the controller creates the fresh Lead itself. A non-canonical
+// identity is refused.
+func (tx *Tx) ResetLeadActorForNewRound(taskID string) error {
+	now := time.Now().UTC()
+	if _, err := tx.Exec(`UPDATE task_actors SET backend='', model='', session_id='', session_dir='',
+		worktree_path='', base_sha='', target_files_json='[]', state=?, pid=0, process_start_time='',
+		last_action='', last_summary='', changed_files_json='[]', updated_at=?, closed_at=0
+		WHERE task_id=? AND id=? AND role='lead'`,
+		ActorIdle, ns(now), taskID, LeadActorID(taskID)); err != nil {
+		return err
+	}
+	return tx.DropActorMessages(taskID, LeadActorID(taskID))
+}
+
 // HydrateLeadActor binds the configured Lead identity to an existing legacy
 // idle placeholder actor: a canonical Lead row created by an older HITL
 // transaction with an empty worktree path and backend. The explicit UPDATE
