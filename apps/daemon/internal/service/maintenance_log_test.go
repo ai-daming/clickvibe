@@ -133,9 +133,10 @@ func TestMaintenanceRunReportsCleanFailuresOnce(t *testing.T) {
 	m := Maintenance{
 		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
 		Worktrees: &runner.Worktrees{StateDir: stateDir, Root: workRoot},
-		// Every tick stops at the gate, so the test filesystem state is
-		// stable while the next tick waits and the arrival of tick n+1
-		// proves that tick n finished reporting.
+		// Every tick stops at the gate before its cleanup runs. The test
+		// changes the filesystem, and reads what a tick reported, only while
+		// the next tick is parked there: the tick before it has then
+		// finished, and no cleanup observes a half-changed state directory.
 		RefreshSlots: func(ctx context.Context) {
 			select {
 			case arrivals <- struct{}{}:
@@ -151,33 +152,53 @@ func TestMaintenanceRunReportsCleanFailuresOnce(t *testing.T) {
 	}
 	loopDone := make(chan struct{})
 	go func() { m.Run(ctx); close(loopDone) }()
-	advance := func() {
+	// park waits until the next tick reaches the gate. The tick before it has
+	// then finished its cleanup and its reporting.
+	park := func() {
 		t.Helper()
 		select {
 		case <-arrivals:
 		case <-time.After(10 * time.Second):
 			t.Fatal("maintenance loop stopped ticking")
 		}
-		gate <- struct{}{}
+	}
+	// resume releases the parked tick.
+	resume := func() {
+		t.Helper()
+		select {
+		case gate <- struct{}{}:
+		case <-time.After(10 * time.Second):
+			t.Fatal("maintenance loop did not wait at the gate")
+		}
 	}
 
-	// Ticks 1: the missing state directory fails cleanup for the first time.
-	advance()
+	// Tick 1: the missing state directory fails cleanup for the first time.
+	park()
+	resume()
 	expectCleanNotice(t, logs, repo+"#1: runner: resolve agent state directory")
+	// Ticks 2 and 3: the unchanged failure is not reported again. Each quiet
+	// check is made while the next tick is parked, so the tick before it has
+	// finished reporting.
+	park()
 	assertCleanQuiet(t, logs)
-	// Ticks 2 and 3: the unchanged failure is not reported again.
-	advance()
+	resume()
+	park()
 	assertCleanQuiet(t, logs)
-	advance()
-	assertCleanQuiet(t, logs)
+	resume()
 	// Tick 4: a file where the state directory belongs changes the failure.
+	// It is written while tick 4 is parked.
+	park()
+	assertCleanQuiet(t, logs)
 	if err := os.WriteFile(stateDir, []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	advance()
+	resume()
 	expectCleanNotice(t, logs, "runner: open agent state directory")
-	assertCleanQuiet(t, logs)
 	// Tick 5: a real state directory lets the task clean up; one recovery.
+	// It replaces the file while tick 5 is parked, so no cleanup runs between
+	// the removal and the rename.
+	park()
+	assertCleanQuiet(t, logs)
 	replacement := filepath.Join(root, "replacement-state")
 	if err := os.Mkdir(replacement, 0o700); err != nil {
 		t.Fatal(err)
@@ -188,12 +209,12 @@ func TestMaintenanceRunReportsCleanFailuresOnce(t *testing.T) {
 	if err := os.Rename(replacement, stateDir); err != nil {
 		t.Fatal(err)
 	}
-	advance()
+	resume()
 	expectCleanNotice(t, logs, cleanNoticePrefix+"recovered")
-	assertCleanQuiet(t, logs)
 	// Tick 6: the recovery is reported once, then the loop stays quiet.
-	advance()
+	park()
 	assertCleanQuiet(t, logs)
+	resume()
 
 	cancel()
 	select {
