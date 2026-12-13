@@ -177,7 +177,17 @@ End the task only after integrating the selected work, completing the integratio
 and confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
 In pr_body, record reproducible commands or steps and actual evidence. Include the change
 summary, acceptance criteria covered, tests and actual results,
-and any version or compatibility notes requested by the issue. Omit the issue-closing line.
+and any version or compatibility notes requested by the issue. Omit the issue-closing line:
+the daemon publishes the PR description with "Closes #<issue>" as its fixed first line. Never
+ask anyone to edit or remove that line: a later delivery writes it back, and a merge the daemon
+performs closes the source Issue whatever the description says. So acceptance work that neither
+the task can deliver nor the review gate can settle (for example a check that needs an
+environment or a counterpart only a person can arrange) must not be left in the source Issue:
+when the human has not yet decided how it is tracked, do not return done yet; raise it as a
+needs_input decision on how it is tracked and ask the human to open a follow-up Issue, which
+you cannot create. An Issue-body change the human's reply explicitly authorizes follows the
+existing authorization rules. Name a follow-up Issue the human has opened in pr_body as a plain
+reference, without a closing keyword.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
 Steer or redispatch recoverable work yourself; escalate only when a human must decide or act.
