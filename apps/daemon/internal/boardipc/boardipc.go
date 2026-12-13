@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,23 +44,22 @@ const (
 const (
 	pollInterval = 50 * time.Millisecond
 	requestMax   = 512 << 10 // request envelope limit
-	replyMax     = 40 << 20  // reply envelope limit: 100 escaped 64 KiB posts
-	stdinMax     = 64 << 10  // post body limit
+	replyMax     = 50 << 20
+	stdinMax     = 64 << 10 // post body limit
 	callTimeout  = 5 * time.Second
 )
 
-// rawRequest is the payload for one call. op and body travel as strings; the
-// remaining fields are the read filters.
 type rawRequest struct {
-	Op     string `json:"op"`
-	Mine   bool   `json:"mine,omitempty"`
-	Worker string `json:"worker,omitempty"`
-	Body   string `json:"body,omitempty"`
-	Repo   string `json:"repo,omitempty"`
-	Issue  int    `json:"issue,omitempty"`
-	Query  string `json:"query,omitempty"`
-	Limit  int    `json:"limit,omitempty"`
-	Before int64  `json:"before,omitempty"`
+	Op       string  `json:"op"`
+	Mine     bool    `json:"mine,omitempty"`
+	Worker   string  `json:"worker,omitempty"`
+	Body     string  `json:"body,omitempty"`
+	QuoteIDs []int64 `json:"quote_ids,omitempty"`
+	Repo     string  `json:"repo,omitempty"`
+	Issue    int     `json:"issue,omitempty"`
+	Query    string  `json:"query,omitempty"`
+	Limit    int     `json:"limit,omitempty"`
+	Before   int64   `json:"before,omitempty"`
 }
 
 // envelope wraps the plain request with its per-request proof.
@@ -466,6 +466,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 	var mine bool
 	var issue, limit int
 	var before int64
+	var quoteIDs []int64
 	var parseErr error
 	switch cmd {
 	case "read":
@@ -484,6 +485,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 			return fmt.Errorf("boardipc flags: unexpected argument %q", fs.Arg(0))
 		}
 	case "post":
+		fs.Func("quote", "existing post ID", func(value string) error {
+			source, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || source <= 0 {
+				return errors.New("quote requires a positive post ID")
+			}
+			quoteIDs = append(quoteIDs, source)
+			return nil
+		})
 		parseErr = parseArgs(fs, args[1:])
 		if parseErr != nil && parseErr != errHelpRequest {
 			return parseErr
@@ -525,6 +534,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 			return errors.New("boardipc stdin: post body is not valid UTF-8")
 		}
 		req.Body = string(data)
+		req.QuoteIDs = quoteIDs
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -632,12 +642,17 @@ const helpText = `cv-board — ClickVibe message board
 
 Usage:
   cv-board read [--mine | --worker ID] [--repo OWNER/REPO] [--issue N] [--query TEXT] [--limit N] [--before ID]
-  cv-board post < notes.txt
+  cv-board post [--quote ID ...] < notes.txt
   cv-board read|post --help
 
 read lists matching posts from newest to oldest. Use author_display for the
 author name or its ID when no label is available. post reads the UTF-8 body
 from standard input, preserving newlines, up to 64 KiB. Both return JSON.
+
+Post flag (optional):
+  --quote ID   reference an existing post, including your own or another managed
+               project's. Repeat in order, up to 20: --quote 33 --quote 34.
+               Reads show one level of excerpts; quoting sends no notification.
 
 Read flags (all optional):
   --repo OWNER/REPO   managed repository (default: current repository)

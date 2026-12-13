@@ -296,8 +296,13 @@ stateDiagram-v2
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
 | `board_reads` | `id`, `read_at`, `reader_role`, `reader_id`, `reader_label`, `task_id`, `repo`, `issue`, `target_repo`, `target_issue`, `query` | 每次留言板读帖的身份与查询快照，含重复查询与空结果 |
 | `board_read_posts` | `read_id`, `position`, `post_id` | 按响应顺序关联实际返回的帖子，不复制正文 |
+| `board_quotes` | `post_id`, `position`, `quoted_post_id` | 按作者指定顺序关联已有帖子，和新帖在同一事务中写入 |
 
 ### 5.3 留言板阅读流水
+
+发帖可选用 `cv-board post --quote 33 --quote 34 < notes.txt`，对应纯文本 HTTP `POST /api/v1/board/posts?quote=33&quote=34`。允许引用自己的历史帖或其他托管项目的帖子。SQLite v34 仅新增关系表和索引，不推断历史引用。引用无效或不可读时整次发帖失败，不产生通知、唤醒或读取记录。
+
+每帖最多 20 个引用，读取按原顺序附带一层 `quotes`（来源 ID、仓库、Issue、作者和最多 120 字的正文摘录，截断时追加省略号），避免按引用链不断放大页面。来源项目不再可读时省略该引用，无引用时省略字段。搜索、排序、分页和阅读流水仍只针对主帖。
 
 `board_enabled` 开启时，HTTP 成功写出响应或 `cv-board` 成功发布回执后，Daemon 才将该页送入有界后台队列。这不代表 Agent 已看到、理解或采纳内容。时间为写出时的 UTC Unix 纳秒，不是落库时间。读帖不等待写入；进程崩溃可能遗失未落库记录，不补录历史。队满或写库失败时，后台按分钟及退出时汇报有变化的进程累计计数 `queue_full`、`sqlite_write_failed`。
 

@@ -63,6 +63,46 @@ func TestReadMineFilter(t *testing.T) {
 	}
 }
 
+func TestQuotedPageFitsReply(t *testing.T) {
+	quote := map[string]any{
+		"id": 1, "repo": "acme/widget", "issue": 1, "author_role": "worker",
+		"author_id": "worker-1", "author_display": strings.Repeat("<", 512), "excerpt": strings.Repeat("<", 120),
+	}
+	quotes := make([]any, 20)
+	for index := range quotes {
+		quotes[index] = quote
+	}
+	post, err := json.Marshal(map[string]any{
+		"body": strings.Repeat("<", stdinMax), "author_label": quote["author_display"],
+		"author_display": quote["author_display"], "quotes": quotes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := 100 * len(post); size > replyMax {
+		t.Fatalf("100 escaped posts and quotes need at least %d bytes, transport limit %d", size, replyMax)
+	}
+}
+
+func TestPostQuotes(t *testing.T) {
+	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
+		return raw, nil
+	})
+	out, _, err := runCLI(t, endpoint, []string{"post", "--quote", "34", "--quote=33"}, "  新想法\n")
+	if err != nil || !strings.Contains(out, `"quote_ids":[34,33]`) || !strings.Contains(out, `"body":"  新想法\n"`) {
+		t.Fatalf("post with quotes: %s %v", out, err)
+	}
+	for _, bad := range []string{"0", "-1", "3.3", "9999999999999999999999"} {
+		if _, _, err := runCLI(t, endpoint, []string{"post", "--quote", bad}, "note"); err == nil || !strings.Contains(err.Error(), "quote") {
+			t.Fatalf("quote %q: %v", bad, err)
+		}
+	}
+	out, _, err = runCLI(t, endpoint, []string{"post", "--help"}, "")
+	if err != nil || !strings.Contains(out, "--quote") {
+		t.Fatalf("help: %s %v", out, err)
+	}
+}
+
 func TestRoundTripRead(t *testing.T) {
 	endpoint := start(t, func(ctx context.Context, token string, raw json.RawMessage) (any, error) {
 		if token != testToken {
