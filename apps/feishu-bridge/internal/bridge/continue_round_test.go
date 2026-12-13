@@ -68,7 +68,7 @@ func TestContinueCommandStartsNextRound(t *testing.T) {
 	// ack is enriched with the best-effort live queue snapshot (the mock's
 	// default snapshot is empty).
 	text := outboxText(t, st, testActKey)
-	if !strings.HasPrefix(text, "已接受继续指令，任务已重新排队，第 2 轮已开始。此前各轮 PR：#12。") {
+	if !strings.HasPrefix(text, "已接受继续指令，任务已重新排队，即将开始第 2 轮。此前各轮 PR：#12。") {
 		t.Fatalf("continue ack = %q", text)
 	}
 	if !strings.Contains(text, "节点当前没有排队任务。") {
@@ -90,7 +90,7 @@ func TestContinueAckWithoutHistoryKeepsPlainConfirmation(t *testing.T) {
 		t.Fatalf("mutations = %+v", calls)
 	}
 	text := outboxText(t, st, testActKey)
-	if !strings.HasPrefix(text, "已接受继续指令，任务已重新排队，下一轮已开始。") ||
+	if !strings.HasPrefix(text, "已接受继续指令，任务已重新排队，即将开始下一轮。") ||
 		strings.Contains(text, "第") || strings.Contains(text, "PR") {
 		t.Fatalf("continue ack = %q, want the plain round-free confirmation", text)
 	}

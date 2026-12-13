@@ -942,14 +942,16 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		// Issue #478: the round number comes from the response snapshot's
 		// delivery history (the finished rounds; the new round is len+1).
 		// A response without history — an empty body or an older daemon —
-		// keeps the plain confirmation instead of inventing a number.
+		// keeps the plain confirmation instead of inventing a number. The
+		// action only re-queues the task; the start notice follows when the
+		// scheduler picks it up, so the ack does not claim the round runs.
 		if round := continueRoundNumber(task); round > 1 {
-			text = fmt.Sprintf("已接受继续指令，任务已重新排队，第 %d 轮已开始。", round)
+			text = fmt.Sprintf("已接受继续指令，任务已重新排队，即将开始第 %d 轮。", round)
 			if prs := deliveryHistoryPRSummary(task); prs != "" {
 				text += "此前各轮 PR：" + prs + "。"
 			}
 		} else {
-			text = "已接受继续指令，任务已重新排队，下一轮已开始。"
+			text = "已接受继续指令，任务已重新排队，即将开始下一轮。"
 		}
 	case actSteer:
 		text = "已收到，修改意见已转达给 Lead。"
