@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 type PRReviewRequest = codehost.ChangeReviewRequest
@@ -216,6 +217,14 @@ func (c *Client) createPRReview(ctx context.Context, repo config.Repo, endpoint 
 	cancel()
 
 	status, response := includedAPIResponse(out)
+	if status == 0 {
+		// A lost or empty stdout frame does not erase a definite refusal:
+		// stderr that gh itself framed with exactly one deterministic 4xx
+		// status still proves the API rejected the write.
+		if vetted, ok := provenPRReviewStatus(err); ok {
+			status = vetted
+		}
+	}
 	if err == nil && status >= 200 && status < 300 {
 		var review prReviewResponse
 		if json.Unmarshal(response, &review) == nil && review.ID > 0 &&
@@ -224,9 +233,16 @@ func (c *Client) createPRReview(ctx context.Context, repo config.Repo, endpoint 
 			return PRReviewResult{ID: review.ID}, false, nil
 		}
 	}
-	if deniedPRReviewStatus(status) {
-		cause := prReviewDenial(status, response, err)
-		return PRReviewResult{}, isPRReviewRestriction(status, response, payload.Event), cause
+	conflict, consistent := false, true
+	if status != 0 {
+		conflict, consistent = prReviewStderrEvidence(err, status)
+	}
+	if deniedPRReviewStatus(status) && !conflict {
+		// A self-review restriction fallback writes a second review, so it is
+		// authorized only on consistent status evidence: incomplete or
+		// contradictory stderr can never earn the extra COMMENT write.
+		restricted := consistent && isPRReviewRestriction(status, response, payload.Event)
+		return PRReviewResult{}, restricted, newPRReviewRejection(status, response, err)
 	}
 
 	cause := errors.New("submit PR review: GitHub returned an invalid response")
@@ -235,6 +251,9 @@ func (c *Client) createPRReview(ctx context.Context, repo config.Repo, endpoint 
 	}
 	if err != nil {
 		cause = fmt.Errorf("submit PR review: %w", err)
+	}
+	if conflict && err != nil {
+		cause = fmt.Errorf("submit PR review (HTTP %d): conflicting HTTP status evidence: %w", status, err)
 	}
 	id, reconcileErr := c.reconcilePRReview(ctx, repo, endpoint, payload.Commit, marker)
 	if reconcileErr != nil {
@@ -360,20 +379,236 @@ func deniedPRReviewStatus(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != 499
 }
 
-func prReviewDenial(status int, response []byte, cliErr error) error {
-	phase := fmt.Sprintf("submit PR review (HTTP %d)", status)
+// PRReviewRejectionError is a definite submission refusal: the GitHub API
+// returned a proven 4xx status for the review write, so the review was not
+// created and no write acknowledgement is ambiguous about it. The proven HTTP
+// status comes from the gh --include response frame, or — when that frame is
+// lost — from intact complete gh stderr carrying a single gh-anchored status
+// line (see provenPRReviewStatus). Stderr whose status evidence contradicts
+// the included frame never becomes a rejection and never authorizes the
+// self-review COMMENT fallback.
+//
+// A complete included HTTP 4xx response is deterministic even when gh exited
+// zero and acknowledged the refusal: the type reports
+// gitexec.FailureDeterministic itself, so durable recovery refuses it rather
+// than reading back absence and replaying a rejected write. The typed CLI
+// cause (commandError), when present, stays on the unwrap chain for
+// diagnostics.
+//
+// A PRReviewRejectionError is a refusal, never an unknown write
+// acknowledgement: PRReviewUncertainError is a separate type that never wraps
+// one, so errors.As can always tell them apart. Conversely, an uncertain
+// write may unwrap a deterministic CLI cause; callers must resolve
+// PRReviewUncertainError before reading any failure class.
+type PRReviewRejectionError struct {
+	status int
+	detail string
+	cause  error
+}
+
+func newPRReviewRejection(status int, response []byte, cliErr error) *PRReviewRejectionError {
+	return &PRReviewRejectionError{status: status, detail: prReviewRejectionDetail(response), cause: cliErr}
+}
+
+// prReviewRejectionDetail composes the structured validation detail from the
+// complete API diagnostic message fields: the envelope "message" plus every
+// non-empty "errors[].message", deduplicated in order. Any other response
+// field is ignored, and an unparseable response yields no detail at all.
+func prReviewRejectionDetail(response []byte) string {
 	var failure prReviewAPIError
-	if json.Unmarshal(response, &failure) == nil && failure.Message != "" {
-		detail := failure.Message
-		if len(failure.Errors) == 1 && failure.Errors[0].Message != "" {
-			detail += ". " + failure.Errors[0].Message
+	if json.Unmarshal(response, &failure) != nil {
+		return ""
+	}
+	var parts []string
+	add := func(message string) {
+		message = strings.TrimSpace(message)
+		if message == "" {
+			return
 		}
-		phase += ": " + SummarizeDiagnostic(detail)
+		for _, existing := range parts {
+			if existing == message {
+				return
+			}
+		}
+		parts = append(parts, message)
 	}
-	if cliErr != nil {
-		return combinePRReviewCauses(errors.New(phase), cliErr)
+	add(failure.Message)
+	for _, item := range failure.Errors {
+		add(item.Message)
 	}
-	return errors.New(phase)
+	return strings.Join(parts, ". ")
+}
+
+func (e *PRReviewRejectionError) Error() string {
+	phase := fmt.Sprintf("submit PR review (HTTP %d)", e.status)
+	if e.detail != "" {
+		phase += ": " + SummarizeDiagnostic(e.detail)
+	}
+	if e.cause == nil {
+		return SummarizeDiagnostic(phase)
+	}
+	return combinePRReviewCauses(errors.New(phase), e.cause).Error()
+}
+
+func (e *PRReviewRejectionError) Unwrap() error { return e.cause }
+
+// FailureClass reports the class of the definite rejection. The typed CLI
+// cause's own class wins when it proves something else — a rate-limited 429
+// stays waitable and a permission 403 stays needs_human — while a complete
+// included HTTP 4xx response with no CLI class evidence (gh exited zero and
+// acknowledged the refusal) is deterministic. A deterministic denial must
+// never be read back and replayed; a transient one must still be deferred.
+func (e *PRReviewRejectionError) FailureClass() (gitexec.FailureClass, bool) {
+	if e.cause != nil {
+		if class, ok := gitexec.FailureClassOf(e.cause); ok {
+			return class, true
+		}
+	}
+	return gitexec.FailureDeterministic, true
+}
+
+// Format pins every format verb, including %+v and %#v, to the bounded,
+// single-line, secret-redacted Error text so the raw structured detail can
+// never ride ordinary formatting.
+func (e *PRReviewRejectionError) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
+}
+
+// Rejection reports the proven HTTP status and the structured validation
+// detail. The detail is derived only from the complete structured API
+// diagnostic message fields — the response "message" plus every usable
+// "errors[].message" — and is empty when no usable structured detail arrived
+// (a lost body, an unparseable response): callers must say it is absent, never
+// substitute the raw response body or CLI stderr. The status is always a
+// proven 4xx HTTP status.
+//
+// The detail is local, raw structured evidence: it must pass audit.Privacy
+// before any egress. Error() and Format() already render a bounded,
+// single-line, secret-redacted form.
+func (e *PRReviewRejectionError) Rejection() (status int, detail string) {
+	return e.status, e.detail
+}
+
+// Actual gh prints its own HTTP diagnostic on stderr as one complete line:
+// "gh: <message> (HTTP <code>)". Both anchors matter: only a complete line
+// that starts with gh's fixed prefix and ends with the status parenthetical
+// is a CLI status frame; an unanchored mention elsewhere never is.
+var (
+	prReviewStatusLine = regexp.MustCompile(`^gh: .+ \(HTTP ([1-5][0-9]{2})\)$`)
+	prReviewHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([1-5][0-9]{2})\b`)
+)
+
+// prReviewStatusMentions lists the distinct HTTP statuses mentioned anywhere
+// in intact stderr.
+func prReviewStatusMentions(stderr string) []int {
+	var found []int
+	for _, match := range prReviewHTTPStatus.FindAllStringSubmatch(stderr, -1) {
+		code, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		seen := false
+		for _, existing := range found {
+			if existing == code {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			found = append(found, code)
+		}
+	}
+	return found
+}
+
+// provenPRReviewStatus vets a stderr-only CLI diagnostic after the included
+// stdout frame was lost. It reads the INTACT complete stderr capture — never
+// the sanitized or truncated Error() detail — and requires every non-empty
+// line to be a complete gh-anchored status line carrying one and the same
+// deterministic 4xx status. Anything else (truncated capture, another line
+// shape, contradictory statuses, a waitable or human-only class) proves
+// nothing and stays an uncertain write that reconciles by reading back.
+func provenPRReviewStatus(err error) (int, bool) {
+	var exit *commandError
+	if !errors.As(err, &exit) {
+		return 0, false
+	}
+	source, complete := exit.Stderr()
+	if !complete || source == "" || !utf8.ValidString(source) {
+		return 0, false
+	}
+	status, lines := 0, 0
+	for _, line := range strings.Split(strings.TrimSuffix(source, "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		match := prReviewStatusLine.FindStringSubmatch(line)
+		if match == nil {
+			return 0, false
+		}
+		code, convErr := strconv.Atoi(match[1])
+		if convErr != nil {
+			return 0, false
+		}
+		if status == 0 {
+			status = code
+		} else if status != code {
+			return 0, false
+		}
+		lines++
+	}
+	if lines == 0 || status == 0 || !deniedPRReviewStatus(status) {
+		return 0, false
+	}
+	for _, mentioned := range prReviewStatusMentions(source) {
+		if mentioned != status {
+			return 0, false
+		}
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+		return 0, false
+	}
+	return status, true
+}
+
+// prReviewStderrEvidence compares the included HTTP status with the intact
+// complete CLI stderr capture. conflict reports contradictory evidence (a
+// different status mention, or transient/auth stderr evidence against a
+// proven 4xx frame); consistent reports whether the evidence agrees well
+// enough to authorize the extra self-review COMMENT write. Incomplete or
+// unparseable stderr is neither contradictory nor consistent: the included
+// frame still proves the refusal, but no fallback is authorized.
+func prReviewStderrEvidence(err error, status int) (conflict, consistent bool) {
+	var exit *commandError
+	if !errors.As(err, &exit) {
+		return false, true
+	}
+	if exit.StderrState() == SourceUnavailable {
+		return false, true
+	}
+	source, complete := exit.Stderr()
+	if !complete || !utf8.ValidString(source) {
+		return false, false
+	}
+	statuses := 0
+	for _, line := range strings.Split(strings.TrimSuffix(source, "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if prReviewStatusLine.MatchString(line) {
+			statuses++
+		}
+	}
+	for _, mentioned := range prReviewStatusMentions(source) {
+		if mentioned != status {
+			return true, false
+		}
+	}
+	if statuses == 0 {
+		if class, ok := gitexec.FailureClassOf(err); ok && class != gitexec.FailureDeterministic {
+			return true, false
+		}
+	}
+	return false, true
 }
 
 type prReviewAPIError struct {
