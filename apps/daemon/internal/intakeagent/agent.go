@@ -85,9 +85,10 @@ type Request struct {
 	// PendingPreflight is Go-only context: true while a persisted preflight
 	// (already_satisfied) notice is awaiting the requester's closure or the
 	// uncovered difference. It gates the stricter pending validation rules.
-	PendingPreflight bool
-	phase            intakePhase
-	checkRepo        bool
+	PendingPreflight  bool
+	MaterialDirectory []string
+	phase             intakePhase
+	checkRepo         bool
 	// explicitBranch requires a fresh remote ref before using the snapshot.
 	explicitBranch bool
 	authority      summaryAuthority
@@ -171,7 +172,8 @@ type Result struct {
 	// ScopeUnchanged marks a discussion reply that only explains or repeats
 	// existing material with no substantive scope impact; it never carries a
 	// scope restatement and can never authorize issue creation.
-	ScopeUnchanged bool `json:"scope_unchanged,omitempty"`
+	ScopeUnchanged bool     `json:"scope_unchanged,omitempty"`
+	MaterialIDs    []string `json:"material_ids,omitempty"`
 }
 
 type Observation struct {

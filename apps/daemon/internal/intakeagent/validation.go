@@ -1,7 +1,9 @@
 package intakeagent
 
 import (
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -84,6 +86,7 @@ type discussionResult struct {
 	DecisionMessageID    string              `json:"decision_message_id,omitempty"`
 	DecisionSenderOpenID string              `json:"decision_sender_open_id,omitempty"`
 	PreflightEvidence    []PreflightEvidence `json:"preflight_evidence,omitempty"`
+	MaterialIDs          []string            `json:"material_ids,omitempty"`
 }
 
 func parseIntakePhaseResult(out []byte, phase intakePhase) (Result, error) {
@@ -103,11 +106,38 @@ func parseIntakePhaseResult(out []byte, phase intakePhase) (Result, error) {
 		Intent: res.Intent, Reply: res.Reply, ScopeRestatement: res.ScopeRestatement,
 		Investigate: res.Investigate, ScopeUnchanged: res.ScopeUnchanged,
 		DecisionMessageID: res.DecisionMessageID, DecisionSenderOpenID: res.DecisionSenderOpenID,
-		PreflightEvidence: res.PreflightEvidence,
+		PreflightEvidence: res.PreflightEvidence, MaterialIDs: res.MaterialIDs,
 	}, nil
 }
 
+func validateMaterialRequest(res Result, req Request) error {
+	if len(req.MaterialDirectory) == 0 {
+		return errors.New("material request without a server directory")
+	}
+	if res.Intent != "" || res.Reply != "" || res.ScopeRestatement != "" || res.ScopeUnchanged ||
+		res.Investigate || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+		res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 ||
+		len(res.PreflightEvidence) > 0 || res.PreflightDifferenceMessageID != "" || res.PreflightDifference != "" {
+		return errors.New("material request must be the only output")
+	}
+	if len(res.MaterialIDs) < 1 || len(res.MaterialIDs) > maxAttachmentFiles {
+		return errors.New("material request requires 1 to 8 distinct ids")
+	}
+	seen := make(map[string]bool, len(res.MaterialIDs))
+	for _, id := range res.MaterialIDs {
+		if id == "" || id != strings.TrimSpace(id) ||
+			strings.ContainsFunc(id, unicode.IsControl) || seen[id] {
+			return errors.New("invalid material id")
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
 func validatePhaseResult(res Result, req Request) error {
+	if res.MaterialIDs != nil {
+		return validateMaterialRequest(res, req)
+	}
 	if req.phase == phaseSummary {
 		if res.Investigate || res.ScopeUnchanged {
 			return repairableError{errors.New("summary must not carry discussion flags")}
@@ -196,6 +226,9 @@ func validatePhaseResult(res Result, req Request) error {
 		if req.authority.choice != "" && res.DuplicateChoice == "" {
 			return repairableError{errors.New("summary complete requires a duplicate answer")}
 		}
+		if draftLeaksMaterial(res.Draft, req) {
+			return errors.New("summary draft must not echo attachment paths or the material directory")
+		}
 	default:
 		return repairableError{errors.New("invalid summary intent")}
 	}
@@ -203,6 +236,25 @@ func validatePhaseResult(res Result, req Request) error {
 		return repairableError{err}
 	}
 	return nil
+}
+
+func draftLeaksMaterial(draft *Draft, req Request) bool {
+	if draft == nil {
+		return false
+	}
+	text := draft.Title + "\n" + BuildIssueBody(draft, "")
+	for _, turn := range req.Turns {
+		for _, attachment := range turn.Attachments {
+			if filepath.IsAbs(attachment.Path) && strings.Contains(text, attachment.Path) {
+				return true
+			}
+		}
+	}
+	if len(req.MaterialDirectory) == 0 {
+		return false
+	}
+	encoded, _ := json.Marshal(req.MaterialDirectory)
+	return strings.Contains(text, string(encoded))
 }
 
 const scopeOfferHint = "\n\n可按此范围建单，也可以继续补充。"
