@@ -73,6 +73,12 @@ type Task struct {
 	// task, oldest first. Round numbers are one-based, so the round in
 	// flight is len(DeliveryHistory)+1.
 	DeliveryHistory []TaskDeliveryRound `json:"delivery_history,omitempty"`
+
+	// CIRerunJSON is the opaque, durable CI rerun recovery journal owned by
+	// the runner stage (issue #517). The store persists and returns it
+	// verbatim through the ordinary task paths; it is hidden from the CLI,
+	// control and event task shape. Legacy rows read empty.
+	CIRerunJSON string `json:"-"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
@@ -83,7 +89,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch,
 	reviewed_issue_digest, external_merge_json, reviewer_verification_json, execution_generation,
 	external_wait_json, wait_episode_json, wait_next_attempt_at, partial_delivery_json,
-	delivery_history_json`
+	delivery_history_json, ci_rerun_json`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -93,7 +99,7 @@ func readTask(row rowScanner) (Task, error) {
 	task := Task{}
 	var createdAt, updatedAt int64
 	var dependencies, steering, externalMerge, reviewerVerification string
-	var externalWait, waitEpisode, partialDelivery, deliveryHistory string
+	var externalWait, waitEpisode, partialDelivery, deliveryHistory, ciRerun string
 	var waitDue int64
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
@@ -105,7 +111,7 @@ func readTask(row rowScanner) (Task, error) {
 		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch,
 		&task.ReviewedIssueDigest, &externalMerge, &reviewerVerification,
 		&task.ExecutionGeneration,
-		&externalWait, &waitEpisode, &waitDue, &partialDelivery, &deliveryHistory)
+		&externalWait, &waitEpisode, &waitDue, &partialDelivery, &deliveryHistory, &ciRerun)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -147,6 +153,7 @@ func readTask(row rowScanner) (Task, error) {
 			return Task{}, err
 		}
 	}
+	task.CIRerunJSON = ciRerun
 	return task, nil
 }
 
@@ -414,7 +421,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=?,
 		reviewed_issue_digest=?,external_merge_json=?,reviewer_verification_json=?,
 		external_wait_json=?,wait_episode_json=?,wait_next_attempt_at=?,partial_delivery_json=?,
-		delivery_history_json=?,
+		delivery_history_json=?,ci_rerun_json=?,
 		execution_generation=execution_generation+CASE
 			WHEN pending_effect<>? OR reconcile_action<>? THEN 1
 			WHEN ? AND state=? AND resume_state='' THEN 0
@@ -428,7 +435,7 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody,
 		task.ReviewedIssueDigest, externalMerge, reviewerVerification,
-		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery, deliveryHistory,
+		externalWait, waitEpisode, ns(task.WaitDue), partialDelivery, deliveryHistory, task.CIRerunJSON,
 		task.PendingEffect, task.ReconcileAction,
 		leadWait, Running, retainedReply, NeedsInput, Running,
 		task.State, task.ResumeState, task.ID, task.Revision).

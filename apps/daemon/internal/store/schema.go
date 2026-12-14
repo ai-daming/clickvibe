@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 38
+const schemaVersion = 39
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -955,6 +955,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 38:
+			if err := migrateV39(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1404,6 +1409,25 @@ func migrateV37(tx *Tx) error {
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_materials_web_op ON intake_materials(owner, create_key, repo COLLATE NOCASE, upload_key) WHERE create_key <> '';
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_materials_channel_op ON intake_materials(connector, conversation, requester, repo COLLATE NOCASE, upload_key) WHERE create_key = '' AND repo <> '';
 	PRAGMA user_version = 37;`)
+	return err
+}
+
+// migrateV39 adds the durable CI rerun recovery journal slot of a task
+// (issue #517). The column is an opaque JSON record owned by the runner
+// stage; the store reads and writes it verbatim. An empty value is a task
+// without a journal, matching the migration default, so every legacy row
+// keeps its meaning and reads as empty.
+func migrateV39(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "ci_rerun_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN ci_rerun_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 39")
 	return err
 }
 
