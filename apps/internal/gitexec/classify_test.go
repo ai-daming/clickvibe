@@ -38,20 +38,41 @@ var incidentSendFailureRecords = map[string]string{
 	"fatal send failure CR": "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\r\n",
 }
 
-// Synthetic fixtures. The RPC lines imitate Git's "RPC failed; curl N
-// <curl cause>" framing with curl's own cause wording; the structured lines
-// imitate Git's parenthesized "(curl_result = N, http_code = X, sha1 = H)"
-// record with a fixture hash. None of these were observed in production.
+// Synthetic fixtures. The RPC lines follow Git's source format
+// ("RPC failed; %s" with "curl %d %s") and curl's own cause wording. The
+// structured lines follow Git's source suffix format
+// ("%s (curl_result = %d, http_code = %ld, sha1 = %s)") with a fixture hash.
+// None of these were observed in production; the only production-observed
+// record is the #490 incident above.
 var syntheticRpcRecords = map[string]string{
 	"rpc curl 55":        "error: RPC failed; curl 55 Send failure: Broken pipe\n",
 	"rpc curl 52":        "error: RPC failed; curl 52 Empty reply from server\n",
 	"rpc curl 92":        "error: RPC failed; curl 92 Stream error in the HTTP/2 framing layer\n",
-	"structured curl 55": "error: RPC failed (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
-	"structured curl 52": "error: RPC failed (curl_result = 52, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
-	"structured curl 92": "error: RPC failed (curl_result = 92, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
-	"structured curl 28": "error: RPC failed (curl_result = 28, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
-	"structured curl 18": "error: RPC failed (curl_result = 18, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
-	"structured curl 56": "error: RPC failed (curl_result = 56, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 55": "error: Send failure: Broken pipe (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 52": "error: Empty reply from server (curl_result = 52, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 92": "error: Stream error in the HTTP/2 framing layer (curl_result = 92, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 28": "error: Operation too slow. Less than 1 bytes/sec transferred the last 90 seconds (curl_result = 28, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 18": "error: transfer closed with outstanding read data remaining (curl_result = 18, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 56": "error: Recv failure: Connection reset by peer (curl_result = 56, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+}
+
+// Records another task's regression expects to be waitable: the RPC record
+// nested inside Git's fatal access framing, with curl's cause after the code.
+func TestClassifyEvidenceNestedFatalRpcRecords(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"nested curl 55": "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': error: RPC failed; curl 55 Send failure: Broken pipe\n",
+		"nested curl 52": "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': error: RPC failed; curl 52 Empty reply from server\n",
+		"nested curl 92": "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': error: RPC failed; curl 92 HTTP/2 stream 7 was not closed cleanly: CANCEL (err 8)\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := ClassifyEvidence(stderr); got != FailureWaitable {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", stderr, got, FailureWaitable)
+			}
+			if !IsTransientReadFailure(stderr) {
+				t.Fatalf("IsTransientReadFailure(%q) = false, want true", stderr)
+			}
+		})
+	}
 }
 
 func TestClassifyEvidenceWaitableForProductionSendFailures(t *testing.T) {
@@ -116,6 +137,11 @@ func TestClassifyEvidenceProgressAndRemoteBoundaries(t *testing.T) {
 			"remote: hello\rRPC failed; curl 55 Send failure: Broken pipe\n",
 			FailureDeterministic,
 		},
+		{
+			"bare CR in local prose is not a trusted boundary",
+			"error: reflog text\rRPC failed; curl 55 Send failure: Broken pipe\n",
+			FailureDeterministic,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ClassifyEvidence(tc.stderr); got != tc.want {
@@ -144,6 +170,9 @@ func TestClassifyEvidenceSendFailureNakedAndMisleading(t *testing.T) {
 		{"prose naming curl_result", "error: the reflog entry mentions curl_result = 55, from an earlier run\n", FailureDeterministic},
 		{"prose naming an incomplete record", "error: summary (curl_result = 92, http_code = 0) but no SHA1 and no RPC framing\n", FailureDeterministic},
 		{"prose with a late curl token", "error: RPC failed was logged; a bare curl 55 token follows here\n", FailureDeterministic},
+		{"rpc phrase inside local prose", "error: reflog text says RPC failed; curl 55 Send failure: Broken pipe\n", FailureDeterministic},
+		{"full structured record embedded in prose with trailing payload", "error: unrelated prose says Send failure: Broken pipe (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825) and then more text\n", FailureDeterministic},
+		{"structured suffix without Git framing", "Send failure: Broken pipe (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n", FailureDeterministic},
 		{"framing in a quoted operand", "error: refname 'RPC failed (curl_result = 55, http_code = 200, sha1 = abc)' is ambiguous\n", FailureDeterministic},
 		{"send failure in a quoted URL", "fatal: unable to access 'https://github.com/Send-failure-Broken-pipe': The requested URL returned error: 404\n", FailureDeterministic},
 		{"curl code in a quoted URL", "fatal: unable to access 'https://github.com/RPC-failed-curl-55': The requested URL returned error: 404\n", FailureDeterministic},

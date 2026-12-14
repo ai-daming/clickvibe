@@ -118,19 +118,28 @@ var (
 		// carries as its cause.
 		regexp.MustCompile(`(?i)^stream error in the http/2 framing layer$`),
 		regexp.MustCompile(`(?i)^openssl ssl_read: unexpected eof reading, errno \d+$`),
-		// RPC failure only with concrete curl evidence in Git's own field
-		// layout, "RPC failed; curl N <cause>"; a bare "RPC failed" record,
-		// a different code in that field, or a curl token anywhere later in
-		// the line is never waitable evidence on its own. The codes are the
-		// ones whose causes resolve by waiting: truncated transfer (18),
-		// low-speed abort (28), receive failure (56), send failure (55),
-		// empty reply (52) and an HTTP/2 stream error (92).
-		regexp.MustCompile(`(?i)rpc failed; curl (?:18|28|52|55|56|92)\b`),
-		// The same evidence in Git's parenthesized result/status/SHA record;
-		// all three fields in place and a 40-hex SHA1 make it Git's own
-		// structured evidence, and the result code alone decides.
-		regexp.MustCompile(`(?i)\(curl_result = (?:18|28|52|55|56|92), http_code = \d+, sha1 = [0-9a-f]{40}\)`),
+		// RPC failure only with concrete curl evidence in Git's own record
+		// layout, "RPC failed; curl N <cause>", after Git's diagnostic
+		// prefixes are stripped. The record must start the line: a bare
+		// "RPC failed" record, a different code in that field, a late curl
+		// token, and the same phrase inside local prose are never waitable
+		// evidence. The codes are the ones whose causes resolve by waiting:
+		// truncated transfer (18), low-speed abort (28), receive failure
+		// (56), send failure (55), empty reply (52) and an HTTP/2 stream
+		// error (92).
+		regexp.MustCompile(`(?i)^rpc failed; curl (?:18|28|52|55|56|92)\b`),
 	}
+
+	// Git's structured transport result suffix:
+	// "%s (curl_result = %d, http_code = %ld, sha1 = %s)". It is trusted
+	// only when it ends a line Git framed itself.
+	structuredResultRe = regexp.MustCompile(`(?i)\(curl_result = (?:18|28|52|55|56|92), http_code = \d+, sha1 = [0-9a-f]{40}\)$`)
+
+	// Git's own local progress records, which use bare CR to rewrite the
+	// current status line. A CR after one of these is an explicit boundary
+	// between local progress and a following record; remote sideband lines
+	// (prefixed "remote: ") are never split.
+	localProgressRe = regexp.MustCompile(`(?i)^(?:enumerating objects|counting objects|compressing objects|receiving objects|writing objects|resolving deltas|finding sources|checking connectivity|updating files|filtering content|expanding reachable)\b`)
 
 	// The GitHub CLI folds a whole line before classification, so its
 	// server-error record is matched on the folded message.
@@ -154,37 +163,67 @@ var (
 
 // ClassifyEvidence classifies the stderr of a failed Git command. Git frames
 // one failure per line, so each masked, normalized line is read on its own.
-// A trailing CR (a CRLF line ending) is trimmed; a bare CR does not split a
-// line, so Git progress output glued to a record stays one line, and remote
-// sideband text, which Git prefixes with "remote: ", cannot split into a
-// new trusted record.
+// A trailing CR (a CRLF line ending) is trimmed. A bare CR splits a line only
+// after one of Git's own local progress records; remote sideband text, which
+// Git prefixes with "remote: ", is never split and is dropped whole, so it
+// cannot forge a trusted record.
 func ClassifyEvidence(stderr string) FailureClass {
 	var found classes
-	for _, line := range strings.Split(normalizeDiagnostics(maskEvidence(stderr)), "\n") {
-		if line == "" {
-			continue
-		}
-		rateLimited := rateLimitedRe.MatchString(line)
-		for _, code := range statusCodes(httpStatusRe, line) {
-			found.add(gitStatusClass(code, rateLimited))
-		}
-		for _, code := range statusCodes(urlStatusRe, line) {
-			found.add(gitStatusClass(code, rateLimited))
-		}
-		for _, code := range statusCodes(tunnelStatusRe, line) {
-			found.add(gitStatusClass(code, rateLimited))
-		}
-		if matchesAny(needsHumanRes, line) {
-			found.add(FailureNeedsHuman)
-		}
-		if matchesAny(deterministicRes, line) {
-			found.add(FailureDeterministic)
-		}
-		if matchesAny(waitableRes, line) {
-			found.add(FailureWaitable)
+	for _, rawLine := range strings.Split(maskEvidence(stderr), "\n") {
+		for _, candidate := range splitTrustedLocalProgress(rawLine) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			framed := matchesAny(diagPrefixRes, trimmed)
+			line := strings.TrimSpace(normalizeDiagnostics(candidate))
+			if line == "" {
+				continue
+			}
+			rateLimited := rateLimitedRe.MatchString(line)
+			for _, code := range statusCodes(httpStatusRe, line) {
+				found.add(gitStatusClass(code, rateLimited))
+			}
+			for _, code := range statusCodes(urlStatusRe, line) {
+				found.add(gitStatusClass(code, rateLimited))
+			}
+			for _, code := range statusCodes(tunnelStatusRe, line) {
+				found.add(gitStatusClass(code, rateLimited))
+			}
+			if matchesAny(needsHumanRes, line) {
+				found.add(FailureNeedsHuman)
+			}
+			if matchesAny(deterministicRes, line) {
+				found.add(FailureDeterministic)
+			}
+			if matchesAny(waitableRes, line) {
+				found.add(FailureWaitable)
+			}
+			if framed && structuredResultRe.MatchString(line) {
+				found.add(FailureWaitable)
+			}
 		}
 	}
 	return found.strongest()
+}
+
+// splitTrustedLocalProgress splits a line at bare CR only when every segment
+// before the last is a Git local progress record and the line is not remote
+// sideband output.
+func splitTrustedLocalProgress(line string) []string {
+	if !strings.Contains(line, "\r") {
+		return []string{line}
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "remote:") {
+		return []string{line}
+	}
+	parts := strings.Split(line, "\r")
+	for _, part := range parts[:len(parts)-1] {
+		if !localProgressRe.MatchString(strings.TrimSpace(part)) {
+			return []string{line}
+		}
+	}
+	return parts
 }
 
 // gitStatusClass reads one HTTP status the way Git reports it: a bare "HTTP
