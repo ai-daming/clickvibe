@@ -211,12 +211,49 @@ describe('intake conversation rendering', () => {
   })
 
   it('offers the formal diff approval action and both confirm scopes', () => {
-    const html = render(baseSession({ actions: ['confirm', 'approve_issue_edit', 'pause'] }))
+    const html = render(baseSession({ spec_enabled: true, actions: ['confirm', 'approve_issue_edit', 'pause'] }))
     expect(html).toContain('确认正文修改')
     expect(html).toContain('确认并实施')
     expect(html).toContain('只建单')
     expect(html).toContain('暂停')
     expect(html).toContain('data-action-kind="approve_issue_edit"')
+  })
+
+  it('only offers create-only where enabled and separates issue creation from Spec completion', () => {
+    expect(render(baseSession())).not.toContain('只建单')
+    const html = render(baseSession({ status: 'completed', actions: [], spec_status: 'question' }))
+    expect(html).toContain('已建单')
+    expect(html).not.toContain('已完成')
+    expect(render(baseSession({ status: 'completed', spec_status: 'satisfied' }))).toContain('可能已满足')
+  })
+
+  it('projects the durable decision ledger and only offers original photos for publication', () => {
+    const session = baseSession({
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          text: '草稿',
+          attachments: [{ id: 'art', name: '示意.png', content_type: 'image/png' }],
+        },
+        {
+          id: 'm2',
+          role: 'user',
+          text: '保留布局',
+          attachments: [
+            { id: 'pic', name: '截图.png', content_type: 'image/png' },
+            { id: 'aud', name: '补充.wav', content_type: 'audio/wav' },
+          ],
+        },
+      ],
+      decisions: [{ kind: 'decision', basis: 'm2', source_id: 'm1', version: 1, subject: '布局' }],
+    })
+    const html = render(session, { pic: { role: 'original' }, aud: { role: 'original' }, art: { role: 'artifact' } })
+    expect(html).toContain('选择第1版 · 布局')
+    expect(html).toContain('允许将截图.png发布到 GitHub')
+    expect(html).not.toContain('允许将补充.wav发布到 GitHub')
+    expect(html).not.toContain('允许将示意.png发布到 GitHub')
+    expect(html).not.toContain('checked=""')
   })
 
   it('keeps approve_issue_edit clickable on completed sessions while other actions disable', () => {

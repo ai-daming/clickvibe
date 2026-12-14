@@ -125,6 +125,9 @@ func validAttachmentName(name string) bool {
 // validateMessage checks an inbound input: stable ID, non-empty content,
 // bounded text, and attachment name/size limits.
 func validateMessage(in Input) error {
+	if len(in.PublishMaterialIDs) != 0 {
+		return ErrInvalid
+	}
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") {
 		return fmt.Errorf("%w: input id", ErrInvalid)
 	}
@@ -272,12 +275,12 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 				Origin:           &origin,
 				Messages:         []Message{inputMessage(input)},
 				SpecRevision:     1,
+				SpecEnabled:      repo.RequireSpec,
 				UnanalyzedInputs: 1,
 			},
-			Seen:        map[string]string{input.ID: inDigest},
-			Branch:      repo.BaseBranch,
-			SpecEnabled: repo.RequireSpec,
-			Pending:     pendingDiscussion,
+			Seen:    map[string]string{input.ID: inDigest},
+			Branch:  repo.BaseBranch,
+			Pending: pendingDiscussion,
 		}
 		if input.CreateOnly && !repo.RequireSpec {
 			return ErrInvalid

@@ -189,6 +189,9 @@ func decodePublishableImageFull(ext string, data []byte) (image.Config, image.Im
 }
 
 func (s *Service) preparePublication(ctx context.Context, opts WorkerOptions, row store.IntakeRow, rec record, repo config.Repo, ids []string) ([]publishFile, func(), error) {
+	if len(ids) == 0 {
+		return nil, func() {}, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, func() {}, err
 	}

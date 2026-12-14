@@ -22,6 +22,8 @@ export interface Session {
   status: string
   messages?: SessionMessage[]
   actions?: string[]
+  spec_enabled?: boolean
+  decisions?: Array<Partial<InputDecision> & { kind: string; basis: string; revoked_by?: string }>
   spec_status?: string
   spec_summary?: string
   spec_question?: string
@@ -45,6 +47,7 @@ export interface SessionMessage {
   role: 'user' | 'assistant'
   text: string
   version?: number
+  sequence?: number
   parent_message_id?: string
   replaces_message_id?: string
   decisions?: InputDecision[]
@@ -58,6 +61,8 @@ export interface InputDecision {
 }
 
 export interface MaterialSummary {
+  name?: string
+  content_type?: string | undefined
   id?: string | undefined
   role?: string | undefined
   state?: string | undefined
@@ -93,6 +98,7 @@ export interface Input {
   replaces_message_id?: string
   decisions?: InputDecision[]
   create_only?: boolean
+  publish_material_ids?: string[]
   attachments?: InputAttachment[]
 }
 

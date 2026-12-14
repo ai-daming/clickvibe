@@ -3,6 +3,13 @@ import type { Input, InputAttachment, InputDecision, Session } from './intake-ap
 import { actionsBlocked, buildActionInput, buildMessageInput, composerBlocked, type MessageRef } from './intake-inputs'
 
 const session = { id: 's1', repo: 'acme/app', revision: 4, status: 'awaiting_confirmation' } as Session
+
+it('publishes no files by default and only passes selected IDs with a scope confirmation', () => {
+  const options = { publishMaterialIds: ['pic'] }
+  expect(buildActionInput(session, 'confirm', 'a1', options).publish_material_ids).toEqual(['pic'])
+  expect(buildActionInput(session, 'confirm', 'a1').publish_material_ids).toBeUndefined()
+  expect(buildActionInput(session, 'approve_issue_edit', 'a2', options).publish_material_ids).toBeUndefined()
+})
 const quote: MessageRef = { messageId: 'm2', version: 2 }
 const correction: MessageRef = { messageId: 'm1', version: 1 }
 const decisions: InputDecision[] = [{ subject: '登录超时', version: 2, source_id: 'm2' }]

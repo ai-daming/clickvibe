@@ -272,7 +272,12 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	if r.ExplicitBranch && r.Branch != repo.BaseBranch {
 		override = r.Branch
 	}
-	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), publishFiles(req))
+	files, release, err := s.preparePublication(ctx, o, row, r, repo, r.PublishMaterialIDs)
+	if err != nil {
+		return s.failRead(ctx, row, "核对获准发布的图片", err, false)
+	}
+	defer release()
+	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), files)
 }
 
 func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, store.IntakeRow, error) {

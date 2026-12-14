@@ -21,6 +21,16 @@ import { useIntakeSubmission } from './use-intake-submission'
 
 const TERMINAL = new Set(['completed', 'cancelled'])
 
+function refreshInterval(session?: Session) {
+  if (!session) return false
+  if (!TERMINAL.has(session.status)) return 2000
+  return session.spec_status === 'pending' ||
+    session.spec_status === 'analyzing' ||
+    (session.spec_status === 'ready' && !session.create_only)
+    ? 2000
+    : false
+}
+
 export function IntakeDetail({ id }: { id: string }) {
   const queryClient = useQueryClient()
   const [composerKey, setComposerKey] = useState(0)
@@ -31,12 +41,7 @@ export function IntakeDetail({ id }: { id: string }) {
   const detail = useQuery({
     queryKey: ['intake', id],
     queryFn: ({ signal }) => getIntake(id, signal),
-    refetchInterval: (query) => {
-      const data = query.state.data
-      if (!data) return false
-      if (!TERMINAL.has(data.status)) return 2000
-      return data.spec_status === 'pending' || data.spec_status === 'analyzing' ? 2000 : false
-    },
+    refetchInterval: (query) => refreshInterval(query.state.data),
   })
 
   const session = detail.data
@@ -55,16 +60,16 @@ export function IntakeDetail({ id }: { id: string }) {
   )
 
   const materialsQuery = useQuery({
-    queryKey: ['intake-materials', id],
+    queryKey: ['intake-materials', id, session?.messages?.length, session?.spec_status],
     queryFn: ({ signal }) => listSessionMaterials(id, signal),
     enabled: Boolean(session),
-    refetchInterval: session && TERMINAL.has(session.status) ? false : 2000,
+    refetchInterval: refreshInterval(session),
   })
 
   const materials = useMemo(() => {
     const map: Record<string, MaterialSummary> = {}
     for (const material of materialsQuery.data ?? []) {
-      map[material.id] = { id: material.id, role: material.role, state: material.state }
+      map[material.id] = material
     }
     return map
   }, [materialsQuery.data])
@@ -73,7 +78,7 @@ export function IntakeDetail({ id }: { id: string }) {
     const index = messages.findIndex((m) => m.id === messageId)
     if (index < 0) return null
     const message = messages[index]
-    return { messageId, version: message?.version ?? index + 1 }
+    return { messageId, version: message?.version ?? message?.sequence ?? index + 1 }
   }
 
   const onSaved = (saved: Session, input: Input) => {
@@ -168,12 +173,7 @@ export function IntakeDetail({ id }: { id: string }) {
               if (actionGuard(kind)) return
               void send({
                 sessionId: id,
-                input: buildActionInput(
-                  session,
-                  kind,
-                  createIdempotencyKey(),
-                  options?.createOnly ? { createOnly: true } : undefined,
-                ),
+                input: buildActionInput(session, kind, createIdempotencyKey(), options),
               }).catch(() => {})
             }}
             onQuote={onQuote}
@@ -225,7 +225,9 @@ export function IntakeDetail({ id }: { id: string }) {
           <IntakeComposer
             key={composerKey}
             sessionId={id}
-            disabled={composerBlocked(session.status, unresolved)}
+            disabled={
+              composerBlocked(session.status, unresolved) || (session.status === 'completed' && !session.spec_status)
+            }
             quote={quote}
             onClearQuote={() => setQuote(null)}
             onSend={onSend}

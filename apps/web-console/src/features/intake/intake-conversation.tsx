@@ -31,7 +31,7 @@ const STATUS_LABELS: Record<string, string> = {
   awaiting_duplicate: '等待选择沿用或新建',
   awaiting_preflight: '等待预检',
   paused: '已暂停',
-  completed: '已完成',
+  completed: '已建单',
   cancelled: '已取消',
   retrying: '自动重试中，无需操作',
   write_unknown: '写入结果待管理员核对',
@@ -42,9 +42,9 @@ const SPEC_STATUS_LABELS: Record<string, string> = {
   analyzing: '规格分析中',
   question: '等待补充',
   blocked: '规格受阻',
-  satisfied: '规格已明确',
+  satisfied: '可能已满足，待核对',
   ready: '规格就绪',
-  admitted: '已受理',
+  admitted: '已进入实施',
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -65,7 +65,6 @@ function deliveryChipText(attachment: { delivery_state?: string; delivered_messa
   if (!state) return null
   const label = DELIVERY_LABELS[state]
   if (!label) return null
-  if (state === 'delivered' && attachment.delivered_message_id) return `${label} ${attachment.delivered_message_id}`
   return label
 }
 
@@ -142,6 +141,7 @@ function attachmentStateChip(material: MaterialSummary | undefined) {
 
 export interface IntakeActionOptions {
   createOnly?: boolean
+  publishMaterialIds?: string[]
 }
 
 export function IntakeConversation({
@@ -163,6 +163,9 @@ export function IntakeConversation({
 }) {
   const [preview, setPreview] = useState<MaterialPreviewTarget | null>(null)
   const [brokenMedia, setBrokenMedia] = useState<string[]>([])
+  const [publication, setPublication] = useState<{ key: string; ids: string[] }>()
+  const key = `${session.id}:${session.revision}`
+  const publishMaterialIds = publication?.key === key ? publication.ids : []
   const messages = Array.isArray(session.messages) ? session.messages : []
   const actions = (Array.isArray(session.actions) ? session.actions : []).filter((a: string) =>
     Object.hasOwn(ACTION_LABELS, a),
@@ -176,7 +179,7 @@ export function IntakeConversation({
     if (!messageId) return null
     const index = messages.findIndex((m) => m.id === messageId)
     if (index < 0) return null
-    return messages[index]?.version ?? index + 1
+    return messages[index]?.version ?? messages[index]?.sequence ?? index + 1
   }
 
   const openPreview = (attachment: { id?: string; name: string; content_type?: string }) => {
@@ -234,11 +237,16 @@ export function IntakeConversation({
         {messages.map((m, index) => {
           const quotedVersion = versionOf(m.parent_message_id)
           const correctedVersion = versionOf(m.replaces_message_id)
+          const decisions =
+            m.decisions ??
+            (session.decisions ?? []).filter(
+              (entry) => entry.kind === 'decision' && entry.basis === m.id && entry.source_id && !entry.revoked_by,
+            )
           return (
             <div key={m.id ?? index} className="rounded border border-border bg-muted p-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{m.role === 'user' ? '你' : '助手'}</span>
-                <span>{`第${m.version ?? index + 1}版`}</span>
+                <span>{`第${m.version ?? m.sequence ?? index + 1}版`}</span>
                 {quotedVersion ? (
                   <span className="rounded bg-background px-1.5 py-0.5">{`引用第${quotedVersion}版`}</span>
                 ) : null}
@@ -280,19 +288,25 @@ export function IntakeConversation({
                 )}
               </div>
               <div className="whitespace-pre-wrap break-words text-sm text-foreground">{String(m.text ?? '')}</div>
-              {Array.isArray(m.decisions) && m.decisions.length > 0 ? (
+              {decisions.length > 0 ? (
                 <ul className="mt-1 flex flex-wrap gap-1 text-xs text-muted-foreground">
-                  {m.decisions.map((d, i) => (
-                    <li key={d.source_id ?? `${m.id}:decision:${i}`} className="rounded bg-background px-1.5 py-0.5">
-                      {`选择第${d.version}版 · ${String(d.subject ?? '')}`}
+                  {decisions.map((d, i) => (
+                    <li key={`${m.id}:decision:${i}:${d.subject}`} className="rounded bg-background px-1.5 py-0.5">
+                      {`选择第${d.version ?? versionOf(d.source_id)}版 · ${String(d.subject ?? '')}`}
                     </li>
                   ))}
                 </ul>
               ) : null}
               {Array.isArray(m.attachments) && m.attachments.length > 0 ? (
                 <ul className="mt-2 flex flex-col gap-2">
-                  {m.attachments.map((a, j) => {
-                    const summary = a.id ? materials[a.id] : undefined
+                  {m.attachments.map((attachment, j) => {
+                    const materialId = attachment.id
+                    const summary = materialId ? materials[materialId] : undefined
+                    const a = {
+                      ...attachment,
+                      name: summary?.name || attachment.name,
+                      content_type: summary?.content_type || attachment.content_type || '',
+                    }
                     const kind = materialKind(a.content_type)
                     const contentUrl = a.id ? materialContentUrl(session.id, a.id) : null
                     const roleLabel = summary?.role ? ROLE_LABELS[summary.role] : undefined
@@ -305,10 +319,38 @@ export function IntakeConversation({
                           <span className="truncate max-w-full">{String(a.name ?? '')}</span>
                           {roleLabel ? <span className="rounded bg-background px-1.5 py-0.5">{roleLabel}</span> : null}
                           {deliveryText ? (
-                            <span className="rounded bg-background px-1.5 py-0.5">{deliveryText}</span>
+                            <span title={a.delivered_message_id} className="rounded bg-background px-1.5 py-0.5">
+                              {deliveryText}
+                            </span>
                           ) : null}
                           {attachmentStateChip(summary)}
                         </div>
+                        {actions.includes('confirm') &&
+                        m.role === 'user' &&
+                        materialId &&
+                        summary?.role === 'original' &&
+                        kind === 'image' ? (
+                          <label className="flex items-center gap-2 text-xs">
+                            <input
+                              type="checkbox"
+                              aria-label={`允许将${a.name}发布到 GitHub`}
+                              checked={publishMaterialIds.includes(materialId)}
+                              disabled={
+                                actionDisabled('confirm') ||
+                                (publishMaterialIds.length >= 8 && !publishMaterialIds.includes(materialId))
+                              }
+                              onChange={(event) =>
+                                setPublication({
+                                  key,
+                                  ids: event.target.checked
+                                    ? [...publishMaterialIds, materialId]
+                                    : publishMaterialIds.filter((id) => id !== materialId),
+                                })
+                              }
+                            />
+                            随 Issue 发布到 GitHub（仓库读者可见）
+                          </label>
+                        ) : null}
                         {contentUrl && kind === 'image' ? (
                           <img
                             src={contentUrl}
@@ -420,17 +462,23 @@ export function IntakeConversation({
           {actions.map((a) =>
             a === 'confirm' ? (
               <div key={a} className="flex flex-wrap gap-2">
-                <Button disabled={actionDisabled(a)} data-action-kind={a} onClick={() => onAction(a)}>
-                  {ACTION_LABELS[a]}
-                </Button>
                 <Button
-                  variant="outline"
                   disabled={actionDisabled(a)}
                   data-action-kind={a}
-                  onClick={() => onAction(a, { createOnly: true })}
+                  onClick={() => onAction(a, { publishMaterialIds })}
                 >
-                  只建单
+                  {ACTION_LABELS[a]}
                 </Button>
+                {session.spec_enabled ? (
+                  <Button
+                    variant="outline"
+                    disabled={actionDisabled(a)}
+                    data-action-kind={a}
+                    onClick={() => onAction(a, { createOnly: true, publishMaterialIds })}
+                  >
+                    只建单
+                  </Button>
+                ) : null}
               </div>
             ) : (
               <Button

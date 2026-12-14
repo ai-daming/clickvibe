@@ -221,6 +221,16 @@ func (r record) followsDelivery(in Input) bool {
 // scope. An empty parent is an ordinary same-thread reply — and the only
 // form legacy bridges send — and stays usable.
 func confirmsCurrentPrompt(r *record, in Input) bool {
+	for _, message := range r.Messages {
+		if message.ID != r.DeliveryID || message.Role != intakeagent.RoleAssistant {
+			continue
+		}
+		for _, file := range message.Attachments {
+			if file.DeliveryState != "" && file.DeliveryState != ArtifactDelivered {
+				return false
+			}
+		}
+	}
 	return in.ParentMessageID == "" || in.ParentMessageID == r.DeliveredMessageID
 }
 
@@ -233,11 +243,15 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		if in.CreateOnly && !r.SpecEnabled {
 			return ErrInvalid
 		}
-		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) ||
 			!confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict
 		}
+		if _, err := publicationKeys(*r, in.PublishMaterialIDs); err != nil {
+			return err
+		}
+		r.PublishMaterialIDs = append([]string(nil), in.PublishMaterialIDs...)
+		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		r.Pending = pendingSummary
 		r.ScopeRevision++
 		r.SpecRevision++

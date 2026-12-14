@@ -619,6 +619,9 @@ func agentRequestHeader(r record, repo config.Repo) (intakeagent.Request, error)
 
 func agentTurnItems(r record) ([]intakeagent.Turn, []materialItem) {
 	current := r.ApprovedID
+	if r.IssueKey != "" {
+		current = ""
+	}
 	for idx := len(r.Messages) - 1; idx >= 0 && current == ""; idx-- {
 		if r.Messages[idx].Role == intakeagent.RoleUser {
 			current = r.Messages[idx].ID

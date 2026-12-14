@@ -56,6 +56,9 @@ func (r *record) adoptDeliveryAnchor(in Input) bool {
 
 // Add admits a client input exactly once and applies its transition atomically.
 func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session, error) {
+	if len(in.PublishMaterialIDs) > 0 && in.Kind != "confirm" {
+		return Session{}, ErrInvalid
+	}
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") || !inputKinds[in.Kind] {
 		return Session{}, ErrInvalid
 	}

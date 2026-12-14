@@ -41,9 +41,10 @@ type Attachment struct {
 
 // Input is an inbound message from a connector.
 type Input struct {
-	ArtifactID    string `json:"artifact_id,omitempty"`
-	DeliveryState string `json:"delivery_state,omitempty"`
-	CreateOnly    bool   `json:"create_only,omitempty"`
+	PublishMaterialIDs []string `json:"publish_material_ids,omitempty"`
+	ArtifactID         string   `json:"artifact_id,omitempty"`
+	DeliveryState      string   `json:"delivery_state,omitempty"`
+	CreateOnly         bool     `json:"create_only,omitempty"`
 
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
@@ -116,6 +117,7 @@ type Run struct {
 
 // Session is the public view of an intake conversation.
 type Session struct {
+	SpecEnabled  bool   `json:"spec_enabled,omitempty"`
 	SpecStatus   string `json:"spec_status,omitempty"`
 	SpecSummary  string `json:"spec_summary,omitempty"`
 	SpecQuestion string `json:"spec_question,omitempty"`
@@ -166,10 +168,10 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 
 // record is the private, persisted form of a session with bookkeeping state.
 type record struct {
-	Session     `json:",inline"`
-	SpecEnabled bool            `json:"spec_enabled,omitempty"`
-	Buffered    []bufferedInput `json:"buffered_inputs,omitempty"`
-	IssueEdit   *issueEdit      `json:"issue_edit,omitempty"`
+	Session            `json:",inline"`
+	PublishMaterialIDs []string        `json:"publish_material_ids,omitempty"`
+	Buffered           []bufferedInput `json:"buffered_inputs,omitempty"`
+	IssueEdit          *issueEdit      `json:"issue_edit,omitempty"`
 
 	Seen        map[string]string `json:"seen"`
 	DeliveredAt int64             `json:"delivered_at"`
@@ -251,6 +253,11 @@ func (r *record) snapshot() *record {
 	out.Messages = make([]Message, len(r.Messages))
 	for i, m := range r.Messages {
 		m.Attachments = sanitizeAttachments(m.Attachments)
+		for index := range m.Attachments {
+			if m.Attachments[index].ID == "" && r.Messages[i].Attachments[index].DataBase64 != "" {
+				m.Attachments[index].ID = legacyMaterialID(r.ID, m.ID, index)
+			}
+		}
 		out.Messages[i] = m
 	}
 	out.UnanalyzedInputs = r.UnanalyzedInputs
