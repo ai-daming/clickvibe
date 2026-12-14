@@ -40,6 +40,7 @@ package audit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -153,6 +154,19 @@ func (Privacy) Diagnostic(err error) Safe {
 	if err == nil {
 		return Safe{}
 	}
+	var rejection prReviewRejection
+	if errors.As(err, &rejection) {
+		// A proven submission refusal renders the curated refusal line: the
+		// fixed phase, the proven HTTP status, and the structured API
+		// diagnostic detail judged in full by the field policy before any
+		// bounding or escaping — never raw response or CLI stderr. An
+		// uncertain acknowledgement never renders as a refusal, whatever
+		// deterministic CLI evidence its chain carries.
+		var uncertain *github.PRReviewUncertainError
+		if !errors.As(err, &uncertain) {
+			return rejectionDiagnostic(rejection)
+		}
+	}
 	var fresh FreshCause
 	if errors.As(err, &fresh) {
 		// A fresh daemon-generated fact is judged on its normalized original
@@ -223,6 +237,33 @@ func typedCancel(err error) string {
 }
 
 var legacyCancelShape = regexp.MustCompile(`interrupted: context (canceled|deadline exceeded)`)
+
+// reviewRefusalPrefix is the fixed phase vocabulary of the curated refusal
+// line: persistence and companion projection recognize a proven submission
+// refusal by this exact prefix alone, never by an HTTP token inside an
+// unrelated cause.
+const reviewRefusalPrefix = "GitHub refused the review submission (HTTP "
+
+// reasonNoDetail states plainly when a refusal carried no structured detail.
+const reasonNoDetail = "rejection detail unavailable"
+
+// rejectionDiagnostic renders one proven submission refusal as the bounded
+// single-line refusal cause. The structured detail is evaluated in full —
+// complete fields, before folding, bounding, or escaping — so a refusal line
+// is safe to persist and to project into the companion comment verbatim.
+func rejectionDiagnostic(rejection prReviewRejection) Safe {
+	status, detail := rejection.Rejection()
+	line := fmt.Sprintf("%s%d)", reviewRefusalPrefix, status)
+	if strings.TrimSpace(detail) == "" {
+		return Safe{line + ": reason unavailable", reasonNoDetail}
+	}
+	field := normalizeField(detail)
+	text, reason := evaluate(detail, field)
+	if reason != "" {
+		return Safe{line + ": " + text, reason}
+	}
+	return Safe{bound(line+": "+foldLine(text), maxCauseRunes), ""}
+}
 
 // safeStatus extracts the only safe parts of a legacy persisted failure
 // string: an identifiable HTTP status or CLI exit status. Free-form detail

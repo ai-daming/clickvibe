@@ -111,6 +111,13 @@ func classifyOutcome(err error) outcomeKind {
 	if err == nil {
 		return outcomeSuccess
 	}
+	// An uncertain acknowledgement defers even when its chain carries
+	// deterministic CLI evidence: the outcome is unknown, never a proven
+	// POST rejection, so the marker read-back stays the only referee.
+	var uncertain *github.PRReviewUncertainError
+	if errors.As(err, &uncertain) {
+		return outcomeDeferred
+	}
 	if class, ok := gitexec.FailureClassOf(err); ok && class == gitexec.FailureDeterministic {
 		return outcomeRefused
 	}

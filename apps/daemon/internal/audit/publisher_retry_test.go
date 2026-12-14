@@ -1225,12 +1225,19 @@ func TestPRReviewDenialClassSurvivesThroughAdapter(t *testing.T) {
 		if err == nil {
 			t.Fatal("acknowledged denial not surfaced")
 		}
-		// Limitation pin: an exit-zero acknowledged denial carries only the
-		// included response status, so no external-failure evidence rides
-		// the error and the durable publisher treats it as uncertain — it
-		// defers and stays marker-read-back-gated, never replaying blind.
-		// Production gh exits non-zero on a 4xx response, so the typed shape
-		// above is the production path; this shape is defensive only.
+		// The framed rejection is deterministic even without CLI failure
+		// evidence: a proven refusal refuses the stage terminally and is
+		// never replayed.
+		if _, _, rejected := reviewRejectionOf(err); rejected {
+			if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+				t.Fatalf("framed 422 rejection lost its deterministic class: class=%q ok=%v (%v)", class, ok, err)
+			}
+			return
+		}
+		// Legacy adapter shape before the typed rejection lands: an
+		// exit-zero denial carries no external-failure evidence, so it
+		// defers behind the marker read-back instead of refusing. This
+		// branch dies once the adapter exposes the typed rejection.
 		if class, ok := gitexec.FailureClassOf(err); ok {
 			t.Fatalf("exit-zero denial unexpectedly carried a class: class=%q (%v)", class, err)
 		}

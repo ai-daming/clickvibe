@@ -38,6 +38,37 @@ type prReviewPublisher interface {
 
 var _ prReviewPublisher = (*github.Client)(nil)
 
+// prReviewRejection is the narrow structural surface of the adapter's typed
+// submission refusal (the agreed *github.PRReviewRejectionError): Rejection
+// returns the proven HTTP status and the complete structured API diagnostic
+// detail fields, never raw response or CLI stderr; an empty detail means the
+// structured reason was unavailable.
+type prReviewRejection interface {
+	error
+	Rejection() (status int, detail string)
+}
+
+// reviewRejectionOf resolves one write error to a proven submission refusal,
+// reading the typed evidence with errors.As. An uncertain acknowledgement
+// always takes precedence: whatever deterministic CLI evidence its chain
+// carries, an uncertain outcome is unknown, never a proven POST rejection.
+// A status without a proven positive value does not denote a refusal.
+func reviewRejectionOf(err error) (status int, detail string, ok bool) {
+	var uncertain *github.PRReviewUncertainError
+	if errors.As(err, &uncertain) {
+		return 0, "", false
+	}
+	var rejection prReviewRejection
+	if !errors.As(err, &rejection) {
+		return 0, "", false
+	}
+	status, detail = rejection.Rejection()
+	if status <= 0 {
+		return 0, "", false
+	}
+	return status, detail, true
+}
+
 // reviewEvidence preserves the previous schema, with optional anchors
 // aligned with Findings. Round is the logical round presented to readers.
 // AuditEvent.Round is the actual reviewer run ID.
@@ -207,12 +238,22 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 	// The fresh dispatch carries the review write's result to the companion;
 	// reconciliation leaves it zero and the companion resolves the confirmed
 	// state through its own read-back (reads run only during reconciliation).
+	// A proven submission refusal rides the same channel as its curated
+	// single-line refusal status; the refusal is terminal, so the companion
+	// never reads the review back for it.
 	var freshResult codehost.ChangeReviewResult
+	var freshRefusal Safe
 	statusText := func(ctx context.Context) string {
 		if freshResult.ID > 0 {
 			return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, freshResult.ID)
 		}
+		if freshRefusal.String() != "" {
+			return freshRefusal.Markdown() + "\n"
+		}
 		if reconcile {
+			if refusal := p.persistedReviewRefusal(ctx, event); refusal != "" {
+				return escapeMarkdown(refusal) + "\n"
+			}
 			if lookup, err := p.readBackReview(ctx, repo, evidence.PR, evidence.Head, marker); err == nil && lookup.Found {
 				return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, lookup.ID)
 			}
@@ -225,6 +266,12 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 			result, err := p.submitPRReview(ctx, event.ID, repo, evidence.PR, request)
 			freshResult = result
 			if err != nil {
+				if _, _, refused := reviewRejectionOf(err); refused {
+					// The structured detail is judged in full by the audit
+					// redaction policy before bounding and escaping, and the
+					// same curated line is what the stage persists.
+					freshRefusal = (Privacy{}).Diagnostic(err)
+				}
 				return err
 			}
 			if result.ID <= 0 {
@@ -255,6 +302,15 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 }
 
 func (p *Publisher) warnPRReview(phase string, id int64, err error) {
+	if status, _, refused := reviewRejectionOf(err); refused {
+		// A proven refusal names its phase and HTTP status; the structured
+		// detail renders through the same redaction policy the stage
+		// persists, so the log line never carries raw response evidence.
+		cause := (Privacy{}).Diagnostic(err)
+		p.logger.Warn("audit delivery failed", "phase", phase, "event", id,
+			"cause", cause.String(), "withheld", cause.Reason(), "http_status", status)
+		return
+	}
 	var uncertain *github.PRReviewUncertainError
 	if !errors.As(err, &uncertain) {
 		p.warn(phase, id, err)
@@ -273,6 +329,35 @@ func (p *Publisher) warnPRReview(phase string, id int64, err error) {
 	}
 	p.logger.Warn("audit delivery failed", "phase", phase, "event", id, "cause", cause.String(),
 		"withheld", cause.Reason(), "reconciliation", detail, "reconciliation_withheld", withheld)
+}
+
+// persistedReviewRefusal projects the curated refusal diagnostic a previous
+// process persisted when it refused the review stage, so a restarted
+// companion keeps the definite-refusal status instead of degrading to an
+// unknown acknowledgement. Only the exact curated vocabulary this publisher
+// renders for a typed submission refusal matches — the fixed prefix with the
+// proven HTTP status and the already redacted, bounded detail. A legacy
+// refusal, a read-back failure, or a conflicting-evidence refusal never
+// matches, so a restart cannot elevate any of them to a proven POST denial
+// by guessing from a phase or an HTTP token; an empty result defers the
+// outcome question to the review read-back, which only reconciliation runs.
+func (p *Publisher) persistedReviewRefusal(ctx context.Context, event store.AuditEvent) string {
+	rows, err := p.store.AuditAttemptsFor(ctx, event.TaskID, event.Key)
+	if err != nil {
+		p.warn("read audit attempts", event.ID, err)
+		return ""
+	}
+	for _, row := range rows {
+		if row.Stage != store.AuditStageReview || row.State != store.AuditAttemptRefused {
+			continue
+		}
+		cause := foldLine(row.Cause)
+		if !strings.HasPrefix(cause, reviewRefusalPrefix) {
+			return ""
+		}
+		return bound(cause, maxCauseRunes)
+	}
+	return ""
 }
 
 func (e reviewEvidence) request(runID int64, decision, marker string) codehost.ChangeReviewRequest {
