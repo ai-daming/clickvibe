@@ -759,6 +759,26 @@ func TestLeadClosingCommits(t *testing.T) {
 	}
 }
 
+// TestTaskDeliveryRoundFollowsTheHistory pins the round a task runs in: the
+// finished partial rounds plus one, so a continued task names its branches,
+// worktrees and scratch directories after its own round.
+func TestTaskDeliveryRoundFollowsTheHistory(t *testing.T) {
+	if got := taskDeliveryRound(nil); got != 1 {
+		t.Fatalf("taskDeliveryRound(nil) = %d, want 1", got)
+	}
+	first := &store.Task{ID: "t"}
+	if got := taskDeliveryRound(first); got != 1 {
+		t.Fatalf("a task without history is in round %d, want 1", got)
+	}
+	continued := &store.Task{ID: "t", DeliveryHistory: []store.TaskDeliveryRound{{Round: 1}, {Round: 2}}}
+	if got := taskDeliveryRound(continued); got != 3 {
+		t.Fatalf("a task with two finished rounds is in round %d, want 3", got)
+	}
+	if got := taskBranchName(7, taskDeliveryRound(continued)); got != "clickvibe/issue-7-r3" {
+		t.Fatalf("the continued task's branch = %q, want %q", got, "clickvibe/issue-7-r3")
+	}
+}
+
 // TestTaskRoundNames pins the per-round task names: round 1 stays
 // byte-identical to the historical names, a later round suffixes the round,
 // and only real continued-round leaves parse back to their issue.

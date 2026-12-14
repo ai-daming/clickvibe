@@ -425,9 +425,14 @@ func (w *Worktrees) OpenInspectionCache(ctx context.Context, repoName, remote st
 
 // taskDeliveryRound reports the delivery round a task is in. The round
 // comes from the task's delivery history — one finished partial round per
-// entry, so the current round is len(history)+1. Until the history is
-// stored on the task, every task runs in its first round.
-func taskDeliveryRound(task *store.Task) int { return 1 }
+// entry, so the current round is len(history)+1 and a task without history
+// runs its first round.
+func taskDeliveryRound(task *store.Task) int {
+	if task == nil || len(task.DeliveryHistory) == 0 {
+		return 1
+	}
+	return len(task.DeliveryHistory) + 1
+}
 
 // taskLeafPattern matches a managed task worktree leaf: issue-<n> for the
 // first round, issue-<n>-r<k> with k >= 2 for a continued round. A suffix
