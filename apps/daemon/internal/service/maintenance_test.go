@@ -14,6 +14,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 func TestLogRetentionKeepsRecoverableTasksAndExpiresCancelledLogs(t *testing.T) {
@@ -307,20 +308,28 @@ func TestStorageSweepExpiresWebSessions(t *testing.T) {
 	}
 }
 
-// TestContinueDuringCleanupSkipsTheNextRoundsResources pins the cleanup race
-// a continued task must not lose: the continue transition commits while the
-// terminal cleanup already holds the repository lock and is about to remove
-// the issue's worktrees. The recheck under the lock then finds the task no
-// longer terminal at the selected revision, removes nothing, and the step
-// reports no failure. The next terminal state cleans every round's leftovers.
-func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
+// continueCleanupFixture is a merged task with its round-1 worktree registered
+// in the repository cache — the shape the maintenance tick selects for
+// terminal cleanup — plus a maintenance whose runtime cleanup is counted.
+type continueCleanupFixture struct {
+	db              *store.Store
+	merged          store.Task
+	cache, round1   string
+	logRoot         string
+	worktreeRoot    string
+	m               Maintenance
+	runtimeCleanups *int
+}
+
+func newContinueCleanupFixture(t *testing.T) continueCleanupFixture {
+	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	now := time.Now()
 	const repo = "fixture/continue"
 	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
@@ -337,21 +346,19 @@ func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
 	}
 	workRoot, logRoot := filepath.Join(root, "work"), filepath.Join(root, "logs")
 	cache := filepath.Join(workRoot, "fixture__continue", "repo.git")
-	worktreeRoot := filepath.Join(filepath.Dir(cache), "worktrees")
-	git := func(args ...string) {
-		t.Helper()
-		if output, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s %v", args, output, err)
-		}
+	f := continueCleanupFixture{
+		db: db, merged: merged, cache: cache, logRoot: logRoot,
+		worktreeRoot:    filepath.Join(filepath.Dir(cache), "worktrees"),
+		runtimeCleanups: new(int),
 	}
-	git("init", "--bare", cache)
+	f.git(t, "init", "--bare", cache)
 	source := filepath.Join(root, "source")
-	git("init", source)
-	git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
-	git("-C", source, "push", cache, "HEAD:refs/heads/main")
-	git("--git-dir="+cache, "config", "remote.origin.url", "https://github.com/fixture/continue.git")
-	round1 := filepath.Join(worktreeRoot, "issue-1")
-	git("--git-dir="+cache, "worktree", "add", "--detach", round1, "refs/heads/main")
+	f.git(t, "init", source)
+	f.git(t, "-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
+	f.git(t, "-C", source, "push", cache, "HEAD:refs/heads/main")
+	f.git(t, "--git-dir="+cache, "config", "remote.origin.url", "https://github.com/fixture/continue.git")
+	f.round1 = filepath.Join(f.worktreeRoot, "issue-1")
+	f.git(t, "--git-dir="+cache, "worktree", "add", "--detach", f.round1, "refs/heads/main")
 	if _, err := db.UpdateTask(ctx, merged.ID, store.Running, func(task *store.Task) error {
 		task.State = store.Merged
 		task.Branch = "clickvibe/issue-1"
@@ -361,70 +368,315 @@ func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var runtimeCleanups int
-	m := Maintenance{
+	// The stored snapshot is the revision the cleanup selects and compares
+	// against; the claimed one predates the merge.
+	if f.merged, err = db.Task(ctx, merged.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.m = Maintenance{
 		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
 		Worktrees: &runner.Worktrees{Root: workRoot},
 		CleanupRuntime: func(context.Context, store.Task) error {
-			runtimeCleanups++
+			*f.runtimeCleanups++
 			return nil
 		},
 	}
-	// The hook drives the interleaving: the continue transition commits
-	// inside the locked recheck, before the store-backed verdict is read.
-	productionRecheck := m.terminalRecheck(merged)
-	m.recheckTerminal = func(task store.Task) func(context.Context) (bool, error) {
-		return func(recheckCtx context.Context) (bool, error) {
-			if _, err := db.UpdateTask(recheckCtx, task.ID, store.Merged, func(latest *store.Task) error {
-				latest.State = store.Queued
-				latest.Branch, latest.PRNumber, latest.PRURL = "", 0, ""
-				return nil
-			}); err != nil {
-				return false, err
-			}
-			return productionRecheck(recheckCtx)
-		}
+	return f
+}
+
+func (f continueCleanupFixture) git(t *testing.T, args ...string) {
+	t.Helper()
+	if output, err := exec.CommandContext(t.Context(), "git", args...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %s %v", args, output, err)
 	}
-	selected, err := db.TerminalResources(ctx)
-	if err != nil || len(selected) != 1 || selected[0].ID != merged.ID {
+}
+
+// loggedRun opens the run log of a round's Lead for the task.
+func (f continueCleanupFixture) loggedRun(t *testing.T, task store.Task, prompt string) *runlog.Writer {
+	t.Helper()
+	w, err := runlog.Open(t.Context(), f.db, f.logRoot, task, store.Run{TaskID: task.ID, Role: "lead"}, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func finishRun(t *testing.T, w *runlog.Writer) {
+	t.Helper()
+	run := w.Run
+	run.Status = "done"
+	if err := w.Finish(t.Context(), run); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// selectedForCleanup checks that the maintenance tick selects the merged task
+// and returns the selection.
+func (f continueCleanupFixture) selectedForCleanup(t *testing.T) store.Task {
+	t.Helper()
+	selected, err := f.db.TerminalResources(t.Context())
+	if err != nil || len(selected) != 1 || selected[0].ID != f.merged.ID {
 		t.Fatalf("terminal selection = %+v (%v)", selected, err)
 	}
-	if err := m.cleanTask(ctx, selected[0]); err != nil {
-		t.Fatalf("a continued task turned the terminal cleanup into a failure: %v", err)
+	return selected[0]
+}
+
+// driveLooks numbers the cleanup's looks and hands each one to act together
+// with the store-backed verdict of the selected task, so a test commits the
+// continue transition inside the look that opens the window it pins, before
+// or after reading that verdict. The looks of this fixture, a merged task
+// without a managed state directory: under the repository lock (1), before
+// the runtime cleanup (2) and before the run-log removal (3); a refused final
+// mark looks once more (4).
+func (f *continueCleanupFixture) driveLooks(act func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error)) *int {
+	looks := new(int)
+	f.m.recheckTerminal = func(task store.Task) func(context.Context) (bool, error) {
+		production := f.m.terminalRecheck(task)
+		return func(ctx context.Context) (bool, error) {
+			*looks++
+			return act(*looks, ctx, task, production)
+		}
 	}
-	m.recheckTerminal = nil // later steps take the store-backed recheck
-	if runtimeCleanups != 0 {
-		t.Fatalf("a stale terminal cleanup still ran %d runtime cleanups", runtimeCleanups)
+	return looks
+}
+
+// continueTask leaves behind what the continue action does: the merged task
+// back in the queue without its round-1 branch and pull request.
+func continueTask(ctx context.Context, db *store.Store, task store.Task) error {
+	_, err := db.UpdateTask(ctx, task.ID, store.Merged, func(latest *store.Task) error {
+		latest.State = store.Queued
+		latest.Branch, latest.PRNumber, latest.PRURL = "", 0, ""
+		return nil
+	})
+	return err
+}
+
+// requireRepoLockHeld fails unless the repository lock is held by someone
+// else, here by the cleanup whose look is running.
+func requireRepoLockHeld(t *testing.T, f continueCleanupFixture) {
+	t.Helper()
+	probe, err := os.OpenFile(filepath.Join(filepath.Dir(f.cache), "cache.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(round1); err != nil {
-		t.Fatalf("stale cleanup removed the earlier round's worktree %s: %v", round1, err)
+	defer probe.Close()
+	if err := sysproc.TryLock(probe); !errors.Is(err, sysproc.ErrLockBusy) {
+		t.Fatalf("the look under test runs outside the repository lock: %v", err)
 	}
-	// The next round starts on its fresh branch while the leftover of the
-	// first round is still in place.
-	round2 := filepath.Join(worktreeRoot, "issue-1-r2")
-	git("--git-dir="+cache, "worktree", "add", "-b", "clickvibe/issue-1-r2", round2, "refs/heads/main")
-	stored, err := db.Task(ctx, merged.ID)
-	if err != nil || stored.State != store.Queued {
-		t.Fatalf("continued task = %+v (%v)", stored, err)
-	}
-	// The continued round reaches its own terminal state: the maintenance
-	// tick then cleans every round's worktree of the issue and marks the
-	// task cleaned.
-	if _, err := db.UpdateTask(ctx, merged.ID, store.Queued, func(task *store.Task) error {
+}
+
+// requireCleanedAtTheNextTerminalState ends the continued round and checks
+// that the tick, run again, cleans every round's leftovers.
+func requireCleanedAtTheNextTerminalState(t *testing.T, f continueCleanupFixture, leftovers ...string) {
+	t.Helper()
+	if _, err := f.db.UpdateTask(t.Context(), f.merged.ID, store.Queued, func(task *store.Task) error {
 		task.State = store.Merged
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.cleanTerminalResources(ctx); err != nil {
-		t.Fatal(err)
+	requireCleaned(t, f, leftovers...)
+}
+
+// requireCleaned runs the tick again on the task, which must still be
+// selected: a cleanup that met the continue race must have left the task
+// unmarked, so this run cleans every round's leftovers.
+func requireCleaned(t *testing.T, f continueCleanupFixture, leftovers ...string) {
+	t.Helper()
+	ctx := t.Context()
+	f.m.recheckTerminal = nil
+	if err := f.m.cleanTerminalResources(ctx); err != nil {
+		t.Fatalf("the continued round's terminal cleanup failed: %v", err)
 	}
-	for _, path := range []string{round1, round2} {
+	for _, path := range leftovers {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("terminal cleanup left %s in place: %v", path, err)
 		}
 	}
-	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 0 {
+	if tasks, err := f.db.TerminalResources(ctx); err != nil || len(tasks) != 0 {
 		t.Fatalf("terminal resources after the cleanup: %+v (%v)", tasks, err)
+	}
+}
+
+// TestContinueDuringCleanupSkipsTheNextRoundsResources pins the first window
+// of the cleanup race a continued task must not lose: the continue transition
+// commits while the terminal cleanup holds the repository lock and is about
+// to remove the issue's worktrees. The look under the lock then finds the task
+// no longer terminal at the selected revision, removes nothing, and the step
+// reports no failure. The next terminal state cleans every round's leftovers.
+func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
+		if look == 1 {
+			requireRepoLockHeld(t, f)
+			if err := continueTask(ctx, f.db, task); err != nil {
+				return false, err
+			}
+		}
+		return verdict(ctx)
+	})
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
+		t.Fatalf("a continued task turned the terminal cleanup into a failure: %v", err)
+	}
+	if *f.runtimeCleanups != 0 {
+		t.Fatalf("a stale terminal cleanup still ran %d runtime cleanups", *f.runtimeCleanups)
+	}
+	checkMaintenancePaths(t, true, f.round1)
+	// The next round starts on its fresh branch while the leftover of the
+	// first round is still in place.
+	round2 := filepath.Join(f.worktreeRoot, "issue-1-r2")
+	f.git(t, "--git-dir="+f.cache, "worktree", "add", "-b", "clickvibe/issue-1-r2", round2, "refs/heads/main")
+	if stored, err := f.db.Task(ctx, f.merged.ID); err != nil || stored.State != store.Queued {
+		t.Fatalf("continued task = %+v (%v)", stored, err)
+	}
+	requireCleanedAtTheNextTerminalState(t, f, f.round1, round2)
+}
+
+// TestContinueAfterTheLockedRemovalSkipsTheRuntimeCleanup pins the second
+// window: the worktree cleanup found the task terminal and removed the
+// earlier round's worktree, and the continue transition commits before the
+// look that precedes the runtime cleanup. That cleanup must then not run,
+// and the step reports no failure.
+func TestContinueAfterTheLockedRemovalSkipsTheRuntimeCleanup(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	looks := f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
+		if look == 2 {
+			if err := continueTask(ctx, f.db, task); err != nil {
+				return false, err
+			}
+		}
+		return verdict(ctx)
+	})
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
+		t.Fatalf("a continue after the locked removal turned the terminal cleanup into a failure: %v", err)
+	}
+	if *looks != 2 {
+		t.Fatalf("looks = %d, want the locked one and the one before the runtime cleanup", *looks)
+	}
+	if *f.runtimeCleanups != 0 {
+		t.Fatalf("a task that had started its next round had its runtime cleaned %d times", *f.runtimeCleanups)
+	}
+	checkMaintenancePaths(t, false, f.round1)
+	if stored, err := f.db.Task(ctx, f.merged.ID); err != nil || stored.State != store.Queued {
+		t.Fatalf("continued task = %+v (%v)", stored, err)
+	}
+	requireCleanedAtTheNextTerminalState(t, f)
+}
+
+// TestContinueDuringTheRuntimeCleanupKeepsTheNextRoundsLog pins the third
+// window: the continue transition commits while the runtime cleanup runs, and
+// the next round's Lead is already writing its run log. The look before the
+// run-log removal then finds the task moved on, the log of the live round is
+// not deleted, and the step reports no failure.
+func TestContinueDuringTheRuntimeCleanupKeepsTheNextRoundsLog(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	finished := f.loggedRun(t, f.merged, "round 1 prompt")
+	finishRun(t, finished)
+	var round2 *runlog.Writer
+	f.m.CleanupRuntime = func(runtimeCtx context.Context, task store.Task) error {
+		*f.runtimeCleanups++
+		if *f.runtimeCleanups != 1 { // the next terminal state's cleanup is ordinary
+			return nil
+		}
+		if err := continueTask(runtimeCtx, f.db, task); err != nil {
+			return err
+		}
+		// The continued round is claimed and its Lead opens a run log before
+		// the runtime cleanup returns.
+		continued, err := f.db.Task(runtimeCtx, task.ID)
+		if err != nil {
+			return err
+		}
+		round2, err = runlog.Open(runtimeCtx, f.db, f.logRoot, continued, store.Run{TaskID: continued.ID, Role: "lead"}, "round 2 prompt")
+		return err
+	}
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
+		t.Fatalf("a continue during the runtime cleanup was reported as a cleanup failure: %v", err)
+	}
+	if *f.runtimeCleanups != 1 {
+		t.Fatalf("runtime cleanups = %d, want 1", *f.runtimeCleanups)
+	}
+	checkMaintenancePaths(t, true, finished.Run.LogPath, round2.Run.LogPath)
+	finishRun(t, round2)
+	requireCleanedAtTheNextTerminalState(t, f, f.round1, finished.Run.LogPath, round2.Run.LogPath)
+}
+
+// TestContinueAfterTheLastLookIsNotAFailure pins the last window: the continue
+// transition commits right after the look that precedes the run-log removal,
+// so that removal still reclaims the finished round's log, and the final mark
+// then refuses the moved task. That refusal is the same race and is not
+// reported as a cleanup failure; the task stays unmarked.
+func TestContinueAfterTheLastLookIsNotAFailure(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	finished := f.loggedRun(t, f.merged, "round 1 prompt")
+	finishRun(t, finished)
+	looks := f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
+		still, err := verdict(ctx)
+		if err != nil || look != 3 {
+			return still, err
+		}
+		return still, continueTask(ctx, f.db, task)
+	})
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
+		t.Fatalf("a continue after the last look was reported as a cleanup failure: %v", err)
+	}
+	if *looks != 4 {
+		t.Fatalf("looks = %d, want the three before the steps and the refused final mark's", *looks)
+	}
+	if *f.runtimeCleanups != 1 {
+		t.Fatalf("runtime cleanups = %d, want 1", *f.runtimeCleanups)
+	}
+	checkMaintenancePaths(t, false, f.round1, finished.Run.LogPath)
+	if stored, err := f.db.Task(ctx, f.merged.ID); err != nil || stored.State != store.Queued {
+		t.Fatalf("continued task = %+v (%v)", stored, err)
+	}
+	requireCleanedAtTheNextTerminalState(t, f)
+}
+
+// TestCleanupSkipsATaskRevisedAfterSelection pins what a look compares: a
+// task whose revision moved after the selection, here by a late write that
+// leaves it merged, is not the selected snapshot the final mark would accept.
+// The cleanup skips without a failure, as it does for a continue, and the
+// next tick cleans it.
+func TestCleanupSkipsATaskRevisedAfterSelection(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	looks := f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
+		if look == 1 {
+			if _, err := f.db.UpdateTask(ctx, task.ID, store.Merged, func(latest *store.Task) error {
+				latest.ReviewReport = "a late report"
+				return nil
+			}); err != nil {
+				return false, err
+			}
+		}
+		return verdict(ctx)
+	})
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
+		t.Fatalf("a task revised after the selection turned the terminal cleanup into a failure: %v", err)
+	}
+	if *looks != 1 {
+		t.Fatalf("looks = %d, want only the locked one", *looks)
+	}
+	if *f.runtimeCleanups != 0 {
+		t.Fatalf("a cleanup of a stale snapshot still ran %d runtime cleanups", *f.runtimeCleanups)
+	}
+	checkMaintenancePaths(t, true, f.round1)
+	requireCleaned(t, f, f.round1)
+}
+
+// TestCleanupReportsARefusedMarkOfAnUnmovedTask pins the other half of the
+// final mark's refusal: a conflict while the task is still the selected
+// terminal revision is not the continue race and is reported as a failure.
+func TestCleanupReportsARefusedMarkOfAnUnmovedTask(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	f.m.markCleaned = func(context.Context, store.Task) error { return store.ErrConflict }
+	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("a refused mark of an unmoved task was swallowed: %v", err)
 	}
 }

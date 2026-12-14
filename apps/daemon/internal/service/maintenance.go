@@ -38,10 +38,12 @@ type Maintenance struct {
 	// tickEvery is an unexported hook overriding cleanTickInterval in tests.
 	tickEvery time.Duration
 	// recheckTerminal is an unexported hook replacing the store-backed
-	// terminal recheck, letting tests drive the continue transition between
-	// the cleanup's selection and its locked removal. Nil keeps the
-	// store-backed recheck.
+	// terminal recheck, letting tests drive the continue transition into
+	// any of the cleanup's looks. Nil keeps the store-backed recheck.
 	recheckTerminal func(store.Task) func(context.Context) (bool, error)
+	// markCleaned is an unexported hook replacing the final cleaned mark,
+	// letting tests refuse it while the task is still selected.
+	markCleaned func(context.Context, store.Task) error
 }
 
 // cleanFailureState remembers the last reported terminal cleanup failure so
@@ -185,12 +187,28 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	if err != nil || !cleaned {
 		return err
 	}
+	// The removal above re-checks under the repository locks. The steps below
+	// act on the selected snapshot outside them, and a continue takes no such
+	// lock: the runtime cleanup fails on the next round's live runner, and the
+	// run-log removal deletes the files of every recorded run, one of which
+	// the next round may already be writing. Each step is therefore preceded
+	// by the same look, and a task that moved on ends this cleanup without a
+	// failure. A continue landing after the last look is refused by the final
+	// mark; that refusal is the same race and is not a failure either. The
+	// task stays unmarked, so its next terminal state cleans every round's
+	// leftovers.
 	if m.CleanupRuntime != nil {
+		if still, err := recheck(task)(ctx); err != nil || !still {
+			return err
+		}
 		if err := m.CleanupRuntime(ctx, task); err != nil {
 			return err
 		}
 	}
 	if task.State == store.Merged {
+		if still, err := recheck(task)(ctx); err != nil || !still {
+			return err
+		}
 		runs, err := m.Repos.Store.DisposableRuns(ctx, task.ID)
 		if err != nil {
 			return err
@@ -206,15 +224,27 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		}
 		return fmt.Errorf("remove merge check diagnostics: %s", github.SummarizeDiagnostic(err.Error()))
 	}
-	return m.Repos.Store.MarkTerminalResourcesCleaned(ctx, task)
+	mark := m.markCleaned
+	if mark == nil {
+		mark = m.Repos.Store.MarkTerminalResourcesCleaned
+	}
+	if err := mark(ctx, task); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			if still, recheckErr := recheck(task)(ctx); recheckErr == nil && !still {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // terminalRecheck re-reads the selected task and reports whether it is still
-// the same terminal revision. The cleanup runs it under its repository locks,
-// so a continue that starts the task's next round between the selection and
-// the locked removal makes the cleanup skip: the next round's live resources
-// stay intact and the earlier round's leftovers are cleaned at the next
-// terminal state.
+// the same terminal revision. The cleanup runs it under its repository locks
+// and again before each step that follows the removal, so a continue that
+// starts the task's next round after the selection makes the cleanup skip:
+// the next round's live resources stay intact and the earlier round's
+// leftovers are cleaned at the next terminal state.
 func (m Maintenance) terminalRecheck(task store.Task) func(context.Context) (bool, error) {
 	return func(ctx context.Context) (bool, error) {
 		current, err := m.Repos.Store.Task(ctx, task.ID)
