@@ -18,6 +18,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // scriptedClock advances deterministically: the first observation reads the
@@ -943,5 +944,184 @@ func TestDetachedCIParkCommittedRecovery(t *testing.T) {
 	old.task = moved
 	if proven, err := old.committedCIWaitPark(ctx, engine.Store); err != nil || proven {
 		t.Fatalf("moved binding proved the committed park: %t (%v)", proven, err)
+	}
+}
+
+// A classified read outage during the reviewing phase parks the external
+// wait while the matching hosted-CI episode survives underneath: the CI
+// clock, the deferred validated approval and the failure-free admission all
+// survive the interlude, the external overlay alone owns the due schedule,
+// and the recovered green admission applies the deferred approval without a
+// second Reviewer turn.
+type outageFetchWorktrees struct {
+	WorktreeManager
+	failNext bool
+}
+
+func (w *outageFetchWorktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	if w.failNext {
+		w.failNext = false
+		return "", gitexec.WithFailureClass(fmt.Errorf("fetch base: connection timed out"), gitexec.FailureWaitable)
+	}
+	return w.WorktreeManager.FetchBase(ctx, repo, ws)
+}
+
+func TestHostedCIWaitSurvivesExternalOutageWithoutReset(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.seedPR17()
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+
+	// Healthy pending park with the deferred approval frozen.
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || parked.CIWait == nil || parked.CIWait.DeferredReview == nil {
+		t.Fatalf("healthy park = %+v (%v)", parked.CIWait, err)
+	}
+	originalClock := parked.CIWait.FirstPendingAt
+
+	// The next admission hits a classified waitable read failure: the
+	// engine parks the external wait. The matching CI episode and its
+	// deferred approval must survive; the external overlay alone owns due.
+	outage := &outageFetchWorktrees{WorktreeManager: f.engine.Worktrees, failNext: true}
+	f.engine.Worktrees = outage
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatalf("outage run: %v", err)
+	}
+	outaged, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outaged.ExternalWait == nil || outaged.ExternalWait.Class != store.WaitClassWaitable {
+		t.Fatalf("classified outage did not park the external wait: %+v", outaged.ExternalWait)
+	}
+	if outaged.WaitDue.IsZero() || outaged.WaitDue != outaged.ExternalWait.NextAttemptAt {
+		t.Fatalf("external overlay does not own the due: %v vs %+v", outaged.WaitDue, outaged.ExternalWait)
+	}
+	if outaged.CIWait == nil || !outaged.CIWait.FirstPendingAt.Equal(originalClock) ||
+		outaged.CIWait.DeferredReview == nil {
+		t.Fatalf("outage reset the CI episode or its deferred approval: %+v", outaged.CIWait)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, f.taskID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("external wait opened human attention: %v", err)
+	}
+
+	// Recovered outage, still pending: make the external wait due and admit
+	// it. The overlay is consumed and the fresh pending snapshot parks the
+	// CI wait again with the ORIGINAL first-pending clock (not a reset).
+	if _, err := f.db.RetryExternalWait(f.ctx, f.taskID, time.Now()); err != nil {
+		t.Fatalf("due the external wait: %v", err)
+	}
+	if err := f.engine.Run(f.ctx, func() store.Task {
+		claimed, ok, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+		if err != nil || !ok {
+			t.Fatalf("due external admission: %+v %t (%v)", claimed, ok, err)
+		}
+		return claimed
+	}()); err != nil {
+		t.Fatalf("recovered pending run: %v", err)
+	}
+	reparked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reparked.ExternalWait != nil || reparked.WaitEpisode != nil {
+		t.Fatalf("healthy pending park kept external bookkeeping: %+v / %+v", reparked.ExternalWait, reparked.WaitEpisode)
+	}
+	if reparked.CIWait == nil || !reparked.CIWait.FirstPendingAt.Equal(originalClock) ||
+		reparked.CIWait.DeferredReview == nil {
+		t.Fatalf("recovered park did not preserve the CI episode: %+v", reparked.CIWait)
+	}
+
+	// Green with the same candidate: the deferred approval applies without
+	// a second Reviewer turn and the delivery reaches ready_to_merge.
+	reviews := f.reviews
+	if flip, ok := f.engine.GitHub.(*flipHost); ok {
+		flip.host.set("green")
+	}
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatalf("green run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.ReadyToMerge || final.ReviewRounds != 1 || final.CIWait != nil {
+		t.Fatalf("green run after outage = %+v", final)
+	}
+	if f.reviews != reviews {
+		t.Fatalf("recovery re-ran the Reviewer: %d -> %d", reviews, f.reviews)
+	}
+}
+
+// A local window expiry that already crosses an escalation bound schedules
+// a prompt, bounded, nonzero fresh read (one minute) instead of the regular
+// recheck delay: earliestDeadline keeps crossed deadlines, and parkCIWait
+// clamps them so the bound is re-evaluated on a fresh snapshot and repeated
+// local timeouts cannot spin the remote. The park itself does not escalate:
+// bounds are only ever confirmed from a fresh pending read.
+func TestCIWaitOverdueExpirySchedulesPromptRecheck(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	queued, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Queued})
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("queued discovery row: %v (%d)", err, len(queued))
+	}
+	f.taskID = queued[0].ID
+	pr := f.host.pr
+	pr.ChecksGreen, pr.ChecksPending = false, true
+	now := time.Now().UTC()
+	prior := &store.CIWait{
+		Phase: store.CIWaitReviewing, PRNumber: 17,
+		HeadSHA: "1111111111111111111111111111111111111111",
+		BaseSHA: "2222222222222222222222222222222222222222", BaseBranch: "main",
+		Reason: "托管 GitHub CI 等待中（阶段 reviewing，已等待 31m0s）", Attempts: 1,
+		FirstPendingAt: now.Add(-31 * time.Minute), LastProgressAt: now.Add(-31 * time.Minute),
+	}
+	// The carried episode crossed the missing-evidence bound while no fresh
+	// qualifying evidence exists: escalation() reports it, and
+	// earliestDeadline returns the CROSSED deadline instead of filtering it.
+	tracker := newCIWaitTracker(prior, now, pr)
+	if head, cause := tracker.escalation(now); head == "" || !strings.Contains(cause, "30m0s") {
+		t.Fatalf("crossed missing bound not reported: %q / %q", head, cause)
+	}
+	if deadline := tracker.earliestDeadline(now); deadline.IsZero() || deadline.After(now) {
+		t.Fatalf("crossed bound deadline filtered: %v", deadline)
+	}
+
+	// The park clamps the crossed deadline to the bounded overdue recheck
+	// (not the regular hourly recheck) and parks without escalating.
+	if _, err := f.db.UpdateTask(f.ctx, f.taskID, store.Queued, func(latest *store.Task) error {
+		latest.State = store.Reviewing
+		latest.PRNumber = 17
+		latest.ReviewedSHA = prior.HeadSHA
+		latest.ReviewedBaseSHA = prior.BaseSHA
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Hour }
+	// errCIWaitParked is the successful park marker; task carries the row.
+	if parkErr := f.engine.parkCIWait(f.ctx, &task, store.Reviewing, tracker, prior.HeadSHA, prior.BaseBranch, "", "", nil, now); !errors.Is(parkErr, errCIWaitParked) {
+		t.Fatalf("overdue park: %v", parkErr)
+	}
+	if task.State != store.Queued || task.ResumeState != store.Reviewing {
+		t.Fatalf("overdue park escalated or moved the task: %s/%s reason=%q", task.State, task.ResumeState, task.ReconcileReason)
+	}
+	recheckDelay := task.WaitDue.Sub(now)
+	if recheckDelay <= 0 || recheckDelay > 2*ciWaitOverdueRecheck {
+		t.Fatalf("overdue park scheduled due in %v, want the bounded %v fresh read", recheckDelay, ciWaitOverdueRecheck)
+	}
+	if _, attentionErr := f.db.OpenAttention(f.ctx, f.taskID); !errors.Is(attentionErr, store.ErrNotFound) {
+		t.Fatalf("overdue park opened human attention: %v", attentionErr)
 	}
 }

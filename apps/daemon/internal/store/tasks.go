@@ -56,7 +56,17 @@ type Task struct {
 	// only while the task is parked in the queued state awaiting pending
 	// hosted checks; admission clears it like the external-wait overlay.
 	// It is internal bookkeeping (json:"-"): no public projection exists,
-	// and it never produces notices or needs-human groups.
+	// and it never produces notices or needs-human groups. An external-
+	// failure park (#454) takes over only the DUE schedule: a CI record
+	// whose binding still matches the parked row (same phase, PR, candidate;
+	// no pending write intent) survives the interlude with its clock and
+	// any validated deferred approval, so a classified outage never resets
+	// the episode or forces a second Reviewer turn. Obsolete bindings,
+	// pending write intents (reconciliation priority), terminal and manual
+	// pauses retire it atomically; admission revalidates the full binding
+	// before reuse. Returning to healthy pending parks the CI wait again
+	// and retires the concluded external episode's bookkeeping without
+	// resetting the CI clock.
 	CIWait *CIWait `json:"-"`
 	// WaitEpisode and WaitDue are internal wait bookkeeping (json:"-").
 	// The episode {class,cause,attempts,first_failed_at,notice_at} survives

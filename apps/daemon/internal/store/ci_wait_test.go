@@ -373,6 +373,12 @@ func (w waitableCause) FailureClass() (gitexec.FailureClass, bool) {
 // the healthy wait in the same transaction without orphaning anything: the
 // CI record is dropped, the external episode (first-failure clock and
 // attempts) is preserved, and the ordinary reconcile resume stays intact.
+// An intermittent classified external failure over a healthy hosted-CI
+// wait keeps the CI episode: the external overlay alone owns the due
+// schedule while the CI record (clock and any deferred verdict) survives a
+// matching binding, and retires only on obsolete binding or pending write
+// intent. A later healthy pending park ends the external episode's
+// bookkeeping and re-schedules the CI wait without resetting the CI clock.
 func TestExternalWaitSupersedesCIWaitPreservingEpisode(t *testing.T) {
 	db := openSchedulerFixture(t)
 	ctx := context.Background()
@@ -412,20 +418,28 @@ func TestExternalWaitSupersedesCIWaitPreservingEpisode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("external park over CI wait: %v", err)
 	}
-	if combined.ExternalWait == nil || combined.CIWait != nil {
-		t.Fatalf("interleaved park = external %+v ci %+v", combined.ExternalWait, combined.CIWait)
+	// The external overlay owns the due schedule; the matching CI record —
+	// including its original first-pending clock — survives underneath.
+	if combined.ExternalWait == nil || combined.ExternalWait.NextAttemptAt != park.NextAttempt {
+		t.Fatalf("interleaved park lost the external overlay = %+v", combined.ExternalWait)
+	}
+	if combined.CIWait == nil || combined.CIWait.Phase != CIWaitReviewing ||
+		combined.CIWait.HeadSHA != current.ReviewedSHA ||
+		!combined.CIWait.FirstPendingAt.Equal(record.FirstPendingAt) {
+		t.Fatalf("interleaved park lost the matching CI episode = %+v", combined.CIWait)
 	}
 	if combined.WaitEpisode == nil || combined.WaitEpisode.Class != WaitClassWaitable ||
 		!combined.WaitEpisode.FirstFailedAt.Equal(now) {
 		t.Fatalf("external episode was not established: %+v", combined.WaitEpisode)
 	}
-	// The external wait owns the due gate; the CI wait record cannot come
-	// back until the external episode ends.
+	// The external wait owns the due gate; a CI park cannot run while the
+	// overlay is live.
 	if _, err := db.ParkCIWait(ctx, reload(t, db, combined.ID), CIWaitReviewing, nil, record, now.Add(time.Minute)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("CI park over external wait = %v, want conflict", err)
 	}
-	// The ordinary admission restores the phase; the episode survives so a
-	// repeat failure escalates the same schedule.
+	// The ordinary admission restores the phase; the external episode and
+	// the preserved CI record both survive so a repeat failure escalates the
+	// same schedule and the CI clock is untouched.
 	resumed, ok, err := db.Claim(ctx, 1, []string{"org/ci-interleave"})
 	if err != nil || !ok || resumed.State != Reviewing {
 		t.Fatalf("due external admission: %+v %t (%v)", resumed, ok, err)
@@ -433,6 +447,9 @@ func TestExternalWaitSupersedesCIWaitPreservingEpisode(t *testing.T) {
 	_ = resumedAttempt
 	if resumed.WaitEpisode == nil || resumed.WaitEpisode.Attempts != 1 {
 		t.Fatalf("episode lost across admission: %+v", resumed.WaitEpisode)
+	}
+	if resumed.CIWait == nil || !resumed.CIWait.FirstPendingAt.Equal(record.FirstPendingAt) {
+		t.Fatalf("CI episode clock not preserved across external admission: %+v", resumed.CIWait)
 	}
 	again, err := db.ParkExternalWait(ctx, reload(t, db, resumed.ID), ExternalWaitPark{
 		Class: WaitClassWaitable, CauseKey: "push timeout", Reason: "push timed out",
@@ -444,6 +461,109 @@ func TestExternalWaitSupersedesCIWaitPreservingEpisode(t *testing.T) {
 	}
 	if again.WaitEpisode.Attempts != 2 || !again.WaitEpisode.FirstFailedAt.Equal(now) {
 		t.Fatalf("episode did not continue: %+v", again.WaitEpisode)
+	}
+	if again.CIWait == nil || !again.CIWait.FirstPendingAt.Equal(record.FirstPendingAt) {
+		t.Fatalf("second park dropped the CI episode: %+v", again.CIWait)
+	}
+
+	// Make the second wait due and admit it.
+	if _, err := db.RetryExternalWait(ctx, combined.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Back to healthy pending: the admission consumes the external overlay,
+	// and the healthy CI park ends the external episode's bookkeeping while
+	// re-scheduling the CI wait with the ORIGINAL first-pending clock.
+	admitted, ok, err := db.Claim(ctx, 1, []string{"org/ci-interleave"})
+	if err != nil || !ok || admitted.State != Reviewing {
+		t.Fatalf("second external admission: %+v %t (%v)", admitted, ok, err)
+	}
+	healthy := ciWaitRecord(CIWaitReviewing, admitted, admitted.ReviewedSHA)
+	healthyPrior := admitted.CIWait
+	reparked, err := db.ParkCIWait(ctx, admitted, CIWaitReviewing, healthyPrior, healthy, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("healthy CI park after external episode: %v", err)
+	}
+	if reparked.ExternalWait != nil || reparked.WaitEpisode != nil {
+		t.Fatalf("healthy park kept external bookkeeping: overlay=%+v episode=%+v", reparked.ExternalWait, reparked.WaitEpisode)
+	}
+	if reparked.CIWait == nil || !reparked.CIWait.FirstPendingAt.Equal(record.FirstPendingAt) {
+		t.Fatalf("healthy park reset the CI clock: %+v", reparked.CIWait)
+	}
+
+	// Obsolete base binding: a moved frozen base retires the preserved
+	// record in the same external park instead of carrying stale evidence.
+	// (A moved review candidate HEAD is revalidated and retired by the
+	// admission's full binding check — the parked row itself does not carry
+	// the review candidate SHA.)
+	movedTask := ciWaitFixture(t, db, "org/ci-moved", 1)
+	if _, err := db.UpdateTask(ctx, movedTask.ID, Running, func(latest *Task) error {
+		latest.State = Reviewing
+		latest.PRNumber = 21
+		latest.ReviewedSHA = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		latest.ReviewedBaseSHA = "ffffffffffffffffffffffffffffffffffffffff"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	movedCurrent := reload(t, db, movedTask.ID)
+	movedRecord := ciWaitRecord(CIWaitReviewing, movedCurrent, movedCurrent.ReviewedSHA)
+	movedRecord.FirstPendingAt = now.Add(-time.Minute)
+	movedRecord.LastProgressAt = now.Add(-time.Minute)
+	parkCI(t, db, movedCurrent, CIWaitReviewing, movedRecord, now.Add(-time.Second))
+	movedClaim, ok, err := db.Claim(ctx, 1, []string{"org/ci-moved"})
+	if err != nil || !ok {
+		t.Fatalf("moved-candidate admission: %+v %t (%v)", movedClaim, ok, err)
+	}
+	if _, err := db.UpdateTask(ctx, movedClaim.ID, Reviewing, func(latest *Task) error {
+		latest.ReviewedBaseSHA = "dddddddddddddddddddddddddddddddddddddddd"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := db.ParkExternalWait(ctx, reload(t, db, movedClaim.ID), park)
+	if err != nil {
+		t.Fatalf("external park after moved base: %v", err)
+	}
+	if moved.CIWait != nil {
+		t.Fatalf("obsolete base binding kept the CI record: %+v", moved.CIWait)
+	}
+
+	// Pending write intent: reconciliation has priority, the CI record
+	// retires even with a matching binding.
+	effectTask := ciWaitFixture(t, db, "org/ci-effect", 1)
+	if _, err := db.UpdateTask(ctx, effectTask.ID, Running, func(latest *Task) error {
+		latest.State = Reviewing
+		latest.PRNumber = 22
+		latest.ReviewedSHA = current.ReviewedSHA
+		latest.ReviewedBaseSHA = current.ReviewedBaseSHA
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	effectCurrent := reload(t, db, effectTask.ID)
+	effectRecord := ciWaitRecord(CIWaitReviewing, effectCurrent, effectCurrent.ReviewedSHA)
+	effectRecord.FirstPendingAt = now.Add(-time.Minute)
+	effectRecord.LastProgressAt = now.Add(-time.Minute)
+	parkCI(t, db, effectCurrent, CIWaitReviewing, effectRecord, now.Add(-time.Second))
+	effectClaim, ok, err := db.Claim(ctx, 1, []string{"org/ci-effect"})
+	if err != nil || !ok {
+		t.Fatalf("pending-effect admission: %+v %t (%v)", effectClaim, ok, err)
+	}
+	if _, err := db.UpdateTask(ctx, effectClaim.ID, Reviewing, func(latest *Task) error {
+		latest.PendingEffect = "merge:" + effectClaim.ReviewedSHA
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	intented, err := db.ParkExternalWait(ctx, reload(t, db, effectClaim.ID), park)
+	if err != nil {
+		t.Fatalf("external park with pending effect: %v", err)
+	}
+	if intented.CIWait != nil {
+		t.Fatalf("pending write intent kept the CI record: %+v", intented.CIWait)
+	}
+	if intented.PendingEffect == "" {
+		t.Fatalf("external park dropped the pending-effect journal: %+v", intented)
 	}
 }
 

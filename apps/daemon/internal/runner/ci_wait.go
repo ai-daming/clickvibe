@@ -79,6 +79,11 @@ var errCIWaitSuperseded = errors.New("stage CI wait: task changed before the wai
 // the schedule through Engine.CIWaitRecheck.
 var ciWaitRecheckDelays = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute}
 
+// ciWaitOverdueRecheck is the bounded nonzero fresh-read delay when a local
+// window expiry already crosses an escalation bound: prompt enough not to
+// stall, large enough that repeated local timeouts cannot spin the remote.
+const ciWaitOverdueRecheck = time.Minute
+
 // ciWaitRecheckDelay resolves the durable recheck wait for the attempt
 // numbered attempt (1-based; zero or negative means the first).
 func ciWaitRecheckDelay(attempt int) time.Duration {
@@ -281,8 +286,11 @@ func (t *ciWaitTracker) escalation(now time.Time) (head, cause string) {
 	return "", ""
 }
 
-// earliestDeadline returns the soonest escalation bound still in the
-// future, so the next due poll is bounded by the earliest active deadline.
+// earliestDeadline returns the soonest escalation bound, INCLUDING one
+// already crossed at the moment of a local expiry: the caller schedules a
+// prompt bounded fresh read for crossed bounds so the bound is re-evaluated
+// on a fresh snapshot instead of being silently dropped (which would let a
+// repeated local timeout defer the escalation indefinitely).
 func (t *ciWaitTracker) earliestDeadline(now time.Time) time.Time {
 	deadlines := []time.Time{t.firstPending.Add(CIWaitOverallCap)}
 	if !t.hasCurrentEvidence {
@@ -291,7 +299,7 @@ func (t *ciWaitTracker) earliestDeadline(now time.Time) time.Time {
 	deadlines = append(deadlines, t.lastProgress.Add(CIWaitNoProgressBound))
 	var earliest time.Time
 	for _, deadline := range deadlines {
-		if deadline.After(now) && (earliest.IsZero() || deadline.Before(earliest)) {
+		if earliest.IsZero() || deadline.Before(earliest) {
 			earliest = deadline
 		}
 	}
@@ -327,10 +335,20 @@ func (e *Engine) parkCIWait(ctx context.Context, task *store.Task, phase string,
 		attempts = tracker.prior.Attempts + 1
 	}
 	due := now.Add(e.ciWaitRecheck(attempts))
-	// The next due poll is bounded by the earliest active deadline so a
+	// The next due poll is bounded by the earliest escalation deadline so a
 	// wait approaching a bound rechecks at the bound instead of overshooting.
-	if deadline := tracker.earliestDeadline(now); !deadline.IsZero() && deadline.Before(due) {
-		due = deadline
+	// A bound already crossed at this local expiry schedules the bounded
+	// overdue recheck instead: the bound is then re-evaluated — and any
+	// escalation taken — on the next fresh snapshot.
+	if deadline := tracker.earliestDeadline(now); !deadline.IsZero() {
+		switch {
+		case deadline.After(now):
+			if deadline.Before(due) {
+				due = deadline
+			}
+		default:
+			due = now.Add(ciWaitOverdueRecheck)
+		}
 	}
 	parked, err := e.Store.ParkCIWait(ctx, *task, phase, tracker.prior, record, due)
 	if err != nil {

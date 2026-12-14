@@ -198,6 +198,11 @@ func (tx *Tx) ParkCIWait(expected Task, phase string, priorRecord *CIWait, recor
 	if err := validCIWait(record); err != nil {
 		return current, err
 	}
+	// A healthy pending park after a consumed external episode ends that
+	// episode: the overlay is already gone (guard above), so its leftover
+	// bookkeeping — including notification stamps — retires here instead of
+	// leaking into the hosted-CI wait family. The CI episode's own clock
+	// comes from priorRecord and is not reset by the external interlude.
 	if priorRecord != nil {
 		if err := validCIWait(priorRecord); err != nil {
 			return current, err
@@ -212,6 +217,7 @@ func (tx *Tx) ParkCIWait(expected Task, phase string, priorRecord *CIWait, recor
 		return current, ErrConflict
 	}
 	current.CIWait = record
+	current.WaitEpisode = nil
 	current.WaitDue = due
 	current.State = Queued
 	current.ResumeState = phase

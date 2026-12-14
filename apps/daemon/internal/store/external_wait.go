@@ -355,13 +355,22 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 	causeChanged := previous != nil &&
 		(previous.CauseKey != park.CauseKey || previous.Class != park.Class)
 
-	// A waitable or needs-human external failure supersedes any parked
-	// hosted-CI wait (#515): the healthy wait record is dropped in the same
-	// transaction, so the task never carries two wait families at once and
-	// the resumed attempt re-establishes a fresh CI wait only after the
-	// external episode ends. The external episode's own clocks and the
-	// pending-effect journal are untouched.
-	current.CIWait = nil
+	// A waitable or needs-human external failure supersedes the hosted-CI
+	// wait's DUE SCHEDULE only: the external overlay alone owns the next
+	// attempt. The CI record itself survives when its binding still matches
+	// the parked task — same resumable phase, same candidate HEAD, no
+	// pending write intent — so an intermittent classified outage does not
+	// reset the CI episode's clock (FirstPendingAt), discard a validated
+	// deferred approval, or force a second Reviewer turn once the outage
+	// recovers. Obsolete bindings and pending write intents (reconciliation
+	// has priority) still retire the record atomically here; the next
+	// admission revalidates the full binding (PR/Issue digests, base) and
+	// retires the record there when it no longer matches.
+	if current.CIWait != nil && (current.PendingEffect != "" ||
+		current.CIWait.Phase != park.ResumePhase || current.CIWait.PRNumber != current.PRNumber ||
+		(park.ResumePhase == Merging && current.CIWait.HeadSHA != current.ReviewedSHA)) {
+		current.CIWait = nil
+	}
 	// The pending-effect journal survives: the next admission reconciles an
 	// uncertain remote write before replaying it. Explicit consent never
 	// rides an automatic admission, so the action is always the ordinary one.
