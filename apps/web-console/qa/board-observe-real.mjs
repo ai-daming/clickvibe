@@ -473,8 +473,8 @@ async function main() {
     expectContains(await text('board-read-summary'), '1 条帖子', 'read 2 summary')
     const items = await page.getByTestId('board-read-post').allInnerTexts()
     expectEqual(items.length, 1, 'read 2 length')
-    expectContains(items[0], 'B1', 'read 2 content')
-    return '/board/reads/2: [B1]'
+    expectContains(items[0], AGENT_B, 'read 2 content: the one post is B1 by B')
+    return '/board/reads/2: [B1] (position 1, QA-Agent-B)'
   })
 
   await step(
@@ -486,12 +486,28 @@ async function main() {
       await page.waitForURL(/\/board\/reads\/1/, { timeout: WAIT_MS })
       await visible('board-read-meta')
       expectContains(await text('board-read-summary'), '3 条帖子', 'read 1 summary')
-      const items = await page.getByTestId('board-read-post').allInnerTexts()
-      expectEqual(items.length, 3, 'read 1 length')
-      expectContains(items[0], 'B1', 'returned position 1')
-      expectContains(items[1], 'B2', 'returned position 2')
-      expectContains(items[2], 'C1', 'returned position 3 — C present in the original read')
-      return '/board/reads/1: [B1, B2, C1] with C1 third'
+      const items = page.getByTestId('board-read-post')
+      expectEqual(await items.count(), 3, 'read 1 length')
+      // The list shows position, author and time; authors pin the original order.
+      expectContains(await items.nth(0).innerText(), AGENT_B, 'returned position 1: B')
+      expectContains(await items.nth(1).innerText(), AGENT_B, 'returned position 2: B')
+      expectContains(await items.nth(2).innerText(), AGENT_C, 'returned position 3: C present in the original read')
+      expectEqual(
+        (await items.nth(0).getByTestId('board-read-post-position').innerText()).trim(),
+        '1',
+        'position badge 1',
+      )
+      expectEqual(
+        (await items.nth(2).getByTestId('board-read-post-position').innerText()).trim(),
+        '3',
+        'position badge 3',
+      )
+      // Open the third returned post to prove C1 itself, not just its author.
+      await items.nth(2).getByRole('button', { name: '查看帖子' }).click()
+      await page.waitForURL(/\/board\/posts\/3/, { timeout: WAIT_MS })
+      await visible('board-post-detail-card')
+      expectContains(await text('board-post-detail-body'), 'C1 · qa-beta note', 'C1 body from the original read')
+      return '/board/reads/1: [B1, B2, C1] with C1 third (post #3 body verified)'
     },
     { shot: '09-desktop-read-1-c1-third.png' },
   )
