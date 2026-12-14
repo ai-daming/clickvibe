@@ -691,6 +691,32 @@ func TestPollWindowExpiryClassification(t *testing.T) {
 	}
 }
 
+// A poll window that is already expired before the first pending poll —
+// the loaded-host shape of a window that elapsed during the entry gate or
+// the first local read — is still a normal window expiry: the task parks on
+// the durable wait instead of surfacing a read fault/reconcile pause. On the
+// pre-fix engine this reconciles with a bare "context deadline exceeded".
+func TestHostedCIWaitFirstPollWindowExpiryParks(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = time.Nanosecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("first-poll expiry run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.State != store.Queued || parked.ResumeState != store.Reviewing || parked.CIWait == nil {
+		t.Fatalf("first-poll window expiry landed as %s/%s reason=%q ci_wait=%+v",
+			parked.State, parked.ResumeState, parked.ReconcileReason, parked.CIWait)
+	}
+}
+
 // exitCause carries a completed process exit, the shape the close-race
 // guard looks for.
 type exitCause struct{}

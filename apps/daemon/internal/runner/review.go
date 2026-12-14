@@ -1309,7 +1309,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 	}
 	if _, err := e.waitForCheckSnapshotWith(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
 		func(readCtx context.Context) error {
-			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, task.ReviewedBaseSHA)
+			return e.gateFrozenBase(ctx, ctx, task, repo, ws, task.ReviewedBaseSHA)
 		}, ciWaitOptions{
 			stage: store.Reviewing, head: task.ReviewedSHA, baseBranch: repo.BaseBranch,
 			prDigest: prDigest(pr.Title, pr.Body), issueDigest: task.ReviewedIssueDigest,
@@ -1416,11 +1416,13 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 		return e.parkCIWait(ctx, task, stage, tracker, head, baseBranch, opts.prDigest, opts.issueDigest, opts.deferred, now)
 	}
 	// A pending wait can outlive the reviewing admission or a Lead reply.
+	// The durable local reads are bounded by the task context, never the CI
+	// poll window: a window expiry mid-read must park, not read-fault.
 	checkTask := func() error {
 		if !initiallyPending || e.Store == nil {
 			return nil
 		}
-		current, err := e.Store.Task(waitCtx, task.ID)
+		current, err := e.Store.Task(ctx, task.ID)
 		if err != nil {
 			return err
 		}
@@ -1430,7 +1432,7 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 		}
 		if current.Revision != observed {
 			observed = current.Revision
-			routed, err := e.routeLeadReplyBeforeReview(waitCtx, task)
+			routed, err := e.routeLeadReplyBeforeReview(ctx, task)
 			if err != nil {
 				return err
 			}
@@ -1460,6 +1462,15 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 		var err error
 		pr, err = e.convergeOpenPR(waitCtx, task, repo, pr, head, false, e.GitHub.GetPR)
 		if err != nil {
+			if ctx.Err() != nil {
+				return merge.PullRequest{}, ctx.Err()
+			}
+			// The window may expire before the first poll completes under
+			// load: its deadline on a pending read is a window expiry, not a
+			// read fault (parent live, deadline ours, no process exit).
+			if pollWindowExpired(waitCtx, ctx, err) {
+				return merge.PullRequest{}, parkOnWindowExpiry()
+			}
 			return merge.PullRequest{}, err
 		}
 		if observedHead != pr.HeadSHA {
@@ -1477,6 +1488,12 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 			}
 			if greenGate != nil {
 				if err := greenGate(waitCtx); err != nil {
+					if ctx.Err() != nil {
+						return merge.PullRequest{}, ctx.Err()
+					}
+					if pollWindowExpired(waitCtx, ctx, err) {
+						return merge.PullRequest{}, parkOnWindowExpiry()
+					}
 					return merge.PullRequest{}, err
 				}
 			}
@@ -1537,7 +1554,9 @@ func (e *Engine) gateReviewCIState(readCtx, ctx context.Context, task *store.Tas
 ) error {
 	if !pr.IsDraft && base != "" &&
 		(pr.BaseSHA != base || pr.Conflicting || pr.MergeStatus == "BEHIND" || (verifyGreen && pr.ChecksGreen)) {
-		if err := e.gateFrozenBase(readCtx, ctx, task, repo, ws, base); err != nil {
+		// The frozen-base fetch is real Git I/O: bound by the task context,
+		// never the hosted-CI poll window, like the other green gates.
+		if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, base); err != nil {
 			return err
 		}
 		if pr.BaseSHA != base && !pr.Conflicting {
