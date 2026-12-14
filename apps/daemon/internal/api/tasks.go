@@ -231,6 +231,9 @@ var allowedActions = map[string]bool{
 	// attempt to now. Authorization matches every other task action:
 	// any authenticated Control API caller, no recovery authorization.
 	"retry_now": true,
+	// Issue #478: continue starts the next delivery round of a merged
+	// partial delivery. Authorization matches every other task action.
+	"continue": true,
 }
 
 // handleTaskAction serves POST /api/v1/tasks/{id}/actions/{action}. Unknown
@@ -285,11 +288,12 @@ func (s *server) runAction(w http.ResponseWriter, r *http.Request, action string
 }
 
 // taskActionWake wakes the scheduler after actions that change admission
-// timing. Retry-now moves a parked wait's persisted due instant to now, so
-// the immediate admission pass applies it; replays skip the callback in
-// writeIdempotent, and other task actions never make parked work admissible.
+// timing. Retry-now moves a parked wait's persisted due instant to now, and
+// continue re-queues a merged partial delivery, so the immediate admission
+// pass applies each; replays skip the callback in writeIdempotent, and other
+// task actions never make parked or queued work admissible sooner.
 func (s *server) taskActionWake(action string) func() {
-	if action != "retry_now" {
+	if action != "retry_now" && action != "continue" {
 		return nil
 	}
 	return s.wakeScheduler
