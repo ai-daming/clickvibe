@@ -117,6 +117,14 @@ func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session,
 		if len(r.Seen) >= 512 {
 			return ErrInvalid
 		}
+		if len(in.Attachments) > 0 {
+			if r.Origin == nil {
+				return ErrInvalid
+			}
+			if err := bindMaterialRefs(tx, row, *r.Origin, &in); err != nil {
+				return err
+			}
+		}
 		if r.SpecEnabled && in.Kind == "message" && (r.Writing || r.Status == statusWriteUnknown) && r.WritePhase == writeIssue {
 			if err := r.bufferSupplement(in, d, owner); err != nil {
 				return err

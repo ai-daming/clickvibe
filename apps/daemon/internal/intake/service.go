@@ -140,6 +140,12 @@ func validateMessage(in Input) error {
 	}
 	var cumulativeRaw int
 	for _, a := range in.Attachments {
+		if a.ID != "" {
+			if !validPlatformAnchor(a.ID) || a.DataBase64 != "" || (a.Name != "" && !validAttachmentName(a.Name)) {
+				return fmt.Errorf("%w: invalid attachment reference", ErrInvalid)
+			}
+			continue
+		}
 		if !validAttachmentName(a.Name) {
 			return fmt.Errorf("%w: attachment name %q", ErrInvalid, a.Name)
 		}
@@ -301,6 +307,9 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			return err
 		}
 		if err := tx.InsertIntake(row); err != nil {
+			return err
+		}
+		if err := bindMaterialRefs(tx, row, origin, &input); err != nil {
 			return err
 		}
 		sess = r.snapshot().Session

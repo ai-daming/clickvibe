@@ -51,12 +51,26 @@ func (rec *record) bufferSupplement(input Input, hash, owner string) error {
 	if owner != "" {
 		input.SentAt = nowMilli()
 	}
+	preview := *rec
+	preview.RequirementDecisions = copyDecisions(rec.RequirementDecisions)
+	for _, pending := range rec.Buffered {
+		if err := preview.applyEvidence(pending.Input); err != nil {
+			return err
+		}
+		preview.Messages = append(preview.Messages, inputMessage(pending.Input))
+	}
+	if err := preview.applyEvidence(input); err != nil {
+		return err
+	}
 	rec.Buffered = append(rec.Buffered, bufferedInput{Input: input, Digest: hash})
 	return nil
 }
 
 func (rec *record) settleSupplements(row *store.IntakeRow) error {
 	for _, item := range rec.Buffered {
+		if err := rec.applyEvidence(item.Input); err != nil {
+			return err
+		}
 		if rec.IssueKey != "" {
 			rec.appendSupplement(item.Input)
 		} else if err := addDiscussionInput(rec, row, item.Input, row.Owner == ""); err != nil {
@@ -102,6 +116,9 @@ func routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input
 		rec.SpecStatus = store.SpecPending
 		rec.clearOffer()
 	} else {
+		if err := rec.applyEvidence(input); err != nil {
+			return err
+		}
 		if rec.IssueEdit != nil && !rec.IssueEdit.Dispatched {
 			rec.IssueEdit = nil
 		}

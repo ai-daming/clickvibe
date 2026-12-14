@@ -9,6 +9,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -167,5 +168,80 @@ func TestSpecPilotChangeNeedsAuthorizedReadback(t *testing.T) {
 	}
 	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); !ok || err != nil {
 		t.Fatalf("missing readback admission %v %v", ok, err)
+	}
+}
+
+func TestSpecPilotManualAnswerRechecksBeforeLead(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	ctx := t.Context()
+	key := session.Repo + "#42"
+	now := time.Now().UTC()
+	manual := store.Task{Repo: session.Repo, IssueKey: key, IssueNumber: 42, Title: host.current.Title, State: store.Queued, CreatedAt: now, SpecInput: &store.DiscoverySpec{Body: host.current.Body}}
+	if err := service.DB.CommitDiscovery(ctx, session.Repo, now, []store.Task{manual}, nil); err != nil {
+		t.Fatal(err)
+	}
+	agent.analyze = func(req intakeagent.SpecRequest) intakeagent.SpecResult {
+		if len(agent.requests) == 1 {
+			return intakeagent.SpecResult{Status: "question", Question: "保留哪一侧？"}
+		}
+		if !strings.Contains(strings.Join(req.Decisions, " "), "保留左侧") || len(req.Request.Turns) != 0 {
+			t.Fatalf("handwritten source mixed or reply lost: %+v", req)
+		}
+		return intakeagent.SpecResult{Status: "ready", Specification: "保留左侧"}
+	}
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runSpec(ctx, options)
+	if err := service.DB.Change(ctx, func(tx *store.Tx) error {
+		task, err := tx.TaskForSpec(key)
+		if err != nil || task.State != store.NeedsInput {
+			return errors.New("missing manual specification question")
+		}
+		_, err = hitl.Apply(ctx, tx, task.ID, "reply", "web", []byte(`{"text":"保留左侧"}`))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); err != nil || ok {
+		t.Fatalf("manual reply bypassed Spec: %v %v", ok, err)
+	}
+	service.runSpec(ctx, options)
+	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); err != nil || !ok || len(agent.requests) != 2 {
+		t.Fatalf("manual spec failed to resume: %v %v", ok, err)
+	}
+}
+
+func TestSpecPilotReferenceBindingIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	db, _ := openIntakeStore(t)
+	service := New(db, testResolve)
+	scope := MaterialScope{Owner: "web:1"}
+	upload := MaterialUpload{Name: "nine.md", ContentType: "text/markdown", OperationID: "upload-1", CreateKey: "draft", Repo: "acme/app", Data: []byte("只保留左侧")}
+	view, err := service.UploadMaterial(ctx, scope, "", upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := Create{Repo: upload.Repo, Input: Input{ID: "first", Kind: "message", Attachments: []Attachment{{ID: view.ID, Name: upload.Name, ContentType: upload.ContentType}}}}
+	if _, err := service.Start(ctx, "web:2", upload.CreateKey, request); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("other user referenced a private upload: %v", err)
+	}
+	session, err := service.Start(ctx, scope.Owner, upload.CreateKey, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := service.Add(ctx, scope.Owner, session.ID, Input{ID: "again", Kind: "message", Attachments: []Attachment{{ID: view.ID}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.Add(ctx, scope.Owner, session.ID, Input{ID: "mixed", Kind: "message", Attachments: []Attachment{{ID: view.ID, Name: upload.Name, DataBase64: "YQ=="}}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("inline/reference ambiguity accepted: %v", err)
+	}
+	_, data, err := service.ReadMaterial(ctx, scope, session.ID, view.ID)
+	if err != nil || string(data) != string(upload.Data) {
+		t.Fatalf("material not bound: %v", err)
+	}
+	current, err := service.Get(ctx, scope.Owner, session.ID)
+	if err != nil || len(current.Messages) != 2 || current.Messages[0].Attachments[0].ID != view.ID || current.SpecRevision != 2 {
+		t.Fatalf("reference replay changed transcript: %+v %v", current, err)
 	}
 }

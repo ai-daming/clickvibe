@@ -109,15 +109,20 @@ func (tx *Tx) BindSpec(key, intakeID string, revision int64, createOnly bool) er
 	return requireOne(result)
 }
 
-func (tx *Tx) TaskSpec(key string) (SpecJob, error) {
+const specLookup = `SELECT intake_id,input_revision,generation,create_only,status,result FROM task_specs WHERE issue_key=?`
+
+func readSpec(row rowScanner) (SpecJob, error) {
 	var job SpecJob
 	var raw string
-	err := tx.QueryRow(`SELECT intake_id,input_revision,generation,create_only,status,result FROM task_specs WHERE issue_key=?`, key).
-		Scan(&job.IntakeID, &job.InputRevision, &job.Generation, &job.CreateOnly, &job.Status, &raw)
+	err := row.Scan(&job.IntakeID, &job.InputRevision, &job.Generation, &job.CreateOnly, &job.Status, &raw)
 	if err != nil {
 		return job, ifMissing(err)
 	}
 	return job, json.Unmarshal([]byte(raw), &job.Result)
+}
+
+func (tx *Tx) TaskSpec(key string) (SpecJob, error) {
+	return readSpec(tx.QueryRow(specLookup, key))
 }
 
 func (tx *Tx) TaskForSpec(key string) (Task, error) {
@@ -125,14 +130,7 @@ func (tx *Tx) TaskForSpec(key string) (Task, error) {
 }
 
 func (db *Store) ReadSpec(ctx context.Context, key string) (SpecJob, error) {
-	var job SpecJob
-	var raw string
-	err := db.db.QueryRowContext(ctx, `SELECT intake_id,input_revision,generation,create_only,status,result FROM task_specs WHERE issue_key=?`, key).
-		Scan(&job.IntakeID, &job.InputRevision, &job.Generation, &job.CreateOnly, &job.Status, &raw)
-	if err != nil {
-		return job, ifMissing(err)
-	}
-	return job, json.Unmarshal([]byte(raw), &job.Result)
+	return readSpec(db.db.QueryRowContext(ctx, specLookup, key))
 }
 
 func (db *Store) ReleaseSpec(ctx context.Context, job SpecJob) error {
