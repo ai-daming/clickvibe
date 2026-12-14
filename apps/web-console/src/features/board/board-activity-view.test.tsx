@@ -588,6 +588,68 @@ describe('replay prefix surfaces on the personal and pair routes', () => {
     expect(html).toContain('甲 共 1 条关系（读取 2 · 引用 0）')
   })
 
+  it('the replaying focus card falls back to trusted name or short number, never the latest label', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    const latestUnnamed: AgentRef = { ...A1, id: 'worker:qa-task-r:run-5', name: '', label: 'latest-label' }
+    seed(client, ['board', 'agent', 'agent:a2', REPO], {
+      ...wireRef(A2),
+      issue: null,
+      label: 'latest-label',
+      posts: 1,
+      reads: 1,
+      quotes: 0,
+    })
+    seed(client, ['board', 'agent', latestUnnamed.id, REPO], {
+      ...wireRef(latestUnnamed),
+      issue: null,
+      posts: 1,
+      reads: 1,
+      quotes: 0,
+    })
+    seed(client, [...replaySummaryKey({ repo: REPO, agent: 'agent:a2', cutoff: 'evt-right' }), 'chain', 'end'], {
+      items: [],
+      nextCursor: undefined,
+      total: 0,
+    })
+    seed(client, [...replaySummaryKey({ repo: REPO, agent: latestUnnamed.id, cutoff: 'evt-right' }), 'chain', 'end'], {
+      items: [],
+      nextCursor: undefined,
+      total: 0,
+    })
+    const namedHtml = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId="agent:a2"
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff="evt-right"
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    expect(namedHtml).toContain('data-testid="board-focus-name">乙<')
+    expect(namedHtml).not.toContain('latest-label')
+    expect(namedHtml).not.toContain('data-testid="board-focus-label"')
+    const unnamedHtml = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId={latestUnnamed.id}
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff="evt-right"
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    expect(unnamedHtml).toContain('data-testid="board-focus-name">run-5<')
+    expect(unnamedHtml).not.toContain('latest-label')
+    expect(unnamedHtml).not.toContain('data-testid="board-focus-label"')
+  })
+
   it('replay before the first event renders the zero summary without live columns', () => {
     const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
     seedFocusedAgent(client)
@@ -699,5 +761,231 @@ describe('replay prefix surfaces on the personal and pair routes', () => {
     expect(html.match(/data-testid="board-contact-focus"/g)).toHaveLength(1)
     expect(html).not.toContain('已到单次浏览上限')
     expect(html).not.toContain('cursor-page-2')
+  })
+})
+
+describe('agent view recognition (#509)', () => {
+  const UnnamedA: AgentRef = {
+    id: 'worker:qa-task-alpha:run-a1',
+    name: '',
+    role: 'worker',
+    repo: REPO,
+    issue: 101,
+    task_id: 'qa-task-alpha',
+    label: 'qa-worker-alpha',
+  }
+  const UnnamedB: AgentRef = { ...UnnamedA, id: 'worker:qa-task-alpha:run-b2' }
+  const BareUnnamed: AgentRef = { ...UnnamedA, id: 'worker:run-c3', label: '' }
+
+  function seedAgentList(client: QueryClient, scope: 'picker' | 'search', q: string, agents: AgentRef[]) {
+    seed(client, ['board', 'agents', scope, REPO, q, 'chain', 'end'], {
+      items: agents.map((agent) => ({ ...wireRef(agent), posts: 1, reads: 1, quotes: 0 })),
+      nextCursor: undefined,
+      total: agents.length,
+    })
+  }
+
+  function seedFocus(client: QueryClient, agent: AgentRef) {
+    seed(client, ['board', 'agent', agent.id, REPO], { ...wireRef(agent), posts: 1, reads: 1, quotes: 0 })
+  }
+
+  function openTag(html: string, testId: string): string {
+    return html.match(new RegExp(`<[^>]*data-testid="${testId}"[^>]*>`))?.[0] ?? ''
+  }
+
+  function elementText(html: string, testId: string): string {
+    return html.match(new RegExp(`data-testid="${testId}"[^>]*>([^<]+)<`))?.[1] ?? ''
+  }
+
+  it('picker rows lead with label · tail or the named fallback, never the long id', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedAgentList(client, 'picker', '', [A1, UnnamedA, UnnamedB, BareUnnamed])
+    const html = renderRoutes(client, `/board/agents?repo=${REPO}`)
+    expect(html.match(/data-testid="board-agent-row"/g)).toHaveLength(4)
+    expect(elementText(html, 'board-agent-row-title')).toBe('甲')
+    expect(html).toContain('>甲</span>')
+    expect(html).toContain('qa-worker-alpha · run-a1')
+    expect(html).toContain('qa-worker-alpha · run-b2')
+    expect(html).toContain('未命名 · run-c3')
+    expect(html).not.toContain('worker:qa-task-alpha:run-a1')
+    const rowMeta = html.match(/data-testid="board-agent-row-meta">[^<]+/g) ?? []
+    expect(rowMeta).toHaveLength(4)
+    expect(rowMeta.every((meta) => !meta.includes('worker:'))).toBe(true)
+    expect(html).not.toContain('worker:run-c3')
+    const rowTitles = html.match(/data-testid="board-agent-row-title">[^<]+/g) ?? []
+    expect(rowTitles).toHaveLength(4)
+    expect(rowTitles.every((row) => !row.includes('worker:'))).toBe(true)
+    expect(html).toContain('留言 1 · 读取 1 · 引用 0')
+    expect(openTag(html, 'board-agent-row-title')).toContain('wrap-anywhere')
+    expect(openTag(html, 'board-agent-row-title')).not.toContain('truncate')
+    expect(openTag(html, 'board-agent-row-meta')).toContain('wrap-anywhere')
+  })
+
+  it('picker keeps the shared name, the original label and a distinguishing id on collision', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    const DupA: AgentRef = { ...A1, id: 'worker:run-9', name: '甲' }
+    const DupB: AgentRef = { ...A1, id: 'reviewer:run-9', name: '甲', role: 'reviewer' }
+    seedAgentList(client, 'picker', '', [DupA, DupB])
+    const html = renderRoutes(client, `/board/agents?repo=${REPO}`)
+    expect(html.match(/data-testid="board-agent-row"/g)).toHaveLength(2)
+    const rowTitles = html.match(/data-testid="board-agent-row-title">[^<]+/g) ?? []
+    expect(rowTitles).toHaveLength(2)
+    expect(rowTitles.every((row) => row === 'data-testid="board-agent-row-title">甲')).toBe(true)
+    expect(html).not.toContain('甲 · run-9')
+    const collisionMeta = html.match(/data-testid="board-agent-row-meta">[^<]+/g) ?? []
+    expect(collisionMeta).toHaveLength(2)
+    expect(collisionMeta[0]).toBe('data-testid="board-agent-row-meta">worker · alpha · #484 · board · worker:run-9')
+    expect(collisionMeta[1]).toBe('data-testid="board-agent-row-meta">reviewer · alpha · #484 · board · reviewer:run-9')
+  })
+
+  it('picker treats whitespace-only names and labels as blank', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    const BlankAgent: AgentRef = { ...A1, id: 'worker:blank-1', name: '   ', label: '   ' }
+    seedAgentList(client, 'picker', '', [BlankAgent])
+    const html = renderRoutes(client, `/board/agents?repo=${REPO}`)
+    expect(elementText(html, 'board-agent-row-title')).toBe('未命名 · blank-1')
+    expect(elementText(html, 'board-agent-row-meta')).toBe('worker · alpha · #484')
+    expect(openTag(html, 'board-agent-row-title')).toContain('wrap-anywhere')
+  })
+
+  it('searching by the original stable id still surfaces the object', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocus(client, UnnamedA)
+    seedAgentList(client, 'search', UnnamedA.id, [UnnamedA])
+    const html = renderRoutes(
+      client,
+      `/board/agents?agent=${encodeURIComponent(UnnamedA.id)}&q=${encodeURIComponent(UnnamedA.id)}&repo=${REPO}`,
+    )
+    expect(html).toContain('data-testid="board-agent-search-results"')
+    expect(html).not.toContain('没有匹配的 Agent')
+    expect(elementText(html, 'board-agent-row-title')).toBe('qa-worker-alpha · run-a1')
+    expect(elementText(html, 'board-focus-name')).toBe('qa-worker-alpha')
+    expect(elementText(html, 'board-focus-id')).toBe(UnnamedA.id)
+    expect(openTag(html, 'board-agent-search-input')).toContain(`value="${UnnamedA.id}"`)
+    expect(html).toContain('<h2 class="wrap-anywhere text-sm font-medium text-foreground">')
+  })
+
+  it('unnamed focus card shows the label first and the full id exactly once, wrapping', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocus(client, UnnamedA)
+    const html = renderRoutes(client, `/board/agents?agent=${encodeURIComponent(UnnamedA.id)}&repo=${REPO}`)
+    expect(elementText(html, 'board-focus-name')).toBe('qa-worker-alpha')
+    expect(elementText(html, 'board-focus-id')).toBe('worker:qa-task-alpha:run-a1')
+    expect(html.match(/worker:qa-task-alpha:run-a1/g)).toHaveLength(1)
+    expect(html).not.toContain('data-testid="board-focus-label"')
+    expect(elementText(html, 'board-focus-stats')).toBe('留言 1 · 读取 1 · 引用 0')
+    expect(openTag(html, 'board-focus-id')).toContain('wrap-anywhere')
+    expect(openTag(html, 'board-focus-id')).not.toContain('truncate')
+  })
+
+  it('named focus card keeps the name, the label chip and one full id line', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocus(client, A1)
+    const html = renderRoutes(client, `/board/agents?agent=${encodeURIComponent('agent:a1')}&repo=${REPO}`)
+    expect(elementText(html, 'board-focus-name')).toBe('甲')
+    expect(html).toContain('data-testid="board-focus-label"')
+    expect(elementText(html, 'board-focus-label')).toBe('board')
+    expect(elementText(html, 'board-focus-id')).toBe('agent:a1')
+    expect(html.match(/agent:a1/g)).toHaveLength(1)
+    expect(openTag(html, 'board-focus-label')).toContain('wrap-anywhere')
+  })
+
+  it('contact columns follow the same rule and keep the exact counts', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocus(client, UnnamedA)
+    seed(client, ['board', 'edges', UnnamedA.id, 'out', REPO, 'chain', 'end'], {
+      items: [
+        { from: wireRef(UnnamedA), to: wireRef(UnnamedB), reads: 2, distinct_posts: 1, returned_posts: 2, quotes: 0 },
+        { from: wireRef(UnnamedA), to: wireRef(A1), reads: 1, distinct_posts: 1, returned_posts: 1, quotes: 0 },
+      ],
+      nextCursor: undefined,
+      total: 2,
+    })
+    const html = renderRoutes(client, `/board/agents?agent=${encodeURIComponent(UnnamedA.id)}&repo=${REPO}`)
+    expect(html).toContain('data-testid="board-contacts-out-list"')
+    expect(elementText(html, 'board-contact-name')).toBe('qa-worker-alpha · run-b2')
+    expect(html).toContain('读取 2 · 帖子 1')
+    expect(html).toContain('甲')
+    expect(html).toContain('读取 1 · 帖子 1 · board')
+    expect(html).not.toContain('worker:qa-task-alpha:run-b2')
+  })
+
+  it('switching to a missing or failing agent never borrows the previous card', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocus(client, A1)
+    const seededHtml = renderRoutes(client, `/board/agents?agent=${encodeURIComponent('agent:a1')}&repo=${REPO}`)
+    expect(elementText(seededHtml, 'board-focus-name')).toBe('甲')
+    const missingHtml = renderRoutes(client, `/board/agents?agent=${encodeURIComponent(UnnamedB.id)}&repo=${REPO}`)
+    expect(missingHtml).toContain('data-testid="board-focus-loading"')
+    expect(missingHtml).not.toContain('data-testid="board-focus-name"')
+    expect(missingHtml).not.toContain('甲')
+    const query = client.getQueryCache().build(client, { queryKey: ['board', 'agent', UnnamedB.id, REPO] })
+    query.setState({ status: 'error', error: new Error('seeded read failure'), fetchStatus: 'idle' })
+    const failedHtml = renderRoutes(client, `/board/agents?agent=${encodeURIComponent(UnnamedB.id)}&repo=${REPO}`)
+    expect(failedHtml).toContain('data-testid="board-failure"')
+    expect(failedHtml).not.toContain('data-testid="board-focus-name"')
+    expect(failedHtml).not.toContain('甲')
+  })
+
+  it('keeps both contact sides paginated while telling same-suffix same-label ids apart', () => {
+    readySession()
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    const twinLead: AgentRef = {
+      id: 'worker:project-aaaaaaaa-9999-4000-8f01-466adbbccdde',
+      name: 'worker:project-aaaaaaaa-9999-4000-8f01-466adbbccdde',
+      role: 'worker',
+      repo: REPO,
+      issue: 509,
+      task_id: 'project-aaaaaaaa',
+      label: 'cv-worker',
+    }
+    const twinPeer: AgentRef = {
+      ...twinLead,
+      id: 'worker:project-aaaaaaaa-9999-4000-8f02-466adbbccdde',
+      name: 'worker:project-aaaaaaaa-9999-4000-8f02-466adbbccdde',
+    }
+    seedFocus(client, A1)
+    seed(client, ['board', 'edges', A1.id, 'out', REPO, 'chain', 'end'], {
+      items: [
+        { from: wireRef(A1), to: wireRef(twinLead), reads: 3, distinct_posts: 2, returned_posts: 3, quotes: 0 },
+        { from: wireRef(A1), to: wireRef(twinPeer), reads: 5, distinct_posts: 2, returned_posts: 5, quotes: 1 },
+      ],
+      nextCursor: 'cursor-out-2',
+      total: 4,
+      reachedBound: true,
+    })
+    seed(client, ['board', 'edges', A1.id, 'in', REPO, 'chain', 'end'], {
+      items: [
+        { from: wireRef(twinLead), to: wireRef(A1), reads: 2, distinct_posts: 1, returned_posts: 2, quotes: 0 },
+        { from: wireRef(twinPeer), to: wireRef(A1), reads: 4, distinct_posts: 2, returned_posts: 4, quotes: 0 },
+        { from: wireRef(A2), to: wireRef(A1), reads: 1, distinct_posts: 1, returned_posts: 1, quotes: 0 },
+      ],
+      nextCursor: 'cursor-in-2',
+      total: 6,
+    })
+    const html = renderRoutes(client, `/board/agents?agent=${encodeURIComponent(A1.id)}&repo=${REPO}`)
+    expect(html.match(/data-testid="board-contact-focus"/g)).toHaveLength(5)
+    expect(html).toContain('data-testid="board-contacts-out-more"')
+    expect(html).toContain('data-testid="board-contacts-in-more"')
+    expect(html).toContain('加载更多')
+    expect(html).toContain('共 4 位联系人')
+    expect(html).toContain('共 6 位联系人')
+    expect(html).toContain('已到单次浏览上限')
+    expect(html.match(/data-testid="board-contact-name">cv-worker</g)).toHaveLength(4)
+    expect(html).toContain('读取 3 · 帖子 2 · worker:project-aaaaaaaa-9999-4000-8f01-466adbbccdde')
+    expect(html).toContain('读取 5 · 帖子 2 · 引用 1 · worker:project-aaaaaaaa-9999-4000-8f02-466adbbccdde')
+    expect(html).toContain('读取 2 · 帖子 1 · worker:project-aaaaaaaa-9999-4000-8f01-466adbbccdde')
+    expect(html).toContain('读取 4 · 帖子 2 · worker:project-aaaaaaaa-9999-4000-8f02-466adbbccdde')
+    expect(html).toContain('读取 1 · 帖子 1')
+    expect(html.match(/8f01-466adbbccdde/g)).toHaveLength(2)
+    expect(html.match(/8f02-466adbbccdde/g)).toHaveLength(2)
   })
 })
