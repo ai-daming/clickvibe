@@ -544,6 +544,19 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		Stats: func(ctx context.Context, window time.Duration) (any, error) {
 			return repos.Store.Statistics(ctx, time.Now().UTC().Add(-window))
 		},
+		// Board observation visibility (issue #484): every currently
+		// configured repo from the live committed baseline, so a hot reload
+		// moves it with the configuration. Local-only by construction — no
+		// override reads, remote calls or scheduling I/O, and the store
+		// applies the same case-insensitive membership as the board service.
+		BoardObserveRepos: func() []string {
+			baselines := repos.Baseline().Repos
+			names := make([]string, 0, len(baselines))
+			for _, repo := range baselines {
+				names = append(names, repo.Repo)
+			}
+			return names
+		},
 	})
 	return controlHandler(handler)
 }

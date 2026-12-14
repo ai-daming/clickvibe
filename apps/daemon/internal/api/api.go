@@ -59,6 +59,15 @@ type Options struct {
 	Stats               func(context.Context, time.Duration) (any, error)
 	// Intake serves the conversation intake domain; nil disables intake.
 	Intake *intake.Service
+
+	// BoardObserveRepos returns the currently configured managed repos —
+	// the visibility allowlist of the read-only board observation views.
+	// It must be local-only (the live committed baseline, equivalent to the
+	// board service's case-insensitive membership): no remote calls, no
+	// database override reads, no scheduling or discovery I/O. The store
+	// compares case-insensitively; nil wiring or an empty list hides every
+	// board observation.
+	BoardObserveRepos func() []string
 }
 
 type server struct {
@@ -117,6 +126,19 @@ func New(opts Options) http.Handler {
 	registerControl("POST /api/v1/intakes/{id}/inputs", s.handleAddIntakeInput)
 	registerControl("POST /api/v1/intakes/{id}/reconcile", s.handleReconcileIntake)
 	registerControl("GET /api/v1/intakes/pending", s.handleIntakePending)
+	// Board observation (issue #484): read-only views over the persisted
+	// board history for the Web Console. Separate from the Agent channel
+	// /api/v1/board/posts, which the daemon routing serves from the board
+	// service before the control handler ever sees the request.
+	registerControl("GET /api/v1/board/observe/projects", s.handleBoardObserveProjects)
+	registerControl("GET /api/v1/board/observe/agents", s.handleBoardObserveAgents)
+	registerControl("GET /api/v1/board/observe/agents/{id}", s.handleBoardObserveAgent)
+	registerControl("GET /api/v1/board/observe/edges", s.handleBoardObserveEdges)
+	registerControl("GET /api/v1/board/observe/events", s.handleBoardObserveEvents)
+	registerControl("GET /api/v1/board/observe/reads/{id}", s.handleBoardObserveRead)
+	registerControl("GET /api/v1/board/observe/posts", s.handleBoardObservePosts)
+	registerControl("GET /api/v1/board/observe/posts/{id}", s.handleBoardObservePost)
+	registerControl("GET /api/v1/board/observe/posts/{id}/events", s.handleBoardObservePostEvents)
 
 	register("GET /api/v1/auth/status", s.handleAuthStatus)
 	register("POST /api/v1/auth/setup", s.handleAuthSetup)
@@ -133,8 +155,9 @@ func New(opts Options) http.Handler {
 			return
 		}
 		// Auth responses (including mux-generated 405s on these paths) must
-		// never be cached.
-		if strings.HasPrefix(pattern, "/api/v1/auth/") {
+		// never be cached, and neither must board observation: its payloads
+		// are authorized, per-caller private reads.
+		if strings.HasPrefix(pattern, "/api/v1/auth/") || strings.HasPrefix(pattern, "/api/v1/board/observe/") {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		mux.ServeHTTP(w, r)
