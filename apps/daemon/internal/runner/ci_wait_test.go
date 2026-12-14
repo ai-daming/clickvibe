@@ -176,6 +176,141 @@ func (r flipRemote) MergePR(ctx context.Context, repo config.Repo, number int, s
 	return r.flip.strictPRHost.MergePR(ctx, repo, number, sha)
 }
 
+// guardedTimeoutHost controls where the guarded merge's reads hit the CI
+// poll window deadline: short-deadline contexts are the wait window, the
+// 30s task context is everything else.
+type guardedTimeoutHost struct {
+	*flipHost
+	calls     atomic.Int64
+	blockFrom int64 // 1-based GetPR call number that blocks until deadline
+	blocked   chan struct{}
+}
+
+func (h *guardedTimeoutHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	_, short := ctx.Deadline()
+	n := h.calls.Add(1)
+	if short && h.blockFrom > 0 && n >= h.blockFrom {
+		h.blocked <- struct{}{}
+		<-ctx.Done()
+		return merge.PullRequest{}, fmt.Errorf("merge: get pr #%d under lock: %w", number, ctx.Err())
+	}
+	return h.flipHost.GetPR(ctx, repo, number)
+}
+
+// guardedRemote adapts the timeout-controlled host to the merge guard's
+// Remote so the guard's reads are the ones that hit the window deadline.
+type guardedRemote struct{ h *guardedTimeoutHost }
+
+func (r guardedRemote) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return r.h.GetPR(ctx, repo, number)
+}
+
+func (r guardedRemote) MergePR(ctx context.Context, repo config.Repo, number int, sha string) error {
+	return r.h.flipHost.strictPRHost.MergePR(ctx, repo, number, sha)
+}
+
+func newMergeWaitFixture(t *testing.T, label, checks string) (*strictFixture, *guardedTimeoutHost) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate(label)
+	f.seedPR17()
+	base := f.originBase()
+	pr := f.host.pr
+	pr.ChecksGreen, pr.ChecksPending = false, true
+	host := &flipHost{strictPRHost: f.host, host: &pendingHost{checks: checks}}
+	guarded := &guardedTimeoutHost{flipHost: host, blocked: make(chan struct{}, 1)}
+	f.engine.GitHub = guarded
+	f.engine.Guard = merge.New(guardedRemote{h: guarded})
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 50 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, pr.URL
+		task.ResumeState, task.ReviewedSHA, task.ReviewedBaseSHA = store.Merging, head, base
+	})
+	return f, guarded
+}
+
+// A window deadline hit by a guard read BEFORE any pending snapshot was
+// confirmed is an ordinary read failure: the task reconciles and no CI wait
+// record exists — an expiry without pending evidence never parks.
+func TestMergeWaitExpiryWithoutPendingIsReadFault(t *testing.T) {
+	f, guarded := newMergeWaitFixture(t, "candidate", "pending")
+	guarded.blockFrom = 1 // the very first guard read times out
+	runErr := f.engine.Run(f.ctx, f.claimMerging())
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runErr == nil && final.State != store.Reconcile {
+		t.Fatalf("pre-pending expiry neither failed nor reconciled: %s/%s reason=%q", final.State, final.ResumeState, final.ReconcileReason)
+	}
+	if final.CIWait != nil || final.State == store.Queued {
+		t.Fatalf("pre-pending expiry parked instead of read-faulting: runErr=%v state=%s/%s reason=%q ci_wait=%+v", runErr, final.State, final.ResumeState, final.ReconcileReason, final.CIWait)
+	}
+}
+
+// A window deadline hit by a LATER guard poll after this episode already
+// confirmed pending parks the durable wait exactly like the timer path.
+func TestMergeWaitExpiryAfterPendingParks(t *testing.T) {
+	f, guarded := newMergeWaitFixture(t, "candidate", "pending")
+	guarded.blockFrom = 2 // first read confirms pending, second times out
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatalf("post-pending expiry run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.Queued || final.ResumeState != store.Merging || final.CIWait == nil {
+		t.Fatalf("post-pending expiry landed as %s/%s reason=%q ci_wait=%+v",
+			final.State, final.ResumeState, final.ReconcileReason, final.CIWait)
+	}
+	if final.PendingEffect != "" {
+		t.Fatalf("expiry park journaled an intent early: %q", final.PendingEffect)
+	}
+}
+
+// An expiry AFTER the merge intent journal committed — the guarded write or
+// its readback timing out — is unknown-write territory: no CI wait park,
+// the journaled intent is preserved for reconcile.
+func TestMergeWaitExpiryAfterIntentKeepsReconcile(t *testing.T) {
+	f, _ := newMergeWaitFixture(t, "candidate", "green")
+	// The pre-write guard steps do real Git I/O: give them a comfortable
+	// window so the PUT is provably where the deadline lands.
+	f.engine.CIWaitLimit = 300 * time.Millisecond
+	// Wrap the guard's remote write: block until the CI window deadline so
+	// the write is cut after the intent journal committed.
+	// Wrap the guard's remote write: block until the CI window deadline so
+	// the write is cut after the intent journal committed.
+	f.engine.Guard = merge.New(timeoutMergeRemote{h: f.engine.GitHub.(*guardedTimeoutHost)})
+	// Run returns nil here: the indeterminate write routes to the ordinary
+	// reconcile pause, never to a CI wait park.
+	_ = f.engine.Run(f.ctx, f.claimMerging())
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.CIWait != nil || final.State == store.Queued {
+		t.Fatalf("unknown-write expiry parked: %s/%s ci_wait=%+v", final.State, final.ResumeState, final.CIWait)
+	}
+	if final.PendingEffect == "" {
+		t.Fatalf("intent journal lost after write timeout: %+v", final)
+	}
+}
+
+// timeoutMergeRemote lets reads pass but holds the merge PUT until the
+// window deadline: the write provably times out after the intent committed.
+type timeoutMergeRemote struct{ h *guardedTimeoutHost }
+
+func (r timeoutMergeRemote) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return r.h.GetPR(ctx, repo, number)
+}
+
+func (r timeoutMergeRemote) MergePR(ctx context.Context, repo config.Repo, number int, sha string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // Mixed evidence: a pending snapshot that already carries one known optional
 // failure and one in-flight check parks with both recorded for diagnosis,
 // then a terminal rollup failure routes the existing CI handoff exactly
