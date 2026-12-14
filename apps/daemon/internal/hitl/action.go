@@ -287,6 +287,20 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		}
 		task.State = store.Cancelled
 		task.ReconcileReason, task.ReconcileAction = "", ""
+	case "continue":
+		// Start the next delivery round of a merged partial delivery
+		// (issue #478). The store transition appends the finished round to
+		// the history, resets every round-scoped field and the Lead actor,
+		// and saves through the ordinary revision-CAS path inside this same
+		// transaction, so the shared tail below — built for actions that
+		// mutate the snapshot read above — does not apply. Anything that is
+		// not a merged partial delivery is refused with the typed
+		// continue-unavailable conflict.
+		continued, err := tx.ContinuePartialDeliveryRound(id)
+		if err != nil {
+			return store.Task{}, err
+		}
+		return continued, nil
 	default:
 		return store.Task{}, fmt.Errorf("%w: unsupported action", ErrInvalid)
 	}
