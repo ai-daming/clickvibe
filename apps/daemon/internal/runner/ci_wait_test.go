@@ -118,6 +118,11 @@ type pendingHost struct {
 	mu     sync.Mutex
 	checks string // "pending", "green", "failed"
 	rollup []merge.CheckEvidence
+	// clearRollupAfterReads, when positive, drops the rollup after that
+	// many open-PR reads: a pending snapshot whose items temporarily
+	// disappear mid-wait, deterministic for tests.
+	clearRollupAfterReads int
+	reads                 int
 }
 
 func (h *pendingHost) set(state string) {
@@ -140,6 +145,10 @@ func (h *flipHost) GetPR(ctx context.Context, repo config.Repo, number int) (mer
 	}
 	h.host.mu.Lock()
 	defer h.host.mu.Unlock()
+	h.host.reads++
+	if h.host.clearRollupAfterReads > 0 && h.host.reads == h.host.clearRollupAfterReads {
+		h.host.rollup = nil
+	}
 	switch h.host.checks {
 	case "pending":
 		pr.ChecksGreen, pr.ChecksPending = false, true
@@ -222,6 +231,115 @@ func TestHostedCIWaitMixedEvidenceThenTerminalFailureHandsOffOnce(t *testing.T) 
 	attention, err := f.db.OpenAttention(f.ctx, final.ID)
 	if err != nil || attention.Kind != store.NeedsInput || !strings.Contains(attention.Prompt, "build") {
 		t.Fatalf("terminal failure attention = %+v (%v)", attention, err)
+	}
+}
+
+// Enabled repair budget: the same mixed-evidence wait ends in a terminal
+// aggregate failure and routes exactly one ci_checks_failed mailbox event to
+// the original Lead while the automatic repair round increments by exactly
+// one. Names observed while pending survive a pending snapshot whose rollup
+// temporarily carries no items, diagnosis only. Replaying the same handoff
+// against the repaired row conflicts and never duplicates the event; cancel
+// still ends the task cleanly.
+func TestHostedCIWaitEnabledRepairHandsOffOncePerFailure(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.repo.MaxCIRepairRounds = 1 // enabled: one automatic repair round
+	rollup := []merge.CheckEvidence{
+		{Name: "build", Status: "COMPLETED", Conclusion: "FAILURE"},
+		{Name: "test", Status: "IN_PROGRESS"},
+	}
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: rollup,
+		clearRollupAfterReads: 6}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || parked.CIWait == nil {
+		t.Fatalf("mixed-evidence park = %+v (%v)", parked.CIWait, err)
+	}
+	// The rollup disappears after the second open-PR read while still
+	// pending: the park keeps the names this episode already saw as carried
+	// diagnosis. Expected-missing vs ordinary-finished evidence stays
+	// distinguishable because the bounds and the failure handoff read
+	// KnownFailures/Unfinished of the CURRENT snapshot; retained names are
+	// diagnosis only and never satisfy a gate — the terminal confirmation
+	// below still requires a fresh !ChecksGreen && !ChecksPending read.
+	if len(parked.CIWait.KnownFailures) != 1 || parked.CIWait.KnownFailures[0].Name != "build" ||
+		len(parked.CIWait.Unfinished) != 1 || parked.CIWait.Unfinished[0].Name != "test" {
+		t.Fatalf("vanished-rollup park lost prior diagnosis = %+v (%v)", parked.CIWait, err)
+	}
+	// Diagnosis only: the failure evidence must not have routed a repair or
+	// opened an attention while the gate still reports pending.
+	if messages, err := f.db.PendingActorMessages(f.ctx, parked.ID, store.LeadActorID(parked.ID)); err != nil || len(messages) != 0 {
+		t.Fatalf("failure evidence routed while pending: %+v (%v)", messages, err)
+	}
+	// The stale snapshot replays the pre-repair row exactly as the parked
+	// handoff saw it.
+	stale := parked
+
+	// Terminal aggregate failure with other finished jobs on the resumed
+	// attempt: exactly one automatic repair round and one Lead mailbox event.
+	terminal := []merge.CheckEvidence{
+		{Name: "build", Status: "COMPLETED", Conclusion: "FAILURE"},
+		{Name: "lint", Status: "COMPLETED", Conclusion: "SUCCESS"},
+	}
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "failed", rollup: terminal}}
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatalf("terminal run: %v", err)
+	}
+	// The automatic repair reruns the review against the same terminal
+	// snapshot: the second failure is the exhausted budget (1/1 used), so
+	// the task lands in needs-input with exactly the one mailbox event from
+	// the automatic round and a needs-human attention naming the failure.
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || final.State != store.NeedsInput || final.ResumeState != store.Running || final.CIRepairRounds != 1 {
+		t.Fatalf("terminal failure task = %+v (%v)", final, err)
+	}
+	// The handoff event may already be delivered to the Lead actor's prompt
+	// within the same run; count the mailbox history, not pending rows.
+	messages, err := f.db.ListActorMessages(f.ctx, final.ID, 10)
+	if err != nil || len(messages) != 1 || messages[0].Kind != store.MailboxCIChecksFailed {
+		t.Fatalf("terminal failure mailbox = %+v (%v)", messages, err)
+	}
+	handoffPayload, _, err := f.db.LatestCIRepairHandoff(f.ctx, final.ID)
+	if err != nil || !strings.Contains(string(handoffPayload), `"round":1`) || !strings.Contains(string(handoffPayload), `"limit":1`) {
+		t.Fatalf("handoff payload = %s (%v)", handoffPayload, err)
+	}
+	attention, err := f.db.OpenAttention(f.ctx, final.ID)
+	if err != nil || attention.Kind != store.NeedsInput || !strings.Contains(attention.Prompt, "build") {
+		t.Fatalf("exhausted attention = %+v (%v)", attention, err)
+	}
+
+	// Replaying the same handoff against the repaired row conflicts: no
+	// second event, no second round.
+	if err := f.engine.routeReviewCIError(f.ctx, &stale, f.repo,
+		&ciFailure{prNumber: 17, head: stale.ReviewedSHA, summary: "replayed handoff"}); err == nil {
+		t.Fatal("replayed handoff against the repaired row did not conflict")
+	}
+	messages, err = f.db.ListActorMessages(f.ctx, final.ID, 10)
+	if err != nil || len(messages) != 1 {
+		t.Fatalf("replay duplicated the mailbox: %+v (%v)", messages, err)
+	}
+	current, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || current.CIRepairRounds != 1 {
+		t.Fatalf("replay moved the repair round = %+v (%v)", current, err)
+	}
+
+	// Cancel still ends the repaired task cleanly without further writes.
+	merges := f.host.merged
+	cancelled := f.hitl("cancel", "")
+	if cancelled.State != store.Cancelled {
+		t.Fatalf("cancel state = %s", cancelled.State)
+	}
+	messages, err = f.db.ListActorMessages(f.ctx, final.ID, 10)
+	if err != nil || len(messages) != 1 || f.host.merged != merges {
+		t.Fatalf("cancel wrote remotely or duplicated mail: %+v merged=%d (%v)", messages, f.host.merged, err)
 	}
 }
 

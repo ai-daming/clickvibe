@@ -206,7 +206,19 @@ func newCIWaitTracker(prior *store.CIWait, now time.Time, pr merge.PullRequest) 
 
 func (t *ciWaitTracker) observe(pr merge.PullRequest, now time.Time) *ciWaitTracker {
 	obs := observeCIWait(pr)
-	t.failures, t.unfinished = obs.failures, obs.unfinished
+	if len(obs.failures) == 0 && len(obs.unfinished) == 0 {
+		// A pending snapshot whose rollup temporarily carries no items does
+		// not erase the names this episode already saw — from the previous
+		// in-run observation or from the claim's record: keep them as carried
+		// diagnosis so escalation prompts and the failure handoff still name
+		// them. Retained names stay diagnosis only — the gate is always
+		// confirmed from a fresh snapshot, never from retained evidence.
+		if (len(t.failures) == 0 && len(t.unfinished) == 0) && t.prior != nil {
+			t.failures, t.unfinished = t.prior.KnownFailures, t.prior.Unfinished
+		}
+	} else {
+		t.failures, t.unfinished = obs.failures, obs.unfinished
+	}
 	switch {
 	case t.fingerprint == "":
 		t.fingerprint = obs.fingerprint
