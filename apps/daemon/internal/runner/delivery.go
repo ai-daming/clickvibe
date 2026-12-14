@@ -975,16 +975,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	// full guarded merge including its approval, contract and readback gates.
 	prior := e.ciWaitPriorFor(task, store.Merging, task.ReviewedSHA, repo.BaseBranch, "", task.ReviewedIssueDigest)
 	var tracker *ciWaitTracker
-	parkMergeWait := func(now time.Time, pr merge.PullRequest) error {
-		if tracker == nil {
-			tracker = e.newCIWaitTracker(ctx, prior, now, pr)
-		} else {
-			tracker.observe(pr, now)
-		}
-		if err := e.checkCIWaitBound(ctx, task, store.Merging, tracker, task.ReviewedSHA, repo.BaseBranch, "",
-			task.ReviewedIssueDigest, nil, now); err != nil {
-			return err
-		}
+	parkMergeWait := func(now time.Time) error {
+		// Local expiry parks WITHOUT escalating and WITHOUT re-observing a
+		// possibly stale or inconclusive snapshot: bounds are evaluated only
+		// on a fresh, matching, confirmed pending read (the ErrChecksPending
+		// path below). parkCIWait bounds the next due by the earliest active
+		// deadline so a reached bound rechecks and escalates then. The caller
+		// guarantees tracker is non-nil: an episode with no confirmed pending
+		// observation is an ordinary read failure, never a hosted-CI wait.
 		return e.parkCIWait(ctx, task, store.Merging, tracker, task.ReviewedSHA, repo.BaseBranch, "",
 			task.ReviewedIssueDigest, nil, now)
 	}
@@ -1108,13 +1106,18 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			return e.finalizeMerge(ctx, task, repo, observedMerge.pr)
 		}
 		// A failure that only carries the engine's own poll-window deadline
-		// (#515) is a normal pending window expiry, not a remote error: park
-		// like ErrChecksPending. Parent cancellation and exit-carrying
-		// diagnostics keep the existing failure path.
-		if pollWindowExpired(waitCtx, ctx, err) {
-			parkErr := parkMergeWait(e.ciNow(), pr)
+		// (#515) parks like ErrChecksPending — but ONLY when this episode has
+		// already confirmed a pending snapshot (tracker != nil) and nothing
+		// uncertain happened: an expiry after the intent journal committed
+		// (task.PendingEffect set) or from the merge write/readback
+		// (ErrUnknownOutcome) is unknown-write territory and keeps the
+		// existing failure/reconcile path. Parent cancellation and
+		// exit-carrying diagnostics never classify as window expiry.
+		if task.PendingEffect == "" && !errors.Is(err, merge.ErrUnknownOutcome) &&
+			tracker != nil && pollWindowExpired(waitCtx, ctx, err) {
+			parkErr := parkMergeWait(e.ciNow())
 			if parkErr == nil || errors.Is(parkErr, errCIWaitParked) ||
-				errors.Is(parkErr, errCIWaitEscalated) || errors.Is(parkErr, errCIWaitSuperseded) {
+				errors.Is(parkErr, errCIWaitSuperseded) {
 				return nil
 			}
 			return parkErr
@@ -1165,9 +1168,8 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			err := parkMergeWait(e.ciNow(), pr)
-			if err == nil || errors.Is(err, errCIWaitParked) || errors.Is(err, errCIWaitEscalated) ||
-				errors.Is(err, errCIWaitSuperseded) {
+			err := parkMergeWait(e.ciNow())
+			if err == nil || errors.Is(err, errCIWaitParked) || errors.Is(err, errCIWaitSuperseded) {
 				return nil
 			}
 			return err

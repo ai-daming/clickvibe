@@ -192,6 +192,11 @@ type ciWaitTracker struct {
 	fingerprint  string
 	failures     []store.CICheckState
 	unfinished   []store.CICheckState
+	// hasCurrentEvidence reports whether the LATEST fresh pending snapshot
+	// carried qualifying evidence (expected failures or unfinished checks).
+	// Carried names are display diagnosis only and never satisfy the
+	// missing-evidence bound.
+	hasCurrentEvidence bool
 }
 
 func newCIWaitTracker(prior *store.CIWait, now time.Time, pr merge.PullRequest) *ciWaitTracker {
@@ -206,6 +211,7 @@ func newCIWaitTracker(prior *store.CIWait, now time.Time, pr merge.PullRequest) 
 
 func (t *ciWaitTracker) observe(pr merge.PullRequest, now time.Time) *ciWaitTracker {
 	obs := observeCIWait(pr)
+	t.hasCurrentEvidence = len(obs.failures) > 0 || len(obs.unfinished) > 0
 	if len(obs.failures) == 0 && len(obs.unfinished) == 0 {
 		// A pending snapshot whose rollup temporarily carries no items does
 		// not erase the names this episode already saw — from the previous
@@ -253,10 +259,16 @@ func (t *ciWaitTracker) snapshot(phase string, task *store.Task, head, baseBranc
 }
 
 // escalation returns the bound reason once any policy bound is reached.
+// The bounds read CURRENT evidence only: carried display names never
+// suppress the missing-evidence limit.
 func (t *ciWaitTracker) escalation(now time.Time) (head, cause string) {
+	var known, unfinished []store.CICheckState
+	if t.hasCurrentEvidence {
+		known, unfinished = t.failures, t.unfinished
+	}
 	record := &store.CIWait{
 		Phase: store.CIWaitReviewing, FirstPendingAt: t.firstPending,
-		LastProgressAt: t.lastProgress, KnownFailures: t.failures, Unfinished: t.unfinished,
+		LastProgressAt: t.lastProgress, KnownFailures: known, Unfinished: unfinished,
 	}
 	switch {
 	case record.OverCap(now, CIWaitOverallCap):
@@ -273,7 +285,7 @@ func (t *ciWaitTracker) escalation(now time.Time) (head, cause string) {
 // future, so the next due poll is bounded by the earliest active deadline.
 func (t *ciWaitTracker) earliestDeadline(now time.Time) time.Time {
 	deadlines := []time.Time{t.firstPending.Add(CIWaitOverallCap)}
-	if len(t.failures) == 0 && len(t.unfinished) == 0 {
+	if !t.hasCurrentEvidence {
 		deadlines = append(deadlines, t.firstPending.Add(CIWaitMissingEvidenceBound))
 	}
 	deadlines = append(deadlines, t.lastProgress.Add(CIWaitNoProgressBound))

@@ -1,19 +1,18 @@
 package runner
 
-// Baseline-compatible controlled fixture for issue #515's hosted-CI
-// pending wait. The identical source runs on the pre-#515 baseline and on
-// the candidate; each tree asserts its own contract:
-//   - baseline (≤ 6b51c142): a poll window expiring during a normal pending
-//     wait fails the run ("required GitHub checks still pending") — the
-//     original timeout this issue fixes;
-//   - candidate (#515): the same expiry parks the task durably as queued
-//     with the reviewing phase pinned and no human attention.
-//
-// The test never references candidate-only APIs, so it compiles on both.
+// Controlled regression fixture for issue #515's hosted-CI pending wait on
+// the candidate: a poll window expiring during a normal pending wait parks
+// the task durably as queued with the reviewing phase pinned and opens NO
+// human attention (store.ErrNotFound). The pre-#515 baseline behavior — the
+// same fixture reconciling for a human with a bare "required GitHub checks
+// still pending: context deadline exceeded" — was captured on 6b51c142 and
+// is retained as managed artifact 515-evidence-baseline.log (cv-worker
+// artifact reference in the assignment record); this test now asserts the
+// candidate contract strictly and unconditionally.
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"testing"
 	"time"
 
@@ -63,35 +62,18 @@ func TestHostedCIPendingWindowExpiryContract(t *testing.T) {
 	}
 	f.taskID = queued[0].ID
 	task := f.claimQueued()
-	runErr := f.engine.Run(f.ctx, task)
+	if runErr := f.engine.Run(f.ctx, task); runErr != nil {
+		t.Fatalf("pending expiry run = %v", runErr)
+	}
 	current, err := f.db.Task(f.ctx, f.taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	attention, attentionErr := f.db.OpenAttention(f.ctx, f.taskID)
-	if runErr != nil {
-		// Baseline contract variant: the expiring poll window fails the run.
-		if !strings.Contains(runErr.Error(), "required GitHub checks still pending") {
-			t.Fatalf("baseline pending expiry failed with %v", runErr)
-		}
-		t.Logf("baseline behavior reproduced: poll-window expiry failed the run")
-		return
-	}
-	if current.State == store.Reconcile {
-		// Baseline contract: the expiry pauses the task for a human with the
-		// bare deadline cause — the original timeout this issue fixes.
-		if !strings.Contains(current.ReconcileReason, "context deadline exceeded") || attentionErr != nil {
-			t.Fatalf("baseline reconcile pause = %q attention=%+v (%v)", current.ReconcileReason, attention, attentionErr)
-		}
-		t.Logf("baseline behavior reproduced: expiry reconciled for a human: %q", current.ReconcileReason)
-		return
-	}
-	// Candidate contract: the same expiry parks durably without a human.
+	// Candidate contract: the expiry parks durably without a human.
 	if current.State != store.Queued || current.ResumeState != store.Reviewing {
 		t.Fatalf("pending expiry landed as %s/%s reason=%q", current.State, current.ResumeState, current.ReconcileReason)
 	}
-	if attentionErr == nil {
-		t.Fatalf("pending expiry opened human attention: %+v", attention)
+	if attention, attentionErr := f.db.OpenAttention(f.ctx, f.taskID); !errors.Is(attentionErr, store.ErrNotFound) {
+		t.Fatalf("pending expiry opened human attention: %+v (%v)", attention, attentionErr)
 	}
-	t.Logf("candidate behavior: poll-window expiry parked the queued review without human attention")
 }

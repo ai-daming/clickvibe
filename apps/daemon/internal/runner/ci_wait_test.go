@@ -350,14 +350,25 @@ func TestHostedCIWaitEnabledRepairHandsOffOncePerFailure(t *testing.T) {
 // checks and no commands.
 func TestHostedCIWaitEscalationBounds(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		jump     time.Duration
-		rollup   []merge.CheckEvidence
-		contains []string
+		name                  string
+		jump                  time.Duration
+		rollup                []merge.CheckEvidence
+		clearRollupAfterReads int
+		contains              []string
 	}{
 		{
 			name: "missing-evidence-30m", jump: 31 * time.Minute,
 			contains: []string{"阶段 review", "已等待", "托管 GitHub CI 等待缺少证据"},
+		},
+		{
+			// Names seen before the rollup disappeared stay in the prompt as
+			// carried diagnosis, but they must NOT suppress the missing bound:
+			// the latest fresh snapshot carries no qualifying evidence, so the
+			// 30m missing limit fires (not the 60m no-progress limit).
+			name: "missing-30m-after-vanished-rollup", jump: 31 * time.Minute,
+			rollup:                []merge.CheckEvidence{{Name: "build", Status: "COMPLETED", Conclusion: "FAILURE"}, {Name: "test", Status: "IN_PROGRESS"}},
+			clearRollupAfterReads: 3,
+			contains:              []string{"托管 GitHub CI 等待缺少证据", "已知失败检查：build", "未完成检查：test"},
 		},
 		{
 			name: "no-progress-60m", jump: 61 * time.Minute,
@@ -374,7 +385,8 @@ func TestHostedCIWaitEscalationBounds(t *testing.T) {
 			f := newStrictFixture(t, "manual")
 			clock := &scriptedClock{base: time.Now().UTC(), jump: tc.jump}
 			f.engine.Now = clock.Now
-			f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: tc.rollup}}
+			f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: tc.rollup,
+				clearRollupAfterReads: tc.clearRollupAfterReads}}
 			f.engine.CIPollInterval = time.Millisecond
 			f.engine.CIWaitLimit = 40 * time.Millisecond
 			f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }

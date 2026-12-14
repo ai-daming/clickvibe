@@ -1406,13 +1406,15 @@ func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task,
 	}
 	parkOnWindowExpiry := func() error {
 		if tracker == nil {
+			// No confirmed pending observation this episode: a window expiry
+			// here is an ordinary read failure, not a hosted-CI wait.
 			return fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
 		}
+		// Local expiry parks WITHOUT escalating: bounds are evaluated only
+		// on a fresh, matching, confirmed pending read. parkCIWait bounds
+		// the next due poll by the earliest active deadline, so a reached
+		// bound rechecks (green/failure/drift first) and escalates then.
 		now := e.ciNow()
-		if err := e.checkCIWaitBound(ctx, task, stage, tracker, head, baseBranch, opts.prDigest, opts.issueDigest,
-			opts.deferred, now); err != nil {
-			return err
-		}
 		return e.parkCIWait(ctx, task, stage, tracker, head, baseBranch, opts.prDigest, opts.issueDigest, opts.deferred, now)
 	}
 	// A pending wait can outlive the reviewing admission or a Lead reply.
