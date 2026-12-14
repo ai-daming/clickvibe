@@ -247,9 +247,11 @@ func (tx *Tx) ResetActorSession(taskID, id string) error {
 // blank idle row is the same shape a new task's Lead starts from, so the
 // controller binds the current round's configured identity and opens a fresh
 // backend session instead of resuming the closed round's session. Pending
-// mailbox input is dropped with the closed round. A missing Lead row stays a
-// no-op: the controller creates the fresh Lead itself. A non-canonical
-// identity is refused.
+// mailbox input is dropped with the closed round as well: the merge's
+// terminal close already drops it and a closed actor accepts no new mail, so
+// this only catches input left behind by a close that did not drop it. A
+// missing Lead row stays a no-op: the controller creates the fresh Lead
+// itself. A non-canonical identity is refused.
 func (tx *Tx) ResetLeadActorForNewRound(taskID string) error {
 	now := time.Now().UTC()
 	if _, err := tx.Exec(`UPDATE task_actors SET backend='', model='', session_id='', session_dir='',

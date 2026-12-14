@@ -137,9 +137,12 @@ func TestContinueActionRoute(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The refusal is spelled out here on purpose instead of being read
+			// back from the function under test: the contract promises a
+			// fixed single line that names the task's phase.
 			requireAPIError(t, request(h, http.MethodPost, "/api/v1/tasks/"+task.ID+"/actions/continue", "", headersWithoutKey(headers)),
 				http.StatusConflict, "continue_unavailable",
-				store.ContinueUnavailableMessage(before.State))
+				fmt.Sprintf("Only a merged partial delivery can start another round; this task is %s.", before.State))
 			after, err := db.Task(context.Background(), task.ID)
 			if err != nil || after.Revision != before.Revision {
 				t.Fatalf("refused task changed: %+v (%v)", after, err)

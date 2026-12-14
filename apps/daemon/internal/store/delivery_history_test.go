@@ -599,6 +599,13 @@ func TestTaskDeliveryHistoryWireShape(t *testing.T) {
 	if !strings.Contains(string(encoded), want) {
 		t.Fatalf("delivery_history wire shape drifted.\nwant substring: %s\ntask JSON:      %s", want, encoded)
 	}
+	plain, err := json.Marshal(Task{ID: "t-plain", IssueKey: "example/project#9", Repo: "example/project", State: Queued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "delivery_history") {
+		t.Fatalf("a task without finished rounds must omit delivery_history:\n%s", plain)
+	}
 	var payload struct {
 		DeliveryHistory []map[string]json.RawMessage `json:"delivery_history"`
 	}
@@ -681,5 +688,51 @@ func TestContinuePartialDeliveryRoundPRIdentity(t *testing.T) {
 	if err != nil || after.Revision != before.Revision || after.State != Merged ||
 		len(after.DeliveryHistory) != 0 || after.PartialDelivery == nil {
 		t.Fatalf("refused transition changed the row: %+v (%v)", after, err)
+	}
+}
+
+// TestContinuePartialDeliveryRoundDropsTheLeadMailbox pins that a message
+// still waiting for the closed round's Lead never reaches the next round's
+// fresh Lead. The merge's terminal close drops the mailbox itself and a
+// closed actor accepts no new mail, so a waiting message can only be a
+// leftover of a close that did not drop it; the transition must not hand it
+// to the next round.
+func TestContinuePartialDeliveryRoundDropsTheLeadMailbox(t *testing.T) {
+	s, err := Open(t.TempDir()+"/daemon.sqlite", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx, merged := seedMergedPartialDeliveryTask(t, s)
+	lead := Actor{
+		ID: LeadActorID(merged.ID), TaskID: merged.ID, Role: "lead", Label: "lead",
+		Backend: "pi", Model: "default", SessionDir: "sessions/" + merged.ID,
+		WorktreePath: "worktrees/" + merged.ID, BaseSHA: "base123",
+	}
+	if err := s.Change(ctx, func(tx *Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		if _, err := tx.EnqueueActorMessage(ActorMessage{
+			TaskID: merged.ID, ToActorID: lead.ID, Kind: MailboxHumanReply,
+			Payload: json.RawMessage(`{"message":"a late reply for the closed round"}`),
+		}); err != nil {
+			return err
+		}
+		closed := lead
+		closed.State = ActorClosed
+		return tx.SaveActor(&closed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ContinuePartialDeliveryRound(ctx, merged.ID); err != nil {
+		t.Fatalf("continue: %v", err)
+	}
+	messages, err := s.ListActorMessages(ctx, merged.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].Status != "dropped" {
+		t.Fatalf("the closed round's message reached the next round: %+v", messages)
 	}
 }
