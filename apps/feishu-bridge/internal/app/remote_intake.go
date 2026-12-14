@@ -115,13 +115,10 @@ func (a *App) submitRemoteIntakeMessage(ctx context.Context, node *daemonclient.
 		return a.queueRemoteIntakeText(ctx, remoteIntakeKey("unsupported", msg.MessageID), route.Bot, route.ChatID, root, "暂时不支持这种消息格式，请用文字、截图或文件描述你的需求。")
 	}
 	materialOrigin := &origin
-	createKey := ""
-	if initial {
-		createKey = msg.MessageID
-	} else if s.Origin != nil {
+	if !initial && s.Origin != nil {
 		materialOrigin = s.Origin
 	}
-	attachments, phase, err := a.uploadRemoteIntakeMaterials(ctx, node, route, msg, materialOrigin, s.ID, createKey)
+	attachments, phase, err := a.uploadRemoteIntakeMaterials(ctx, node, route, msg, materialOrigin, s.ID)
 	switch {
 	case errors.Is(err, feishu.ErrAttachmentTooLarge):
 		return a.queueRemoteIntakeText(ctx, remoteIntakeKey("oversize", msg.MessageID), route.Bot, route.ChatID, root, "附件超过大小限制，请缩小后重新发送。")
@@ -175,13 +172,11 @@ func materialPhaseLabel(phase string) string {
 // its original bytes to the Daemon exactly once, per item, before the input
 // is forwarded. Each item uses a stable operation key derived from the bot,
 // the message id and the resource key, so a re-handled message reconciles by
-// operation lookup instead of re-sending bytes. The first message of a topic
-// uploads standalone with create_key = its own message id; follow-ups upload
-// into the existing session under the session's original origin. The
+// operation lookup instead of re-sending bytes. The
 // returned attachments carry only id/name/content_type — bytes never ride
 // the intake payloads. phase is "download" or "upload" so failures are
 // reported at the exact step that failed.
-func (a *App) uploadRemoteIntakeMaterials(ctx context.Context, node *daemonclient.Client, route config.Route, msg feishu.Message, origin *daemonclient.IntakeOrigin, sessionID, createKey string) ([]daemonclient.IntakeAttachment, string, error) {
+func (a *App) uploadRemoteIntakeMaterials(ctx context.Context, node *daemonclient.Client, route config.Route, msg feishu.Message, origin *daemonclient.IntakeOrigin, sessionID string) ([]daemonclient.IntakeAttachment, string, error) {
 	if len(msg.Resources) == 0 {
 		return nil, "", nil
 	}
@@ -227,8 +222,8 @@ func (a *App) uploadRemoteIntakeMaterials(ctx context.Context, node *daemonclien
 		}
 		operation := route.Bot + ":" + msg.MessageID + ":" + resource.Key
 		var view daemonclient.MaterialView
-		if createKey != "" {
-			view, err = node.UploadIntakeMaterial(ctx, origin, route.Repo, createKey, operation, displayName, contentType, b)
+		if sessionID == "" {
+			view, err = node.UploadIntakeMaterial(ctx, origin, route.Repo, operation, displayName, contentType, b)
 		} else {
 			view, err = node.UploadSessionMaterial(ctx, sessionID, origin, operation, displayName, contentType, b)
 		}

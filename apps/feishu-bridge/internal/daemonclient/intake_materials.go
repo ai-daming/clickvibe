@@ -76,19 +76,15 @@ func validateMaterialUpload(operation, name, contentType string, data []byte) er
 // created intake session on repo. It first verifies the stable operation by
 // id: a known operation replays its recorded material and never re-sends
 // bytes; only a verified 404 performs exactly one raw-bytes POST carrying
-// Bearer auth, the Idempotency-Key operation, the origin triple and the
-// create_key (the topic-opening message id). Any other lookup outcome is an
+// Bearer auth, the Idempotency-Key operation and the origin triple. Any other lookup outcome is an
 // unknown state: it surfaces as an error and never leads to a blind write.
 // The upload never follows redirects.
-func (c *Client) UploadIntakeMaterial(ctx context.Context, origin *IntakeOrigin, repo, createKey, operation, name, contentType string, data []byte) (MaterialView, error) {
+func (c *Client) UploadIntakeMaterial(ctx context.Context, origin *IntakeOrigin, repo, operation, name, contentType string, data []byte) (MaterialView, error) {
 	if err := validateMaterialOrigin(origin); err != nil {
 		return MaterialView{}, err
 	}
 	if !validRepoKey(repo) {
 		return MaterialView{}, fmt.Errorf("%w: material repo %q must be owner/repo", ErrInvalidArgument, repo)
-	}
-	if strings.TrimSpace(createKey) == "" {
-		return MaterialView{}, fmt.Errorf("%w: material create key is empty", ErrInvalidArgument)
 	}
 	if err := validateMaterialUpload(operation, name, contentType, data); err != nil {
 		return MaterialView{}, err
@@ -96,7 +92,6 @@ func (c *Client) UploadIntakeMaterial(ctx context.Context, origin *IntakeOrigin,
 	q := origin.originQuery()
 	q.Set("operation_id", operation)
 	q.Set("repo", repo)
-	q.Set("create_key", createKey)
 	var known MaterialView
 	err := c.doJSON(ctx, http.MethodGet, intakeMaterialsPath+"?"+q.Encode(), nil, &known)
 	if err == nil {
@@ -109,7 +104,6 @@ func (c *Client) UploadIntakeMaterial(ctx context.Context, origin *IntakeOrigin,
 	up := origin.originQuery()
 	up.Set("name", name)
 	up.Set("repo", repo)
-	up.Set("create_key", createKey)
 	var view MaterialView
 	if err := c.doMutationRaw(ctx, http.MethodPost, intakeMaterialsPath+"?"+up.Encode(), contentType, data, &view, operation); err != nil {
 		return MaterialView{}, err

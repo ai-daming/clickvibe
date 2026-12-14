@@ -72,6 +72,34 @@ func (m *materialHTTP) do(method, path, contentType, body string, web bool, head
 	return res, string(raw)
 }
 
+func TestIntakeWebOriginalAndQuoteReadback(t *testing.T) {
+	harness := newMaterialHTTP(t)
+	res, raw := harness.do("POST", "/api/v1/intake-materials?repo=acme%2Fapp&create_key=web-key&name=sample.txt", "text/plain", "web-only", true, "Idempotency-Key", "upload-original")
+	var material intake.MaterialView
+	if res.StatusCode != 200 || json.Unmarshal([]byte(raw), &material) != nil || material.ID == "" {
+		t.Fatal(res.Status, raw)
+	}
+	payload := `{"repo":"acme/app","input":{"id":"web-original","kind":"message","attachments":[{"id":"` + material.ID + `"}]}}`
+	res, raw = harness.do("POST", "/api/v1/intakes", "application/json", payload, true, "Idempotency-Key", "web-key")
+	var scene intake.Session
+	if res.StatusCode != 200 || json.Unmarshal([]byte(raw), &scene) != nil || scene.ID == "" {
+		t.Fatal(res.Status, raw)
+	}
+	path := "/api/v1/intakes/" + scene.ID
+	res, raw = harness.do("POST", path+"/inputs", "application/json", `{"id":"quote","kind":"message","text":"只改右栏","parent_message_id":"web-original"}`, true)
+	if res.StatusCode != 200 {
+		t.Fatal(res.Status, raw)
+	}
+	res, raw = harness.do("GET", path, "", "", true)
+	if res.StatusCode != 200 || json.Unmarshal([]byte(raw), &scene) != nil || len(scene.Messages) != 2 || scene.Messages[1].ParentMessageID != "web-original" {
+		t.Fatal("lost quote", raw)
+	}
+	res, raw = harness.do("POST", path+"/inputs", "application/json", `{"id":"fake","kind":"artifact_receipt","delivery_state":"delivered","delivered_message_id":"platform"}`, true)
+	if res.StatusCode != 400 {
+		t.Fatal("web receipt", res.Status, raw)
+	}
+}
+
 func TestIntakeMaterialHTTPLifecycle(t *testing.T) {
 	m := newMaterialHTTP(t)
 	res, body := m.do("POST", "/api/v1/intake-materials?name=a.png&repo=acme/app&create_key=k1", "image/png", "hello-bytes", true, "Idempotency-Key", "op1")

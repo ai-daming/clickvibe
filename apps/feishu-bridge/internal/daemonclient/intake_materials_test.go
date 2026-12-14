@@ -32,7 +32,7 @@ func TestUploadIntakeMaterialVerifiesThenSendsRawBytes(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/intake-materials":
 			q := r.URL.Query()
-			if q.Get("operation_id") != "op1" || q.Get("repo") != "acme/app" || q.Get("create_key") != "om_first" {
+			if q.Get("operation_id") != "op1" || q.Get("repo") != "acme/app" || q.Has("create_key") {
 				t.Errorf("lookup query = %s", r.URL.RawQuery)
 			}
 			if q.Get("connector") == "" || q.Get("conversation") == "" || q.Get("requester") == "" {
@@ -58,7 +58,7 @@ func TestUploadIntakeMaterialVerifiesThenSendsRawBytes(t *testing.T) {
 	defer srv.Close()
 	c := newNodeClient(t, srv)
 
-	view, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", []byte("hello-bytes"))
+	view, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "op1", "a.png", "image/png", []byte("hello-bytes"))
 	if err != nil {
 		t.Fatalf("UploadIntakeMaterial: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestUploadIntakeMaterialVerifiesThenSendsRawBytes(t *testing.T) {
 	if gotKey != "op1" || gotCT != "image/png" {
 		t.Fatalf("key/content-type = %q/%q", gotKey, gotCT)
 	}
-	if gotQuery.Get("name") != "a.png" || gotQuery.Get("repo") != "acme/app" || gotQuery.Get("create_key") != "om_first" {
+	if gotQuery.Get("name") != "a.png" || gotQuery.Get("repo") != "acme/app" || gotQuery.Has("create_key") {
 		t.Fatalf("upload query = %s", gotQuery.Encode())
 	}
 	if gotQuery.Get("connector") != testOrigin.Connector || gotQuery.Get("conversation") != testOrigin.Conversation || gotQuery.Get("requester") != testOrigin.Requester {
@@ -95,7 +95,7 @@ func TestUploadIntakeMaterialReplaysKnownOperationWithoutResending(t *testing.T)
 	defer srv.Close()
 	c := newNodeClient(t, srv)
 
-	view, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", []byte("data"))
+	view, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "op1", "a.png", "image/png", []byte("data"))
 	if err != nil {
 		t.Fatalf("reconciling replay: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestUploadIntakeMaterialUnknownOutcomeNeverBlindRetries(t *testing.T) {
 	defer srv.Close()
 	c := newNodeClient(t, srv)
 
-	_, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", []byte("data"))
+	_, err := c.UploadIntakeMaterial(context.Background(), testOrigin, "acme/app", "op1", "a.png", "image/png", []byte("data"))
 	if err == nil {
 		t.Fatal("unknown outcome must surface as error")
 	}
@@ -145,27 +145,25 @@ func TestUploadIntakeMaterialValidationWithoutRequest(t *testing.T) {
 		name       string
 		origin     *IntakeOrigin
 		repo       string
-		createKey  string
 		operation  string
 		material   string
 		content    string
 		data       []byte
 		wantErrors bool
 	}{
-		{"ok", testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", data, false},
-		{"nil origin", nil, "acme/app", "om_first", "op1", "a.png", "image/png", data, true},
-		{"partial origin", &IntakeOrigin{Connector: "feishu:bot", Requester: "ou_owner"}, "acme/app", "om_first", "op1", "a.png", "image/png", data, true},
-		{"bad repo", testOrigin, "acme", "om_first", "op1", "a.png", "image/png", data, true},
-		{"empty create key", testOrigin, "acme/app", "", "op1", "a.png", "image/png", data, true},
-		{"empty operation", testOrigin, "acme/app", "om_first", "", "a.png", "image/png", data, true},
-		{"empty name", testOrigin, "acme/app", "om_first", "op1", "", "image/png", data, true},
-		{"oversize name", testOrigin, "acme/app", "om_first", "op1", strings.Repeat("n", 300), "image/png", data, true},
-		{"empty data", testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", nil, true},
-		{"oversize data", testOrigin, "acme/app", "om_first", "op1", "a.png", "image/png", make([]byte, maxIntakeMaterialBytes+1), true},
+		{"ok", testOrigin, "acme/app", "op1", "a.png", "image/png", data, false},
+		{"nil origin", nil, "acme/app", "op1", "a.png", "image/png", data, true},
+		{"partial origin", &IntakeOrigin{Connector: "feishu:bot", Requester: "ou_owner"}, "acme/app", "op1", "a.png", "image/png", data, true},
+		{"bad repo", testOrigin, "acme", "op1", "a.png", "image/png", data, true},
+		{"empty operation", testOrigin, "acme/app", "", "a.png", "image/png", data, true},
+		{"empty name", testOrigin, "acme/app", "op1", "", "image/png", data, true},
+		{"oversize name", testOrigin, "acme/app", "op1", strings.Repeat("n", 300), "image/png", data, true},
+		{"empty data", testOrigin, "acme/app", "op1", "a.png", "image/png", nil, true},
+		{"oversize data", testOrigin, "acme/app", "op1", "a.png", "image/png", make([]byte, maxIntakeMaterialBytes+1), true},
 	}
 	for _, tc := range cases {
 		baseline := hits
-		_, err := c.UploadIntakeMaterial(context.Background(), tc.origin, tc.repo, tc.createKey, tc.operation, tc.material, tc.content, tc.data)
+		_, err := c.UploadIntakeMaterial(context.Background(), tc.origin, tc.repo, tc.operation, tc.material, tc.content, tc.data)
 		if (err != nil) != tc.wantErrors {
 			t.Fatalf("%s: err = %v, wantErrors %v", tc.name, err, tc.wantErrors)
 		}

@@ -261,7 +261,7 @@ func TestRemoteIntakeFirstMessageUploadsMaterialsThenCreates(t *testing.T) {
 	if len(lookups) != 1 || len(uploads) != 1 || len(creates) != 1 {
 		t.Fatalf("requests = %v", reqs)
 	}
-	if upload := uploads[0]; !strings.Contains(upload, "create_key=new-root") ||
+	if upload := uploads[0]; strings.Contains(upload, "create_key=") ||
 		!strings.Contains(upload, "repo=example%2Fproject") ||
 		!strings.Contains(upload, "name=") ||
 		!strings.Contains(upload, "connector=feishu%3Abot") ||
