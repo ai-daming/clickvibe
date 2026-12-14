@@ -90,7 +90,7 @@ func sameCIReview(current, observed *store.Task) bool {
 }
 
 func (e *Engine) resetCIRepair(ctx context.Context, task *store.Task) error {
-	if task.State != store.Reviewing || task.CIRepairRounds == 0 {
+	if task.State != store.Reviewing || (task.CIRepairRounds == 0 && task.CIRerunJSON == "") {
 		return nil
 	}
 	current, err := e.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(latest *store.Task) error {
@@ -98,6 +98,9 @@ func (e *Engine) resetCIRepair(ctx context.Context, task *store.Task) error {
 			return store.ErrConflict
 		}
 		latest.CIRepairRounds = 0
+		// Fresh green also settles an open rerun episode (#517): the journal
+		// is only meaningful while the episode is unresolved.
+		latest.CIRerunJSON = ""
 		return nil
 	})
 	if err == nil {
@@ -107,6 +110,13 @@ func (e *Engine) resetCIRepair(ctx context.Context, task *store.Task) error {
 }
 
 func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo config.Repo, cause error) error {
+	// Issue #517: an eligible infrastructure failure may be repaired by a
+	// bounded rerun before the repair counter/handoff. Ineligible failures,
+	// true code failures and a nil gateway preserve the original flow.
+	handled, err := e.rerunReviewCI(ctx, task, repo, cause)
+	if handled || err != nil {
+		return err
+	}
 	return e.commitReviewCIHandoff(ctx, task, repo, cause, "")
 }
 

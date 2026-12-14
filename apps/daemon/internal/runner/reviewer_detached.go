@@ -488,6 +488,16 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 			return ErrHotDetach
 		}
+		// Issue #517: the rerun orchestration may own this infrastructure
+		// failure before any repair handoff exists. A handled outcome leaves
+		// the task row durable in its next state and falls through to the
+		// run finalization tail; the detached handoff is never marked
+		// committed merely because the rerun path returned nil.
+		handled, rerunErr := e.rerunReviewCI(ctx, task, repo, err)
+		if rerunErr != nil {
+			return rerunErr
+		}
+		if !handled {
 		handoff, saveErr := prepareDetachedCIHandoff(task, repo, *run, binding, err)
 		if saveErr != nil {
 			return saveErr
@@ -524,27 +534,30 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 				return errors.Join(err, ferr)
 			}
 		}
-		notify()
-		if committed {
-			// The committed route owns this teardown: a failed or
-			// unconfirmed close preserves the frozen sidecar, the scratch
-			// and the finished recovery run, and Engine.fail passes the
-			// wrapped error to the scheduler without a failure write.
-			if teardownErr := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, *run); teardownErr != nil {
-				return e.deferReviewerCleanup(task.ID, teardownErr)
+			notify()
+			if committed {
+				// The committed route owns this teardown: a failed or
+				// unconfirmed close preserves the frozen sidecar, the scratch
+				// and the finished recovery run, and Engine.fail passes the
+				// wrapped error to the scheduler without a failure write.
+				if teardownErr := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, *run); teardownErr != nil {
+					return e.deferReviewerCleanup(task.ID, teardownErr)
+				}
+				// A reply, steer or cancel can arrive while the old execution
+				// closes. Give the pipeline the task as it stands after cleanup.
+				current, ferr := e.Store.Task(ctx, task.ID)
+				e.Store.ReleaseTaskHold(task.ID)
+				if ferr != nil {
+					return ferr
+				}
+				*task = current
+				return nil
 			}
-			// A reply, steer or cancel can arrive while the old execution
-			// closes. Give the pipeline the task as it stands after cleanup.
-			current, ferr := e.Store.Task(ctx, task.ID)
-			e.Store.ReleaseTaskHold(task.ID)
-			if ferr != nil {
-				return ferr
-			}
-			*task = current
+			_ = e.teardownDetachedReviewer(ctx, session, ws, scratch, *run)
 			return nil
 		}
-		_ = e.teardownDetachedReviewer(ctx, session, ws, scratch, *run)
-		return nil
+		// handled by the #517 rerun orchestration: fall through to the
+		// durable run finalization tail with no handoff committed.
 	}
 	// Durable review state: finish the existing run row.
 	if run.Status == "starting" || run.Status == "running" {
@@ -1100,6 +1113,17 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 			return err
 		}
 		cause := e.afterReview(ctx, &task, repo, ws)
+		// Issue #517: the rerun orchestration may own this infrastructure
+		// failure before any handoff intent is journaled; a handled outcome
+		// clears the cause so the resumed intent stays uncommitted and the
+		// task continues from its durable row.
+		handled, rerunErr := e.rerunReviewCI(ctx, &task, repo, cause)
+		if rerunErr != nil {
+			return rerunErr
+		}
+		if handled {
+			cause = nil
+		}
 		handoff, err = prepareDetachedCIHandoff(&task, repo, run, &binding, cause)
 		if err != nil {
 			return err

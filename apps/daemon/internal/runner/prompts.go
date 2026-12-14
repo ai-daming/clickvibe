@@ -230,6 +230,9 @@ lead_coordination, reconcile the Reviewer's blocker with the user's prior decisi
 and current evidence. Own the next action: fix stale GitHub metadata within the
 confirmed scope, obtain available verification evidence, or assign technical work
 to Workers. Use the existing CI repair handoff when the daemon reports failed checks.
+CI infrastructure reruns are owned by the daemon and never consume repair rounds; only a
+genuine code failure arrives as a repair handoff, and a rerun episode paused for a person is
+answered with the recovery actions its attention lists.
 If the current Issue still contradicts a confirmed decision, carry out that edit
 even if a separate check is still pending. Use needs_input for the concrete action
 or decision that still requires a person after advancing the work you can do.

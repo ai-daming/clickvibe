@@ -106,6 +106,15 @@ type Engine struct {
 	// inside a phase, so pending remote writes always finish first.
 	DrainMode func(context.Context) (string, error)
 
+	// CIRerun, when non-nil, owns the review-phase CI rerun orchestration
+	// (issue #517) behind the runner-side private boundary. It stays nil
+	// until the typed GitHub adapter lands; nil preserves the original flow.
+	CIRerun ciRerunGateway
+	// CIRerunSendDelay overrides the fixed inter-send delay in tests only;
+	// zero uses the production ciRerunSendDelay.
+	CIRerunSendDelay time.Duration
+
+
 	// ExternalBackoff spaces consecutive attempts on one waitable or
 	// needs-human external failure (issue #454). It reads the hot baseline
 	// per attempt; when nil the shared default schedule applies. The park
