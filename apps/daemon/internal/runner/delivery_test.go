@@ -388,6 +388,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 			var cleaned int
 			var leadDir, round1Dir, round1MergeOID string
 			var round2 bool
+			var round1PRNumber int
+			var round1PRURL string
 			var reviewDirs []string
 			const deliverySummary = "Lead completed and tested the change"
 			description := func() string {
@@ -439,6 +441,22 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 							if !strings.Contains(req.Prompt, `"identifier":"真实机构验收","command":"./verify-real-tenant.sh"`) {
 								return Result{}, errors.New("continued round Lead was not asked to verify the previously deferred evidence")
+							}
+							// The fresh Lead is told what the earlier round delivered
+							// and that nothing stays deferred in this one.
+							for _, want := range []string{
+								"Prior partial-delivery rounds (this is round 2 of Issue #1):",
+								fmt.Sprintf("- Round 1: merged PR #%d (%s)", round1PRNumber, round1PRURL),
+								"Deferred evidence: 真实机构验收",
+								"Remaining acceptance work:",
+								"This is an ordinary delivery round of Issue #1:",
+								"Every declared CI and Manual evidence is required again in this round (nothing from earlier rounds stays deferred).",
+								"This round's PR is an ordinary one whose merge closes Issue #1.",
+								"ask the human first via needs_input and record their agreement",
+							} {
+								if !strings.Contains(req.Prompt, want) {
+									return Result{}, fmt.Errorf("continued round Lead prompt lacks %q", want)
+								}
 							}
 							if req.WorkDir == round1Dir || filepath.Base(req.WorkDir) != "issue-1-r2" {
 								return Result{}, fmt.Errorf("continued round workspace = %q (round 1 was %q), want leaf issue-1-r2", req.WorkDir, round1Dir)
@@ -676,6 +694,10 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 							if !strings.Contains(req.Prompt, "provide a `manual_evidence` entry") {
 								return Result{}, errors.New("continued round reviewer was not asked for the previously deferred manual evidence")
+							}
+							if want := fmt.Sprintf("This candidate is a continued round (round 2) of the linked Issue: "+
+								"earlier rounds merged as partial deliveries (round 1 as PR #%d).", round1PRNumber); !strings.Contains(req.Prompt, want) {
+								return Result{}, fmt.Errorf("continued round reviewer was not told it reviews a continued round; want %q", want)
 							}
 							if !strings.HasPrefix(remote.pr.Body, "Closes #1") {
 								return Result{}, fmt.Errorf("continued round PR body did not begin with Closes #1: %q", remote.pr.Body)
@@ -1028,6 +1050,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 				round1 := final
 				round1Dir = leadDir
 				round1PR := remote.prs[round1.PRNumber]
+				round1PRNumber, round1PRURL = round1.PRNumber, round1.PRURL
 				round1MergeOID = round1PR.MergeCommitOID
 				if round1.PRNumber != 17 || round1.Branch != "clickvibe/issue-1" ||
 					filepath.Base(round1Dir) != "issue-1" || round1MergeOID == "" ||
