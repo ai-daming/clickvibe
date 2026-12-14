@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -1193,9 +1194,11 @@ esac
 	return result, err, string(calls)
 }
 
-// TestPRReviewDenialClassSurvivesThroughAdapter pins how the deterministic
-// HTTP status of a rejected review submission reaches the durable
-// classifier through prReviewDenial, without altering the own-PR fallback.
+// TestPRReviewDenialClassSurvivesThroughAdapter pins the adapter's typed
+// deterministic rejection reaching the durable classifier: both the CLI-error
+// denial and the exit-zero acknowledged denial surface as
+// *github.PRReviewRejectionError with a proven status and structured detail,
+// never as an uncertain write, and never run the self-review fallback.
 func TestPRReviewDenialClassSurvivesThroughAdapter(t *testing.T) {
 	t.Run("typed 422 denial via the CLI failure evidence", func(t *testing.T) {
 		result, err, calls := denialFixture(t, false)
@@ -1206,9 +1209,14 @@ func TestPRReviewDenialClassSurvivesThroughAdapter(t *testing.T) {
 		if errors.As(err, &uncertain) {
 			t.Fatalf("a definitive 4xx rejection surfaced as an uncertain write: %v", err)
 		}
-		// The typed CLI failure rides the combined cause chain, so the
-		// durable classifier sees the deterministic class and refuses
-		// instead of cycling.
+		var rejection *github.PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("definite 422 denial is not a typed rejection: %T: %v", err, err)
+		}
+		if status, detail := rejection.Rejection(); status != 422 ||
+			!strings.Contains(detail, "required status check is failing") {
+			t.Fatalf("Rejection() = (%d, %q)", status, detail)
+		}
 		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
 			t.Fatalf("422 denial lost its deterministic class: class=%q ok=%v (%v)", class, ok, err)
 		}
@@ -1221,18 +1229,30 @@ func TestPRReviewDenialClassSurvivesThroughAdapter(t *testing.T) {
 	})
 
 	t.Run("acknowledged 422 without a CLI exit status", func(t *testing.T) {
-		_, err, _ := denialFixture(t, true)
-		if err == nil {
-			t.Fatal("acknowledged denial not surfaced")
+		result, err, calls := denialFixture(t, true)
+		if err == nil || result.ID != 0 {
+			t.Fatalf("acknowledged denial not surfaced: result=%+v err=%v", result, err)
 		}
-		// Limitation pin: an exit-zero acknowledged denial carries only the
-		// included response status, so no external-failure evidence rides
-		// the error and the durable publisher treats it as uncertain — it
-		// defers and stays marker-read-back-gated, never replaying blind.
-		// Production gh exits non-zero on a 4xx response, so the typed shape
-		// above is the production path; this shape is defensive only.
-		if class, ok := gitexec.FailureClassOf(err); ok {
-			t.Fatalf("exit-zero denial unexpectedly carried a class: class=%q (%v)", class, err)
+		var uncertain *github.PRReviewUncertainError
+		if errors.As(err, &uncertain) {
+			t.Fatalf("exit-zero rejection surfaced as an uncertain write: %v", err)
+		}
+		var rejection *github.PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("exit-zero denial is not a typed rejection: %T: %v", err, err)
+		}
+		if status, detail := rejection.Rejection(); status != 422 ||
+			!strings.Contains(detail, "required status check is failing") {
+			t.Fatalf("Rejection() = (%d, %q)", status, detail)
+		}
+		// The framed rejection is deterministic even without CLI failure
+		// evidence: a proven refusal refuses the stage terminally and is
+		// never read back or replayed.
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Fatalf("exit-zero rejection lost its deterministic class: class=%q ok=%v (%v)", class, ok, err)
+		}
+		if strings.Count(calls, "POST repos/org/repo/pulls/7/reviews") != 1 {
+			t.Fatalf("acknowledged denial replayed the write: %q", calls)
 		}
 	})
 }
@@ -1298,5 +1318,243 @@ esac
 	requirePublisherOK(t, err)
 	if strings.Contains(string(calls), "reviews?per_page=") || strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 {
 		t.Fatalf("refused stage replayed after the clock advanced: %q", calls)
+	}
+}
+
+// TestPublisherReviewPermission403RefusesTerminallyThroughAdapter drives an
+// explicit permission refusal through the real GitHub adapter and the durable
+// publisher: the adapter keeps the needs_human CLI class on a proven 403
+// rejection, and audit must still refuse the stage terminally instead of
+// parking it for an automatic repost. The companion reports the safe reason,
+// no review read-back runs and no POST replays.
+func TestPublisherReviewPermission403RefusesTerminallyThroughAdapter(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	key := "review/run=24"
+	t.Setenv("GRANT_CALLS", filepath.Join(dir, "calls"))
+	commentsPath := filepath.Join(dir, "comments")
+	t.Setenv("GRANT_COMMENTS", commentsPath)
+	fakeGH(t, `
+printf '%s %s
+' "$6" "$4" >> "$GRANT_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"`+publisherHead+`"},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    printf 'HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"message":"Resource not accessible by integration"}'
+    printf '%s\n' 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1 ;;
+  'repos/org/repo/issues/8/comments:POST')
+    printf '%s' "$8" >> "$GRANT_COMMENTS"
+    printf '%s' '{"id":420}' ;;
+  *) exit 21 ;;
+esac
+`)
+	var logs bytes.Buffer
+	p := newRetryPublisher(db, github.New(nil), clock, &logs)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead,
+		review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	row := requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptRefused, 1)
+	const cause = "GitHub refused the review submission (HTTP 403): Resource not accessible by integration"
+	if row.Phase != reviewRefusalPhase || row.Cause != cause {
+		t.Fatalf("permission refusal = phase %q cause %q", row.Phase, row.Cause)
+	}
+	requireJournalHolds(t, db, task.ID, key)
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 ||
+		strings.Contains(string(calls), "reviews?per_page=") {
+		t.Fatalf("permission refusal read back or replayed: %q", calls)
+	}
+	body, err := os.ReadFile(commentsPath)
+	requirePublisherOK(t, err)
+	if !strings.Contains(string(body), cause) ||
+		strings.Contains(string(body), "publication could not be confirmed") ||
+		strings.Contains(string(body), "#pullrequestreview-") {
+		t.Fatalf("companion body = %q", body)
+	}
+	// Never parked for an automatic repost.
+	clock.Advance(24 * time.Hour)
+	if p.ReconcileDue(ctx) {
+		t.Fatal("a terminal permission refusal came due")
+	}
+	calls, err = os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 ||
+		strings.Contains(string(calls), "reviews?per_page=") {
+		t.Fatalf("permission refusal replayed after the clock advanced: %q", calls)
+	}
+	if strings.Contains(logs.String(), "Resource not accessible by integration") == false {
+		t.Fatalf("safe refusal reason missing from diagnostics: %s", logs.String())
+	}
+}
+
+// TestPublisherReviewUncertainWriteWithDeterministicCLIStaysPending keeps an
+// uncertain native write pending even when the write chain carries a
+// deterministic CLI cause. A subsequent failed or conflicting exact-marker
+// read-back can never replay the review POST, elevate the outcome to a
+// definite POST refusal, or let the companion claim success; the safe
+// read-back phase/status/cause and bounded redaction are asserted.
+func TestPublisherReviewUncertainWriteWithDeterministicCLIStaysPending(t *testing.T) {
+	const secret = "fixtureUncertainSecret"
+	marker := MarkerLine("task-1", store.AuditReview, "review/run=24")
+	conflictJSON := fmt.Sprintf(`[{"id":91,"commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","state":"APPROVED","body":%q,"user":{"login":"clickvibe-bot"}}]`,
+		"stale review\n\n"+marker)
+	cases := []struct {
+		name         string
+		readSnippet  string
+		wantRefused  bool
+		wantComments int
+	}{
+		{"conflicting exact-marker read", "printf '%s' '" + conflictJSON + "'", true, 1},
+		{"failed exact-marker read", "printf '%s\\n' 'gh: Resource not accessible by integration (HTTP 403)' >&2\n    exit 1", false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			clock := newFakeClock()
+			key := "review/run=24"
+			t.Setenv("UNCERTAIN_CALLS", filepath.Join(dir, "calls"))
+			commentsPath := filepath.Join(dir, "comments")
+			t.Setenv("UNCERTAIN_COMMENTS", commentsPath)
+			script := `
+printf '%s %s\n' "$6" "$4" >> "$UNCERTAIN_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"__HEAD__"},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    printf '%s\n' 'gh: Validation Failed (HTTP 422) Authorization: Bearer ` + secret + `' >&2
+    exit 1 ;;
+  'repos/org/repo/pulls/7/reviews?per_page=100&page=1:GET')
+    __READ__ ;;
+  'repos/org/repo/issues/8/comments?per_page=100&page=1:GET')
+    printf '%s' '[]' ;;
+  'repos/org/repo/issues/8/comments:POST')
+    printf '%s' "$8" >> "$UNCERTAIN_COMMENTS"
+    printf '%s' '{"id":421}' ;;
+  *) exit 21 ;;
+esac
+`
+			script = strings.ReplaceAll(script, "__HEAD__", publisherHead)
+			script = strings.ReplaceAll(script, "__READ__", tc.readSnippet)
+			fakeGH(t, script)
+			var logs bytes.Buffer
+			p := newRetryPublisher(db, github.New(nil), clock, &logs)
+			requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead,
+				review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}))
+			if !p.dispatchNext(ctx) {
+				t.Fatal("expected the review to be claimed")
+			}
+			// The uncertain write stayed pending despite its deterministic
+			// CLI cause, and the companion has not posted ahead of it.
+			reviewRow := requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptDeferred, 1)
+			if reviewRow.Phase != "publish PR review" || reviewRow.Cause == "" ||
+				strings.Contains(reviewRow.Cause, secret) ||
+				strings.HasPrefix(reviewRow.Cause, reviewRefusalPrefix) ||
+				strings.ContainsAny(reviewRow.Cause, "\r\n") ||
+				utf8.RuneCountInString(reviewRow.Cause) > maxCauseRunes+len("...") {
+				t.Fatalf("uncertain write diagnostics = %+v", reviewRow)
+			}
+			requireAttemptStages(t, db, task.ID, key, map[string]string{
+				store.AuditStageReview:  store.AuditAttemptDeferred,
+				store.AuditStageComment: store.AuditAttemptPending,
+			})
+			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+			requirePublisherOK(t, err)
+			if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 ||
+				strings.Count(string(calls), "reviews?per_page=") != 1 {
+				t.Fatalf("fresh uncertain dispatch calls = %q", calls)
+			}
+			clock.Advance(retryBackoff(1) + time.Second)
+			if !p.ReconcileDue(ctx) {
+				t.Fatal("the due uncertain read-back did not run")
+			}
+			reviewState := store.AuditAttemptDeferred
+			if tc.wantRefused {
+				requireAttemptStages(t, db, task.ID, key, map[string]string{
+					store.AuditStageReview: store.AuditAttemptRefused,
+				})
+				reviewState = store.AuditAttemptRefused
+			} else {
+				requireAttemptStages(t, db, task.ID, key, map[string]string{
+					store.AuditStageReview:  store.AuditAttemptDeferred,
+					store.AuditStageComment: store.AuditAttemptPending,
+				})
+			}
+			afterRow := requireAttempts(t, db, task.ID, key, store.AuditStageReview, reviewState, 2)
+			if tc.wantRefused {
+				if afterRow.Phase != "audit review read-back" || afterRow.Cause == "" ||
+					strings.Contains(afterRow.Cause, secret) ||
+					strings.Contains(afterRow.Cause, "different reviewed commit") ||
+					strings.Contains(afterRow.Cause, reviewRefusalPrefix) ||
+					strings.ContainsAny(afterRow.Cause, "\r\n") ||
+					utf8.RuneCountInString(afterRow.Cause) > maxCauseRunes+len("...") {
+					t.Fatalf("conflicting read-back diagnostics = %+v", afterRow)
+				}
+			} else if afterRow.Phase != "audit review read-back" || afterRow.Cause == "" ||
+				strings.Contains(afterRow.Cause, secret) || strings.ContainsAny(afterRow.Cause, "\r\n") {
+				t.Fatalf("failed read-back diagnostics = %+v", afterRow)
+			}
+			calls, err = os.ReadFile(filepath.Join(dir, "calls"))
+			requirePublisherOK(t, err)
+			if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 {
+				t.Fatalf("uncertain review replayed: %q", calls)
+			}
+			if tc.wantComments == 0 {
+				if _, statErr := os.Stat(commentsPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed read-back let the companion claim an outcome: %v", statErr)
+				}
+				// It stays pending across another due tick without a replay,
+				// refusal or companion success claim.
+				clock.Advance(retryBackoff(2) + time.Second)
+				if !p.ReconcileDue(ctx) {
+					t.Fatal("the deferred read-back did not run again")
+				}
+				requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptDeferred, 3)
+				requireAttemptStages(t, db, task.ID, key, map[string]string{
+					store.AuditStageReview:  store.AuditAttemptDeferred,
+					store.AuditStageComment: store.AuditAttemptPending,
+				})
+				if _, statErr := os.Stat(commentsPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("failed read-back let the companion post: %v", statErr)
+				}
+			} else {
+				body, readErr := os.ReadFile(commentsPath)
+				requirePublisherOK(t, readErr)
+				if !strings.Contains(string(body), "publication could not be confirmed") ||
+					strings.Contains(string(body), reviewRefusalPrefix) ||
+					strings.Contains(string(body), "#pullrequestreview-") ||
+					strings.Contains(string(body), secret) {
+					t.Fatalf("conflicting read-back companion claim = %q", body)
+				}
+			}
+			// No success claim, definite POST refusal, or replay across
+			// further reconciliation cycles.
+			clock.Advance(24 * 60 * time.Minute)
+			p.ReconcileDue(ctx)
+			calls, err = os.ReadFile(filepath.Join(dir, "calls"))
+			requirePublisherOK(t, err)
+			if strings.Count(string(calls), "POST repos/org/repo/pulls/7/reviews") != 1 {
+				t.Fatalf("uncertain review replayed after settling: %q", calls)
+			}
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("uncertain write diagnostics leaked the credential: %s", logs.String())
+			}
+			if strings.Contains(logs.String(), reviewRefusalPrefix) && !tc.wantRefused {
+				t.Fatalf("failed read-back was elevated to a definite refusal: %s", logs.String())
+			}
+			if tc.wantRefused && !strings.Contains(logs.String(), "audit review read-back") {
+				t.Fatalf("conflicting read-back phase missing from diagnostics: %s", logs.String())
+			}
+		})
 	}
 }

@@ -488,6 +488,461 @@ func TestPublishPRReviewReconcilesUncertainWrites(t *testing.T) {
 		})
 	}
 }
+
+// prReviewStderrPost builds a review POST step whose outcome is carried only
+// by the given stderr: the stdout response stays empty, so no --include frame
+// ever reaches the adapter.
+func prReviewStderrPost(stderr string) reviewGHStep {
+	return reviewGHStep{args: reviewTestPath + "/reviews --method POST --include --header Content-Type: application/json --input", stderr: stderr}
+}
+
+// Actual gh 2.96.0 (isolated TLS fixture against a synthetic API, no real
+// credentials or writes) frames a self-review refusal as: exit 1, stdout
+// carries the --include HTTP frame plus the structured JSON body whose
+// errors[0].message holds "Can not approve your own pull request", and stderr
+// carries only the bare message "gh: Validation Failed (HTTP 422)". The
+// structured validation detail therefore exists only in the stdout body.
+func TestPublishPRReviewRejectionCarriesProvenStatusAndStructuredDetail(t *testing.T) {
+	const body = `{"message":"Validation Failed","errors":[{"message":"required status check is failing"}]}`
+	t.Run("framed denial with structured detail", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, body, "gh: Validation Failed (HTTP 422)"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("definite 422 refusal is not a typed rejection: %T: %v", err, err)
+		}
+		status, detail := rejection.Rejection()
+		if status != 422 || detail != "Validation Failed. required status check is failing" {
+			t.Errorf("Rejection() = (%d, %q)", status, detail)
+		}
+		var cli *commandError
+		if !errors.As(err, &cli) {
+			t.Errorf("rejection lost the typed CLI cause: %v", err)
+		}
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Errorf("FailureClassOf = %q, %v; want deterministic", class, ok)
+		}
+		message := err.Error()
+		if strings.ContainsAny(message, "\r\n") || len(message) > 300 || !strings.Contains(message, "required status check") {
+			t.Errorf("unexpected diagnostic %q", message)
+		}
+		payloadAt(2)
+	})
+
+	// The stdout frame can be lost (older gh, piped stdout); the bare gh
+	// stderr framing "gh: ... (HTTP 422)" with deterministic evidence still
+	// proves the API rejected the write. It must surface as a definite
+	// rejection, not as an unknown write acknowledgement.
+	t.Run("stderr-only vetted CLI 422 is a definite refusal", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost("gh: Validation Failed (HTTP 422)"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("stderr-only 422 must be a definite rejection, got %T: %v", err, err)
+		}
+		if _, uncertain := err.(*PRReviewUncertainError); uncertain {
+			t.Errorf("definite refusal surfaced as an uncertain write: %v", err)
+		}
+		status, detail := rejection.Rejection()
+		if status != 422 || detail != "" {
+			t.Errorf("Rejection() = (%d, %q); want 422 with no invented detail", status, detail)
+		}
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Errorf("FailureClassOf = %q, %v; want deterministic", class, ok)
+		}
+		payloadAt(2)
+	})
+
+	// A complete included HTTP 4xx response is a deterministic refusal even
+	// when the CLI acknowledged it with exit zero: durable recovery must not
+	// read back absence and replay a rejected write.
+	t.Run("exit-zero framed denial is deterministic", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, body, ""))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("acknowledged denial is not a typed rejection: %T: %v", err, err)
+		}
+		if status, detail := rejection.Rejection(); status != 422 || !strings.Contains(detail, "required status check") {
+			t.Errorf("Rejection() = (%d, %q)", status, detail)
+		}
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Errorf("exit-zero rejection FailureClassOf = %q, %v; want deterministic", class, ok)
+		}
+		payloadAt(2)
+	})
+
+	// Multi-error mixed diagnostics keep every available structured reason,
+	// bounded and redacted, and never authorize the self-review fallback.
+	t.Run("mixed multi-error diagnostics retain reasons without fallback", func(t *testing.T) {
+		const mixed = `{"message":"Validation Failed","errors":[{"message":"Can not approve your own pull request"},{"message":"required status check is failing "},{"message":"Authorization: Bearer fixtureMixedCredential"}]}`
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, mixed, "gh: Validation Failed (HTTP 422)"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("want a typed rejection, got %T: %v", err, err)
+		}
+		if _, detail := rejection.Rejection(); !strings.Contains(detail, "Can not approve your own pull request") ||
+			!strings.Contains(detail, "required status check is failing") ||
+			!strings.Contains(detail, "fixtureMixedCredential") ||
+			strings.Contains(detail, "documentation_url") {
+			t.Errorf("structured detail = %q", detail)
+		}
+		message := err.Error()
+		if !strings.Contains(message, "Can not approve your own pull request") ||
+			!strings.Contains(message, "required status check is failing") ||
+			strings.Contains(message, "fixtureMixedCredential") || !strings.Contains(message, "[REDACTED]") ||
+			strings.ContainsAny(message, "\r\n") || len(message) > 400 {
+			t.Errorf("unexpected diagnostic %q", message)
+		}
+		// Only the initial submission was written: a mixed error is never
+		// proof of the single self-review restriction.
+		if first := payloadAt(2); first.Event != "APPROVE" || first.Commit != reviewTestHead {
+			t.Errorf("unexpected submission payload: %+v", first)
+		}
+	})
+
+	// Huge multi-error diagnostics stay bounded after redaction while keeping
+	// the head reason.
+	t.Run("oversized structured detail renders bounded and redacted", func(t *testing.T) {
+		var errorsJSON strings.Builder
+		errorsJSON.WriteString(`{"message":"Validation Failed","errors":[`)
+		for i := 0; i < 40; i++ {
+			if i > 0 {
+				errorsJSON.WriteString(",")
+			}
+			fmt.Fprintf(&errorsJSON, `{"message":"reason %d %s"}`, i, strings.Repeat("detail ", 30))
+		}
+		errorsJSON.WriteString(`,{"message":"token=fixtureOversizeCredential"}]}`)
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, errorsJSON.String(), "gh: Validation Failed (HTTP 422)"))
+		_, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if err == nil {
+			t.Fatal("denial not surfaced")
+		}
+		message := err.Error()
+		if strings.Contains(message, "fixtureOversizeCredential") || !strings.Contains(message, "reason 0") ||
+			strings.ContainsAny(message, "\r\n") || len([]rune(message)) > 400 {
+			t.Errorf("unexpected bounded diagnostic (%d runes) %q", len([]rune(message)), message)
+		}
+		payloadAt(2)
+	})
+
+	// The exported type pins every format verb to the bounded redacted text.
+	t.Run("all format verbs are bounded and redacted", func(t *testing.T) {
+		const secret = `{"message":"Validation Failed","errors":[{"message":"required status check is failing Authorization: Bearer fixtureVerbCredential"}]}`
+		client, _ := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, secret, "gh: Validation Failed (HTTP 422)"))
+		_, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if err == nil {
+			t.Fatal("denial not surfaced")
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("want a typed rejection, got %T: %v", err, err)
+		}
+		for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+			text := fmt.Sprintf(format, rejection)
+			if strings.Contains(text, "fixtureVerbCredential") || !strings.Contains(text, "[REDACTED]") ||
+				strings.ContainsAny(text, "\r\n") || len([]rune(text)) > 400 {
+				t.Errorf("format %s exposed unsafe detail (%d runes): %q", format, len([]rune(text)), text)
+			}
+		}
+		// The accessor keeps the raw structured detail for the Privacy envelope.
+		if _, detail := rejection.Rejection(); !strings.Contains(detail, "fixtureVerbCredential") {
+			t.Errorf("Rejection() lost the raw structured detail: %q", detail)
+		}
+	})
+
+	// The rejection class preserves a transient or human-only CLI class.
+	t.Run("class follows waitable and human CLI evidence", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, response, stderr string
+			status                 int
+			detail                 string
+			class                  gitexec.FailureClass
+		}{
+			{"rate limit stays waitable", `{"message":"API rate limit exceeded"}`,
+				"gh: API rate limit exceeded (HTTP 429)", 429, "API rate limit exceeded", gitexec.FailureWaitable},
+			{"permission stays human", `{"message":"Resource not accessible by integration"}`,
+				"gh: Resource not accessible by integration (HTTP 403)", 403, "Resource not accessible by integration", gitexec.FailureNeedsHuman},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client, payloadAt := reviewTestClient(t,
+					reviewTestSnapshot(reviewTestHead, reviewTestBase),
+					reviewTestPost(tc.status, tc.response, tc.stderr))
+				_, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+				var rejection *PRReviewRejectionError
+				if !errors.As(err, &rejection) {
+					t.Fatalf("want a typed rejection, got %T: %v", err, err)
+				}
+				if status, detail := rejection.Rejection(); status != tc.status || detail != tc.detail {
+					t.Errorf("Rejection() = (%d, %q)", status, detail)
+				}
+				if class, ok := gitexec.FailureClassOf(err); !ok || class != tc.class {
+					t.Errorf("FailureClassOf = %q, %v; want %q", class, ok, tc.class)
+				}
+				payloadAt(2)
+			})
+		}
+	})
+
+	// Restriction fallback must keep the rejection evidence on the result note.
+	t.Run("self-review fallback keeps the rejection evidence", func(t *testing.T) {
+		const selfBody = `{"message":"Validation Failed","errors":[{"message":"Can not approve your own pull request"}]}`
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, selfBody, "gh: Validation Failed (HTTP 422)"),
+			reviewTestPost(200, reviewTestResponse(73, reviewTestHead, "COMMENTED", reviewTestMark), ""))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("APPROVE"))
+		if err != nil || result.ID != 73 || result.Note == nil {
+			t.Fatalf("downgraded review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(result.Note, &rejection) {
+			t.Fatalf("fallback note lost the typed rejection: %v", result.Note)
+		}
+		if status, detail := rejection.Rejection(); status != 422 || !strings.Contains(detail, "your own pull request") {
+			t.Errorf("Rejection() = (%d, %q)", status, detail)
+		}
+		payloadAt(3)
+	})
+
+	// An actual ambiguous write — no frame, no vetted CLI status — stays
+	// uncertain and reconciles by reading back; it is never a typed refusal.
+	t.Run("unknown write acknowledgement stays uncertain", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost("gh: connection reset with unknown write outcome"),
+			reviewTestList(1, "[]"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("COMMENT"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var uncertain *PRReviewUncertainError
+		if !errors.As(err, &uncertain) {
+			t.Fatalf("ambiguous write must stay uncertain: %T: %v", err, err)
+		}
+		var rejection *PRReviewRejectionError
+		if errors.As(err, &rejection) {
+			t.Errorf("an uncertain write must never read as a definite refusal: %v", err)
+		}
+		payloadAt(2)
+	})
+
+	// Conflicting stderr status evidence cannot prove a definite refusal.
+	t.Run("conflicting stderr statuses stay uncertain", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost("gh: HTTP 409: Conflict (HTTP 409)\ngh: Validation Failed (HTTP 422)"),
+			reviewTestList(1, "[]"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("COMMENT"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if errors.As(err, &rejection) {
+			t.Errorf("conflicting evidence must not read as a definite refusal: %v", err)
+		}
+		if !strings.Contains(err.Error(), "outcome is uncertain") {
+			t.Errorf("conflicting evidence lost the uncertain acknowledgement: %v", err)
+		}
+		payloadAt(2)
+	})
+
+	// A stderr-only permission refusal is not deterministic evidence, so it
+	// conservatively reconciles instead of claiming a definite refusal.
+	t.Run("stderr-only permission refusal reconciles", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost("gh: Resource not accessible by integration (HTTP 403)"),
+			reviewTestList(1, "[]"))
+		result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, reviewTestRequest("COMMENT"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if errors.As(err, &rejection) {
+			t.Errorf("unvetted permission refusal must not read as a definite refusal: %v", err)
+		}
+		payloadAt(2)
+	})
+}
+
+// The stderr-only path reads the intact complete capture and only a complete
+// gh-anchored status line proves a refusal. Unanchored parentheticals, extra
+// lines, truncated captures and non-deterministic classes stay uncertain and
+// reconcile by reading back; they never become a definite refusal.
+func TestPublishPRReviewStderrOnlyEvidenceIsVettedOnIntactCompleteCapture(t *testing.T) {
+	repo := config.Repo{Repo: "acme/project"}
+	uncertainWrites := func(t *testing.T, stderr string) *PRReviewUncertainError {
+		t.Helper()
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost(stderr),
+			reviewTestList(1, "[]"))
+		result, err := client.PublishPRReview(t.Context(), repo, 17, reviewTestRequest("COMMENT"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if errors.As(err, &rejection) {
+			t.Fatalf("unvetted stderr must not become a definite refusal: %v", err)
+		}
+		var uncertain *PRReviewUncertainError
+		if !errors.As(err, &uncertain) {
+			t.Fatalf("unvetted stderr must reconcile as uncertain: %T: %v", err, err)
+		}
+		payloadAt(2)
+		return uncertain
+	}
+
+	t.Run("anchored complete status line is vetted", func(t *testing.T) {
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			prReviewStderrPost("gh: Validation Failed (HTTP 422)\n"))
+		_, err := client.PublishPRReview(t.Context(), repo, 17, reviewTestRequest("APPROVE"))
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("want a typed rejection, got %T: %v", err, err)
+		}
+		if status, detail := rejection.Rejection(); status != 422 || detail != "" {
+			t.Errorf("Rejection() = (%d, %q); want 422 with absent detail", status, detail)
+		}
+		if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+			t.Errorf("FailureClassOf = %q, %v; want deterministic", class, ok)
+		}
+		payloadAt(2)
+	})
+
+	for _, tc := range []struct {
+		name, stderr string
+	}{
+		{"unanchored status mention", "request failed with HTTP 422"},
+		{"trailing text after the frame", "gh: Validation Failed (HTTP 422) extra"},
+		{"extra non-frame line", "gh: Validation Failed (HTTP 422)\nnote: HTTP 422"},
+		{"contradictory status lines", "gh: Validation Failed (HTTP 422)\ngh: Not Found (HTTP 404)"},
+		{"status mention contradicts the frame", "gh: Validation Failed (HTTP 422) from HTTP 503"},
+		{"waitable class", "gh: server error (HTTP 503)"},
+		{"human-only class", "gh: Resource not accessible by integration (HTTP 403)"},
+		{"unframed deterministic text", "gh: something went wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uncertainWrites(t, tc.stderr)
+		})
+	}
+
+	t.Run("truncated capture is never vetted", func(t *testing.T) {
+		stderr := "gh: Validation Failed (HTTP 422)\n" + strings.Repeat("x", 9*1024) + "\n"
+		uncertainWrites(t, stderr)
+	})
+
+	// An ambiguous write may unwrap a deterministic CLI cause; it must stay a
+	// PRReviewUncertainError so durable recovery reconciles the exact marker
+	// before any replay, and it must never read as a typed refusal.
+	t.Run("uncertain error keeps a deterministic write cause without reading as a refusal", func(t *testing.T) {
+		uncertain := uncertainWrites(t, "gh: something went wrong")
+		if class, ok := gitexec.FailureClassOf(uncertain.WriteCause()); !ok || class != gitexec.FailureDeterministic {
+			t.Errorf("write cause class = %q, %v; want deterministic evidence", class, ok)
+		}
+		var rejection *PRReviewRejectionError
+		if errors.As(uncertain, &rejection) {
+			t.Errorf("uncertain write unwraps a definite refusal: %v", uncertain)
+		}
+		message := uncertain.Error()
+		if !strings.Contains(message, "outcome is uncertain") || strings.ContainsAny(message, "\r\n") || len(message) > 300 {
+			t.Errorf("unexpected uncertain diagnostic %q", message)
+		}
+	})
+}
+
+// Conflicting status evidence must not produce a definite refusal and must
+// never authorize the extra self-review COMMENT fallback write.
+func TestPublishPRReviewConflictingStatusEvidenceNeverFallsBack(t *testing.T) {
+	repo := config.Repo{Repo: "acme/project"}
+	for _, tc := range []struct {
+		name, event, response, stderr string
+		status                        int
+	}{
+		{"self approval contradicted by permission 403", "APPROVE",
+			`{"message":"Validation Failed","errors":[{"message":"Can not approve your own pull request"}]}`,
+			"gh: Resource not accessible by integration (HTTP 403)", 422},
+		{"self change request contradicted by server 503", "REQUEST_CHANGES",
+			`{"message":"Can not request changes on your own pull request"}`,
+			"gh: server error (HTTP 503)", 422},
+		{"denial contradicted by not-found 404", "APPROVE",
+			`{"message":"Validation Failed","errors":[{"message":"Can not approve your own pull request"}]}`,
+			"gh: Not Found (HTTP 404)", 422},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, payloadAt := reviewTestClient(t,
+				reviewTestSnapshot(reviewTestHead, reviewTestBase),
+				reviewTestPost(tc.status, tc.response, tc.stderr),
+				reviewTestList(1, "[]"))
+			result, err := client.PublishPRReview(t.Context(), repo, 17, reviewTestRequest(tc.event))
+			if result.ID != 0 || err == nil {
+				t.Fatalf("review = %+v, %v", result, err)
+			}
+			if !strings.Contains(err.Error(), "outcome is uncertain") ||
+				!strings.Contains(err.Error(), "conflicting HTTP status evidence") {
+				t.Errorf("conflicting evidence lost its uncertain cause: %v", err)
+			}
+			var rejection *PRReviewRejectionError
+			if errors.As(err, &rejection) {
+				t.Errorf("conflicting evidence read as a definite refusal: %v", err)
+			}
+			// Exactly one POST (no COMMENT fallback) and one reconciliation
+			// listing: the fake's cleanup asserts the total call count.
+			if first := payloadAt(2); first.Event != tc.event || first.Commit != reviewTestHead {
+				t.Errorf("unexpected submission payload: %+v", first)
+			}
+		})
+	}
+
+	// An incomplete capture cannot prove the absence of a conflicting status,
+	// so the included frame may prove the refusal but never the fallback.
+	t.Run("truncated stderr blocks the fallback", func(t *testing.T) {
+		stderr := "gh: Validation Failed (HTTP 422)\n" + strings.Repeat("x", 9*1024) + "\n"
+		client, payloadAt := reviewTestClient(t,
+			reviewTestSnapshot(reviewTestHead, reviewTestBase),
+			reviewTestPost(422, `{"message":"Validation Failed","errors":[{"message":"Can not approve your own pull request"}]}`, stderr))
+		result, err := client.PublishPRReview(t.Context(), repo, 17, reviewTestRequest("APPROVE"))
+		if result.ID != 0 || err == nil {
+			t.Fatalf("review = %+v, %v", result, err)
+		}
+		var rejection *PRReviewRejectionError
+		if !errors.As(err, &rejection) {
+			t.Fatalf("the included frame still proves the refusal: %T: %v", err, err)
+		}
+		if _, detail := rejection.Rejection(); !strings.Contains(detail, "your own pull request") {
+			t.Errorf("structured detail lost: %q", detail)
+		}
+		payloadAt(2)
+	})
+}
+
 func TestPRReviewPatchLines(t *testing.T) {
 	tests := []struct {
 		name                 string

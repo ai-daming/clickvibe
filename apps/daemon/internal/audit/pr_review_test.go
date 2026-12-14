@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 func TestReviewAuditPublishesTwoCommitsWithGitHubAdapter(t *testing.T) {
@@ -384,6 +386,497 @@ esac
 			t.Fatalf("unbounded or multiline diagnostic: %q", field)
 		}
 	}
+}
+
+// stubRejection is the local double for the adapter's typed submission
+// refusal, matching the agreed structural interface: Rejection() returns the
+// proven HTTP status and the complete structured API diagnostic detail
+// fields only, never raw response or CLI stderr.
+type stubRejection struct {
+	status int
+	detail string
+}
+
+func (e *stubRejection) Error() string {
+	return fmt.Sprintf("submit PR review (HTTP %d): refused by GitHub", e.status)
+}
+
+func (e *stubRejection) Rejection() (int, string) { return e.status, e.detail }
+
+// refusalCounters pins the exact write and read counts a refusal scenario
+// makes, so idempotence and no-blind-replay hold by assertion.
+type refusalCounters struct {
+	publishes, reviewLookups, commentReads, commentPosts int
+	bodies                                               []string
+}
+
+func TestReviewAuditProvenRefusalReportsRefusalWithoutReadBack(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	var fixture refusalCounters
+	detail := "Validation Failed. required status check is failing"
+	transport := fullReviewTransport{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			fixture.commentPosts++
+			fixture.bodies = append(fixture.bodies, body)
+			return github.Comment{ID: 410}, nil
+		},
+		publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			fixture.publishes++
+			// The adapter's refusal rides the deterministic CLI evidence, so
+			// the durable classifier refuses the stage.
+			return github.PRReviewResult{}, gitexec.WithFailureClass(
+				&stubRejection{status: 422, detail: detail}, gitexec.FailureDeterministic)
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			fixture.commentReads++
+			return github.AuditCommentLookup{}, nil
+		},
+		reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+			fixture.reviewLookups++
+			t.Error("a proven refusal ran a review read-back")
+			return github.AuditReviewLookup{}, nil
+		},
+	}
+	var logs bytes.Buffer
+	p := newRetryPublisher(db, transport, clock, &logs)
+	verdict := review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	if fixture.publishes != 1 || fixture.commentPosts != 1 || fixture.commentReads != 0 || fixture.reviewLookups != 0 {
+		t.Fatalf("counts = publish %d, comment post %d, comment read %d, review read %d",
+			fixture.publishes, fixture.commentPosts, fixture.commentReads, fixture.reviewLookups)
+	}
+	key := "review/run=24"
+	marker := MarkerLine(task.ID, store.AuditReview, key)
+	if len(fixture.bodies) != 1 {
+		t.Fatalf("companion bodies = %q", fixture.bodies)
+	}
+	body := fixture.bodies[0]
+	for _, expected := range []string{"APPROVE (round 2)", "https://github.com/org/repo/pull/7",
+		"GitHub refused the review submission (HTTP 422): " + detail, marker} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("companion body missing %q: %s", expected, body)
+		}
+	}
+	for _, forbidden := range []string{"#pullrequestreview-", "publication could not be confirmed",
+		verdict.Summary, "HTTP/1.1", "gh:"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("companion body carried %q: %s", forbidden, body)
+		}
+	}
+	requireAttemptStages(t, db, task.ID, key, map[string]string{
+		store.AuditStageReview: store.AuditAttemptRefused,
+	})
+	row := requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptRefused, 1)
+	if row.Cause != "GitHub refused the review submission (HTTP 422): "+detail ||
+		row.Phase != reviewRefusalPhase {
+		t.Fatalf("persisted refusal = phase %q cause %q", row.Phase, row.Cause)
+	}
+	requireJournalHolds(t, db, task.ID, key)
+	if !strings.Contains(logs.String(), "GitHub refused the review submission (HTTP 422)") {
+		t.Errorf("diagnostic log missing the refusal cause: %s", logs.String())
+	}
+	// Nothing replays across clocks or reconciliation passes: both stages
+	// reached terminal state on the fresh dispatch.
+	clock.Advance(24 * time.Hour)
+	if p.ReconcileDue(ctx) {
+		t.Fatal("a refused milestone came due")
+	}
+	if fixture.publishes != 1 || fixture.commentPosts != 1 || fixture.reviewLookups != 0 {
+		t.Fatalf("reconciliation replayed: publish %d, comment post %d, review read %d",
+			fixture.publishes, fixture.commentPosts, fixture.reviewLookups)
+	}
+}
+
+func TestReviewAuditRefusalDetailStaysSafeAndSaysUnavailable(t *testing.T) {
+	const secret = "ghp_RejectionFixtureSecret"
+	cases := []struct {
+		name, detail, want, forbidden string
+	}{
+		{"redacted structured detail",
+			"request body exceeds limit: Authorization: Bearer " + secret + "\nsecond structured field",
+			"GitHub refused the review submission (HTTP 403):", secret},
+		{"detail unavailable", "", "GitHub refused the review submission (HTTP 403): reason unavailable", "[REDACTED]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			var body string
+			p := newRetryPublisher(db, fullReviewTransport{
+				commentFunc: func(_ context.Context, _ config.Repo, _ int, comment string) (github.Comment, error) {
+					body = comment
+					return github.Comment{ID: 7}, nil
+				},
+				publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+					return github.PRReviewResult{}, gitexec.WithFailureClass(
+						&stubRejection{status: 403, detail: tc.detail}, gitexec.FailureDeterministic)
+				},
+				comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+					return github.AuditCommentLookup{}, nil
+				},
+				reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+					return github.AuditReviewLookup{}, nil
+				},
+			}, newFakeClock(), nil)
+			requirePublisherOK(t, p.EnqueueReview(ctx, task, 25, 1, 7, publisherHead,
+				review.Verdict{Decision: review.Approve}))
+			if !p.dispatchNext(ctx) {
+				t.Fatal("expected the review to be claimed")
+			}
+			if !strings.Contains(body, tc.want) || strings.Contains(body, tc.forbidden) || strings.Contains(body, secret) {
+				t.Fatalf("companion body = %q, want %q without %q", body, tc.want, tc.forbidden)
+			}
+			if status := strings.Index(body, "GitHub refused"); status >= 0 {
+				line := body[status : status+strings.IndexByte(body[status:], '\n')]
+				if strings.ContainsAny(line, "\r\u2028\u2029") || utf8.RuneCountInString(line) > maxCauseRunes+len("...") {
+					t.Fatalf("refusal status unbounded or multiline: %q", line)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewAuditRefusalSurvivesRestartWithoutReplayOrLookup(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	fixture := &refusalCounters{}
+	detail := "Validation Failed. required status check is failing"
+	var commentErrs []error = []error{errors.New("comment venue unavailable"), nil}
+	transport := fullReviewTransport{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			fixture.commentPosts++
+			fixture.bodies = append(fixture.bodies, body)
+			err := commentErrs[min(fixture.commentPosts, len(commentErrs))-1]
+			if err != nil {
+				return github.Comment{}, err
+			}
+			return github.Comment{ID: 411}, nil
+		},
+		publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			fixture.publishes++
+			return github.PRReviewResult{}, gitexec.WithFailureClass(
+				&stubRejection{status: 422, detail: detail}, gitexec.FailureDeterministic)
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			fixture.commentReads++
+			return github.AuditCommentLookup{}, nil
+		},
+		reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+			fixture.reviewLookups++
+			return github.AuditReviewLookup{}, nil
+		},
+	}
+	p := newRetryPublisher(db, transport, clock, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead,
+		review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	key := "review/run=24"
+	requireAttemptStages(t, db, task.ID, key, map[string]string{
+		store.AuditStageReview:  store.AuditAttemptRefused,
+		store.AuditStageComment: store.AuditAttemptDeferred,
+	})
+	refused := requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptRefused, 1)
+	if refused.Phase != reviewRefusalPhase || !exactReviewRefusalEnvelope(refused.Cause) {
+		t.Fatalf("persisted refusal provenance = %+v", refused)
+	}
+	if fixture.publishes != 1 || fixture.commentPosts != 1 {
+		t.Fatalf("fresh dispatch counts = publish %d, comment post %d", fixture.publishes, fixture.commentPosts)
+	}
+	// Restart between the refused review and the companion: the persisted
+	// refusal evidence drives the companion, with no review lookup and no
+	// replay of the refused write.
+	clock.Advance(retryBackoff(1) + time.Second)
+	if !p.ReconcileDue(ctx) {
+		t.Fatal("expected the deferred companion to come due")
+	}
+	if fixture.publishes != 1 || fixture.reviewLookups != 0 {
+		t.Fatalf("reconciliation replayed or looked up: publish %d, review read %d", fixture.publishes, fixture.reviewLookups)
+	}
+	if fixture.commentPosts != 2 || len(fixture.bodies) != 2 {
+		t.Fatalf("comment posts = %d (%q)", fixture.commentPosts, fixture.bodies)
+	}
+	requireAttemptStages(t, db, task.ID, key, map[string]string{
+		store.AuditStageReview: store.AuditAttemptRefused,
+	})
+	for _, expected := range []string{"APPROVE (round 2)",
+		"GitHub refused the review submission (HTTP 422): " + detail} {
+		if !strings.Contains(fixture.bodies[1], expected) {
+			t.Errorf("restarted companion missing %q: %s", expected, fixture.bodies[1])
+		}
+	}
+	if strings.Contains(fixture.bodies[1], "publication could not be confirmed") ||
+		strings.Contains(fixture.bodies[1], "#pullrequestreview-") {
+		t.Errorf("restarted companion kept an unknown status: %s", fixture.bodies[1])
+	}
+	// Stage idempotence: a settled companion never posts again.
+	clock.Advance(24 * time.Hour)
+	if p.ReconcileDue(ctx) {
+		t.Fatal("a settled milestone came due")
+	}
+	if fixture.commentPosts != 2 || fixture.publishes != 1 {
+		t.Fatalf("second pass replayed: publish %d, comment post %d", fixture.publishes, fixture.commentPosts)
+	}
+}
+
+func TestReviewAuditLegacyRefusalStaysUnknownWithoutElevation(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	var reviewLookups, commentPosts int
+	var bodies []string
+	var commentErrs = []error{errors.New("comment venue unavailable"), nil}
+	p := newRetryPublisher(db, fullReviewTransport{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			commentPosts++
+			bodies = append(bodies, body)
+			if err := commentErrs[min(commentPosts, len(commentErrs))-1]; err != nil {
+				return github.Comment{}, err
+			}
+			return github.Comment{ID: 412}, nil
+		},
+		publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			// The legacy adapter shape: a deterministic refusal without the
+			// typed structured rejection evidence.
+			return github.PRReviewResult{}, gitexec.WithFailureClass(
+				errors.New("submit PR review (HTTP 422): Validation Failed. required status check is failing"),
+				gitexec.FailureDeterministic)
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			return github.AuditCommentLookup{}, nil
+		},
+		reviews: func(_ context.Context, _ config.Repo, _ int, _ string, _ string) (github.AuditReviewLookup, error) {
+			reviewLookups++
+			return github.AuditReviewLookup{}, nil
+		},
+	}, clock, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 26, 1, 7, publisherHead,
+		review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"}))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	key := "review/run=26"
+	requireAttemptStages(t, db, task.ID, key, map[string]string{
+		store.AuditStageReview:  store.AuditAttemptRefused,
+		store.AuditStageComment: store.AuditAttemptDeferred,
+	})
+	clock.Advance(retryBackoff(1) + time.Second)
+	if !p.ReconcileDue(ctx) {
+		t.Fatal("expected the deferred companion to come due")
+	}
+	// A legacy refusal is never elevated to a proven POST denial by its
+	// phase or an HTTP token: the companion resolves the outcome through the
+	// review read-back instead.
+	if reviewLookups != 1 || commentPosts != 2 {
+		t.Fatalf("counts = review lookup %d, comment post %d", reviewLookups, commentPosts)
+	}
+	if !strings.Contains(bodies[1], "publication could not be confirmed") ||
+		strings.Contains(bodies[1], "GitHub refused the review submission") {
+		t.Fatalf("legacy refusal was elevated: %s", bodies[1])
+	}
+}
+
+func TestReviewAuditProvenPermissionRefusalIsTerminalNotParked(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	fixture := &refusalCounters{}
+	const detail = "Resource not accessible by integration"
+	p := newRetryPublisher(db, fullReviewTransport{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			fixture.commentPosts++
+			fixture.bodies = append(fixture.bodies, body)
+			return github.Comment{ID: 413}, nil
+		},
+		publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			fixture.publishes++
+			// An explicit permission refusal carries the adapter's
+			// needs_human CLI class; it is still a proven POST refusal and
+			// must terminate instead of parking for an automatic repost.
+			return github.PRReviewResult{}, gitexec.WithFailureClass(
+				&stubRejection{status: 403, detail: detail}, gitexec.FailureNeedsHuman)
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			fixture.commentReads++
+			return github.AuditCommentLookup{}, nil
+		},
+		reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+			fixture.reviewLookups++
+			return github.AuditReviewLookup{}, nil
+		},
+	}, clock, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 27, 1, 7, publisherHead,
+		review.Verdict{Decision: review.Approve}))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected the review to be claimed")
+	}
+	key := "review/run=27"
+	row := requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptRefused, 1)
+	if row.Phase != reviewRefusalPhase ||
+		row.Cause != "GitHub refused the review submission (HTTP 403): "+detail {
+		t.Fatalf("permission refusal = %+v", row)
+	}
+	if fixture.publishes != 1 || fixture.commentPosts != 1 ||
+		fixture.reviewLookups != 0 || fixture.commentReads != 0 {
+		t.Fatalf("counts = publish %d, comment post %d, review read %d, comment read %d",
+			fixture.publishes, fixture.commentPosts, fixture.reviewLookups, fixture.commentReads)
+	}
+	if !strings.Contains(fixture.bodies[0], "GitHub refused the review submission (HTTP 403): "+detail) {
+		t.Fatalf("companion body = %q", fixture.bodies[0])
+	}
+	// Never parked for an automatic repost: no attempt comes due later.
+	clock.Advance(24 * time.Hour)
+	if p.ReconcileDue(ctx) {
+		t.Fatal("a terminal permission refusal came due for repost")
+	}
+	if fixture.publishes != 1 || fixture.commentPosts != 1 {
+		t.Fatalf("permission refusal replayed: publish %d, comment post %d",
+			fixture.publishes, fixture.commentPosts)
+	}
+}
+
+func TestReviewAuditPersistedRefusalRequiresDedicatedPhaseAndExactEnvelope(t *testing.T) {
+	validCause := reviewRefusalPrefix + "422): Validation Failed. required status check is failing"
+	cases := []struct {
+		name, phase, cause string
+	}{
+		{"legacy publish phase", "publish PR review", validCause},
+		{"read-back phase", "audit review read-back", validCause},
+		{"dedicated phase missing separator", reviewRefusalPhase, reviewRefusalPrefix + "422) Validation Failed"},
+		{"dedicated phase non-4xx status", reviewRefusalPhase, "GitHub refused the review submission (HTTP 503): Service Unavailable"},
+		{"dedicated phase empty reason", reviewRefusalPhase, "GitHub refused the review submission (HTTP 422): "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx := t.Context()
+			clock := newFakeClock()
+			event, err := buildReviewMilestone(task, 24, 2, 7, publisherHead,
+				review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"})
+			requirePublisherOK(t, err)
+			crashAfterClaim(t, db, clock, event, []string{store.AuditStageReview, store.AuditStageComment})
+			key := event.Key
+			reviewRow, ok := func() (store.AuditAttempt, bool) {
+				rows, readErr := db.AuditAttemptsFor(ctx, task.ID, key)
+				requirePublisherOK(t, readErr)
+				for _, row := range rows {
+					if row.Stage == store.AuditStageReview {
+						return row, true
+					}
+				}
+				return store.AuditAttempt{}, false
+			}()
+			if !ok {
+				t.Fatal("missing review attempt row")
+			}
+			requirePublisherOK(t, db.RefuseAuditAttempt(ctx, reviewRow, tc.cause, tc.phase, clock.Now()))
+			var bodies []string
+			var posts, lookups int
+			p := newRetryPublisher(db, fullReviewTransport{
+				commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+					posts++
+					bodies = append(bodies, body)
+					return github.Comment{ID: 414}, nil
+				},
+				publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+					t.Error("persisted provenance failure replayed the review write")
+					return github.PRReviewResult{}, nil
+				},
+				comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+					return github.AuditCommentLookup{}, nil
+				},
+				reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+					lookups++
+					return github.AuditReviewLookup{}, nil
+				},
+			}, clock, nil)
+			if !p.ReconcileDue(ctx) {
+				t.Fatal("expected the pending companion to be reconciled")
+			}
+			if lookups != 1 || posts != 1 {
+				t.Fatalf("counts = review lookups %d, comment posts %d", lookups, posts)
+			}
+			if strings.Contains(bodies[0], "GitHub refused the review submission") ||
+				!strings.Contains(bodies[0], "publication could not be confirmed") ||
+				strings.Contains(bodies[0], "#pullrequestreview-") {
+				t.Fatalf("persisted refusal was elevated or claimed: %s", bodies[0])
+			}
+			requireAttempts(t, db, task.ID, key, store.AuditStageReview, store.AuditAttemptRefused, 1)
+		})
+	}
+}
+
+func TestReviewAuditCompanionLookupFailureStaysPendingWithoutPost(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	clock := newFakeClock()
+	event, err := buildReviewMilestone(task, 24, 2, 7, publisherHead,
+		review.Verdict{Decision: review.Approve, Summary: "A reviewer explanation"})
+	requirePublisherOK(t, err)
+	claimed := crashAfterClaim(t, db, clock, event, []string{store.AuditStageReview, store.AuditStageComment})
+	key := event.Key
+	rows, err := db.AuditAttemptsFor(ctx, task.ID, key)
+	requirePublisherOK(t, err)
+	reviewRow, ok := findAttempt(rows, store.AuditStageReview)
+	if !ok {
+		t.Fatal("missing review attempt row")
+	}
+	requirePublisherOK(t, db.RefuseAuditAttempt(ctx, reviewRow,
+		reviewRefusalPrefix+"422): Validation Failed", reviewRefusalPhase, clock.Now()))
+	posts := 0
+	p := newRetryPublisher(db, fullReviewTransport{
+		commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+			posts++
+			return github.Comment{ID: 415}, nil
+		},
+		publish: func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error) {
+			return github.PRReviewResult{}, nil
+		},
+		comments: func(context.Context, config.Repo, int, string) (github.AuditCommentLookup, error) {
+			return github.AuditCommentLookup{}, nil
+		},
+		reviews: func(context.Context, config.Repo, int, string, string) (github.AuditReviewLookup, error) {
+			return github.AuditReviewLookup{}, nil
+		},
+	}, clock, nil)
+	stages, _, ready := p.prepare(ctx, claimed, true)
+	if !ready {
+		t.Fatal("prepared review plan was not ready")
+	}
+	commentStage, ok := findStage(stages, store.AuditStageComment)
+	if !ok {
+		t.Fatal("missing companion stage")
+	}
+	// Cancel the local read context so the persisted attempt lookup fails
+	// during companion preparation; no fallback status may be posted.
+	lookupCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	writeErr := commentStage.write(lookupCtx)
+	if writeErr == nil {
+		t.Fatal("local attempt lookup failure unexpectedly allowed a post")
+	}
+	if classifyOutcome(writeErr) != outcomeDeferred {
+		t.Fatalf("local attempt lookup failure classified as %v", classifyOutcome(writeErr))
+	}
+	if posts != 0 {
+		t.Fatalf("local attempt lookup failure posted a companion: %d", posts)
+	}
+	requireAttempts(t, db, task.ID, key, store.AuditStageComment, store.AuditAttemptPending, 0)
 }
 
 func TestReviewAuditWithIssueOnlyTransportPostsStatus(t *testing.T) {
