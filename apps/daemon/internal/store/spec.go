@@ -54,7 +54,7 @@ func migrateSpecs(tx *Tx) error {
 		result TEXT NOT NULL DEFAULT '{}');
 		CREATE INDEX IF NOT EXISTS task_specs_pending ON task_specs(status,issue_key);
 		CREATE UNIQUE INDEX IF NOT EXISTS task_specs_source ON task_specs(intake_id) WHERE intake_id!='';
-		PRAGMA user_version = 37;`)
+		PRAGMA user_version = 38;`)
 	return err
 }
 

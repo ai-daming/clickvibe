@@ -33,10 +33,17 @@ type publishFile struct {
 	key, name, path, mediaType string
 }
 
-func publishFiles(req intakeagent.Request) []publishFile {
+func publishFiles(req intakeagent.Request, authorized ...map[string]bool) []publishFile {
+	if len(authorized) == 0 {
+		return nil
+	}
+	allow := authorized[0]
 	var files []publishFile
 	for _, turn := range req.Turns {
 		for j, a := range turn.Attachments {
+			if !allow[turn.MessageID+":"+strconv.Itoa(j)] {
+				continue
+			}
 			mediaType := imageTypes[strings.ToLower(filepath.Ext(a.Name))]
 			if len(a.Name) > 255 || strings.IndexFunc(a.Name, unicode.IsControl) >= 0 {
 				mediaType = ""

@@ -34,6 +34,7 @@ type Attachment struct {
 	Name        string `json:"name"`
 	ContentType string `json:"content_type"`
 	DataBase64  string `json:"data_base64,omitempty"`
+	ID          string `json:"id,omitempty"`
 }
 
 // Input is an inbound message from a connector.

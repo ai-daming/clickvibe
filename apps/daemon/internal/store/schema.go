@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 37
+const schemaVersion = 38
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -946,6 +946,11 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 36:
+			if err := migrateV37(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 37:
 			if err := migrateSpecs(tx); err != nil {
 				return err
 			}
@@ -1367,6 +1372,38 @@ func migrateV36(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 36")
+	return err
+}
+
+func migrateV37(tx *Tx) error {
+	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS intake_materials (
+		id TEXT PRIMARY KEY,
+		intake_id TEXT REFERENCES intake_sessions(id) ON DELETE CASCADE,
+		parent_id TEXT REFERENCES intake_materials(id) ON DELETE CASCADE,
+		role TEXT NOT NULL DEFAULT 'original',
+		name TEXT NOT NULL,
+		content_type TEXT NOT NULL DEFAULT '',
+		size INTEGER NOT NULL DEFAULT 0,
+		sha256 TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'received',
+		locator TEXT NOT NULL DEFAULT '',
+		owner TEXT NOT NULL DEFAULT '',
+		repo TEXT NOT NULL DEFAULT '',
+		create_key TEXT NOT NULL DEFAULT '',
+		connector TEXT NOT NULL DEFAULT '',
+		conversation TEXT NOT NULL DEFAULT '',
+		requester TEXT NOT NULL DEFAULT '',
+		upload_key TEXT NOT NULL DEFAULT '',
+		version INTEGER NOT NULL DEFAULT 1,
+		author TEXT NOT NULL DEFAULT '',
+		data BLOB NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_intake_materials_intake ON intake_materials(intake_id, created_at);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_materials_intake_op ON intake_materials(intake_id, upload_key) WHERE intake_id IS NOT NULL;
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_materials_web_op ON intake_materials(owner, create_key, repo COLLATE NOCASE, upload_key) WHERE create_key <> '';
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_intake_materials_channel_op ON intake_materials(connector, conversation, requester, repo COLLATE NOCASE, upload_key) WHERE create_key = '' AND repo <> '';
+	PRAGMA user_version = 37;`)
 	return err
 }
 
