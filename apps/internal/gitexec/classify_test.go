@@ -30,26 +30,39 @@ func TestIsTransientReadFailureRecognizesProductionConnectFailures(t *testing.T)
 	}
 }
 
-// The exact Git records behind #490, taken from Ubuntu production hosts: a
-// fatal access record naming curl's send failure, and mid-transfer RPC
-// records in the curl-code and the structured (curl_result, http_code, sha1)
-// framing, including one embedded in progress lines separated only by CR.
-var productionSendFailures = map[string]string{
+// The exact record seen on the Ubuntu production host behind #490: curl's
+// send-failure cause as a fatal access record, and the same record with a
+// CRLF line ending.
+var incidentSendFailureRecords = map[string]string{
 	"fatal send failure":    "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\n",
-	"rpc curl 55":           "error: RPC failed; curl 55 Send failure: Broken pipe\n",
-	"rpc curl 52":           "error: RPC failed; curl 52 Empty reply from server\n",
-	"rpc curl 92":           "error: RPC failed; curl 92 HTTP/2 stream error\n",
-	"structured curl 55":    "error: RPC failed; curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825\n",
-	"structured curl 52":    "error: RPC failed; curl_result = 52, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825\n",
-	"after CR progress":     "remote: Enumerating objects: 12\rremote: Counting objects: 100%\rerror: RPC failed; curl 55 Send failure: Broken pipe\n",
 	"fatal send failure CR": "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\r\n",
-	"structured curl 28":    "error: RPC failed; curl_result = 28, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825\n",
-	"structured curl 18":    "error: RPC failed; curl_result = 18, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825\n",
-	"structured curl 56":    "error: RPC failed; curl_result = 56, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825\n",
+}
+
+// Synthetic fixtures. The RPC lines imitate Git's "RPC failed; curl N
+// <curl cause>" framing with curl's own cause wording; the structured lines
+// imitate Git's parenthesized "(curl_result = N, http_code = X, sha1 = H)"
+// record with a fixture hash. None of these were observed in production.
+var syntheticRpcRecords = map[string]string{
+	"rpc curl 55":        "error: RPC failed; curl 55 Send failure: Broken pipe\n",
+	"rpc curl 52":        "error: RPC failed; curl 52 Empty reply from server\n",
+	"rpc curl 92":        "error: RPC failed; curl 92 Stream error in the HTTP/2 framing layer\n",
+	"structured curl 55": "error: RPC failed (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 52": "error: RPC failed (curl_result = 52, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 92": "error: RPC failed (curl_result = 92, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 28": "error: RPC failed (curl_result = 28, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 18": "error: RPC failed (curl_result = 18, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
+	"structured curl 56": "error: RPC failed (curl_result = 56, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n",
 }
 
 func TestClassifyEvidenceWaitableForProductionSendFailures(t *testing.T) {
-	for name, stderr := range productionSendFailures {
+	for name, stderr := range incidentSendFailureRecords {
+		t.Run(name, func(t *testing.T) {
+			if got := ClassifyEvidence(stderr); got != FailureWaitable {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", stderr, got, FailureWaitable)
+			}
+		})
+	}
+	for name, stderr := range syntheticRpcRecords {
 		t.Run(name, func(t *testing.T) {
 			if got := ClassifyEvidence(stderr); got != FailureWaitable {
 				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", stderr, got, FailureWaitable)
@@ -61,7 +74,14 @@ func TestClassifyEvidenceWaitableForProductionSendFailures(t *testing.T) {
 // The bounded read retry must fire on the same evidence it classifies as
 // waitable.
 func TestIsTransientReadFailureRecognizesProductionSendFailures(t *testing.T) {
-	for name, stderr := range productionSendFailures {
+	for name, stderr := range incidentSendFailureRecords {
+		t.Run(name, func(t *testing.T) {
+			if !IsTransientReadFailure(stderr) {
+				t.Fatalf("IsTransientReadFailure(%q) = false, want true: the bounded read retry would never fire", stderr)
+			}
+		})
+	}
+	for name, stderr := range syntheticRpcRecords {
 		t.Run(name, func(t *testing.T) {
 			if !IsTransientReadFailure(stderr) {
 				t.Fatalf("IsTransientReadFailure(%q) = false, want true: the bounded read retry would never fire", stderr)
@@ -70,26 +90,32 @@ func TestIsTransientReadFailureRecognizesProductionSendFailures(t *testing.T) {
 	}
 }
 
-// A bare "RPC failed" record and unlisted curl codes carry no concrete
-// cause: neither is waitable evidence on its own. Misleading operands are
-// masked before any pattern sees them, so quoted text cannot forge the
-// structured framing either. A concrete send-failure cause beside a stronger
-// veto keeps the veto.
-func TestClassifyEvidenceSendFailureNakedAndMisleading(t *testing.T) {
+// Git's own progress output is separated by bare CR. A record following such
+// progress is still read: the RPC record carries Git's framing inside the
+// glued line, and a fatal access record ends the line. Bytes that arrive
+// over the remote sideband are another matter: Git prefixes every sideband
+// line with "remote: ", so arbitrary remote text, bare CR included, stays
+// inside a dropped remote line and cannot forge a trusted record.
+func TestClassifyEvidenceProgressAndRemoteBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, stderr string
 		want         FailureClass
 	}{
-		{"naked rpc failed", "error: RPC failed\n", FailureDeterministic},
-		{"unlisted curl code", "error: RPC failed; curl 35 SSL connect error\n", FailureDeterministic},
-		{"send failure only part of the line", "error: Send failure: Broken pipe was recorded for this ref\n", FailureDeterministic},
-		{"framing in a quoted operand", "error: refname 'RPC failed; curl_result = 55, http_code = 200, sha1 = abc' is ambiguous\n", FailureDeterministic},
-		{"send failure in a quoted URL", "fatal: unable to access 'https://github.com/Send-failure-Broken-pipe': The requested URL returned error: 404\n", FailureDeterministic},
-		{"curl code in a quoted URL", "fatal: unable to access 'https://github.com/RPC-failed-curl-55': The requested URL returned error: 404\n", FailureDeterministic},
-		{"http_code alone is not evidence", "error: RPC failed; http_code = 200, sha1 = abc\n", FailureDeterministic},
-		{"needs human beats send failure", "fatal: Authentication failed for 'https://github.com/ai-daming/clickvibe.git/'\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\n", FailureNeedsHuman},
-		{"deterministic beats send failure", "fatal: couldn't find remote ref refs/heads/missing\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\n", FailureDeterministic},
-		{"arbitrary remote line ignored", "remote: warning: Send failure: Broken pipe\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 404\n", FailureDeterministic},
+		{
+			"rpc record after local CR progress",
+			"Receiving objects:  50% (12/24)\rerror: RPC failed; curl 55 Send failure: Broken pipe\n",
+			FailureWaitable,
+		},
+		{
+			"remote sideband cannot smuggle a send failure over CR",
+			"remote: hello\rSend failure: Broken pipe\n",
+			FailureDeterministic,
+		},
+		{
+			"remote sideband cannot smuggle an RPC record over CR",
+			"remote: hello\rRPC failed; curl 55 Send failure: Broken pipe\n",
+			FailureDeterministic,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ClassifyEvidence(tc.stderr); got != tc.want {
@@ -99,6 +125,43 @@ func TestClassifyEvidenceSendFailureNakedAndMisleading(t *testing.T) {
 	}
 }
 
+// A bare "RPC failed" record and unlisted curl codes carry no concrete
+// cause: neither is waitable evidence on its own. The trusted forms need
+// Git's own field layout, so arbitrary prose, an RPC failure naming a
+// different code, and a curl_result number without the full parenthesized
+// result/status/SHA record are all data. Misleading operands are masked
+// before any pattern sees them, so quoted text cannot forge the framing
+// either. A concrete transport cause beside a stronger veto keeps the veto.
+func TestClassifyEvidenceSendFailureNakedAndMisleading(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         FailureClass
+	}{
+		{"naked rpc failed", "error: RPC failed\n", FailureDeterministic},
+		{"unlisted curl code", "error: RPC failed; curl 35 SSL connect error\n", FailureDeterministic},
+		{"different code before a waitable one", "error: RPC failed; curl 35 SSL connect error, later curl 55\n", FailureDeterministic},
+		{"send failure only part of the line", "error: Send failure: Broken pipe was recorded for this ref\n", FailureDeterministic},
+		{"prose naming curl_result", "error: the reflog entry mentions curl_result = 55, from an earlier run\n", FailureDeterministic},
+		{"prose naming an incomplete record", "error: summary (curl_result = 92, http_code = 0) but no SHA1 and no RPC framing\n", FailureDeterministic},
+		{"prose with a late curl token", "error: RPC failed was logged; a bare curl 55 token follows here\n", FailureDeterministic},
+		{"framing in a quoted operand", "error: refname 'RPC failed (curl_result = 55, http_code = 200, sha1 = abc)' is ambiguous\n", FailureDeterministic},
+		{"send failure in a quoted URL", "fatal: unable to access 'https://github.com/Send-failure-Broken-pipe': The requested URL returned error: 404\n", FailureDeterministic},
+		{"curl code in a quoted URL", "fatal: unable to access 'https://github.com/RPC-failed-curl-55': The requested URL returned error: 404\n", FailureDeterministic},
+		{"http_code alone is not evidence", "error: RPC failed (http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n", FailureDeterministic},
+		{"unlisted result code in a record", "error: RPC failed (curl_result = 35, http_code = 0, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n", FailureDeterministic},
+		{"needs human beats send failure", "fatal: Authentication failed for 'https://github.com/ai-daming/clickvibe.git/'\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\n", FailureNeedsHuman},
+		{"certificate beats rpc send failure", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': server certificate verification failed. CAfile: /etc/ssl/certs/ca-certificates.crt CRLfile: none\nerror: RPC failed; curl 55 Send failure: Broken pipe\n", FailureNeedsHuman},
+		{"deterministic beats send failure", "fatal: couldn't find remote ref refs/heads/missing\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': Send failure: Broken pipe\n", FailureDeterministic},
+		{"deterministic config beats structured record", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': malformed proxy\nerror: RPC failed (curl_result = 55, http_code = 200, sha1 = 8efb43f939fd54c106910c5a861c8b01d6eec825)\n", FailureDeterministic},
+		{"arbitrary remote line ignored", "remote: warning: Send failure: Broken pipe\nfatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 404\n", FailureDeterministic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyEvidence(tc.stderr); got != tc.want {
+				t.Fatalf("ClassifyEvidence(%q) = %q, want %q", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
 func TestClassifyEvidenceWaitableForProductionConnectFailures(t *testing.T) {
 	for name, stderr := range productionConnectFailures {
 		t.Run(name, func(t *testing.T) {

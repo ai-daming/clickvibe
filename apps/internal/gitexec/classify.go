@@ -113,16 +113,23 @@ var (
 		regexp.MustCompile(`(?i)^send failure: broken pipe$`),
 		// The peer answered with nothing, or dropped the transfer mid-read.
 		regexp.MustCompile(`(?i)^empty reply from server$`),
+		// An abnormal HTTP/2 stream closure in curl's own wording for
+		// CURLE_HTTP2 (curl_easy_strerror), which a fatal access record
+		// carries as its cause.
+		regexp.MustCompile(`(?i)^stream error in the http/2 framing layer$`),
 		regexp.MustCompile(`(?i)^openssl ssl_read: unexpected eof reading, errno \d+$`),
-		// RPC failure only with concrete curl evidence; a bare "RPC failed"
-		// record is never waitable evidence on its own. The codes are the ones
-		// whose causes resolve by waiting: truncated transfer (18), low-speed
-		// abort (28), receive failure (56), send failure (55), empty reply
-		// (52) and an HTTP/2 stream error (92).
-		regexp.MustCompile(`(?i)rpc failed.*\bcurl (?:18|28|52|55|56|92)\b`),
-		// The same evidence in Git's structured framing: the record carries
-		// the result and status together, and the result code alone decides.
-		regexp.MustCompile(`(?i)\bcurl_result = (?:18|28|52|55|56|92)(?:,|\))`),
+		// RPC failure only with concrete curl evidence in Git's own field
+		// layout, "RPC failed; curl N <cause>"; a bare "RPC failed" record,
+		// a different code in that field, or a curl token anywhere later in
+		// the line is never waitable evidence on its own. The codes are the
+		// ones whose causes resolve by waiting: truncated transfer (18),
+		// low-speed abort (28), receive failure (56), send failure (55),
+		// empty reply (52) and an HTTP/2 stream error (92).
+		regexp.MustCompile(`(?i)rpc failed; curl (?:18|28|52|55|56|92)\b`),
+		// The same evidence in Git's parenthesized result/status/SHA record;
+		// all three fields in place and a 40-hex SHA1 make it Git's own
+		// structured evidence, and the result code alone decides.
+		regexp.MustCompile(`(?i)\(curl_result = (?:18|28|52|55|56|92), http_code = \d+, sha1 = [0-9a-f]{40}\)`),
 	}
 
 	// The GitHub CLI folds a whole line before classification, so its
@@ -147,11 +154,13 @@ var (
 
 // ClassifyEvidence classifies the stderr of a failed Git command. Git frames
 // one failure per line, so each masked, normalized line is read on its own.
-// Progress lines are separated by bare CR, so CR is a line boundary too: a
-// failure record after progress output is still read on its own.
+// A trailing CR (a CRLF line ending) is trimmed; a bare CR does not split a
+// line, so Git progress output glued to a record stays one line, and remote
+// sideband text, which Git prefixes with "remote: ", cannot split into a
+// new trusted record.
 func ClassifyEvidence(stderr string) FailureClass {
 	var found classes
-	for _, line := range strings.Split(normalizeDiagnostics(maskEvidence(crToLines(stderr))), "\n") {
+	for _, line := range strings.Split(normalizeDiagnostics(maskEvidence(stderr)), "\n") {
 		if line == "" {
 			continue
 		}
@@ -232,13 +241,6 @@ func ClassifyCLIEvidence(stderr string) FailureClass {
 		found.add(FailureWaitable)
 	}
 	return found.strongest()
-}
-
-// crToLines turns CR line boundaries into newlines, so Git progress output
-// separated only by CR never glues a failure record to a preceding line.
-func crToLines(stderr string) string {
-	s := strings.ReplaceAll(stderr, "\r\n", "\n")
-	return strings.ReplaceAll(s, "\r", "\n")
 }
 
 func statusCodes(re *regexp.Regexp, text string) []int {
