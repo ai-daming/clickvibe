@@ -18,6 +18,10 @@ import (
 // feishu-bridge intake) to the same answer for the same Git fetch failure:
 // the returned error carries the strongest class its usable stderr evidence
 // proves. Keep this table byte-identical across the two packages.
+// brokenPipeFetchStderr is the issue #490 transport record: the peer
+// dropped the transfer mid-write.
+const brokenPipeFetchStderr = "fatal: unable to access 'https://github.com/ai-daming/clickvibe': Send failure: Broken pipe"
+
 var gitFetchClassCases = []struct {
 	name      string
 	stderr    string
@@ -34,6 +38,12 @@ var gitFetchClassCases = []struct {
 	{"connection refused", "fatal: unable to access 'https://github.com': Failed to connect to github.com port 443 after 21 ms: Connection refused\n", 128, true, false, true, gitexec.FailureWaitable},
 	{"empty reply", "fatal: unable to access 'https://github.com': Empty reply from server\n", 128, true, false, true, gitexec.FailureWaitable},
 	{"openssl read eof", "fatal: unable to access 'https://github.com': OpenSSL SSL_read: Unexpected EOF reading, errno 0\n", 128, true, false, true, gitexec.FailureWaitable},
+	// Issue #490: mid-write transport interruptions, in the direct and
+	// RPC/curl-wrapped records, wait like any other transient read.
+	{"send failure broken pipe", "fatal: unable to access 'https://github.com/ai-daming/clickvibe': Send failure: Broken pipe\n", 128, true, false, true, gitexec.FailureWaitable},
+	{"rpc failed curl 55 broken pipe", "error: RPC failed; curl 55 Send failure: Broken pipe\n", 128, true, false, true, gitexec.FailureWaitable},
+	{"rpc failed curl 52 empty reply", "error: RPC failed; curl 52 Empty reply from server\n", 128, true, false, true, gitexec.FailureWaitable},
+	{"rpc failed curl 92 http2 stream", "error: RPC failed; curl 92 HTTP/2 stream 7 was not closed cleanly: CANCEL (err 8)\n", 128, true, false, true, gitexec.FailureWaitable},
 	// Only a human can repair this.
 	{"credentials prompt disabled", "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n", 128, true, false, true, gitexec.FailureNeedsHuman},
 	// No usable evidence, so the failure carries no class at all.
@@ -147,4 +157,78 @@ exit 0
 			t.Fatalf("a budget expiring in the backoff carries class %q, %t; want %q, true", class, ok, gitexec.FailureWaitable)
 		}
 	})
+}
+
+// TestPrepareBrokenPipeRetriesToFreshSnapshot seeds a warm snapshot, advances
+// the local remote branch, injects one Broken pipe transport record on the
+// first fetch and lets the retry run real Git. The prepared snapshot must
+// carry the newer content from the exact fresh SHA with exactly two fetch
+// attempts, not the seeded stale snapshot.
+func TestPrepareBrokenPipeRetriesToFreshSnapshot(t *testing.T) {
+	requireGit(t)
+	bare := initOrigin(t)
+	p := NewPiAgent(PiOptions{WorkCacheDir: t.TempDir(), FetchMinInterval: time.Hour})
+	p.githubRepo = func(string) string { return bare }
+
+	snap, cleanup, err := p.prepare(t.Context(), "acme/app", "v2", "")
+	if err != nil {
+		t.Fatalf("seed prepare: %v", err)
+	}
+	if got := readSnapshotFile(t, snap, "README.md"); got != "hello" {
+		t.Fatalf("seed snapshot content = %q, want hello", got)
+	}
+	cleanup()
+
+	pushBranchContent(t, bare, "v2", "updated", false)
+	freshSHA := fixtureGitOutput(t, bare, "rev-parse", "refs/heads/v2")
+
+	dir := t.TempDir()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRealGitWrapper(t, dir, realGit)
+	script := `#!/bin/sh
+if [ "$7" = fetch ]; then
+	if [ ! -e "${0%/*}/attempts" ]; then
+		printf 'fetch\n' >> "${0%/*}/attempts"
+		printf '%s\n' 'error: RPC failed; curl 55 Send failure: Broken pipe' >&2
+		exit 128
+	fi
+	printf 'fetch\n' >> "${0%/*}/attempts"
+fi
+exec "${0%/*}/real-git" "$@"
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	fresh, freshCleanup, err := p.prepareBranch(t.Context(), "acme/app", "v2", "", true)
+	if err != nil {
+		t.Fatalf("explicit prepare after one broken pipe: %v", err)
+	}
+	defer freshCleanup()
+	if got := readSnapshotFile(t, fresh, "README.md"); got != "updated" {
+		t.Fatalf("fresh snapshot content = %q, want updated", got)
+	}
+	attempts, err := os.ReadFile(filepath.Join(dir, "attempts"))
+	if err != nil || string(attempts) != "fetch\nfetch\n" {
+		t.Fatalf("fetch attempts = %q, err = %v, want two fetches", attempts, err)
+	}
+	if got := fixtureGitOutput(t, filepath.Join(p.cacheDir, "acme__app", "repo.git"), "rev-parse", "refs/heads/v2"); got != freshSHA {
+		t.Fatalf("cached branch = %s, want fresh SHA %s", got, freshSHA)
+	}
+}
+
+func fixtureGitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv("")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
