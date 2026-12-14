@@ -95,6 +95,46 @@ type OutboundPayload struct {
 	// retries keep the same payload and stable Feishu UUID per the generic
 	// outbox policy and are never reinterpreted as unsent.
 	WaitNoticeDispatching bool `json:"wait_notice_dispatching,omitempty"`
+	// RemoteArtifact carries the metadata of one per-item artifact reply
+	// (issue #506): the daemon session, node and repo it belongs to, the
+	// session's original requester and the material id/name/content type.
+	// It never carries bytes; content is read from the daemon at dispatch.
+	RemoteArtifact *RemoteArtifact `json:"remote_artifact,omitempty"`
+	// RemoteArtifactKind / RemoteArtifactResource are the dispatch journal
+	// written atomically with the first attempt by ClaimRemoteArtifactDispatch:
+	// the claimed payload kind ("text", "image", "file") and its exact
+	// value (rendered text or resource key) a restarted process verifies
+	// read-only instead of re-sending.
+	RemoteArtifactKind     string `json:"remote_artifact_kind,omitempty"`
+	RemoteArtifactResource string `json:"remote_artifact_resource,omitempty"`
+	// RemoteArtifactReceipt is the terminal transport state ("delivered",
+	// "failed", "unknown") the Daemon still has to be told about;
+	// RemoteArtifactReported marks that report as done. Both survive
+	// restarts, so receipts are re-reported without any Feishu replay.
+	RemoteArtifactReceipt  string `json:"remote_artifact_receipt,omitempty"`
+	RemoteArtifactReported bool   `json:"remote_artifact_reported,omitempty"`
+	// RemoteArtifactRetries counts the single automatic retry of a daemon-
+	// confirmed failed artifact row; RemoteArtifactRetryNotBeforeMS delays
+	// it past the original failure so a restart continues the same attempt.
+	RemoteArtifactRetries          int   `json:"remote_artifact_retries,omitempty"`
+	RemoteArtifactRetryNotBeforeMS int64 `json:"remote_artifact_retry_not_before_ms,omitempty"`
+	// RemoteIntakeNotice marks a one-shot failure/unknown notice row so its
+	// own failure can never queue another notice (no recursion).
+	RemoteIntakeNotice bool `json:"remote_intake_notice,omitempty"`
+}
+
+// RemoteArtifact is one per-item artifact reply's durable metadata.
+// SessionID is the daemon intake session, NodeID the owning daemon node,
+// Repo the session repository, Requester the session's original requester;
+// ID/Name/ContentType mirror the intake material.
+type RemoteArtifact struct {
+	SessionID   string `json:"session_id"`
+	NodeID      string `json:"node_id"`
+	Repo        string `json:"repo"`
+	Requester   string `json:"requester"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
 }
 
 // WaitNoticeJournal is the durable episode identity of one wait-notice row.
@@ -2661,7 +2701,7 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // refused without ever being marked sent, and a sent-empty recovery state
 // can never exist or be upgraded.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
-	return s.completeOutbox(ctx, key, messageID, false, 0, 0, threadID...)
+	return s.completeOutbox(ctx, key, messageID, false, 0, 0, "", threadID...)
 }
 
 // CompleteOutboxCreate records one confirmed message creation together with
@@ -2672,7 +2712,7 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 // remote_created_at column receives the server fact, and only when the
 // receipt carried a usable timestamp.
 func (s *Store) CompleteOutboxCreate(ctx context.Context, key, messageID, threadID string, sentAtMS int64) error {
-	return s.completeOutbox(ctx, key, messageID, false, 0, sentAtMS, threadID)
+	return s.completeOutbox(ctx, key, messageID, false, 0, sentAtMS, "", threadID)
 }
 
 // CompleteRemoteIntakeReply durably records a Feishu acknowledgement and
@@ -2681,10 +2721,23 @@ func (s *Store) CompleteRemoteIntakeReply(ctx context.Context, key, messageID, t
 	if !strings.HasPrefix(key, RemoteIntakeReplyPrefix) || strings.TrimSpace(messageID) == "" {
 		return ErrConflict
 	}
-	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, 0, threadID)
+	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, 0, "", threadID)
 }
 
-func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS, createdSentAtMS int64, threadID ...string) error {
+// CompleteRemoteIntakeArtifactReply records the Feishu acknowledgement and,
+// for artifact rows, the delivered per-item receipt in the same transaction,
+// leaving no window where a sent row lacks its durable receipt.
+func (s *Store) CompleteRemoteIntakeArtifactReply(ctx context.Context, key, messageID, threadID string, sentAtMS int64, receipt string) error {
+	if !strings.HasPrefix(key, RemoteIntakeReplyPrefix) || strings.TrimSpace(messageID) == "" {
+		return ErrConflict
+	}
+	if receipt != "" && receipt != RemoteArtifactDelivered {
+		return fmt.Errorf("remote artifact completion receipt %q is not %q", receipt, RemoteArtifactDelivered)
+	}
+	return s.completeOutbox(ctx, key, messageID, true, sentAtMS, 0, receipt, threadID)
+}
+
+func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remote bool, sentAtMS, createdSentAtMS int64, receipt string, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
@@ -2747,6 +2800,11 @@ func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remot
 					}
 				}
 			}
+			if receipt != "" {
+				if err := stampRemoteArtifactReceiptTx(tx, key, item.Payload, receipt); err != nil {
+					return err
+				}
+			}
 			return nil
 		case OutboxParked:
 			return fmt.Errorf("%w: outbox %s is parked past the retry deadline", ErrConflict, key)
@@ -2768,6 +2826,11 @@ func (s *Store) completeOutbox(ctx context.Context, key, messageID string, remot
 		}
 		if affected != 1 {
 			return fmt.Errorf("%w: outbox %s changed concurrently", ErrConflict, key)
+		}
+		if receipt != "" {
+			if err := stampRemoteArtifactReceiptTx(tx, key, item.Payload, receipt); err != nil {
+				return err
+			}
 		}
 		if item.Root && item.IssueKey != "" {
 			binding, err := readBindingTx(tx, item.IssueKey)

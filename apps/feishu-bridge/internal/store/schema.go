@@ -248,6 +248,22 @@ CREATE TABLE IF NOT EXISTS wait_cause_groups (
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS remote_spec_watches (
+	session_id TEXT PRIMARY KEY,
+	node_id TEXT NOT NULL,
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	root_message_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	requester TEXT NOT NULL DEFAULT '',
+	issue_key TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_spec_watch_topic
+	ON remote_spec_watches (bot, chat_id, root_message_id);
 `
 
 // ensureWaitCauseGroupsSchema re-applies the wait_cause_groups DDL inside

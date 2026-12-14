@@ -86,6 +86,12 @@ func Apply(ctx context.Context, tx *store.Tx, id, action, channel string, raw []
 		}
 		switch task.State {
 		case store.NeedsInput:
+			if handled, specErr := tx.ResumeManualSpec(task, text, channel); specErr != nil || handled {
+				if specErr != nil {
+					return store.Task{}, specErr
+				}
+				return tx.Task(id)
+			}
 			attentionKind = KindNeedsInput
 			retainSlot, err = tx.HasRunningWorkers(id)
 			if err != nil {

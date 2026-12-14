@@ -351,7 +351,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 		// next-attempt times; parked external waits that are not yet due stay
 		// out of both admission passes.
 		now := time.Now().UTC()
-		candidatesCond := deferredCond + trackedCond + externalWaitDueGate
+		candidatesCond := deferredCond + trackedCond + externalWaitDueGate + specAdmissionGate
 		candidatesArgs := append(append(deferredArgs, trackedArgs...), ns(now))
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
@@ -460,6 +460,9 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	// listing this task until progress, a pause or a cause change ends it.
 	selected.ExternalWait = nil
 	selected.WaitDue = time.Time{}
+	if _, err := tx.Exec(`UPDATE task_specs SET status='admitted' WHERE issue_key=? AND status='ready' AND create_only=0`, selected.IssueKey); err != nil {
+		return Task{}, err
+	}
 	if err := tx.SaveTask(&selected); err != nil {
 		return Task{}, err
 	}

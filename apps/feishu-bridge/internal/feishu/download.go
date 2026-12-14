@@ -242,13 +242,17 @@ func canonicalImageExt(mime string) (string, bool) {
 	return "", false
 }
 
-// Download streams the message resource (image or file) to destDir with
-// bounded reads (never buffering the full body in memory), safe filenames and
-// path segments that cannot traverse, an atomic temp+rename write and cleanup
-// on failure. Image resources are content-sniffed and saved with a canonical
-// image extension; mislabeled non-image bytes are refused. The filename is
-// prefixed with a digest of the file key so repeated attachments with the
-// same display name never overwrite each other.
+// Download streams the message resource (image, file, audio voice note or
+// media screen recording) to destDir with bounded reads (never buffering the
+// full body in memory), safe filenames and path segments that cannot
+// traverse, an atomic temp+rename write and cleanup on failure. Image
+// resources are content-sniffed and saved with a canonical image extension;
+// mislabeled non-image bytes are refused. Audio and media resources are
+// content-sniffed to record an honest ContentType and a matching extension,
+// with deterministic default names (voice-note.opus / screen-recording.mp4)
+// when no display name exists. The filename is prefixed with a digest of the
+// file key so repeated attachments with the same display name never
+// overwrite each other.
 func (c *Client) Download(ctx context.Context, messageID string, resource Resource, destDir string, maxBytes int64) (Attachment, error) {
 	const op = "feishu download"
 	if messageID == "" {
@@ -263,7 +267,9 @@ func (c *Client) Download(ctx context.Context, messageID string, resource Resour
 	if !validResourceSegment(resource.Key) {
 		return Attachment{}, fmt.Errorf("%s: unsafe resource key", op)
 	}
-	if resource.Kind != "image" && resource.Kind != "file" {
+	switch resource.Kind {
+	case "image", "file", "audio", "media":
+	default:
 		return Attachment{}, fmt.Errorf("%s: unsupported resource kind", op)
 	}
 	if destDir == "" {
@@ -279,8 +285,15 @@ func (c *Client) Download(ctx context.Context, messageID string, resource Resour
 	}
 
 	// Segments are strictly validated above, so the URL cannot be diverted.
+	// The transport-level type parameter is "image" or "file": Feishu serves
+	// voice notes and screen recordings through type=file; the business
+	// Kind on the returned Attachment keeps the finer audio/media shape.
+	resourceType := "file"
+	if resource.Kind == "image" {
+		resourceType = "image"
+	}
 	u := fmt.Sprintf("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
-		strings.TrimRight(c.domain, "/"), messageID, resource.Key, url.QueryEscape(resource.Kind))
+		strings.TrimRight(c.domain, "/"), messageID, resource.Key, url.QueryEscape(resourceType))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return Attachment{}, fmt.Errorf("%s: bad request", op)
@@ -306,7 +319,24 @@ func (c *Client) Download(ctx context.Context, messageID string, resource Resour
 	if err := os.Chmod(destDir, 0o700); err != nil {
 		return Attachment{}, fmt.Errorf("%s: %w", op, err)
 	}
-	name := safeFilename(resource.Name, resource.Key)
+	base := resource.Name
+	switch resource.Kind {
+	case "audio":
+		if base == "" {
+			// Feishu voice notes are Opus audio and carry no display name.
+			base = "voice-note.opus"
+		}
+	case "media":
+		if base == "" {
+			// A screen recording without a display name still deserves a
+			// recognizable default instead of attachment.bin.
+			base = "screen-recording.mp4"
+		}
+	}
+	name := safeFilename(base, resource.Key)
+	// contentType records the sniffed payload type of audio/media downloads;
+	// image/file downloads leave it empty.
+	contentType := ""
 
 	tmp, err := os.CreateTemp(destDir, ".download-*")
 	if err != nil {
@@ -356,6 +386,33 @@ func (c *Client) Download(ctx context.Context, messageID string, resource Resour
 			return Attachment{}, ErrNotRealImage
 		}
 		name = enforceExtension(name, ext)
+	} else if resource.Kind == "audio" || resource.Kind == "media" {
+		// Sniff the real content so the attachment records an honest media
+		// type and keeps an extension matching the payload, not just its
+		// display name.
+		f, err := os.Open(tmpName)
+		if err != nil {
+			cleanup()
+			return Attachment{}, fmt.Errorf("%s: %w", op, err)
+		}
+		br := bufio.NewReader(f)
+		head, err := br.Peek(sniffLen)
+		_ = f.Close()
+		if err != nil && err != io.EOF {
+			cleanup()
+			return Attachment{}, fmt.Errorf("%s: sniff", op)
+		}
+		sniffed := http.DetectContentType(head)
+		if sniffed == "application/ogg" {
+			// Go's sniffer labels every Ogg container application/ogg; a
+			// Feishu voice note is Opus audio payload, so record the honest
+			// audio type instead.
+			sniffed = "audio/ogg"
+		}
+		contentType = sniffed
+		if ext, ok := avExtension(contentType); ok {
+			name = enforceExtension(name, ext)
+		}
 	}
 
 	if err := tmp.Close(); err != nil {
@@ -367,7 +424,28 @@ func (c *Client) Download(ctx context.Context, messageID string, resource Resour
 		os.Remove(tmpName)
 		return Attachment{}, fmt.Errorf("%s: %w", op, err)
 	}
-	return Attachment{Path: dest, Name: name, Kind: resource.Kind, Size: size}, nil
+	return Attachment{Path: dest, Name: name, Kind: resource.Kind, Size: size, ContentType: contentType}, nil
+}
+
+// avExtension maps sniffed audio/video media types to canonical file
+// extensions. Types outside this table keep the resource's own extension —
+// no guessing. audio/ogg (the Feishu voice-note container) is deliberately
+// absent so a voice note keeps its .opus default instead of being renamed
+// to .ogg.
+func avExtension(mime string) (string, bool) {
+	switch {
+	case strings.HasPrefix(mime, "video/mp4"):
+		return ".mp4", true
+	case strings.HasPrefix(mime, "video/webm"):
+		return ".webm", true
+	case strings.HasPrefix(mime, "video/quicktime"):
+		return ".mov", true
+	case strings.HasPrefix(mime, "audio/mpeg"):
+		return ".mp3", true
+	case strings.HasPrefix(mime, "audio/wav"), strings.HasPrefix(mime, "audio/x-wav"):
+		return ".wav", true
+	}
+	return "", false
 }
 
 // enforceExtension makes the stored filename end with the canonical sniffed

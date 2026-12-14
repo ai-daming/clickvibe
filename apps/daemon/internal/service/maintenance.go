@@ -128,6 +128,12 @@ func (m Maintenance) sweepStorage(ctx context.Context, now time.Time) {
 	if _, err := m.Repos.Store.DeleteExpiredWebSessions(ctx, now); err != nil && ctx.Err() == nil {
 		log.Printf("expire web sessions: %v", err)
 	}
+	if err := m.Repos.Store.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.DeleteUnboundMaterials(now.Add(-agentTempRetention).UnixMilli())
+		return err
+	}); err != nil && ctx.Err() == nil {
+		log.Printf("expire unbound intake uploads: %s", github.SummarizeDiagnostic(err.Error()))
+	}
 	m.sweepAgentStorage(ctx, now)
 	m.sweepSocketBuckets(ctx)
 }

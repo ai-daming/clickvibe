@@ -94,29 +94,25 @@ func (a *ClaudeAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	defer cleanup()
 
-	out, err := a.invoke(ctx, phase, snap, req.checkRepo, req.reportProgress, req.Observe, func(scope *codexScope) []codexInput {
-		scoped, skipped, images := scope.attachments(req, a.attachmentDir)
-		prompt := buildIntakePrompt(scoped, skipped, protocols)
-		prompt += "\n只能使用 Read、Grep、Glob 只读工具。仓库路径相对于快照根目录；文本附件内容直接附在下文，截图作为图像直接提供。"
-		aliases := make([]string, 0, len(scope.files))
-		for alias := range scope.files {
-			aliases = append(aliases, alias)
-		}
-		sort.Strings(aliases)
-		for _, alias := range aliases {
-			prompt += "\n\n[" + alias + " 原文]\n" + scope.files[alias]
-		}
-		return append([]codexInput{{Type: "text", Text: prompt}}, images...)
-	})
+	run := func(ctx context.Context, hint string) ([]byte, error) {
+		return a.invoke(ctx, phase, snap, req.checkRepo, req.reportProgress, req.Observe, func(scope *codexScope) []codexInput {
+			scoped, skipped, images := scope.attachments(req, a.attachmentDir)
+			prompt := buildIntakePrompt(scoped, skipped, protocols)
+			prompt += "\n只能使用 Read、Grep、Glob 只读工具。仓库路径相对于快照根目录；文本附件内容直接附在下文，截图作为图像直接提供。"
+			aliases := make([]string, 0, len(scope.files))
+			for alias := range scope.files {
+				aliases = append(aliases, alias)
+			}
+			sort.Strings(aliases)
+			for _, alias := range aliases {
+				prompt += "\n\n[" + alias + " 原文]\n" + scope.files[alias]
+			}
+			return append([]codexInput{{Type: "text", Text: prompt + hint}}, images...)
+		})
+	}
+	res, err := runIntakeResult(ctx, run, req)
 	if err != nil {
 		return Result{}, err
-	}
-	res, err := parseIntakePhaseResult(out, req.phase)
-	if err != nil {
-		return Result{}, claudeFailure(phase, "invalid result JSON")
-	}
-	if err := validatePhaseResult(res, req); err != nil {
-		return Result{}, claudeFailure(phase, "result violates the intake contract")
 	}
 	if res.Intent == IntentAlreadySatisfied {
 		if err := verifyPreflightEvidence(snap, res.PreflightEvidence); err != nil {

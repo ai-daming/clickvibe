@@ -111,6 +111,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		return
 	}
 
+	// Remote-intake rows (assistant text and per-item artifacts, issue
+	// #506) have their own gated, verify-before-replay delivery; the generic
+	// begin/send path below never sees them.
+	if strings.HasPrefix(item.Key, store.RemoteIntakeReplyPrefix) && !item.Root {
+		a.deliverRemoteIntake(ctx, item, client, route, &p)
+		return
+	}
+
 	if target := p.LeadReply; target != nil {
 		binding, err := a.Store.BindingByDaemonTask(ctx, target.NodeID, target.TaskID)
 		if err != nil {

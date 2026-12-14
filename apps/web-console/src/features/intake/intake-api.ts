@@ -1,4 +1,5 @@
-import { getJson, writeJson } from '@/lib/http'
+import { type ApiFailure, networkFailure, parseDaemonError, redactSecrets, toSingleLine } from '@/lib/api-error'
+import { daemonAcceptHeaders, getJson, writeJson } from '@/lib/http'
 
 export interface Run {
   phase: string
@@ -19,17 +20,73 @@ export interface Session {
   repo: string
   revision: number
   status: string
-  messages?: {
-    id: string
-    role: 'user' | 'assistant'
-    text: string
-    attachments?: { name: string }[]
-  }[]
+  messages?: SessionMessage[]
   actions?: string[]
+  spec_enabled?: boolean
+  decisions?: Array<Partial<InputDecision> & { kind: string; basis: string; revoked_by?: string }>
+  spec_status?: string
+  spec_summary?: string
+  spec_question?: string
+  create_only?: boolean
   issue_key?: string
   issue_url?: string
   error?: string
   runs?: Run[]
+}
+
+export interface MessageAttachment {
+  id?: string
+  name: string
+  content_type?: string
+  delivery_state?: string
+  delivered_message_id?: string
+}
+
+export interface SessionMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  version?: number
+  sequence?: number
+  parent_message_id?: string
+  replaces_message_id?: string
+  decisions?: InputDecision[]
+  attachments?: MessageAttachment[]
+}
+
+export interface InputDecision {
+  subject: string
+  version: number
+  source_id: string
+}
+
+export interface MaterialSummary {
+  name?: string
+  content_type?: string | undefined
+  id?: string | undefined
+  role?: string | undefined
+  state?: string | undefined
+}
+
+export interface MaterialView {
+  id: string
+  intake_id?: string
+  parent_id?: string
+  role?: string
+  name: string
+  content_type?: string
+  size: number
+  sha256: string
+  state: string
+  locator?: string
+  created_at: number
+}
+
+export interface InputAttachment {
+  id?: string | undefined
+  name?: string | undefined
+  content_type?: string | undefined
+  data_base64?: string | undefined
 }
 
 export interface Input {
@@ -37,15 +94,22 @@ export interface Input {
   kind: string
   text?: string
   revision?: number
-  attachments?: { name: string; content_type: string; data_base64: string }[]
+  parent_message_id?: string
+  replaces_message_id?: string
+  decisions?: InputDecision[]
+  create_only?: boolean
+  publish_material_ids?: string[]
+  attachments?: InputAttachment[]
 }
 
-export async function postIntake(repo: string, input: Input): Promise<{ data: Session }> {
+export interface Message extends SessionMessage {}
+
+export async function postIntake(repo: string, input: Input, idempotencyKey?: string): Promise<{ data: Session }> {
   return writeJson<Session>({
     path: '/api/v1/intakes',
     method: 'POST',
     body: { repo, input },
-    idempotencyKey: input.id,
+    idempotencyKey: idempotencyKey ?? input.id,
   })
 }
 
@@ -65,4 +129,158 @@ export async function postInput(id: string, input: Input): Promise<{ data: Sessi
     body: input,
     idempotencyKey: input.id,
   })
+}
+
+function encodeQuery(params: Record<string, string>): string {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== '') query.set(key, value)
+  }
+  return query.toString()
+}
+
+async function readMaterialResponse(response: Response, secrets: string[]): Promise<MaterialView> {
+  const text = await response.text()
+  if (!response.ok) throw parseDaemonError(response.status, text, secrets)
+  try {
+    const view = JSON.parse(text) as MaterialView
+    if (typeof view.id !== 'string' || view.id === '') throw new Error('missing material id')
+    return view
+  } catch {
+    throw {
+      kind: 'malformed',
+      status: response.status,
+      message: toSingleLine(redactSecrets('Expected a material view from the daemon.', secrets.join(' '))),
+    } satisfies ApiFailure
+  }
+}
+
+async function postMaterial(
+  path: string,
+  contentType: string,
+  data: Uint8Array,
+  operationId: string,
+  signal?: AbortSignal,
+): Promise<MaterialView> {
+  const deadline = signal ?? AbortSignal.timeout(MATERIAL_UPLOAD_TIMEOUT_MS)
+  let response: Response
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      headers: { ...daemonAcceptHeaders(), 'Content-Type': contentType, 'Idempotency-Key': operationId },
+      body: data as BodyInit,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: deadline,
+    })
+  } catch (cause: unknown) {
+    if (signal?.aborted) throw cause
+    throw networkFailure(cause)
+  }
+  return readMaterialResponse(response, [operationId])
+}
+
+export const MATERIAL_UPLOAD_TIMEOUT_MS = 60_000
+
+export async function uploadStandaloneMaterial(parameters: {
+  repo: string
+  createKey: string
+  operationId: string
+  name: string
+  contentType: string
+  data: Uint8Array
+  parentId?: string
+  signal?: AbortSignal
+}): Promise<MaterialView> {
+  const query = encodeQuery({
+    create_key: parameters.createKey,
+    name: parameters.name,
+    parent_id: parameters.parentId ?? '',
+    repo: parameters.repo,
+  })
+  return postMaterial(
+    `/api/v1/intake-materials?${query}`,
+    parameters.contentType,
+    parameters.data,
+    parameters.operationId,
+    parameters.signal,
+  )
+}
+
+export async function uploadSessionMaterial(parameters: {
+  sessionId: string
+  operationId: string
+  name: string
+  contentType: string
+  data: Uint8Array
+  parentId?: string
+  signal?: AbortSignal
+}): Promise<MaterialView> {
+  const query = encodeQuery({ name: parameters.name, parent_id: parameters.parentId ?? '' })
+  return postMaterial(
+    `/api/v1/intakes/${encodeURIComponent(parameters.sessionId)}/materials?${query}`,
+    parameters.contentType,
+    parameters.data,
+    parameters.operationId,
+    parameters.signal,
+  )
+}
+
+export async function lookupMaterialOperation(parameters: {
+  repo: string
+  createKey: string
+  operationId: string
+  signal?: AbortSignal
+}): Promise<MaterialView | null> {
+  const query = encodeQuery({
+    create_key: parameters.createKey,
+    operation_id: parameters.operationId,
+    repo: parameters.repo,
+  })
+  try {
+    return await getJson<MaterialView>({ path: `/api/v1/intake-materials?${query}`, signal: parameters.signal })
+  } catch (failure) {
+    if (isNotFound(failure)) return null
+    throw failure
+  }
+}
+
+export async function lookupSessionMaterialOperation(parameters: {
+  sessionId: string
+  operationId: string
+  signal?: AbortSignal
+}): Promise<MaterialView | null> {
+  const query = encodeQuery({ operation_id: parameters.operationId })
+  try {
+    return await getJson<MaterialView>({
+      path: `/api/v1/intakes/${encodeURIComponent(parameters.sessionId)}/materials?${query}`,
+      signal: parameters.signal,
+    })
+  } catch (failure) {
+    if (isNotFound(failure)) return null
+    throw failure
+  }
+}
+
+function isNotFound(failure: unknown): boolean {
+  return (
+    typeof failure === 'object' &&
+    failure !== null &&
+    'kind' in failure &&
+    (failure as { kind?: unknown }).kind === 'server' &&
+    (failure as { status?: unknown }).status === 404
+  )
+}
+
+export async function listSessionMaterials(sessionId: string, signal?: AbortSignal): Promise<MaterialView[]> {
+  const response = await getJson<{ materials: MaterialView[] }>({
+    path: `/api/v1/intakes/${encodeURIComponent(sessionId)}/materials`,
+    signal,
+  })
+  return Array.isArray(response.materials) ? response.materials : []
+}
+
+export function materialContentUrl(sessionId: string, materialId: string): string {
+  return `/api/v1/intakes/${encodeURIComponent(sessionId)}/materials/${encodeURIComponent(materialId)}/content`
 }

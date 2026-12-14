@@ -11,6 +11,8 @@ import (
 )
 
 type Task struct {
+	SpecInput *DiscoverySpec `json:"-"`
+
 	ID                     string    `json:"id"`
 	IssueKey               string    `json:"issue_key"`
 	Repo                   string    `json:"repo"`
@@ -264,8 +266,16 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 		return err
 	}
 	rows, err := result.RowsAffected()
-	if err != nil || rows == 0 {
+	if err != nil {
 		return err
+	}
+	if task.SpecInput != nil {
+		if err := tx.discoverSpec(task, rows > 0); err != nil {
+			return err
+		}
+	}
+	if rows == 0 {
+		return nil
 	}
 	return tx.Event("task.updated", task.ID, task)
 }

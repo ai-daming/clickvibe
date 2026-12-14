@@ -165,10 +165,25 @@ func parseContent(kind, content string) (string, []Resource, bool) {
 			return "", nil, true
 		}
 		return "", []Resource{{Key: key, Kind: "file", Name: objStr(obj, "file_name")}}, false
+	case "audio":
+		key := objStr(obj, "file_key")
+		if key == "" {
+			return "", nil, true
+		}
+		// A voice note carries no display name; it is named at download time.
+		return "", []Resource{{Key: key, Kind: "audio"}}, false
+	case "media":
+		key := objStr(obj, "file_key")
+		if key == "" {
+			return "", nil, true
+		}
+		// image_key is the poster frame of a screen recording, never an
+		// attachment of its own, so it does not become a resource.
+		return "", []Resource{{Key: key, Kind: "media", Name: objStr(obj, "file_name")}}, false
 	case "post":
 		return parsePost(obj)
 	default:
-		// Voice, merged-forward, cards, anything else: unsupported. Payload is
+		// Merged-forward, cards, anything else: unsupported. Payload is
 		// deliberately not surfaced.
 		return "", nil, true
 	}
@@ -231,7 +246,7 @@ func parsePost(obj map[string]any) (string, []Resource, bool) {
 				}
 			}
 		case map[string]any:
-			switch str(t["tag"]) {
+			switch tag := str(t["tag"]); tag {
 			case "text", "md":
 				b.WriteString(str(t["text"]))
 			case "a":
@@ -255,6 +270,18 @@ func parsePost(obj map[string]any) (string, []Resource, bool) {
 				if key := str(t["file_key"]); key != "" && !seenFiles[key] {
 					seenFiles[key] = true
 					resources = append(resources, Resource{Key: key, Kind: "file", Name: str(t["file_name"])})
+				}
+			case "media", "audio":
+				// Inline voice notes and video blocks carry the payload under
+				// file_key; their image_key (when present) is only the poster
+				// frame and never becomes a resource of its own.
+				if key := str(t["file_key"]); key != "" && !seenFiles[key] {
+					seenFiles[key] = true
+					kind := "media"
+					if tag == "audio" {
+						kind = "audio"
+					}
+					resources = append(resources, Resource{Key: key, Kind: kind, Name: str(t["file_name"])})
 				}
 			}
 			for _, k := range sortedMapKeys(t) {

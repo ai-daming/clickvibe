@@ -93,8 +93,7 @@ func (s *server) handleCreateIntake(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "Idempotency-Key header is required")
 			return
 		}
-		if req.Input.Actor != "" || req.Input.SentAt != 0 || req.Input.DeliveryID != "" ||
-			req.Input.Kind == "delivered" || req.Input.Kind == "bound" || req.Input.Kind == "binding_conflict" {
+		if channelOnlyInput(req.Input) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "web caller may not set actor, sent_at, delivery or channel-bound inputs")
 			return
 		}
@@ -166,8 +165,7 @@ func (s *server) handleAddIntakeInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !bearer {
-		if input.Actor != "" || input.SentAt != 0 || input.DeliveryID != "" ||
-			input.Kind == "delivered" || input.Kind == "bound" || input.Kind == "binding_conflict" {
+		if channelOnlyInput(input) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "web caller may not set actor, sent_at, delivery or channel-bound inputs")
 			return
 		}
@@ -178,6 +176,11 @@ func (s *server) handleAddIntakeInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
+}
+
+func channelOnlyInput(input intake.Input) bool {
+	return input.Actor != "" || input.SentAt != 0 || input.DeliveryID != "" || input.DeliveredMessageID != "" || input.ArtifactID != "" || input.DeliveryState != "" ||
+		input.Kind == "artifact_receipt" || input.Kind == "delivered" || input.Kind == "bound" || input.Kind == "binding_conflict"
 }
 
 func (s *server) handleIntakePending(w http.ResponseWriter, r *http.Request) {

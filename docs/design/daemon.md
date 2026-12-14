@@ -1,5 +1,7 @@
 # 组件 2：`apps/daemon`（Go 单二进制自治调度与执行引擎）详细设计
 
+**首次实施前的规格试点**：仓库配置 `require_spec` 默认关闭。开启后，发现仍决定排除、直接依赖与目标分支。`task_specs` 与任务按 Issue 键关联，领取及作废按代次串行化，只有同一代的就绪规格和原有执行许可同时满足才可首次派工。已开工任务沿用既有恢复路径。详见 [Intake 的规格交接与恢复](intake.md#规格交接与恢复)。
+
 > **文档定位**：组件 2 的独立详细设计规格书（总纲见 [architecture-and-daemon-design.md](../architecture-and-daemon-design.md)）。  
 > **当前代码基线**：`codex/clickvibe-v2-fusion` 分支 `apps/daemon/`（已完成基础 Go Daemon 底座；本规格包含最新的 **Lead Agent + `cv-worker` 异构动态调度** 与 **双层日志 / Run Tree 可观测性** 演进设计，供后续迭代直接实施）。
 

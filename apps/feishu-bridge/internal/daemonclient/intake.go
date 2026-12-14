@@ -28,9 +28,16 @@ type IntakeOrigin struct {
 // daemon accepts decoded bytes up to a bounded per-request cap and never
 // echoes attachment bytes back in responses.
 type IntakeAttachment struct {
+	ID          string `json:"id,omitempty"`
 	Name        string `json:"name"`
 	ContentType string `json:"content_type,omitempty"`
 	DataBase64  string `json:"data_base64,omitempty"`
+	// DeliveryState records the transport outcome of an artifact receipt
+	// ("failed", "unknown" or "delivered"); DeliveredMessageID carries the
+	// platform message id and is required only for "delivered". Both ride
+	// only on artifact_receipt inputs; ordinary payloads omit them.
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
 }
 
 // IntakeInput is one operation on an intake session. ID is the caller's
@@ -46,6 +53,14 @@ type IntakeInput struct {
 	DeliveryID  string             `json:"delivery_id,omitempty"`
 	SentAt      int64              `json:"sent_at,omitempty"` // Unix ms, optional
 	Attachments []IntakeAttachment `json:"attachments,omitempty"`
+	// ArtifactID names the intake material an artifact_receipt input
+	// reports about; DeliveryState is its transport outcome. Optional;
+	// payloads without an artifact receipt omit both.
+	ArtifactID    string `json:"artifact_id,omitempty"`
+	DeliveryState string `json:"delivery_state,omitempty"`
+	// CreateOnly marks a confirm that only creates the Issue without
+	// starting execution. Optional; ordinary inputs omit it.
+	CreateOnly bool `json:"create_only,omitempty"`
 	// ParentMessageID carries the Feishu reply/quote target of the source
 	// message as platform-side quote evidence. An ordinary thread reply
 	// answers the routed topic root itself, so senders normalize that case to
@@ -66,6 +81,9 @@ type IntakeMessage struct {
 	ID   string `json:"id"`
 	Role string `json:"role"`
 	Text string `json:"text,omitempty"`
+	// Attachments mirror the material ids bound to this message; response
+	// messages never carry attachment bytes.
+	Attachments []IntakeAttachment `json:"attachments,omitempty"`
 }
 
 // IntakeSession mirrors the daemon's intake session snapshot. Fields with no
@@ -84,6 +102,14 @@ type IntakeSession struct {
 	IssueURL    string          `json:"issue_url,omitempty"`
 	IssueReused bool            `json:"issue_reused,omitempty"`
 	Error       string          `json:"error,omitempty"`
+	// Spec negotiation fields (requirement-spec phase). CreateOnly marks a
+	// session that only collects and never self-creates an Issue.
+	SpecStatus    string `json:"spec_status,omitempty"`
+	SpecSummary   string `json:"spec_summary,omitempty"`
+	SpecQuestion  string `json:"spec_question,omitempty"`
+	CreateOnly    bool   `json:"create_only,omitempty"`
+	SpecRevision  int64  `json:"spec_revision,omitempty"`
+	ScopeRevision int64  `json:"scope_revision,omitempty"`
 }
 
 // CreateIntake starts a new intake session for repo on behalf of origin,
@@ -111,7 +137,8 @@ func (c *Client) CreateIntake(ctx context.Context, repo string, origin *IntakeOr
 }
 
 // SubmitIntake applies input (kind message/confirm/pause/cancel/resume/
-// reuse/new/delivered/bound/binding_conflict) to session id. input.ID is the idempotency key.
+// reuse/new/delivered/bound/binding_conflict/approve_issue_edit/
+// artifact_receipt) to session id. input.ID is the idempotency key.
 func (c *Client) SubmitIntake(ctx context.Context, id string, input IntakeInput) (IntakeSession, error) {
 	if strings.TrimSpace(id) == "" {
 		return IntakeSession{}, fmt.Errorf("%w: submit intake id is empty", ErrInvalidArgument)
@@ -119,7 +146,7 @@ func (c *Client) SubmitIntake(ctx context.Context, id string, input IntakeInput)
 	if err := validateIntakeInput(input); err != nil {
 		return IntakeSession{}, err
 	}
-	payload, err := json.Marshal(input)
+	payload, err := json.Marshal(stripArtifactReceiptDelivery(input))
 	if err != nil {
 		return IntakeSession{}, fmt.Errorf("daemonclient: encode intake input: %w", err)
 	}
@@ -197,6 +224,17 @@ func (c *Client) GetIntake(ctx context.Context, id string) (IntakeSession, error
 	return session, nil
 }
 
+// stripArtifactReceiptDelivery removes the delivered message id from
+// artifact receipts whose transport outcome is failed or unknown: only a
+// verified delivery carries a platform message id, so a failure receipt
+// never claims one (issue #506).
+func stripArtifactReceiptDelivery(input IntakeInput) IntakeInput {
+	if input.Kind == "artifact_receipt" && input.DeliveryState != "delivered" {
+		input.DeliveredMessageID = ""
+	}
+	return input
+}
+
 // validateIntakeInput enforces the client-side contract on an intake input
 // before any request is sent.
 func validateIntakeInput(input IntakeInput) error {
@@ -204,12 +242,30 @@ func validateIntakeInput(input IntakeInput) error {
 		return fmt.Errorf("%w: intake input id is empty", ErrInvalidArgument)
 	}
 	switch input.Kind {
-	case "message", "confirm", "pause", "cancel", "resume", "reuse", "new", "delivered", "bound", "binding_conflict":
+	case "message", "confirm", "pause", "cancel", "resume", "reuse", "new", "delivered", "bound", "binding_conflict",
+		"approve_issue_edit", "artifact_receipt":
 	default:
 		return fmt.Errorf("%w: intake input kind %q", ErrInvalidArgument, input.Kind)
 	}
 	if input.Revision < 0 || input.SentAt < 0 {
 		return fmt.Errorf("%w: intake input %q has negative revision or sent_at", ErrInvalidArgument, input.ID)
+	}
+	if input.Kind == "approve_issue_edit" && input.Revision <= 0 {
+		return fmt.Errorf("%w: intake input %q approve_issue_edit requires a positive revision", ErrInvalidArgument, input.ID)
+	}
+	if input.Kind == "artifact_receipt" {
+		if strings.TrimSpace(input.ArtifactID) == "" {
+			return fmt.Errorf("%w: intake input %q artifact_receipt requires an artifact id", ErrInvalidArgument, input.ID)
+		}
+		switch input.DeliveryState {
+		case "failed", "unknown":
+		case "delivered":
+			if strings.TrimSpace(input.DeliveredMessageID) == "" {
+				return fmt.Errorf("%w: intake input %q delivered artifact_receipt requires a delivered message id", ErrInvalidArgument, input.ID)
+			}
+		default:
+			return fmt.Errorf("%w: intake input %q artifact_receipt delivery state %q", ErrInvalidArgument, input.ID, input.DeliveryState)
+		}
 	}
 	return nil
 }

@@ -33,7 +33,9 @@ const (
 
 // inputKinds are the recognized inbound input kinds.
 var inputKinds = map[string]bool{
-	"message": true, "confirm": true, "pause": true, "cancel": true,
+	"artifact_receipt":   true,
+	"approve_issue_edit": true,
+	"message":            true, "confirm": true, "pause": true, "cancel": true,
 	"resume": true, "reuse": true, "new": true, "delivered": true, "bound": true,
 	"binding_conflict": true,
 }
@@ -52,6 +54,8 @@ func unpack(row store.IntakeRow) (record, error) {
 	if r.Session.ID == "" {
 		r.Session.ID = row.ID
 	}
+	r.PendingMaterials = pendingMaterials(r)
+	assignSequences(&r)
 	return r, nil
 }
 
@@ -63,6 +67,12 @@ func pack(row *store.IntakeRow, r record) error {
 	if r.Session.Status != statusProcessing && r.Session.Status != statusRetrying {
 		r.closeRunningRuns(runInterrupted, "会话已离开处理状态，未收到该尝试的完成结果")
 	}
+	// The parked snapshot only matters while a discussion round is open;
+	// once the record settles anywhere else the leftover copy is stale.
+	if r.Pending != pendingDiscussion {
+		r.Proposal = proposalSnapshot{}
+	}
+	assignSequences(&r)
 	data, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("encode intake session %s: %w", row.ID, err)
@@ -83,11 +93,8 @@ func digest(in Input) string {
 // inputMessage converts an inbound input into a stored user message.
 func inputMessage(in Input) Message {
 	return Message{
-		ID:          in.ID,
-		Role:        "user",
-		Text:        in.Text,
-		Actor:       in.Actor,
-		SentAt:      in.SentAt,
+		ID: in.ID, Role: "user", Text: in.Text, Actor: in.Actor, SentAt: in.SentAt,
+		ParentMessageID: in.ParentMessageID, ReplacesMessageID: in.ReplacesMessageID,
 		Attachments: in.Attachments,
 	}
 }
@@ -118,6 +125,9 @@ func validAttachmentName(name string) bool {
 // validateMessage checks an inbound input: stable ID, non-empty content,
 // bounded text, and attachment name/size limits.
 func validateMessage(in Input) error {
+	if len(in.PublishMaterialIDs) != 0 {
+		return ErrInvalid
+	}
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") {
 		return fmt.Errorf("%w: input id", ErrInvalid)
 	}
@@ -132,6 +142,15 @@ func validateMessage(in Input) error {
 	}
 	var cumulativeRaw int
 	for _, a := range in.Attachments {
+		if a.DeliveryState != "" || a.DeliveredMessageID != "" {
+			return fmt.Errorf("%w: unexpected outbound attachment metadata", ErrInvalid)
+		}
+		if a.ID != "" {
+			if !validPlatformAnchor(a.ID) || a.DataBase64 != "" || (a.Name != "" && !validAttachmentName(a.Name)) {
+				return fmt.Errorf("%w: invalid attachment reference", ErrInvalid)
+			}
+			continue
+		}
 		if !validAttachmentName(a.Name) {
 			return fmt.Errorf("%w: attachment name %q", ErrInvalid, a.Name)
 		}
@@ -201,6 +220,9 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 	if err != nil {
 		return Session{}, err
 	}
+	if !validPlatformAnchor(input.ParentMessageID) || input.ReplacesMessageID != "" || len(input.Decisions) > 0 {
+		return Session{}, fmt.Errorf("%w: message anchor", ErrInvalid)
+	}
 	inDigest := digest(input)
 	replay := func(row store.IntakeRow) (Session, error) {
 		r, err := unpack(row)
@@ -246,17 +268,25 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 		}
 		r := record{
 			Session: Session{
-				ID:       id,
-				Repo:     repo.Repo,
-				Revision: 1,
-				Status:   statusProcessing,
-				Origin:   &origin,
-				Messages: []Message{inputMessage(input)},
+				ID:               id,
+				Repo:             repo.Repo,
+				Revision:         1,
+				Status:           statusProcessing,
+				Origin:           &origin,
+				Messages:         []Message{inputMessage(input)},
+				SpecRevision:     1,
+				SpecEnabled:      repo.RequireSpec,
+				UnanalyzedInputs: 1,
 			},
 			Seen:    map[string]string{input.ID: inDigest},
 			Branch:  repo.BaseBranch,
 			Pending: pendingDiscussion,
 		}
+		if input.CreateOnly && !repo.RequireSpec {
+			return ErrInvalid
+		}
+		r.CreateOnly = input.CreateOnly
+		r.markMaterialVersions(input)
 		branch, selected, malformed := intakeagent.ParseTargetBranch(input.Text)
 		if malformed {
 			return ErrInvalid
@@ -265,7 +295,10 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			r.Branch, r.ExplicitBranch = branch, true
 		}
 		if !selected && intakeagent.DirectCreate(input.Text) {
+			r.ScopeRevision = 1
 			r.ApprovedID, r.ApprovedRevision, r.Pending = input.ID, r.Revision, pendingSummary
+			r.UnanalyzedInputs = 0
+			r.authorizeScope(input.ID, input.Actor)
 		}
 		row = store.IntakeRow{
 			ID:           id,
@@ -279,6 +312,9 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			return err
 		}
 		if err := tx.InsertIntake(row); err != nil {
+			return err
+		}
+		if err := bindMaterialRefs(tx, row, origin, &input); err != nil {
 			return err
 		}
 		sess = r.snapshot().Session
@@ -304,7 +340,7 @@ func (s *Service) Get(ctx context.Context, owner, id string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	return r.snapshot().Session, nil
+	return s.specView(ctx, r)
 }
 
 // isTerminal reports whether a status ends a session lifecycle.
@@ -330,7 +366,11 @@ func (s *Service) List(ctx context.Context, owner, connector, conversation strin
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r.snapshot().Session)
+		session, err := s.specView(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, session)
 	}
 	return out, nil
 }

@@ -235,6 +235,11 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 			verificationDigest = issueReviewDigest(issue.Body)
 		}
 		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport, task.DeliveryHistory...)
+		spec, err := e.taskSpecContext(ctx, task, *issue, ws.BaseSHA)
+		if err != nil {
+			return err
+		}
+		prompt += spec
 		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
 			prompt += metadataContext
 			if identityValid {

@@ -147,6 +147,10 @@ func ParseDependencies(repo string, body string, native []string) []string {
 // then always exclude, honoring clickvibe:ignored as a case-insensitive
 // alias of clickvibe:ignore so either canonical spelling blocks admission.
 func admits(repo config.Repo, is Issue) bool {
+	return Admits(repo, is)
+}
+
+func Admits(repo config.Repo, is Issue) bool {
 	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
 		return false
 	}
@@ -357,7 +361,12 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		// stay in the execution phase. An empty branch with a non-empty
 		// diagnostic marks a broken declaration for Attention at execution.
 		baseBranch, baseBranchErr := issue.ParseBaseBranch(is.Body)
+		var spec *store.DiscoverySpec
+		if repo.RequireSpec {
+			spec = &store.DiscoverySpec{Body: is.Body}
+		}
 		tasks = append(tasks, store.Task{
+			SpecInput:       spec,
 			IssueKey:        key,
 			Repo:            repo.Repo,
 			IssueNumber:     is.Number,
@@ -372,6 +381,9 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 
 	var unblockIDs []string
 	for _, wt := range waiting {
+		if _, refreshed := admitted[wt.IssueKey]; repo.RequireSpec && refreshed {
+			continue
+		}
 		if s.depsSatisfied(ctx, repo, wt.IssueKey, wt.DependsOn, &checks) {
 			unblockIDs = append(unblockIDs, wt.ID)
 		}

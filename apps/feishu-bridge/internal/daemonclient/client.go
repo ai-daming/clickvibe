@@ -286,15 +286,34 @@ func (c *Client) doMutationJSON(ctx context.Context, method, path string, payloa
 	return c.roundTripJSON(ctx, true, method, path, payload, out, key)
 }
 
+// doMutationRaw performs exactly one mutation round trip with a raw body and
+// a caller-set request content type (intake-material uploads carry the
+// material's own media type, never JSON). The same single-write guarantees
+// as doMutationJSON apply: no retries, no redirect following, non-rewindable
+// body.
+func (c *Client) doMutationRaw(ctx context.Context, method, path, contentType string, body []byte, out any, key string) error {
+	return c.roundTrip(ctx, true, method, path, contentType, body, out, key)
+}
+
 // roundTripJSON performs one HTTP round trip via the read or mutation path
 // and decodes the JSON response.
 func (c *Client) roundTripJSON(ctx context.Context, mutation bool, method, path string, payload []byte, out any, key string) error {
+	contentType := ""
+	if payload != nil {
+		contentType = "application/json"
+	}
+	return c.roundTrip(ctx, mutation, method, path, contentType, payload, out, key)
+}
+
+// roundTrip performs one HTTP round trip via the read or mutation path with
+// an explicit request content type and decodes the JSON response.
+func (c *Client) roundTrip(ctx context.Context, mutation bool, method, path, contentType string, payload []byte, out any, key string) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultJSONTimeout)
 		defer cancel()
 	}
-	resp, err := c.send(mutation, ctx, method, path, payload, key)
+	resp, err := c.send(mutation, ctx, method, path, contentType, payload, key)
 	if err != nil {
 		return err
 	}
@@ -332,11 +351,15 @@ func (c *Client) roundTripJSON(ctx context.Context, mutation bool, method, path 
 
 // send performs a single HTTP round trip with bounded transport errors,
 // via the mutation client (no redirects, non-rewindable body) when mutation
-// is set, and via the regular read client otherwise.
-func (c *Client) send(mutation bool, ctx context.Context, method, path string, payload []byte, key string) (*http.Response, error) {
+// is set, and via the regular read client otherwise. A non-empty
+// contentType overrides the JSON default request content type.
+func (c *Client) send(mutation bool, ctx context.Context, method, path, contentType string, payload []byte, key string) (*http.Response, error) {
 	req, err := c.newRequest(ctx, method, path, payload)
 	if err != nil {
 		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)

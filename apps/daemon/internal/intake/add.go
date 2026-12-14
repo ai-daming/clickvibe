@@ -56,6 +56,9 @@ func (r *record) adoptDeliveryAnchor(in Input) bool {
 
 // Add admits a client input exactly once and applies its transition atomically.
 func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session, error) {
+	if len(in.PublishMaterialIDs) > 0 && in.Kind != "confirm" {
+		return Session{}, ErrInvalid
+	}
 	if in.ID == "" || len(in.ID) > maxIDLen || strings.ContainsAny(in.ID, " \t\r\n") || !inputKinds[in.Kind] {
 		return Session{}, ErrInvalid
 	}
@@ -117,8 +120,36 @@ func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session,
 		if len(r.Seen) >= 512 {
 			return ErrInvalid
 		}
-		if err := applyInput(&r, &row, in, owner == ""); err != nil {
+		if len(in.Attachments) > 0 {
+			if r.Origin == nil {
+				return ErrInvalid
+			}
+			if err := bindMaterialRefs(tx, row, *r.Origin, &in); err != nil {
+				return err
+			}
+		}
+		if r.SpecEnabled && in.Kind == "message" && (r.Writing || r.Status == statusWriteUnknown) && r.WritePhase == writeIssue {
+			if err := r.bufferSupplement(in, d, owner); err != nil {
+				return err
+			}
+			if err := pack(&row, r); err != nil {
+				return err
+			}
+			session = r.snapshot().Session
+			return tx.SaveIntake(row)
+		}
+		previousIssue := r.IssueKey
+		if r.SpecEnabled && r.IssueKey != "" && (in.Kind == "message" || in.Kind == "approve_issue_edit") {
+			if err := s.routeSupplement(ctx, tx, &r, in, owner); err != nil {
+				return err
+			}
+		} else if err := applyInput(&r, &row, in, owner == ""); err != nil {
 			return err
+		}
+		if in.Kind == "binding_conflict" && r.SpecEnabled && previousIssue != "" && r.IssueKey == "" {
+			if err := tx.ReleaseUnboundSpec(previousIssue, id); err != nil {
+				return err
+			}
 		}
 		r.Seen[in.ID] = d
 		if err := pack(&row, r); err != nil {
