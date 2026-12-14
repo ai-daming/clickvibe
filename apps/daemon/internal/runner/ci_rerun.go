@@ -104,6 +104,10 @@ type ciRerunTarget struct {
 	WorkflowPath    string
 	Step            string
 	RunURL          string
+	// JobKey is the verified stable workflow/job key identifying the one
+	// logical failed job across attempts. The exact FailedJobID stays
+	// bound to the single POST; attempts correlate by this key.
+	JobKey string
 	// SkippedEvidence marks a sanitized #636-shaped failure: tests were
 	// skipped or the runner timed out, parallel browser jobs succeeded and
 	// only the aggregate went red. It selects the escalation wording.
@@ -176,6 +180,7 @@ type ciRerunJournal struct {
 	WorkflowPath    string    `json:"workflow_path,omitempty"`
 	Step            string    `json:"step,omitempty"`
 	RunURL          string    `json:"run_url,omitempty"`
+	JobKey          string    `json:"job_key,omitempty"`
 	SkippedEvidence bool      `json:"skipped_evidence,omitempty"`
 	Cause           string    `json:"cause,omitempty"`
 	Sends           int       `json:"sends"`
@@ -187,10 +192,11 @@ type ciRerunJournal struct {
 	// fresh eligibility evaluation admitted the strictly newer attempt
 	// recorded in the target fields; PrevAttempt/PrevRunID keep the
 	// previous exact attempt so the newer-attempt proof survives a restart.
-	Adopted     bool  `json:"adopted,omitempty"`
-	PrevAttempt int   `json:"prev_attempt,omitempty"`
-	PrevRunID   int64 `json:"prev_run_id,omitempty"`
-	Escalated   bool  `json:"escalated,omitempty"`
+	Adopted         bool  `json:"adopted,omitempty"`
+	PrevAttempt     int   `json:"prev_attempt,omitempty"`
+	PrevRunID       int64 `json:"prev_run_id,omitempty"`
+	PrevFailedJobID int64 `json:"prev_failed_job_id,omitempty"`
+	Escalated       bool  `json:"escalated,omitempty"`
 	// Generation is the task execution generation the send was claimed
 	// under, so a stale callback cannot POST for a superseded execution.
 	Generation int64 `json:"generation,omitempty"`
@@ -213,7 +219,7 @@ func (j *ciRerunJournal) matchesTarget(t *ciRerunTarget) bool {
 // either the current or this previous identity.
 func (j *ciRerunJournal) prevIdentity() string {
 	return fmt.Sprintf("%s#%d@%s/run%d/attempt%d/job%d", j.Repo, j.PRNumber, j.HeadSHA,
-		j.PrevRunID, j.PrevAttempt, j.FailedJobID)
+		j.PrevRunID, j.PrevAttempt, j.PrevFailedJobID)
 }
 
 // identityAccepted accepts the journal's own identity or, while an adoption
@@ -229,13 +235,14 @@ func (j *ciRerunJournal) target() *ciRerunTarget {
 	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
 		BaseBranch: j.BaseBranch, RunID: j.RunID, OriginalAttempt: j.OriginalAttempt,
 		FailedJobID: j.FailedJobID, WorkflowPath: j.WorkflowPath, Step: j.Step,
-		RunURL: j.RunURL, SkippedEvidence: j.SkippedEvidence}
+		RunURL: j.RunURL, JobKey: j.JobKey, SkippedEvidence: j.SkippedEvidence}
 }
 
 func (j *ciRerunJournal) adoptTarget(t *ciRerunTarget) {
 	j.Repo, j.PRNumber, j.HeadSHA, j.BaseBranch = t.Repo, t.PRNumber, t.HeadSHA, t.BaseBranch
 	j.RunID, j.OriginalAttempt, j.FailedJobID = t.RunID, t.OriginalAttempt, t.FailedJobID
 	j.WorkflowPath, j.Step, j.RunURL, j.SkippedEvidence = t.WorkflowPath, t.Step, t.RunURL, t.SkippedEvidence
+	j.JobKey = t.JobKey
 }
 
 func encodeCIRerunJournal(j *ciRerunJournal) string {
@@ -403,6 +410,7 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 				j.ObservedSends = j.Sends
 				j.Adopted = false
 				if err := e.saveCIRerunJournal(ctx, task, j); err != nil {
+					fmt.Printf("DBG red save err=%v\n", err)
 					return true, nil
 				}
 				if j.Sends >= ciRerunMaxSends {
@@ -460,7 +468,8 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 			// Fresh episode: rerunReviewCI evaluated this failure once and
 			// adopted the admitted target in the journal.
 			target = j.target()
-			if target.RunID == 0 || target.OriginalAttempt == 0 || target.FailedJobID == 0 {
+			if target.RunID == 0 || target.OriginalAttempt == 0 || target.FailedJobID == 0 ||
+				target.JobKey == "" {
 				return false, nil
 			}
 		case j.Adopted:
@@ -520,10 +529,13 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config
 }
 
 // journalPrevTarget reconstructs the previous exact attempt from the
-// persisted prev fields for a crash-safe strictly-newer revalidation.
+// persisted prev fields for a crash-safe strictly-newer revalidation. The
+// logical job key is stable across attempts, so the previous attempt keeps
+// the current journal key.
 func (j *ciRerunJournal) journalPrevTarget() *ciRerunTarget {
 	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
-		RunID: j.PrevRunID, OriginalAttempt: j.PrevAttempt, FailedJobID: j.FailedJobID}
+		RunID: j.PrevRunID, OriginalAttempt: j.PrevAttempt, FailedJobID: j.PrevFailedJobID,
+		JobKey: j.JobKey}
 }
 
 // adoptNext persists the strictly-newer proof and switches the episode to
@@ -531,26 +543,37 @@ func (j *ciRerunJournal) journalPrevTarget() *ciRerunTarget {
 // newer distinct attempt on the same candidate.
 func (j *ciRerunJournal) adoptNext(t *ciRerunTarget) bool {
 	prev := &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
-		RunID: j.RunID, OriginalAttempt: j.OriginalAttempt, FailedJobID: j.FailedJobID}
+		RunID: j.RunID, OriginalAttempt: j.OriginalAttempt, FailedJobID: j.FailedJobID,
+		JobKey: j.JobKey}
 	if !ciRerunStrictlyNewer(t, prev) {
 		return false
 	}
-	j.PrevAttempt, j.PrevRunID = j.OriginalAttempt, j.RunID
+	j.PrevAttempt, j.PrevRunID, j.PrevFailedJobID = j.OriginalAttempt, j.RunID, j.FailedJobID
 	j.adoptTarget(t)
 	j.Adopted = true
 	return true
 }
 
 // ciRerunStrictlyNewer reports whether next is a genuinely newer exact
-// attempt of the same run and failed job on the same candidate: a second
-// fresh claim needs exactly this plus current-candidate eligibility.
+// attempt of the same verified logical job on the same run and candidate:
+// attempts correlate by the stable workflow/job key (the exact failed job
+// ID is owned per attempt and stays bound to its own single POST), the
+// exact job ID must differ, and zero run/attempt/job identities are never
+// accepted. A second fresh claim needs exactly this.
 func ciRerunStrictlyNewer(next, prev *ciRerunTarget) bool {
 	if next == nil || prev == nil {
 		return false
 	}
-	return next.Repo == prev.Repo && next.PRNumber == prev.PRNumber && next.HeadSHA == prev.HeadSHA &&
-		next.RunID == prev.RunID && next.FailedJobID == prev.FailedJobID &&
-		next.OriginalAttempt > prev.OriginalAttempt
+	if next.Repo != prev.Repo || next.PRNumber != prev.PRNumber || next.HeadSHA != prev.HeadSHA {
+		return false
+	}
+	if next.RunID == 0 || next.RunID != prev.RunID || next.JobKey == "" || next.JobKey != prev.JobKey {
+		return false
+	}
+	if next.OriginalAttempt <= 0 || next.OriginalAttempt <= prev.OriginalAttempt {
+		return false
+	}
+	return next.FailedJobID > 0 && next.FailedJobID != prev.FailedJobID
 }
 
 type ciRerunVerdict int
@@ -563,28 +586,38 @@ const (
 	ciVerdictStopped
 )
 
-// classifyCIRerun turns one observation into a verdict. Old-attempt
-// outcomes (including a stale green) stay unproven and never release the
-// episode; only a strictly newer exact attempt with run-ID-bound evidence
-// and fresh candidate checks resolves.
+// classifyCIRerun turns one observation into a verdict. Evidence without
+// the expected run ID or without a positive strictly newer attempt never
+// resolves or turns red: a lower attempt (including its cancellation) is
+// unknown, the original failure or a stale old-attempt green stays
+// unproven, and only cancellation of the exact current attempt stops. A
+// verdict requires run-ID-bound evidence and fresh candidate checks.
 func classifyCIRerun(obs ciRerunObservation, target *ciRerunTarget) ciRerunVerdict {
 	if obs.Mismatch {
 		return ciVerdictStale
 	}
-	if obs.RunID != 0 && obs.RunID != target.RunID {
-		return ciVerdictUnproven // foreign evidence never proves an outcome
+	// Positively require the expected run ID: zero or foreign run IDs are
+	// unbound evidence and never prove an outcome.
+	if obs.RunID == 0 || obs.RunID != target.RunID {
+		return ciVerdictUnproven
 	}
-	if obs.Attempt > 0 && obs.Attempt <= target.OriginalAttempt {
-		switch obs.Status {
-		case "", "pending", "failure", "success":
-			// The original failure is still visible (or an old success is a
-			// stale green): distinct from the expected newer attempt and
-			// proof of nothing.
-			return ciVerdictUnproven
-		default:
-			// The same attempt shows a changed terminal status: stop.
+	// A positive strictly newer attempt is required for resolved or red.
+	if obs.Attempt <= 0 {
+		return ciVerdictUnproven
+	}
+	if obs.Attempt < target.OriginalAttempt {
+		// A lower attempt is unknown, cancellation included.
+		return ciVerdictUnproven
+	}
+	if obs.Attempt == target.OriginalAttempt {
+		if obs.Status == "cancelled" {
+			// The exact current attempt shows a changed terminal status: stop.
 			return ciVerdictStopped
 		}
+		// The original failure is still visible (or an old success is a
+		// stale green): distinct from the expected newer attempt and
+		// proof of nothing.
+		return ciVerdictUnproven
 	}
 	switch obs.Status {
 	case "success":

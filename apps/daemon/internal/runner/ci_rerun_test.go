@@ -74,6 +74,9 @@ func (f *fakeCIRerun) Evaluate(_ context.Context, repo config.Repo, prNumber int
 	if t.RunID == 0 {
 		t.RunID = 42
 	}
+	if t.JobKey == "" {
+		t.JobKey = ".github/workflows/ci.yml:test"
+	}
 	return t, true, nil
 }
 
@@ -88,11 +91,11 @@ func (f *fakeCIRerun) Observe(_ context.Context, target *ciRerunTarget) (ciRerun
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.obs) > 0 {
+		// The fixture boundary passes evidence through unchanged: zero
+		// run/attempt fields reach the engine so the identity rules are
+		// proven against the real classification boundary.
 		obs := f.obs[0]
 		f.obs = f.obs[1:]
-		if obs.RunID == 0 {
-			obs.RunID = target.RunID
-		}
 		return obs, nil
 	}
 	return ciRerunObservation{RunID: target.RunID, Attempt: target.OriginalAttempt + 1, Status: "pending"}, nil
@@ -371,7 +374,7 @@ func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
 func TestCIRerunResolutionReentersNormalReviewGates(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
 		obs: []ciRerunObservation{
-			{Attempt: 3, Status: "success", CandidateGreen: true},
+			{RunID: 42, Attempt: 3, Status: "success", CandidateGreen: true},
 		}}
 	f, host, agent, head, _ := startFailedCIReview(t, func(task *store.Task, head string) {
 		task.ReviewedSHA, task.ReviewReport, task.ApprovedSHA = head, "approved: ok", head
@@ -441,7 +444,7 @@ func TestCIRerunIneligiblePreservesOriginalFlow(t *testing.T) {
 func TestCIRerunGenuinelyRedFallsThroughToRepair(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
 		obs: []ciRerunObservation{
-			{Attempt: 3, Status: "failure", CandidateGreen: false},
+			{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
 		}}
 	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 	f.repo.MaxCIRepairRounds = 2
@@ -471,10 +474,11 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 	fake := &fakeCIRerun{targets: []*ciRerunTarget{
 		{OriginalAttempt: 2, FailedJobID: 99, RunID: 42, WorkflowPath: ".github/workflows/ci.yml",
 			Step: "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
-		{OriginalAttempt: 3, FailedJobID: 99, RunID: 42, WorkflowPath: ".github/workflows/ci.yml",
-			Step: "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
+		{OriginalAttempt: 3, FailedJobID: 98, RunID: 42, JobKey: ".github/workflows/ci.yml:test",
+			WorkflowPath: ".github/workflows/ci.yml",
+			Step:         "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
 	}, obs: []ciRerunObservation{
-		{Attempt: 3, Status: "failure", CandidateGreen: false, RunID: 42},
+		{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
 	}}
 	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 	id := f.taskID
@@ -485,7 +489,8 @@ func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
 	}
 	journal := journalOf(t, f, id)
 	if journal == nil || journal.Sends != 2 || journal.ObservedSends != 1 ||
-		journal.OriginalAttempt != 3 || journal.RunID != 42 || journal.PrevAttempt != 2 {
+		journal.OriginalAttempt != 3 || journal.RunID != 42 || journal.PrevAttempt != 2 ||
+		journal.FailedJobID != 98 || journal.PrevFailedJobID != 99 || journal.JobKey != ".github/workflows/ci.yml:test" {
 		t.Fatalf("adopted journal wrong: %+v", journal)
 	}
 	// Wait past the persisted absolute observation deadline, then admit.
@@ -574,7 +579,7 @@ func seedCIRerunOutstanding(t *testing.T, f *strictFixture, head string) {
 	t.Helper()
 	journal := &ciRerunJournal{V: ciRerunJournalVersion, Repo: f.repo.Repo, PRNumber: 17,
 		HeadSHA: head, RunID: 42, OriginalAttempt: 2, FailedJobID: 99,
-		Cause: "aggregate red", Sends: 1,
+		JobKey: ".github/workflows/ci.yml:test", Cause: "aggregate red", Sends: 1,
 		ObsDeadline: time.Now().Add(300 * time.Millisecond)}
 	if _, err := f.db.UpdateTask(f.ctx, f.taskID, store.Reviewing, func(task *store.Task) error {
 		task.CIRerunJSON = encodeCIRerunJournal(journal)
@@ -1000,6 +1005,137 @@ func TestCIRerunDetachedOutcomeParksWithoutHandoff(t *testing.T) {
 	}
 	if _, _, attention, err := engine.Store.TaskDetails(ctx, task.ID); err != nil || attention != nil {
 		t.Fatalf("detached rerun park opened an attention: %+v (%v)", attention, err)
+	}
+}
+
+// TestCIRerunObservationIdentityBaseline reproduces the pre-fix regression
+// class: an observation without the expected run ID or without a positive
+// strictly newer attempt must never resolve or turn red. With the fix in
+// place every case below parks (unproven); the lower-attempt cancellation
+// is unknown, only the exact current attempt's cancellation stops.
+func TestCIRerunObservationIdentityBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obs  ciRerunObservation
+	}{
+		{name: "no run id no attempt", obs: ciRerunObservation{Status: "success", CandidateGreen: true}},
+		{name: "run id without attempt", obs: ciRerunObservation{RunID: 42, Status: "success", CandidateGreen: true}},
+		{name: "attempt without run id", obs: ciRerunObservation{Attempt: 3, Status: "success", CandidateGreen: true}},
+		{name: "foreign run id", obs: ciRerunObservation{RunID: 43, Attempt: 3, Status: "success", CandidateGreen: true}},
+		{name: "same attempt success", obs: ciRerunObservation{RunID: 42, Attempt: 2, Status: "success", CandidateGreen: true}},
+		{name: "lower attempt cancelled is unknown", obs: ciRerunObservation{RunID: 42, Attempt: 1, Status: "cancelled"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCIRerun{targets: []*ciRerunTarget{{
+				OriginalAttempt: 2, FailedJobID: 99, RunID: 42, JobKey: ".github/workflows/ci.yml:test"}},
+				obs: []ciRerunObservation{tc.obs}}
+			f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+			id := f.taskID
+			seedCIRerunOutstanding(t, f, head)
+			row := taskOf(t, f, id)
+			if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+				&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+				t.Fatalf("obs %+v = %v, want park (unproven)", tc.obs, err)
+			}
+			if taskOf(t, f, id).CIRerunJSON == "" {
+				t.Fatalf("obs %+v cleared the journal", tc.obs)
+			}
+			if got := fake.sendCount(); got != 0 {
+				t.Fatalf("obs %+v produced %d sends", tc.obs, got)
+			}
+		})
+	}
+}
+
+// TestCIRerunSameAttemptCancellationStopsExact proves the distinction the
+// baseline hid: cancellation of the exact current attempt stops recovery,
+// while every lower attempt stays unknown.
+func TestCIRerunSameAttemptCancellationStopsExact(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{
+		OriginalAttempt: 2, FailedJobID: 99, RunID: 42, JobKey: ".github/workflows/ci.yml:test"}},
+		obs: []ciRerunObservation{{RunID: 42, Attempt: 2, Status: "cancelled"}}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("exact cancellation = (%v, %v), want handled stop", handled, err)
+	}
+	if taskOf(t, f, id).CIRerunJSON != "" {
+		t.Fatal("exact cancellation must clear the journal")
+	}
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("exact cancellation must not open an attention")
+	}
+}
+
+// TestCIRerunSecondClaimJobKeyCorrelation proves the attempt-correlation
+// rule for a second fresh claim: a newer attempt of the same verified
+// logical job (same workflow/job key) on the same run and candidate with a
+// different exact job ID is eligible; a different logical job, the same
+// exact target IDs, or a zero run/attempt/job target is rejected and falls
+// to the original repair flow without a second send.
+func TestCIRerunSecondClaimJobKeyCorrelation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		next        *ciRerunTarget
+		obs         ciRerunObservation
+		wantSends   int
+		wantRepair  bool // original flow charges CIRepairRounds
+		wantAdopted bool // second episode admitted, parked behind its gate
+	}{
+		{name: "same job key newer attempt", next: &ciRerunTarget{OriginalAttempt: 3, FailedJobID: 98, RunID: 42,
+			JobKey: ".github/workflows/ci.yml:test"},
+			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
+			wantSends: 2, wantAdopted: true},
+		{name: "different logical job", next: &ciRerunTarget{OriginalAttempt: 3, FailedJobID: 98, RunID: 42,
+			JobKey: ".github/workflows/ci.yml:other"},
+			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
+			wantSends: 1, wantRepair: true},
+		{name: "same exact target ids", next: &ciRerunTarget{OriginalAttempt: 2, FailedJobID: 99, RunID: 42,
+			JobKey: ".github/workflows/ci.yml:test"},
+			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
+			wantSends: 1, wantRepair: true},
+		{name: "zero run attempt job", next: &ciRerunTarget{OriginalAttempt: 3, FailedJobID: 0, RunID: 0,
+			JobKey: ".github/workflows/ci.yml:test"},
+			obs:       ciRerunObservation{RunID: 42, Attempt: 3, Status: "failure", CandidateGreen: false},
+			wantSends: 1, wantRepair: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCIRerun{targets: []*ciRerunTarget{{
+				OriginalAttempt: 2, FailedJobID: 99, RunID: 42, JobKey: ".github/workflows/ci.yml:test"},
+				tc.next}, obs: []ciRerunObservation{tc.obs}}
+			f, _, _, _, _ := startFailedCIReview(t, nil, fake)
+			f.repo.MaxCIRepairRounds = 2
+			id := f.taskID
+			if _, err := driveUntilSettled(t, f, id, 2); err != nil && !errors.Is(err, errTaskParked) {
+				t.Fatalf("entry = %v", err)
+			}
+			if got := fake.sendCount(); got != tc.wantSends {
+				t.Fatalf("sends = %d, want %d", got, tc.wantSends)
+			}
+			row := taskOf(t, f, id)
+			journal := decodeCIRerunJournal(row.CIRerunJSON)
+			if tc.wantAdopted {
+				if journal == nil || journal.Sends != 2 || journal.OriginalAttempt != 3 ||
+					journal.FailedJobID != 98 || journal.PrevAttempt != 2 || journal.PrevFailedJobID != 99 {
+					t.Fatalf("adoption journal wrong: %+v", journal)
+				}
+				if row.CIRepairRounds != 0 || row.State != store.Queued {
+					t.Fatalf("adopted episode not parked: %+v", row)
+				}
+			}
+			if tc.wantRepair {
+				if row.CIRerunJSON != "" {
+					t.Fatalf("rejected correlation must clear the journal: %q", row.CIRerunJSON)
+				}
+				if row.CIRepairRounds != 1 {
+					t.Fatalf("rejected correlation did not fall to repair: rounds=%d", row.CIRepairRounds)
+				}
+			}
+		})
 	}
 }
 
