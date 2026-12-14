@@ -536,20 +536,10 @@ func (s *Store) BoardObserveAgents(ctx context.Context, q BoardObserveAgentQuery
 	if searchCond != "" {
 		conds = append(conds, searchCond)
 	}
-	// filteredWhere covers only the view's scope and filters and drives the
-	// total: the full count of matching rows, independent of any cursor.
-	filteredWhere := ""
-	if len(conds) > 0 {
-		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
-	}
 	baseArgs := append([]any{}, actArgs...)
 	baseArgs = append(baseArgs, searchArgs...)
-	totalQuery := fmt.Sprintf(`WITH %s SELECT count(*) FROM snap%s`, boardObserveAgentsCTE(actSQL), filteredWhere)
-	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
-		return page, fmt.Errorf("board observe agents: %w", err)
-	}
-	// The keyset predicate narrows only the page SELECT; its bindings follow
-	// the filtered args exactly as the page predicates demand.
+	// The cursor is validated before any SQL runs: a malformed cursor is a
+	// client error (ErrBoardObserveInvalid), never a database round trip.
 	pageConds := append([]string{}, conds...)
 	var keysetArgs []any
 	if q.Cursor != "" {
@@ -563,6 +553,18 @@ func (s *Store) BoardObserveAgents(ctx context.Context, q BoardObserveAgentQuery
 		pageConds = append(pageConds, "(snap.agent_name, snap.agent_id) > (?,?)")
 		keysetArgs = []any{fields[0], fields[1]}
 	}
+	// filteredWhere covers only the view's scope and filters and drives the
+	// total: the full count of matching rows, independent of any cursor.
+	filteredWhere := ""
+	if len(conds) > 0 {
+		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
+	}
+	totalQuery := fmt.Sprintf(`WITH %s SELECT count(*) FROM snap%s`, boardObserveAgentsCTE(actSQL), filteredWhere)
+	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
+		return page, fmt.Errorf("board observe agents: %w", err)
+	}
+	// The keyset predicate narrows only the page SELECT; its bindings follow
+	// the filtered args exactly as the page predicates demand.
 	pageWhere := ""
 	if len(pageConds) > 0 {
 		pageWhere = " WHERE " + strings.Join(pageConds, " AND ")

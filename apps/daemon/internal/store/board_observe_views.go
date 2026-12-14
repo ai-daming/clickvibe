@@ -638,20 +638,9 @@ func (s *Store) BoardObserveEdges(ctx context.Context, q BoardObserveEdgeQuery) 
 		conds = append(conds, "((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))")
 		filterArgs = append(filterArgs, q.Agent, q.Peer, q.Peer, q.Agent)
 	}
-	// filteredWhere covers only the view's scope and filters and drives the
-	// total: the full count of matching edges, independent of any cursor.
-	filteredWhere := ""
-	if len(conds) > 0 {
-		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
-	}
 	baseArgs := append(append([]any{}, linkArgs...), filterArgs...)
-	totalQuery := fmt.Sprintf(`WITH %s, %s, %s SELECT count(*) FROM agg%s`,
-		linkCTEs, linksSQL, aggSQL, filteredWhere)
-	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
-		return page, fmt.Errorf("board observe edges: %w", err)
-	}
-	// The keyset predicate narrows only the page SELECT; its bindings follow
-	// the filtered args exactly as the page predicates demand.
+	// The cursor is validated before any SQL runs: a malformed cursor is a
+	// client error (ErrBoardObserveInvalid), never a database round trip.
 	pageConds := append([]string{}, conds...)
 	var keysetArgs []any
 	if q.Cursor != "" {
@@ -665,6 +654,19 @@ func (s *Store) BoardObserveEdges(ctx context.Context, q BoardObserveEdgeQuery) 
 		pageConds = append(pageConds, "(from_id, to_id) > (?,?)")
 		keysetArgs = []any{fields[0], fields[1]}
 	}
+	// filteredWhere covers only the view's scope and filters and drives the
+	// total: the full count of matching edges, independent of any cursor.
+	filteredWhere := ""
+	if len(conds) > 0 {
+		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
+	}
+	totalQuery := fmt.Sprintf(`WITH %s, %s, %s SELECT count(*) FROM agg%s`,
+		linkCTEs, linksSQL, aggSQL, filteredWhere)
+	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
+		return page, fmt.Errorf("board observe edges: %w", err)
+	}
+	// The keyset predicate narrows only the page SELECT; its bindings follow
+	// the filtered args exactly as the page predicates demand.
 	pageWhere := ""
 	if len(pageConds) > 0 {
 		pageWhere = " WHERE " + strings.Join(pageConds, " AND ")

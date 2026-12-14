@@ -637,74 +637,81 @@ func TestBoardObserveAPIFilteredCursorPagesKeepFilteredTotals(t *testing.T) {
 	// beta's, so the agents filter selects exactly two agents to page over.
 	observeAPIPost(t, f.db, base.Add(5*time.Second), observeAPIY, 3, "t-d", "worker", "d-actor", "delta-label", "delta one")
 
-	// Agents: filtered directory paged with limit=1. The filtered total must
-	// stay 2 on the cursor page, and page 2 must be exactly the second agent.
-	var agentsFull observeAPIPage[observeAPIAgent]
-	observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l", &agentsFull)
-	if agentsFull.Total != 2 || len(agentsFull.Items) != 2 || agentsFull.NextCursor != "" {
-		t.Fatalf("filtered agents = total %d items %d cursor %q, want beta and delta without a cursor", agentsFull.Total, len(agentsFull.Items), agentsFull.NextCursor)
-	}
-	if agentsFull.Items[0].ID != f.agentB || agentsFull.Items[1].ID != "worker:t-d:d-actor" {
-		t.Fatalf("filtered agent order = %s,%s", agentsFull.Items[0].ID, agentsFull.Items[1].ID)
-	}
-	var agentsPage1 observeAPIPage[observeAPIAgent]
-	observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l&limit=1", &agentsPage1)
-	if agentsPage1.Total != 2 || len(agentsPage1.Items) != 1 || agentsPage1.Items[0].ID != f.agentB || agentsPage1.NextCursor == "" {
-		t.Fatalf("agents page 1 = total %d items %+v cursor %q", agentsPage1.Total, agentsPage1.Items, agentsPage1.NextCursor)
-	}
-	var agentsPage2 observeAPIPage[observeAPIAgent]
-	observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l&limit=1&cursor="+agentsPage1.NextCursor, &agentsPage2)
-	if agentsPage2.Total != 2 || len(agentsPage2.Items) != 1 || agentsPage2.Items[0].ID != "worker:t-d:d-actor" {
-		t.Fatalf("agents page 2 = total %d items %+v cursor %q, want delta with the same filtered total", agentsPage2.Total, agentsPage2.Items, agentsPage2.NextCursor)
-	}
+	// Agents and edges run as separate subtests so a failure in one never
+	// masks the other's baseline behaviour.
+	t.Run("agents", func(t *testing.T) {
+		// Agents: filtered directory paged with limit=1. The filtered total must
+		// stay 2 on the cursor page, and page 2 must be exactly the second agent.
+		var agentsFull observeAPIPage[observeAPIAgent]
+		observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l", &agentsFull)
+		if agentsFull.Total != 2 || len(agentsFull.Items) != 2 || agentsFull.NextCursor != "" {
+			t.Fatalf("filtered agents = total %d items %d cursor %q, want beta and delta without a cursor", agentsFull.Total, len(agentsFull.Items), agentsFull.NextCursor)
+		}
+		if agentsFull.Items[0].ID != f.agentB || agentsFull.Items[1].ID != "worker:t-d:d-actor" {
+			t.Fatalf("filtered agent order = %s,%s", agentsFull.Items[0].ID, agentsFull.Items[1].ID)
+		}
+		var agentsPage1 observeAPIPage[observeAPIAgent]
+		observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l&limit=1", &agentsPage1)
+		if agentsPage1.Total != 2 || len(agentsPage1.Items) != 1 || agentsPage1.Items[0].ID != f.agentB || agentsPage1.NextCursor == "" {
+			t.Fatalf("agents page 1 = total %d items %+v cursor %q", agentsPage1.Total, agentsPage1.Items, agentsPage1.NextCursor)
+		}
+		var agentsPage2 observeAPIPage[observeAPIAgent]
+		observeAPIFetch(t, f, "/api/v1/board/observe/agents?q=ta-l&limit=1&cursor="+agentsPage1.NextCursor, &agentsPage2)
+		if agentsPage2.Total != 2 || len(agentsPage2.Items) != 1 || agentsPage2.Items[0].ID != "worker:t-d:d-actor" {
+			t.Fatalf("agents page 2 = total %d items %+v cursor %q, want delta with the same filtered total", agentsPage2.Total, agentsPage2.Items, agentsPage2.NextCursor)
+		}
 
-	// Edges: scoped directional edges out of A, paged with limit=1.
-	var edgesFull observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out", &edgesFull)
-	if edgesFull.Total != 2 || len(edgesFull.Items) != 2 {
-		t.Fatalf("scoped edges = total %d items %d, want A->B and A->C", edgesFull.Total, len(edgesFull.Items))
-	}
-	var edgesPage1 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&limit=1", &edgesPage1)
-	if edgesPage1.Total != 2 || len(edgesPage1.Items) != 1 || edgesPage1.Items[0].To.ID != f.agentB || edgesPage1.NextCursor == "" {
-		t.Fatalf("edges page 1 = total %d items %+v cursor %q", edgesPage1.Total, edgesPage1.Items, edgesPage1.NextCursor)
-	}
-	var edgesPage2 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&limit=1&cursor="+edgesPage1.NextCursor, &edgesPage2)
-	if edgesPage2.Total != 2 || len(edgesPage2.Items) != 1 || edgesPage2.Items[0].To.ID != f.agentC || edgesPage2.Items[0].From.ID != f.agentA {
-		t.Fatalf("edges page 2 = total %d items %+v cursor %q, want A->C with the same filtered total", edgesPage2.Total, edgesPage2.Items, edgesPage2.NextCursor)
-	}
+	})
 
-	// Inclusive through cutoff while paging: A's own reads in ascending
-	// order give the event keys; the cutoff at read1 (inclusive) keeps both
-	// edges, the cutoff at read2 leaves only A->B without a cursor.
-	var reads observeAPIPage[observeAPIEvent]
-	observeAPIFetch(t, f, "/api/v1/board/observe/events?agent="+f.agentA+"&direction=own&kind=read&sort=asc", &reads)
-	if reads.Total != 3 || len(reads.Items) != 3 || reads.Items[0].ReadID != f.read1 || reads.Items[2].ReadID != f.readE {
-		t.Fatalf("A read events = total %d items %+v, want read1, read2, readE ascending", reads.Total, reads.Items)
-	}
-	read1Key, read2Key, readEKey := reads.Items[0].EventKey, reads.Items[1].EventKey, reads.Items[2].EventKey
-	var throughPage1 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+readEKey+"&limit=1", &throughPage1)
-	if throughPage1.Total != 2 || len(throughPage1.Items) != 1 || throughPage1.NextCursor == "" {
-		t.Fatalf("edges through page 1 = total %d items %+v cursor %q", throughPage1.Total, throughPage1.Items, throughPage1.NextCursor)
-	}
-	var throughPage2 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+readEKey+"&limit=1&cursor="+throughPage1.NextCursor, &throughPage2)
-	if throughPage2.Total != 2 || len(throughPage2.Items) != 1 || throughPage2.Items[0].To.ID != f.agentC {
-		t.Fatalf("edges through page 2 = total %d items %+v cursor %q", throughPage2.Total, throughPage2.Items, throughPage2.NextCursor)
-	}
-	var throughRead1 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+read1Key+"&limit=1", &throughRead1)
-	if throughRead1.Total != 2 || len(throughRead1.Items) != 1 || throughRead1.Items[0].To.ID != f.agentB || throughRead1.Items[0].ReturnedPosts != 2 {
-		t.Fatalf("edges through read1 = total %d items %+v, want A->B inclusive with read1's two returned posts", throughRead1.Total, throughRead1.Items)
-	}
-	var throughRead2 observeAPIPage[observeAPIEdge]
-	observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+read2Key+"&limit=1", &throughRead2)
-	if throughRead2.Total != 2 || len(throughRead2.Items) != 1 || throughRead2.Items[0].To.ID != f.agentB ||
-		throughRead2.Items[0].Reads != 2 || throughRead2.Items[0].ReturnedPosts != 3 || throughRead2.NextCursor == "" {
-		t.Fatalf("edges through read2 = total %d items %+v cursor %q, want A->B inclusive with reads 1 and 2", throughRead2.Total, throughRead2.Items, throughRead2.NextCursor)
-	}
+	t.Run("edges", func(t *testing.T) {
+		// Edges: scoped directional edges out of A, paged with limit=1.
+		var edgesFull observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out", &edgesFull)
+		if edgesFull.Total != 2 || len(edgesFull.Items) != 2 {
+			t.Fatalf("scoped edges = total %d items %d, want A->B and A->C", edgesFull.Total, len(edgesFull.Items))
+		}
+		var edgesPage1 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&limit=1", &edgesPage1)
+		if edgesPage1.Total != 2 || len(edgesPage1.Items) != 1 || edgesPage1.Items[0].To.ID != f.agentB || edgesPage1.NextCursor == "" {
+			t.Fatalf("edges page 1 = total %d items %+v cursor %q", edgesPage1.Total, edgesPage1.Items, edgesPage1.NextCursor)
+		}
+		var edgesPage2 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&limit=1&cursor="+edgesPage1.NextCursor, &edgesPage2)
+		if edgesPage2.Total != 2 || len(edgesPage2.Items) != 1 || edgesPage2.Items[0].To.ID != f.agentC || edgesPage2.Items[0].From.ID != f.agentA {
+			t.Fatalf("edges page 2 = total %d items %+v cursor %q, want A->C with the same filtered total", edgesPage2.Total, edgesPage2.Items, edgesPage2.NextCursor)
+		}
+
+		// Inclusive through cutoff while paging: A's own reads in ascending
+		// order give the event keys; the cutoff at read1 (inclusive) keeps both
+		// edges, the cutoff at read2 leaves only A->B without a cursor.
+		var reads observeAPIPage[observeAPIEvent]
+		observeAPIFetch(t, f, "/api/v1/board/observe/events?agent="+f.agentA+"&direction=own&kind=read&sort=asc", &reads)
+		if reads.Total != 3 || len(reads.Items) != 3 || reads.Items[0].ReadID != f.read1 || reads.Items[2].ReadID != f.readE {
+			t.Fatalf("A read events = total %d items %+v, want read1, read2, readE ascending", reads.Total, reads.Items)
+		}
+		read1Key, read2Key, readEKey := reads.Items[0].EventKey, reads.Items[1].EventKey, reads.Items[2].EventKey
+		var throughPage1 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+readEKey+"&limit=1", &throughPage1)
+		if throughPage1.Total != 2 || len(throughPage1.Items) != 1 || throughPage1.NextCursor == "" {
+			t.Fatalf("edges through page 1 = total %d items %+v cursor %q", throughPage1.Total, throughPage1.Items, throughPage1.NextCursor)
+		}
+		var throughPage2 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+readEKey+"&limit=1&cursor="+throughPage1.NextCursor, &throughPage2)
+		if throughPage2.Total != 2 || len(throughPage2.Items) != 1 || throughPage2.Items[0].To.ID != f.agentC {
+			t.Fatalf("edges through page 2 = total %d items %+v cursor %q", throughPage2.Total, throughPage2.Items, throughPage2.NextCursor)
+		}
+		var throughRead1 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+read1Key+"&limit=1", &throughRead1)
+		if throughRead1.Total != 2 || len(throughRead1.Items) != 1 || throughRead1.Items[0].To.ID != f.agentB || throughRead1.Items[0].ReturnedPosts != 2 {
+			t.Fatalf("edges through read1 = total %d items %+v, want A->B inclusive with read1's two returned posts", throughRead1.Total, throughRead1.Items)
+		}
+		var throughRead2 observeAPIPage[observeAPIEdge]
+		observeAPIFetch(t, f, "/api/v1/board/observe/edges?agent="+f.agentA+"&direction=out&through="+read2Key+"&limit=1", &throughRead2)
+		if throughRead2.Total != 2 || len(throughRead2.Items) != 1 || throughRead2.Items[0].To.ID != f.agentB ||
+			throughRead2.Items[0].Reads != 2 || throughRead2.Items[0].ReturnedPosts != 3 || throughRead2.NextCursor == "" {
+			t.Fatalf("edges through read2 = total %d items %+v cursor %q, want A->B inclusive with reads 1 and 2", throughRead2.Total, throughRead2.Items, throughRead2.NextCursor)
+		}
+	})
 }
 
 func TestBoardObserveAPILeavesBoardTablesUntouched(t *testing.T) {
