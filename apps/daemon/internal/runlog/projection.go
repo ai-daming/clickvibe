@@ -255,24 +255,35 @@ func projectOperandWord(word *syntax.Word, root string) (string, bool) {
 // path operands. Only these commands qualify; unknown commands and search
 // patterns keep their original text for the conservative downstream guard.
 type projectionPolicy struct {
-	// firstPositionalOnly projects only the leading start-point operand
-	// (find), so predicate patterns stay untouched.
-	firstPositionalOnly bool
+	// leadingPositionals projects only the positional words before the
+	// first option (find start points), so predicate patterns stay
+	// untouched.
+	leadingPositionals bool
 	// patternFirst skips the leading positional search pattern of grep/rg
 	// unless an explicit pattern flag supplied it.
 	patternFirst bool
 }
 
+// grepValueFlags consume the next word as their value; grepBooleanFlags do
+// not. An option outside both sets bails out of the whole call: its
+// operand shape is unknown, so no argument is reliably a path operand.
 var grepValueFlags = map[string]bool{
 	"-A": true, "-B": true, "-C": true, "-e": true, "-f": true, "-m": true,
-	"-g": true, "-r": true, "--after-context": true, "--before-context": true,
-	"--context": true, "--file": true, "--glob": true, "--max-count": true,
-	"--regexp": true, "--type": true,
+	"--after-context": true, "--before-context": true, "--context": true,
+	"--file": true, "--glob": true, "--max-count": true, "--regexp": true,
+	"--type": true,
+}
+
+var grepBooleanFlags = map[string]bool{
+	"-a": true, "-c": true, "-E": true, "-F": true, "-G": true, "-H": true,
+	"-h": true, "-i": true, "-l": true, "-L": true, "-n": true, "-o": true,
+	"-P": true, "-q": true, "-r": true, "-R": true, "-s": true, "-v": true,
+	"-w": true, "-x": true,
 }
 
 var projectionCommands = map[string]projectionPolicy{
 	"ls": {}, "cat": {}, "cd": {},
-	"find": {firstPositionalOnly: true},
+	"find": {leadingPositionals: true},
 	"grep": {patternFirst: true},
 	"rg":   {patternFirst: true},
 }
@@ -296,18 +307,67 @@ func pathOperands(cmd *syntax.CallExpr) []*syntax.Word {
 	positionals := 0
 	skipNext := false
 	patternFlag := false
+	afterDoubleDash := false
+	if policy.patternFirst {
+		// An unrecognized option leaves the operand shape unknown; bail
+		// out of the whole call so no argument is guessed.
+		for _, word := range cmd.Args[1:] {
+			flag := literalWord(word)
+			if flag == "--" {
+				// Everything after -- is a positional operand; no further
+				// flag shapes to be unsure about.
+				break
+			}
+			if !strings.HasPrefix(flag, "-") || flag == "-" {
+				continue
+			}
+			value := flag
+			inline := false
+			if idx := strings.Index(flag, "="); idx >= 0 {
+				value, inline = flag[:idx], true
+			}
+			switch {
+			case grepValueFlags[value] && !inline:
+				skipNext = true
+			case grepValueFlags[value] && inline:
+			case grepBooleanFlags[value]:
+			default:
+				return nil
+			}
+			if skipNext {
+				break
+			}
+		}
+	}
 	for _, word := range cmd.Args[1:] {
 		if skipNext {
 			skipNext = false
 			continue
 		}
 		flag := literalWord(word)
-		if flag != "" && flag != "--" && strings.HasPrefix(flag, "-") {
-			value := flag
-			if idx := strings.Index(flag, "="); idx >= 0 {
-				value = flag[:idx]
+		if policy.leadingPositionals {
+			// Only the start points before the first option are paths;
+			// predicate operands are patterns and stay untouched.
+			if flag != "" && strings.HasPrefix(flag, "-") && flag != "-" {
+				break
 			}
-			if grepValueFlags[value] {
+			if flag != "--" {
+				operands = append(operands, word)
+			}
+			continue
+		}
+		if !afterDoubleDash && flag == "--" {
+			// Everything after -- is a positional operand.
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && flag != "" && strings.HasPrefix(flag, "-") && flag != "-" {
+			value := flag
+			inline := false
+			if idx := strings.Index(flag, "="); idx >= 0 {
+				value, inline = flag[:idx], true
+			}
+			if grepValueFlags[value] && !inline {
 				skipNext = true
 			}
 			if value == "-e" || value == "-f" || value == "--regexp" || value == "--file" {
@@ -315,15 +375,8 @@ func pathOperands(cmd *syntax.CallExpr) []*syntax.Word {
 			}
 			continue
 		}
-		if flag == "--" {
-			// Everything after -- is a positional operand.
-			flag = ""
-		}
 		positionals++
-		if policy.firstPositionalOnly && positionals > 1 {
-			continue
-		}
-		if policy.patternFirst && positionals == 1 && !patternFlag && flag != "--" {
+		if policy.patternFirst && positionals == 1 && !patternFlag {
 			// The first positional is the search pattern.
 			continue
 		}

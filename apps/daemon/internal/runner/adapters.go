@@ -146,11 +146,13 @@ var (
 	redactedUserinfoURL = regexp.MustCompile(`(?i)(https?|socks5h?)://\[REDACTED\]@`)
 	// A quoted value is consumed whole, so a synthetic credential with
 	// spaces survives the fold; the bare form keeps the original character
-	// class. Cookie values run to the next separator, so spaces inside the
-	// jar never leave a residue. On the actor failure path the shared
-	// github.RedactDiagnostic runs first and keeps normal URLs intact;
-	// this sweep then covers the quoted-space and cookie forms it may not.
-	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^;]{0,200}(?:;|\s|$))|(?:authorization)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"]*"|'[^']*'|[^\s,"';]+)|bearer\s+(?:"[^"]*"|'[^']*'|[^\s,"';]+)|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
+	// class. A cookie jar runs to its deterministic value boundary — the
+	// next separator or the end of the line, with no length cap — so no
+	// prefix residue survives any synthetic length. On the actor failure
+	// path the shared github.RedactDiagnostic runs first and keeps normal
+	// URLs intact; this sweep then covers the quoted-space and cookie
+	// forms it may not.
+	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^;\n]*)|(?:authorization)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"]*"|'[^']*'|[^\s,"';]+)|bearer\s+(?:"[^"]*"|'[^']*'|[^\s,"';]+)|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
 )
 
 // Keep an actionable diagnostic in the group notice, with full event data
@@ -187,24 +189,26 @@ func summarizeExecutionError(detail string) string {
 }
 
 // redactExecutionDetail is the actor failure path: the shared full
-// credential protection runs first — userinfo, query tokens, quoted
-// values, PEM blocks — so normal URLs keep their path and query, and one
-// local sweep then covers quoted-space and cookie forms the shared
-// vocabulary may not. The GitHub public text policy is a separate,
-// untouched envelope.
+// credential protection runs first on the raw text — userinfo, query
+// tokens, quoted and multi-line values, PEM blocks — so normal URLs keep
+// their path and query; one local sweep then covers quoted-space and
+// cookie forms the shared vocabulary may not, bounded by deterministic
+// value boundaries; only after every value is withheld does the control
+// fold collapse the line, so no rewrite can hide a value from an earlier
+// pass. The GitHub public text policy is a separate, untouched envelope.
 func redactExecutionDetail(detail string) string {
-	detail = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, detail)
 	detail = github.RedactDiagnostic(detail)
 	// A userinfo credential reduced to the shared marker would leave the
 	// URL unparsable for later passes; strip only the marker token so the
 	// normal scheme, host, path and query keep their display.
 	detail = redactedUserinfoURL.ReplaceAllString(detail, "$1://")
-	return agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+	detail = agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
 }
 
 func projectExecutionPaths(detail, workDir string) string {

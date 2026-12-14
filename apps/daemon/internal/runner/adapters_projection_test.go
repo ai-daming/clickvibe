@@ -100,3 +100,29 @@ func TestExecutionErrorRedactsFoldedPEM(t *testing.T) {
 		t.Fatalf("location wrong: %s", msg)
 	}
 }
+
+// A synthetic cookie jar longer than any fixed prefix bound is withheld
+// whole up to its deterministic value boundary (the next separator or the
+// line end), with no residue and no swallowed neighbouring text.
+func TestExecutionErrorRedactsWholeCookieValue(t *testing.T) {
+	state := parseState{backend: "pi", workDir: t.TempDir()}
+	long := strings.Repeat("v", 400)
+	err := state.executionError("request rejected: set-cookie: sid=" + long + "; keep=me; at " + state.workDir + "/apps/x.go:3")
+	msg := err.Error()
+	if strings.Contains(msg, long) || strings.Contains(msg, strings.Repeat("v", 50)) {
+		t.Fatalf("long cookie residue survived: %s", msg)
+	}
+	if !strings.Contains(msg, "keep=me") || !strings.Contains(msg, "apps/x.go:3") {
+		t.Fatalf("cookie redaction swallowed the surrounding cause: %s", msg)
+	}
+	// Without a terminating separator the value runs to the line end, and
+	// the neighbouring line survives: the fold runs after redaction.
+	err = state.executionError("set-cookie: sid=" + long + "\nnext line ok")
+	msg = err.Error()
+	if strings.Contains(msg, long) || strings.Contains(msg, strings.Repeat("v", 50)) {
+		t.Fatalf("unterminated cookie leaked: %s", msg)
+	}
+	if !strings.Contains(msg, "next line ok") {
+		t.Fatalf("fold-before-redaction swallowed the neighbouring line: %s", msg)
+	}
+}
