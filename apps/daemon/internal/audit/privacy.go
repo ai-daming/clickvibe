@@ -239,10 +239,24 @@ func typedCancel(err error) string {
 var legacyCancelShape = regexp.MustCompile(`interrupted: context (canceled|deadline exceeded)`)
 
 // reviewRefusalPrefix is the fixed phase vocabulary of the curated refusal
-// line: persistence and companion projection recognize a proven submission
-// refusal by this exact prefix alone, never by an HTTP token inside an
-// unrelated cause.
+// line. Persistence and companion projection recognize a proven submission
+// refusal only by the dedicated inherited phase below AND this exact
+// envelope; a loose text prefix, a legacy phase, or a read-back failure is
+// never elevated by guessing from an HTTP token inside a cause.
 const reviewRefusalPrefix = "GitHub refused the review submission (HTTP "
+
+// reviewRefusalPhase is the dedicated fixed phase label persisted only for a
+// review write stage refused by a proven typed submission rejection. It is
+// distinct from the generic publish and read-back phases so a historical
+// refusal or a deterministic read-back conflict can never be mistaken for a
+// proven POST denial.
+const reviewRefusalPhase = "publish PR review refusal"
+
+// reviewRefusalEnvelope matches the complete curated refusal cause: fixed
+// prefix, proven 4xx status, and one non-empty already-redacted reason. The
+// check anchors the whole string; extra text, a missing separator, or a
+// non-4xx status is not the persisted refusal envelope.
+var reviewRefusalEnvelope = regexp.MustCompile(`^GitHub refused the review submission \(HTTP [4][0-9]{2}\): (.+)$`)
 
 // reasonNoDetail states plainly when a refusal carried no structured detail.
 const reasonNoDetail = "rejection detail unavailable"
@@ -263,6 +277,18 @@ func rejectionDiagnostic(rejection prReviewRejection) Safe {
 		return Safe{line + ": " + text, reason}
 	}
 	return Safe{bound(line+": "+foldLine(text), maxCauseRunes), ""}
+}
+
+// exactReviewRefusalEnvelope reports whether a folded persisted cause is the
+// exact curated refusal envelope: the whole line matches the fixed prefix,
+// a proven 4xx status and one bounded single-line reason.
+func exactReviewRefusalEnvelope(cause string) bool {
+	if utf8.RuneCountInString(cause) > maxCauseRunes+len("...") ||
+		strings.ContainsAny(cause, "\r\n\u2028\u2029") ||
+		strings.ContainsFunc(cause, unicode.IsControl) {
+		return false
+	}
+	return reviewRefusalEnvelope.MatchString(cause)
 }
 
 // safeStatus extracts the only safe parts of a legacy persisted failure

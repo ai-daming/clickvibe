@@ -243,22 +243,29 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 	// never reads the review back for it.
 	var freshResult codehost.ChangeReviewResult
 	var freshRefusal Safe
-	statusText := func(ctx context.Context) string {
+	statusText := func(ctx context.Context) (string, error) {
 		if freshResult.ID > 0 {
-			return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, freshResult.ID)
+			return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, freshResult.ID), nil
 		}
 		if freshRefusal.String() != "" {
-			return freshRefusal.Markdown() + "\n"
+			return freshRefusal.Markdown() + "\n", nil
 		}
 		if reconcile {
-			if refusal := p.persistedReviewRefusal(ctx, event); refusal != "" {
-				return escapeMarkdown(refusal) + "\n"
+			// A local attempt lookup failure keeps the companion pending or
+			// deferred: posting the generic fallback would turn a local
+			// read error into a misleading published-outcome claim.
+			refusal, err := p.persistedReviewRefusal(ctx, event)
+			if err != nil {
+				return "", err
+			}
+			if refusal != "" {
+				return escapeMarkdown(refusal) + "\n", nil
 			}
 			if lookup, err := p.readBackReview(ctx, repo, evidence.PR, evidence.Head, marker); err == nil && lookup.Found {
-				return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, lookup.ID)
+				return fmt.Sprintf("Review: %s#pullrequestreview-%d\n", prURL, lookup.ID), nil
 			}
 		}
-		return "Review publication could not be confirmed.\n"
+		return "Review publication could not be confirmed.\n", nil
 	}
 	reviewStage := auditStage{
 		stage: store.AuditStageReview, phase: "publish PR review", readPhase: "audit review read-back", warns: true,
@@ -292,8 +299,12 @@ func (p *Publisher) prepareReview(ctx context.Context, event store.AuditEvent, r
 	commentStage := auditStage{
 		stage: store.AuditStageComment, phase: "post review status to issue", readPhase: "audit comment read-back",
 		write: func(ctx context.Context) error {
+			status, err := statusText(ctx)
+			if err != nil {
+				return err
+			}
 			body := fmt.Sprintf("🤖 ClickVibe — independent review\n\nDecision: %s (round %d)\nPR: %s\n%s\n\n%s\n",
-				decision, evidence.Round, prURL, statusText(ctx), marker)
+				decision, evidence.Round, prURL, status, marker)
 			return p.postStageComment(ctx, repo, issue, body, "post review status to issue")
 		},
 		read: commentRead,
@@ -334,30 +345,48 @@ func (p *Publisher) warnPRReview(phase string, id int64, err error) {
 // persistedReviewRefusal projects the curated refusal diagnostic a previous
 // process persisted when it refused the review stage, so a restarted
 // companion keeps the definite-refusal status instead of degrading to an
-// unknown acknowledgement. Only the exact curated vocabulary this publisher
-// renders for a typed submission refusal matches — the fixed prefix with the
-// proven HTTP status and the already redacted, bounded detail. A legacy
-// refusal, a read-back failure, or a conflicting-evidence refusal never
-// matches, so a restart cannot elevate any of them to a proven POST denial
-// by guessing from a phase or an HTTP token; an empty result defers the
-// outcome question to the review read-back, which only reconciliation runs.
-func (p *Publisher) persistedReviewRefusal(ctx context.Context, event store.AuditEvent) string {
+// unknown acknowledgement. Provenance requires the dedicated inherited
+// refusal phase AND the exact curated envelope this publisher renders for a
+// typed submission refusal: the fixed prefix, the proven 4xx HTTP status and
+// one already redacted, bounded reason. A legacy refusal, a read-back
+// failure, or a conflicting-evidence refusal never matches, so a restart
+// cannot elevate any of them to a proven POST denial by guessing from a
+// phase or an HTTP token; an empty result defers the outcome question to the
+// review read-back, which only reconciliation runs. A local attempt lookup
+// error is returned so the companion stage stays pending/deferred instead of
+// posting a misleading fallback status.
+func (p *Publisher) persistedReviewRefusal(ctx context.Context, event store.AuditEvent) (string, error) {
 	rows, err := p.store.AuditAttemptsFor(ctx, event.TaskID, event.Key)
 	if err != nil {
-		p.warn("read audit attempts", event.ID, err)
-		return ""
+		return "", err
 	}
 	for _, row := range rows {
 		if row.Stage != store.AuditStageReview || row.State != store.AuditAttemptRefused {
 			continue
 		}
-		cause := foldLine(row.Cause)
-		if !strings.HasPrefix(cause, reviewRefusalPrefix) {
-			return ""
+		if row.Phase != reviewRefusalPhase {
+			return "", nil
 		}
-		return bound(cause, maxCauseRunes)
+		cause := foldLine(row.Cause)
+		if !exactReviewRefusalEnvelope(cause) {
+			return "", nil
+		}
+		return bound(cause, maxCauseRunes), nil
 	}
-	return ""
+	return "", nil
+}
+
+// refusalPhase keeps the dedicated refusal provenance phase only for a
+// review write stage terminated by a proven typed submission rejection; a
+// deterministic read-back conflict or legacy failure keeps the generic
+// stage/read phase.
+func refusalPhase(st auditStage, cause error) string {
+	if st.stage == store.AuditStageReview {
+		if _, _, rejected := reviewRejectionOf(cause); rejected {
+			return reviewRefusalPhase
+		}
+	}
+	return st.phase
 }
 
 func (e reviewEvidence) request(runID int64, decision, marker string) codehost.ChangeReviewRequest {
