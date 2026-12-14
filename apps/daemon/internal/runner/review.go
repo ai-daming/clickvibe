@@ -170,6 +170,11 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		})
 	}
 	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, head, frozen)
+	spec, err := e.taskSpecContext(ctx, task, liveIssue, frozen)
+	if err != nil {
+		return err
+	}
+	prompt += spec
 	prompt += "\n\nRecord the checks and actual outcomes for free-text Verification guidance in the normal `verification` field. Free-text guidance requires no evidence link. If you must WAIT, name the missing item and any known accessible place to inspect or provide it."
 	candidate := verification.Candidate{Commit: head}
 	if validateReviewIssue(liveIssue, task, repo) == nil {
