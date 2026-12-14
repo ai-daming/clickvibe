@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func openTestStoreAt(t *testing.T, path string, retention int) *Store {
@@ -230,5 +231,165 @@ func TestCIRerunJournalConflictPreservesStoredValue(t *testing.T) {
 	}
 	if task.CIRepairRounds != 2 || task.ReviewRounds != 1 {
 		t.Fatalf("conflicting writer changed counters: %+v", task)
+	}
+}
+
+// parkCIRerun moves the task to the parked review shape the runner uses for
+// a scheduled CI rerun (no external failure episode) inside one CAS save:
+// queued with the pinned reviewing phase, an absolute due deadline on the
+// ordinary claim gate column, the journal preserved, and no overlay.
+func parkCIRerun(t *testing.T, db *Store, id string, due time.Time) {
+	t.Helper()
+	if err := db.Change(context.Background(), func(tx *Tx) error {
+		task, err := tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if task.State != Queued {
+			return ErrConflict
+		}
+		task.ResumeState = Reviewing
+		task.WaitDue = due
+		return tx.SaveTask(&task)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cancelSiblingQueuedTasks cancels every queued task except keepID so a
+// Claim in the tests can only ever consider the parked task itself.
+func cancelSiblingQueuedTasks(t *testing.T, db *Store, ctx context.Context, keepID string) {
+	t.Helper()
+	tasks, _, err := db.Tasks(ctx, Filter{Repo: "test/project", State: Queued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.ID == keepID {
+			continue
+		}
+		if _, err := db.UpdateTask(ctx, task.ID, Queued, func(task *Task) error {
+			task.State = Cancelled
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCIRerunParkSchedulerDueGate verifies the exact storage/scheduler
+// mechanism for a CI rerun park without an external failure episode: the
+// parked row reopens across a daemon restart, the real Claim refuses it
+// before the deadline and claims it at due time, restoring the pinned
+// phase, clearing the due gate, and preserving journal and counters.
+func TestCIRerunParkSchedulerDueGate(t *testing.T) {
+	ctx := t.Context()
+	path := t.TempDir() + "/park.db"
+	db := openTestStoreAt(t, path, 100)
+	seeded := seedCIRerunTask(t, db)
+	cancelSiblingQueuedTasks(t, db, ctx, seeded.ID)
+	journal := `{"v":1,"phase":"reviewing","candidate_attempt":7}`
+	if _, err := db.UpdateTask(ctx, seeded.ID, Queued, func(task *Task) error {
+		task.CIRerunJSON = journal
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().UTC().Add(time.Hour)
+	parkCIRerun(t, db, seeded.ID, due)
+	parked, err := db.Task(ctx, seeded.ID)
+	if err != nil || parked.State != Queued || parked.ResumeState != Reviewing ||
+		!parked.WaitDue.Equal(due) {
+		t.Fatalf("parked row wrong: %+v (%v)", parked, err)
+	}
+	if parked.ExternalWait != nil || parked.WaitEpisode != nil {
+		t.Fatalf("park created wait bookkeeping: %+v", parked)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart: the due gate and journal survive the reopen unchanged.
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, claimed, err := db.Claim(ctx, 1, []string{"test/project"}); err != nil || claimed {
+		t.Fatalf("early claim admitted a not-yet-due park: claimed=%v (%v)", claimed, err)
+	}
+	after, err := db.Task(ctx, seeded.ID)
+	if err != nil || after.WaitDue.IsZero() || after.CIRerunJSON != journal ||
+		after.CIRepairRounds != 2 || after.ReviewRounds != 1 {
+		t.Fatalf("refused claim disturbed the parked row: %+v (%v)", after, err)
+	}
+	// Advance the persisted deadline to the admission instant: the same
+	// parked row, now due, is claimed by the real scheduler path.
+	parkCIRerun(t, db, seeded.ID, time.Now().UTC().Add(-time.Second))
+	claimed, ok, err := db.Claim(ctx, 1, []string{"test/project"})
+	if err != nil || !ok {
+		t.Fatalf("due claim refused: ok=%v (%v)", ok, err)
+	}
+	if claimed.ID != seeded.ID || claimed.State != Reviewing || claimed.ResumeState != "" ||
+		!claimed.WaitDue.IsZero() || claimed.CIRerunJSON != journal {
+		t.Fatalf("due claim wrong: %+v", claimed)
+	}
+}
+
+// TestCIRerunParkCancellationClearsDue verifies the control path: a parked
+// task cancels with the ordinary semantics and the terminal save clears the
+// due gate, leaving no stale claim stamp on the cancelled row.
+func TestCIRerunParkCancellationClearsDue(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 100)
+	seeded := seedCIRerunTask(t, db)
+	cancelSiblingQueuedTasks(t, db, ctx, seeded.ID)
+	parkCIRerun(t, db, seeded.ID, time.Now().UTC().Add(time.Hour))
+	cancelled, err := db.UpdateTask(ctx, seeded.ID, Queued, func(task *Task) error {
+		task.State = Cancelled
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.State != Cancelled || !cancelled.WaitDue.IsZero() ||
+		cancelled.ExternalWait != nil || cancelled.WaitEpisode != nil {
+		t.Fatalf("cancelled park leaked due or wait state: %+v", cancelled)
+	}
+	if _, claimed, err := db.Claim(ctx, 1, []string{"test/project"}); err != nil || claimed {
+		t.Fatalf("cancelled task claimable: claimed=%v (%v)", claimed, err)
+	}
+}
+
+// TestContinuePartialDeliveryRoundResetsCIRerunJournal verifies the real
+// continuation transition: the finished round's journal does not leak into
+// the next delivery round.
+func TestContinuePartialDeliveryRoundResetsCIRerunJournal(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 100)
+	seeded := seedCIRerunTask(t, db)
+	journal := `{"v":1,"phase":"reviewing"}`
+	if _, err := db.UpdateTask(ctx, seeded.ID, Queued, func(task *Task) error {
+		task.CIRerunJSON = journal
+		task.State = Merged
+		task.Branch = "clickvibe/issue-2"
+		task.PRNumber = 17
+		task.PRURL = "https://github.com/example/project/pull/17"
+		task.PartialDelivery = &TaskPartialDelivery{
+			TurnID: 7, Remaining: "- [ ] 验收", Deferred: []string{"验收"},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	continued, err := db.ContinuePartialDeliveryRound(ctx, seeded.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if continued.State != Queued || continued.CIRerunJSON != "" || continued.PRNumber != 0 {
+		t.Fatalf("continuation inherited the old journal or round fields: %+v", continued)
+	}
+	if len(continued.DeliveryHistory) != 1 || continued.DeliveryHistory[0].PRNumber != 17 {
+		t.Fatalf("continuation lost the delivery history: %+v", continued.DeliveryHistory)
 	}
 }

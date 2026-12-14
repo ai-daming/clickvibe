@@ -366,6 +366,10 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply, transition saveTransition)
 		if err := tx.clearEpisodeForPause(task); err != nil {
 			return err
 		}
+		// A due stamp without an episode (the CI rerun park, issue #517) ends
+		// the same way: a terminal or deterministic row never keeps a claim
+		// gate that could otherwise leak into a later admission.
+		task.WaitDue = time.Time{}
 	}
 	// A merged or cancelled task has nothing left to ask, whichever path ends
 	// it: the merge finalizations, a no-changes verdict and the Lead that

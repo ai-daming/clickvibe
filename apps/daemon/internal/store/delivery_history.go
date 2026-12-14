@@ -168,6 +168,9 @@ func (tx *Tx) ContinuePartialDeliveryRound(taskID string) (Task, error) {
 	task.ExternalWait = nil
 	task.WaitEpisode = nil
 	task.WaitDue = time.Time{}
+	// The CI rerun journal (issue #517) describes the finished round's review
+	// park; a new delivery round must not inherit it.
+	task.CIRerunJSON = ""
 	// saveTask reloads base_branch, base_branch_error and
 	// effective_base_branch from the row instead of writing them, and never
 	// touches worktree_cleaned. Clear both persisted fields directly, before
