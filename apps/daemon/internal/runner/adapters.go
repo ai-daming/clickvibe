@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 )
 
@@ -141,20 +142,36 @@ func terminalErrorMessage(raw json.RawMessage) string {
 }
 
 var (
-	agentErrorURL    = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
+	agentErrorURL       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	redactedUserinfoURL = regexp.MustCompile(`(?i)(https?|socks5h?)://\[REDACTED\]@`)
+	// A quoted value is consumed whole, so a synthetic credential with
+	// spaces survives the fold; the bare form keeps the original character
+	// class. A cookie jar runs to its deterministic value boundary — the
+	// next separator or the end of the line, with no length cap — so no
+	// prefix residue survives any synthetic length. On the actor failure
+	// path the shared github.RedactDiagnostic runs first and keeps normal
+	// URLs intact; this sweep then covers the quoted-space and cookie
+	// forms it may not.
+	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^;\n]*)|(?:authorization)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"]*"|'[^']*'|[^\s,"';]+)|bearer\s+(?:"[^"]*"|'[^']*'|[^\s,"';]+)|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
 )
 
 // Keep an actionable diagnostic in the group notice, with full event data
 // still available in the run log.
 func (s *parseState) executionError(detail string) error {
-	detail = summarizeExecutionError(detail)
+	// Redact credentials fully, project proven actor-local paths, and only
+	// then fold and clip, so a long root cannot push the trailing cause out
+	// of the notice and no rewrite can hide a value from an earlier pass.
+	detail = finalizeExecutionDetail(projectExecutionPaths(redactExecutionDetail(detail), s.workDir))
 	if detail == "" {
 		return fmt.Errorf("%s agent execution failed", s.backend)
 	}
 	return fmt.Errorf("%s agent: %s", s.backend, detail)
 }
 
+// summarizeExecutionError keeps the root-less shape for diagnostics that
+// do not belong to an actor turn: no path projection; URLs reduce to their
+// origin as before, and credentials are folded, quoted-value and cookie
+// aware, over the display budget.
 func summarizeExecutionError(detail string) string {
 	detail = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -168,7 +185,40 @@ func summarizeExecutionError(detail string) string {
 		}
 		return "[URL]"
 	})
+	return finalizeExecutionDetail(agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]"))
+}
+
+// redactExecutionDetail is the actor failure path: the shared full
+// credential protection runs first on the raw text — userinfo, query
+// tokens, quoted and multi-line values, PEM blocks — so normal URLs keep
+// their path and query; one local sweep then covers quoted-space and
+// cookie forms the shared vocabulary may not, bounded by deterministic
+// value boundaries; only after every value is withheld does the control
+// fold collapse the line, so no rewrite can hide a value from an earlier
+// pass. The GitHub public text policy is a separate, untouched envelope.
+func redactExecutionDetail(detail string) string {
+	detail = github.RedactDiagnostic(detail)
+	// A userinfo credential reduced to the shared marker would leave the
+	// URL unparsable for later passes; strip only the marker token so the
+	// normal scheme, host, path and query keep their display.
+	detail = redactedUserinfoURL.ReplaceAllString(detail, "$1://")
 	detail = agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+}
+
+func projectExecutionPaths(detail, workDir string) string {
+	if workDir == "" {
+		return detail
+	}
+	return runlog.ProjectDiagnosticPaths(workDir, detail)
+}
+
+func finalizeExecutionDetail(detail string) string {
 	detail = strings.Join(strings.Fields(detail), " ")
 	if runes := []rune(detail); len(runes) > 360 {
 		detail = string(runes[:360]) + "…"
@@ -309,7 +359,8 @@ func (s *parseState) ingest(original []byte, hooks Hooks) error {
 			}
 		}
 		if err := hooks.Trace(runlog.Entry{
-			Type: kind, Action: action, Detail: json.RawMessage(bytes.Clone(original)),
+			Type: kind, Action: action, WorkDir: s.workDir,
+			Detail:   json.RawMessage(bytes.Clone(original)),
 			TokensIn: s.usage.In, TokensOut: s.usage.Out,
 		}); err != nil {
 			return err
@@ -326,11 +377,10 @@ func (s *parseState) activityPath(file string) string {
 		return ""
 	}
 	if filepath.IsAbs(file) && s.workDir != "" {
-		relative, err := filepath.Rel(s.workDir, file)
-		if err != nil {
-			return ""
+		// Shared local projection of a proven actor-local absolute path.
+		if relative := runlog.WorktreeRelative(s.workDir, file); relative != "" {
+			file = relative
 		}
-		file = relative
 	}
 	if !filepath.IsLocal(file) {
 		return ""
