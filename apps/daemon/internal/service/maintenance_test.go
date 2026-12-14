@@ -364,6 +364,7 @@ func newContinueCleanupFixture(t *testing.T) continueCleanupFixture {
 		task.Branch = "clickvibe/issue-1"
 		task.PRNumber = 47
 		task.PRURL = "https://github.com/fixture/continue/pull/47"
+		task.PartialDelivery = &store.TaskPartialDelivery{TurnID: 3, Remaining: "- [ ] 真实机构验收"}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -440,14 +441,11 @@ func (f *continueCleanupFixture) driveLooks(act func(look int, ctx context.Conte
 	return looks
 }
 
-// continueTask leaves behind what the continue action does: the merged task
-// back in the queue without its round-1 branch and pull request.
-func continueTask(ctx context.Context, db *store.Store, task store.Task) error {
-	_, err := db.UpdateTask(ctx, task.ID, store.Merged, func(latest *store.Task) error {
-		latest.State = store.Queued
-		latest.Branch, latest.PRNumber, latest.PRURL = "", 0, ""
-		return nil
-	})
+// continueTask is what the continue action does: the store transition that
+// puts the merged task back in the queue without its round's branch, pull
+// request and partial-delivery record.
+func continueTask(ctx context.Context, db *store.Store, taskID string) error {
+	_, err := db.ContinuePartialDeliveryRound(ctx, taskID)
 	return err
 }
 
@@ -510,7 +508,7 @@ func TestContinueDuringCleanupSkipsTheNextRoundsResources(t *testing.T) {
 	f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
 		if look == 1 {
 			requireRepoLockHeld(t, f)
-			if err := continueTask(ctx, f.db, task); err != nil {
+			if err := continueTask(ctx, f.db, task.ID); err != nil {
 				return false, err
 			}
 		}
@@ -543,7 +541,7 @@ func TestContinueAfterTheLockedRemovalSkipsTheRuntimeCleanup(t *testing.T) {
 	f := newContinueCleanupFixture(t)
 	looks := f.driveLooks(func(look int, ctx context.Context, task store.Task, verdict func(context.Context) (bool, error)) (bool, error) {
 		if look == 2 {
-			if err := continueTask(ctx, f.db, task); err != nil {
+			if err := continueTask(ctx, f.db, task.ID); err != nil {
 				return false, err
 			}
 		}
@@ -562,7 +560,12 @@ func TestContinueAfterTheLockedRemovalSkipsTheRuntimeCleanup(t *testing.T) {
 	if stored, err := f.db.Task(ctx, f.merged.ID); err != nil || stored.State != store.Queued {
 		t.Fatalf("continued task = %+v (%v)", stored, err)
 	}
+	// Nothing is left to reclaim here, so the next tick proves the task was
+	// left unmarked by selecting it again and running its runtime cleanup.
 	requireCleanedAtTheNextTerminalState(t, f)
+	if *f.runtimeCleanups != 1 {
+		t.Fatalf("runtime cleanups = %d, want the next tick to select the continued task again", *f.runtimeCleanups)
+	}
 }
 
 // TestContinueDuringTheRuntimeCleanupKeepsTheNextRoundsLog pins the third
@@ -581,7 +584,7 @@ func TestContinueDuringTheRuntimeCleanupKeepsTheNextRoundsLog(t *testing.T) {
 		if *f.runtimeCleanups != 1 { // the next terminal state's cleanup is ordinary
 			return nil
 		}
-		if err := continueTask(runtimeCtx, f.db, task); err != nil {
+		if err := continueTask(runtimeCtx, f.db, task.ID); err != nil {
 			return err
 		}
 		// The continued round is claimed and its Lead opens a run log before
@@ -619,7 +622,7 @@ func TestContinueAfterTheLastLookIsNotAFailure(t *testing.T) {
 		if err != nil || look != 3 {
 			return still, err
 		}
-		return still, continueTask(ctx, f.db, task)
+		return still, continueTask(ctx, f.db, task.ID)
 	})
 	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
 		t.Fatalf("a continue after the last look was reported as a cleanup failure: %v", err)
@@ -634,7 +637,40 @@ func TestContinueAfterTheLastLookIsNotAFailure(t *testing.T) {
 	if stored, err := f.db.Task(ctx, f.merged.ID); err != nil || stored.State != store.Queued {
 		t.Fatalf("continued task = %+v (%v)", stored, err)
 	}
+	// Nothing is left to reclaim here, so the next tick proves the refused
+	// mark left the task unmarked: it selects the task again and runs its
+	// runtime cleanup a second time.
 	requireCleanedAtTheNextTerminalState(t, f)
+	if *f.runtimeCleanups != 2 {
+		t.Fatalf("runtime cleanups = %d, want the next tick to select the unmarked task again", *f.runtimeCleanups)
+	}
+}
+
+// TestContinuedTaskIsCleanedAgainAfterItsNextTerminalState pins the ordinary
+// sequence of a continued task: the earlier round's terminal cleanup has run
+// to its mark by the time the human continues the task. The transition must
+// leave the task selectable again, or the next round's leftovers would never
+// be reclaimed.
+func TestContinuedTaskIsCleanedAgainAfterItsNextTerminalState(t *testing.T) {
+	ctx := t.Context()
+	f := newContinueCleanupFixture(t)
+	if err := f.m.cleanTerminalResources(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := f.db.TerminalResources(ctx); err != nil || len(selected) != 0 {
+		t.Fatalf("the earlier round's cleanup left the task selected: %+v (%v)", selected, err)
+	}
+	checkMaintenancePaths(t, false, f.round1)
+	if err := continueTask(ctx, f.db, f.merged.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The next round runs on its fresh branch and reaches a terminal state.
+	round2 := filepath.Join(f.worktreeRoot, "issue-1-r2")
+	f.git(t, "--git-dir="+f.cache, "worktree", "add", "-b", "clickvibe/issue-1-r2", round2, "refs/heads/main")
+	requireCleanedAtTheNextTerminalState(t, f, round2)
+	if *f.runtimeCleanups != 2 {
+		t.Fatalf("runtime cleanups = %d, want one per round", *f.runtimeCleanups)
+	}
 }
 
 // TestCleanupSkipsATaskRevisedAfterSelection pins what a look compares: a
@@ -659,8 +695,10 @@ func TestCleanupSkipsATaskRevisedAfterSelection(t *testing.T) {
 	if err := f.m.cleanTask(ctx, f.selectedForCleanup(t)); err != nil {
 		t.Fatalf("a task revised after the selection turned the terminal cleanup into a failure: %v", err)
 	}
-	if *looks != 1 {
-		t.Fatalf("looks = %d, want only the locked one", *looks)
+	// The locked look reports the task stale; the look before the runtime
+	// cleanup reads the same and ends the cleanup there.
+	if *looks != 2 {
+		t.Fatalf("looks = %d, want the locked one and the one before the runtime cleanup", *looks)
 	}
 	if *f.runtimeCleanups != 0 {
 		t.Fatalf("a cleanup of a stale snapshot still ran %d runtime cleanups", *f.runtimeCleanups)

@@ -178,13 +178,13 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	// The cleanup re-checks the selected terminal revision under its own
 	// repository locks before removing anything (runner.CleanupTerminal), so
 	// a task that started its next round keeps that round's live worktree
-	// and temp storage; this step then reports no failure.
+	// and temp storage. Its stale result needs no branch of its own: the look
+	// before the next step ends the cleanup the same way, without a failure.
 	recheck := m.terminalRecheck
 	if m.recheckTerminal != nil {
 		recheck = m.recheckTerminal
 	}
-	cleaned, err := m.Worktrees.CleanupTerminal(ctx, repo, task.IssueNumber, recheck(task))
-	if err != nil || !cleaned {
+	if _, err := m.Worktrees.CleanupTerminal(ctx, repo, task.IssueNumber, recheck(task)); err != nil {
 		return err
 	}
 	// The removal above re-checks under the repository locks. The steps below
