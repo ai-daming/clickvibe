@@ -951,13 +951,19 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 37:
-			// A v37 database always carries the intake tables, but the
-			// merge adds this binary's v37 step below dev's published v37,
-			// so re-run it idempotently: a database that reached v37 through
-			// the pre-merge chain alone would otherwise skip the
-			// intake_materials creation and advance incomplete.
-			if err := migrateV37(tx); err != nil {
+			// Two chains reach v37: this binary's own v36 fallthrough, which
+			// has just created the intake tables, and a database left by the
+			// pre-merge hosted-CI wait candidate, whose v37 never had the
+			// intake pipeline and lacks the tables. Recreate them only when
+			// absent, so the v36 fallthrough does not run the step twice.
+			var intakeMaterials int
+			if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='intake_materials'").Scan(&intakeMaterials); err != nil {
 				return err
+			}
+			if intakeMaterials == 0 {
+				if err := migrateV37(tx); err != nil {
+					return err
+				}
 			}
 			if err := migrateSpecs(tx); err != nil {
 				return err

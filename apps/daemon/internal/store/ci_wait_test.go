@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -635,18 +636,22 @@ func TestCIWaitBoundPredicates(t *testing.T) {
 	}
 }
 
-// Explicit integration verification for the #515 merge: a legacy dev v38 DB
-// and a candidate v37 DB (already carrying ci_wait_json) must both reopen at
-// the merged schemaVersion with intake_materials, task_specs and
-// ci_wait_json present.
+// Explicit integration verification for the #515 merge: databases left by
+// dev v38 and by the pre-merge hosted-CI wait candidate v37 must both
+// reopen at the merged schema version with intake_materials, task_specs
+// and ci_wait_json present, and a stored hosted-CI wait record must
+// survive the upgrade with its binding and clock intact.
 func TestMergeUpgradePathsToV39(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		version int
-		ciWait  bool
+		name       string
+		version    int
+		dropTables bool // pre-merge candidate v37: no intake pipeline tables
+		dropColumn bool // dev v38: no hosted-CI wait column yet
+		keepCIWait bool // the stored CI wait record must survive the upgrade
 	}{
-		{"dev_v38_with_specs", 38, false},
-		{"v38_with_existing_ciwait_column", 38, true},
+		{"dev_v38", 38, false, true, false},
+		{"candidate_v37", 37, true, false, true},
+		{"v38_with_existing_ciwait_column", 38, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db.sqlite")
@@ -664,24 +669,46 @@ func TestMergeUpgradePathsToV39(t *testing.T) {
 			if err != nil {
 				t.Fatalf("migrate fresh: %v", err)
 			}
+			// Store a durable hosted-CI wait record before the upgrade so
+			// the reopened database can be checked for data survival.
+			claimed := ciWaitFixture(t, db, "org/ci-upgrade", 1)
+			ctx := context.Background()
+			if _, err := db.UpdateTask(ctx, claimed.ID, Running, func(current *Task) error {
+				current.State = Reviewing
+				current.PRNumber = 12
+				current.ReviewedSHA = "3333333333333333333333333333333333333333"
+				current.ReviewedBaseSHA = "4444444444444444444444444444444444444444"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			current, err := db.Task(ctx, claimed.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := ciWaitRecord(CIWaitReviewing, current, current.ReviewedSHA)
+			parked := parkCI(t, db, current, CIWaitReviewing, record, record.FirstPendingAt.Add(time.Minute))
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			// Rewind to the legacy version, dropping what the legacy binary
-			// lacked (or adding the column the candidate already had).
+			// Rewind to the legacy version and strip what that binary's
+			// schema lacked, modelling exactly the database the legacy
+			// daemon would have left behind.
 			raw, err = sql.Open("sqlite", path)
 			if err != nil {
 				t.Fatalf("raw open: %v", err)
 			}
-			if _, err := raw.Exec("PRAGMA user_version = 38"); err != nil {
+			if _, err := raw.Exec(fmt.Sprintf("PRAGMA user_version = %d", tc.version)); err != nil {
 				t.Fatal(err)
 			}
-			if tc.ciWait {
-				// v38 DB that already carries the CI wait column (e.g. a
-				// pre-merge candidate database): the v39 step must skip the
-				// column it finds present.
-			} else {
-				// Dev v38: intake tables present, no ci_wait_json column.
+			if tc.dropTables {
+				for _, table := range []string{"task_specs", "intake_materials"} {
+					if _, err := raw.Exec("DROP TABLE " + table); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.dropColumn {
 				if _, err := raw.Exec("ALTER TABLE tasks DROP COLUMN ci_wait_json"); err != nil {
 					t.Fatal(err)
 				}
@@ -708,6 +735,23 @@ func TestMergeUpgradePathsToV39(t *testing.T) {
 			var n int
 			if err := db.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='ci_wait_json'").Scan(&n); err != nil || n != 1 {
 				t.Fatalf("ci_wait_json column missing after upgrade (%v)", err)
+			}
+			upgraded, err := db.Task(ctx, parked.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepCIWait {
+				if upgraded.CIWait == nil {
+					t.Fatal("stored hosted-CI wait record lost in the upgrade")
+				}
+				if upgraded.CIWait.Phase != CIWaitReviewing ||
+					upgraded.CIWait.PRNumber != 12 ||
+					upgraded.CIWait.HeadSHA != current.ReviewedSHA ||
+					!upgraded.CIWait.FirstPendingAt.Equal(record.FirstPendingAt) {
+					t.Fatalf("CI wait record did not survive intact: %+v", upgraded.CIWait)
+				}
+			} else if upgraded.CIWait != nil {
+				t.Fatalf("legacy dev database grew a CI wait record: %+v", upgraded.CIWait)
 			}
 		})
 	}
