@@ -75,7 +75,7 @@ func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
 }
 
-var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
+var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp(?:/[0-9.]+)?[[:space:]]+([45][0-9]{2})\b`)
 
 // prBodyAwaitingHeadersPattern recognizes HTTP client timeouts that fired
 // while awaiting response headers; uncertain only for PR body reconciliation.
@@ -98,10 +98,12 @@ const stderrSummaryLimit = 240
 var (
 	// transientStderrPattern is the PR-body reconciliation vocabulary, a
 	// separate eligibility question from the shared failure class below.
-	transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+	transientStderrPattern = regexp.MustCompile(`(?i)\bhttp(?:/[0-9.]+)?[[:space:]]+5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
 	// httpClientErrorPattern also serves the CI evidence retry gate in
-	// ci_diagnostics.go.
-	httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp 4[0-9]{2}\b`)
+	// ci_diagnostics.go. Both spell the status token the way gh and Go's
+	// HTTP/2 responses actually carry it, so the explicit 4xx veto cannot
+	// be slipped around with an HTTP/2 spelling.
+	httpClientErrorPattern = regexp.MustCompile(`(?i)\bhttp(?:/[0-9.]+)?[[:space:]]+4[0-9]{2}\b`)
 )
 
 // isTransientCLIError reads the GET transiency of one gh stderr through the

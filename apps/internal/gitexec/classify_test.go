@@ -86,6 +86,13 @@ func TestClassifyEvidenceThreeClasses(t *testing.T) {
 		{"missing ref", "fatal: couldn't find remote ref refs/heads/missing\n", FailureDeterministic},
 		{"missing repository", "fatal: repository ai-daming/missing/ not found\n", FailureDeterministic},
 		{"http 404", "fatal: unable to access 'https://github.com/ai-daming/missing.git/': The requested URL returned error: 404\n", FailureDeterministic},
+		// HTTP/2 status spelling is CLI evidence only: Git's own records
+		// spell the status bare, so this stays unrecognized on the Git path.
+		{"git path does not read http/2 spelling", "HTTP/2 503\n", FailureDeterministic},
+		// An answered request is deterministic even when it timed out (#491
+		// scope stays with the GitHub CLI evidence): Git's 408 names no
+		// transient transport evidence.
+		{"http 408", "fatal: unable to access 'https://github.com/ai-daming/clickvibe.git/': The requested URL returned error: 408\n", FailureDeterministic},
 		{"invalid refspec", "error: invalid refspec 'refs/heads/a:b:c'\n", FailureDeterministic},
 		{"unrecognized output", "error: pathspec 'nope' did not match any file(s) known to git\n", FailureDeterministic},
 		{"empty output", "", FailureDeterministic},
@@ -276,10 +283,30 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		{"secondary rate limit 429", "gh: You have exceeded a secondary rate limit. (HTTP 429)\n", FailureWaitable},
 		{"secondary rate limit 403", "gh: You have exceeded a secondary rate limit. (HTTP 403)\n", FailureWaitable},
 		{"primary rate limit 403", "gh: API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.) (HTTP 403)\n", FailureWaitable},
+		{"secondary rate limit 403 on http/2 spelling", "gh: You have exceeded a secondary rate limit. (HTTP/2 403)\n", FailureWaitable},
+		// A whitespace-folded status token is still the same record.
+		{"folded whitespace status", "gh: server error\t(HTTP\n503)\n", FailureWaitable},
+		{"folded whitespace rate-limited 403", "gh: API rate limit exceeded\t(HTTP\n403)\n", FailureWaitable},
+		// Attribution: rate-limit words far from the status cannot turn a
+		// clear 403 rejection into a retry.
+		{"clear 403 beside unrelated rate-limit words", "gh: Resource not accessible by integration (HTTP 403); endpoint history mentions rate limit\n", FailureNeedsHuman},
+		// Attribution is per diagnostic record: rate-limit words on another
+		// record of the same capture cannot attribute this 403 (#491).
+		{"rate-limit words on another record", "rate limit reset scheduled\ngh: Resource not accessible by integration (HTTP 403)\n", FailureNeedsHuman},
+		{"attributed 403 beside genuine 403", "gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)\ngh: Resource not accessible by integration (HTTP 403)\n", FailureNeedsHuman},
 		{"http 500", "gh: server error (HTTP 500)\n", FailureWaitable},
 		{"http 502", "gh: server error (HTTP 502)\n", FailureWaitable},
 		{"http 503", "gh: server error (HTTP 503)\n", FailureWaitable},
 		{"http 504", "gh: server error (HTTP 504)\n", FailureWaitable},
+		// The status token where the codebase actually receives it, in every
+		// spelling gh and Go's HTTP/2 responses carry.
+		{"http/2 503 status", "gh: server error (HTTP/2 503)\n", FailureWaitable},
+		{"http/2.0 502 status", "gh: server error (HTTP/2.0 502)\n", FailureWaitable},
+		{"http/2 404 status", "gh: Not Found (HTTP/2 404)\n", FailureDeterministic},
+		// The rest of the 5xx range answers like any server error, in every
+		// spelling gh's records carry.
+		{"http 501", "gh: not implemented (HTTP 501)\n", FailureWaitable},
+		{"http 520", "gh: upstream failure (HTTP 520)\n", FailureWaitable},
 		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer\n", FailureWaitable},
 		{"io timeout", `Get "https://api.github.com/": i/o timeout` + "\n", FailureWaitable},
 		{"tls handshake timeout", "dial tcp: TLS handshake timeout\n", FailureWaitable},
@@ -291,11 +318,20 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		{"response header timeout", `Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, FailureWaitable},
 		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)\n", FailureWaitable},
 		// gh's historical two-line connection failure (#491): no status at
-		// all, so the transport record on either line is the evidence.
+		// all, so the transport record on either line is the evidence —
+		// in gh's own framing, not any similar-sounding prose.
 		{"historical two-line connect failure", "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n", FailureWaitable},
+		// Generic advice about the network is not a diagnostic: it names no
+		// recognizable transport record of its own.
+		{"bare internet-connection advice", "please check your internet connection and try again\n", FailureDeterministic},
+		// A GOAWAY outside Go's http2 transport record is prose, not evidence.
+		{"goaway prose", "the review note said: goaway, and the merge stalled\n", FailureDeterministic},
 		{"connection refused", "dial tcp 140.82.112.3:443: connect: connection refused\n", FailureWaitable},
 		{"broken pipe", "error posting to api.github.com/incomings/abc: write |1: broken pipe\n", FailureWaitable},
 		{"http2 goaway", `http2: server sent GOAWAY and closed the connection; LastStreamID=199, ErrCode=NO_ERROR, debug=""`, FailureWaitable},
+		// Go's http2 stream reset, with the transport record explicit.
+		{"http2 stream error", `Post "https://api.github.com/graphql": http2: stream error: stream ID 5; PROTOCOL_ERROR`, FailureWaitable},
+		{"http2 client connection lost", `Post "https://api.github.com/graphql": http2: client connection lost`, FailureWaitable},
 		// Structured transient statuses independent of unknown prose.
 		{"http 408", "gh: request timed out (HTTP 408)\n", FailureWaitable},
 
@@ -323,6 +359,18 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		// when the same capture carries misleading network words.
 		{"graphql rejection with 499 beats network words", "GraphQL: Something went wrong while executing your query (HTTP 499) connection reset\n", FailureDeterministic},
 		{"4xx rejection beats network words", "gh: Unprocessable Entity (HTTP 422) early eof\n", FailureDeterministic},
+		// Any structured ordinary 4xx is a rejected request (#491): the
+		// status vetoes the transport phrases beside it, GraphQL string or
+		// not, and the veto is evidence-precedence, not prose matching.
+		{"409 with connection refused", "gh: merge conflict (HTTP 409) dial tcp 140.82.112.3:443: connect: connection refused\n", FailureDeterministic},
+		{"405 with reset", "gh: method not allowed (HTTP 405) connection reset by peer\n", FailureDeterministic},
+		{"plain 499 with transport words", "gh: server unavailable (HTTP 499) with broken pipe and goaway\n", FailureDeterministic},
+		// The generic GraphQL server error beside an ordinary 4xx stays the
+		// established rejection veto.
+		{"409 with graphql server error", "GraphQL: Something went wrong while executing your query (HTTP 409) connection refused\n", FailureDeterministic},
+		// A structured statusless GraphQL rejection proves a refused request.
+		{"graphql could-not-resolve rejection", "GraphQL: Could not resolve to a PullRequest with the number of 17.\n", FailureDeterministic},
+		{"graphql rejection beats reset", "GraphQL: Could not resolve to a PullRequest with the number of 17. connection reset by peer\n", FailureDeterministic},
 		{"credentials beat network words", "gh: Bad credentials (HTTP 401) after GOAWAY and broken pipe\n", FailureNeedsHuman},
 		{"certificate beats network words", `gh: Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: certificate signed by unknown authority (also connection refused)`, FailureNeedsHuman},
 	} {

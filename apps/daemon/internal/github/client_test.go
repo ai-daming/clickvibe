@@ -2032,7 +2032,12 @@ func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
 		{"forbidden (HTTP 403): connection reset", false, false},
 		{"not found (HTTP 404)", false, false},
 		{"unprocessable (HTTP 422)", false, false},
+		// The HTTP/2 status spelling is the same explicit rejection token.
+		{"unprocessable (HTTP/2 422) with Client.Timeout exceeded while awaiting headers", false, false},
+		{"server unavailable (HTTP/2 503)", true, false},
+		{"server unavailable (HTTP/2 499)", true, false},
 		{"rate limited (HTTP 429) after EOF", false, false},
+		{"rate limited (HTTP/2 429) after EOF", false, false},
 		{"GraphQL: Something went wrong while executing your query", false, true},
 		{"GraphQL: Something went wrong while executing your query\nHTTP 200", false, false},
 		{"GraphQL: Something went wrong while executing your query\nHTTP 302", false, false},

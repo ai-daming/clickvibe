@@ -98,6 +98,25 @@ func TestCommandFailureCarriesItsClass(t *testing.T) {
 		{"http2 goaway", `http2: server sent GOAWAY and closed the connection; LastStreamID=199, ErrCode=NO_ERROR, debug=""`, gitexec.FailureWaitable},
 		{"response header timeout", `Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, gitexec.FailureWaitable},
 		{"http 408", "gh: request timed out (HTTP 408)", gitexec.FailureWaitable},
+		// The rest of the 5xx range answers like any server error.
+		{"http 501", "gh: not implemented (HTTP 501)", gitexec.FailureWaitable},
+		// Any structured ordinary 4xx is a rejected request (#491): the
+		// status vetoes the transport phrases beside it, GraphQL string or
+		// not. Before this fix, a 409 with connection refused was waitable.
+		{"http 409 with connection refused", "gh: merge conflict (HTTP 409) dial tcp 140.82.112.3:443: connect: connection refused", gitexec.FailureDeterministic},
+		// A structured statusless GraphQL rejection proves a refused request.
+		{"statusless graphql rejection", "GraphQL: Could not resolve to a PullRequest with the number of 17.", gitexec.FailureDeterministic},
+		// A Go HTTP/2 stream reset is transport evidence, with the http2
+		// record naming it.
+		{"http2 stream error", `Post "https://api.github.com/graphql": http2: stream error: stream ID 5; PROTOCOL_ERROR`, gitexec.FailureWaitable},
+		// Generic advice about the network is not gh's diagnostic.
+		{"bare internet-connection advice", "please check your internet connection and try again", gitexec.FailureDeterministic},
+		// Attribution: rate-limit words away from the status cannot turn a
+		// clear 403 rejection into a retry.
+		{"clear 403 beside unrelated rate-limit words", "gh: Resource not accessible by integration (HTTP 403); endpoint history mentions rate limit", gitexec.FailureNeedsHuman},
+		// Attribution is per diagnostic record (#491): rate-limit words on
+		// another record of the same capture cannot attribute this 403.
+		{"rate-limit words on another record", "rate limit reset scheduled\ngh: Resource not accessible by integration (HTTP 403)", gitexec.FailureNeedsHuman},
 
 		// Only a human can repair these.
 		{"bad credentials", "gh: Bad credentials (HTTP 401)", gitexec.FailureNeedsHuman},
@@ -262,5 +281,43 @@ func TestCanceledCommandCarriesNoClass(t *testing.T) {
 	}
 	if class, ok := gitexec.FailureClassOf(err); ok {
 		t.Fatalf("FailureClassOf(%v) = %q, %t; a cancellation must carry no failure class", err, class, ok)
+	}
+}
+
+// TestCLIShimEvidencePrecedence drives the real gh shim end to end with the
+// stderr shapes #491 cares about, and checks both the retry decision and the
+// surfaced class: unknown prose alone never retries; unknown prose beside a
+// structured transient status retries within the bounded budget; mixed
+// rejection evidence (a structured 4xx beside transport phrases) runs once
+// and stays deterministic.
+func TestCLIShimEvidencePrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		wantCalls    int
+		want         gitexec.FailureClass
+	}{
+		{"unknown prose alone", "gh: something quite unexpected happened to this call\n", 1, gitexec.FailureDeterministic},
+		{"unknown prose with structured transient status", "gh: something quite unexpected happened to this call (HTTP 503)\n", 3, gitexec.FailureWaitable},
+		{"unknown prose with structured timeout status", "gh: something quite unexpected happened to this call (HTTP 408)\n", 3, gitexec.FailureWaitable},
+		{"mixed rejection: 4xx beside transport phrases", "gh: validation failed for this call (HTTP 422) with connection refused and early eof\n", 1, gitexec.FailureDeterministic},
+		{"mixed rejection: graphql rejection beside reset", "GraphQL: Could not resolve to a PullRequest with the number of 17. connection reset by peer\n", 1, gitexec.FailureDeterministic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			countingGH(t, counter, `[ "$1 $2 $3" = "pr view 17" ] || exit 31
+printf '%s\n' "$FIXTURE_STDERR" >&2
+exit 1
+`)
+			t.Setenv("FIXTURE_STDERR", tc.stderr)
+			c := New(nil)
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			_, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17)
+			if calls := callCount(t, counter); calls != tc.wantCalls || err == nil {
+				t.Fatalf("after %d calls: %v; want %d attempts and an error", calls, err, tc.wantCalls)
+			}
+			if class, ok := gitexec.FailureClassOf(err); !ok || class != tc.want {
+				t.Fatalf("FailureClassOf(%v) = %q, %t; want %q", err, class, ok, tc.want)
+			}
+		})
 	}
 }
