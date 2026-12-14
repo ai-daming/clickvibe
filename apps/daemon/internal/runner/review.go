@@ -115,6 +115,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			if e.drainStage(ctx) {
 				return e.parkAndStop(ctx, task)
 			}
+			// The first observed pending instant starts the durable wait's
+			// elapsed clock, including this parallel Reviewer turn (#380).
+			ctx = withCIPendingSince(ctx, e.ciNow())
 			err = readIssueAndGate(ctx)
 		} else {
 			pr, err = e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, head, frozen, true, readIssueAndGate)
@@ -124,7 +127,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded):
+		case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded),
+			errors.Is(err, errCIWaitParked), errors.Is(err, errCIWaitEscalated),
+			errors.Is(err, errCIWaitSuperseded):
 			return nil
 		case errors.Is(err, errDrainYield):
 			return e.parkAndStop(ctx, task)
@@ -135,6 +140,27 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	// candidate still belongs to the authorized takeover.
 	issueDigest := issueReviewDigest(liveIssue.Body)
 	requirements := taskRequirements(task, liveIssue.Body)
+	// A hosted-CI wait can carry a validated detached Reviewer approval that
+	// was discovered while checks were still pending. When every fresh
+	// binding still matches it, apply that exact result through the ordinary
+	// gated review path — never a second Reviewer turn and never a second
+	// round increment. A changed binding retires the stale wait evidence.
+	currentPRDigest := prDigest(pr.Title, pr.Body)
+	if task.CIWait != nil {
+		prior := e.ciWaitPriorForBase(task, store.Reviewing, head, frozen, repo.BaseBranch, currentPRDigest, issueDigest)
+		if prior == nil || prior.DeferredReview == nil {
+			task.CIWait = nil
+		} else {
+			deferred := prior.DeferredReview
+			verdict, parseErr := review.Parse(deferred.Text)
+			if parseErr == nil && verdict.Baseline == head && deferred.PRDigest == currentPRDigest &&
+				(deferred.IssueDigest == "" || deferred.IssueDigest == issueDigest) {
+				return e.completeReviewBound(ctx, task, repo, ws, head, frozen, currentPRDigest,
+					issueDigest, verdict, deferred.Text, deferred.RunID)
+			}
+			task.CIWait = nil
+		}
+	}
 	binding := store.ReviewBinding{PRNumber: task.PRNumber, CandidateSHA: head, BaseSHA: frozen,
 		BaseBranch: repo.BaseBranch, IssueDigest: issueDigest}
 	previous, err := e.Store.PreviousReviewTakeover(ctx, task.ID, binding)
@@ -281,7 +307,20 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	waitedForApprovalChecks := false
 	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
 		waitedForApprovalChecks = !latest.ChecksGreen && latest.ChecksPending
-		checked, err := e.waitForCheckSnapshot(ctx, task, repo, ws, latest, head, frozen, false,
+		var reviewRunID int64
+		if len(runID) > 0 {
+			reviewRunID = runID[0]
+		}
+		// A validated approval discovered while checks are still pending
+		// freezes its exact result with the binding it was validated against:
+		// a later admission applies it without a second Reviewer turn or a
+		// second round increment. The ordinary review commit transaction
+		// consumes it exactly once and clears the wait record.
+		deferred := &store.DeferredReview{
+			Text: reviewText, PRDigest: digest, IssueDigest: issueDigest,
+			RunID: reviewRunID, Attempt: task.ReviewRounds + 1,
+		}
+		checked, err := e.waitForCheckSnapshotWith(ctx, task, repo, ws, latest, head, frozen, false,
 			func(readCtx context.Context) error {
 				if waitedForApprovalChecks {
 					if issueDigest != "" {
@@ -305,10 +344,15 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 					}
 				}
 				return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+			}, ciWaitOptions{
+				stage: store.Reviewing, head: head, baseBranch: repo.BaseBranch,
+				prDigest: digest, issueDigest: issueDigest, deferred: deferred,
 			})
 		if err != nil {
 			switch {
-			case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded), errors.Is(err, errReviewContractChanged):
+			case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded),
+				errors.Is(err, errReviewContractChanged), errors.Is(err, errCIWaitParked),
+				errors.Is(err, errCIWaitEscalated), errors.Is(err, errCIWaitSuperseded):
 				return nil
 			}
 			return err
@@ -334,6 +378,9 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 	// Count only persisted verdicts. Baseline drift returns before this point.
 	designTrip := isDesignTrip(verdict)
 	applyVerdict := func(t *store.Task) {
+		// The wait is over once the validated verdict commits: clear the
+		// durable hosted-CI wait evidence in the same transaction.
+		t.CIWait = nil
 		t.ReviewReport = reviewText
 		t.ReviewedIssueDigest = issueDigest
 		t.ReviewedBaseSHA = frozen
@@ -1261,16 +1308,24 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		}
 		return e.commitTaskTx(ctx, task, store.Merging, "", "", nil, nil, nil, nil, holdReviewForLead)
 	}
-	if _, err := e.waitForChecksWithGreenGate(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
+	if _, err := e.waitForCheckSnapshotWith(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
 		func(readCtx context.Context) error {
 			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, task.ReviewedBaseSHA)
+		}, ciWaitOptions{
+			stage: store.Reviewing, head: task.ReviewedSHA, baseBranch: repo.BaseBranch,
+			prDigest: prDigest(pr.Title, pr.Body), issueDigest: task.ReviewedIssueDigest,
 		}); err != nil {
 		switch {
-		case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded):
+		case errors.Is(err, baseDriftHandled), errors.Is(err, errReviewSuperseded),
+			errors.Is(err, errCIWaitParked), errors.Is(err, errCIWaitEscalated),
+			errors.Is(err, errCIWaitSuperseded):
 			return nil
 		case errors.Is(err, errDrainYield):
 			return e.parkAndStop(ctx, task)
 		}
+		return err
+	}
+	if err := e.resetCIRepair(ctx, task); err != nil {
 		return err
 	}
 	if repo.MergePolicy == "manual" {
@@ -1298,11 +1353,30 @@ func (e *Engine) waitForChecksWithGreenGate(ctx context.Context, task *store.Tas
 	return checked, nil
 }
 
+// ciWaitOptions carries the frozen binding and optional validated-but-
+// unapplied reviewer verdict into one hosted-CI wait.
+type ciWaitOptions struct {
+	stage       string
+	head        string
+	baseBranch  string
+	prDigest    string
+	issueDigest string
+	deferred    *store.DeferredReview
+}
+
 // waitForCheckSnapshot gates the converged snapshot before returning green.
 // Callers own the budget reset and can include it in the verdict transaction.
 func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
 	pr merge.PullRequest, head, base string, yieldOnDrain bool,
-	greenGate func(context.Context) error) (merge.PullRequest, error) {
+	greenGate func(context.Context) error,
+) (merge.PullRequest, error) {
+	return e.waitForCheckSnapshotWith(ctx, task, repo, ws, pr, head, base, yieldOnDrain, greenGate, ciWaitOptions{})
+}
+
+func (e *Engine) waitForCheckSnapshotWith(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	pr merge.PullRequest, head, base string, yieldOnDrain bool,
+	greenGate func(context.Context) error, opts ciWaitOptions,
+) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -1310,17 +1384,48 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 	if limit <= 0 {
 		limit = 15 * time.Minute
 	}
+	stage := opts.stage
+	if stage == "" {
+		stage = task.State
+	}
+	baseBranch := opts.baseBranch
+	if baseBranch == "" {
+		baseBranch = repo.BaseBranch
+	}
+	allowPark := e.Store != nil && task.ID != "" && repo.GitMergeQueue == nil &&
+		task.PendingEffect == "" && (stage == store.Reviewing || stage == store.Merging) && task.State == stage
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	initiallyPending := !pr.ChecksGreen && pr.ChecksPending
-	started := time.Now()
+	started := e.ciNow()
 	observed := task.Revision
+	var prior *store.CIWait
+	var tracker *ciWaitTracker
+	if allowPark && initiallyPending {
+		prior = e.ciWaitPriorForBase(task, stage, head, base, baseBranch, opts.prDigest, opts.issueDigest)
+		tracker = e.newCIWaitTracker(ctx, prior, started, pr)
+	}
+	parkOnWindowExpiry := func() error {
+		if tracker == nil {
+			// No confirmed pending observation this episode: a window expiry
+			// here is an ordinary read failure, not a hosted-CI wait.
+			return fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
+		}
+		// Local expiry parks WITHOUT escalating: bounds are evaluated only
+		// on a fresh, matching, confirmed pending read. parkCIWait bounds
+		// the next due poll by the earliest active deadline, so a reached
+		// bound rechecks (green/failure/drift first) and escalates then.
+		now := e.ciNow()
+		return e.parkCIWait(ctx, task, stage, tracker, head, baseBranch, opts.prDigest, opts.issueDigest, opts.deferred, now)
+	}
 	// A pending wait can outlive the reviewing admission or a Lead reply.
+	// The durable local reads are bounded by the task context, never the CI
+	// poll window: a window expiry mid-read must park, not read-fault.
 	checkTask := func() error {
 		if !initiallyPending || e.Store == nil {
 			return nil
 		}
-		current, err := e.Store.Task(waitCtx, task.ID)
+		current, err := e.Store.Task(ctx, task.ID)
 		if err != nil {
 			return err
 		}
@@ -1330,7 +1435,7 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 		}
 		if current.Revision != observed {
 			observed = current.Revision
-			routed, err := e.routeLeadReplyBeforeReview(waitCtx, task)
+			routed, err := e.routeLeadReplyBeforeReview(ctx, task)
 			if err != nil {
 				return err
 			}
@@ -1342,6 +1447,9 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 	}
 	polled := false
 	for {
+		if waitCtx.Err() != nil && ctx.Err() == nil && polled {
+			return merge.PullRequest{}, parkOnWindowExpiry()
+		}
 		if err := checkTask(); err != nil {
 			return merge.PullRequest{}, err
 		}
@@ -1357,6 +1465,15 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 		var err error
 		pr, err = e.convergeOpenPR(waitCtx, task, repo, pr, head, false, e.GitHub.GetPR)
 		if err != nil {
+			if ctx.Err() != nil {
+				return merge.PullRequest{}, ctx.Err()
+			}
+			// The window may expire before the first poll completes under
+			// load: its deadline on a pending read is a window expiry, not a
+			// read fault (parent live, deadline ours, no process exit).
+			if pollWindowExpired(waitCtx, ctx, err) {
+				return merge.PullRequest{}, parkOnWindowExpiry()
+			}
 			return merge.PullRequest{}, err
 		}
 		if observedHead != pr.HeadSHA {
@@ -1374,14 +1491,33 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 			}
 			if greenGate != nil {
 				if err := greenGate(waitCtx); err != nil {
+					if ctx.Err() != nil {
+						return merge.PullRequest{}, ctx.Err()
+					}
+					if pollWindowExpired(waitCtx, ctx, err) {
+						return merge.PullRequest{}, parkOnWindowExpiry()
+					}
 					return merge.PullRequest{}, err
 				}
 			}
+			// The wait record itself is consumed by the verdict transaction
+			// (or cleared with the failure handoff); clearing it here would
+			// destroy a deferred validated approval before it is applied.
 			return pr, nil
 		}
 		if !pr.ChecksPending {
 			return merge.PullRequest{}, &ciFailure{workspace: ws, prNumber: pr.Number,
 				head: github.SummarizeDiagnostic(pr.HeadSHA), summary: failingCheckSummary(pr)}
+		}
+		if tracker != nil {
+			now := e.ciNow()
+			tracker.observe(pr, now)
+			// A bound is checked only after the fresh pending snapshot
+			// passed the existing green/failure/identity gates above.
+			if err := e.checkCIWaitBound(ctx, task, stage, tracker, head, baseBranch, opts.prDigest,
+				opts.issueDigest, opts.deferred, now); err != nil {
+				return merge.PullRequest{}, err
+			}
 		}
 		// Only an opt-in boundary may yield to a stage drain; the caller
 		// enables it where the review state is durable, preserving it so the
@@ -1391,14 +1527,26 @@ func (e *Engine) waitForCheckSnapshot(ctx context.Context, task *store.Task, rep
 		}
 		timer := time.NewTimer(interval)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return merge.PullRequest{}, ctx.Err()
 		case <-waitCtx.Done():
 			timer.Stop()
-			return merge.PullRequest{}, fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
+			if ctx.Err() != nil {
+				return merge.PullRequest{}, ctx.Err()
+			}
+			return merge.PullRequest{}, parkOnWindowExpiry()
 		case <-timer.C:
 		}
 		polled = true
 		pr, err = e.GitHub.GetPR(waitCtx, repo, task.PRNumber)
 		if err != nil {
+			if ctx.Err() != nil {
+				return merge.PullRequest{}, ctx.Err()
+			}
+			if pollWindowExpired(waitCtx, ctx, err) {
+				return merge.PullRequest{}, parkOnWindowExpiry()
+			}
 			return merge.PullRequest{}, boundedPhaseCause(fmt.Errorf("poll required checks for PR #%d: %w", task.PRNumber, err))
 		}
 	}

@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 38
+const schemaVersion = 39
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -951,7 +951,26 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 37:
+			// Two chains reach v37: this binary's own v36 fallthrough, which
+			// has just created the intake tables, and a database left by the
+			// pre-merge hosted-CI wait candidate, whose v37 never had the
+			// intake pipeline and lacks the tables. Recreate them only when
+			// absent, so the v36 fallthrough does not run the step twice.
+			var intakeMaterials int
+			if err := tx.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='intake_materials'").Scan(&intakeMaterials); err != nil {
+				return err
+			}
+			if intakeMaterials == 0 {
+				if err := migrateV37(tx); err != nil {
+					return err
+				}
+			}
 			if err := migrateSpecs(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 38:
+			if err := migrateV39(tx); err != nil {
 				return err
 			}
 			fallthrough
@@ -1375,6 +1394,30 @@ func migrateV36(tx *Tx) error {
 	return err
 }
 
+// migrateV39 adds the durable hosted-CI wait record of a task (issue #515),
+// all additive. ci_wait_json is empty on rows never parked for hosted CI.
+// The record is the internal wait bookkeeping distinct from the #454
+// external-wait overlay: a hosted-CI wait is healthy progress, not an
+// outage, so it never produces task.wait_notice events, needs-human cause
+// groups or a retry-now change. Admission still consumes the parked wait
+// through the existing wait_next_attempt_at due gate.
+func migrateV39(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "ci_wait_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN ci_wait_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 39")
+	return err
+}
+
+// migrateV37 creates the intake materials table of the intake pipeline
+// (dev, issue #515 scope: intake material). Kept at v37 as published on
+// dev; the hosted-CI wait column lands at v39 on top of it.
 func migrateV37(tx *Tx) error {
 	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS intake_materials (
 		id TEXT PRIMARY KEY,

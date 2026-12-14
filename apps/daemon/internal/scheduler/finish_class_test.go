@@ -234,9 +234,10 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 		t.Fatalf("parked wait blocked the unrelated claim: %t %+v %v", ok, other, err)
 	}
 
-	// The parked task is not claimable before its due instant.
-	if due, ok, err := db.Claim(ctx, 1, []string{first.Repo}); err != nil || ok {
-		t.Fatalf("not-yet-due wait claimed: %+v %t %v", due, ok, err)
+	// The parked task is not claimable even with free capacity: the due
+	// gate, not slot exhaustion, is what holds it back.
+	if due, ok, err := db.Claim(ctx, 2, []string{first.Repo}); err != nil || ok {
+		t.Fatalf("not-yet-due wait claimed with free capacity: %+v %t %v", due, ok, err)
 	}
 
 	// After the due instant the same task returns through admission into the

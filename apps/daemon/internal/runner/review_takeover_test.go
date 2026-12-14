@@ -1033,7 +1033,17 @@ func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
 	engine.Worktrees = takeoverWorktrees{fakeReviewWorktrees: worktrees, dir: wsDir}
 	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
 		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
-	hint := time.Now().UTC().Add(200 * time.Millisecond)
+	// The hint sits well inside the bounded review wait total (15m) but far
+	// beyond real time, so the HITL Apply surface (which reads the real
+	// clock) deterministically observes the guard, and no wall-clock sleep
+	// is needed anywhere: the store clock injection seam advances the due
+	// admission instead. The schedule floor (30s) stays below the hint, so
+	// the due gate is the provider instant itself; the persisted instant is
+	// what the assertions pin.
+	hint := time.Now().UTC().Add(10 * time.Minute)
+	clockNow := time.Now().UTC()
+	engine.Store.SetClock(func() time.Time { return clockNow })
+	t.Cleanup(func() { engine.Store.SetClock(nil) })
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
 		return rateLimitedSession(hint)
 	}}
@@ -1044,15 +1054,17 @@ func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
 	if err != nil || parked.State != store.Queued || parked.WaitEpisode == nil {
 		t.Fatalf("hint park: %+v (%v)", parked, err)
 	}
-	// The schedule floor (30s) exceeds the short test hint, so the due gate
-	// is the later of the two; the provider instant is what persists.
+	// The provider hint (10m) exceeds the 30s schedule floor, so the due
+	// gate is the provider instant; the persisted instant is what pins.
 	if !parked.WaitEpisode.ModelNotBefore.Equal(hint) || parked.WaitDue.Before(hint) {
 		t.Fatalf("provider hint not persisted: due=%v notbefore=%v want=%v",
 			parked.WaitDue, parked.WaitEpisode.ModelNotBefore, hint)
 	}
 	dueBefore := parked.WaitDue
-	// Early retry-now is refused with the typed, bounded conflict.
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err == nil {
+	// Early retry-now is refused with the typed, bounded conflict: an
+	// explicitly early instant keeps the refusal deterministic regardless
+	// of how long the preceding fixture steps took.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, clockNow); err == nil {
 		t.Fatal("early retry-now was allowed past the explicit provider hint")
 	} else {
 		var guard *store.ReviewRetryNotBeforeError
@@ -1074,19 +1086,20 @@ func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
 	}); err == nil || !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("HITL retry-now = %v", err)
 	}
-	// An unrelated generic park on an active attempt keeps the deadline.
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, hint); err != nil {
+	// At the provider instant retry-now is allowed again, and the
+	// intervening generic park cannot precede it: advance the injected
+	// store clock to the provider instant instead of sleeping.
+	clockNow = hint
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, clockNow); err != nil {
 		t.Fatal(err)
 	}
-	// The due gate is the provider instant itself; wait for it to arrive.
-	time.Sleep(300 * time.Millisecond)
 	active, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
 	if err != nil || !ok || active.State != store.Reviewing {
 		t.Fatalf("admission at the provider instant: %+v/%t (%v)", active, ok, err)
 	}
 	if _, err := engine.Store.ParkExternalWait(ctx, active, store.ExternalWaitPark{
 		Class: store.WaitClassWaitable, CauseKey: "waitable", Reason: "connection reset reading GitHub",
-		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(5 * time.Minute),
+		FailedAt: clockNow, NextAttempt: clockNow.Add(5 * time.Minute),
 		ResumePhase: store.Reviewing,
 	}); err != nil {
 		t.Fatal(err)
@@ -1096,16 +1109,16 @@ func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
 		!interrupted.WaitEpisode.ModelNotBefore.Equal(hint) {
 		t.Fatalf("generic park lost the provider deadline: %+v (%v)", interrupted, err)
 	}
-	// The provider instant has passed, so retry-now works again even with
-	// the persisted (now historical) deadline: the guard binds only while
-	// the deadline is in the future.
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+	// The provider instant is reached on the injected clock, so retry-now
+	// works again even with the persisted (now historical) deadline: the
+	// guard binds only while the deadline is in the future.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, clockNow); err != nil {
 		t.Fatalf("retry-now after the provider instant = %v", err)
 	}
 	// Restart: the next admission re-reads the persisted episode from the
 	// same durable row and the model budget continues at the escalated
 	// delay (fresh failure with a new zero hint).
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, hint); err != nil {
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, clockNow); err != nil {
 		t.Fatal(err)
 	}
 	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
@@ -1123,7 +1136,7 @@ func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
 		t.Fatalf("budget after the guarded interlude: %+v (%v)", parked, err)
 	}
 	// The new failure carried no provider schedule: retry-now works again.
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, clockNow); err != nil {
 		t.Fatalf("retry-now without a hint = %v", err)
 	}
 }

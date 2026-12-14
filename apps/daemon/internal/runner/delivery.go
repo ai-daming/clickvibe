@@ -961,10 +961,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	if err != nil {
 		return err
 	}
-	fetchBase := func(ctx context.Context) (string, error) {
+	fetchBase := func(context.Context) (string, error) {
 		// Fresh Git read through the shared worktree; the guard runs this
 		// under the (repo, base_branch) merge lock so a concurrent merge can
-		// never advance the base between the check and the merge.
+		// never advance the base between the check and the merge. The fetch
+		// is deliberately bounded by the task context, never by the hosted-CI
+		// poll window: a window expiry mid-fetch must not kill a real git
+		// update-ref (a killed ref update strands a tracking-ref lock and
+		// hides an I/O failure as pending), it only ends the poll cycle.
 		base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 		if err != nil {
 			return "", boundedPhaseCause(err)
@@ -975,6 +979,24 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	// replay of the still-journaled merge). The guard still checks all SHAs.
 	authorizedReplay := task.PendingEffect == "merge:"+task.ReviewedSHA &&
 		task.ReconcileAction == reconcile.ResolveUnmerged
+	// Durable hosted-CI wait state for the guarded merge (#515). The prior
+	// record comes from the claim when the binding still matches; a stale
+	// record is retired before any new wait evidence is written. The merge
+	// loop never uses a deferred review result: a resume always re-runs the
+	// full guarded merge including its approval, contract and readback gates.
+	prior := e.ciWaitPriorFor(task, store.Merging, task.ReviewedSHA, repo.BaseBranch, "", task.ReviewedIssueDigest)
+	var tracker *ciWaitTracker
+	parkMergeWait := func(now time.Time) error {
+		// Local expiry parks WITHOUT escalating and WITHOUT re-observing a
+		// possibly stale or inconclusive snapshot: bounds are evaluated only
+		// on a fresh, matching, confirmed pending read (the ErrChecksPending
+		// path below). parkCIWait bounds the next due by the earliest active
+		// deadline so a reached bound rechecks and escalates then. The caller
+		// guarantees tracker is non-nil: an episode with no confirmed pending
+		// observation is an ordinary read failure, never a hosted-CI wait.
+		return e.parkCIWait(ctx, task, store.Merging, tracker, task.ReviewedSHA, repo.BaseBranch, "",
+			task.ReviewedIssueDigest, nil, now)
+	}
 	for {
 		var writer *runlog.Writer
 		var leave func()
@@ -1094,6 +1116,23 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		if errors.As(err, &observedMerge) {
 			return e.finalizeMerge(ctx, task, repo, observedMerge.pr)
 		}
+		// A failure that only carries the engine's own poll-window deadline
+		// (#515) parks like ErrChecksPending — but ONLY when this episode has
+		// already confirmed a pending snapshot (tracker != nil) and nothing
+		// uncertain happened: an expiry after the intent journal committed
+		// (task.PendingEffect set) or from the merge write/readback
+		// (ErrUnknownOutcome) is unknown-write territory and keeps the
+		// existing failure/reconcile path. Parent cancellation and
+		// exit-carrying diagnostics never classify as window expiry.
+		if task.PendingEffect == "" && !errors.Is(err, merge.ErrUnknownOutcome) &&
+			tracker != nil && pollWindowExpired(waitCtx, ctx, err) {
+			parkErr := parkMergeWait(e.ciNow())
+			if parkErr == nil || errors.Is(parkErr, errCIWaitParked) ||
+				errors.Is(parkErr, errCIWaitSuperseded) {
+				return nil
+			}
+			return parkErr
+		}
 		var staleBase *merge.BaseBranchStaleError
 		if errors.As(err, &staleBase) && !errors.Is(err, merge.ErrFetchBase) {
 			// Typed drift was confirmed under the merge lock; route it back
@@ -1115,11 +1154,36 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			}
 			return err
 		}
+		now := e.ciNow()
+		if tracker == nil {
+			tracker = e.newCIWaitTracker(ctx, prior, now, pr)
+		} else {
+			tracker.observe(pr, now)
+		}
+		// Escalation is evaluated only after the guard's fresh snapshot
+		// proved the PR still open, identified, baseline-matched and pending.
+		if err := e.checkCIWaitBound(ctx, task, store.Merging, tracker, task.ReviewedSHA, repo.BaseBranch, "",
+			task.ReviewedIssueDigest, nil, now); err != nil {
+			if errors.Is(err, errCIWaitEscalated) || errors.Is(err, errCIWaitSuperseded) {
+				return nil
+			}
+			return err
+		}
 		timer := time.NewTimer(interval)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
 		case <-waitCtx.Done():
 			timer.Stop()
-			return fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err := parkMergeWait(e.ciNow())
+			if err == nil || errors.Is(err, errCIWaitParked) || errors.Is(err, errCIWaitSuperseded) {
+				return nil
+			}
+			return err
 		case <-timer.C:
 		}
 	}

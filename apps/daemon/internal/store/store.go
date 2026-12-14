@@ -52,6 +52,20 @@ type Store struct {
 	holdsMu             sync.Mutex
 	holds               map[string]string
 	failedFinalizations map[string]int64
+	// clock overrides the wall clock used by the admission due gate and
+	// wait scheduling for deterministic tests; nil keeps time.Now.
+	clock func() time.Time
+}
+
+// SetClock installs a deterministic wall clock for the durable admission
+// due gate (including hosted-CI waits, issue #515). Nil restores time.Now.
+func (s *Store) SetClock(clock func() time.Time) { s.clock = clock }
+
+func (s *Store) nowUTC() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func Open(path string, retention int) (*Store, error) {
