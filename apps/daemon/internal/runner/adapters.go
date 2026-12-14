@@ -149,6 +149,12 @@ var (
 // still available in the run log.
 func (s *parseState) executionError(detail string) error {
 	detail = summarizeExecutionError(detail)
+	// Keep the file location usable in the failure notice: project proven
+	// worktree paths after credential redaction and clipping, so no rewrite
+	// can hide a value from an earlier pass.
+	if s.workDir != "" {
+		detail = runlog.ProjectDiagnosticPaths(s.workDir, detail)
+	}
 	if detail == "" {
 		return fmt.Errorf("%s agent execution failed", s.backend)
 	}
@@ -309,7 +315,8 @@ func (s *parseState) ingest(original []byte, hooks Hooks) error {
 			}
 		}
 		if err := hooks.Trace(runlog.Entry{
-			Type: kind, Action: action, Detail: json.RawMessage(bytes.Clone(original)),
+			Type: kind, Action: action, WorkDir: s.workDir,
+			Detail:   json.RawMessage(bytes.Clone(original)),
 			TokensIn: s.usage.In, TokensOut: s.usage.Out,
 		}); err != nil {
 			return err
@@ -326,11 +333,10 @@ func (s *parseState) activityPath(file string) string {
 		return ""
 	}
 	if filepath.IsAbs(file) && s.workDir != "" {
-		relative, err := filepath.Rel(s.workDir, file)
-		if err != nil {
-			return ""
+		// Shared local projection of a proven actor-local absolute path.
+		if relative := runlog.WorktreeRelative(s.workDir, file); relative != "" {
+			file = relative
 		}
-		file = relative
 	}
 	if !filepath.IsLocal(file) {
 		return ""

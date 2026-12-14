@@ -27,6 +27,10 @@ type Entry struct {
 	TokensIn  int       `json:"tokens_in,omitempty"`
 	TokensOut int       `json:"tokens_out,omitempty"`
 	Action    string    `json:"-"`
+	// WorkDir carries the actor's real worktree root for the shared display
+	// projection of proven actor-local absolute paths. It is context for the
+	// public action only and is never serialized into the raw log.
+	WorkDir string `json:"-"`
 	// AnalysisSummary is explicitly public model commentary or a provider summary.
 	AnalysisSummary string `json:"-"`
 	// SourceSeq/SourceIndex carry the shim journal sequence of the frame that
@@ -540,6 +544,12 @@ func publicAction(entry Entry) string {
 			return entry.Type
 		}
 		action := github.RedactDiagnostic(entry.Action)
+		// Project proven actor-local worktree paths only after credential
+		// redaction, so no rewrite can hide a value from the redaction pass.
+		// The raw action stays in the NDJSON detail; only the display changes.
+		if entry.WorkDir != "" {
+			action = ProjectWorktreePaths(action, entry.WorkDir)
+		}
 		if strings.TrimSpace(action) == "" || utf8.RuneCountInString(action) >= limit {
 			return entry.Type
 		}
