@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,7 +33,7 @@ import (
 // the review entry launches, so a test can prove the parked-away turn's
 // child and shim were actually closed.
 type driverIdentityRecorder struct {
-	mu    sync.Mutex
+	mu      sync.Mutex
 	drivers []*stdioDriver
 }
 
@@ -149,29 +150,68 @@ func claudeJoinHost(engine *Engine, repo config.Repo, task store.Task) *takeover
 	return host
 }
 
-// auditMilestones reads the durable outbox so a test can prove the park
-// consumed no milestone publication and the retry published exactly once.
-func auditMilestones(t *testing.T, engine *Engine) []string {
+// queuedAuditEvents reads the durable audit outbox. With no Publisher
+// attached these are queued review events, not published milestones: the
+// test proves the park queued none and the applied verdict queued exactly
+// one.
+func queuedAuditEvents(t *testing.T, engine *Engine) []store.AuditEvent {
 	t.Helper()
-	var kinds []string
-	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
-		rows, err := tx.Query(`SELECT kind FROM audit_events ORDER BY id`)
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("read audit outbox: %v", err)
+	}
+	return events
+}
+
+// reopenReviewStore closes the fixture's on-disk store while the task is
+// parked and opens the same database file again, discarding every
+// in-memory Store handle the daemon held. What survives is only the
+// durable row: the restart assertions therefore read the reopened store.
+func reopenReviewStore(t *testing.T, engine *Engine, wsDir string) {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(filepath.Dir(wsDir)), "state.sqlite")
+	if err := engine.Store.Close(); err != nil {
+		t.Fatalf("close parked store: %v", err)
+	}
+	reopened, err := store.Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen parked store: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	engine.Store = reopened
+}
+
+// fixtureWaitDue is the isolated fixture's controlled due instant: far in
+// the past so the product's own due gate in Claim admits the reopened
+// wait without sleeping on the wall clock. Writing it is fixture control of
+// the persisted row, never a product retry-now action.
+var fixtureWaitDue = time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// setFixtureWaitDue pins the parked wait's persisted due instant so the
+// product due gate, not the wall clock and not retry-now, decides admission.
+func setFixtureWaitDue(t *testing.T, engine *Engine, taskID string) store.Task {
+	t.Helper()
+	var updated store.Task
+	err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		current, err := tx.Task(taskID)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var kind string
-			if err := rows.Scan(&kind); err != nil {
-				return err
-			}
-			kinds = append(kinds, kind)
+		if current.ExternalWait == nil || current.WaitDue.IsZero() {
+			return errors.New("fixture wait is not parked")
 		}
-		return rows.Err()
-	}); err != nil {
-		t.Fatalf("read audit outbox: %v", err)
+		current.ExternalWait.NextAttemptAt = fixtureWaitDue
+		current.WaitDue = fixtureWaitDue
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		updated = current
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("pin fixture due instant: %v", err)
 	}
-	return kinds
+	return updated
 }
 
 // scratchGone proves the parked-away turn's scratch checkout was removed.
@@ -191,10 +231,12 @@ func scratchGone(t *testing.T, wsDir string) bool {
 // TestJoinedClaudeRateLimitWaitsThenReviews replays the #516 incident end
 // to end through the real Claude driver: the first turn's native
 // 429/1302 terminal result with no verdict parks the task on the durable
-// external-wait substrate — no takeover, no slot, no round, no
-// publication — the old driver, scratch and continuation are cleaned up,
-// the due admission re-enters the ordinary review entry, and the fresh
-// structured verdict is applied exactly once.
+// external-wait substrate — no takeover, no slot, no round, no queued
+// audit event — the old driver, scratch and continuation are cleaned up,
+// the parked store is actually closed and reopened, the fixture's
+// controlled due instant admits the wait through the product due gate into
+// the ordinary review entry, and the fresh structured verdict is applied
+// exactly once with one queued review audit event.
 func TestJoinedClaudeRateLimitWaitsThenReviews(t *testing.T) {
 	engine, task, repo, worktrees, wsDir, drivers, prompts := newClaudeReviewFixture(t, "limit1302,verdict")
 	ctx := t.Context()
@@ -229,8 +271,8 @@ func TestJoinedClaudeRateLimitWaitsThenReviews(t *testing.T) {
 		runs[0].Status != "failed" || !strings.Contains(runs[0].Summary, "429") {
 		t.Fatalf("the old run is not durably finished: %+v (%v)", runs, err)
 	}
-	if got := auditMilestones(t, engine); len(got) != 0 {
-		t.Fatalf("the wait consumed milestone publications: %v", got)
+	if got := queuedAuditEvents(t, engine); len(got) != 0 {
+		t.Fatalf("the wait queued review audit events: %+v", got)
 	}
 	if states := drivers.allExited(t); len(states) != 1 || states[0] != "child=exited/shim=exited" {
 		t.Fatalf("the parked-away driver was not closed: %v", states)
@@ -245,19 +287,38 @@ func TestJoinedClaudeRateLimitWaitsThenReviews(t *testing.T) {
 	if _, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo}); err != nil || ok {
 		t.Fatalf("the not-yet-due wait was claimed: ok=%t (%v)", ok, err)
 	}
-	// A restart while parked sees the same durable budget (fresh read, no
-	// in-memory state), and the controllable clock admits the due wait.
+	// A real restart while parked: close the on-disk store and reopen the
+	// same database file, so only the durable row survives. The parked due
+	// instant and the model retry budget must come back unchanged.
+	reopenReviewStore(t, engine, wsDir)
 	reopened, err := engine.Store.Task(ctx, task.ID)
-	if err != nil || reopened.WaitEpisode == nil || reopened.WaitEpisode.ModelRetryAttempts != 1 ||
-		reopened.WaitDue.IsZero() {
-		t.Fatalf("restarted daemon lost the parked wait: %+v (%v)", reopened, err)
+	if err != nil || reopened.State != store.Queued || reopened.ResumeState != store.Reviewing ||
+		reopened.ExternalWait == nil || reopened.WaitEpisode == nil ||
+		reopened.WaitEpisode.CauseKey != reviewerRateLimitCauseKey ||
+		reopened.WaitEpisode.Attempts != 1 || reopened.WaitEpisode.ModelRetryAttempts != 1 ||
+		!reopened.WaitDue.Equal(parked.WaitDue) || !reopened.WaitDue.After(time.Now().UTC()) {
+		t.Fatalf("reopened store lost the parked due instant or budget: %+v (was due %s, attempts %d) (%v)",
+			reopened, parked.WaitDue, parked.WaitEpisode.ModelRetryAttempts, err)
 	}
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
-		t.Fatalf("advance the wait to due: %v", err)
+	if reopened.WaitEpisode.ModelFirstFailedAt.IsZero() ||
+		!reopened.WaitEpisode.ModelFirstFailedAt.Equal(parked.WaitEpisode.ModelFirstFailedAt) {
+		t.Fatalf("reopened store lost the model episode first failure: %+v", reopened.WaitEpisode)
+	}
+	// The reopened store still refuses admission before the persisted due
+	// instant.
+	if _, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo}); err != nil || ok {
+		t.Fatalf("the reopened not-yet-due wait was claimed: ok=%t (%v)", ok, err)
+	}
+	// Pin the isolated fixture's due instant and let the product's own due
+	// gate admit it: no sleep, no retry-now advance.
+	if pinned := setFixtureWaitDue(t, engine, task.ID); !pinned.WaitDue.Equal(fixtureWaitDue) ||
+		pinned.WaitEpisode == nil || pinned.WaitEpisode.ModelRetryAttempts != 1 {
+		t.Fatalf("fixture due instant was not pinned: %+v", pinned)
 	}
 	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
 	if err != nil || !ok || claimed.State != store.Reviewing || claimed.ExternalWait != nil ||
-		claimed.WaitEpisode == nil || claimed.WaitEpisode.ModelRetryAttempts != 1 {
+		claimed.WaitEpisode == nil || claimed.WaitEpisode.ModelRetryAttempts != 1 ||
+		!claimed.WaitDue.IsZero() {
 		t.Fatalf("the due wait was not admitted back into reviewing: %+v/%t (%v)", claimed, ok, err)
 	}
 	// Duplicate admission is refused: the claimed row is no longer queued.
@@ -292,8 +353,16 @@ func TestJoinedClaudeRateLimitWaitsThenReviews(t *testing.T) {
 	if err != nil || len(runs) != 2 || runs[0].Status != "failed" || runs[1].Status != "done" {
 		t.Fatalf("runs after the retry: %+v (%v)", runs, err)
 	}
-	if got := auditMilestones(t, engine); len(got) != 1 || got[0] != "review" {
-		t.Fatalf("the verdict published a milestone: %v", got)
+	// Publication is just one queued review audit event here (the
+	// publisher is not running), carrying the accepted verdict's run marker,
+	// approved decision and the candidate/round evidence.
+	events := queuedAuditEvents(t, engine)
+	wantKey := "review/run=" + fmt.Sprint(runs[1].ID)
+	if len(events) != 1 || events[0].Kind != "review" || events[0].Key != wantKey ||
+		events[0].Decision != store.AuditApprove ||
+		!strings.Contains(events[0].Evidence, reviewCandidateHEAD) ||
+		!strings.Contains(events[0].Evidence, `"round":1`) {
+		t.Fatalf("the verdict queued the wrong review audit events: %+v (want %s)", events, wantKey)
 	}
 	if got := prompts(); got != 2 {
 		t.Fatalf("review prompts across the episode = %d, want 2", got)
@@ -328,8 +397,8 @@ func TestJoinedClaude1308KeepsHumanTakeover(t *testing.T) {
 	if current.ReviewRounds != 0 || current.CIRepairRounds != 0 || current.BaseDriftRounds != 0 {
 		t.Fatalf("the takeover consumed a round budget: %+v", current)
 	}
-	if got := auditMilestones(t, engine); len(got) != 0 {
-		t.Fatalf("the takeover consumed milestone publications: %v", got)
+	if got := queuedAuditEvents(t, engine); len(got) != 0 {
+		t.Fatalf("the takeover queued review audit events: %+v", got)
 	}
 	if states := drivers.allExited(t); len(states) != 1 || states[0] != "child=exited/shim=exited" {
 		t.Fatalf("the takeover driver was not closed: %v", states)
@@ -370,8 +439,8 @@ func TestJoinedClaudeWaitCancelClosesEpisode(t *testing.T) {
 	if _, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo}); err != nil || ok {
 		t.Fatalf("a cancelled task was admitted: ok=%t (%v)", ok, err)
 	}
-	if got := auditMilestones(t, engine); len(got) != 0 {
-		t.Fatalf("cancellation consumed milestone publications: %v", got)
+	if got := queuedAuditEvents(t, engine); len(got) != 0 {
+		t.Fatalf("cancellation queued review audit events: %+v", got)
 	}
 	if got := prompts(); got != 1 {
 		t.Fatalf("prompts after cancellation = %d, want the single rejected turn", got)
@@ -398,8 +467,15 @@ func TestJoinedClaudeVerdictQuotingLimitApplies(t *testing.T) {
 	if done.WaitEpisode != nil || done.ExternalWait != nil || !done.WaitDue.IsZero() {
 		t.Fatalf("a quoted envelope started a rate-limit wait: %+v", done)
 	}
-	if got := auditMilestones(t, engine); len(got) != 1 || got[0] != "review" {
-		t.Fatalf("milestones after the quoted-envelope verdict: %v", got)
+	runs, err := engine.Store.Runs(ctx, task.ID, false)
+	if err != nil || len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("quoted-envelope runs: %+v (%v)", runs, err)
+	}
+	wantKey := "review/run=" + fmt.Sprint(runs[0].ID)
+	if events := queuedAuditEvents(t, engine); len(events) != 1 || events[0].Kind != "review" ||
+		events[0].Key != wantKey || events[0].Decision != store.AuditApprove ||
+		!strings.Contains(events[0].Evidence, reviewCandidateHEAD) {
+		t.Fatalf("queued review audit events after the quoted-envelope verdict: %+v (want %s)", events, wantKey)
 	}
 	if got := prompts(); got != 1 {
 		t.Fatalf("prompts = %d, want exactly 1", got)
@@ -411,8 +487,10 @@ func TestJoinedClaudeVerdictQuotingLimitApplies(t *testing.T) {
 
 // TestJoinedClaudeWaitBaseDriftRoutesNormally advances the target baseline
 // while the native wait is parked: the old baseline is never signed, and
-// the due review entry takes the ordinary base-drift route (one drift
-// round back to the Lead) instead of re-reviewing stale evidence.
+// the due admission re-enters the ordinary review entry, which takes the
+// normal base-drift ROUTING — one drift round back to the Lead with one
+// queued base-branch-stale Lead event. No review runs on the refreshed
+// candidate here and no verdict exists for it.
 func TestJoinedClaudeWaitBaseDriftRoutesNormally(t *testing.T) {
 	engine, task, repo, worktrees, wsDir, _, prompts := newClaudeReviewFixture(t, "limit1302,verdict")
 	ctx := t.Context()
@@ -427,15 +505,15 @@ func TestJoinedClaudeWaitBaseDriftRoutesNormally(t *testing.T) {
 	}
 	// The target baseline advances past the frozen base while parked.
 	worktrees.fetchSHA = reviewMovedBase
-	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
+	// Pin the isolated fixture due instant and let the product due gate
+	// admit the reopened wait without a wall-clock sleep or retry-now.
+	setFixtureWaitDue(t, engine, task.ID)
 	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
 	if err != nil || !ok || claimed.State != store.Reviewing {
 		t.Fatalf("the due wait was not admitted: %+v/%t (%v)", claimed, ok, err)
 	}
 	// The ordinary review entry — the same one the admission re-enters —
-	// classifies the drifted base before any reviewer work.
+	// routes the drifted base back to the Lead before any reviewer work.
 	if err := engine.review(ctx, &claimed, repo); err != nil {
 		t.Fatalf("drifted review entry: %v", err)
 	}
@@ -443,18 +521,29 @@ func TestJoinedClaudeWaitBaseDriftRoutesNormally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if drifted.State != store.Running || drifted.BaseDriftRounds != 1 ||
+	if drifted.State != store.Running || drifted.ResumeState != "" || drifted.BaseDriftRounds != 1 ||
 		drifted.ReviewRounds != 0 || drifted.ReviewedSHA != "" || drifted.ApprovedSHA != "" ||
-		drifted.ReviewReport != "" {
-		t.Fatalf("the advanced baseline did not take the normal drift route: %+v", drifted)
+		drifted.ReviewedBaseSHA != "" || drifted.ReviewReport != "" {
+		t.Fatalf("the advanced baseline did not take the normal drift routing: %+v", drifted)
+	}
+	// The drift routing queued exactly one base-branch-stale Lead event
+	// naming the frozen and moved bases.
+	messages, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || len(messages) != 1 || messages[0].Kind != store.MailboxBaseBranchStale {
+		t.Fatalf("drift routing did not queue one Lead event: %+v (%v)", messages, err)
+	}
+	var event baseDriftEvent
+	if err := json.Unmarshal(messages[0].Payload, &event); err != nil ||
+		event.FrozenSHA != reviewFrozenBase || event.LatestSHA != reviewMovedBase {
+		t.Fatalf("drift routing event = %+v (%v)", event, err)
 	}
 	if runs, err := engine.Store.Runs(ctx, task.ID, false); err != nil || len(runs) != 1 {
-		t.Fatalf("the drift route started reviewer work: %+v (%v)", runs, err)
+		t.Fatalf("the drift routing started reviewer work: %+v (%v)", runs, err)
 	}
 	if got := prompts(); got != 1 {
 		t.Fatalf("stale evidence was re-reviewed after drift: prompts=%d", got)
 	}
-	if got := auditMilestones(t, engine); len(got) != 0 {
-		t.Fatalf("the drift route consumed milestone publications: %v", got)
+	if got := queuedAuditEvents(t, engine); len(got) != 0 {
+		t.Fatalf("the drift routing queued review audit events: %+v", got)
 	}
 }
