@@ -179,6 +179,20 @@ var (
 	}
 )
 
+// stripDiagnosticPrefixes removes Git's diagnostic framing prefixes,
+// repeating because Git nests them ("fatal: unable to access '*': error: ...").
+func stripDiagnosticPrefixes(line string) string {
+	for {
+		before := line
+		for _, re := range diagPrefixRes {
+			line = re.ReplaceAllString(line, "")
+		}
+		if line == before {
+			return line
+		}
+	}
+}
+
 // normalizeDiagnostics drops arbitrary remote output except the definitive
 // Repository-not-found record and strips Git framing prefixes from the
 // remaining lines, anchoring classification to real evidence lines.
@@ -193,9 +207,7 @@ func normalizeDiagnostics(s string) string {
 			}
 			continue
 		}
-		for _, re := range diagPrefixRes {
-			line = re.ReplaceAllString(line, "")
-		}
+		line = stripDiagnosticPrefixes(line)
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
