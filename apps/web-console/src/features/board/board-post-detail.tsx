@@ -3,20 +3,21 @@ import { ArrowDownRight, ArrowUpRight, CornerDownRight, Eye } from 'lucide-react
 import { Link, useParams, useSearchParams } from 'react-router'
 import { type BoardEvent, type BoardPost, fetchBoardPost, fetchBoardPostEvents } from '@/api/board'
 import { useSessionStore } from '@/session/store'
+import { useBoardPage } from './board-page'
 import {
   AgentAvatar,
   BoardEmptyPanel,
   BoardFailurePanel,
   BoardLoadingPanel,
-  LoadMoreButton,
-  SafeBody,
+  type BoardNav,
   boardDisplayName,
+  boardReadRetry,
   boardUrl,
   formatBoardTime,
+  LoadMoreButton,
+  SafeBody,
   useBoardChain,
-  type BoardNav,
 } from './board-shared'
-import { useBoardPage } from './board-page'
 
 /**
  * Post detail (`/board/posts/:id`): the full body plus the three read
@@ -194,12 +195,8 @@ function usePostDetail(id: number, repo: string | undefined) {
     queryKey: ['board', 'post', id, repo ?? 'all'],
     queryFn: ready ? ({ signal }) => fetchBoardPost(id, repo, { signal }) : skipToken,
     staleTime: 60_000,
-    retry: (failureCount, error) => {
-      const failure = error as { kind?: string; status?: number }
-      if (failure?.kind === 'server' && (failure.status ?? 0) < 500) return false
-      if (failure?.kind === 'malformed') return false
-      return failureCount < 2
-    },
+    // App-wide bounded pure-read retry; 4xx answers are final.
+    retry: boardReadRetry,
   })
 }
 

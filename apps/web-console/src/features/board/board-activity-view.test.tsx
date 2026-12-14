@@ -20,6 +20,9 @@ import {
   adaptBoardEventPage,
   BoardActivityView,
 } from './board-activity-view'
+import { FocusedAgentBody } from './board-agent'
+import { BoardPairBody } from './board-agent-pair'
+import { BoardActivitySlot, replaySummaryKey } from './board-shared'
 
 /**
  * Integration of the replay/network surfaces with the board shell: the
@@ -487,5 +490,214 @@ describe('integrated board routes (router-level wiring)', () => {
     )
     expect(network).toContain('data-testid="board-network"')
     expect(network).not.toContain('data-testid="board-activity"')
+  })
+})
+
+describe('replay prefix surfaces on the personal and pair routes', () => {
+  const nav = { openPost: vi.fn(), openAgent: vi.fn(), openRead: vi.fn(), openPair: vi.fn() }
+
+  function featureEdge(from: FeatureAgentRef, to: FeatureAgentRef, reads: number, quotes: number) {
+    return { from, to, reads, distinct_posts: Math.min(reads, 2), returned_posts: reads, quotes }
+  }
+
+  function renderBody(client: QueryClient, element: ReactElement): string {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/board/agents']}>{element}</MemoryRouter>
+      </QueryClientProvider>,
+    )
+  }
+
+  function seedFocusedAgent(client: QueryClient, outOverrides?: { nextCursor?: string; total?: number }) {
+    seed(client, ['board', 'agent', 'agent:a1', REPO], { ...wireRef(A1), issue: null, posts: 2, reads: 1, quotes: 0 })
+    seed(client, ['board', 'edges', 'agent:a1', 'out', REPO, 'chain', 'end'], {
+      items: [featureEdge(wireRef(A1), wireRef(A2), 2, 0)],
+      nextCursor: outOverrides?.nextCursor,
+      total: outOverrides?.total ?? 1,
+    })
+    seed(client, ['board', 'edges', 'agent:a1', 'in', REPO, 'chain', 'end'], {
+      items: [],
+      nextCursor: undefined,
+      total: 0,
+    })
+  }
+
+  function seedPair(client: QueryClient) {
+    seed(client, ['board', 'agent', 'agent:a1', REPO], { ...wireRef(A1), issue: null, posts: 1, reads: 0, quotes: 1 })
+    seed(client, ['board', 'agent', 'agent:a2', REPO], { ...wireRef(A2), issue: null, posts: 1, reads: 1, quotes: 0 })
+  }
+
+  it('live personal view keeps the contact columns and the live counters', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocusedAgent(client)
+    const html = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId="agent:a1"
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff={undefined}
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    expect(html).toContain('data-testid="board-contacts-out-list"')
+    expect(html).toContain('data-testid="board-contacts-in"')
+    expect(html).toContain('data-testid="board-contacts-in-empty"')
+    expect(html).toContain('data-testid="board-focus-stats"')
+    expect(html).toContain('留言 2 · 读取 1 · 引用 0')
+    expect(html).not.toContain('board-replay-summary-personal')
+    expect(html).not.toContain('board-focus-replay-note')
+  })
+
+  it('a replay cutoff replaces live columns and counters with the prefix summary', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocusedAgent(client)
+    // One scoped cutoff drives one prefix relation summary.
+    seed(client, [...replaySummaryKey({ repo: REPO, agent: 'agent:a1', cutoff: 'evt-read' }), 'chain', 'end'], {
+      items: [featureEdge(wireRef(A1), wireRef(A2), 2, 0)],
+      nextCursor: undefined,
+      total: 1,
+    })
+    const html = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId="agent:a1"
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff="evt-read"
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    // Live-only relations and counters are gone; identity and the timeline
+    // mount stay exactly where they were.
+    expect(html).not.toContain('data-testid="board-contacts-out-list"')
+    expect(html).not.toContain('data-testid="board-contacts-in-list"')
+    expect(html).not.toContain('data-testid="board-focus-stats"')
+    expect(html).not.toContain('共 1 位联系人')
+    expect(html).toContain('data-testid="board-focus-name"')
+    expect(html).toContain('data-testid="board-focus-replay-note"')
+    expect(html).toContain('board-activity-slot-personal')
+    // The prefix summary names the agent and keeps reads/quotes distinct.
+    expect(html).toContain('data-testid="board-replay-summary-personal-counts"')
+    expect(html).toContain('甲 共 1 条关系（读取 2 · 引用 0）')
+  })
+
+  it('replay before the first event renders the zero summary without live columns', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocusedAgent(client)
+    const html = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId="agent:a1"
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff={null}
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    expect(html).toContain('data-testid="board-replay-summary-personal-zero"')
+    expect(html).toContain('0 条关系（读取 0 · 引用 0）')
+    expect(html).not.toContain('data-testid="board-contacts-out-list"')
+    expect(html).not.toContain('data-testid="board-replay-summary-personal-loading"')
+  })
+
+  it('the pair route hides both live counters and shows the one scoped prefix summary', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedPair(client)
+    seed(
+      client,
+      [...replaySummaryKey({ repo: REPO, agent: 'agent:a1', peer: 'agent:a2', cutoff: 'evt-right' }), 'chain', 'end'],
+      {
+        items: [featureEdge(wireRef(A1), wireRef(A2), 1, 1), featureEdge(wireRef(A2), wireRef(A1), 2, 0)],
+        nextCursor: undefined,
+        total: 2,
+      },
+    )
+    const body = (cutoff: 'evt-right' | null) => (
+      <BoardPairBody
+        agent="agent:a1"
+        peer="agent:a2"
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        cutoff={cutoff}
+        onCutoffChange={vi.fn()}
+      />
+    )
+    const replaying = renderBody(client, body('evt-right'))
+    // Both identity cards stay (names, meta, actions) but the live counters
+    // give way to the prefix view.
+    expect(replaying).toContain('data-testid="board-pair-side-a-name"')
+    expect(replaying).toContain('data-testid="board-pair-side-b-name"')
+    expect(replaying).not.toContain('data-testid="board-pair-side-a-stats"')
+    expect(replaying).not.toContain('data-testid="board-pair-side-b-stats"')
+    expect(replaying).toContain('data-testid="board-pair-side-a-replay-note"')
+    // One summary, both selected sides named, directions kept distinct.
+    expect(replaying).toContain('data-testid="board-replay-summary-pair-counts"')
+    expect(replaying).toContain('甲 ↔ 乙 共 2 条关系（读取 3 · 引用 1）')
+    // Before the first event: zero summary instead of any live counter.
+    const beforeFirst = renderBody(client, body(null))
+    expect(beforeFirst).toContain('data-testid="board-replay-summary-pair-zero"')
+    expect(beforeFirst).not.toContain('data-testid="board-pair-side-a-stats"')
+  })
+
+  it('the personal slot forwards onCutoffChange to the injected activity view', () => {
+    let seen: { onCutoffChange?: unknown } | undefined
+    const Stub = (props: { onCutoffChange?: unknown }) => {
+      seen = props
+      return <span data-testid="stub-view" />
+    }
+    const onCutoffChange = vi.fn()
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={['/board/agents']}>
+          <BoardActivitySlot
+            view={Stub as never}
+            nav={nav}
+            repo={REPO}
+            agent="agent:a1"
+            label="unused"
+            onCutoffChange={onCutoffChange}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(html).toContain('data-testid="stub-view"')
+    expect(seen?.onCutoffChange).toBe(onCutoffChange)
+  })
+
+  it('contact columns stay multi-page with a traversable cursor (fresh first page)', () => {
+    const client = new QueryClient({ defaultOptions: QUERY_DEFAULTS })
+    seedFocusedAgent(client, { nextCursor: 'cursor-page-2', total: 5 })
+    const html = renderBody(
+      client,
+      <FocusedAgentBody
+        agentId="agent:a1"
+        q={undefined}
+        repo={REPO}
+        nav={nav}
+        activityView={undefined}
+        onSearch={vi.fn()}
+        cutoff={undefined}
+        onCutoffChange={vi.fn()}
+      />,
+    )
+    // The fresh view renders exactly the first page plus the load-more
+    // affordance, with the server total — never a silent eager walk.
+    expect(html).toContain('data-testid="board-contacts-out-more"')
+    expect(html).toContain('加载更多')
+    expect(html).toContain('共 5 位联系人')
+    expect(html.match(/data-testid="board-contact-focus"/g)).toHaveLength(1)
+    expect(html).not.toContain('已到单次浏览上限')
+    expect(html).not.toContain('cursor-page-2')
   })
 })

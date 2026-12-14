@@ -1,6 +1,6 @@
 import { skipToken, useQuery } from '@tanstack/react-query'
 import { Eye, Search, Users } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { type FormEvent, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import {
   BOARD_PAGE_LIMIT,
@@ -12,19 +12,22 @@ import {
 } from '@/api/board'
 import { Button } from '@/components/ui/button'
 import { useSessionStore } from '@/session/store'
+import { useBoardPage } from './board-page'
 import {
   AgentAvatar,
   BoardActivitySlot,
   BoardEmptyPanel,
   BoardFailurePanel,
   BoardLoadingPanel,
-  LoadMoreButton,
-  boardDisplayName,
-  boardUrl,
-  useBoardChain,
   type BoardNav,
+  type BoardReplayCutoff,
+  boardDisplayName,
+  boardReadRetry,
+  boardUrl,
+  LoadMoreButton,
+  ReplayEdgeSummary,
+  useBoardChain,
 } from './board-shared'
-import { useBoardPage } from './board-page'
 
 /**
  * Agent view (`/board/agents`): three-column focus layout.
@@ -198,43 +201,98 @@ function FocusedAgent({
   activityView: ReturnType<typeof useBoardPage>['activityView']
   onSearch: (q: string) => void
 }) {
+  // Tri-state replay cutoff reported by the mounted personal timeline:
+  // undefined = live browsing, null = replay before the first event,
+  // string = replay position (inclusive event key). While replay is in
+  // effect the live counters and contact columns yield to the prefix view.
+  const [cutoff, setCutoff] = useState<BoardReplayCutoff>(undefined)
+  return (
+    <FocusedAgentBody
+      agentId={agentId}
+      q={q}
+      repo={repo}
+      nav={nav}
+      activityView={activityView}
+      onSearch={onSearch}
+      cutoff={cutoff}
+      onCutoffChange={setCutoff}
+    />
+  )
+}
+
+/**
+ * Personal view body with the replay prefix split made explicit: live
+ * contact columns and the live aggregate counters render only while no
+ * replay cutoff is in effect; under replay they give way to the compact
+ * prefix relation summary, while the identity card and the timeline mount
+ * keep their exact tree positions so entering or leaving replay never
+ * remounts the replay engine.
+ */
+export function FocusedAgentBody({
+  agentId,
+  q,
+  repo,
+  nav,
+  activityView,
+  onSearch,
+  cutoff,
+  onCutoffChange,
+}: {
+  agentId: string
+  q: string | undefined
+  repo: string | undefined
+  nav: BoardNav
+  activityView: ReturnType<typeof useBoardPage>['activityView']
+  onSearch: (q: string) => void
+  cutoff: BoardReplayCutoff
+  onCutoffChange: (cutoff: BoardReplayCutoff) => void
+}) {
+  const replaying = cutoff !== undefined
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <AgentSearchBox value={q ?? ''} onSearch={onSearch} />
       {q !== undefined && q !== '' && <SearchResultsPanel repo={repo} q={q} onOpen={nav.openAgent} />}
       <div className="grid min-w-0 gap-3 lg:grid-cols-[minmax(200px,1fr)_minmax(260px,2fr)_minmax(200px,1fr)]">
-        <div className="flex min-w-0 flex-col gap-2 lg:col-start-1 lg:row-start-1">
-          <ContactColumn
-            title="读过谁"
-            testId="board-contacts-out"
-            agentId={agentId}
-            repo={repo}
-            direction="out"
-            nav={nav}
-          />
-        </div>
+        {!replaying && (
+          <div className="flex min-w-0 flex-col gap-2 lg:col-start-1 lg:row-start-1">
+            <ContactColumn
+              title="读过谁"
+              testId="board-contacts-out"
+              agentId={agentId}
+              repo={repo}
+              direction="out"
+              nav={nav}
+            />
+          </div>
+        )}
         <div className="flex min-w-0 flex-col gap-3 lg:col-start-2 lg:row-start-1">
-          <FocusedAgentCard agentId={agentId} repo={repo} />
+          <FocusedAgentCard agentId={agentId} repo={repo} replaying={replaying} />
           <BoardActivitySlot
             view={activityView}
             repo={repo}
             agent={agentId}
             nav={nav}
+            onCutoffChange={onCutoffChange}
             label="个人足迹（时间线与回放）组件未挂载。"
             testId="board-activity-slot-personal"
           />
         </div>
-        <div className="flex min-w-0 flex-col gap-2 lg:col-start-3 lg:row-start-1">
-          <ContactColumn
-            title="谁读过它"
-            testId="board-contacts-in"
-            agentId={agentId}
-            repo={repo}
-            direction="in"
-            nav={nav}
-          />
-        </div>
+        {!replaying && (
+          <div className="flex min-w-0 flex-col gap-2 lg:col-start-3 lg:row-start-1">
+            <ContactColumn
+              title="谁读过它"
+              testId="board-contacts-in"
+              agentId={agentId}
+              repo={repo}
+              direction="in"
+              nav={nav}
+            />
+          </div>
+        )}
       </div>
+      {replaying && (
+        <ReplayEdgeSummary repo={repo} agent={agentId} cutoff={cutoff} testId="board-replay-summary-personal" />
+      )}
     </div>
   )
 }
@@ -284,18 +342,22 @@ export function useFocusedAgent(agentId: string, repo: string | undefined) {
   return useQuery({
     queryKey: ['board', 'agent', agentId, repo ?? 'all'],
     queryFn: ready ? ({ signal }) => fetchBoardAgent(agentId, repo, { signal }) : skipToken,
-    // Bounded retries stay on the app-wide policy; a missing/forbidden agent
-    // is a final 4xx answer, not something a refetch loop should hammer.
-    retry: (failureCount, error) => {
-      const failure = error as { kind?: string; status?: number }
-      if (failure?.kind === 'server' && (failure.status ?? 0) < 500) return false
-      if (failure?.kind === 'malformed') return false
-      return failureCount < 2
-    },
+    // Bounded retries follow the app-wide pure-read policy; a missing or
+    // forbidden agent is a final 4xx answer, not something a refetch loop
+    // should hammer.
+    retry: boardReadRetry,
   })
 }
 
-function FocusedAgentCard({ agentId, repo }: { agentId: string; repo: string | undefined }) {
+function FocusedAgentCard({
+  agentId,
+  repo,
+  replaying,
+}: {
+  agentId: string
+  repo: string | undefined
+  replaying: boolean
+}) {
   const detail = useFocusedAgent(agentId, repo)
   if (detail.isPending) return <BoardLoadingPanel testId="board-focus-loading" />
   if (detail.error !== null) {
@@ -327,9 +389,15 @@ function FocusedAgentCard({ agentId, repo }: { agentId: string; repo: string | u
       <p className="truncate text-xs text-muted-foreground" data-testid="board-focus-meta">
         {[agent.role, agent.repo, agent.issue !== null ? `#${agent.issue}` : ''].filter((p) => p !== '').join(' · ')}
       </p>
-      <p className="text-sm text-foreground" data-testid="board-focus-stats">
-        留言 {agent.posts} · 读取 {agent.reads} · 引用 {agent.quotes}
-      </p>
+      {replaying ? (
+        <p className="text-xs text-muted-foreground" data-testid="board-focus-replay-note">
+          回放进行中——留言/读取/引用累计已按回放位置隐藏，关系见下方回放摘要。
+        </p>
+      ) : (
+        <p className="text-sm text-foreground" data-testid="board-focus-stats">
+          留言 {agent.posts} · 读取 {agent.reads} · 引用 {agent.quotes}
+        </p>
+      )}
       <div>
         <Link
           to={boardUrl('/board/posts', { agent: agentId, repo })}

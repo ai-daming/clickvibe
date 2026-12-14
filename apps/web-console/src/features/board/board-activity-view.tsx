@@ -40,7 +40,10 @@ import type { BoardActivityViewProps } from './board-shared'
  * network on one surface; the shell keeps the timeline and network on
  * separate routes, and a replay cutoff must never leak into a later live
  * network visit, so the network always reads live edges here (`through`
- * undefined) and the bridge stays a component-level API.
+ * undefined) and the bridge stays a component-level API. On the personal
+ * and pair routes the shell receives the replay cutoff through the slot's
+ * `onCutoffChange` and replaces live-only counters and contact columns with
+ * its own prefix summaries while replay is in effect.
  */
 
 /** Wire `AgentRef` → feature `BoardAgentRef` (`issue: number | null` → display string). */
@@ -116,6 +119,7 @@ export function BoardActivityView({
   openAgent,
   openRead,
   openPair,
+  onCutoffChange,
 }: BoardActivityViewProps) {
   const dataSource = useMemo(() => adaptBoardDataSource(createBoardDataSource()), [])
   const callbacks = useMemo<BoardActivityCallbacks>(
@@ -123,7 +127,18 @@ export function BoardActivityView({
     [openPost, openAgent, openRead, openPair],
   )
   if (variant === 'network') {
+    // The network route stays a live browse surface: it never receives a
+    // replay cutoff here, so no prefix bridge can leak into it.
     return <BoardNetwork repo={repo} agent={agent} peer={peer} dataSource={dataSource} callbacks={callbacks} />
   }
-  return <BoardActivity repo={repo} agent={agent} peer={peer} dataSource={dataSource} callbacks={callbacks} />
+  return (
+    <BoardActivity
+      repo={repo}
+      agent={agent}
+      peer={peer}
+      dataSource={dataSource}
+      callbacks={callbacks}
+      onCutoffChange={onCutoffChange}
+    />
+  )
 }

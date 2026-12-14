@@ -3,15 +3,16 @@ import { Link2 } from 'lucide-react'
 import { Link, useParams } from 'react-router'
 import { fetchBoardRead } from '@/api/board'
 import { useSessionStore } from '@/session/store'
+import { useBoardPage } from './board-page'
 import {
   AgentAvatar,
   BoardFailurePanel,
   BoardLoadingPanel,
   boardDisplayName,
+  boardReadRetry,
   boardUrl,
   formatBoardTime,
 } from './board-shared'
-import { useBoardPage } from './board-page'
 
 /**
  * Read detail (`/board/reads/:id`): one read event with every visible
@@ -28,12 +29,8 @@ export function BoardReadDetail() {
     queryKey: ['board', 'read', id],
     queryFn: ready ? ({ signal }) => fetchBoardRead(id, { signal }) : skipToken,
     staleTime: 60_000,
-    retry: (failureCount, error) => {
-      const failure = error as { kind?: string; status?: number }
-      if (failure?.kind === 'server' && (failure.status ?? 0) < 500) return false
-      if (failure?.kind === 'malformed') return false
-      return failureCount < 2
-    },
+    // App-wide bounded pure-read retry; 4xx answers are final.
+    retry: boardReadRetry,
   })
 
   return (
