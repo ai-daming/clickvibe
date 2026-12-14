@@ -511,6 +511,9 @@ func TestContinuedRoundStartNoticeSurvivesAMissedQueuedFrame(t *testing.T) {
 	ctx := context.Background()
 	svc, st := newTestService(t, testRoute("compact"))
 	binding := seedBinding(t, st, testIssue, testRequester, stateMerged)
+	// The stream compares against the binding's last notified state, which
+	// the store seeding above does not set on the returned binding.
+	binding.LastNotifiedState = stateMerged
 
 	running := testTask(stateRunning)
 	running.DeliveryHistory = continueHistory(daemonclient.DeliveryRecord{

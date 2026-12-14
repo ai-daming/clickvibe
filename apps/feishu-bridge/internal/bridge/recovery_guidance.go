@@ -95,7 +95,7 @@ func (s *Service) recordContinueRefusal(ctx context.Context, binding *store.Bind
 	if err == nil {
 		if route, ok := s.Config.Route(binding.Bot, binding.ChatID); ok &&
 			taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
-			phase := s.recoveryDiagnostic(stateLabelFor(detail.State, detail.PartialDelivery != nil), 40)
+			phase := s.recoveryDiagnostic(stateLabel(detail.State), 40)
 			head := "继续指令未生效：任务当前阶段（" + phase + "）不能开始下一轮。"
 			if detail.State == stateMerged && detail.PartialDelivery != nil {
 				if detail.PRNumber <= 0 {
