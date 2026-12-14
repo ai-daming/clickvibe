@@ -545,7 +545,7 @@ func TestLegacySnapshotPathRedactionRenderStable(t *testing.T) {
 			t.Fatalf("legacy snapshot render leaks %q:\n%s", forbidden, joined)
 		}
 	}
-	for _, want := range []string{"grep -rn \"API_KEY = [REDACTED] [REDACTED]", "ls -la [REDACTED]", "[REDACTED] rejected"} {
+	for _, want := range []string{"grep -rn \"API_KEY = [REDACTED]\" [REDACTED]", "ls -la [REDACTED]", "[REDACTED] rejected"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("legacy snapshot render missing %q:\n%s", want, joined)
 		}

@@ -101,9 +101,9 @@ func DisplayWorkerTitle(title string) string {
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
 		`(\bbearer[\s\v\p{Z}\x{0085}]+)[^\s\v\p{Z}\x{0085}"']+|` +
-		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s"']{8,}|` +
-		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s"']{1,}|` +
-		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))(?:(\x60*)\[REDACTED\](\x60*)|[^\s"']{4,})|` +
+		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s\p{Z}"']{8,}|` +
+		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s\p{Z}"']{1,}|` +
+		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))(?:(\x60*)\[REDACTED\](\x60*)|[^\s\p{Z}"']{4,})|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
 
 // workerSendPayload matches the private instruction payload behind a
@@ -158,12 +158,11 @@ func redactExecutionKeyAssignments(text string) string {
 			// opening quote and mask through its matching closing quote.
 			if text[at] == '\\' && at+1 < len(text) && strings.ContainsRune(`"'`+"`", rune(text[at+1])) {
 				quote := text[at+1]
-				if close := quotedExecutionKeyValueEnd(text, at+1, quote, private); close >= 0 {
-					start, end = at, close+1
-				} else if close := escapedQuotedValueEnd(text, at+1, quote); close >= 0 {
-					// Every quote of the value is escaped, so no unescaped
-					// closing quote exists: end at the escaped quote a shell
-					// would still read as the value's closing delimiter.
+				// One scan over the literal boundaries: the value ends at the
+				// escaped quote a shell still reads as its closing delimiter
+				// (an escaped quote followed by whitespace or end of text),
+				// so a later plain-quoted argument is never swallowed.
+				if close := escapedQuotedValueEnd(text, at+1, quote); close >= 0 {
 					start, end = at, close
 				} else {
 					// Unclosed: an older producer clipped the closing quote, so
@@ -214,13 +213,21 @@ func executionKeyValueStart(text string, at int) int {
 }
 
 // escapedQuotedValueEnd finds the end of a value whose quotes are ALL
-// backslash-escaped (\"…\"): the closing delimiter is the escaped quote
-// directly followed by whitespace or end of text. It reports -1 when no
-// such delimiter exists.
+// backslash-escaped (\"…\") in one scan over the literal boundaries: the
+// value ends at an escaped quote that a shell still reads as its closing
+// delimiter — one directly followed by whitespace or end of text (the
+// whole rune is decoded, so multi-byte spaces such as NBSP count), or by
+// a plain quote that reopens the enclosing argument. Later plain-quoted
+// arguments are never swallowed. It reports -1 when no such delimiter
+// exists.
 func escapedQuotedValueEnd(text string, at int, quote byte) int {
 	for i := at + 1; i+1 < len(text); i++ {
 		if text[i] == '\\' && text[i+1] == quote {
-			if i+2 >= len(text) || unicode.IsSpace(rune(text[i+2])) {
+			if i+2 >= len(text) {
+				return i + 2
+			}
+			r, _ := utf8.DecodeRuneInString(text[i+2:])
+			if unicode.IsSpace(r) || strings.ContainsRune(`"'`+"`", rune(text[i+2])) {
 				return i + 2
 			}
 			i++
