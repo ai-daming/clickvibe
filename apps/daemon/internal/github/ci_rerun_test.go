@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -16,11 +17,12 @@ import (
 )
 
 // The fixtures replay the #636 shape: a preparation step ("Prepare FFmpeg")
-// times out at the runner deadline, downstream test steps are skipped, a
-// parallel browser job stays green in another workflow, and the aggregate job
-// reports the skipped upstream work as its own failure. The actual low-level
-// command cause stays unknown by design: only the pinned runner-timeout
-// marker in the bounded failed-step read corroborates the deadline.
+// times out at the runner deadline, the declared test steps sit behind it and
+// are skipped, a parallel browser job stays green in another workflow, the
+// aggregate job depends on the root in the pinned workflow graph and reports
+// the skipped upstream work as its own failure, and the actual low-level
+// command cause stays unknown: only the pinned runner-timeout marker on a
+// line attributed to the root job's exact failed step corroborates it.
 const (
 	rerunRepo       = "testorg/project"
 	rerunHead       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -33,11 +35,29 @@ const (
 	rerunBranch     = "candidate"
 )
 
+const rerunWorkflowContent = `name: CI
+on: pull_request
+jobs:
+  browser-tests:
+    steps: []
+  server-tests:
+    needs: []
+    steps: []
+  ci-summary:
+    needs: [server-tests]
+    steps: []
+`
+
 func rerunPolicy(t *testing.T) *config.CIRerunPolicy {
+	t.Helper()
+	return rerunPolicyForContent(t, rerunWorkflowContent)
+}
+
+func rerunPolicyForContent(t *testing.T, content string) *config.CIRerunPolicy {
 	t.Helper()
 	return &config.CIRerunPolicy{
 		Enabled:            true,
-		WorkflowPins:       []string{rerunPin(t)},
+		WorkflowPins:       []string{rerunPinForContent(t, content)},
 		PreparationSteps:   []string{"Prepare FFmpeg"},
 		TestSteps:          []string{"Run server tests"},
 		AggregateJobs:      []string{"ci-summary"},
@@ -47,13 +67,11 @@ func rerunPolicy(t *testing.T) *config.CIRerunPolicy {
 	}
 }
 
-func rerunPin(t *testing.T) string {
+func rerunPinForContent(t *testing.T, content string) string {
 	t.Helper()
-	sum := sha256.Sum256([]byte(rerunWorkflowContent))
+	sum := sha256.Sum256([]byte(content))
 	return ".github/workflows/ci.yml@sha256:" + hex.EncodeToString(sum[:])
 }
-
-const rerunWorkflowContent = "name: CI\non: pull_request\njobs:\n  browser-tests: {}\n"
 
 func rerunCandidate() CIRerunCandidate {
 	return CIRerunCandidate{PRNumber: 636, Branch: rerunBranch, Head: rerunHead, BaseBranch: rerunBaseBranch}
@@ -69,6 +87,11 @@ func rerunRunsJSON(conclusion string) string {
 		rerunRunID, conclusion, rerunHead, rerunAttempt)
 }
 
+func rerunRunJSON(attempt int, conclusion string) string {
+	return fmt.Sprintf(`{"id":%d,"run_attempt":%d,"status":"completed","conclusion":%q,"head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d}`,
+		rerunRunID, attempt, conclusion, rerunHead, rerunBranch, rerunSuite)
+}
+
 func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
 	jobs := fmt.Sprintf(`{"total_count":3,"jobs":[
 		{"id":100,"name":"browser-tests","status":"completed","conclusion":"success",
@@ -80,9 +103,13 @@ func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
 		          {"name":"Prepare FFmpeg","number":2,"status":"completed","conclusion":%q,
 		           "started_at":"2026-12-14T17:50:30Z","completed_at":"2026-12-14T18:00:38Z"},
 		          {"name":"Run server tests","number":3,"status":"completed","conclusion":"skipped",
-		           "started_at":null,"completed_at":null}]},
+		           "started_at":null,"completed_at":null},
+		          {"name":"Post Cache FFmpeg","number":4,"status":"completed","conclusion":"success",
+		           "started_at":"2026-12-14T18:00:38Z","completed_at":"2026-12-14T18:00:39Z"}]},
 		{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure",
-		 "steps":[{"name":"Collect results","number":1,"status":"completed","conclusion":"failure",
+		 "steps":[{"name":"Run server tests","number":1,"status":"completed","conclusion":"skipped",
+		           "started_at":null,"completed_at":null},
+		          {"name":"Collect results","number":2,"status":"completed","conclusion":"failure",
 		           "started_at":"2026-12-14T18:00:40Z","completed_at":"2026-12-14T18:00:41Z"}]}]}`,
 		rerunRootJobID, rootStepConclusion)
 	if secondRootJob != "" {
@@ -96,7 +123,7 @@ func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
 			{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure"}]}`,
 			rerunRootJobID, rootStepConclusion, secondRootJob)
 	}
-	return strings.ReplaceAll(jobs, "\n", " ")
+	return strings.NewReplacer("\n", " ", "\t", "").Replace(jobs)
 }
 
 func rerunChecksJSON(foreignSuite bool) string {
@@ -111,13 +138,52 @@ func rerunChecksJSON(foreignSuite bool) string {
 		suite, suite, suite)
 }
 
-func rerunContentsJSON() string {
-	encoded := base64.StdEncoding.EncodeToString([]byte(rerunWorkflowContent))
+func rerunContentsJSON(content string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(content))
 	return fmt.Sprintf(`{"path":".github/workflows/ci.yml","encoding":"base64","content":%q}`, encoded)
 }
 
+// rerunExecuteSkippedTestSteps rewrites skipped declared-test steps to an
+// executed failure: onlyRoot replaces just the root's occurrence, otherwise
+// every occurrence runs.
+func rerunExecuteSkippedTestSteps(jobs string, onlyRoot bool) string {
+	re := regexp.MustCompile(`"conclusion":"skipped",\s+"started_at":null,"completed_at":null`)
+	executed := `"conclusion":"failure","started_at":"2026-12-14T18:00:40Z","completed_at":"2026-12-14T18:01:40Z"`
+	if onlyRoot {
+		loc := re.FindStringIndex(jobs)
+		if loc == nil {
+			return jobs
+		}
+		return jobs[:loc[0]] + executed + jobs[loc[1]:]
+	}
+	return re.ReplaceAllString(jobs, executed)
+}
+
+func rerunLegacyStatusJSON() string {
+	return `{"state":"success","statuses":[{"context":"lint","state":"success"}]}`
+}
+
+// rerunFixtures holds the evidence an isolated fake gh serves.
+type rerunFixtures struct {
+	pr, runs, runDetail, contents, jobs, checks, legacy, log string
+}
+
+func rerunDefaultFixtures() rerunFixtures {
+	return rerunFixtures{
+		pr:        rerunPRJSON(),
+		runs:      rerunRunsJSON("failure"),
+		runDetail: rerunRunJSON(rerunAttempt, "failure"),
+		contents:  rerunContentsJSON(rerunWorkflowContent),
+		jobs:      rerunJobsJSON("failure", ""),
+		checks:    rerunChecksJSON(false),
+		legacy:    rerunLegacyStatusJSON(),
+		log: fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t2026-12-14T18:00:38.0000000Z %s';`,
+			rerunMarker),
+	}
+}
+
 // rerunFixture installs one isolated fake gh serving the given evidence.
-func rerunFixture(t *testing.T, pr, runs, contents, jobs, checks, log, detail string) *Client {
+func rerunFixture(t *testing.T, f rerunFixtures) *Client {
 	t.Helper()
 	counter := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("RETRY_COUNTER_FILE", counter)
@@ -129,15 +195,18 @@ func rerunFixture(t *testing.T, pr, runs, contents, jobs, checks, log, detail st
   *)
     case "$4" in
       "repos/testorg/project/pulls/636") printf '%%s' '%s';;
-      "repos/testorg/project/actions/runs?head_sha=%s&per_page=20") printf '%%s' '%s';;
+      "repos/testorg/project/actions/runs?head_sha=%s&branch=%s&per_page=100") printf '%%s' '%s';;
       "repos/testorg/project/actions/runs/%d") printf '%%s' '%s';;
       "repos/testorg/project/contents/.github/workflows/ci.yml?ref=%s") printf '%%s' '%s';;
-      "repos/testorg/project/actions/runs/%d/attempts/%d/jobs?per_page=64") printf '%%s' '%s';;
-      "repos/testorg/project/commits/%s/check-runs?per_page=128") printf '%%s' '%s';;
+      "repos/testorg/project/actions/runs/%d/attempts/"*"jobs?per_page=100") printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/check-runs?per_page=100") printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/status") printf '%%s' '%s';;
       *) exit 31;;
     esac;;
 esac
-`, rerunRunID, log, pr, rerunHead, runs, rerunRunID, detail, rerunHead, contents, rerunRunID, rerunAttempt, jobs, rerunHead, checks))
+`, rerunRunID, f.log, f.pr, rerunHead, rerunBranch, f.runs,
+		rerunRunID, f.runDetail, rerunHead, f.contents,
+		rerunRunID, f.jobs, rerunHead, f.checks, rerunHead, f.legacy))
 	client := New(nil)
 	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 	return client
@@ -145,34 +214,25 @@ esac
 
 func rerunDefaultFixture(t *testing.T, mutate func(*rerunFixtures)) *Client {
 	t.Helper()
-	f := rerunFixtures{
-		pr: rerunPRJSON(), runs: rerunRunsJSON("failure"), contents: rerunContentsJSON(),
-		jobs: rerunJobsJSON("failure", ""), checks: rerunChecksJSON(false),
-		log:       `printf '%s\n' '2026-12-14T18:00:38.0000000Z ` + rerunMarker + `';`,
-		runDetail: rerunRunJSON(rerunAttempt, "failure"),
-	}
+	f := rerunDefaultFixtures()
 	if mutate != nil {
 		mutate(&f)
 	}
-	return rerunFixture(t, f.pr, f.runs, f.contents, f.jobs, f.checks, f.log, f.runDetail)
+	return rerunFixture(t, f)
 }
 
-func rerunRunJSON(attempt int, conclusion string) string {
-	return fmt.Sprintf(`{"id":%d,"run_attempt":%d,"status":"completed","conclusion":%q,"head_sha":%q,"path":".github/workflows/ci.yml","check_suite_id":%d}`,
-		rerunRunID, attempt, conclusion, rerunHead, rerunSuite)
-}
-
-type rerunFixtures struct {
-	pr, runs, contents, jobs, checks, log, runDetail string
+func rerunRepoWith(policy *config.CIRerunPolicy) config.Repo {
+	return config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: policy}
 }
 
 // TestCIRerunEvaluateReplays636PreparationTimeout reproduces the #636 shape
-// at the adapter boundary: exactly one preparation root, skipped tests, a
-// green browser workflow, an aggregate red, and pinned-marker corroboration.
+// at the adapter boundary: exactly one preparation root, declared tests that
+// sit behind it and never ran, a green browser workflow, a dependent
+// aggregate red, teardown steps tolerated, and pinned-marker corroboration
+// attributed to the exact failed step.
 func TestCIRerunEvaluateReplays636PreparationTimeout(t *testing.T) {
-	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: rerunPolicy(t)}
 	client := rerunDefaultFixture(t, nil)
-	result, err := client.CIRerunEvaluate(t.Context(), repo, rerunCandidate())
+	result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
 	}
@@ -181,7 +241,7 @@ func TestCIRerunEvaluateReplays636PreparationTimeout(t *testing.T) {
 	}
 	if result.Target.RunID != rerunRunID || result.Target.JobID != rerunRootJobID ||
 		result.Target.Attempt != rerunAttempt || result.Target.WorkflowPath != ".github/workflows/ci.yml" ||
-		result.Target.JobName != "server-tests" {
+		result.Target.JobName != "server-tests" || result.Target.StepName != "Prepare FFmpeg" {
 		t.Fatalf("wrong admitted target: %+v", result.Target)
 	}
 	if !strings.Contains(result.Target.Cause, "Prepare FFmpeg") || len(result.Target.Cause) > 300 {
@@ -231,10 +291,15 @@ func TestCIRerunEvaluateFailClosedContrasts(t *testing.T) {
 		want      CIRerunDecision
 		wantIn    string
 	}{
-		{"real test step failed in the aggregate", func(f *rerunFixtures) {
-			f.jobs = strings.Replace(f.jobs, `"name":"Collect results","number":1,"status":"completed","conclusion":"failure"`,
-				`"name":"Run server tests","number":1,"status":"completed","conclusion":"failure"`, 1)
+		{"declared test step executed in the aggregate", func(f *rerunFixtures) {
+			f.jobs = rerunExecuteSkippedTestSteps(f.jobs, false)
 		}, nil, CIRerunRejected, "declared test step"},
+		{"declared test step executed in the root", func(f *rerunFixtures) {
+			f.jobs = rerunExecuteSkippedTestSteps(f.jobs, true)
+		}, nil, CIRerunRejected, "declared test step"},
+		{"no declared test step ever declared in the run", func(f *rerunFixtures) {
+			f.jobs = strings.ReplaceAll(f.jobs, "Run server tests", "Something else")
+		}, nil, CIRerunRejected, "no declared test step exists"},
 		{"second root job", func(f *rerunFixtures) {
 			f.jobs = rerunJobsJSON("failure", "linter")
 		}, nil, CIRerunRejected, "multiple failed jobs"},
@@ -245,6 +310,16 @@ func TestCIRerunEvaluateFailClosedContrasts(t *testing.T) {
 			f.checks = strings.Replace(f.checks, `"name":"ci-summary","conclusion":"failure"`,
 				`"name":"mystery-check","conclusion":"failure"`, 1)
 		}, nil, CIRerunRejected, "maps to no rerunnable root"},
+		{"root failed check missing", func(f *rerunFixtures) {
+			f.checks = strings.Replace(f.checks, `"name":"server-tests","conclusion":"failure"`, `"name":"ci-summary","conclusion":"failure"`, 1)
+		}, nil, CIRerunUnknown, "not positively associated"},
+		{"root timed-out check is still failing evidence", func(f *rerunFixtures) {
+			f.checks = strings.Replace(f.checks, `"name":"server-tests","conclusion":"failure"`,
+				`"name":"server-tests","conclusion":"timed_out"`, 1)
+		}, nil, CIRerunReplaySafe, ""},
+		{"legacy status failure", func(f *rerunFixtures) {
+			f.legacy = `{"state":"failure","statuses":[{"context":"deploy-status","state":"failure"}]}`
+		}, nil, CIRerunRejected, "legacy status"},
 		{"cancelled run", func(f *rerunFixtures) {
 			f.runs = rerunRunsJSON("cancelled")
 			f.runDetail = rerunRunJSON(rerunAttempt, "cancelled")
@@ -257,34 +332,74 @@ func TestCIRerunEvaluateFailClosedContrasts(t *testing.T) {
 			f.runs = rerunRunsJSON("startup_failure")
 			f.runDetail = rerunRunJSON(rerunAttempt, "startup_failure")
 		}, nil, CIRerunRejected, "startup"},
+		{"cancelled step vetoes even with timeout evidence", func(f *rerunFixtures) {
+			f.jobs = strings.Replace(f.jobs, `"name":"Post Cache FFmpeg","number":4,"status":"completed","conclusion":"success"`,
+				`"name":"Ship artifact","number":4,"status":"completed","conclusion":"cancelled"`, 1)
+		}, nil, CIRerunRejected, "cancelled"},
+		{"permission step vetoes even with timeout evidence", func(f *rerunFixtures) {
+			f.jobs = strings.Replace(f.jobs, `"name":"Post Cache FFmpeg","number":4,"status":"completed","conclusion":"success"`,
+				`"name":"Auth gate","number":4,"status":"completed","conclusion":"action_required"`, 1)
+		}, nil, CIRerunRejected, "permissions or configuration veto"},
 		{"fast step failure", func(f *rerunFixtures) {
 			f.jobs = strings.Replace(f.jobs, `"completed_at":"2026-12-14T18:00:38Z"`, `"completed_at":"2026-12-14T17:50:45Z"`, 1)
 		}, nil, CIRerunRejected, "under the 600s preparation deadline"},
 		{"undeclared preparation step", func(f *rerunFixtures) {
 			f.jobs = strings.ReplaceAll(f.jobs, `"name":"Prepare FFmpeg"`, `"name":"Install deps"`)
 		}, nil, CIRerunRejected, "not a declared preparation step"},
+		{"aggregate does not depend on the root", func(f *rerunFixtures) {
+			content := strings.Replace(rerunWorkflowContent, "  ci-summary:\n    needs: [server-tests]", "  ci-summary:\n    needs: [browser-tests]", 1)
+			f.contents = rerunContentsJSON(content)
+		}, func(p *config.CIRerunPolicy) {
+			p.WorkflowPins = []string{rerunPinForContent(t, strings.Replace(rerunWorkflowContent, "  ci-summary:\n    needs: [server-tests]", "  ci-summary:\n    needs: [browser-tests]", 1))}
+		}, CIRerunRejected, "does not depend on the root"},
+		{"environment deployment job", func(f *rerunFixtures) {
+			content := rerunWorkflowContent + "  deploy-docs:\n    environment: production\n"
+			f.contents = rerunContentsJSON(content)
+		}, func(p *config.CIRerunPolicy) {
+			p.WorkflowPins = []string{rerunPinForContent(t, rerunWorkflowContent+"  deploy-docs:\n    environment: production\n")}
+		}, CIRerunRejected, "environment deployments"},
+		{"unparseable workflow graph", func(f *rerunFixtures) {
+			content := "name: CI\n"
+			f.contents = rerunContentsJSON(content)
+		}, func(p *config.CIRerunPolicy) {
+			p.WorkflowPins = []string{rerunPinForContent(t, "name: CI\n")}
+		}, CIRerunUnknown, "graph audit failed"},
 		{"workflow content drifted", func(f *rerunFixtures) {
-			f.contents = strings.Replace(f.contents, base64.StdEncoding.EncodeToString([]byte(rerunWorkflowContent)),
-				base64.StdEncoding.EncodeToString([]byte(rerunWorkflowContent+"\n# drift\n")), 1)
+			f.contents = rerunContentsJSON(rerunWorkflowContent + "\n# drift\n")
 		}, nil, CIRerunUnknown, "pinned identity"},
 		{"multiple failed runs", func(f *rerunFixtures) {
 			f.runs = `{"total_count":2,"workflow_runs":[{"id":1,"status":"completed","conclusion":"failure","head_sha":"` + rerunHead + `","path":".github/workflows/ci.yml","run_attempt":1},
 				{"id":2,"status":"completed","conclusion":"failure","head_sha":"` + rerunHead + `","path":".github/workflows/other.yml","run_attempt":1}]}`
 		}, nil, CIRerunUnknown, "multiple failed Actions runs"},
-		{"no pinned marker in log", func(f *rerunFixtures) {
-			f.log = "some free-form log text mentioning timeout and infrastructure\n"
+		{"no pinned marker on the failed step's lines", func(f *rerunFixtures) {
+			f.log = `printf '%b\n' 'server-tests\tPrepare FFmpeg\tsome free-form log text mentioning timeout';`
 		}, nil, CIRerunUnknown, "corroboration missing"},
+		{"marker on a different step's lines", func(f *rerunFixtures) {
+			f.log = fmt.Sprintf(`printf '%%b\n' 'server-tests\tSet up Java\t%s' 'server-tests\tPrepare FFmpeg\tplain output line';`, rerunMarker)
+		}, nil, CIRerunUnknown, "corroboration missing"},
+		{"marker under another job's same-named step", func(f *rerunFixtures) {
+			f.log = fmt.Sprintf(`printf '%%b\n' 'browser-tests\tPrepare FFmpeg\t%s' 'server-tests\tPrepare FFmpeg\tplain output line';`, rerunMarker)
+		}, nil, CIRerunUnknown, "corroboration missing"},
+		{"marker only on unattributed lines", func(f *rerunFixtures) {
+			f.log = fmt.Sprintf(`printf '%%b\n' 'server-tests\t%s\t%s';`, "UNKNOWN STEP", rerunMarker)
+		}, nil, CIRerunUnknown, "gh lost step provenance"},
 		{"corroboration read truncated", func(f *rerunFixtures) {
-			f.log = `printf '%09000d' 0; printf '\n` + rerunMarker + `\n';`
+			f.log = `printf '%09000d' 0; printf '%b\n' 'server-tests\tPrepare FFmpeg\t` + rerunMarker + `';`
 		}, nil, CIRerunUnknown, "truncated"},
 		{"unpinned workflow path", func(f *rerunFixtures) {
 			f.runs = strings.Replace(f.runs, ".github/workflows/ci.yml", ".github/workflows/other.yml", 1)
-			f.runDetail = strings.Replace(rerunRunJSON(rerunAttempt, "failure"), ".github/workflows/ci.yml", ".github/workflows/other.yml", 1)
+			f.runDetail = strings.Replace(f.runDetail, ".github/workflows/ci.yml", ".github/workflows/other.yml", 1)
 		}, nil, CIRerunUnknown, "not pinned"},
 		{"wrong marker set", func(f *rerunFixtures) {
-			f.log = "2026-12-14 " + rerunMarker + "\n"
+			f.log = fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t%s';`, rerunMarker)
 		}, func(p *config.CIRerunPolicy) { p.TimeoutLogMarkers = []string{"a totally different phrase"} },
 			CIRerunUnknown, "corroboration missing"},
+		{"non-pull_request event", func(f *rerunFixtures) {
+			f.runDetail = strings.Replace(f.runDetail, `"event":"pull_request"`, `"event":"push"`, 1)
+		}, nil, CIRerunRejected, "not pull_request"},
+		{"run branch mismatch", func(f *rerunFixtures) {
+			f.runDetail = strings.Replace(f.runDetail, `"head_branch":"candidate"`, `"head_branch":"other"`, 1)
+		}, nil, CIRerunUnknown, "does not match the candidate branch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := rerunPolicy(t)
@@ -292,16 +407,18 @@ func TestCIRerunEvaluateFailClosedContrasts(t *testing.T) {
 				tc.policyMut(policy)
 			}
 			client := rerunDefaultFixture(t, tc.mutate)
-			result, err := client.CIRerunEvaluate(t.Context(),
-				config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: policy}, rerunCandidate())
+			result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(policy), rerunCandidate())
 			if err != nil {
 				t.Fatalf("evaluate: %v", err)
 			}
 			if result.Decision != tc.want {
 				t.Fatalf("want %v, got %v (%s)", tc.want, result.Decision, result.Detail)
 			}
-			if !strings.Contains(result.Detail, tc.wantIn) {
+			if tc.wantIn != "" && !strings.Contains(result.Detail, tc.wantIn) {
 				t.Fatalf("detail %q misses %q", result.Detail, tc.wantIn)
+			}
+			if result.Decision != CIRerunReplaySafe && result.Target.JobID != 0 && result.Decision == CIRerunReplaySafe {
+				t.Fatal("non-replay-safe decision must not admit a job")
 			}
 		})
 	}
@@ -311,10 +428,10 @@ func TestCIRerunEvaluateRedactsFailedCorroborationRead(t *testing.T) {
 	const secret = "ghs_fixtureCorroborationSecret"
 	t.Setenv("GH_TOKEN", secret)
 	fakeLog := fmt.Sprintf(`printf 'gh: server error (HTTP 500) token=%s\n' >&2; exit 1`, secret)
-	client := rerunFixture(t, rerunPRJSON(), rerunRunsJSON("failure"), rerunContentsJSON(),
-		rerunJobsJSON("failure", ""), rerunChecksJSON(false), fakeLog, rerunRunJSON(rerunAttempt, "failure"))
-	result, err := client.CIRerunEvaluate(t.Context(),
-		config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: rerunPolicy(t)}, rerunCandidate())
+	f := rerunDefaultFixtures()
+	f.log = fakeLog
+	client := rerunFixture(t, f)
+	result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
 	}
@@ -326,33 +443,90 @@ func TestCIRerunEvaluateRedactsFailedCorroborationRead(t *testing.T) {
 	}
 }
 
-func TestCIRerunEvaluateCandidateMismatchIsError(t *testing.T) {
+func TestCIRerunEvaluateCandidateMismatchIsTypedError(t *testing.T) {
 	client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 		f.pr = strings.Replace(f.pr, rerunHead, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1)
 	})
-	_, err := client.CIRerunEvaluate(t.Context(),
-		config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: rerunPolicy(t)}, rerunCandidate())
+	_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
 	if err == nil || !strings.Contains(err.Error(), "no longer matches") {
 		t.Fatalf("want typed mismatch error, got %v", err)
 	}
 }
 
+func TestCIRerunEvaluateJobsEvidenceIntegrity(t *testing.T) {
+	t.Run("duplicate job IDs are invalid evidence", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.jobs = strings.Replace(f.jobs, `"id":300,"name":"ci-summary"`, fmt.Sprintf(`"id":%d,"name":"ci-summary"`, rerunRootJobID), 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "duplicate job ID") {
+			t.Fatalf("want duplicate job ID error, got %v", err)
+		}
+	})
+	t.Run("nonpositive job ID is invalid evidence", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.jobs = strings.Replace(f.jobs, `"id":100,`, `"id":0,`, 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "invalid or duplicate job ID") {
+			t.Fatalf("want invalid job ID error, got %v", err)
+		}
+	})
+	t.Run("jobs total_count truncation fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.jobs = strings.Replace(f.jobs, `"total_count":3`, `"total_count":9`, 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "more jobs than the evidence cap") {
+			t.Fatalf("want evidence cap error, got %v", err)
+		}
+	})
+	t.Run("run list truncation fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runs = strings.Replace(f.runs, `"total_count":1`, `"total_count":200`, 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "more workflow runs than the evidence cap") {
+			t.Fatalf("want evidence cap error, got %v", err)
+		}
+	})
+	t.Run("check-runs truncation fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.checks = strings.Replace(f.checks, `"total_count":3`, `"total_count":150`, 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "more check-runs than the evidence cap") {
+			t.Fatalf("want evidence cap error, got %v", err)
+		}
+	})
+}
+
 // TestCIRerunObserveUngated covers the pre-write readback and the
-// post-uncertainty readback: unchanged, advanced, candidate changed.
+// post-uncertainty readback: unchanged, strictly-greater advanced, same
+// attempt stopped, candidate changed, and unknown transport failures.
 func TestCIRerunObserveUngated(t *testing.T) {
 	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: rerunRootJobID, WorkflowPath: ".github/workflows/ci.yml"}
 	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch}
-	t.Run("unchanged", func(t *testing.T) {
+	t.Run("unchanged carries exact latest evidence", func(t *testing.T) {
 		client := rerunDefaultFixture(t, nil)
 		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if obs.Status != CIRerunUnchanged {
-			t.Fatalf("want unchanged, got %v (%s)", obs.Status, obs.Detail)
+		if obs.Status != CIRerunUnchanged || obs.ExpectedAttempt != rerunAttempt {
+			t.Fatalf("want unchanged at attempt %d, got %v (%s)", obs.ExpectedAttempt, obs.Status, obs.Detail)
+		}
+		found := false
+		for _, job := range obs.Jobs {
+			if job.JobID == rerunRootJobID {
+				found = true
+			}
+		}
+		if !found || len(obs.Checks) == 0 {
+			t.Fatalf("readback lost exact job/check identities: %+v %+v", obs.Jobs, obs.Checks)
 		}
 	})
-	t.Run("attempt advanced", func(t *testing.T) {
+	t.Run("strictly greater attempt advances", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 			f.runDetail = rerunRunJSON(2, "failure")
 		})
@@ -364,7 +538,7 @@ func TestCIRerunObserveUngated(t *testing.T) {
 			t.Fatalf("want advanced at attempt 2, got %v (%s)", obs.Status, obs.Detail)
 		}
 	})
-	t.Run("run left the audited failure", func(t *testing.T) {
+	t.Run("same-attempt state change stops, never adopts", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 			f.runDetail = rerunRunJSON(rerunAttempt, "success")
 		})
@@ -372,11 +546,35 @@ func TestCIRerunObserveUngated(t *testing.T) {
 		if err != nil {
 			t.Fatalf("observe: %v", err)
 		}
-		if obs.Status != CIRerunAttemptAdvanced {
-			t.Fatalf("want advanced, got %v (%s)", obs.Status, obs.Detail)
+		if obs.Status != CIRerunStopped {
+			t.Fatalf("want stopped, got %v (%s)", obs.Status, obs.Detail)
 		}
 	})
-	t.Run("candidate changed", func(t *testing.T) {
+	t.Run("same-attempt rerun-in-progress stops", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = strings.Replace(rerunRunJSON(rerunAttempt, "failure"), `"status":"completed"`, `"status":"in_progress"`, 1)
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunStopped {
+			t.Fatalf("want stopped, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("lower or missing attempt is unknown", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = rerunRunJSON(0, "failure")
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunObserveUnknown {
+			t.Fatalf("want unknown, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("candidate changed on PR identity", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 			f.pr = strings.Replace(f.pr, `"state":"open"`, `"state":"closed"`, 1)
 		})
@@ -388,14 +586,46 @@ func TestCIRerunObserveUngated(t *testing.T) {
 			t.Fatalf("want candidate changed, got %v (%s)", obs.Status, obs.Detail)
 		}
 	})
-	t.Run("audited run missing", func(t *testing.T) {
-		client := rerunDefaultFixture(t, func(f *rerunFixtures) {})
+	t.Run("candidate changed on audited run identity", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = strings.Replace(rerunRunJSON(rerunAttempt, "failure"), rerunHead, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1)
+		})
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunCandidateChanged {
+			t.Fatalf("want candidate changed, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("PR read failure is unknown, never mismatch", func(t *testing.T) {
+		fakeGH(t, `case "$1 $2" in
+  "run view") exit 31;;
+  *) case "$4" in
+       "repos/testorg/project/pulls/636") printf 'gh: server error (HTTP 502)\n' >&2; exit 1;;
+       *) exit 31;;
+     esac;;
+esac
+`)
+		client := New(nil)
+		client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if obs.Status != CIRerunObserveUnknown {
+			t.Fatalf("transport failure must be unknown, got %v (%s)", obs.Status, obs.Detail)
+		}
+	})
+	t.Run("audited run missing is unknown", func(t *testing.T) {
 		fakeGH(t, `case "$1 $2 $4" in
   "api --hostname repos/testorg/project/pulls/636") printf '%s' '`+rerunPRJSON()+`';;
   "api --hostname repos/testorg/project/actions/runs/49352243310") printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1;;
   *) exit 31;;
 esac
 `)
+		client := New(nil)
+		client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 		obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
 		if err != nil {
 			t.Fatalf("observe: %v", err)
@@ -407,10 +637,12 @@ esac
 }
 
 // TestCIRerunJobOneShot covers the single POST contract: one attempt, no
-// retries, typed outcomes, redacted diagnostics.
+// retries, typed outcomes with refusal reserved for proven permanent
+// refusals, redacted diagnostics, and fresh policy validation at the call
+// site. This is not a server-side CAS; freshness is the caller's Observe.
 func TestCIRerunJobOneShot(t *testing.T) {
 	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: rerunRootJobID, WorkflowPath: ".github/workflows/ci.yml"}
-	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch}
+	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: rerunPolicy(t)}
 	endpoint := fmt.Sprintf("repos/testorg/project/actions/jobs/%d/rerun", rerunRootJobID)
 
 	t.Run("accepted exactly once", func(t *testing.T) {
@@ -441,7 +673,11 @@ exit 0
 		{"explicit permission refusal", "gh: Resource not accessible by integration (HTTP 403)\nAuthorization: Bearer ghs_FixtureSecret\n", "1", CIRerunWriteRefused, "explicit permission refusal"},
 		{"conflict: run in progress", "gh: Cannot rerun while the run is in progress (HTTP 409)\n", "1", CIRerunWriteConflict, "HTTP 409"},
 		{"stale job id", "gh: Not Found (HTTP 404)\n", "1", CIRerunWriteRefused, "stale or missing"},
-		{"untyped server refusal", "gh: server error (HTTP 503)\n", "1", CIRerunWriteRefused, "HTTP 503"},
+		{"server 503 is uncertain, not refused", "gh: server error (HTTP 503)\n", "1", CIRerunWriteUncertain, "HTTP 503"},
+		{"client-closed 499 is uncertain", "gh: Client closed request (HTTP 499)\n", "1", CIRerunWriteUncertain, "HTTP 499"},
+		{"connection reset with no status is uncertain", "gh: Post \"https://api.github.com/repos/testorg/project/actions/jobs/151876383478/rerun\": connection reset by peer\n", "1", CIRerunWriteUncertain, "connection reset"},
+		{"unexpected EOF is uncertain", "gh: unexpected EOF\n", "1", CIRerunWriteUncertain, "EOF"},
+		{"untyped permanent refusal stays refused", "gh: Unprocessable Entity (HTTP 422)\n", "1", CIRerunWriteRefused, "HTTP 422"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
@@ -452,8 +688,6 @@ exit %s
 `, endpoint, strings.ReplaceAll(strings.ReplaceAll(tc.stderr, "'", "'\\''"), "\n", "\\n"), tc.exit))
 			client := New(nil)
 			client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
-			var diag strings.Builder
-			client.OnDiagnostic = func(context.Context, Diagnostic) { diag.WriteString("reported") }
 			outcome, err := client.CIRerunJob(t.Context(), repo, target)
 			if err != nil {
 				t.Fatalf("rerun job: %v", err)
@@ -491,9 +725,35 @@ sleep 30
 		}
 	})
 
+	t.Run("stale policy fails closed before any request", func(t *testing.T) {
+		counter := filepath.Join(t.TempDir(), "calls")
+		t.Setenv("RETRY_COUNTER_FILE", counter)
+		countingGH(t, counter, "exit 0\n")
+		if err := os.WriteFile(counter, []byte("0"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		client := New(nil)
+		for _, stale := range []config.Repo{
+			{Repo: rerunRepo, BaseBranch: rerunBaseBranch},
+			{Repo: rerunRepo, BaseBranch: rerunBaseBranch, CIRerun: &config.CIRerunPolicy{}},
+		} {
+			if _, err := client.CIRerunJob(t.Context(), stale, target); err == nil {
+				t.Fatal("unconfigured policy must refuse the write locally")
+			}
+		}
+		unpinned := target
+		unpinned.WorkflowPath = ".github/workflows/other.yml"
+		if _, err := client.CIRerunJob(t.Context(), repo, unpinned); err == nil {
+			t.Fatal("unpinned workflow must refuse the write locally")
+		}
+		if calls := callCount(t, counter); calls != 0 {
+			t.Fatalf("fail-closed validation did %d calls, want 0", calls)
+		}
+	})
+
 	t.Run("invalid target is rejected locally", func(t *testing.T) {
 		client := New(nil)
-		if _, err := client.CIRerunJob(t.Context(), repo, CIRerunTarget{JobID: 0}); err == nil {
+		if _, err := client.CIRerunJob(t.Context(), repo, CIRerunTarget{JobID: 0, Attempt: 1, WorkflowPath: ".github/workflows/ci.yml"}); err == nil {
 			t.Fatal("invalid target must be rejected without any gh call")
 		}
 	})
