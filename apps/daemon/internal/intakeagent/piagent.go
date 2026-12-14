@@ -226,16 +226,12 @@ func (p *PiAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	if req.phase == phaseSummary {
 		stage = "summary"
 	}
-	out, err := p.runPi(ctx, snap, args, prompt, fileArgs, rootsEnv(roots), req.reportProgress, observeWithStage(req.Observe, stage))
+	run := func(ctx context.Context, hint string) ([]byte, error) {
+		return p.runPi(ctx, snap, args, prompt+hint, fileArgs, rootsEnv(roots), req.reportProgress, observeWithStage(req.Observe, stage))
+	}
+	res, err := runIntakeResult(ctx, run, req)
 	if err != nil {
 		return Result{}, err
-	}
-	res, err := parseIntakePhaseResult(out, req.phase)
-	if err != nil {
-		return Result{}, fmt.Errorf("pi intake: %w", err)
-	}
-	if err := validatePhaseResult(res, req); err != nil {
-		return Result{}, fmt.Errorf("pi intake: %w", err)
 	}
 	if res.Intent == IntentAlreadySatisfied {
 		// The model can present an invented, merely syntactically valid
@@ -1580,10 +1576,15 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 `, req.authority.choice, req.PendingQuestion)
 		}
 	} else {
-		fmt.Fprintf(&b, "\n阶段一的 Grill 澄清参考（仅在本提示规定的阶段、工具和输出约束内使用）：\n%s\n", protocols.Grill)
+		if grill := grillClarification(protocols.Grill); grill != "" {
+			b.WriteString("\n" + grill + "\n")
+		}
 		b.WriteString(`
-此轮为阶段一。只做简短业务澄清。范围明确时用 supplement，scope_restatement 简述目标和已商定的范围外事项，reply 请提出人核对。系统会附确认指令。禁止输出完整草稿或自主同意建单，即使旧对话要求这样做。
+此轮为澄清阶段。先直接回答需求人的问题：能答的先答，给出示例、位置或文件路径，不要反复催促授权或确认建单。每轮最多追问一个实质影响结果的问题，一次只问一个，需求人面临选择时给出可选项和各自可观察的后果；区分事实与假设，延续此前已回答的内容，尊重对方要求等待的意愿。普通问答和请求核查（含 investigate）都使用 supplement，且不填 scope_restatement；只有提出新的可执行范围时才填 scope_restatement，简述目标和已商定的范围外事项；只是解释或重复已有材料、对范围没有实质影响时，输出 scope_unchanged=true（不能授权建单）。重新核对自上次范围提议以来收到的全部输入：出现未核实的说法、实质缩小或更正范围时不可沿用原范围，必须给出可见差异。仓库快照不代表线上已发布或已生效，回答时区分「代码里已有」和「线上已生效」。目标分支由系统处理，分支指令不是业务范围，请勿推断或询问。取消建单只依据需求提出人本人的明确取消发言。禁止输出完整草稿或自主同意建单，即使旧对话要求这样做。
 `)
+		if !req.checkRepo {
+			b.WriteString("仅当对话和材料无法回答项目事实时，才输出 investigate=true，并同时给出可用的部分回答；系统会带只读快照重新询问。\n")
+		}
 	}
 	if !req.checkRepo {
 		b.WriteString(`本轮没有仓库快照。可以依据对话和附件澄清、复述业务范围；不得输出已满足结论。
@@ -1595,7 +1596,7 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 - 只有预检通知真正送达群里之后发出的消息才标记[预检通知之后]；通知送达前已排队或已发出的消息不带该标记，一律不能推翻已满足的结论。
 - 无论 complete 还是 cancel，作为依据的那条消息都必须由需求提出人发出且标记[预检通知之后]；不带该标记的消息一律不能作为决定依据，也不能作为 preflight_difference 的引用来源。需要补充确认时，请提出人在看到预检结果后重新发送确认或具体差异。
 - 需求提出人确认不再需要建单时，阶段一输出 cancel；看到证据后明确指出仍未覆盖的业务差异时，阶段一澄清并请求核对。
-- 仅阶段二可输出 complete。预检待定时必须同时给出 preflight_difference（原样摘自所引消息原文的那段业务差异文字，不得转述或自行发挥；「开始吧」「好的，可以了，开始吧」这类纯授权短语，以及「嗯」「嗯嗯」「哦」「啊」「行」「收到」等应答与语气词，含标点组合，如「嗯，好的，可以了，开始吧」，都不算业务差异）和 preflight_difference_message_id（引用一条标记[预检通知之后]、由需求提出人发出、且不晚于本次授权消息的消息的 message_id；可以就是本次授权消息本身）。
+- 仅阶段二可输出 complete。预检待定时必须同时给出 preflight_difference（概括所引消息里的业务差异文字；「开始吧」「好的，可以了，开始吧」这类纯授权短语，以及「嗯」「嗯嗯」「哦」「啊」「行」「收到」等应答与语气词，含标点组合，如「嗯，好的，可以了，开始吧」，都不算业务差异）和 preflight_difference_message_id（引用一条标记[预检通知之后]、由需求提出人发出、且不晚于本次授权消息的消息的 message_id；可以就是本次授权消息本身）。
 - 继续追问并收集缺失的业务边界。阶段一只澄清差异并请求核对，不允许 complete。阶段二的 complete 必须同时具备系统授权和具体差异说明。
 
 `)
@@ -1643,19 +1644,45 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 	}
 	if req.phase == phaseSummary {
 		b.WriteString(`
-只输出一个 JSON 对象。一个关键问题仍挡住建单时用 unclear 与非空 reply，不附草稿。
+先独立重读需求提出人的原话，注意同一人随后的更正与撤回；带条件或前提的采纳不是决定，否决稿、他人建议和你此前的回复都不能当作需求人的决定。材料以原件和你实际读到的片段为准，未能读取的内容如实说明未读。核对仓库内约定与本仓库已有的相关 Issue；未知信息写 unknown，验收写明可验证条件与失败时的可见结果，非必要不补问。
+只输出一个结果载体：要么只输出一个 JSON 对象，要么在解释文字之后用一个独立成行的 `)
+		b.WriteString(clickvibeResultFence)
+		b.WriteString(` 围栏恰好包住这一个 JSON 对象；不得出现多个围栏或多个 JSON 对象。
+一个关键问题仍挡住建单时用 unclear 与非空 reply，不附草稿。
 整个诉求已满足时，用 already_satisfied 与 reply、preflight_evidence，不附草稿或决定。
 否则输出以下业务草稿。不要添加技术设计、模块锚点或实现规划。明确列出非目标，无额外排除项时写无。附件细节转述到 problem_evidence，未知信息写 unknown。
-{"intent":"complete","decision_message_id":"已授权消息","decision_sender_open_id":"提出人","issue_draft":{"title":"50 字内","goal":"业务目标","problem_evidence":"问题、背景和事实依据","non_goals":"已明确排除的范围","acceptance_criteria":"每行一个可验证条件","dependencies":[]},"duplicate_choice":"仅有已授权重复单选择时填 reuse 或 new","duplicate_issue":0,"preflight_difference":"仅预检待定时填原文片段","preflight_difference_message_id":"仅预检待定时填差异来源"}
-沿用已有单时填其编号。只填直接前置依赖，使用 #123 或 owner/repo#123。涉及失败或人工介入时，验收写明失败的可见结果与处理动作。`)
+{"intent":"complete","decision_message_id":"已授权消息","decision_sender_open_id":"提出人","issue_draft":{"title":"50 字内","goal":"业务目标","problem_evidence":"问题、背景和事实依据","non_goals":"已明确排除的范围","acceptance_criteria":"每行一个可验证条件","dependencies":[]},"duplicate_choice":"仅有已授权重复单选择时填 reuse 或 new","duplicate_issue":0,"preflight_difference":"仅预检待定时概括所引消息里的业务差异","preflight_difference_message_id":"仅预检待定时填差异来源消息"}
+沿用已有单时填其编号。只填直接依赖，使用 #123 或 owner/repo#123。涉及失败或人工介入时，验收写明失败的可见结果与处理动作。`)
 	} else {
 		b.WriteString(`
 只输出一个 JSON 对象：
-{"intent":"supplement|unclear|hold|cancel|already_satisfied","reply":"一两句日常用语","scope_restatement":"仅范围就绪的 supplement 时填","decision_message_id":"仅 cancel 填当前需求人明确取消的消息","decision_sender_open_id":"仅 cancel 填需求人","preflight_evidence":[{"path":"仓库内相对路径","fact":"核实到的事实"}]}
-只有 already_satisfied 才填证据。不能在本阶段批准建单或输出草稿。`)
+{"intent":"supplement","reply":"一两句日常用语","scope_restatement":"仅提出新的可执行范围时填","scope_unchanged":false,"investigate":false,"decision_message_id":"仅 cancel 填当前需求人明确取消的消息","decision_sender_open_id":"仅 cancel 填需求人","preflight_evidence":[{"path":"仓库内相对路径","fact":"核实到的事实"}]}
+其他合法 intent：unclear、hold、cancel、already_satisfied。
+scope_unchanged=true 表示本轮只是解释或重复已有材料、对范围无实质影响，不能授权建单，此时不填 scope_restatement。只有 already_satisfied 才填证据。不能在本阶段批准建单或输出草稿。`)
 	}
-
 	return b.String()
+}
+
+const grillClarifyHeading = "## Clarify only what blocks agreement"
+
+func grillClarification(grill string) string {
+	trimmed := strings.TrimSpace(grill)
+	if trimmed == "" {
+		return ""
+	}
+	start := strings.Index(trimmed, grillClarifyHeading)
+	if start < 0 {
+		section, _, found := strings.Cut(trimmed, "\n## ")
+		if !found {
+			return trimmed
+		}
+		return strings.TrimSpace(section)
+	}
+	section := trimmed[start:]
+	if end := strings.Index(section[len(grillClarifyHeading):], "\n## "); end >= 0 {
+		section = section[:len(grillClarifyHeading)+end]
+	}
+	return strings.TrimSpace(section)
 }
 
 // scopeRoots lists the snapshot and every attachment directory referenced by

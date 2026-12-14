@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,13 +26,64 @@ type IssueRef struct {
 	Body   string `json:"body,omitempty"`
 }
 
-// Discuss collects or clarifies scope. A Git snapshot is opened only when
-// there is a concrete change to check or an explicit branch to verify.
+// Discuss collects or clarifies scope. The first round never opens a Git
+// snapshot; when the model asks for a read via Result.Investigate, a second
+// read-only round runs against a snapshot. The second round is the only repo
+// read: a failure there, or another investigate request, degrades to the
+// first round's plain answer with a static sanitized note; caller
+// cancellation propagates unchanged.
 func Discuss(ctx context.Context, agent Agent, request Request) (Result, error) {
 	request.phase = phaseDiscussion
 	request.explicitBranch = request.ExplicitBranch
-	request.checkRepo = request.explicitBranch || hasConcreteChange(request.Turns)
-	return agent.Intake(ctx, request)
+	request.checkRepo = false
+	result, err := agent.Intake(ctx, request)
+	if err != nil || !result.Investigate {
+		return result, err
+	}
+	clarified := result
+	request.checkRepo = true
+	result, err = agent.Intake(ctx, request)
+	if err == nil && !result.Investigate && usableDiscussion(result) {
+		return result, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return Result{}, ctxErr
+	}
+	return unverifiedClarification(clarified, err), nil
+}
+
+func unverifiedClarification(first Result, cause error) Result {
+	note := "\n（仓库核对" + verificationOutcome(cause) + "，以上回答尚未经仓库核实。）"
+	return Result{
+		Reply: strings.TrimSpace(limitRunes(scopeProse(first.Reply), 3500-utf8.RuneCountInString(note)) + note),
+	}
+}
+
+func usableDiscussion(res Result) bool {
+	return strings.TrimSpace(res.Reply) != "" || res.ScopeRestatement != "" ||
+		res.ScopeUnchanged || len(res.PreflightEvidence) > 0 || res.DecisionMessageID != ""
+}
+
+func limitRunes(text string, limit int) string {
+	runes := []rune(strings.TrimSpace(text))
+	if limit < 1 {
+		return ""
+	}
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit-1]) + "…"
+}
+
+func verificationOutcome(cause error) string {
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded) || (cause != nil && strings.HasPrefix(cause.Error(), "pi: timeout after ")):
+		return "超时未完成"
+	case Retryable(cause):
+		return "因瞬时读取失败未完成"
+	default:
+		return "未完成"
+	}
 }
 
 // Summarize builds a draft against a snapshot using the authorization verified

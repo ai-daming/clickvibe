@@ -137,21 +137,17 @@ func (a *CodexAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	defer cleanup()
 
-	out, err := a.invoke(ctx, phase, snap, req.reportProgress, observeWithStage(req.Observe, phase), func(scope *codexScope) []codexInput {
-		scoped, skipped, images := scope.attachments(req, a.attachmentDir)
-		prompt := buildIntakePrompt(scoped, skipped, protocols)
-		prompt += "\n只能使用 read（UTF-8 文本）和 ls（目录条目）。仓库路径相对于快照；附件使用列出的 attachment:N 标识（省略 @），截图作为图像直接提供。"
-		return append([]codexInput{{Type: "text", Text: prompt}}, images...)
-	})
+	run := func(ctx context.Context, hint string) ([]byte, error) {
+		return a.invoke(ctx, phase, snap, req.reportProgress, observeWithStage(req.Observe, phase), func(scope *codexScope) []codexInput {
+			scoped, skipped, images := scope.attachments(req, a.attachmentDir)
+			prompt := buildIntakePrompt(scoped, skipped, protocols)
+			prompt += "\n只能使用 read（UTF-8 文本）和 ls（目录条目）。仓库路径相对于快照；附件使用列出的 attachment:N 标识（省略 @），截图作为图像直接提供。"
+			return append([]codexInput{{Type: "text", Text: prompt + hint}}, images...)
+		})
+	}
+	res, err := runIntakeResult(ctx, run, req)
 	if err != nil {
 		return Result{}, err
-	}
-	res, err := parseIntakePhaseResult(out, req.phase)
-	if err != nil {
-		return Result{}, codexFailure(phase, "invalid result JSON")
-	}
-	if err := validatePhaseResult(res, req); err != nil {
-		return Result{}, codexFailure(phase, "result violates the intake contract")
 	}
 	if res.Intent == IntentAlreadySatisfied {
 		if err := verifyPreflightEvidence(snap, res.PreflightEvidence); err != nil {

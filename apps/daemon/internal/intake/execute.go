@@ -126,17 +126,21 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		switch {
 		case result.Intent == intakeagent.IntentAlreadySatisfied:
 			offerPreflight(r, result)
-		case result.ScopeRestatement != "":
-			text := strings.TrimSpace(intakeagent.SanitizeSecretsKeepLinks(result.ScopeRestatement))
+		case result.Intent == intakeagent.IntentSupplement &&
+			!result.ScopeUnchanged && result.ScopeRestatement != "":
+			override := ""
 			if r.ExplicitBranch {
-				text = "【目标分支】" + r.Branch + "\n" + text
+				override = r.Branch
 			}
-			const prompt = "\n\n请核对以上范围，确认后回复「确认建单」。"
-			offer(r, statusAwaitingConfirmation, limitText(text, 3500-utf8.RuneCountInString(prompt))+prompt)
+			offerText := intakeagent.DiscussionOffer(override, result)
+			const overlongNote = "\n（范围说明过长，本轮未完整展示范围，也未进入建单确认；可继续补充。）"
+			if utf8.RuneCountInString(offerText) > 3500 {
+				appendAssistant(r, limitText(intakeagent.PlainReply(result.Reply), 3500-utf8.RuneCountInString(overlongNote))+overlongNote)
+				break
+			}
+			offer(r, statusAwaitingConfirmation, offerText)
 		default:
-			if strings.TrimSpace(result.Reply) != "" {
-				appendAssistant(r, result.Reply)
-			}
+			appendAssistant(r, intakeagent.PlainReply(result.Reply))
 		}
 		return nil
 	})
@@ -208,9 +212,14 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	result, err := intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
-		return s.failRead(ctx, row, "建单摘要", err, intakeagent.Retryable(err))
+		return s.failRead(ctx, row, "建单摘要（尚未创建 Issue，可从本步继续）", err, intakeagent.Retryable(err))
 	}
 	if result.Intent != intakeagent.IntentComplete || result.Draft == nil {
+		if (result.Intent != intakeagent.IntentUnclear || strings.TrimSpace(result.Reply) == "") &&
+			result.Intent != intakeagent.IntentAlreadySatisfied {
+			return s.failRead(ctx, row, "建单摘要（尚未创建 Issue，可从本步继续）",
+				errors.New("建单摘要结果不完整"), false)
+		}
 		_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 			row.NextAt = 0
 			r.Status, r.Error, r.Pending = statusCollecting, "", ""
