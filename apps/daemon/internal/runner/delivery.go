@@ -731,7 +731,7 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 			return fmt.Errorf("a different commit now occupies the recorded branch (expected %s, got %s)", snapshotSHA(head), snapshotSHA(got))
 		}
 	}
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return fmt.Errorf("GitHub did not confirm the recorded push completed: %w", err)
 	}
@@ -823,7 +823,7 @@ func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, 
 	if task.ReconcileAction == "" {
 		return true, nil
 	}
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return false, err
 	}
@@ -899,7 +899,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			return err
 		}
 		if task.ReviewedBaseSHA != "" {
-			ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+			ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 			if err != nil {
 				return err
 			}
@@ -924,7 +924,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
 	}

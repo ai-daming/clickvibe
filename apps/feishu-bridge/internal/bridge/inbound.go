@@ -28,6 +28,11 @@ const (
 	// any authenticated caller, no recovery authorization, durable
 	// idempotency — so every group member's plain text may submit it once.
 	actRetryNow = "retry_now"
+	// actContinue starts the next round of a merged partial delivery
+	// (issue #478). Same authorization class as every other task action:
+	// any authenticated caller, durable idempotency; the daemon refuses
+	// every other state with the typed continue_unavailable conflict.
+	actContinue = "continue"
 )
 
 // handleBoundMessage dispatches one message inside a bound topic thread.
@@ -155,15 +160,29 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 		return s.handleQueuedReply(ctx, binding, route, msg, detail)
 	default:
 		if detail.State == stateMerged && detail.PartialDelivery != nil {
-			// The round is over and nothing follows it by itself: say where
-			// the remaining work is tracked instead of asking for a wait.
-			return s.enqueueHint(ctx, binding, msg, "任务当前状态（"+stateLabelFor(detail.State, true)+
-				"）不接受新的指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪。", "state")
+			// Issue #478: the exact /continue literal starts the next round
+			// through the shared durable action plumbing (one idempotent
+			// POST per message, replay collapses onto the recorded
+			// outcome). Guard disqualifiers keep a contextual mention or
+			// attachment from mutating; every other text — including
+			// malformed /continue forms — gets the terminal-state hint.
+			if isContinueCommand(msg.Text) && !hasGuardDisqualifier(msg) {
+				_, err := s.dispatchAction(ctx, binding, msg, client, actContinue, daemonclient.Command{}, "", "")
+				return err
+			}
+			return s.enqueueHint(ctx, binding, msg, mergedPartialStateHint, "state")
 		}
 		return s.enqueueHint(ctx, binding, msg,
 			"任务当前状态（"+s.recoveryDiagnostic(stateLabel(detail.State), 40)+"）不接受新的指令，请等待下一步进展通知。", "state")
 	}
 }
+
+// mergedPartialStateHint is the terminal-state hint of a merged task
+// carrying a partial-delivery record (issue #478): the round is over, the
+// source Issue still tracks the remaining work, and the exact /continue
+// command is the one action that can start the next round. It never claims
+// the requirement is finished.
+const mergedPartialStateHint = "任务当前状态（已合并，部分交付）不接受其他指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪；如需开始下一轮，请回复 /continue。"
 
 // handleRunningReply routes discussion and explicit steering to the active task.
 func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding, route config.Route,
@@ -776,6 +795,13 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 	}
 	if apiErr != nil && apiErr.Status >= 400 && apiErr.Status < 500 {
 		s.logger().Warn("action refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
+		if plan.Kind == actContinue && apiErr.IsContinueUnavailable() {
+			// Issue #478: the typed refusal means the task was not a merged
+			// partial delivery when the daemon applied the write. Answer
+			// with the phase-true notice backed by a bounded live read —
+			// never the generic conflict text.
+			return false, s.recordContinueRefusal(ctx, binding, msg, client, plan)
+		}
 		text := "指令未被执行（" + cause + "）。请查看话题内最新进展后再试。"
 		switch {
 		case apiErr.IsIdempotencyConflict():
@@ -912,6 +938,21 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		} else {
 			text = "已收到，已把下次尝试提前到当前，任务仍在自动等待，恢复后自动继续。"
 		}
+	case actContinue:
+		// Issue #478: the round number comes from the response snapshot's
+		// delivery history (the finished rounds; the new round is len+1).
+		// A response without history — an empty body or an older daemon —
+		// keeps the plain confirmation instead of inventing a number. The
+		// action only re-queues the task; the start notice follows when the
+		// scheduler picks it up, so the ack does not claim the round runs.
+		if round := continueRoundNumber(task); round > 1 {
+			text = fmt.Sprintf("已接受继续指令，任务已重新排队，即将开始第 %d 轮。", round)
+			if prs := deliveryHistoryPRSummary(task); prs != "" {
+				text += "此前各轮 PR：" + prs + "。"
+			}
+		} else {
+			text = "已接受继续指令，任务已重新排队，即将开始下一轮。"
+		}
 	case actSteer:
 		text = "已收到，修改意见已转达给 Lead。"
 	case actReply:
@@ -987,6 +1028,7 @@ func uncertainActionHint(kind, cause string) string {
 		actResolveUnmerged: "重试合并指令",
 		actCancel:          "取消指令",
 		actRetryNow:        "立即重试指令",
+		actContinue:        "继续指令",
 	}[kind]
 	if subject == "" {
 		subject = "指令"

@@ -543,7 +543,7 @@ type reviewRunWorktrees struct {
 	branch string
 }
 
-func (f *reviewRunWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (f *reviewRunWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	return Workspace{Dir: f.wsDir, BaseSHA: reviewFrozenBase, Branch: f.branch}, nil
 }
 

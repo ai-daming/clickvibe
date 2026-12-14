@@ -1330,3 +1330,40 @@ func TestIssueLabelLostAddResponseWaitsForSuccessfulReadback(t *testing.T) {
 		t.Fatalf("recovery calls = %v, want failed then successful GET", got)
 	}
 }
+
+// Starting the next round leaves the merged partial-delivery world: the
+// ordinary queued label replaces clickvibe:partial on the Issue with no new
+// mapping, because the fresh round carries no partial-delivery record.
+func TestContinueRoundProjectsOrdinaryQueuedLabel(t *testing.T) {
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
+	ctx := context.Background()
+	task := commitTask(t, db, "fixture/labels", 30, store.Merged)
+	if _, err := db.UpdateTask(ctx, task.ID, store.Merged, func(task *store.Task) error {
+		task.PRNumber = 17
+		task.PRURL = "https://github.com/fixture/labels/pull/17"
+		task.PartialDelivery = &store.TaskPartialDelivery{
+			TurnID: 5, Deferred: []string{"真实机构验收"}, Remaining: "- [ ] 真实机构验收",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client.setIssueLabels("fixture/labels", 30, "clickvibe:partial")
+	projector.fallback(ctx)
+	if got := client.currentIssueLabels("fixture/labels", 30); len(got) != 1 || got[0] != "clickvibe:partial" {
+		t.Fatalf("merged partial delivery labels = %v, want [clickvibe:partial]", got)
+	}
+
+	continued, err := db.ContinuePartialDeliveryRound(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("continue: %v", err)
+	}
+	if continued.State != store.Queued || continued.PartialDelivery != nil || continued.ExternalMerge != nil {
+		t.Fatalf("continued task = %+v, want a fresh queued round", continued)
+	}
+
+	projector.fallback(ctx)
+	if got := client.currentIssueLabels("fixture/labels", 30); len(got) != 1 || got[0] != "clickvibe:queued" {
+		t.Fatalf("continued round labels = %v, want [clickvibe:queued] with clickvibe:partial dropped", got)
+	}
+}

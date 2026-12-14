@@ -3,11 +3,11 @@ import { renderToString } from 'react-dom/server'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
-import { readAttentionRefs, readTaskBranches } from '@/lib/wire-fields'
+import { readAttentionRefs, readDeliveryHistory, readTaskBranches } from '@/lib/wire-fields'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
 import { type TaskActorsData, taskActorsKey, taskDetailKey } from './task-detail-api'
-import type { TaskAttention, TaskDetailData } from './task-detail-model'
+import type { TaskAttention, TaskDetailData, TaskState } from './task-detail-model'
 import { TaskDetailPage, TaskRefreshError } from './task-detail-page'
 
 // ---------------------------------------------------------------------------
@@ -1420,6 +1420,8 @@ describe('TaskDetailPage partial delivery (issue #478)', () => {
     expect(panel).toContain('Lead 轮次 #12')
     expect(panel).toContain('来源 Issue 保持打开')
     expect(panel).toContain('不代表需求已完成')
+    // The merged panel points at the next-round continuation.
+    expect(panel).toContain('剩余事项可开始下一轮继续处理')
     expect(panel).toContain('经人同意本轮不再要求的验收证据')
     expect(panel).toContain('真实机构验收')
     expect(panel).toContain('剩余验收事项')
@@ -1428,9 +1430,15 @@ describe('TaskDetailPage partial delivery (issue #478)', () => {
     // The remaining work renders verbatim as preformatted text, never through
     // the Markdown component.
     expect(panel).not.toContain('markdown-stub')
-    // Terminal classification is unchanged: merged still accepts no writes.
-    expect(textOf(html)).toContain('No human actions are available while the task is merged.')
-    expect(html).not.toContain('data-testid="controls-list"')
+    // The merged partial delivery is the one merged shape with a write: the
+    // next-round control, and nothing else.
+    expect(textOf(html)).not.toContain('No human actions are available while the task is merged.')
+    expect(html).toContain('data-testid="controls-list"')
+    expect(html).toContain('data-testid="action-continue"')
+    expect(html).not.toContain('data-testid="action-cancel"')
+    const button = /<button[^>]*data-testid="action-continue"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).not.toBe('')
+    expect(button).not.toContain(' disabled=')
   })
 
   it('keeps an ordinary merged task label and detail unchanged', () => {
@@ -1471,5 +1479,105 @@ describe('TaskDetailPage partial delivery (issue #478)', () => {
     expect(html).not.toContain('data-testid="partial-delivery-panel"')
     expect(html).not.toContain('data-testid="task-partial"')
     expect(textOf(html)).not.toContain('部分交付')
+  })
+})
+
+describe('TaskDetailPage delivery history and next round (issue #478 second half)', () => {
+  const HISTORY = [
+    {
+      round: 1,
+      pr_number: 279,
+      pr_url: 'https://github.com/ai-daming/clickvibe/pull/279',
+      remaining: '- [ ] 真实第二家机构全链路端到端验收',
+      deferred: ['真实机构验收'],
+      merged_at: '2026-02-10T08:00:00Z',
+    },
+    {
+      round: 2,
+      pr_number: 301,
+      pr_url: 'https://github.com/ai-daming/clickvibe/pull/301',
+      remaining: '- [ ] 礼玥实际环境核心流程回归',
+      deferred: [],
+      merged_at: '2026-12-01T09:30:00Z',
+    },
+  ]
+
+  it('renders both finished rounds with round numbers, PR links, deferred evidence, remaining work and merge times', () => {
+    const html = textOf(renderWithDetail({ state: 'running', attention: null, delivery_history: HISTORY }))
+    const panel = /data-testid="delivery-history-panel"[\s\S]*?<\/section>/.exec(html)?.[0] ?? ''
+    expect(panel).toContain('交付历史')
+    expect(panel).toContain('第 1 轮')
+    expect(panel).toContain('第 2 轮')
+    expect(panel).toContain('href="https://github.com/ai-daming/clickvibe/pull/279"')
+    expect(panel).toContain('href="https://github.com/ai-daming/clickvibe/pull/301"')
+    expect(panel).toContain('PR #279')
+    expect(panel).toContain('PR #301')
+    expect(panel).toContain('合并于 2026-02-10 08:00 UTC')
+    expect(panel).toContain('合并于 2026-12-01 09:30 UTC')
+    expect(panel).toContain('经人同意本轮不再要求的验收证据')
+    expect(panel).toContain('真实机构验收')
+    expect(panel).toContain('剩余验收事项')
+    expect(panel).toContain('- [ ] 真实第二家机构全链路端到端验收')
+    expect(panel).toContain('- [ ] 礼玥实际环境核心流程回归')
+    // The remaining work renders verbatim as preformatted text, never through
+    // the Markdown component.
+    expect(panel).not.toContain('markdown-stub')
+  })
+
+  // Every task state: the record of delivered rounds outlives the round it
+  // belongs to, whatever the current round is going through.
+  const EVERY_STATE: readonly TaskState[] = [
+    'waiting_deps',
+    'queued',
+    'running',
+    'needs_input',
+    'reviewing',
+    'ready_to_merge',
+    'merging',
+    'merged',
+    'reconcile',
+    'cancelled',
+  ]
+
+  it('keeps the history visible in every state of the next round, paused or terminal included', () => {
+    for (const state of EVERY_STATE) {
+      const html = renderWithDetail({ state, attention: null, delivery_history: HISTORY })
+      expect(html).toContain('data-testid="delivery-history-panel"')
+    }
+  })
+
+  it('drops a malformed history instead of rendering it', () => {
+    // Production parses through fetchTaskDetail → readDeliveryHistory, so the
+    // page only ever sees the parsed projection: run the real reader on a
+    // malformed array and give the page what it returns.
+    const html = renderWithDetail({
+      state: 'running',
+      attention: null,
+      delivery_history: readDeliveryHistory([HISTORY[0], { ...HISTORY[1], pr_number: 0 }]),
+    })
+    expect(html).not.toContain('data-testid="delivery-history-panel"')
+    expect(textOf(html)).not.toContain('交付历史')
+    expect(textOf(html)).not.toContain('第 1 轮')
+  })
+
+  it('renders no history panel or round wording for a task without delivery_history', () => {
+    const html = renderWithDetail({ state: 'merged', attention: null })
+    expect(html).not.toContain('data-testid="delivery-history-panel"')
+    expect(textOf(html)).not.toContain('交付历史')
+    expect(textOf(html)).not.toContain('第 1 轮')
+    expect(textOf(html)).toContain('No human actions are available while the task is merged.')
+    expect(html).not.toContain('data-testid="action-continue"')
+  })
+
+  it('offers the continue control only for a merged task carrying the partial-delivery record', () => {
+    const merged = /<button[^>]*data-testid="action-continue"[^>]*>/.exec(
+      renderWithDetail({ state: 'merged', attention: null, partial_delivery: { turn_id: 12 } }),
+    )?.[0]
+    expect(merged).not.toBeUndefined()
+    expect(merged).not.toContain(' disabled=')
+    for (const state of ['queued', 'running', 'cancelled'] as const) {
+      const html = renderWithDetail({ state, attention: null, partial_delivery: { turn_id: 12 } })
+      expect(html).not.toContain('data-testid="action-continue"')
+    }
   })
 })

@@ -45,7 +45,7 @@ func TestReviewerCIHandoffStartupSettlesTerminalTaskAndReleasesClaim(t *testing.
 			worktrees := &runner.Worktrees{
 				Root: fx.workRoot, Env: func(config.Repo) []string { return fx.env() },
 			}
-			ws, err := worktrees.Prepare(ctx, repo, task.IssueNumber)
+			ws, err := worktrees.Prepare(ctx, repo, task.IssueNumber, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -261,7 +261,7 @@ func seedStartupDeferredHandoff(t *testing.T) *startupDeferredHandoff {
 	worktrees := &runner.Worktrees{
 		Root: fx.workRoot, Env: func(config.Repo) []string { return fx.env() },
 	}
-	ws, err := worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := worktrees.Prepare(ctx, repo, task.IssueNumber, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -204,6 +204,7 @@ func constantTimeEqual(provided, expected string) bool {
 // mapError converts domain errors into HTTP responses. Internal details are
 // never echoed to the client.
 func (s *server) mapError(w http.ResponseWriter, err error) {
+	var continueUnavailable *store.ContinueUnavailableError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
@@ -217,6 +218,10 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_review", "Provide the current attention ID, revision, candidate binding and a supported verdict.")
 	case errors.Is(err, store.ErrReviewChecksNotGreen):
 		writeError(w, http.StatusConflict, "review_checks_not_green", "Wait for the required hosted CI checks on this candidate to pass before submitting approval. You can submit change requests while checks are still running.")
+	case errors.As(err, &continueUnavailable):
+		// Issue #478: the refusal names the task's phase in its own 409 body,
+		// ahead of the generic conflict case.
+		writeError(w, http.StatusConflict, "continue_unavailable", continueUnavailable.Error())
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):

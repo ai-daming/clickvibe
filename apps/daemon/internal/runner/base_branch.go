@@ -112,7 +112,7 @@ func targetBranch(declared, fallback string) string {
 }
 
 func validateTargetBranch(ctx context.Context, task store.Task, branch string) error {
-	if branch == task.Branch || branch == fmt.Sprintf("clickvibe/issue-%d", task.IssueNumber) {
+	if branch == task.Branch || branch == taskBranchName(task.IssueNumber, taskDeliveryRound(&task)) {
 		return audit.FreshCause{Detail: "invalid target branch: the task source and target must differ"}
 	}
 	invalidName := audit.FreshCause{Detail: "invalid target branch: use a short Git branch name"}

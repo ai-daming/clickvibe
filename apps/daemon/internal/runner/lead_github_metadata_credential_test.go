@@ -56,7 +56,7 @@ func metadataFixtureWithHistory(t *testing.T, reply string, prior []string) (*En
 	}
 	task = seedReply(t, db, task, reply)
 	repo.Repo = task.Repo
-	ws, err := w.Prepare(t.Context(), repo, task.IssueNumber)
+	ws, err := w.Prepare(t.Context(), repo, task.IssueNumber, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ import {
   readAttentionRefs,
   readBranchMarker,
   readBranchName,
+  readDeliveryHistory,
   readExternalWait,
   readPartialDelivery,
   readTaskBranches,
@@ -325,5 +326,94 @@ describe('readPartialDelivery (issue #478)', () => {
     for (const value of invalid) {
       expect(readPartialDelivery(value)).toBeUndefined()
     }
+  })
+})
+
+describe('readDeliveryHistory (issue #478 second half)', () => {
+  const ROUND1 = {
+    round: 1,
+    pr_number: 279,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/279',
+    remaining: '- [ ] 真实第二家机构全链路端到端验收',
+    deferred: ['真实机构验收'],
+    merged_at: '2026-02-10T08:00:00Z',
+  }
+  const ROUND2 = {
+    round: 2,
+    pr_number: 301,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/301',
+    remaining: '',
+    deferred: [],
+    merged_at: '2026-12-01T09:30:00Z',
+  }
+
+  it('accepts a well-formed array of finished rounds and keeps absent optional fields absent', () => {
+    expect(readDeliveryHistory([ROUND1, ROUND2])).toEqual([ROUND1, { ...ROUND2, remaining: undefined }])
+    // Extra unknown fields ride along with a valid shape.
+    expect(readDeliveryHistory([{ ...ROUND1, future_field: true }])).toEqual([ROUND1])
+    // The merge instant is an RFC 3339 date-time as the daemon writes it:
+    // nanosecond precision and a zone offset are both fine.
+    const fractional = '2026-12-01T09:30:00.123456789+08:00'
+    expect(readDeliveryHistory([{ ...ROUND2, merged_at: fractional }])).toEqual([
+      { ...ROUND2, merged_at: fractional, remaining: undefined },
+    ])
+    expect(readDeliveryHistory([{ ...ROUND2, merged_at: '0001-01-01T00:00:00Z' }])).toBeDefined()
+  })
+
+  it('treats an absent or empty history as absent', () => {
+    for (const value of [undefined, null, []]) {
+      expect(readDeliveryHistory(value)).toBeUndefined()
+    }
+  })
+
+  // Every malformed round sits inside an array on purpose: a bare object is
+  // "not a history" before any round is looked at, and would prove nothing
+  // about the per-round checks.
+  it('drops the whole array when one entry is malformed so history never renders half-truths', () => {
+    const invalid = [
+      42,
+      'history',
+      {},
+      [ROUND1, 'not-a-round'],
+      [ROUND1, null],
+      [ROUND1, 42],
+      [ROUND1, [ROUND2]],
+      [ROUND1, { ...ROUND2, round: 0 }],
+      [ROUND1, { ...ROUND2, round: -2 }],
+      [ROUND1, { ...ROUND2, round: 1.5 }],
+      [ROUND1, { ...ROUND2, round: Number.MAX_SAFE_INTEGER + 1 }],
+      [ROUND1, { ...ROUND2, pr_number: '301' }],
+      [ROUND1, { ...ROUND2, pr_number: 0 }],
+      [ROUND1, { ...ROUND2, pr_number: 2.5 }],
+      [ROUND1, { ...ROUND2, pr_url: '' }],
+      [ROUND1, { ...ROUND2, pr_url: 42 }],
+      [ROUND1, { ...ROUND2, pr_url: undefined }],
+      [ROUND1, { ...ROUND2, merged_at: '' }],
+      [ROUND1, { ...ROUND2, merged_at: 1701412300000 }],
+      [ROUND1, { ...ROUND2, merged_at: undefined }],
+      [ROUND1, { ...ROUND2, merged_at: 'yesterday' }],
+      [ROUND1, { ...ROUND2, merged_at: '2026-12-01 09:30:00' }],
+      [ROUND1, { ...ROUND2, merged_at: '2026-12-01' }],
+      [ROUND1, { ...ROUND2, remaining: 42 }],
+      [ROUND1, { ...ROUND2, deferred: '真实机构验收' }],
+      [ROUND1, { ...ROUND2, deferred: null }],
+      [ROUND1, { ...ROUND2, deferred: [''] }],
+      [ROUND1, { ...ROUND2, deferred: [42] }],
+      [ROUND1, { ...ROUND2, deferred: ['真实机构验收', null] }],
+    ]
+    for (const value of invalid) {
+      expect(readDeliveryHistory(value)).toBeUndefined()
+    }
+    // A malformed round anywhere drops the well-formed rounds around it.
+    expect(readDeliveryHistory([ROUND1, { ...ROUND2, round: 0 }, { ...ROUND1, round: 3 }])).toBeUndefined()
+  })
+
+  it('keeps an empty deferred list and an absent one apart', () => {
+    expect(readDeliveryHistory([{ ...ROUND2, deferred: [] }])).toEqual([
+      { ...ROUND2, deferred: [], remaining: undefined },
+    ])
+    expect(readDeliveryHistory([{ ...ROUND2, deferred: undefined }])).toEqual([
+      { ...ROUND2, deferred: undefined, remaining: undefined },
+    ])
   })
 })

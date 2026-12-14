@@ -41,7 +41,7 @@ type GitHub interface {
 }
 
 type WorktreeManager interface {
-	Prepare(context.Context, config.Repo, int) (Workspace, error)
+	Prepare(context.Context, config.Repo, int, int) (Workspace, error)
 	PrepareReview(context.Context, Workspace, string) (Workspace, error)
 	CleanupReview(context.Context, Workspace, Workspace) error
 	Head(context.Context, Workspace) (string, error)

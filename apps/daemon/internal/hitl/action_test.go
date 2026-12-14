@@ -220,3 +220,84 @@ func TestRetryNowSerializesWithItself(t *testing.T) {
 		t.Fatalf("final wait state after %d applied retries: %+v err=%v", applied, final, err)
 	}
 }
+
+// mergedPartialFixture drives a fixture task to the merged partial-delivery
+// shape the continue action starts from.
+func mergedPartialFixture(t *testing.T) (context.Context, *store.Store, store.Task) {
+	t.Helper()
+	ctx, db, task := fixture(t, store.Merged)
+	merged, err := db.UpdateTask(ctx, task.ID, store.Merged, func(task *store.Task) error {
+		task.Branch = "clickvibe/issue-6"
+		task.PRNumber = 17
+		task.PRURL = "https://github.com/example/project/pull/17"
+		task.ReviewedSHA = "abc123"
+		task.PartialDelivery = &store.TaskPartialDelivery{
+			TurnID: 7, Deferred: []string{"真实机构验收"}, Remaining: "- [ ] 真实机构验收",
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, db, merged
+}
+
+// Continue starts the next round of a merged partial delivery through the
+// store transition inside the caller's transaction, and everything else is
+// refused with the typed continue-unavailable conflict that names the phase.
+func TestContinueStartsNextRound(t *testing.T) {
+	ctx, db, merged := mergedPartialFixture(t)
+
+	continued, err := applyAction(t, ctx, db, merged.ID, "continue", ChannelControlAPI, nil)
+	if err != nil {
+		t.Fatalf("continue: %v", err)
+	}
+	if continued.State != store.Queued || continued.PRNumber != 0 || continued.PartialDelivery != nil {
+		t.Fatalf("continued task = %+v, want a fresh queued round", continued)
+	}
+	if len(continued.DeliveryHistory) != 1 || continued.DeliveryHistory[0].Round != 1 ||
+		continued.DeliveryHistory[0].PRNumber != 17 || !continued.DeliveryHistory[0].MergedAt.Equal(merged.UpdatedAt) {
+		t.Fatalf("history = %+v, want the finished round recorded at %v", continued.DeliveryHistory, merged.UpdatedAt)
+	}
+	if continued.Revision != merged.Revision+1 {
+		t.Fatalf("revision = %d, want %d", continued.Revision, merged.Revision+1)
+	}
+
+	for i, tc := range []struct {
+		name  string
+		state string
+	}{
+		{"queued", store.Queued},
+		{"running", store.Running},
+		{"needs input", store.NeedsInput},
+		{"reviewing", store.Reviewing},
+		{"reconcile", store.Reconcile},
+		{"cancelled", store.Cancelled},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			other := seedIssueTask(t, ctx, db, testRepo, 200+i, tc.state)
+			if _, err := applyAction(t, ctx, db, other.ID, "continue", ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("continue on %s = %v, want conflict", tc.state, err)
+			}
+			var unavailable *store.ContinueUnavailableError
+			err = db.Change(ctx, func(tx *store.Tx) error {
+				_, err := tx.ContinuePartialDeliveryRound(other.ID)
+				return err
+			})
+			if !errors.As(err, &unavailable) || err.Error() != store.ContinueUnavailableMessage(tc.state) {
+				t.Fatalf("refusal = %v, want %q", err, store.ContinueUnavailableMessage(tc.state))
+			}
+		})
+	}
+	t.Run("merged without a record", func(t *testing.T) {
+		plain := seedIssueTask(t, ctx, db, testRepo, 300, store.Merged)
+		if _, err := applyAction(t, ctx, db, plain.ID, "continue", ChannelControlAPI, nil); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("continue on a merged task without a record = %v, want conflict", err)
+		}
+	})
+	t.Run("unknown task", func(t *testing.T) {
+		if _, err := applyAction(t, ctx, db, "t-missing", "continue", ChannelControlAPI, nil); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("continue on a missing task = %v, want ErrNotFound", err)
+		}
+	})
+}

@@ -86,7 +86,7 @@ var (
 	// ErrMissingKey reports a mutation invoked with an empty idempotency key.
 	ErrMissingKey = errors.New("daemonclient: missing idempotency key")
 	// ErrUnsupportedAction reports an action outside the contract enum
-	// (approve_merge, resume, resolve_unmerged, cancel).
+	// (approve_merge, resume, resolve_unmerged, cancel, retry_now, continue).
 	ErrUnsupportedAction = errors.New("daemonclient: unsupported action")
 	// ErrInvalidCursor reports a stream cursor that is not a non-negative
 	// int64 decimal string.
@@ -119,6 +119,14 @@ func (e *Error) Error() string {
 // IsIdempotencyConflict distinguishes an occupied key from a state conflict.
 func (e *Error) IsIdempotencyConflict() bool {
 	return e.Status == http.StatusConflict && e.Code == "idempotency_key_conflict"
+}
+
+// IsContinueUnavailable distinguishes the typed refusal of a continue
+// action (issue #478 continued rounds): the daemon only wakes a merged
+// partial delivery, so any other state is refused with this code instead
+// of the generic conflict.
+func (e *Error) IsContinueUnavailable() bool {
+	return e.Status == http.StatusConflict && e.Code == "continue_unavailable"
 }
 
 // Client talks to a single daemon node.
@@ -540,7 +548,8 @@ func (c *Client) SteerTask(ctx context.Context, id, key string, command Command)
 }
 
 // Action serves POST /api/v1/tasks/{id}/actions/{action}; only the contract
-// action names are accepted (approve_merge, resume, resolve_unmerged, cancel).
+// action names are accepted (approve_merge, resume, resolve_unmerged,
+// cancel, retry_now, continue).
 func (c *Client) Action(ctx context.Context, id, action, key string, command Command) error {
 	if !allowedActions[action] {
 		return fmt.Errorf("%w: %q", ErrUnsupportedAction, action)
@@ -627,6 +636,11 @@ var allowedActions = map[string]bool{
 	// next attempt to now. Same authorization class as every other task
 	// action: any authenticated Control API caller, no recovery consent.
 	"retry_now": true,
+	// Issue #478 continued rounds: continue starts the next round of a
+	// merged partial delivery. Same authorization class as every other
+	// task action; the daemon refuses every other state with the typed
+	// continue_unavailable conflict.
+	"continue": true,
 }
 
 // validRepoKey enforces owner/repo form (matching the daemon's own check).

@@ -9,12 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
@@ -421,9 +423,77 @@ func (w *Worktrees) OpenInspectionCache(ctx context.Context, repoName, remote st
 	return cache, nil
 }
 
+// taskDeliveryRound reports the delivery round a task is in. The round
+// comes from the task's delivery history — one finished partial round per
+// entry, so the current round is len(history)+1 and a task without history
+// runs its first round.
+func taskDeliveryRound(task *store.Task) int {
+	if task == nil || len(task.DeliveryHistory) == 0 {
+		return 1
+	}
+	return len(task.DeliveryHistory) + 1
+}
+
+// taskLeafPattern matches a managed task worktree leaf: issue-<n> for the
+// first round, issue-<n>-r<k> with k >= 2 for a continued round. A suffix
+// that names no real round (issue-<n>-r0, -r01, -r1, -rx) and trailing
+// components stay invalid, so a foreign directory can never pass as a
+// managed checkout.
+var taskLeafPattern = regexp.MustCompile(`^issue-([1-9][0-9]*)(?:-r([2-9]|[1-9][0-9]+))?$`)
+
+// parseTaskWorktreeLeaf splits a managed task worktree leaf into its issue
+// number and delivery round (1 without a round suffix). ok is false for
+// anything the leaf of a task worktree cannot be named.
+func parseTaskWorktreeLeaf(leaf string) (number, round int, ok bool) {
+	match := taskLeafPattern.FindStringSubmatch(leaf)
+	if match == nil {
+		return 0, 0, false
+	}
+	number, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	round = 1
+	if match[2] != "" {
+		parsed, err := strconv.Atoi(match[2])
+		if err != nil {
+			return 0, 0, false
+		}
+		round = parsed
+	}
+	return number, round, true
+}
+
+// taskBranchName is the Git branch of an issue's task in the given delivery
+// round. Round 1 keeps the historical branch name byte-for-byte; a later
+// round suffixes the round, so every round owns a distinct head and a
+// merged partial delivery's branch is never reused or reset.
+func taskBranchName(number, round int) string {
+	if round <= 1 {
+		return fmt.Sprintf("clickvibe/issue-%d", number)
+	}
+	return fmt.Sprintf("clickvibe/issue-%d-r%d", number, round)
+}
+
+// taskWorktreeLeaf is the managed worktree leaf of an issue's task in the
+// given delivery round, matching taskBranchName.
+func taskWorktreeLeaf(number, round int) string {
+	if round <= 1 {
+		return fmt.Sprintf("issue-%d", number)
+	}
+	return fmt.Sprintf("issue-%d-r%d", number, round)
+}
+
+// isIssueTaskWorktreeLeaf reports whether a worktree leaf is the task
+// checkout of the issue in any round: issue-<n> or issue-<n>-r<k> (k >= 2).
+func isIssueTaskWorktreeLeaf(leaf string, number int) bool {
+	parsed, _, ok := parseTaskWorktreeLeaf(leaf)
+	return ok && parsed == number
+}
+
 // Prepare ensures the bare cache, fetches, and materializes the isolated
-// worktree and task branch for the given issue.
-func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
+// worktree and task branch for the given issue in its delivery round.
+func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number, round int) (Workspace, error) {
 	owner, err := sanitize(repoOwner(repo), "owner")
 	if err != nil {
 		return Workspace{}, err
@@ -434,6 +504,9 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	}
 	if number <= 0 {
 		return Workspace{}, fmt.Errorf("runner: invalid issue number %d", number)
+	}
+	if round < 1 {
+		return Workspace{}, fmt.Errorf("runner: invalid delivery round %d", round)
 	}
 	root, err := w.root()
 	if err != nil {
@@ -464,11 +537,16 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 		return Workspace{}, err
 	}
 
-	branch := fmt.Sprintf("clickvibe/issue-%d", number)
-	wtDir := filepath.Join(worktreesDir(cache), fmt.Sprintf("issue-%d", number))
+	branch := taskBranchName(number, round)
+	wtDir := filepath.Join(worktreesDir(cache), taskWorktreeLeaf(number, round))
 
 	if _, err := os.Stat(wtDir); err == nil {
-		// Existing retained worktree: validate identity, never reset.
+		// Existing worktree: validate identity, never reset. Round 1 reuses
+		// the retained worktree of earlier runs; a later round can only ever
+		// find its own round's leaf here, because every round names its
+		// worktree and branch afresh — an earlier round's retained worktree
+		// and branch are never reused or reset, and a later round's first
+		// preparation always creates its worktree from the fetched base tip.
 		got, err := w.git(ctx, &rp, wtDir, "rev-parse", "--abbrev-ref", "HEAD")
 		if err != nil {
 			return Workspace{}, fmt.Errorf("runner: inspect worktree: %w", err)
@@ -780,7 +858,11 @@ func (w *Worktrees) openReviewManagedState(task, review Workspace) (*os.Root, ma
 	}
 	taskID, _, taskErr := identifyManagedCheckout(state, w.StateDir, task.Dir)
 	reviewID, _, reviewErr := identifyManagedCheckout(state, w.StateDir, review.Dir)
-	if taskErr != nil || reviewErr != nil || taskID.temp != taskTempName || taskID.issue != filepath.Base(task.Dir) ||
+	// The managed identity is keyed by the issue across rounds, while the
+	// task leaf of a continued round carries its round suffix.
+	taskIssue, _, validTask := parseTaskWorktreeLeaf(filepath.Base(task.Dir))
+	if taskErr != nil || reviewErr != nil || !validTask || taskID.temp != taskTempName ||
+		taskID.issue != fmt.Sprintf("issue-%d", taskIssue) ||
 		reviewID.repoKey != taskID.repoKey || reviewID.issue != taskID.issue || reviewID.temp == taskTempName {
 		state.Close()
 		return nil, managedCheckout{}, errors.New("runner: refusing to remove a review with an invalid managed checkout identity")
@@ -935,11 +1017,11 @@ func (w *Worktrees) Diff(ctx context.Context, ws Workspace) (string, error) {
 }
 
 // ReviewedPaths lists both ends of a rename and keeps filenames intact.
-func (w *Worktrees) ReviewedPaths(ctx context.Context, repo config.Repo, issue int, base, head string) ([]string, error) {
+func (w *Worktrees) ReviewedPaths(ctx context.Context, repo config.Repo, issue, round int, base, head string) ([]string, error) {
 	if !merge.ValidCommitOID(base) || !merge.ValidCommitOID(head) {
 		return nil, errors.New("runner: invalid reviewed Git range for changed paths")
 	}
-	ws, err := w.Prepare(ctx, repo, issue)
+	ws, err := w.Prepare(ctx, repo, issue, round)
 	if err != nil {
 		return nil, err
 	}
@@ -1000,7 +1082,14 @@ func (w *Worktrees) PushSHA(ctx context.Context, repo config.Repo, ws Workspace,
 	return err
 }
 
+// issueNumber returns the issue-number key of a task branch: every round's
+// branch of an issue maps to the same key, which names the issue-keyed
+// sub-worktrees, review scratch and agent temp storage across rounds.
 func issueNumber(branch string) string {
+	leaf := strings.TrimPrefix(branch, "clickvibe/")
+	if number, _, ok := parseTaskWorktreeLeaf(leaf); ok {
+		return strconv.Itoa(number)
+	}
 	return strings.TrimPrefix(branch, "clickvibe/issue-")
 }
 

@@ -123,6 +123,7 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 - **撤回必须是人明确说的话**。撤回同意（`delivery_decision: "complete"`）会让下一次合并重新关闭 Issue，所以只有人在那一轮的回复一字不差是「取消部分交付」时才被接受；人想改成整单交付时，Lead 应请人回复这句话。
 - **本轮义务不变**。同意生效期间，每个 `done` 结论都要用 `partial_delivery.remaining` 写明仍未完成的验收事项；`pr_body`、`remaining` 和本 PR 的提交信息里都不得出现指向本 Issue 的关闭关键字（`Closes` / `Fixes` / `Resolves` 等，GitHub 也会因提交信息关闭 Issue）。Daemon 在发布前检查提交信息，发现就拒绝这次 `done`，由 Lead 改写尚未发布的提交；已经发布过的提交要请人决定，Daemon 不强推改写历史。本轮声明交付的部分照常经过独立 Review，声明的证据除被同意推迟的以外照常必需。
 - **结果**。PR 描述由 Daemon 写成普通引用（`Refs #<issue>`）、"部分交付"说明和剩余事项，不带 `Closes`；Daemon 执行的合并不关闭 Issue；合并后 Issue 带 `clickvibe:partial` 标签。本轮任务到此结束，不产生待办，也不会自动开始下一轮。
+- **开启下一轮**。下一轮不会自动开始；任务处于已合并的部分交付状态时，由人显式发起——在任务飞书话题发送 `/continue`、在 Web Console 点击「Start next round」按钮，或调用 Control API `POST /api/v1/tasks/{id}/actions/continue`。新一轮仍是同一 Issue 的普通交付轮次：使用新分支和新 PR，PR 描述恢复以 `Closes #<issue>` 开头、照常独立 Review 并在 Daemon 合入后关闭来源 Issue，正文声明的全部 `- CI:` / `- Manual:` 证据重新必需（与第 2 节「验收证据」一致）。新一轮的 Lead 会收到此前各轮的交付记录（已合入的 PR、推迟过的证据和剩余事项）；若本轮仍只能交付一部分，须按上述规则重新取得人的同意。
 - **Issue 上的进度**。部分交付不改变 AC 语义：已交付的验收项按 `acceptanceEvidence` 勾选并补充证据（正文更新仍需人在回复中授权），未交付的保持未勾选，剩余事项由本 Issue 继续跟踪。Issue 一直保持打开，直到剩余验收全部完成并按上面第 1 条关闭，或由人关闭。
 
 ---

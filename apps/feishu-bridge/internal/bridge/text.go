@@ -104,7 +104,7 @@ func slashPayload(text, cmd string) (payload string, ok bool) {
 var knownSlashCommands = map[string]bool{
 	"/steer": true, "/reply": true, "/cancel": true, "/resume": true,
 	reconcile.RetryMergeCommand: true, "/resolve-unmerged": true, "/resolve_unmerged": true,
-	"/approve": true, "/merge": true,
+	"/approve": true, "/merge": true, "/continue": true,
 }
 
 // slashAttempt reports whether the message opens with a KNOWN command word
@@ -153,6 +153,15 @@ func mentionsMergeRetry(text string) bool {
 // isCancelCommand matches a standalone "/cancel".
 func isCancelCommand(text string) bool {
 	return normalizeCommand(text) == "/cancel"
+}
+
+// isContinueCommand matches the exact "/continue" literal (issue #478
+// continued rounds): case-insensitive with only outer whitespace
+// tolerated — question marks and other punctuation are never this command,
+// mirroring the reconcile commands' exact-match rule, so a mutating
+// command never fires on an uncertain form.
+func isContinueCommand(text string) bool {
+	return strings.EqualFold(strings.TrimSpace(text), "/continue")
 }
 
 // stateLabel renders a daemon task state in plain Chinese for hints.

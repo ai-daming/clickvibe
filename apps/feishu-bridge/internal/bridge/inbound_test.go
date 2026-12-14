@@ -577,10 +577,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 
 // TestMergedPartialDeliveryRejectionNamesState pins the terminal-rejection
 // wording (issue #478): a merged task with a partial-delivery record still
-// accepts no commands; the rejection names the state as 已合并，部分交付,
-// says the round is over and that the source Issue keeps tracking the
-// remaining work, and asks for no wait — no further notice follows that
-// merge. An ordinary merged task keeps the generic hint.
+// accepts no free-form commands; the rejection names the state as
+// 已合并，部分交付, says the round is over, that the source Issue keeps
+// tracking the remaining work, and names /continue as the one action that
+// starts the next round. An ordinary merged task keeps the generic hint.
 func TestMergedPartialDeliveryRejectionNamesState(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -594,7 +594,7 @@ func TestMergedPartialDeliveryRejectionNamesState(t *testing.T) {
 		{
 			name:     "partial delivery merged",
 			partial:  true,
-			wantHint: "任务当前状态（已合并，部分交付）不接受新的指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪。",
+			wantHint: "任务当前状态（已合并，部分交付）不接受其他指令：本轮已结束，剩余验收事项仍由来源 Issue 跟踪；如需开始下一轮，请回复 /continue。",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

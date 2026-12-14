@@ -15,7 +15,7 @@
  */
 
 import { type ApiFailure, MAX_DIAGNOSTIC_CHARS, toSingleLine } from '@/lib/api-error'
-import type { ExternalWait, PartialDelivery } from '@/lib/wire-fields'
+import type { DeliveryHistoryRound, ExternalWait, PartialDelivery } from '@/lib/wire-fields'
 
 /** Task states exactly as the daemon's `store.TaskState` enum. */
 export type TaskState =
@@ -228,9 +228,16 @@ export interface TaskSnapshot {
   /**
    * Optional partial-delivery record; present only when the human agreed this
    * round delivers only part of the source Issue. A merged task carrying it is
-   * a partial delivery — the source Issue stays open and work remains.
+   * a partial delivery — the source Issue stays open and work remains, and it
+   * is the only shape that can start the next round.
    */
   partial_delivery?: PartialDelivery | undefined
+  /**
+   * Finished partial rounds of this task, oldest first; omitted for every
+   * task that never continued. The record of delivered rounds survives the
+   * next round and every later state.
+   */
+  delivery_history?: DeliveryHistoryRound[] | undefined
   created_at: string
   updated_at: string
   revision: number
@@ -475,6 +482,7 @@ export function toControlSnapshot(
     reviewed_base_sha?: string
     effective_base_branch?: string | undefined
     external_wait?: ExternalWait | undefined
+    partial_delivery?: PartialDelivery | undefined
   },
   reviewAdmin = false,
 ): ControlSnapshot {
@@ -489,6 +497,7 @@ export function toControlSnapshot(
       reviewed_base_sha: detail.reviewed_base_sha ?? '',
       effective_base_branch: detail.effective_base_branch ?? '',
       external_wait: detail.external_wait,
+      partial_delivery: detail.partial_delivery,
     },
     attention: detail.attention,
     leadConversation: detail.lead_conversation === true,
@@ -509,6 +518,7 @@ export type TaskActionId =
   | 'resolve_unmerged'
   | 'cancel'
   | 'review_takeover'
+  | 'continue'
 
 /** Wire endpoint segment: reply/steer are direct, everything else /actions/. */
 export type ActionEndpoint =
@@ -519,6 +529,7 @@ export type ActionEndpoint =
   | 'resolve_unmerged'
   | 'cancel'
   | 'review_takeover'
+  | 'continue'
 
 export interface PlannedAction {
   id: TaskActionId
@@ -547,6 +558,7 @@ export interface ControlSnapshot {
     | 'reviewed_base_sha'
     | 'effective_base_branch'
     | 'external_wait'
+    | 'partial_delivery'
   >
   reviewAdmin?: boolean
   /** Live open attention wire fields: the plan checks owner, status, kind, revision. */
@@ -813,8 +825,26 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
       })
       return plan
     }
+    case 'merged': {
+      // Only a merged task carrying the current round's partial-delivery
+      // record can start another round (hitl.Apply's Continue case); every
+      // other merged task accepts no writes at all.
+      if (task.partial_delivery === undefined) return []
+      return [
+        {
+          id: 'continue',
+          endpoint: 'continue',
+          label: 'Start next round',
+          hint: 'Opens the next round on the same Issue: a new branch and PR, with every declared evidence required again.',
+          requiresText: false,
+          binding: false,
+          enabled: true,
+          disabledReason: null,
+        },
+      ]
+    }
     default:
-      // merging, merged, cancelled and unknown states accept no human writes.
+      // merging, cancelled and unknown states accept no human writes.
       return []
   }
 }

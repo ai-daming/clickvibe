@@ -150,6 +150,73 @@ export function readPartialDelivery(value: unknown): PartialDelivery | undefined
 }
 
 /**
+ * One entry of `task.delivery_history`: a finished partial round of this task
+ * (the daemon projects them oldest first). `remaining`/`deferred` are the
+ * acceptance work and deferred evidence written when THAT round merged, not
+ * the current round's agreement (`task.partial_delivery` keeps that role and
+ * is cleared when the next round starts). Display-only projection: a value
+ * that is not a well-formed array of well-formed rounds degrades to absent,
+ * and a snapshot without the field is exactly the ordinary wire shape.
+ */
+export interface DeliveryHistoryRound {
+  /** 1-based partial-round number assigned by the daemon at append time. */
+  round: number
+  pr_number: number
+  pr_url: string
+  /** Remaining acceptance work recorded when the round merged (Markdown). */
+  remaining?: string | undefined
+  /** Declared evidence names the human agreed to defer that round. */
+  deferred?: string[] | undefined
+  /** Merge timestamp of the round (RFC3339, daemon clock). */
+  merged_at: string
+}
+
+/** The wire contract's date-time format (RFC 3339) of a round's merge instant. */
+const RFC3339_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+
+export function readDeliveryHistory(value: unknown): DeliveryHistoryRound[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const rounds: DeliveryHistoryRound[] = []
+  for (const raw of value) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+    const entry = raw as {
+      round?: unknown
+      pr_number?: unknown
+      pr_url?: unknown
+      remaining?: unknown
+      deferred?: unknown
+      merged_at?: unknown
+    }
+    if (
+      typeof entry.round !== 'number' ||
+      !Number.isSafeInteger(entry.round) ||
+      entry.round <= 0 ||
+      typeof entry.pr_number !== 'number' ||
+      !Number.isSafeInteger(entry.pr_number) ||
+      entry.pr_number <= 0 ||
+      typeof entry.pr_url !== 'string' ||
+      entry.pr_url === '' ||
+      typeof entry.merged_at !== 'string' ||
+      !RFC3339_DATE_TIME.test(entry.merged_at) ||
+      (entry.remaining !== undefined && typeof entry.remaining !== 'string') ||
+      (entry.deferred !== undefined &&
+        (!Array.isArray(entry.deferred) || entry.deferred.some((name) => typeof name !== 'string' || name === '')))
+    ) {
+      return undefined
+    }
+    rounds.push({
+      round: entry.round,
+      pr_number: entry.pr_number,
+      pr_url: entry.pr_url,
+      remaining: entry.remaining === '' ? undefined : entry.remaining,
+      deferred: entry.deferred === undefined ? undefined : [...entry.deferred],
+      merged_at: entry.merged_at,
+    })
+  }
+  return rounds
+}
+
+/**
  * The daemon persists the protected approval target as the redacted summary
  * of a validated base branch: a plain short ref ('release/v2'), a
  * credential-redacted marker ('release/[REDACTED]'), or the summarizer's

@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -72,7 +74,8 @@ func leadReplyRecapPrompt(turnID int64, prompt string) string {
 }
 
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
-func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string) string {
+func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string, history ...store.TaskDeliveryRound) string {
+	priorRounds := leadDeliveryHistoryContext(issue.Number, history)
 	review := ""
 	if priorReview != "" {
 		review = `Prior review evidence. Address actionable findings by checking the expected behavior
@@ -99,6 +102,9 @@ integrates. Workers implement and test the changes.`
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
+	}
+	if priorRounds != "" && review != "" {
+		priorRounds += "\n"
 	}
 	baselinePolicy := fmt.Sprintf(`Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
@@ -262,8 +268,63 @@ otherwise cancelled.
 
 %s
 
-%s
-%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, baselinePolicy, checkBrief, review, requirements(issue, steering, reply))
+%s%s
+%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, baselinePolicy, checkBrief, priorRounds, review, requirements(issue, steering, reply))
+}
+
+func sortedDeliveryHistory(history []store.TaskDeliveryRound) []store.TaskDeliveryRound {
+	rounds := slices.Clone(history)
+	slices.SortStableFunc(rounds, func(a, b store.TaskDeliveryRound) int {
+		return cmp.Compare(a.Round, b.Round)
+	})
+	return rounds
+}
+
+// leadDeliveryHistoryContext summarizes earlier merged partial-delivery rounds
+// for a continued round of the same Issue. It returns "" for a first-round
+// task, keeping first-round Lead prompts byte for byte identical.
+func leadDeliveryHistoryContext(issueNumber int, history []store.TaskDeliveryRound) string {
+	if len(history) == 0 {
+		return ""
+	}
+	rounds := sortedDeliveryHistory(history)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Prior partial-delivery rounds (this is round %d of Issue #%d):\n", len(rounds)+1, issueNumber)
+	for i, r := range rounds {
+		roundNum := r.Round
+		if roundNum <= 0 {
+			roundNum = i + 1
+		}
+		if url := strings.TrimSpace(r.PRURL); url != "" {
+			fmt.Fprintf(&b, "- Round %d: merged PR #%d (%s)\n", roundNum, r.PRNumber, url)
+		} else {
+			fmt.Fprintf(&b, "- Round %d: merged PR #%d\n", roundNum, r.PRNumber)
+		}
+		if len(r.Deferred) > 0 {
+			fmt.Fprintf(&b, "  Deferred evidence: %s\n", strings.Join(r.Deferred, ", "))
+		} else {
+			b.WriteString("  Deferred evidence: none\n")
+		}
+		remaining := strings.TrimSpace(strings.ReplaceAll(r.Remaining, "\r\n", "\n"))
+		if remaining == "" {
+			b.WriteString("  Remaining acceptance work: none recorded\n")
+		} else if !strings.Contains(remaining, "\n") {
+			fmt.Fprintf(&b, "  Remaining acceptance work: %s\n", remaining)
+		} else {
+			b.WriteString("  Remaining acceptance work:\n")
+			for _, line := range strings.Split(remaining, "\n") {
+				b.WriteString("    ")
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	fmt.Fprintf(&b, "\nThis is an ordinary delivery round of Issue #%d: deliver the remaining acceptance work above, with the Issue body's unchecked acceptance criteria as the source of truth. "+
+		"Every declared CI and Manual evidence is required again in this round (nothing from earlier rounds stays deferred). "+
+		"This round's PR is an ordinary one whose merge closes Issue #%d. "+
+		"If this round again can only deliver part of the work, it must go through the partial-delivery flow again: ask the human first via needs_input and record their agreement — never decide alone.\n",
+		issueNumber, issueNumber)
+	return b.String()
 }
 
 func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
@@ -367,7 +428,7 @@ this exact base and HEAD. Use it for remote metadata, CI and PR description crit
 Use the attached Issue body as the active acceptance contract. The human reply
 provides context for the Lead's handoff. For a change to the acceptance criteria,
 verify the agreed meaning against the current Issue body.
-%sYou are in an independent writable temporary worktree at the exact HEAD, and temporary
+%s%sYou are in an independent writable temporary worktree at the exact HEAD, and temporary
 outputs are allowed. %s For relevant passing jobs, read the candidate workflow
 steps or available run evidence to confirm what they cover. Cite the job that covers
 each build, typecheck, or test check instead of rerunning it. A green rollup,
@@ -454,7 +515,7 @@ If a Git command fails or the evidence is missing or unreadable, report the
 exact command with a bounded, single-line, redacted cause as MISSING evidence
 plus the effective next step. Never fabricate results, never treat missing
 evidence as verified, and never bypass an approval or merge gate because of it.
-`, partialDeliveryReviewContext(&task), checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+`, continuedRoundReviewContext(&task), partialDeliveryReviewContext(&task), checksPremise, verdictInstruction, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
 		pr.BaseBranch, pr.Number, pr.URL, pr.Title, pr.Body, base, head, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport,
 		base, head, base, head, base, head, head, base, head, head)
@@ -476,6 +537,30 @@ func partialDeliveryReviewContext(task *store.Task) string {
 	}
 	return context + "Use CHANGES_REQUIRED when the PR description misstates the scope: work the candidate does not deliver is " +
 		"missing from the remaining list, or work it does deliver is listed there.\n"
+}
+
+// continuedRoundReviewContext tells the reviewer of a continued round which
+// earlier rounds exist and that their deferred evidence is required again in
+// this round. It ends with a newline and returns "" for a first-round task,
+// so every first-round reviewer prompt stays byte for byte identical.
+func continuedRoundReviewContext(task *store.Task) string {
+	if task == nil || len(task.DeliveryHistory) == 0 {
+		return ""
+	}
+	rounds := sortedDeliveryHistory(task.DeliveryHistory)
+	refs := make([]string, 0, len(rounds))
+	for i, r := range rounds {
+		roundNum := r.Round
+		if roundNum <= 0 {
+			roundNum = i + 1
+		}
+		refs = append(refs, fmt.Sprintf("round %d as PR #%d", roundNum, r.PRNumber))
+	}
+	return fmt.Sprintf("This candidate is a continued round (round %d) of the linked Issue: "+
+		"earlier rounds merged as partial deliveries (%s). "+
+		"The deferred evidence of those earlier rounds is required again in this round. "+
+		"The earlier rounds are not part of this diff: review only what this candidate changes.\n",
+		taskDeliveryRound(task), strings.Join(refs, ", "))
 }
 
 // reviewerOutputSchema returns the daemon-owned structured-output schema

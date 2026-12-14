@@ -162,7 +162,7 @@ func metadataFixture(t *testing.T, reply string) (*Engine, *metadataHost, store.
 	engine, _, w, _, _, _, db, task, repo := concludeFixture(t, 5)
 	task = seedReply(t, db, task, reply)
 	repo.Repo = task.Repo
-	ws, err := w.Prepare(t.Context(), repo, task.IssueNumber)
+	ws, err := w.Prepare(t.Context(), repo, task.IssueNumber, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

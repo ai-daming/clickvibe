@@ -124,6 +124,7 @@ func TestSnapshotDecodesTasksAndStringCursor(t *testing.T) {
 			"created_at": "2025-01-02T03:04:05Z",
 			"updated_at": "2025-01-02T04:05:06Z",
 			"pr_url": "https://github.com/ai-daming/clickvibe/pull/3",
+			"pr_number": 3,
 			"review_report": "LGTM after round 2",
 			"reconcile_reason": ""
 		}],"stream_cursor":"42"}`)
@@ -145,7 +146,7 @@ func TestSnapshotDecodesTasksAndStringCursor(t *testing.T) {
 	if task.ID != "t-1" || task.IssueKey != "ai-daming/clickvibe#12" || task.State != "ready_to_merge" {
 		t.Errorf("task identity = %+v", task)
 	}
-	if task.IssueNumber != 12 || task.ReviewRounds != 2 || task.Revision != 7 {
+	if task.IssueNumber != 12 || task.ReviewRounds != 2 || task.Revision != 7 || task.PRNumber != 3 {
 		t.Errorf("task numbers = %+v", task)
 	}
 	if task.PRURL == "" || task.ReviewReport == "" || task.ReconcileReason != "" {

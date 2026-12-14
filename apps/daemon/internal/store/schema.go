@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 35
+const schemaVersion = 36
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -940,6 +940,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 35:
+			if err := migrateV36(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1340,6 +1345,23 @@ func migrateV35(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 35")
+	return err
+}
+
+// migrateV36 adds the delivery history of a task's finished partial-delivery
+// rounds. An empty value is a task without earlier rounds; the column is
+// added in place so every existing row keeps its meaning.
+func migrateV36(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "delivery_history_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN delivery_history_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 36")
 	return err
 }
 

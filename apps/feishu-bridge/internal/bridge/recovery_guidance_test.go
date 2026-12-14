@@ -26,6 +26,7 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		state         string
 		attentionKind string
 		externalWait  bool
+		partial       bool
 		want          []string
 	}{
 		{state: stateRunning, want: []string{"/steer"}},
@@ -40,6 +41,10 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 		{state: stateQueued, externalWait: true, want: []string{"/cancel"}},
 		{state: stateMerging},
 		{state: stateMerged},
+		// Issue #478: a merged task carrying a partial-delivery record can
+		// start the next round from the topic; a plain merged task stays
+		// silent above.
+		{state: stateMerged, partial: true, want: []string{"/continue"}},
 		{state: stateCancelled},
 		{state: "future-unknown-state"},
 		{state: stateReconcile, attentionKind: kindReconcile},
@@ -76,6 +81,9 @@ func TestRecoveryNoticeCommandMatrix(t *testing.T) {
 				detail.PendingEffect = effect.pending
 				if phase.attentionKind != "" {
 					detail.Attention = testAttention(phase.attentionKind, 11, detail.Revision)
+				}
+				if phase.partial {
+					detail.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12}
 				}
 				if phase.externalWait {
 					detail.ExternalWait = parkedWait(2, waitFailedAt, waitNextAt)

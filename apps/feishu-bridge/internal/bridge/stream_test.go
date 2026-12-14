@@ -2495,7 +2495,7 @@ func TestMergedPartialDeliveryNoticeAndCard(t *testing.T) {
 		},
 		{
 			name: "partial delivery", partial: true, wantFinal: "已合并（部分交付）",
-			wantNotice: "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。", wantNoticeNot: "本次需求完成",
+			wantNotice: "✅ PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述；如需开始下一轮，请回复 /continue。", wantNoticeNot: "本次需求完成",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

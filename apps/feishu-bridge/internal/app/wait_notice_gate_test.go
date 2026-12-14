@@ -31,11 +31,11 @@ type waitNoticeGateHarness struct {
 	daemonMu sync.Mutex
 	detail   string // raw task detail JSON served by the fake daemon
 
-	failNext    atomic.Int32 // reply calls that must answer 500 first
-	refuseNext  atomic.Int32 // reply calls Feishu definitively refuses (4xx)
-	tornNext    atomic.Int32 // reply calls whose response is lost after acceptance
-	feishuMu    sync.Mutex
-	sends       []string // recorded reply UUIDs (accepted attempts included)
+	failNext   atomic.Int32 // reply calls that must answer 500 first
+	refuseNext atomic.Int32 // reply calls Feishu definitively refuses (4xx)
+	tornNext   atomic.Int32 // reply calls whose response is lost after acceptance
+	feishuMu   sync.Mutex
+	sends      []string // recorded reply UUIDs (accepted attempts included)
 }
 
 const (
@@ -180,7 +180,7 @@ func (h *waitNoticeGateHarness) setDetailWithOverlay(state string) {
 func (h *waitNoticeGateHarness) seedNotice(t *testing.T, firstFailed time.Time, dispatching bool) string {
 	t.Helper()
 	payload := store.OutboundPayload{
-		Text:   "⏳ Issue #7 已自动等待 65 分钟。不需要操作，恢复后自动继续。",
+		Text:    "⏳ Issue #7 已自动等待 65 分钟。不需要操作，恢复后自动继续。",
 		ReplyTo: gateRoot,
 		WaitNotice: &store.WaitNoticeJournal{
 			NodeID:           gateNode,

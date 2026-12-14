@@ -284,7 +284,7 @@ type verificationReviewWorktrees struct {
 	ws Workspace
 }
 
-func (w verificationReviewWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (w verificationReviewWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	return w.ws, nil
 }
 
@@ -703,7 +703,7 @@ type reviewerRootRestoreWorktrees struct {
 	restored bool
 }
 
-func (w *reviewerRootRestoreWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (w *reviewerRootRestoreWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	return w.ws, nil
 }
 

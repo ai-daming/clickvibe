@@ -92,7 +92,7 @@ func TestCIRepairSameHeadLeadDoneRequiresFreshReview(t *testing.T) {
 		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedBaseSHA = head, head, base
 	})
 	task := f.claimQueued()
-	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

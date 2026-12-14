@@ -1076,7 +1076,6 @@ func TestGitHubWaitNoticeDueSelectsUnsettledEpisodes(t *testing.T) {
 		t.Fatalf("double claim: %t (%v)", ok, err)
 	}
 
-
 	// The claim is an attempt: the delivery state survives it and the
 	// episode stays the same. The due gate is crossed with the production
 	// retry-now primitive the scheduler and hitl share.

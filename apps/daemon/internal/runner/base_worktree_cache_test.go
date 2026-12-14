@@ -28,7 +28,7 @@ func TestFetchBaseReplacesHistoricalTrackingRefs(t *testing.T) {
 			oldTip := originTip(t, origin)
 			gitT(t, origin, "update-ref", "refs/heads/"+tc.old, oldTip)
 			repo.BaseBranch = tc.old
-			ws, err := w.Prepare(ctx, repo, 1)
+			ws, err := w.Prepare(ctx, repo, 1, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,7 +87,7 @@ func TestFetchBaseTrackingConflictLockFailure(t *testing.T) {
 	const branch = "release/ghp_a12345678901234567890123456789012345"
 	repo.BaseBranch = branch
 	gitT(t, origin, "update-ref", "refs/heads/"+branch, tip)
-	ws, err := w.Prepare(ctx, repo, 1)
+	ws, err := w.Prepare(ctx, repo, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

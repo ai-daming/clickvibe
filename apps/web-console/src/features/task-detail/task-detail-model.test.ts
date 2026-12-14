@@ -401,6 +401,52 @@ describe('planTaskActions state/effect table', () => {
 })
 
 // ---------------------------------------------------------------------------
+// Continue on merged partial deliveries (hitl.Apply's Continue case)
+// ---------------------------------------------------------------------------
+
+describe('planTaskActions continue on merged partial deliveries (issue #478 second half)', () => {
+  const PARTIAL = { turn_id: 12, deferred: ['真实机构验收'], remaining: '- [ ] 剩余验收事项' }
+
+  it('offers continue exactly for a merged task carrying the partial-delivery record', () => {
+    const plan = planMap(withTask({ state: 'merged', partial_delivery: PARTIAL }))
+    expect([...plan.keys()]).toEqual(['continue'])
+    const action = plan.get('continue')!
+    expect(action.endpoint).toBe('continue')
+    expect(action.enabled).toBe(true)
+    expect(action.disabledReason).toBeNull()
+    expect(action.binding).toBe(false)
+    expect(action.requiresText).toBe(false)
+    expect(action.hint).toContain('same Issue')
+    expect(action.hint).toContain('every declared evidence required again')
+  })
+
+  it('offers continue for no other state, even with the record present', () => {
+    for (const state of [
+      'waiting_deps',
+      'queued',
+      'running',
+      'needs_input',
+      'reviewing',
+      'ready_to_merge',
+      'merging',
+      'reconcile',
+      'cancelled',
+    ] as const) {
+      const ids = planTaskActions(withTask({ state, partial_delivery: PARTIAL })).map((action) => action.id)
+      expect(ids).not.toContain('continue')
+    }
+    // A merged task without the record accepts no writes at all.
+    expect(planTaskActions(withTask({ state: 'merged' }))).toEqual([])
+  })
+
+  it('builds the empty-body unbound request through the ordinary byte-stable path', () => {
+    const state = withTask({ state: 'merged', partial_delivery: PARTIAL })
+    const action = planMap(state).get('continue')!
+    expect(buildActionRequest(action, state, 'ignored text')).toEqual({ endpoint: 'continue', body: '{}' })
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Request building
 // ---------------------------------------------------------------------------
 

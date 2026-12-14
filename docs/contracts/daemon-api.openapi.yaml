@@ -1028,6 +1028,19 @@ paths:
         一旦出现即被校验：null、空串、非字符串或时刻格式非法均返回 400 且不做任何修改，不会
         退回无守护取消，校验消息为固定的有界文本、不回显原始输入；仅完全省略该键时 cancel
         保持原有守护，带键重放行为不变。
+        continue（issue #478）开始已合并部分交付任务的下一轮：仅当任务处于 merged 且携带
+        partial_delivery 记录时可用。成功时把已完成的轮次追加进任务的 delivery_history（轮次
+        编号为历史长度 + 1），把任务重置为全新的 queued 任务（PR、评审、待决效果、恢复状态与
+        Lead 会话等全部清空，partial_delivery 清除，history 中推迟的证据在新一轮全部重新必需），
+        并唤醒调度器一次；授权与其余任务动作相同（Cookie 会话需 same-origin CSRF 头）。
+        其余任何状态的任务返回 409 continue_unavailable，message 为固定单行
+        "Only a merged partial delivery can start another round; this task is <state>."，
+        其中 <state> 为任务当前阶段。已合并但无 partial_delivery 记录的任务返回同一代码，
+        message 为 "Only a merged partial delivery can start another round; this task merged
+        without a partial-delivery record."；记录缺少 PR 身份（无 pr_number，或无 pr_url 且
+        无法由仓库名推导链接）的已合并部分交付同样返回该代码，message 为 "Only a merged partial
+        delivery can start another round; this task's partial delivery carries no pull request
+        identity, so its finished round cannot be recorded."。带键重放语义与其余动作一致。
       operationId: postTaskAction
       parameters:
         - $ref: '#/components/parameters/TaskId'
@@ -1036,7 +1049,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [approve_merge, resume, resolve_unmerged, cancel, retry_now]
+            enum: [approve_merge, resume, resolve_unmerged, cancel, retry_now, review_takeover, continue]
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: false
@@ -1057,7 +1070,14 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: |
+            状态冲突（ETag 过期、Attention 版本过期、错误状态、幂等键冲突），或 continue
+            的资格拒绝：不能开始下一轮的任务返回 409 continue_unavailable，message 为
+            固定单行，点名任务当前阶段或说明原因（三种消息见该动作的说明）。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '500': { $ref: '#/components/responses/Internal' }
 
   /api/v1/events/stream:
@@ -1605,6 +1625,13 @@ components:
           $ref: '#/components/schemas/ExternalWait'
         partial_delivery:
           $ref: '#/components/schemas/TaskPartialDelivery'
+        delivery_history:
+          type: array
+          description: |
+            已完成的部分交付轮次记录（issue #478），从旧到新排列；没有历史轮次时省略。
+            当前轮次的人工协议记录见 partial_delivery，它在下一轮开始时清除并转入此历史。
+          items:
+            $ref: '#/components/schemas/TaskDeliveryRound'
 
     TaskSnapshot:
       allOf:
@@ -1744,6 +1771,38 @@ components:
         remaining:
           type: string
           description: 每个 done 结论声明的、本轮仍未完成的验收事项（Markdown），与 PR 描述中的「剩余验收事项」清单一致；Lead 尚未提交带该声明的 done 时省略。
+
+    TaskDeliveryRound:
+      type: object
+      description: |
+        一轮已完成的部分交付记录（issue #478）。每个轮次必须携带 round、pr_number、pr_url 与
+        merged_at；remaining 与 deferred 仅在非空时出现。
+      required: [round, pr_number, pr_url, merged_at]
+      additionalProperties: false
+      properties:
+        round:
+          type: integer
+          minimum: 1
+          description: 该轮的编号，从 1 开始按历史顺序递增；进行中的轮次编号为历史长度 + 1。
+        pr_number:
+          type: integer
+          minimum: 1
+          description: 该轮交付的 PR 编号。
+        pr_url:
+          type: string
+          minLength: 1
+          description: 该轮 PR 的链接。
+        remaining:
+          type: string
+          description: 该轮 done 结论声明的、本轮仍未完成的验收事项（Markdown）；没有剩余工作时省略。
+        deferred:
+          type: array
+          items: { type: string }
+          description: 人同意该轮不作必需的、Issue 已声明的验收证据名；没有推迟任何证据时省略。
+        merged_at:
+          type: string
+          format: date-time
+          description: 该轮终态合并保存提交的时刻。
 
     WaitNoticeEvent:
       type: object

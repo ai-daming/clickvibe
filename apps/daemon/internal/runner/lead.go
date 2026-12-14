@@ -165,7 +165,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber, taskDeliveryRound(task))
 	if err != nil {
 		return err
 	}
@@ -203,7 +203,7 @@ func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
 		Title:  task.Title,
 		Body:   "Use the existing Lead conversation for the original requirements if it is available.",
 	}
-	return leadPrompt(repo, issue, base, task.Steering, task.ReplyText, task.ReviewReport)
+	return leadPrompt(repo, issue, base, task.Steering, task.ReplyText, task.ReviewReport, task.DeliveryHistory...)
 }
 
 // controlLead drives the shared Lead control phase: the task controller
@@ -234,7 +234,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		if identityValid {
 			verificationDigest = issueReviewDigest(issue.Body)
 		}
-		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
+		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport, task.DeliveryHistory...)
 		if metadataContext := e.leadGitHubEditContext(ctx, task, repo); metadataContext != "" {
 			prompt += metadataContext
 			if identityValid {

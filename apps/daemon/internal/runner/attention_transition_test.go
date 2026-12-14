@@ -76,7 +76,7 @@ func TestLeadStartsAfterTimedOutBaseFetch(t *testing.T) {
 	}
 }
 
-func (w *startupFetchWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+func (w *startupFetchWorktrees) Prepare(context.Context, config.Repo, int, int) (Workspace, error) {
 	// Prepare fetches the base ref before opening or reusing the worktree.
 	if w.failFetch {
 		return Workspace{}, fmt.Errorf("runner: fetch base branch: %w", context.DeadlineExceeded)

@@ -40,6 +40,7 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { DeliveryHistoryPanel } from './delivery-history-panel'
 import { ExternalMergeEvidence } from './external-merge-evidence'
 import { PartialDeliveryPanel } from './partial-delivery-panel'
 import { ProtectedPathsEvidence } from './protected-paths'
@@ -712,6 +713,7 @@ function TaskOverview({
         {partialDelivery !== undefined && showsPartialDelivery(detail.state, partialDelivery) && (
           <PartialDeliveryPanel partial={partialDelivery} merged={detail.state === 'merged'} />
         )}
+        {detail.delivery_history !== undefined && <DeliveryHistoryPanel history={detail.delivery_history} />}
         {detail.attention !== null && (
           <div
             className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"

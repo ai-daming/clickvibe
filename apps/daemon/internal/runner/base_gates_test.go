@@ -990,7 +990,7 @@ const strictIssueBranch = "clickvibe/issue-1"
 // 1 branch and returns the new head.
 func (f *strictFixture) commitCandidate(label string) string {
 	f.t.Helper()
-	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1, 1)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -1677,7 +1677,7 @@ func TestIssue375ExplicitReviewConvergenceBoundary(t *testing.T) {
 	})
 	task := f.claimQueued()
 	before := task
-	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1732,7 +1732,7 @@ func TestIssue375SavedReviewBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber, 1)
 				if err != nil {
 					t.Fatal(err)
 				}
