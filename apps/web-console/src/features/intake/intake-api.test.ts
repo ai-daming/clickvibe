@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getIntake, getIntakes, type Input, postInput, postIntake, type Session } from './intake-api'
+import {
+  getIntake,
+  getIntakes,
+  type Input,
+  listSessionMaterials,
+  lookupMaterialOperation,
+  lookupSessionMaterialOperation,
+  materialContentUrl,
+  postInput,
+  postIntake,
+  type Session,
+  uploadSessionMaterial,
+  uploadStandaloneMaterial,
+} from './intake-api'
 
 const session: Session = {
   id: 's1',
@@ -9,6 +22,16 @@ const session: Session = {
   issue_url: 'https://github.com/ai-daming/clickvibe/issues/400',
 }
 const input: Input = { id: 'i1', kind: 'message', text: 'Group tasks' }
+
+const material = {
+  id: 'mat_1',
+  name: 'a.png',
+  content_type: 'image/png',
+  size: 4,
+  sha256: 'abc',
+  state: 'received',
+  created_at: 1700000000,
+}
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -62,5 +85,101 @@ describe('Intake API', () => {
       ['/api/v1/intakes/a%2Fb', 'GET'],
       ['/api/v1/intakes', 'GET'],
     ])
+  })
+})
+
+describe('Intake material API', () => {
+  it('uploads a draft material as raw bytes bound to the create key and replays with the same operation key', async () => {
+    const fetch = stubFetch(json({ error: { code: 'unavailable', message: 'Try again' } }, 503), json(material))
+    const data = new Uint8Array([1, 2, 3, 4])
+    await expect(
+      uploadStandaloneMaterial({
+        repo: 'acme/app',
+        createKey: 'k1',
+        operationId: 'op1',
+        name: 'a.png',
+        contentType: 'image/png',
+        data,
+      }),
+    ).rejects.toMatchObject({ status: 503 })
+    const view = await uploadStandaloneMaterial({
+      repo: 'acme/app',
+      createKey: 'k1',
+      operationId: 'op1',
+      name: 'a.png',
+      contentType: 'image/png',
+      data,
+    })
+    expect(view).toEqual(material)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    for (const [path, init] of fetch.mock.calls) {
+      expect(path).toBe('/api/v1/intake-materials?create_key=k1&name=a.png&repo=acme%2Fapp')
+      expect(init.method).toBe('POST')
+      expect(init.credentials).toBe('same-origin')
+      expect(init.cache).toBe('no-store')
+      expect(init.redirect).toBe('error')
+      const headers = new Headers(init.headers)
+      expect(headers.get('authorization')).toBeNull()
+      expect(headers.get('idempotency-key')).toBe('op1')
+      expect(headers.get('content-type')).toBe('image/png')
+      expect(new Uint8Array(init.body as ArrayBuffer)).toEqual(data)
+    }
+  })
+
+  it('looks up a draft material operation through the scoped query', async () => {
+    const fetch = stubFetch(json(material))
+    expect(await lookupMaterialOperation({ repo: 'acme/app', createKey: 'k1', operationId: 'op1' })).toEqual(material)
+    expect(fetch.mock.calls.map(([path, init]) => [path, init.method])).toEqual([
+      ['/api/v1/intake-materials?create_key=k1&operation_id=op1&repo=acme%2Fapp', 'GET'],
+    ])
+  })
+
+  it('uploads and looks up session-bound materials under the session path', async () => {
+    const fetch = stubFetch(json({ ...material, id: 'mat_2', intake_id: 'a/b' }), json({ ...material, id: 'mat_2' }))
+    const view = await uploadSessionMaterial({
+      sessionId: 'a/b',
+      operationId: 'op2',
+      name: 'b.txt',
+      contentType: 'text/plain',
+      data: new Uint8Array([9]),
+    })
+    expect(view.id).toBe('mat_2')
+    expect(await lookupSessionMaterialOperation({ sessionId: 'a/b', operationId: 'op2' })).toEqual({
+      ...material,
+      id: 'mat_2',
+    })
+    expect(fetch.mock.calls.map(([path, init]) => [path, init.method])).toEqual([
+      ['/api/v1/intakes/a%2Fb/materials?name=b.txt', 'POST'],
+      ['/api/v1/intakes/a%2Fb/materials?operation_id=op2', 'GET'],
+    ])
+    expect(new Headers(fetch.mock.calls[0]?.[1].headers).get('idempotency-key')).toBe('op2')
+  })
+
+  it('lists session materials and builds content URLs without leaking tokens', async () => {
+    const fetch = stubFetch(json({ materials: [material] }))
+    expect(await listSessionMaterials('a/b')).toEqual([material])
+    expect(fetch.mock.calls.map(([path, init]) => [path, init.method])).toEqual([
+      ['/api/v1/intakes/a%2Fb/materials', 'GET'],
+    ])
+    expect(materialContentUrl('a/b', 'mat_1')).toBe('/api/v1/intakes/a%2Fb/materials/mat_1/content')
+    expect(materialContentUrl('a/b', 'mat_1').match(/\.\./)).toBeNull()
+  })
+
+  it('keeps the create idempotency key distinct from the message id and threads confirm extras', async () => {
+    const fetch = stubFetch(json({ data: session }), json({ data: session }))
+    await postIntake(session.repo, input, 'create-key-1')
+    await postInput('a/b', {
+      id: 'c2',
+      kind: 'confirm',
+      revision: session.revision,
+      create_only: true,
+    })
+    expect(new Headers(fetch.mock.calls[0]?.[1].headers).get('idempotency-key')).toBe('create-key-1')
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({
+      id: 'c2',
+      kind: 'confirm',
+      revision: session.revision,
+      create_only: true,
+    })
   })
 })
