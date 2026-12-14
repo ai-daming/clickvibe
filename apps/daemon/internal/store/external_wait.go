@@ -113,8 +113,11 @@ type WaitEpisode struct {
 	// a generic park — including an unrelated GitHub wait between two model
 	// failures — preserves them, so the bounded model retry deadline and
 	// attempt count survive restarts, admissions and intervening waits.
+	// ModelNotBefore persists an explicit provider retry instant; retry_now
+	// cannot advance the due gate before it.
 	ModelRetryAttempts int       `json:"model_retry_attempts,omitempty"`
 	ModelFirstFailedAt time.Time `json:"model_first_failed_at,omitempty"`
+	ModelNotBefore     time.Time `json:"model_not_before,omitempty"`
 }
 
 // WaitNoticeGithubCommentID returns the delivered GitHub comment id
@@ -350,6 +353,7 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		episode.NoticeGithub = previous.NoticeGithub
 		episode.ModelRetryAttempts = previous.ModelRetryAttempts
 		episode.ModelFirstFailedAt = previous.ModelFirstFailedAt
+		episode.ModelNotBefore = previous.ModelNotBefore
 	} else {
 		episode.FirstFailedAt = park.FailedAt
 	}
@@ -403,6 +407,9 @@ type ExternalWaitParkReview struct {
 	Reason      string
 	FailedAt    time.Time
 	NextAttempt time.Time
+	// ProviderNotBefore freezes an explicit provider retry instant into the
+	// episode; zero keeps ordinary retry-now semantics.
+	ProviderNotBefore time.Time
 }
 
 // ParkExternalWaitReview parks a reviewing task on the temporary
@@ -430,6 +437,7 @@ func (tx *Tx) ParkExternalWaitReview(expected Task, park ExternalWaitParkReview,
 		FirstFailedAt:      park.FailedAt,
 		ModelRetryAttempts: attempts + 1,
 		ModelFirstFailedAt: park.FailedAt,
+		ModelNotBefore:     park.ProviderNotBefore,
 	}
 	overlay := ExternalWait{
 		Phase:         Reviewing,
@@ -450,6 +458,19 @@ func (tx *Tx) ParkExternalWaitReview(expected Task, park ExternalWaitParkReview,
 		return current, err
 	}
 	return current, nil
+}
+
+// ParkExternalWaitReview parks a reviewing task on the temporary
+// model-limit wait in its own transaction, on top of the same
+// revision/execution-generation guard the generic park applies.
+func (s *Store) ParkExternalWaitReview(ctx context.Context, expected Task, park ExternalWaitParkReview, attempts int) (Task, error) {
+	var parked Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		parked, err = tx.ParkExternalWaitReview(expected, park, attempts)
+		return err
+	})
+	return parked, err
 }
 
 // ParkExternalWait parks an active task onto an external failure in its own
@@ -480,10 +501,34 @@ func (tx *Tx) RetryExternalWait(id string, now time.Time) (Task, error) {
 	if task.ExternalWait == nil || task.WaitDue.IsZero() {
 		return Task{}, ErrConflict
 	}
+	// An explicit persisted provider deadline for the Reviewer model wait
+	// (issue #516) bounds retry-now: the due gate may not move before it.
+	// Generic waits and model waits without a provider hint keep the
+	// ordinary retry-now semantics.
+	if episode := task.WaitEpisode; episode != nil && episode.ModelNotBefore.After(now) {
+		return task, &ReviewRetryNotBeforeError{NotBefore: episode.ModelNotBefore}
+	}
 	task.ExternalWait.NextAttemptAt = now
 	task.WaitDue = now
 	return task, tx.SaveTask(&task)
 }
+
+// ReviewRetryNotBeforeError refuses a manual retry-now advance before the
+// persisted explicit provider deadline of a Reviewer model wait. It wraps
+// ErrConflict — the existing 409 class — and its single-line message names
+// the phase, the bounded provider instant and the actions that remain
+// valid for the parked wait (automatic resume, the wait's guarded cancel).
+type ReviewRetryNotBeforeError struct {
+	NotBefore time.Time
+}
+
+func (e *ReviewRetryNotBeforeError) Error() string {
+	return "Code review temporary model limit wait: the provider's explicit retry instant (" +
+		e.NotBefore.UTC().Format(time.RFC3339) + ") has not been reached yet, so an early retry is unavailable. " +
+		"The review resumes automatically at that instant, or the task can be cancelled through the wait\u0027s guarded cancel."
+}
+
+func (e *ReviewRetryNotBeforeError) Unwrap() error { return ErrConflict }
 
 // RetryExternalWait advances one currently waiting task's next attempt to
 // now in its own transaction.

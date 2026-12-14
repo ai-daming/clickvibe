@@ -130,6 +130,7 @@ func (e *Engine) settleReviewerRetry(ctx context.Context, task *store.Task,
 			BaseSHA: binding.FrozenBase, BaseBranch: reviewTaskBaseBranch(current), IssueDigest: binding.IssueDigest},
 		RunID: run.ID, Reason: reason,
 		FailedAt: firstFailed, NextAttempt: waitUntil,
+		ProviderNotBefore: hint.ReviewerRetryNotBefore(),
 	}
 	if err := writer.Trace(ctx, runlog.Entry{TS: now, Type: "reviewer_retry_wait",
 		Detail: fmt.Sprintf("temporary model limit; attempt %d resumes at %s; total retry deadline %s",
@@ -143,6 +144,13 @@ func (e *Engine) settleReviewerRetry(ctx context.Context, task *store.Task,
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	run.Status, run.Summary = "failed", safeAttentionReport(summarizeExecutionError(cause.Error()))
+	// The hold precedes the state transaction exactly like the ordinary
+	// takeover path: the commit wakes the scheduler, so a manual retry-now
+	// or an already-due wait must observe the hold at the commit itself,
+	// not only from the cleanup on. The deferred release covers every
+	// outcome, including the owner-conflict branch.
+	e.Store.HoldTask(task.ID, park.Reason)
+	defer e.Store.ReleaseTaskHold(task.ID)
 	err = e.Store.Change(fctx, func(tx *store.Tx) error {
 		var err error
 		current, err = tx.Task(task.ID)
@@ -186,12 +194,11 @@ func (e *Engine) settleReviewerRetry(ctx context.Context, task *store.Task,
 		return true, err
 	}
 	*task = current
-	// Hold admission while the old scratch and frozen sidecar are removed:
-	// an already-due or manually advanced wait must not start a fresh
-	// review until the cleanup verified. A crash during cleanup leaves the
-	// process-local hold behind, and startup recovery owns the leftovers.
-	e.Store.HoldTask(task.ID, park.Reason)
-	defer e.Store.ReleaseTaskHold(task.ID)
+	// The hold from before the transaction stays through the old scratch
+	// and frozen sidecar cleanup: an already-due or manually advanced wait
+	// must not start a fresh review until the cleanup verified. A crash
+	// during cleanup leaves the process-local hold behind, and startup
+	// recovery owns the leftovers.
 	if err := e.cleanupDetachedReview(fctx, ws, scratch); err != nil {
 		slog.Warn("reviewing: model wait scratch cleanup", "cause", summarizeExecutionError(err.Error()))
 	} else if err := os.Remove(continuationPath(run)); err != nil && !os.IsNotExist(err) {

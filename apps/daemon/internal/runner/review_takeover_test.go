@@ -567,7 +567,7 @@ func TestReviewerRateLimitWaitsThenReviews(t *testing.T) {
 	engine.GitHub = host
 	engine.Worktrees = takeoverWorktrees{engine.Worktrees.(*fakeReviewWorktrees), wsDir}
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
-		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+		return typedLimitSession()
 	}}
 	if err := engine.Run(ctx, task); err != nil {
 		t.Fatal(err)
@@ -786,7 +786,7 @@ func TestReviewerRetryBudgetSurvivesRestart(t *testing.T) {
 	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
 		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
-		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+		return typedLimitSession()
 	}}
 	if err := engine.Run(ctx, task); err != nil {
 		t.Fatal(err)
@@ -901,6 +901,15 @@ func TestReviewerZeroHintTypedLimitParks(t *testing.T) {
 	}
 }
 
+// typedLimitSession closes its single terminal event with the typed
+// 429 classification and NO provider schedule.
+func typedLimitSession() *fakeDetachable {
+	session := &fakeDetachable{events: make(chan SessionEvent, 1)}
+	session.events <- SessionEvent{Kind: SessionExited, Err: fixtureTypedLimit{}}
+	close(session.events)
+	return session
+}
+
 // cleanupProbeWorktrees runs a hook inside the park's scratch cleanup, so a
 // test can observe admission during the hold window.
 type cleanupProbeWorktrees struct {
@@ -924,7 +933,7 @@ func TestReviewerRetryCleanupHoldsAdmission(t *testing.T) {
 	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
 		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
-		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+		return typedLimitSession()
 	}}
 	claimDuring := func() {
 		// The park just committed; advance the wait to now, like a manual
@@ -956,7 +965,7 @@ func TestReviewerRetryBudgetSurvivesGitHubWait(t *testing.T) {
 	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
 		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
 	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
-		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+		return typedLimitSession()
 	}}
 	if err := engine.Run(ctx, task); err != nil {
 		t.Fatal(err)
@@ -1010,5 +1019,111 @@ func TestReviewerRetryBudgetSurvivesGitHubWait(t *testing.T) {
 	wait := parked.WaitDue.Sub(time.Now().UTC())
 	if wait < time.Minute || wait > 3*time.Minute {
 		t.Fatalf("second wait = %s, want the escalated ~2m delay", wait)
+	}
+}
+
+// The explicit provider hint persists into the wait episode and bounds
+// retry-now: an early manual advance is refused with the typed conflict
+// naming the phase and the remaining valid options, an unrelated generic
+// park keeps the deadline, and retry-now at the provider instant admits.
+// The daemon restart path re-reads the same persisted episode.
+func TestReviewerExplicitHintGuardsRetryNow(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	engine.Worktrees = takeoverWorktrees{fakeReviewWorktrees: worktrees, dir: wsDir}
+	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
+	hint := time.Now().UTC().Add(200 * time.Millisecond)
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+		return rateLimitedSession(hint)
+	}}
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	parked, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || parked.State != store.Queued || parked.WaitEpisode == nil {
+		t.Fatalf("hint park: %+v (%v)", parked, err)
+	}
+	// The schedule floor (30s) exceeds the short test hint, so the due gate
+	// is the later of the two; the provider instant is what persists.
+	if !parked.WaitEpisode.ModelNotBefore.Equal(hint) || parked.WaitDue.Before(hint) {
+		t.Fatalf("provider hint not persisted: due=%v notbefore=%v want=%v",
+			parked.WaitDue, parked.WaitEpisode.ModelNotBefore, hint)
+	}
+	dueBefore := parked.WaitDue
+	// Early retry-now is refused with the typed, bounded conflict.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err == nil {
+		t.Fatal("early retry-now was allowed past the explicit provider hint")
+	} else {
+		var guard *store.ReviewRetryNotBeforeError
+		if !errors.As(err, &guard) || !errors.Is(err, store.ErrConflict) ||
+			!strings.Contains(err.Error(), "review") ||
+			!strings.Contains(err.Error(), hint.UTC().Format(time.RFC3339)) ||
+			!strings.Contains(err.Error(), "cancel") ||
+			strings.ContainsAny(err.Error(), "\r\n") || len(err.Error()) > 400 {
+			t.Fatalf("retry-now guard = %v", err)
+		}
+	}
+	if parked, err = engine.Store.Task(ctx, task.ID); err != nil || !parked.WaitDue.Equal(dueBefore) {
+		t.Fatalf("refused retry-now moved the due gate: %+v (%v)", parked, err)
+	}
+	// The HITL retry-now surface reports the same typed conflict.
+	if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(ctx, tx, task.ID, hitl.ActionRetryNow, hitl.ChannelControlAPI, nil)
+		return err
+	}); err == nil || !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("HITL retry-now = %v", err)
+	}
+	// An unrelated generic park on an active attempt keeps the deadline.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, hint); err != nil {
+		t.Fatal(err)
+	}
+	// The due gate is the provider instant itself; wait for it to arrive.
+	time.Sleep(300 * time.Millisecond)
+	active, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !ok || active.State != store.Reviewing {
+		t.Fatalf("admission at the provider instant: %+v/%t (%v)", active, ok, err)
+	}
+	if _, err := engine.Store.ParkExternalWait(ctx, active, store.ExternalWaitPark{
+		Class: store.WaitClassWaitable, CauseKey: "waitable", Reason: "connection reset reading GitHub",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(5 * time.Minute),
+		ResumePhase: store.Reviewing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || interrupted.WaitEpisode == nil ||
+		!interrupted.WaitEpisode.ModelNotBefore.Equal(hint) {
+		t.Fatalf("generic park lost the provider deadline: %+v (%v)", interrupted, err)
+	}
+	// The provider instant has passed, so retry-now works again even with
+	// the persisted (now historical) deadline: the guard binds only while
+	// the deadline is in the future.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry-now after the provider instant = %v", err)
+	}
+	// Restart: the next admission re-reads the persisted episode from the
+	// same durable row and the model budget continues at the escalated
+	// delay (fresh failure with a new zero hint).
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, hint); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !ok || claimed.State != store.Reviewing {
+		t.Fatalf("admission after the hint passed: %+v/%t (%v)", claimed, ok, err)
+	}
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+		return typedLimitSession()
+	}}
+	if err := engine.Run(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	parked, err = engine.Store.Task(ctx, task.ID)
+	if err != nil || parked.WaitEpisode == nil || parked.WaitEpisode.ModelRetryAttempts != 2 {
+		t.Fatalf("budget after the guarded interlude: %+v (%v)", parked, err)
+	}
+	// The new failure carried no provider schedule: retry-now works again.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry-now without a hint = %v", err)
 	}
 }

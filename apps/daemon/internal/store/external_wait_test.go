@@ -1221,3 +1221,91 @@ func TestGitHubWaitNoticeReplayClaimAndParkAreTerminal(t *testing.T) {
 		t.Fatalf("parked delivery settled: %t (%v)", ok, err)
 	}
 }
+
+// The Reviewer model-wait park persists an explicit provider retry instant,
+// survives a full store reopen, and bounds retry-now: an early advance is
+// refused with the typed conflict, the generic park preserves the
+// deadline, and a plain model wait without a hint keeps ordinary
+// retry-now. Refs #516.
+func TestRetryExternalWaitModelNotBefore(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	claimed := waitFixture(t, db, "testorg/project", 51)
+	reviewing, err := db.UpdateTask(ctx, claimed.ID, claimed.State, func(t *Task) error { t.State = Reviewing; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint := time.Now().UTC().Add(150 * time.Millisecond)
+	parked, err := db.ParkExternalWaitReview(ctx, reviewing, ExternalWaitParkReview{
+		ReviewBinding: ReviewBinding{PRNumber: claimed.PRNumber, CandidateSHA: "aaaa", BaseSHA: "bbbb", BaseBranch: "main", IssueDigest: "digest"},
+		RunID:         7, Reason: "Temporary model rate limit",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(time.Minute),
+		ProviderNotBefore: hint,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.WaitEpisode == nil || !parked.WaitEpisode.ModelNotBefore.Equal(hint) {
+		t.Fatalf("provider deadline not persisted: %+v", parked.WaitEpisode)
+	}
+	if _, err := db.RetryExternalWait(ctx, parked.ID, time.Now().UTC()); !errors.As(err, new(*ReviewRetryNotBeforeError)) {
+		t.Fatalf("early retry-now = %v", err)
+	}
+	current, err := db.Task(ctx, parked.ID)
+	if err != nil || !current.WaitDue.Equal(parked.WaitDue) {
+		t.Fatalf("refused retry-now moved the due gate: %+v (%v)", current, err)
+	}
+	// A full reopen sees the same persisted deadline: restart-safe.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	current, err = reopened.Task(ctx, parked.ID)
+	if err != nil || current.WaitEpisode == nil || !current.WaitEpisode.ModelNotBefore.Equal(hint) {
+		t.Fatalf("reopened deadline: %+v (%v)", current, err)
+	}
+	// A generic waitable park on the active attempt preserves the deadline.
+	if _, err := reopened.RetryExternalWait(ctx, current.ID, hint); err != nil {
+		t.Fatal(err)
+	}
+	// The due gate is the provider instant itself; wait for it to arrive.
+	time.Sleep(300 * time.Millisecond)
+	active, ok, err := reopened.Claim(ctx, 1, []string{"testorg/project"})
+	if err != nil || !ok {
+		t.Fatalf("claim at the provider instant: %t (%v)", ok, err)
+	}
+	generic, err := reopened.ParkExternalWait(ctx, active, ExternalWaitPark{
+		Class: WaitClassWaitable, CauseKey: "waitable", Reason: "connection reset",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(5 * time.Minute),
+		ResumePhase: Reviewing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generic.WaitEpisode == nil || !generic.WaitEpisode.ModelNotBefore.Equal(hint) {
+		t.Fatalf("generic park lost the provider deadline: %+v", generic.WaitEpisode)
+	}
+	// The provider instant has passed, so retry-now works again: the guard
+	// binds only while the deadline is in the future.
+	if _, err := reopened.RetryExternalWait(ctx, generic.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry-now after the provider instant = %v", err)
+	}
+	// Hintless model waits keep ordinary retry-now (exercised end to end in
+	// the runner's TestReviewerExplicitHintGuardsRetryNow).
+}
