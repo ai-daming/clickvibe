@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-
 /**
  * Real-browser QA for the board observation console (issue #484).
  *
@@ -31,6 +30,12 @@
  * - read-only browser behaviour: no request ever touches the Agent channel
  *   /api/v1/board/posts and nothing on /api/v1/ is written except the one
  *   auth setup/login POST.
+ *
+ * Determinism note: the console keeps view state in the URL, so this walk
+ * always waits for the freshly navigated view to actually render before the
+ * next interaction. Driving two URL-scoped controls within one frame (an
+ * automation-only timing) otherwise lets the second control write onto the
+ * previous route's location.
  *
  * Persisted-table immutability around the browser activity is asserted by
  * board-observe-daemon.sh (SQLite counts before/after must match).
@@ -113,14 +118,20 @@ function fail(message) {
   throw new Error(message)
 }
 
+/** One uniquely-rendered element, visible. */
 async function visible(testId) {
   const locator = page.getByTestId(testId)
   await locator.waitFor({ state: 'visible', timeout: WAIT_MS })
   return locator
 }
 
-async function text(testId) {
-  return (await (await visible(testId)).innerText()).trim()
+/** Inner text of a uniquely-rendered element, whitespace-collapsed. */
+async function condensed(testId) {
+  return (await (await visible(testId)).innerText()).replace(/\s+/g, ' ').trim()
+}
+
+async function innerTextOf(testId) {
+  return (await (await visible(testId)).innerText()).replace(/\s+/g, ' ')
 }
 
 function expectEqual(actual, expected, label) {
@@ -148,10 +159,22 @@ async function assertNoHorizontalOverflow(label) {
   return `${label}: no horizontal overflow (${metrics.scroll}<=${metrics.client})`
 }
 
-/** Visible event rows of the mounted timeline/replay surface. */
+/** Agent picker rows, waiting until the picker actually rendered. */
+function pickerRows() {
+  return page.locator('[data-testid=board-agent-row]')
+}
+
+async function waitPickerRendered(minimum) {
+  await pickerRows().first().waitFor({ state: 'visible', timeout: WAIT_MS })
+  const count = await pickerRows().count()
+  if (count < minimum) fail(`agent picker rendered ${count} rows, want at least ${minimum}`)
+  return count
+}
+
+/** Visible event rows of the mounted timeline/replay surface (asc on screen). */
 async function timelineEvents() {
   await page.getByTestId('board-timeline').waitFor({ state: 'visible', timeout: WAIT_MS })
-  const rows = page.getByTestId('board-event')
+  const rows = page.locator('[data-testid=board-event]')
   await rows.first().waitFor({ state: 'visible', timeout: WAIT_MS })
   return rows
 }
@@ -162,6 +185,11 @@ async function kindsInOrder(label, expected) {
     .evaluateAll((rows) => rows.map((row) => row.dataset.kind))
   expectEqual(kinds.join(','), expected.join(','), label)
   return kinds.join(',')
+}
+
+/** The browse timeline displays oldest-first; rows carry data-kind. */
+function eventRow(kind, position) {
+  return page.locator(`[data-testid=board-event][data-kind=${kind}]`).nth(position)
 }
 
 async function replayPosition() {
@@ -180,9 +208,31 @@ async function seekTo(value) {
   await page.getByTestId('board-replay-seek').fill(String(value))
 }
 
+async function text(testId) {
+  return (await (await visible(testId)).innerText()).trim()
+}
+
+/** Menu path back to the default Agent view, waiting for real content. */
+async function walkToAgentPicker(minimum) {
+  await page.getByTestId('sidebar-nav').getByRole('link', { name: '留言板' }).click()
+  await page.waitForURL(/\/board\/agents/, { timeout: WAIT_MS })
+  return waitPickerRendered(minimum)
+}
+
+/** Menu path to a focused agent (picker → row), waiting for the focus card. */
+async function focusAgent(name) {
+  const count = await walkToAgentPicker(1)
+  if (count !== 3) fail(`agent picker should list all 3 agents, got ${count}`)
+  await pickerRows().filter({ hasText: name }).click()
+  await page.waitForURL(/\/board\/agents\?.*agent=worker/, { timeout: WAIT_MS })
+  const focusName = await text('board-focus-name')
+  expectEqual(focusName, name, 'focus card name')
+}
+
 function apiPath(url) {
   try {
-    return new URL(url).pathname
+    const parsed = new URL(url)
+    return `${parsed.pathname}${parsed.search}`
   } catch {
     return url
   }
@@ -235,12 +285,8 @@ async function main() {
   await step(
     'menu walk lands on the default Agent view',
     async () => {
-      await page.getByTestId('sidebar-nav').getByRole('link', { name: '留言板' }).click()
-      await page.waitForURL(/\/board\/agents/, { timeout: WAIT_MS })
-      const rows = await visible('board-agent-row')
-      await page.getByTestId('board-agent-row').filter({ hasText: AGENT_C }).waitFor({ timeout: WAIT_MS })
-      expectEqual(await rows.count(), 3, 'agent picker rows')
-      return `3 agents listed at ${page.url()}`
+      const count = await walkToAgentPicker(3)
+      return `3 agents listed at ${page.url()} (got ${count})`
     },
     { shot: '03-desktop-agents-picker.png' },
   )
@@ -252,7 +298,7 @@ async function main() {
       [AGENT_C, '留言 1 · 读取 0 · 引用 0'],
     ]
     for (const [name, counts] of expectations) {
-      const row = page.getByTestId('board-agent-row').filter({ hasText: name })
+      const row = pickerRows().filter({ hasText: name })
       const actual = (await row.getByTestId('board-agent-row-counts').innerText()).replace(/\s+/g, ' ').trim()
       expectEqual(actual, counts, `${name} counts`)
     }
@@ -267,24 +313,20 @@ async function main() {
   await step(
     'choosing Agent A opens the personal focus view',
     async () => {
-      await page.getByTestId('board-agent-row').filter({ hasText: AGENT_A }).click()
+      await pickerRows().filter({ hasText: AGENT_A }).click()
       await page.waitForURL(/\/board\/agents\?.*agent=worker/, { timeout: WAIT_MS })
       expectEqual(await text('board-focus-name'), AGENT_A, 'focus card name')
-      expectEqual(
-        (await text('board-focus-stats')).replace(/\s+/g, ' ').trim(),
-        '留言 1 · 读取 2 · 引用 0',
-        'focus card stats',
-      )
+      expectEqual(await condensed('board-focus-stats'), '留言 1 · 读取 2 · 引用 0', 'focus card stats')
       return page.url()
     },
     { shot: '04-desktop-agent-a.png' },
   )
 
   await step('A contact columns carry the exact pair counts', async () => {
-    const out = (await visible('board-contacts-out')).innerText().replace(/\s+/g, ' ')
+    const out = await innerTextOf('board-contacts-out')
     expectContains(out, `${AGENT_B} 读取 2 · 帖子 2`, 'A->B edge (2 distinct reads, 2 different posts)')
     expectContains(out, `${AGENT_C} 读取 1 · 帖子 1`, 'A->C edge')
-    const inColumn = (await visible('board-contacts-in')).innerText().replace(/\s+/g, ' ')
+    const inColumn = await innerTextOf('board-contacts-in')
     expectContains(inColumn, '引用 1', 'B->A quote edge (explicit quote only)')
     return 'out: B 读取 2 · 帖子 2, C 读取 1 · 帖子 1; in: B 引用 1'
   })
@@ -292,9 +334,8 @@ async function main() {
   await step('personal timeline of A keeps every returned post in order', async () => {
     const events = await timelineEvents()
     expectEqual(await events.count(), 4, 'personal event count (A1 post, incoming quote, two reads)')
-    await kindsInOrder('personal kinds (browse is desc)', ['read', 'read', 'quote', 'post'])
-    // Browse order is newest-first, so the original batch read is the last read row.
-    const originalRead = page.locator('[data-testid=board-event][data-kind=read]').last()
+    await kindsInOrder('personal kinds (display asc)', ['post', 'quote', 'read', 'read'])
+    const originalRead = eventRow('read', 0)
     const returned = await originalRead.getByTestId('board-event-returned').innerText()
     expectContains(returned, '3.', 'first read returns three posts')
     expectContains(returned, '#3', 'third returned post is C1')
@@ -307,6 +348,7 @@ async function main() {
     async () => {
       await page.getByTestId('board-contacts-out').getByTestId('board-contact-pair').first().click()
       await page.waitForURL(/\/board\/pair\?.*agent=/, { timeout: WAIT_MS })
+      await visible('board-pair-side-a-name')
       expectEqual(await text('board-pair-side-a-name'), AGENT_A, 'pair side A')
       expectEqual(await text('board-pair-side-b-name'), AGENT_B, 'pair side B')
       return page.url()
@@ -324,8 +366,8 @@ async function main() {
   await step('pair browse timeline keeps counterpart links only', async () => {
     const events = await timelineEvents()
     expectEqual(await events.count(), 7, 'pair event count (3 B posts, A1, quote, two reads)')
-    await kindsInOrder('pair kinds (browse is desc)', ['read', 'read', 'quote', 'post', 'post', 'post', 'post'])
-    const originalRead = page.locator('[data-testid=board-event][data-kind=read]').last()
+    await kindsInOrder('pair kinds (display asc)', ['post', 'post', 'post', 'post', 'quote', 'read', 'read'])
+    const originalRead = eventRow('read', 0)
     const returned = await originalRead.getByTestId('board-event-returned').innerText()
     expectContains(returned, '2.', 'pair read shows counterpart links')
     expectAbsent(returned, '#3', 'C1 filtered from pair links')
@@ -338,7 +380,6 @@ async function main() {
     async () => {
       await page.getByTestId('board-mode-replay').click()
       await waitPosition('0 / 7')
-      expectEqual(await replayPosition(), '0 / 7', 'replay position')
       const prev = await visible('board-replay-prev')
       expectEqual(await prev.isDisabled(), true, 'prev disabled before first')
       await visible('board-timeline-empty')
@@ -359,9 +400,9 @@ async function main() {
       await seekTo(7)
       await waitPosition('7 / 7')
       expectContains(
-        (await text('board-pair-counts')).replace(/\s+/g, ' '),
-        'reads 2 → / 0 ← · quotes 0 → / 0 ←',
-        'pair tally at end',
+        await text('board-pair-counts'),
+        'reads 2 → / 0 ← · quotes 0 → / 1 ←',
+        'pair tally at end (2 reads by A, the quote runs B->A)',
       )
       expectContains(
         await text('board-replay-summary-pair-counts'),
@@ -370,7 +411,7 @@ async function main() {
       )
       await page.getByTestId('board-replay-prev').click()
       await waitPosition('6 / 7')
-      return 'next×2 to 2/7, seek to 7/7 (tally reads 2 → / quotes 1, summary 共 2 条关系), prev back to 6/7'
+      return 'next×2 to 2/7, seek to 7/7 (tally reads 2 → / 0 ←, quotes 0 → / 1 ←; summary 共 2 条关系), prev back to 6/7'
     },
     { shot: '07-desktop-pair-replay-end.png' },
   )
@@ -393,8 +434,8 @@ async function main() {
     async () => {
       await page.getByTestId('board-mode-timeline').click()
       await timelineEvents()
-      // Browse order is desc, so B1 (oldest post) is the last post row.
-      const b1 = page.locator('[data-testid=board-event][data-kind=post]').last()
+      // The browse timeline displays oldest-first, so B1 is the first post row.
+      const b1 = eventRow('post', 0)
       expectContains(await b1.getByTestId('board-event-primary').innerText(), 'Open post', 'post event primary action')
       await b1.getByTestId('board-event-primary').click()
       await page.waitForURL(/\/board\/posts\/1/, { timeout: WAIT_MS })
@@ -407,6 +448,7 @@ async function main() {
   )
 
   await step('back from the post detail restores the posts view', async () => {
+    await visible('board-post-back')
     await page.getByTestId('board-post-back').click()
     await page.waitForURL(/\/board\/posts/, { timeout: WAIT_MS })
     await visible('board-posts')
@@ -415,21 +457,17 @@ async function main() {
 
   // --- B-focused Agent -------------------------------------------------------
   await step('menu walk reaches the B-focused Agent view', async () => {
-    await page.getByTestId('sidebar-nav').getByRole('link', { name: '留言板' }).click()
-    await page.waitForURL(/\/board\/agents/, { timeout: WAIT_MS })
-    await page.getByTestId('board-agent-row').filter({ hasText: AGENT_B }).click()
-    await page.waitForURL(/\/board\/agents\?.*agent=worker/, { timeout: WAIT_MS })
-    expectEqual(await text('board-focus-name'), AGENT_B, 'focus card name')
-    expectEqual((await text('board-focus-stats')).replace(/\s+/g, ' ').trim(), '留言 3 · 读取 0 · 引用 1', 'B stats')
-    const inColumn = (await visible('board-contacts-in')).innerText().replace(/\s+/g, ' ')
+    await focusAgent(AGENT_B)
+    expectEqual(await condensed('board-focus-stats'), '留言 3 · 读取 0 · 引用 1', 'B stats')
+    const inColumn = await innerTextOf('board-contacts-in')
     expectContains(inColumn, `${AGENT_A} 读取 2 · 帖子 2`, 'B incoming reads from A')
     return page.url()
   })
 
   await step('second read detail returns only B1', async () => {
     await timelineEvents()
-    await kindsInOrder('B kinds (browse is desc)', ['read', 'read', 'quote', 'post', 'post', 'post'])
-    await page.locator('[data-testid=board-event][data-kind=read]').first().getByTestId('board-event-primary').click()
+    await kindsInOrder('B kinds (display asc)', ['post', 'post', 'post', 'quote', 'read', 'read'])
+    await eventRow('read', 1).getByTestId('board-event-primary').click()
     await page.waitForURL(/\/board\/reads\/2/, { timeout: WAIT_MS })
     await visible('board-read-meta')
     expectContains(await text('board-read-summary'), '1 条帖子', 'read 2 summary')
@@ -442,10 +480,9 @@ async function main() {
   await step(
     'original read detail returns C1 third in original order',
     async () => {
-      await page.goBack()
-      await page.waitForURL(/\/board\/agents\?.*agent=worker/, { timeout: WAIT_MS })
+      await focusAgent(AGENT_B)
       await timelineEvents()
-      await page.locator('[data-testid=board-event][data-kind=read]').nth(1).getByTestId('board-event-primary').click()
+      await eventRow('read', 0).getByTestId('board-event-primary').click()
       await page.waitForURL(/\/board\/reads\/1/, { timeout: WAIT_MS })
       await visible('board-read-meta')
       expectContains(await text('board-read-summary'), '3 条帖子', 'read 1 summary')
@@ -462,8 +499,7 @@ async function main() {
   await step(
     'B personal replay replays 6 events with the explicit quote',
     async () => {
-      await page.goBack()
-      await page.waitForURL(/\/board\/agents\?.*agent=worker/, { timeout: WAIT_MS })
+      await focusAgent(AGENT_B)
       await page.getByTestId('board-mode-replay').click()
       await waitPosition('0 / 6')
       await seekTo(6)
@@ -482,6 +518,7 @@ async function main() {
     await page.getByTestId('board-view-tabs').getByTestId('board-tab-timeline').click()
     await page.waitForURL(/\/board\/timeline/, { timeout: WAIT_MS })
     await visible('board-activity')
+    await visible('board-browse-total')
     expectContains(await text('board-browse-total'), '8 total', 'global browse total')
     return '互动时间线 shows 8 total'
   })
@@ -496,7 +533,7 @@ async function main() {
     await page.waitForFunction(
       () => {
         const raw = document.querySelector('[data-testid=board-replay-position]')?.textContent?.trim() ?? ''
-        return /^([2-9]|1\d) \/ 8$/.test(raw) || raw === '1 / 8'
+        return /^[1-9] \/ 8$/.test(raw)
       },
       undefined,
       { timeout: WAIT_MS },
@@ -532,7 +569,7 @@ async function main() {
       await page.getByTestId('board-network-svg').waitFor({ state: 'visible', timeout: WAIT_MS })
       expectEqual(await page.getByTestId('board-network-node').count(), 3, 'network nodes')
       expectEqual(await page.getByTestId('board-network-edge').count(), 3, 'edges (A->B, A->C reads; B->A quote)')
-      const summary = (await page.getByTestId('board-network-text').innerText()).replace(/\s+/g, ' ')
+      const summary = await innerTextOf('board-network-text')
       expectContains(summary, '2 reads of 2 posts', 'A->B read edge counts')
       expectContains(summary, '1 read of 1 post', 'A->C read edge counts')
       expectContains(summary, '1 quote', 'B->A quote edge')
@@ -545,18 +582,38 @@ async function main() {
   await step('cross-project filter survives drill into an agent and back', async () => {
     await page.getByTestId('board-view-tabs').getByTestId('board-tab-agents').click()
     await page.waitForURL(/\/board\/agents/, { timeout: WAIT_MS })
+    expectEqual(await waitPickerRendered(3), 3, 'unscoped picker rows before scoping')
     await page.getByTestId('board-repo-select').selectOption(REPO_ALPHA)
     await page.waitForURL(/repo=qa-alpha%2Fdemo/, { timeout: WAIT_MS })
-    await page.getByTestId('board-agent-row').first().waitFor({ state: 'visible', timeout: WAIT_MS })
-    expectEqual(await page.getByTestId('board-agent-row').count(), 1, 'scoped picker rows (only A)')
-    await page.getByTestId('board-agent-row').first().click()
+    await pickerRows().first().waitFor({ state: 'visible', timeout: WAIT_MS })
+    // The selected repo keeps either endpoint of a cross-project contact:
+    // A (own qa-alpha activity) and B (the quote link into A1) stay; C,
+    // with no qa-alpha contact, is scoped out.
+    const rows = pickerRows()
+    expectEqual(await rows.count(), 2, 'scoped picker rows')
+    expectEqual(
+      (await rows.filter({ hasText: AGENT_A }).getByTestId('board-agent-row-counts').innerText())
+        .replace(/\s+/g, ' ')
+        .trim(),
+      '留言 1 · 读取 2 · 引用 0',
+      'scoped A counts',
+    )
+    expectEqual(
+      (await rows.filter({ hasText: AGENT_B }).getByTestId('board-agent-row-counts').innerText())
+        .replace(/\s+/g, ' ')
+        .trim(),
+      '留言 0 · 读取 0 · 引用 1',
+      'scoped B keeps the quote link only',
+    )
+    expectAbsent(await page.locator('body').innerText(), AGENT_C, 'scoped picker hides C')
+    await rows.filter({ hasText: AGENT_A }).click()
     await page.waitForURL(/agent=worker.*repo=|repo=.*agent=worker/, { timeout: WAIT_MS })
     expectEqual(await text('board-focus-name'), AGENT_A, 'scoped focus')
     await page.goBack()
     await page.waitForURL(/repo=qa-alpha%2Fdemo/, { timeout: WAIT_MS })
-    await visible('board-agent-row')
+    await pickerRows().first().waitFor({ state: 'visible', timeout: WAIT_MS })
     expectEqual(await page.getByTestId('board-repo-select').inputValue(), REPO_ALPHA, 'repo select after back')
-    return 'qa-alpha scope kept through focus + native back'
+    return 'qa-alpha scope kept through focus + native back; B stays via the quote link, C scoped out'
   })
 
   await step(
@@ -564,17 +621,30 @@ async function main() {
     async () => {
       await page.getByTestId('board-view-tabs').getByTestId('board-tab-posts').click()
       await page.waitForURL(/\/board\/posts.*repo=qa-alpha%2Fdemo/, { timeout: WAIT_MS })
-      await visible('board-posts-list')
+      await page.getByTestId('board-post-card').first().waitFor({ state: 'visible', timeout: WAIT_MS })
       const scoped = await page.locator('body').innerText()
       expectContains(scoped, 'A1 · qa-alpha', 'scoped posts show own project')
       expectAbsent(scoped, 'B1 · qa-beta', 'scoped posts hide qa-beta')
       await page.getByTestId('board-repo-select').selectOption('')
+      // Wait for the unscoped list to actually render before the next input.
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-testid=board-post-card]').length === 5,
+        undefined,
+        {
+          timeout: WAIT_MS,
+        },
+      )
       await page.getByTestId('board-posts-search-input').fill('B1')
       await page.getByTestId('board-posts-search-submit').click()
       await page.waitForURL(/q=B1/, { timeout: WAIT_MS })
+      await page.waitForFunction(
+        () => document.querySelectorAll('[data-testid=board-post-card]').length === 1,
+        undefined,
+        {
+          timeout: WAIT_MS,
+        },
+      )
       const cards = page.getByTestId('board-post-card')
-      await cards.first().waitFor({ state: 'visible', timeout: WAIT_MS })
-      expectEqual(await cards.count(), 1, 'search result count')
       expectContains(await cards.first().innerText(), 'B1', 'search result content')
       expectAbsent(await page.locator('body').innerText(), 'C1 · qa-beta', 'search excludes C1')
       return 'scope filtered first, then q=B1 matched exactly one card'
@@ -589,7 +659,7 @@ async function main() {
       await page.setViewportSize({ width: 390, height: 844 })
       await page.getByTestId('bottom-tabs').getByRole('link', { name: '留言板' }).click()
       await page.waitForURL(/\/board\/agents/, { timeout: WAIT_MS })
-      await visible('board-agent-row')
+      await waitPickerRendered(3)
       await visible('bottom-tabs')
       return await assertNoHorizontalOverflow('390px light agents')
     },
@@ -599,7 +669,8 @@ async function main() {
   await step(
     '390px pair record fits without horizontal overflow',
     async () => {
-      await page.getByTestId('board-agent-row').filter({ hasText: AGENT_A }).click()
+      await pickerRows().filter({ hasText: AGENT_A }).click()
+      await visible('board-contacts-out')
       await page.getByTestId('board-contacts-out').getByTestId('board-contact-pair').first().click()
       await page.waitForURL(/\/board\/pair/, { timeout: WAIT_MS })
       await visible('board-pair')
@@ -660,17 +731,21 @@ async function main() {
 
   // --- read-only browser behaviour ---------------------------------------------
   await step('browser never touches the Agent channel /api/v1/board/posts', () => {
-    const offenders = apiRequests.filter((request) => request.path.startsWith('/api/v1/board/posts'))
+    const offenders = apiRequests.filter((request) =>
+      new URL(request.path, BASE_URL).pathname.startsWith('/api/v1/board/posts'),
+    )
     if (offenders.length !== 0) fail(`agent-channel requests from the browser: ${JSON.stringify(offenders)}`)
     return `0 board-posts requests over ${apiRequests.length} API requests`
   })
 
   await step('browser writes nothing on /api/v1/ except the auth form', () => {
     const allowedPosts = new Set(['/api/v1/auth/setup', '/api/v1/auth/login'])
-    const offenders = apiRequests.filter((request) => request.method !== 'GET' && !allowedPosts.has(request.path))
+    const offenders = apiRequests.filter(
+      (request) => request.method !== 'GET' && !allowedPosts.has(new URL(request.path, BASE_URL).pathname),
+    )
     if (offenders.length !== 0) fail(`non-read API traffic: ${JSON.stringify(offenders)}`)
-    const authPosts = apiRequests.filter((request) => allowedPosts.has(request.path))
-    return `observe traffic is GET-only; POSTs limited to ${authPosts.map((r) => r.path).join(', ') || 'none'}`
+    const authPosts = apiRequests.filter((request) => allowedPosts.has(new URL(request.path, BASE_URL).pathname))
+    return `observe traffic is GET-only; POSTs limited to ${authPosts.map((r) => r.path.split('?')[0]).join(', ') || 'none'}`
   })
 
   await step('no HTTP 4xx/5xx, console or page errors during the whole session', () => {
