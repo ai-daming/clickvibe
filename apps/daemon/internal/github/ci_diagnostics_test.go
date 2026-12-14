@@ -299,6 +299,8 @@ func TestCIDiagnosticsReadRetry(t *testing.T) {
 			wantErr: "HTTP 503", wantErrIs: context.DeadlineExceeded, wantTrace: "pr view"},
 		{name: "HTTP 429 then EOF vetoes retry", fails: -1, stderr: "gh: HTTP 429 Too Many Requests, then EOF", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
 			wantErr: "HTTP 429", wantTrace: "pr view"},
+		{name: "HTTP/2 429 spelling vetoes retry", fails: -1, stderr: "gh: HTTP/2 429 Too Many Requests, then EOF", delays: [2]time.Duration{time.Millisecond, time.Millisecond},
+			wantErr: "HTTP/2 429", wantTrace: "pr view"},
 		{name: "overflowing transient stderr stays one shot", fails: -1, stderr: transientStderr + strings.Repeat(" pad", 2400), delays: [2]time.Duration{time.Millisecond, time.Millisecond},
 			wantErr: "HTTP 503", wantTrace: "pr view"},
 		{name: "hidden 403 behind transient keyword never replays", fails: -1,
