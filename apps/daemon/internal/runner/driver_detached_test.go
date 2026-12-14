@@ -821,6 +821,63 @@ func TestDetachedUnitClaudeStructuredVerdictReconstruction(t *testing.T) {
 	}
 }
 
+func TestDetachedUnitClaudeModelLimitResultClassification(t *testing.T) {
+	cases := []struct {
+		name      string
+		result    string
+		wantTyped bool
+	}{
+		{
+			name:      "replayed rate limit envelope",
+			result:    `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`,
+			wantTyped: true,
+		},
+		{
+			name:   "replayed 1308 quota",
+			result: `Request rejected (429) · [1308][您的账户已达到 5 小时的使用上限]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := feedReplayDriver(t, "claude", &claudeProtocol{}, 3)
+			if err := d.feedReplay([]shim.Frame{
+				stdinFrame(1, `{"type":"user","session_id":"cl-1","uuid":"u-1","message":{"role":"user","content":"review"}}`),
+				outFrame(3, `{"type":"result","session_id":"cl-1","result":`+claudeQuoteJSON(tc.result)+`,"user_message_uuid":"u-1","queued_turn_count":0,"is_error":true}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d.queueMu.Lock()
+			defer d.queueMu.Unlock()
+			var finished *SessionEvent
+			for i := range d.queue {
+				if d.queue[i].Kind == SessionTurnFinished {
+					finished = &d.queue[i]
+				}
+			}
+			if finished == nil || finished.SourceSeq != 3 {
+				t.Fatalf("replayed Claude terminal = %+v, want SourceSeq 3", finished)
+			}
+			var signal interface {
+				error
+				ReviewerRetryNotBefore() time.Time
+			}
+			typed := errors.As(finished.Err, &signal)
+			if typed != tc.wantTyped {
+				t.Fatalf("replayed typed error = %v (typed=%t), want typed=%t", finished.Err, typed, tc.wantTyped)
+			}
+			if !tc.wantTyped {
+				return
+			}
+			if finished.Err.Error() != claudeRateLimitCause {
+				t.Fatalf("replayed typed error = %q, want fixed %q", finished.Err, claudeRateLimitCause)
+			}
+			if !signal.ReviewerRetryNotBefore().IsZero() {
+				t.Fatalf("replayed retry hint = %v, want zero without timing", signal.ReviewerRetryNotBefore())
+			}
+		})
+	}
+}
+
 // waitRelayClosed asserts the local event relay was unwound: the events
 // channel closes without delivering further events.
 func waitRelayClosed(t *testing.T, d *stdioDriver) {

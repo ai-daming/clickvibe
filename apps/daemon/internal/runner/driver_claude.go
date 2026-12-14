@@ -7,16 +7,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 type claudeProtocol struct {
-	sessionID  string
-	state      string
-	pending    []string
-	resultSeen bool
-	resultErr  error
+	sessionID        string
+	state            string
+	pending          []string
+	assistantFailure string
+	resultSeen       bool
+	resultErr        error
 }
 
 func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
@@ -56,7 +58,7 @@ func (p *claudeProtocol) init(ctx context.Context, d *stdioDriver) error {
 func (p *claudeProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTurn, text string) error {
 	id := uuid.NewString()
 	d.mu.Lock()
-	p.state, p.pending, p.resultSeen, p.resultErr = "", []string{id}, false, nil
+	p.state, p.pending, p.assistantFailure, p.resultSeen, p.resultErr = "", []string{id}, "", false, nil
 	d.mu.Unlock()
 	return p.writeUser(ctx, d, text, id)
 }
@@ -177,6 +179,10 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 				detail = strings.Join(result.Errors, " ")
 			}
 			p.resultErr = turn.parse.executionError(detail)
+			if limit := claudeResultModelLimitErrorWithFailure(raw, p.assistantFailure, time.Now()); limit != nil {
+				p.resultErr = limit
+			}
+			p.assistantFailure = ""
 		}
 		if !ev.IsError && d.config.claudeOutputSchema != "" {
 			turn.parse.text = ""
@@ -192,6 +198,11 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 			return
 		}
 	} else if ev.Type == "assistant" {
+		if p.assistantFailure == "" {
+			if failure, ok := claudeScalar(ev.Error); ok {
+				p.assistantFailure = strings.ToLower(failure)
+			}
+		}
 		_ = turn.parse.consume(ev, Hooks{})
 	}
 	if ev.Type == "system" && ev.Subtype == "session_state_changed" {
