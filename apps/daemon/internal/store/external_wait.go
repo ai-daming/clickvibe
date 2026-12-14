@@ -108,6 +108,16 @@ type WaitEpisode struct {
 	NoticeAt      time.Time `json:"notice_at"`
 	PeerWait      bool      `json:"peer_wait,omitempty"`
 	NoticeGithub  string    `json:"notice_github,omitempty"`
+	// ModelRetryAttempts and ModelFirstFailedAt carry the independent
+	// Reviewer's temporary model-limit budget (issue #516) across parks:
+	// a generic park — including an unrelated GitHub wait between two model
+	// failures — preserves them, so the bounded model retry deadline and
+	// attempt count survive restarts, admissions and intervening waits.
+	// ModelNotBefore persists an explicit provider retry instant; retry_now
+	// cannot advance the due gate before it.
+	ModelRetryAttempts int       `json:"model_retry_attempts,omitempty"`
+	ModelFirstFailedAt time.Time `json:"model_first_failed_at,omitempty"`
+	ModelNotBefore     time.Time `json:"model_not_before,omitempty"`
 }
 
 // WaitNoticeGithubCommentID returns the delivered GitHub comment id
@@ -341,6 +351,9 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		episode.FirstFailedAt = previous.FirstFailedAt
 		episode.NoticeAt = previous.NoticeAt
 		episode.NoticeGithub = previous.NoticeGithub
+		episode.ModelRetryAttempts = previous.ModelRetryAttempts
+		episode.ModelFirstFailedAt = previous.ModelFirstFailedAt
+		episode.ModelNotBefore = previous.ModelNotBefore
 	} else {
 		episode.FirstFailedAt = park.FailedAt
 	}
@@ -397,6 +410,85 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 	return current, nil
 }
 
+// ExternalWaitParkReview is the review model-wait park (issue #516): the
+// task is parked on the ordinary queued state with resume_state=reviewing
+// so the due admission re-enters the ordinary review entry gates, and the
+// wait episode's Class is WaitClassWaitable so every generic wait consumer
+// (overlay projection, notices, recovery guidance) renders the same
+// temporary-wait semantics as any other parked failure. The reason is the
+// caller's bounded, redacted single line naming the retry instant.
+type ExternalWaitParkReview struct {
+	ReviewBinding
+	RunID       int64
+	Reason      string
+	FailedAt    time.Time
+	NextAttempt time.Time
+	// ProviderNotBefore freezes an explicit provider retry instant into the
+	// episode; zero keeps ordinary retry-now semantics.
+	ProviderNotBefore time.Time
+}
+
+// ParkExternalWaitReview parks a reviewing task on the temporary
+// model-limit wait inside the caller's transaction, after FinishRun. The
+// caller's current snapshot must still own the task (revision and
+// execution generation match; state reviewing, no pending effect), so a
+// concurrent claim, cancel or human takeover turns the park into a benign
+// conflict. The park carries the wait episode with the caller's already
+// persisted attempt budget, preserving FirstFailedAt so the finite total
+// deadline survives restarts and admissions.
+func (tx *Tx) ParkExternalWaitReview(expected Task, park ExternalWaitParkReview, attempts int) (Task, error) {
+	if expected.State != Reviewing || expected.PendingEffect != "" || park.NextAttempt.IsZero() || park.FailedAt.IsZero() {
+		return expected, ErrConflict
+	}
+	if park.Reason == "" {
+		return expected, fmt.Errorf("external wait review park requires the redacted reason")
+	}
+	next := boundWaitCause(park.Reason)
+	episode := WaitEpisode{
+		Class:              WaitClassWaitable,
+		CauseKey:           "reviewer_rate_limit",
+		Reason:             next,
+		Phase:              Reviewing,
+		Attempts:           attempts + 1,
+		FirstFailedAt:      park.FailedAt,
+		ModelRetryAttempts: attempts + 1,
+		ModelFirstFailedAt: park.FailedAt,
+		ModelNotBefore:     park.ProviderNotBefore,
+	}
+	overlay := ExternalWait{
+		Phase:         Reviewing,
+		Class:         WaitClassWaitable,
+		Reason:        next,
+		Attempts:      episode.Attempts,
+		FirstFailedAt: park.FailedAt,
+		NextAttemptAt: park.NextAttempt,
+	}
+	current := expected
+	current.ExternalWait = &overlay
+	current.WaitEpisode = &episode
+	current.WaitDue = park.NextAttempt
+	current.State = Queued
+	current.ResumeState = Reviewing
+	current.ReconcileAction = reconcile.Resume
+	if err := tx.SaveTask(&current); err != nil {
+		return current, err
+	}
+	return current, nil
+}
+
+// ParkExternalWaitReview parks a reviewing task on the temporary
+// model-limit wait in its own transaction, on top of the same
+// revision/execution-generation guard the generic park applies.
+func (s *Store) ParkExternalWaitReview(ctx context.Context, expected Task, park ExternalWaitParkReview, attempts int) (Task, error) {
+	var parked Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		parked, err = tx.ParkExternalWaitReview(expected, park, attempts)
+		return err
+	})
+	return parked, err
+}
+
 // ParkExternalWait parks an active task onto an external failure in its own
 // transaction. The expected snapshot must carry the revision and execution
 // generation the caller verified; a conflict means the row moved and the
@@ -425,10 +517,34 @@ func (tx *Tx) RetryExternalWait(id string, now time.Time) (Task, error) {
 	if task.ExternalWait == nil || task.WaitDue.IsZero() {
 		return Task{}, ErrConflict
 	}
+	// An explicit persisted provider deadline for the Reviewer model wait
+	// (issue #516) bounds retry-now: the due gate may not move before it.
+	// Generic waits and model waits without a provider hint keep the
+	// ordinary retry-now semantics.
+	if episode := task.WaitEpisode; episode != nil && episode.ModelNotBefore.After(now) {
+		return task, &ReviewRetryNotBeforeError{NotBefore: episode.ModelNotBefore}
+	}
 	task.ExternalWait.NextAttemptAt = now
 	task.WaitDue = now
 	return task, tx.SaveTask(&task)
 }
+
+// ReviewRetryNotBeforeError refuses a manual retry-now advance before the
+// persisted explicit provider deadline of a Reviewer model wait. It wraps
+// ErrConflict — the existing 409 class — and its single-line message names
+// the phase, the bounded provider instant and the actions that remain
+// valid for the parked wait (automatic resume, the wait's guarded cancel).
+type ReviewRetryNotBeforeError struct {
+	NotBefore time.Time
+}
+
+func (e *ReviewRetryNotBeforeError) Error() string {
+	return "Code review temporary model limit wait: the provider's explicit retry instant (" +
+		e.NotBefore.UTC().Format(time.RFC3339) + ") has not been reached yet, so an early retry is unavailable. " +
+		"The review resumes automatically at that instant, or the task can be cancelled through the wait\u0027s guarded cancel."
+}
+
+func (e *ReviewRetryNotBeforeError) Unwrap() error { return ErrConflict }
 
 // RetryExternalWait advances one currently waiting task's next attempt to
 // now in its own transaction.

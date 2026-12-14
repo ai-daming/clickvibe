@@ -24,6 +24,9 @@ var chatActions = map[string]string{
 }
 
 func viewActions(r record) []string {
+	if r.Status == statusCompleted && r.SpecStatus == store.SpecQuestion && r.IssueEdit != nil && r.IssueEdit.Authorization == "" {
+		return []string{"approve_issue_edit"}
+	}
 	if r.Writing {
 		return nil
 	}
@@ -49,9 +52,36 @@ func viewActions(r record) []string {
 	}
 }
 
+func resetReusedIssue(r *record, row *store.IntakeRow) {
+	r.IssueKey, r.IssueURL, r.DuplicateChoice, r.Error = "", "", "", ""
+	r.IssueReused = false
+	r.ApprovedID, r.ApprovedRevision, r.Pending = "", 0, ""
+	r.SpecStatus, r.SpecSummary, r.SpecQuestion = "", "", ""
+	r.BindingConflict, row.NextAt = true, 0
+	offer(r, statusAwaitingDuplicate, "这个 Issue 已绑定到其他会话。仍需建单时请回复「新建」，也可以取消当前需求。")
+}
+
 func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 	if r.Origin == nil || in.Actor == "" {
 		return ErrInvalid
+	}
+	if in.Kind == "artifact_receipt" {
+		if !bearer || in.Actor != r.Origin.Requester || len(in.Decisions) != 0 || in.ReplacesMessageID != "" {
+			return store.ErrConflict
+		}
+		return r.applyArtifactReceipt(in)
+	}
+	if !validPlatformAnchor(in.ReplacesMessageID) {
+		return ErrInvalid
+	}
+	if len(in.Decisions) > 0 || in.ReplacesMessageID != "" {
+		if r.Writing || r.Status == statusWriteUnknown || isTerminal(r.Status) {
+			return store.ErrConflict
+		}
+		if err := r.applyEvidence(in); err != nil {
+			return err
+		}
+		return addDiscussionInput(r, row, in, bearer)
 	}
 	switch in.Kind {
 	case "delivered":
@@ -66,12 +96,14 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 		if r.DeliveredMessageID == "" {
 			r.DeliveredMessageID = in.DeliveredMessageID
 		}
+		r.appendDecision(DecisionRecord{Kind: decisionReceipt, Basis: in.ID, Actor: in.Actor, DeliveryID: in.DeliveryID, DeliveredMessageID: r.DeliveredMessageID})
 		return nil
 	case "bound":
 		if !bearer || in.Actor != r.Origin.Requester || r.Status != statusCompleted || r.IssueKey == "" {
 			return store.ErrConflict
 		}
 		r.Bound = true
+		r.recordDecision(decisionExternal, "", 0, in.ID, in.Actor)
 		return nil
 	case "binding_conflict":
 		if !bearer || !strings.HasPrefix(r.Origin.Connector, "feishu:") || in.Actor != r.Origin.Requester || r.Bound ||
@@ -79,11 +111,7 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 			r.DuplicateNumber <= 0 || r.IssueKey == "" {
 			return store.ErrConflict
 		}
-		r.IssueKey, r.IssueURL, r.DuplicateChoice, r.Error = "", "", "", ""
-		r.IssueReused = false
-		r.ApprovedID, r.ApprovedRevision, r.Pending = "", 0, ""
-		r.BindingConflict, row.NextAt = true, 0
-		offer(r, statusAwaitingDuplicate, "这个 Issue 已绑定到其他飞书话题。仍需建单时请回复「新建」，也可以取消当前需求。")
+		resetReusedIssue(r, row)
 		return nil
 	}
 	if r.Writing || r.Status == statusWriteUnknown || isTerminal(r.Status) {
@@ -131,6 +159,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	if bytes > 56<<20 {
 		return ErrInvalid
 	}
+	// Park the still-usable offer or approval before the follow-up clears
+	// the live state, so an unchanged-scope analysis can restore it.
+	r.captureProposal()
 	branch, selected, malformed := intakeagent.ParseTargetBranch(in.Text)
 	if selected {
 		if in.Actor != r.Origin.Requester {
@@ -141,6 +172,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		}
 		r.Branch, r.ExplicitBranch = branch, branch != ""
 		r.Preflight, r.PreflightAt = false, 0
+		// A branch switch retires the parked proposal: its offer or
+		// approval was made for the previous target.
+		r.Proposal = proposalSnapshot{}
 	} else if r.Status == statusAwaitingPreflight {
 		if in.Actor != r.Origin.Requester || (bearer && !r.followsDelivery(in)) {
 			return store.ErrConflict
@@ -160,6 +194,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	// approval, so no later approval can ever send the old persisted body.
 	clearCreateJournal(r)
 	r.Revision++
+	r.SpecRevision++
+	r.UnanalyzedInputs++
+	r.markMaterialVersions(in)
 	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
 	r.ApprovedID, r.ApprovedRevision = "", 0
 	r.DuplicateNumber, r.DuplicateChoice = 0, ""
@@ -184,6 +221,16 @@ func (r record) followsDelivery(in Input) bool {
 // scope. An empty parent is an ordinary same-thread reply — and the only
 // form legacy bridges send — and stays usable.
 func confirmsCurrentPrompt(r *record, in Input) bool {
+	for _, message := range r.Messages {
+		if message.ID != r.DeliveryID || message.Role != intakeagent.RoleAssistant {
+			continue
+		}
+		for _, file := range message.Attachments {
+			if file.DeliveryState != "" && file.DeliveryState != ArtifactDelivered {
+				return false
+			}
+		}
+	}
 	return in.ParentMessageID == "" || in.ParentMessageID == r.DeliveredMessageID
 }
 
@@ -193,11 +240,22 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 	}
 	switch in.Kind {
 	case "confirm":
+		if in.CreateOnly && !r.SpecEnabled {
+			return ErrInvalid
+		}
 		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) ||
 			!confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict
 		}
+		if _, err := publicationKeys(*r, in.PublishMaterialIDs); err != nil {
+			return err
+		}
+		r.PublishMaterialIDs = append([]string(nil), in.PublishMaterialIDs...)
+		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		r.Pending = pendingSummary
+		r.ScopeRevision++
+		r.SpecRevision++
+		r.authorizeScope(in.ID, in.Actor)
 	case "reuse", "new":
 		if r.Status != statusAwaitingDuplicate || r.DuplicateNumber <= 0 || (in.Kind == "reuse" && r.BindingConflict) ||
 			(bearer && !r.followsDelivery(in)) {
@@ -205,6 +263,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.DuplicateChoice = in.Kind
 		r.BindingConflict = false
+		r.authorizeScope(in.ID, in.Actor)
 		r.Pending = pendingSummary
 		if in.Kind == "reuse" {
 			r.Pending = pendingReuse
@@ -215,7 +274,11 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.Status, r.Pending, r.Error = statusCancelled, "", ""
 		r.ApprovedID, r.ApprovedRevision = "", 0
+		r.Proposal = proposalSnapshot{}
 		clearCreateJournal(r)
+		if id, ok := r.activeAuthorization(); ok {
+			r.revokeDecision(id, in.ID, in.Actor)
+		}
 		r.clearOffer()
 		row.NextAt = 0
 		return nil
@@ -239,6 +302,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		in.Text = map[string]string{"confirm": "确认建单", "reuse": "沿用", "new": "新建"}[in.Kind]
 	}
 	r.Messages = append(r.Messages, inputMessage(in))
+	r.UnanalyzedInputs = 0
 	r.ApprovedID, r.ApprovedRevision = in.ID, r.Revision
 	r.Status, r.Error, r.Attempts = statusProcessing, "", 0
 	r.clearOffer()

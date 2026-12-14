@@ -110,6 +110,10 @@ func Open(path string, retention int) (*Store, error) {
 		_ = s.Close()
 		return nil, fmt.Errorf("sqlite did not enter WAL mode: %s", mode)
 	}
+	if _, err := s.db.Exec(`UPDATE task_specs SET status='pending',generation=generation+1 WHERE status='analyzing'`); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("recover interrupted spec analysis: %w", err)
+	}
 	return s, nil
 }
 

@@ -104,7 +104,7 @@ func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch s
 }
 
 func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := makeAgentRequest(o, r, repo)
+	req, cleanup, err := s.prepareModelRequest(ctx, o, row, r, repo, nil)
 	if err != nil {
 		return s.failRead(ctx, row, "准备需求材料", err, false)
 	}
@@ -115,30 +115,56 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	}
 	obs := newRunObserver()
 	req.Observe = obs.receive
+	reads := []intakeagent.Request{req}
 	result, err := intakeagent.Discuss(ctx, o.Agent, req)
+	if err == nil && result.MaterialIDs != nil {
+		var release func()
+		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
+		defer release()
+		if err == nil {
+			req.Observe = obs.receive
+			reads = append(reads, req)
+			result, err = intakeagent.Discuss(ctx, o.Agent, req)
+			if err == nil && result.MaterialIDs != nil {
+				err = errors.New("补读后仍缺少结论，请指明待核对的材料")
+			}
+		}
+	}
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
 	}
-	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+	batch := s.prepareArtifacts(ctx, row, r, result.Artifacts)
+	_, err = s.mutateTx(ctx, row, func(tx *store.Tx, row *store.IntakeRow, r *record) error {
 		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
 		row.NextAt = 0
+		if err := r.notePreparedMaterials(tx, *row, reads); err != nil {
+			return err
+		}
 		switch {
 		case result.Intent == intakeagent.IntentAlreadySatisfied:
 			offerPreflight(r, result)
-		case result.ScopeRestatement != "":
-			text := strings.TrimSpace(intakeagent.SanitizeSecretsKeepLinks(result.ScopeRestatement))
+		case result.Intent == intakeagent.IntentSupplement &&
+			!result.ScopeUnchanged && result.ScopeRestatement != "":
+			override := ""
 			if r.ExplicitBranch {
-				text = "【目标分支】" + r.Branch + "\n" + text
+				override = r.Branch
 			}
-			const prompt = "\n\n请核对以上范围，确认后回复「确认建单」。"
-			offer(r, statusAwaitingConfirmation, limitText(text, 3500-utf8.RuneCountInString(prompt))+prompt)
+			offerText := intakeagent.DiscussionOffer(override, result)
+			if r.SpecEnabled && r.Origin != nil && strings.HasPrefix(r.Origin.Connector, "feishu:") {
+				offerText += "\n回复「确认建单」会在规格就绪后按项目策略安排实施；若只需要 Issue，请回复「确认只建单」。"
+			}
+			const overlongNote = "\n（范围说明过长，本轮未完整展示范围，也未进入建单确认；可继续补充。）"
+			if utf8.RuneCountInString(offerText) > 3500 {
+				appendAssistant(r, limitText(intakeagent.PlainReply(result.Reply), 3500-utf8.RuneCountInString(overlongNote))+overlongNote)
+				break
+			}
+			offer(r, statusAwaitingConfirmation, offerText)
 		default:
-			if strings.TrimSpace(result.Reply) != "" {
-				appendAssistant(r, result.Reply)
-			}
+			appendAssistant(r, intakeagent.PlainReply(result.Reply))
 		}
-		return nil
+		resolveDiscussionScope(r, row, result.ScopeUnchanged)
+		return batch.attach(tx, *row, r)
 	})
 	return err
 }
@@ -190,7 +216,7 @@ func offer(r *record, status, text string) {
 }
 
 func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := makeAgentRequest(o, r, repo)
+	req, cleanup, err := s.prepareModelRequest(ctx, o, row, r, repo, nil)
 	if err != nil {
 		return s.failRead(ctx, row, "准备建单材料", err, false)
 	}
@@ -206,11 +232,25 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	obs := newRunObserver()
 	req.Observe = obs.receive
 	result, err := intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+	if err == nil && result.MaterialIDs != nil {
+		var release func()
+		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
+		defer release()
+		if err == nil {
+			req.Observe = obs.receive
+			result, err = intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+		}
+	}
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
-		return s.failRead(ctx, row, "建单摘要", err, intakeagent.Retryable(err))
+		return s.failRead(ctx, row, "建单摘要（尚未创建 Issue，可从本步继续）", err, intakeagent.Retryable(err))
 	}
 	if result.Intent != intakeagent.IntentComplete || result.Draft == nil {
+		if (result.Intent != intakeagent.IntentUnclear || strings.TrimSpace(result.Reply) == "") &&
+			result.Intent != intakeagent.IntentAlreadySatisfied {
+			return s.failRead(ctx, row, "建单摘要（尚未创建 Issue，可从本步继续）",
+				errors.New("建单摘要结果不完整"), false)
+		}
 		_, err := s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 			row.NextAt = 0
 			r.Status, r.Error, r.Pending = statusCollecting, "", ""
@@ -235,7 +275,12 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	if r.ExplicitBranch && r.Branch != repo.BaseBranch {
 		override = r.Branch
 	}
-	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), publishFiles(req))
+	files, release, err := s.preparePublication(ctx, o, row, r, repo, r.PublishMaterialIDs)
+	if err != nil {
+		return s.failRead(ctx, row, "核对获准发布的图片", err, false)
+	}
+	defer release()
+	return s.createIssue(ctx, o, row, r, repo, result.Draft.Title, intakeagent.BuildIssueBody(result.Draft, override), files)
 }
 
 func (s *Service) checkDuplicate(ctx context.Context, o WorkerOptions, row store.IntakeRow, repo config.Repo, draft *intakeagent.Draft) (bool, store.IntakeRow, error) {

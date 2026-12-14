@@ -40,11 +40,12 @@ const (
 
 // Turn is one inbound user message in a debounced batch.
 type Turn struct {
-	MessageID    string
-	SenderOpenID string
-	Text         string
-	CreatedAt    time.Time
-	Attachments  []AttachmentRef
+	MaterialReads []MaterialRead
+	MessageID     string
+	SenderOpenID  string
+	Text          string
+	CreatedAt     time.Time
+	Attachments   []AttachmentRef
 	// Role marks the sender's role in this intake: "requester" for the
 	// person the request belongs to, anything else (or empty) for other
 	// group members. Set by the service, never by the model.
@@ -56,6 +57,14 @@ type Turn struct {
 	// user turns both sent and admitted strictly after the matching durable
 	// delivery receipt. Validation also checks requester authorship.
 	AfterPreflight bool
+}
+
+type MaterialRead struct {
+	Index      int
+	Locator    string
+	Partial    bool
+	Unread     bool
+	Transcript string
 }
 
 // AttachmentRef points at a local, already-downloaded file.
@@ -85,9 +94,11 @@ type Request struct {
 	// PendingPreflight is Go-only context: true while a persisted preflight
 	// (already_satisfied) notice is awaiting the requester's closure or the
 	// uncovered difference. It gates the stricter pending validation rules.
-	PendingPreflight bool
-	phase            intakePhase
-	checkRepo        bool
+	PendingPreflight  bool
+	MaterialDirectory []string
+	RecordEvidence    []string
+	phase             intakePhase
+	checkRepo         bool
 	// explicitBranch requires a fresh remote ref before using the snapshot.
 	explicitBranch bool
 	authority      summaryAuthority
@@ -165,6 +176,15 @@ type Result struct {
 	// pending complete; forbidden everywhere else.
 	PreflightDifferenceMessageID string `json:"preflight_difference_message_id,omitempty"`
 	PreflightDifference          string `json:"preflight_difference,omitempty"`
+	// Investigate asks the runner for a read-only snapshot round; discussion
+	// only, forbidden on the summary result.
+	Investigate bool `json:"investigate,omitempty"`
+	// ScopeUnchanged marks a discussion reply that only explains or repeats
+	// existing material with no substantive scope impact; it never carries a
+	// scope restatement and can never authorize issue creation.
+	ScopeUnchanged bool       `json:"scope_unchanged,omitempty"`
+	MaterialIDs    []string   `json:"material_ids,omitempty"`
+	Artifacts      []Artifact `json:"artifacts,omitempty"`
 }
 
 type Observation struct {
@@ -221,9 +241,9 @@ func validIntent(s string) bool {
 //     duplicate instructions.
 //   - Every other intent must not carry preflight evidence.
 //   - While a preflight notice is pending, complete requires a nonblank
-//     business difference that is an exact verbatim excerpt of a requester
-//     turn annotated AfterPreflight positioned at or before the decision
-//     turn; straightforward generic authorization-only phrases — single
+//     business difference paraphrased from a requester turn annotated
+//     AfterPreflight positioned at or before the decision turn;
+//     straightforward generic authorization-only phrases — single
 //     go-ahead formulas or punctuation-joined combinations of them — are
 //     refused (narrow static matching, no broad NLP), while the semantic
 //     sufficiency of the difference stays the model's judgment. The
@@ -327,27 +347,31 @@ func isWindowsDrivePath(p string) bool {
 // must point at a requester turn annotated AfterPreflight positioned at or
 // before the decision turn (the cited turn may be an earlier handled
 // clarification while the decision turn carries the current authorization
-// to create), and the difference itself must be the exact nonblank excerpt
-// of that cited message. This ties the claimed difference to real requester
-// provenance so a generic go-ahead turn cannot back an invented one; whether
-// the excerpted business difference truly leaves the preflight conclusion
-// uncovered remains the model's judgment.
+// to create). When the cited turn is a target branch directive, only its
+// business body past the directive line can ground a difference: an empty
+// body, a generic go-ahead body or a scope-confirmation body backs no
+// difference at all, however the model paraphrases it. Whether the
+// difference truly leaves the preflight conclusion uncovered remains the
+// model's judgment.
 func preflightCitation(res Result, req Request) error {
 	cited, err := locatePreflightCitation(res, req)
 	if err != nil {
 		return err
 	}
 	diff := strings.TrimSpace(res.PreflightDifference)
-	if !strings.Contains(cited.Text, diff) {
-		return errors.New("pending complete difference must be copied verbatim from the cited requester message")
-	}
-	if _, selected, _ := parseTargetBranch(cited.Text); selected {
-		line, _, _ := strings.Cut(strings.TrimSpace(cited.Text), "\n")
+	source := strings.TrimSpace(cited.Text)
+	if _, selected, _ := parseTargetBranch(source); selected {
+		line, _, _ := strings.Cut(source, "\n")
 		if strings.Contains(line, diff) {
 			return errors.New("target branch selection is only an Intake instruction")
 		}
+		_, body, _ := strings.Cut(source, "\n")
+		body = strings.TrimSpace(body)
+		if body == "" || isGenericAuthorizationExcerpt(body) || scopeConfirmation(body) {
+			return errors.New("a target branch directive without business content backs no difference")
+		}
 	}
-	if scopeConfirmation(cited.Text) || isGenericAuthorizationExcerpt(diff) {
+	if scopeConfirmation(cited.Text) || isGenericAuthorizationExcerpt(cited.Text) || isGenericAuthorizationExcerpt(diff) {
 		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")
 	}
 	return nil

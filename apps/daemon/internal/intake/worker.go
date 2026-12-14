@@ -64,6 +64,7 @@ func (s *Service) Run(ctx context.Context, o WorkerOptions) {
 	defer ticker.Stop()
 	for {
 		s.runDue(ctx, o)
+		s.runSpec(ctx, o)
 		select {
 		case <-ctx.Done():
 			return
@@ -107,21 +108,45 @@ func (s *Service) runDue(ctx context.Context, o WorkerOptions) {
 // mutate applies an observation only to the exact state that was observed.
 // The check and update run inside the same SQLite transaction.
 func (s *Service) mutate(ctx context.Context, expected store.IntakeRow, update func(*store.IntakeRow, *record) error) (store.IntakeRow, error) {
+	return s.mutateTx(ctx, expected, func(_ *store.Tx, row *store.IntakeRow, rec *record) error {
+		return update(row, rec)
+	})
+}
+
+func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update func(*store.Tx, *store.IntakeRow, *record) error) (store.IntakeRow, error) {
 	var result store.IntakeRow
 	err := s.DB.Change(ctx, func(tx *store.Tx) error {
 		row, err := tx.Intake(expected.ID)
 		if err != nil {
 			return err
 		}
-		if row.NextAt != expected.NextAt || !bytes.Equal(row.Data, expected.Data) {
+		if row.NextAt != expected.NextAt || (!bytes.Equal(row.Data, expected.Data) && !onlyBufferedInputsChanged(expected, row)) {
 			return store.ErrConflict
 		}
 		r, err := unpack(row)
 		if err != nil {
 			return err
 		}
-		if err := update(&row, &r); err != nil {
+		wasLinked := r.IssueKey != ""
+		if err := update(tx, &row, &r); err != nil {
 			return err
+		}
+		if r.SpecEnabled && !r.Writing && r.Status != statusWriteUnknown {
+			if err := r.settleSupplements(&row); err != nil {
+				return err
+			}
+			if !wasLinked && r.IssueKey != "" {
+				r.SpecRevision = max(1, r.SpecRevision)
+				err := tx.BindSpec(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly)
+				if r.IssueReused && errors.Is(err, store.ErrConflict) {
+					resetReusedIssue(&r, &row)
+				} else if err != nil {
+					return err
+				} else {
+					r.SpecStatus = store.SpecPending
+					r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
+				}
+			}
 		}
 		if err := pack(&row, r); err != nil {
 			return err

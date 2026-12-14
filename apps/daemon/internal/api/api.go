@@ -126,6 +126,12 @@ func New(opts Options) http.Handler {
 	registerControl("POST /api/v1/intakes/{id}/inputs", s.handleAddIntakeInput)
 	registerControl("POST /api/v1/intakes/{id}/reconcile", s.handleReconcileIntake)
 	registerControl("GET /api/v1/intakes/pending", s.handleIntakePending)
+	registerControl("POST /api/v1/intake-materials", s.handleUploadIntakeMaterial)
+	registerControl("GET /api/v1/intake-materials", s.handleIntakeMaterialOperation)
+	registerControl("POST /api/v1/intakes/{id}/materials", s.handleUploadSessionMaterial)
+	registerControl("GET /api/v1/intakes/{id}/materials", s.handleListSessionMaterials)
+	registerControl("GET /api/v1/intakes/{id}/materials/{mid}", s.handleGetSessionMaterial)
+	registerControl("GET /api/v1/intakes/{id}/materials/{mid}/content", s.handleGetSessionMaterialContent)
 	// Board observation (issue #484): read-only views over the persisted
 	// board history for the Web Console. Separate from the Agent channel
 	// /api/v1/board/posts, which the daemon routing serves from the board

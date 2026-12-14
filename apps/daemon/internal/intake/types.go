@@ -31,13 +31,21 @@ type Origin struct {
 
 // Attachment is a single inbound file carried alongside an input.
 type Attachment struct {
-	Name        string `json:"name"`
-	ContentType string `json:"content_type"`
-	DataBase64  string `json:"data_base64,omitempty"`
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
+	Name               string `json:"name"`
+	ContentType        string `json:"content_type"`
+	DataBase64         string `json:"data_base64,omitempty"`
+	ID                 string `json:"id,omitempty"`
 }
 
 // Input is an inbound message from a connector.
 type Input struct {
+	PublishMaterialIDs []string `json:"publish_material_ids,omitempty"`
+	ArtifactID         string   `json:"artifact_id,omitempty"`
+	DeliveryState      string   `json:"delivery_state,omitempty"`
+	CreateOnly         bool     `json:"create_only,omitempty"`
+
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
 	Actor      string `json:"actor"`
@@ -53,8 +61,14 @@ type Input struct {
 	// delivered callback confirms, reported by the Feishu bridge from its
 	// own send receipt. Both anchor fields are optional and omitted when
 	// empty so digests of legacy bridge payloads stay stable.
-	DeliveredMessageID string       `json:"delivered_message_id,omitempty"`
-	Attachments        []Attachment `json:"attachments"`
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
+	// ReplacesMessageID names an earlier message of the same requester that
+	// this input explicitly corrects or supersedes.
+	ReplacesMessageID string `json:"replaces_message_id,omitempty"`
+	// Decisions carries optional part-level choices or revocations attached
+	// to this message; they only record evidence and never authorize.
+	Decisions   []DecisionInput `json:"decisions,omitempty"`
+	Attachments []Attachment    `json:"attachments"`
 }
 
 // Create is the intake request envelope.
@@ -72,6 +86,14 @@ type Message struct {
 	Actor       string       `json:"actor"`
 	SentAt      int64        `json:"sent_at"`
 	Attachments []Attachment `json:"attachments"`
+	// Sequence numbers transcript turns from 1 in accounting order,
+	// assistant messages included; it is derived for records stored
+	// before this field existed.
+	Sequence int64 `json:"sequence"`
+	// ParentMessageID is the message this turn explicitly quotes or
+	// answers; ReplacesMessageID is the earlier message it corrects.
+	ParentMessageID   string `json:"parent_message_id,omitempty"`
+	ReplacesMessageID string `json:"replaces_message_id,omitempty"`
 }
 
 // Run is one persisted backend attempt of a lifecycle phase. Configured
@@ -95,6 +117,12 @@ type Run struct {
 
 // Session is the public view of an intake conversation.
 type Session struct {
+	SpecEnabled  bool   `json:"spec_enabled,omitempty"`
+	SpecStatus   string `json:"spec_status,omitempty"`
+	SpecSummary  string `json:"spec_summary,omitempty"`
+	SpecQuestion string `json:"spec_question,omitempty"`
+	CreateOnly   bool   `json:"create_only,omitempty"`
+
 	ID          string    `json:"id"`
 	Repo        string    `json:"repo"`
 	Status      string    `json:"status"`
@@ -110,14 +138,27 @@ type Session struct {
 	// Runs records per-attempt backend telemetry, newest last. Sessions
 	// persisted before this field decode with a nil value.
 	Runs []Run `json:"runs,omitempty"`
+	// ScopeRevision versions the last confirmed business scope and moves
+	// only on a new authorization; SpecRevision versions the effective
+	// spec input. Both move independently of Revision.
+	ScopeRevision int64 `json:"scope_revision"`
+	SpecRevision  int64 `json:"spec_revision"`
+	// UnanalyzedInputs counts inputs parked for analysis and
+	// PendingMaterials counts unverified material versions; both block a
+	// stale result from passing SpecInputCurrent.
+	UnanalyzedInputs int              `json:"unanalyzed_inputs,omitempty"`
+	PendingMaterials int              `json:"pending_materials,omitempty"`
+	Decisions        []DecisionRecord `json:"decisions,omitempty"`
+	Materials        []MaterialEntry  `json:"materials,omitempty"`
 }
 
 // Service wires intake handling to persistent storage and repo resolution.
 type Service struct {
-	DB          *store.Store
-	Resolve     func(context.Context, string) (config.Repo, error)
-	LookupIssue IssueLookup
-	Scan        func(string)
+	DB              *store.Store
+	Resolve         func(context.Context, string) (config.Repo, error)
+	LookupIssue     IssueLookup
+	ApplyTaskAction func(context.Context, *store.Tx, string, string, string, []byte) (store.Task, error)
+	Scan            func(string)
 }
 
 // New builds a Service over db using resolve to map repos.
@@ -127,7 +168,10 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 
 // record is the private, persisted form of a session with bookkeeping state.
 type record struct {
-	Session `json:",inline"`
+	Session            `json:",inline"`
+	PublishMaterialIDs []string        `json:"publish_material_ids,omitempty"`
+	Buffered           []bufferedInput `json:"buffered_inputs,omitempty"`
+	IssueEdit          *issueEdit      `json:"issue_edit,omitempty"`
 
 	Seen        map[string]string `json:"seen"`
 	DeliveredAt int64             `json:"delivered_at"`
@@ -181,6 +225,12 @@ type record struct {
 	OfferAt         int64  `json:"offer_at"`
 	Preflight       bool   `json:"preflight"`
 	PreflightAt     int64  `json:"preflight_at"`
+	// Requirement record bookkeeping: the parked proposal snapshot from the
+	// last usable offer or approval, the append-only decision evidence and
+	// the per-version material references. Session-level versions and the
+	// unanalyzed count live on the embedded Session; missing fields decode
+	// as unknown.
+	Proposal proposalSnapshot `json:"proposal,omitempty"`
 }
 
 // Pending kind values.
@@ -203,8 +253,18 @@ func (r *record) snapshot() *record {
 	out.Messages = make([]Message, len(r.Messages))
 	for i, m := range r.Messages {
 		m.Attachments = sanitizeAttachments(m.Attachments)
+		for index := range m.Attachments {
+			if m.Attachments[index].ID == "" && r.Messages[i].Attachments[index].DataBase64 != "" {
+				m.Attachments[index].ID = legacyMaterialID(r.ID, m.ID, index)
+			}
+		}
 		out.Messages[i] = m
 	}
+	out.UnanalyzedInputs = r.UnanalyzedInputs
+	out.Materials = copyMaterials(r.Materials)
+	out.PendingMaterials = pendingMaterials(out)
+	out.Decisions = copyDecisions(r.Decisions)
+	assignSequences(&out)
 	return &out
 }
 

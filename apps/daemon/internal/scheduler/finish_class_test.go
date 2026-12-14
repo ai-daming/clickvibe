@@ -209,11 +209,10 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 	var attempts int
 	backoff := func(n int) time.Duration {
 		attempts = n
-		if n == 1 {
-			// Far beyond the test horizon: the due gate below is exercised
-			// deterministically through RetryExternalWait, not by sleeping.
-			return time.Hour
-		}
+		// A minute-long interval for every attempt keeps the parked wait
+		// deterministically not yet due across the fixture reads below: a
+		// short real interval let a shard-load stall past the due instant
+		// admit this task into the unrelated claim's slot.
 		return time.Minute
 	}
 	finishTask(ctx, db, first,
@@ -241,12 +240,15 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 		t.Fatalf("not-yet-due wait claimed with free capacity: %+v %t %v", due, ok, err)
 	}
 
-	// Retry-now advances the due instant deterministically; the same task
-	// then returns through admission into the pinned phase, the overlay
-	// consumed, the episode kept. The unrelated claim still holds its slot,
-	// so the capacity covers both.
+	// After the due instant the same task returns through admission into the
+	// pinned phase, the overlay consumed, the episode kept. The due instant
+	// is advanced with the product's retry-now primitive instead of a
+	// wall-clock sleep, so the admission is deterministic under load; the
+	// gate and the consumption it performs are the same ones a naturally
+	// due wait passes. The unrelated claim still holds its slot, so the
+	// capacity covers both.
 	if _, err := db.RetryExternalWait(ctx, first.ID, time.Now().UTC()); err != nil {
-		t.Fatalf("retry external wait: %v", err)
+		t.Fatalf("advance the parked wait to due: %v", err)
 	}
 	reclaimed, ok, err := db.Claim(ctx, 2, []string{first.Repo})
 	if err != nil || !ok {
@@ -262,7 +264,7 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 		t.Fatalf("episode did not survive admission: %+v", reclaimed.WaitEpisode)
 	}
 
-	// The second failure parks again on attempt two with the second interval,
+	// The second failure parks again on attempt two with the same interval,
 	// continuing one and the same episode.
 	finishTask(ctx, db, reclaimed,
 		gitexec.WithFailureClass(errors.New("ls-remote: could not resolve host"), gitexec.FailureWaitable),

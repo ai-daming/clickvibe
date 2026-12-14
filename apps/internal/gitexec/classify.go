@@ -37,11 +37,22 @@ type Classified interface {
 // user-controlled text (repositories, paths, URLs) can neither forge nor veto
 // a class.
 var (
-	httpStatusRe   = regexp.MustCompile(`(?i)\bhttp ([45]\d\d)\b`)
-	urlStatusRe    = regexp.MustCompile(`(?i)\bthe requested url returned error: ([45]\d\d)\b`)
-	tunnelStatusRe = regexp.MustCompile(`(?i)\bconnect tunnel failed, response ([45]\d\d)\b`)
+	httpStatusRe = regexp.MustCompile(`(?i)\bhttp ([45]\d\d)\b`)
+	// The CLI evidence additionally names HTTP/2 statuses — the spelling gh
+	// and Go's HTTP/2 responses actually carry. Git's own records spell the
+	// status bare, so this matcher stays CLI-specific.
+	cliHTTPStatusRe = regexp.MustCompile(`(?i)\bhttp(?:/[0-9.]+)?[[:space:]]+([45]\d\d)\b`)
+	urlStatusRe     = regexp.MustCompile(`(?i)\bthe requested url returned error: ([45]\d\d)\b`)
+	tunnelStatusRe  = regexp.MustCompile(`(?i)\bconnect tunnel failed, response ([45]\d\d)\b`)
 	// A rate limit explains itself on the line that carries its status.
 	rateLimitedRe = regexp.MustCompile(`(?i)\brate limit\b`)
+	// On the CLI evidence, a rate-limited 403 attributes the status per
+	// diagnostic record: the rate-limit explanation must sit on the same
+	// record, before its status (gh's own shape, including its parenthesized
+	// good-news aside and whitespace-folded status token), so rate-limit
+	// words on another record — before or after the status — cannot turn a
+	// clear 403 rejection into a retry.
+	rateLimited403Re = regexp.MustCompile(`(?i)rate[ -]?limit[^()]*(?:\([^()]{0,200}\)[^()]*){0,2}\(\s*http(?:/[0-9.]+)?[[:space:]]+403\s*\)`)
 
 	// Only a human can repair these.
 	needsHumanRes = []*regexp.Regexp{
@@ -144,7 +155,10 @@ var (
 	// The GitHub CLI folds a whole line before classification, so its
 	// server-error record is matched on the folded message.
 	cliServerErrorRe = regexp.MustCompile(`(?i)\bgraphql: something went wrong while executing your query\b`)
-	cliNeedsHumanRes = []*regexp.Regexp{
+	// A structured GraphQL rejection without any status proves the request
+	// reached the server and was refused, with nothing to wait out.
+	cliGraphQLRejectionRe = regexp.MustCompile(`(?i)\bgraphql: could not resolve to\b`)
+	cliNeedsHumanRes      = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bx509: certificate\b`),
 		regexp.MustCompile(`(?i)\btls: failed to verify certificate\b`),
 	}
@@ -153,11 +167,30 @@ var (
 		regexp.MustCompile(`(?i)\beof\b`),
 		regexp.MustCompile(`(?i)\bi/o timeout\b`),
 		regexp.MustCompile(`(?i)\btls handshake timeout\b`),
-		// gh's own client timeout. A cancellation is left out on purpose:
-		// it says that someone stopped the call, not what the network did.
+		// gh's own client timeout and Go's response-header timeouts: the
+		// connection opened but the server never answered in time. A
+		// cancellation is left out on purpose: it says that someone stopped
+		// the call, not what the network did.
 		regexp.MustCompile(`(?i)\bclient\.timeout exceeded\b`),
+		regexp.MustCompile(`(?i)\btimeout awaiting response headers\b`),
 		regexp.MustCompile(`(?i)\btemporary failure\b`),
 		regexp.MustCompile(`(?i)\bcould not resolve host\b`),
+		// gh's historical connection-failure record (#491): the two-line
+		// "error connecting to api.github.com / check your internet
+		// connection or https://githubstatus.com" carries no status, so the
+		// connection failure itself is the waitable evidence, on either
+		// line, in gh's own framing on both.
+		regexp.MustCompile(`(?i)\berror connecting to\b`),
+		regexp.MustCompile(`(?i)check your internet connection or\b`),
+		// The dial never completed or the peer dropped the socket.
+		regexp.MustCompile(`(?i)\bconnection refused\b`),
+		regexp.MustCompile(`(?i)\bbroken pipe\b`),
+		// HTTP/2 transport interruptions: the server tore the connection
+		// down (GOAWAY) or reset the stream mid-transfer, before any request
+		// verdict existed. Go's http2 stack names its own records.
+		regexp.MustCompile(`(?i)\bhttp2: server sent goaway\b`),
+		regexp.MustCompile(`(?i)\bhttp2: client connection lost\b`),
+		regexp.MustCompile(`(?i)\bhttp2: stream error\b`),
 	}
 )
 
@@ -228,7 +261,9 @@ func splitTrustedLocalProgress(line string) []string {
 
 // gitStatusClass reads one HTTP status the way Git reports it: a bare "HTTP
 // 502", "The requested URL returned error: 503" or a proxy's "CONNECT tunnel
-// failed, response 407".
+// failed, response 407". An ordinary 4xx — a request timeout (408)
+// included — stays deterministic: the status proves the server received and
+// answered the request, and only 429 and a rate-limited 403 name the wait.
 func gitStatusClass(code int, rateLimited bool) FailureClass {
 	switch {
 	case code == 401 || code == 407 || (code == 403 && !rateLimited):
@@ -243,26 +278,51 @@ func gitStatusClass(code int, rateLimited bool) FailureClass {
 }
 
 // ClassifyCLIEvidence classifies the stderr of a failed GitHub CLI call. The
-// CLI splits one failure across lines, so the evidence is read as a single
-// whitespace-folded line.
+// CLI splits one failure across lines, so phrases are read on the folded
+// message while each status is attributed to its own diagnostic record.
 func ClassifyCLIEvidence(stderr string) FailureClass {
-	message := normalizeDiagnostics(maskEvidence(strings.Join(strings.Fields(stderr), " ")))
+	normalized := normalizeDiagnostics(maskEvidence(stderr))
+	message := strings.Join(strings.Fields(normalized), " ")
 	var found classes
-	rateLimited := rateLimitedRe.MatchString(message)
 	serverError := cliServerErrorRe.MatchString(message)
 	otherFourXX := false
-	for _, code := range statusCodes(httpStatusRe, message) {
+	// Statuses are read per diagnostic record, while a whitespace-folded
+	// status token ("HTTP\n503") still spans its record's line break. Each
+	// 403 is attributed by the rate-limit explanation on that same record,
+	// never by one elsewhere in the capture.
+	for _, match := range cliHTTPStatusRe.FindAllStringSubmatchIndex(normalized, -1) {
+		code := 0
+		for _, digit := range normalized[match[2]:match[3]] {
+			code = code*10 + int(digit-'0')
+		}
+		recordStart := strings.LastIndexByte(normalized[:match[0]], '\n') + 1
+		recordEnd := len(normalized)
+		if next := strings.IndexByte(normalized[match[1]:], '\n'); next >= 0 {
+			recordEnd = match[1] + next
+		}
+		record := normalized[recordStart:recordEnd]
+		rateLimited403 := code == 403 && rateLimited403Re.MatchString(record)
 		switch {
-		case code == 401 || (code == 403 && !rateLimited):
+		case code == 401 || (code == 403 && !rateLimited403):
 			found.add(FailureNeedsHuman)
-		case code == 429 || (code == 403 && rateLimited):
+		case code == 429 || (code == 403 && rateLimited403):
 			found.add(FailureWaitable)
 		case code == 400 || code == 404 || code == 422:
 			found.add(FailureDeterministic)
-		case code == 500 || code == 502 || code == 503 || code == 504:
+		// A request timeout resolves by waiting, but beside a GraphQL server
+		// error it is still the other 4xx of a rejected request.
+		case code == 408:
+			found.add(FailureWaitable)
+			otherFourXX = true
+		case code >= 500:
 			found.add(FailureWaitable)
 		case code >= 400 && code < 500:
+			// Any other structured 4xx is a clearly rejected request: the
+			// status itself vetoes the transport phrases beside it (#491),
+			// with or without the generic GraphQL server error. 429 above and
+			// a rate-limited 403 are the only waitable 4xx spellings.
 			otherFourXX = true
+			found.add(FailureDeterministic)
 		}
 	}
 	// Only the proxy's own authentication challenge is status evidence here.
@@ -271,6 +331,11 @@ func ClassifyCLIEvidence(stderr string) FailureClass {
 	}
 	if matchesAny(cliNeedsHumanRes, message) {
 		found.add(FailureNeedsHuman)
+	}
+	// A structured GraphQL rejection proves a refused request, with or
+	// without a status and the generic server error beside it.
+	if cliGraphQLRejectionRe.MatchString(message) {
+		found.add(FailureDeterministic)
 	}
 	// A GraphQL server error beside any other 4xx is a rejected request.
 	if serverError && otherFourXX {

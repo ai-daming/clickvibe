@@ -108,11 +108,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 				return boundedPhaseCause(fmt.Errorf("review entry: read Issue: %w", err))
 			}
 			liveIssue = snapshot
-			// The frozen-base check fetches real Git refs: bound it by the
-			// task context, never the hosted-CI poll window (see fetchBase in
-			// the guarded merge) so an expiring window cannot kill a git
-			// update-ref mid-flight.
-			return e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen)
+			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
 		}
 		if !pr.ChecksGreen && pr.ChecksPending && !pr.IsDraft && !pr.Conflicting {
 			// An eligible reviewer can start during CI after the final entry gate.
@@ -200,6 +196,11 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		})
 	}
 	prompt := queueAwareReviewerPrompt(repo, skill, liveIssue, pr, execution, *task, head, frozen)
+	spec, err := e.taskSpecContext(ctx, task, liveIssue, frozen)
+	if err != nil {
+		return err
+	}
+	prompt += spec
 	prompt += "\n\nRecord the checks and actual outcomes for free-text Verification guidance in the normal `verification` field. Free-text guidance requires no evidence link. If you must WAIT, name the missing item and any known accessible place to inspect or provide it."
 	candidate := verification.Candidate{Commit: head}
 	if validateReviewIssue(liveIssue, task, repo) == nil {
@@ -342,7 +343,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 						return fmt.Errorf("candidate baseline changed while verifying required checks")
 					}
 				}
-				return e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen)
+				return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
 			}, ciWaitOptions{
 				stage: store.Reviewing, head: head, baseBranch: repo.BaseBranch,
 				prDigest: digest, issueDigest: issueDigest, deferred: deferred,
@@ -1309,7 +1310,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 	}
 	if _, err := e.waitForCheckSnapshotWith(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true,
 		func(readCtx context.Context) error {
-			return e.gateFrozenBase(ctx, ctx, task, repo, ws, task.ReviewedBaseSHA)
+			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, task.ReviewedBaseSHA)
 		}, ciWaitOptions{
 			stage: store.Reviewing, head: task.ReviewedSHA, baseBranch: repo.BaseBranch,
 			prDigest: prDigest(pr.Title, pr.Body), issueDigest: task.ReviewedIssueDigest,
@@ -1556,9 +1557,7 @@ func (e *Engine) gateReviewCIState(readCtx, ctx context.Context, task *store.Tas
 ) error {
 	if !pr.IsDraft && base != "" &&
 		(pr.BaseSHA != base || pr.Conflicting || pr.MergeStatus == "BEHIND" || (verifyGreen && pr.ChecksGreen)) {
-		// The frozen-base fetch is real Git I/O: bound by the task context,
-		// never the hosted-CI poll window, like the other green gates.
-		if err := e.gateFrozenBase(ctx, ctx, task, repo, ws, base); err != nil {
+		if err := e.gateFrozenBase(readCtx, ctx, task, repo, ws, base); err != nil {
 			return err
 		}
 		if pr.BaseSHA != base && !pr.Conflicting {

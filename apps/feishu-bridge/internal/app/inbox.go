@@ -92,6 +92,12 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message,
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return false, fmt.Errorf("binding lookup: %w", err)
 	}
+	if binding != nil && !requireBinding && a.RemoteIntake {
+		handled, err := a.continueRemoteSpecInbound(ctx, bot, msg, binding, root, thread)
+		if err != nil || handled {
+			return handled, err
+		}
+	}
 	if binding != nil || requireBinding {
 		// Unsupported, MentionsOthers, HasAttachments and CreatedAt are
 		// the exact root-integration DTO fields; ParentID carries the

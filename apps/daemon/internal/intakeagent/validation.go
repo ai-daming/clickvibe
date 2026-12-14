@@ -1,7 +1,9 @@
 package intakeagent
 
 import (
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -32,15 +34,6 @@ func concreteChange(text string) bool {
 		"帮我修复", "请修复", "请支持", "还要支持", "需要支持", "希望支持", "希望增加", "缺少",
 	} {
 		if strings.Contains(text, predicate) && len([]rune(text)) > len([]rune(predicate))+1 {
-			return true
-		}
-	}
-	return false
-}
-
-func hasConcreteChange(turns []Turn) bool {
-	for _, turn := range turns {
-		if turn.Role == RoleUser && concreteChange(turn.Text) {
 			return true
 		}
 	}
@@ -88,30 +81,72 @@ type discussionResult struct {
 	Intent               string              `json:"intent"`
 	Reply                string              `json:"reply"`
 	ScopeRestatement     string              `json:"scope_restatement,omitempty"`
+	ScopeUnchanged       bool                `json:"scope_unchanged,omitempty"`
+	Investigate          bool                `json:"investigate,omitempty"`
 	DecisionMessageID    string              `json:"decision_message_id,omitempty"`
 	DecisionSenderOpenID string              `json:"decision_sender_open_id,omitempty"`
 	PreflightEvidence    []PreflightEvidence `json:"preflight_evidence,omitempty"`
+	MaterialIDs          []string            `json:"material_ids,omitempty"`
+	Artifacts            []Artifact          `json:"artifacts,omitempty"`
 }
 
 func parseIntakePhaseResult(out []byte, phase intakePhase) (Result, error) {
 	if phase == phaseSummary {
-		var res Result
-		err := parseBoundedJSON(out, &res)
-		return res, err
+		return parseSummaryResult(out)
 	}
 	var res discussionResult
 	if err := parseBoundedJSON(out, &res); err != nil {
 		return Result{}, err
 	}
+	if res.Intent != "" && !validIntent(res.Intent) {
+		res.Intent = ""
+		res.ScopeRestatement = ""
+		res.ScopeUnchanged = false
+	}
 	return Result{
 		Intent: res.Intent, Reply: res.Reply, ScopeRestatement: res.ScopeRestatement,
+		Investigate: res.Investigate, ScopeUnchanged: res.ScopeUnchanged,
 		DecisionMessageID: res.DecisionMessageID, DecisionSenderOpenID: res.DecisionSenderOpenID,
-		PreflightEvidence: res.PreflightEvidence,
+		PreflightEvidence: res.PreflightEvidence, MaterialIDs: res.MaterialIDs, Artifacts: res.Artifacts,
 	}, nil
 }
 
+func validateMaterialRequest(res Result, req Request) error {
+	if len(req.MaterialDirectory) == 0 {
+		return errors.New("material request without a server directory")
+	}
+	if res.Intent != "" || res.Reply != "" || res.ScopeRestatement != "" || res.ScopeUnchanged ||
+		res.Investigate || len(res.Artifacts) != 0 || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+		res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 ||
+		len(res.PreflightEvidence) > 0 || res.PreflightDifferenceMessageID != "" || res.PreflightDifference != "" {
+		return errors.New("material request must be the only output")
+	}
+	if len(res.MaterialIDs) < 1 || len(res.MaterialIDs) > maxAttachmentFiles {
+		return errors.New("material request requires 1 to 8 distinct ids")
+	}
+	seen := make(map[string]bool, len(res.MaterialIDs))
+	for _, id := range res.MaterialIDs {
+		if id == "" || id != strings.TrimSpace(id) ||
+			strings.ContainsFunc(id, unicode.IsControl) || seen[id] {
+			return errors.New("invalid material id")
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
 func validatePhaseResult(res Result, req Request) error {
-	if !validIntent(res.Intent) {
+	if res.MaterialIDs != nil {
+		return validateMaterialRequest(res, req)
+	}
+	if req.phase == phaseSummary {
+		if res.Investigate || res.ScopeUnchanged {
+			return repairableError{errors.New("summary must not carry discussion flags")}
+		}
+		if res.Intent != "" && !validIntent(res.Intent) {
+			return repairableError{errors.New("invalid intake intent")}
+		}
+	} else if res.Intent != "" && !validIntent(res.Intent) {
 		return errors.New("invalid intake intent")
 	}
 	if err := validatePreflightResult(res, req); err != nil {
@@ -124,13 +159,22 @@ func validatePhaseResult(res Result, req Request) error {
 		if res.Intent == IntentComplete || res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
 			return errors.New("discussion cannot draft or authorize issue creation")
 		}
-		var override string
-		if req.explicitBranch {
-			override = req.BaseBranch
+		if res.Intent == "" {
+			if strings.TrimSpace(res.Reply) == "" {
+				return errors.New("an intent-less discussion reply must not be blank")
+			}
+			if (res.ScopeUnchanged && res.ScopeRestatement != "") || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+				res.DuplicateChoice != "" || res.DuplicateIssue != 0 || len(res.PreflightEvidence) > 0 {
+				return errors.New("an intent-less discussion reply is a plain answer only")
+			}
+			return nil
+		}
+		if res.ScopeUnchanged && (res.ScopeRestatement != "" || res.Intent == IntentCancel ||
+			res.Intent == IntentAlreadySatisfied || res.Intent == IntentHold || strings.TrimSpace(res.Reply) == "") {
+			return errors.New("scope_unchanged is a plain unverified explanation only")
 		}
 		if res.ScopeRestatement != "" && (res.Intent != IntentSupplement ||
-			scopeProse(res.ScopeRestatement) == "" || scopeProse(res.Reply) == "" ||
-			utf8.RuneCountInString(targetBranchScopePrefix(override)+scopeReplyText(res)) > 3500) {
+			scopeProse(res.ScopeRestatement) == "" || scopeProse(res.Reply) == "") {
 			return errors.New("invalid scope restatement")
 		}
 		if res.Intent == IntentCancel {
@@ -149,34 +193,93 @@ func validatePhaseResult(res Result, req Request) error {
 	case IntentAlreadySatisfied:
 		return nil
 	case IntentUnclear:
-		if res.Draft != nil || strings.TrimSpace(res.Reply) == "" ||
-			res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+		if res.Draft != nil {
+			return repairableError{errors.New("unclear must not carry a draft")}
+		}
+		if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
 			res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
 			return errors.New("invalid blocking question")
 		}
+		if strings.TrimSpace(res.Reply) == "" {
+			return repairableError{errors.New("blocking question requires a reply")}
+		}
 	case IntentComplete:
-		if res.DecisionMessageID != req.authority.messageID || res.DecisionSenderOpenID != req.RequesterOpenID {
+		if (res.DecisionMessageID != "" && res.DecisionMessageID != req.authority.messageID) ||
+			(res.DecisionSenderOpenID != "" && res.DecisionSenderOpenID != req.RequesterOpenID) {
 			return errors.New("summary decision does not match the authorized message")
+		}
+		if res.DuplicateChoice != "" && res.DuplicateChoice != req.authority.choice ||
+			res.DuplicateIssue != 0 && res.DuplicateIssue != req.authority.issueNumber {
+			return errors.New("duplicate answer does not match the authorized choice")
+		}
+		if res.DecisionMessageID != "" && res.DecisionSenderOpenID != "" {
+			if err := decisionEvidence(&res, req, IntentComplete); err != nil {
+				return errors.New("summary decision does not match an authorized requester turn")
+			}
 		}
 		if !validDraft(res.Draft) || strings.TrimSpace(res.Draft.ProblemEvidence+res.Draft.Background) == "" ||
 			strings.TrimSpace(res.Draft.NonGoals) == "" ||
 			len(res.Draft.DesignModuleAnchors) > 0 || len(res.Draft.TechnicalConstraints) > 0 ||
 			utf8.RuneCountInString(strings.TrimSpace(res.Draft.Title)) > 50 ||
 			strings.ContainsFunc(res.Draft.Title, unicode.IsControl) {
-			return errors.New("summary requires a minimum business draft")
+			return repairableError{errors.New("summary requires a minimum business draft")}
 		}
-		if res.DuplicateChoice != req.authority.choice || res.DuplicateIssue != req.authority.issueNumber {
-			return errors.New("duplicate answer does not match the authorized choice")
+		if req.authority.choice != "" && res.DuplicateChoice == "" {
+			return repairableError{errors.New("summary complete requires a duplicate answer")}
+		}
+		if draftLeaksMaterial(res.Draft, req) {
+			return errors.New("summary draft must not echo attachment paths or the material directory")
 		}
 	default:
-		return errors.New("invalid summary intent")
+		return repairableError{errors.New("invalid summary intent")}
 	}
-	return validateIntakeResult(&res, req)
+	if err := validateIntakeResult(&res, req); err != nil {
+		return repairableError{err}
+	}
+	return nil
 }
 
-func scopeReplyText(res Result) string {
-	return scopeProse(res.ScopeRestatement) + "\n\n" + scopeProse(res.Reply) +
-		"\n请需求提出人核对以上范围，确认后回复「" + confirmIssueText + "」。"
+func draftLeaksMaterial(draft *Draft, req Request) bool {
+	if draft == nil {
+		return false
+	}
+	text := draft.Title + "\n" + BuildIssueBody(draft, "")
+	for _, turn := range req.Turns {
+		for _, attachment := range turn.Attachments {
+			if filepath.IsAbs(attachment.Path) && strings.Contains(text, attachment.Path) {
+				return true
+			}
+		}
+	}
+	if len(req.MaterialDirectory) == 0 {
+		return false
+	}
+	encoded, _ := json.Marshal(req.MaterialDirectory)
+	return strings.Contains(text, string(encoded))
+}
+
+const scopeOfferHint = "\n\n可按此范围建单，也可以继续补充。"
+
+// DiscussionOffer renders the scope-ready message: the answer first, then the
+// system-provided explicit branch heading and the scope restatement. Model
+// branch headings are stripped, and the closing hint stays an optional
+// reminder instead of demanding a fixed passphrase.
+func DiscussionOffer(override string, res Result) string {
+	answer := scopeProse(res.Reply)
+	scope := scopeProse(res.ScopeRestatement)
+	if scope == "" {
+		return strings.TrimSpace(answer)
+	}
+	if answer != "" {
+		answer += "\n\n"
+	}
+	return strings.TrimSpace(answer+targetBranchScopePrefix(override)+scope) + scopeOfferHint
+}
+
+// PlainReply is the sanitized display text of a discussion answer with model
+// branch headings removed.
+func PlainReply(text string) string {
+	return scopeProse(text)
 }
 
 var targetBranchDirective = regexp.MustCompile(`^(?:/base-branch(?:[ \t]+|$)|目标分支[ \t]*[:：][ \t]*|请将目标分支设为[ \t]*)`)

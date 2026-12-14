@@ -116,6 +116,23 @@ func testRepo() config.Repo {
 
 // ---- tests ----
 
+func TestScanSpecOptIn(t *testing.T) {
+	now := time.Now().UTC()
+	repo := testRepo()
+	for _, enabled := range []bool{false, true} {
+		repo.RequireSpec = enabled
+		source := &fakeSource{listed: []Issue{{Repo: repo.Repo, Number: 1, State: "open", CreatedAt: now, Body: "evidence"},
+			{Repo: repo.Repo, Number: 2, State: "open", CreatedAt: now, Labels: []string{"clickvibe:ignore"}}}}
+		storage := &fakeStore{}
+		if err := newScanner(source, storage, now).Scan(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+		if len(storage.lastTasks) != 1 || (storage.lastTasks[0].SpecInput != nil) != enabled {
+			t.Fatalf("pilot=%v got %+v", enabled, storage.lastTasks)
+		}
+	}
+}
+
 func TestScanFirstRunAdmissionAndPRFilter(t *testing.T) {
 	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
 	src := &fakeSource{listed: []Issue{

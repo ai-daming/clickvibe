@@ -104,14 +104,31 @@ const (
 )
 
 // classifyOutcome reads one write or read outcome through the typed failure
-// classes. Only definitive deterministic evidence refuses a stage; every
-// other failure — waitable, needs_human, or an unclassified uncertain one —
-// defers, so an unknown outcome can never bypass the marker read-back.
+// classes. Only definitive deterministic evidence — or a proven typed PR
+// review submission refusal — refuses a stage; a waitable or unclassified
+// uncertain failure defers, so an unknown outcome can never bypass the
+// marker read-back. A proven typed refusal that carries a needs_human CLI
+// class (an explicit 403 permission denial) is terminal, never parked for an
+// automatic repost; a waitable typed refusal (429) still defers on the
+// configured schedule. An uncertain acknowledgement defers even when its
+// chain carries a deterministic CLI cause: the outcome is unknown, never a
+// proven POST rejection, so the marker read-back stays the only referee.
 func classifyOutcome(err error) outcomeKind {
 	if err == nil {
 		return outcomeSuccess
 	}
-	if class, ok := gitexec.FailureClassOf(err); ok && class == gitexec.FailureDeterministic {
+	var uncertain *github.PRReviewUncertainError
+	if errors.As(err, &uncertain) {
+		return outcomeDeferred
+	}
+	class, hasClass := gitexec.FailureClassOf(err)
+	if _, _, rejection := reviewRejectionOf(err); rejection {
+		if hasClass && class == gitexec.FailureWaitable {
+			return outcomeDeferred
+		}
+		return outcomeRefused
+	}
+	if hasClass && class == gitexec.FailureDeterministic {
 		return outcomeRefused
 	}
 	return outcomeDeferred
@@ -143,7 +160,7 @@ func (p *Publisher) runStages(ctx context.Context, claimed store.AuditEvent, sta
 		case outcomeSuccess:
 			p.settleAttempt(ctx, row, claimed.ID)
 		case outcomeRefused:
-			p.refuseAttempt(ctx, row, auditPhase{label: st.phase, warned: st.warns}, err, claimed.ID)
+			p.refuseAttempt(ctx, row, auditPhase{label: refusalPhase(st, err), warned: st.warns}, err, claimed.ID)
 		default:
 			p.deferAttempt(ctx, row, auditPhase{label: st.phase, warned: st.warns}, err, claimed.ID)
 			return
@@ -301,7 +318,7 @@ func (p *Publisher) reconcileAttempt(ctx context.Context, row store.AuditAttempt
 	case outcomeSuccess:
 		p.settleAttempt(ctx, row, 0)
 	case outcomeRefused:
-		p.refuseAttempt(ctx, row, auditPhase{label: st.phase, warned: st.warns}, writeErr, 0)
+		p.refuseAttempt(ctx, row, auditPhase{label: refusalPhase(st, writeErr), warned: st.warns}, writeErr, 0)
 	default:
 		p.deferAttempt(ctx, row, auditPhase{label: st.phase, warned: st.warns}, writeErr, 0)
 	}

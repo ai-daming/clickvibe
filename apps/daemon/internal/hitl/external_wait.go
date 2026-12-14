@@ -2,10 +2,12 @@ package hitl
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
@@ -89,6 +91,61 @@ func ExternalBackoffDelay(backoff func(attempt int) time.Duration, attempt int) 
 		return config.DefaultExternalRetryBackoff.Delay(attempt)
 	}
 	return backoff(attempt)
+}
+
+// reviewerRetryBackoff is the modest bounded schedule for the detached
+// independent Reviewer's temporary model-limit waits (issue #516): 30s,
+// 2m, 5m — at most three reattempts inside a finite total deadline of
+// 15m from the episode's first failure. It is deliberately separate from
+// external_retry_backoff (which spaces whole-task parks) and from the
+// review and CI repair round budgets.
+var reviewerRetryBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute}
+
+// ReviewerRetrySchedule reports the bounded schedule and the total wait
+// deadline the review wait must respect.
+type ReviewerRetrySchedule struct {
+	Delays []time.Duration
+	Total  time.Duration
+}
+
+// ReviewerWaitSchedule names the review model-wait schedule: at most
+// three reattempts at 30s/2m/5m inside a 15m total deadline.
+func ReviewerWaitSchedule() ReviewerRetrySchedule {
+	delays := make([]time.Duration, len(reviewerRetryBackoff))
+	copy(delays, reviewerRetryBackoff)
+	return ReviewerRetrySchedule{Delays: delays, Total: 15 * time.Minute}
+}
+
+// ReviewWaitUntil resolves the park instant for one review model-limit
+// failure. now is the caller's instant; hint is the trusted provider
+// schedule from the terminal error; firstFailedAt and attempts carry the
+// durable budget frozen beside the run. An explicit hint is respected
+// within the finite total deadline; past the deadline — or with the
+// attempt budget spent — the wait is exhausted and the caller upgrades
+// once to the human takeover. A hint beyond the total deadline is a
+// handoff, never a shorter retry.
+func ReviewWaitUntil(now, hint, firstFailedAt time.Time, attempts int, schedule ReviewerRetrySchedule) (time.Time, bool) {
+	deadline := firstFailedAt.Add(schedule.Total)
+	if attempts >= len(schedule.Delays) || now.After(deadline) {
+		return time.Time{}, true
+	}
+	wait := schedule.Delays[attempts]
+	until := now.Add(wait)
+	if !hint.IsZero() && hint.After(until) {
+		until = hint
+	}
+	if until.After(deadline) {
+		return time.Time{}, true
+	}
+	return until, false
+}
+
+// ReviewWaitReason renders the bounded single-line park reason: the wait
+// phase, the redacted cause and the explicit resume instant, so the wait
+// overlay and notices never invite a human takeover for a temporary wait.
+func ReviewWaitReason(cause error, waitUntil time.Time, attempt int) string {
+	return fmt.Sprintf("独立审查遭遇临时模型限流（第 %d 次尝试），%s 自动重审：%s", attempt,
+		waitUntil.UTC().Format("15:04 UTC"), github.SummarizeDiagnostic(cause.Error()))
 }
 
 // waitResumePhase pins the phase the automatic admission restores. For the

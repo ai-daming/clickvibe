@@ -43,8 +43,8 @@ type Message struct {
 // Resource is one downloadable attachment referenced by a message.
 type Resource struct {
 	Key  string // image_key / file_key
-	Kind string // "image" or "file"
-	Name string // display name (file only, may be empty)
+	Kind string // "image", "file", "audio" (voice note) or "media" (screen recording)
+	Name string // display name (file/media only, may be empty)
 }
 
 // SentMessage is the server-acknowledged result of a send. It is only
@@ -62,6 +62,10 @@ type Attachment struct {
 	Name string
 	Kind string
 	Size int64
+	// ContentType is the content-sniffed media type of the stored payload.
+	// It is populated for audio (voice note) and media (screen recording)
+	// downloads; image/file downloads leave it empty.
+	ContentType string
 }
 
 // Options configures a Feishu transport Client.
