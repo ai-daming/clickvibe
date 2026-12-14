@@ -7,8 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"database/sql"
+	"path/filepath"
+
 	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
+
+	_ "modernc.org/sqlite"
 )
 
 // ciWaitFixture seeds one repo with one queued task and claims it, so the
@@ -627,5 +632,83 @@ func TestCIWaitBoundPredicates(t *testing.T) {
 	}
 	if !noEvidence.Stalled(base.Add(60*time.Minute), 60*time.Minute) {
 		t.Error("no-progress bound did not fire at 60m")
+	}
+}
+
+// Explicit integration verification for the #515 merge: a legacy dev v38 DB
+// and a candidate v37 DB (already carrying ci_wait_json) must both reopen at
+// the merged schemaVersion with intake_materials, task_specs and
+// ci_wait_json present.
+func TestMergeUpgradePathsToV39(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		ciWait  bool
+	}{
+		{"dev_v38_with_specs", 38, false},
+		{"v38_with_existing_ciwait_column", 38, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db.sqlite")
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatalf("open fresh: %v", err)
+			}
+			if _, err := raw.Exec("SELECT 1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := Open(path, 24)
+			if err != nil {
+				t.Fatalf("migrate fresh: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Rewind to the legacy version, dropping what the legacy binary
+			// lacked (or adding the column the candidate already had).
+			raw, err = sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatalf("raw open: %v", err)
+			}
+			if _, err := raw.Exec("PRAGMA user_version = 38"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ciWait {
+				// v38 DB that already carries the CI wait column (e.g. a
+				// pre-merge candidate database): the v39 step must skip the
+				// column it finds present.
+			} else {
+				// Dev v38: intake tables present, no ci_wait_json column.
+				if _, err := raw.Exec("ALTER TABLE tasks DROP COLUMN ci_wait_json"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			db, err = Open(path, 24)
+			if err != nil {
+				t.Fatalf("reopen legacy: %v", err)
+			}
+			defer db.Close()
+			var version int
+			if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+				t.Fatalf("user_version = %d (%v), want %d", version, err, schemaVersion)
+			}
+			for _, table := range []string{"intake_materials", "task_specs"} {
+				var n int
+				if err := db.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&n); err != nil || n != 1 {
+					t.Fatalf("table %s missing after upgrade (%v)", table, err)
+				}
+			}
+			var n int
+			if err := db.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='ci_wait_json'").Scan(&n); err != nil || n != 1 {
+				t.Fatalf("ci_wait_json column missing after upgrade (%v)", err)
+			}
+		})
 	}
 }

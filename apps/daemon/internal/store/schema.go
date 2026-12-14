@@ -951,6 +951,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 37:
+			// A v37 database always carries the intake tables, but the
+			// merge adds this binary's v37 step below dev's published v37,
+			// so re-run it idempotently: a database that reached v37 through
+			// the pre-merge chain alone would otherwise skip the
+			// intake_materials creation and advance incomplete.
+			if err := migrateV37(tx); err != nil {
+				return err
+			}
 			if err := migrateSpecs(tx); err != nil {
 				return err
 			}
