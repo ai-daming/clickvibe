@@ -34,9 +34,10 @@ func TestTraceProjectsActorWorktreePathsInBashActions(t *testing.T) {
 		// Outside and adjacent roots are not proven actor-local; they keep
 		// their absolute text for the conservative downstream guard.
 		{"ls /tmp/elsewhere/private " + workDir + "-other/apps", "bash ls /tmp/elsewhere/private " + workDir + "-other/apps"},
-		// A credential stays redacted before and after projection.
+		// A credential stays redacted; curl is not a known path-operand
+		// command, so its argument keeps the conservative absolute text.
 		{"curl -H 'Authorization: Bearer " + token + "' " + workDir + "/apps/x",
-			"bash curl -H 'Authorization: Bearer [REDACTED]' apps/x"},
+			"bash curl -H 'Authorization: Bearer [REDACTED]' " + workDir + "/apps/x"},
 		// The worktree root itself displays as ".".
 		{"ls " + workDir, "bash ls ."},
 		// Without the actor worktree context the generic action is kept.
@@ -82,8 +83,9 @@ func TestTraceProjectsActorWorktreePathsInBashActions(t *testing.T) {
 			t.Fatalf("action %d = %q, want %q", i, actions[i], tc.want)
 		}
 		// A projected action must not carry the root prefix; unproven tokens
-		// such as the adjacent root are covered by the exact want above.
-		if actions[i] != "bash "+commands[i].raw && strings.Contains(actions[i], root) {
+		// (the adjacent root, or an argument kept absolute for an unknown
+		// command) are covered by the exact wants above.
+		if actions[i] != tc.want && actions[i] != "bash "+commands[i].raw && strings.Contains(actions[i], root) {
 			t.Fatalf("projected action %d leaked the worktree root: %q", i, actions[i])
 		}
 	}

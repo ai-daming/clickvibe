@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 )
 
@@ -141,10 +142,15 @@ func terminalErrorMessage(raw json.RawMessage) string {
 }
 
 var (
-	agentErrorURL = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	// A quoted value is consumed whole, so a synthetic credential with spaces
-	// survives the fold; the bare form keeps the original character class.
-	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
+	agentErrorURL       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	redactedUserinfoURL = regexp.MustCompile(`(?i)(https?|socks5h?)://\[REDACTED\]@`)
+	// A quoted value is consumed whole, so a synthetic credential with
+	// spaces survives the fold; the bare form keeps the original character
+	// class. Cookie values run to the next separator, so spaces inside the
+	// jar never leave a residue. On the actor failure path the shared
+	// github.RedactDiagnostic runs first and keeps normal URLs intact;
+	// this sweep then covers the quoted-space and cookie forms it may not.
+	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:set-)?cookie["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^;]{0,200}(?:;|\s|$))|(?:authorization)["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?(?:"[^"]*"|'[^']*'|[^\s,"';]+)|bearer\s+(?:"[^"]*"|'[^']*'|[^\s,"';]+)|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
 )
 
 // Keep an actionable diagnostic in the group notice, with full event data
@@ -160,16 +166,11 @@ func (s *parseState) executionError(detail string) error {
 	return fmt.Errorf("%s agent: %s", s.backend, detail)
 }
 
-// summarizeExecutionError keeps the root-less shape for diagnostics that do
-// not belong to an actor turn: no path projection, only redaction and the
-// display budget.
+// summarizeExecutionError keeps the root-less shape for diagnostics that
+// do not belong to an actor turn: no path projection; URLs reduce to their
+// origin as before, and credentials are folded, quoted-value and cookie
+// aware, over the display budget.
 func summarizeExecutionError(detail string) string {
-	return finalizeExecutionDetail(redactExecutionDetail(detail))
-}
-
-// redactExecutionDetail folds control characters, strips URL paths and
-// fully redacts credentials, including synthetic values quoted with spaces.
-func redactExecutionDetail(detail string) string {
 	detail = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -182,6 +183,27 @@ func redactExecutionDetail(detail string) string {
 		}
 		return "[URL]"
 	})
+	return finalizeExecutionDetail(agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]"))
+}
+
+// redactExecutionDetail is the actor failure path: the shared full
+// credential protection runs first — userinfo, query tokens, quoted
+// values, PEM blocks — so normal URLs keep their path and query, and one
+// local sweep then covers quoted-space and cookie forms the shared
+// vocabulary may not. The GitHub public text policy is a separate,
+// untouched envelope.
+func redactExecutionDetail(detail string) string {
+	detail = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+	detail = github.RedactDiagnostic(detail)
+	// A userinfo credential reduced to the shared marker would leave the
+	// URL unparsable for later passes; strip only the marker token so the
+	// normal scheme, host, path and query keep their display.
+	detail = redactedUserinfoURL.ReplaceAllString(detail, "$1://")
 	return agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
 }
 

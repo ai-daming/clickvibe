@@ -57,3 +57,46 @@ func TestExecutionErrorProjectsWorktreePaths(t *testing.T) {
 		t.Fatalf("missing context altered an out-of-tree location: %v", err)
 	}
 }
+
+// Normal URLs keep their path and query for the actor failure notice;
+// credentials in userinfo, query tokens, cookies and PEM blocks are fully
+// redacted by the shared protection, with no residue after folding.
+func TestExecutionErrorKeepsNormalURLsAndRedactsCredentials(t *testing.T) {
+	state := parseState{backend: "pi", workDir: t.TempDir()}
+	detail := "GET https://example.com/api/status?id=7&page=2 failed: " +
+		"clone https://deploy-bot:s3cret-Password42@example.invalid/repo.git, " +
+		"POST https://host.example/v1/run?token=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456, " +
+		"set-cookie: session=abc123 def; path=/, at " + state.workDir + "/apps/x.go:3"
+	err := state.executionError(detail)
+	msg := err.Error()
+	for _, kept := range []string{
+		"https://example.com/api/status?id=7&page=2",
+		"https://host.example/v1/run?[凭据已省略]",
+	} {
+		if !strings.Contains(msg, kept) {
+			t.Fatalf("normal URL lost: %q in %s", kept, msg)
+		}
+	}
+	for _, leaked := range []string{"s3cret-Password42", "deploy-bot", "ghp_", "abc123", "def"} {
+		if strings.Contains(msg, leaked) {
+			t.Fatalf("credential residue %q: %s", leaked, msg)
+		}
+	}
+	if !strings.Contains(msg, "apps/x.go:3") {
+		t.Fatalf("lost the file location: %s", msg)
+	}
+}
+
+// A PEM private key folded onto the failure line is withheld whole.
+func TestExecutionErrorRedactsFoldedPEM(t *testing.T) {
+	state := parseState{backend: "pi", workDir: t.TempDir()}
+	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIB\nabc123\n-----END RSA PRIVATE KEY-----"
+	err := state.executionError("deploy failed with key\n" + pem + "\nat " + state.workDir + "/apps/x.go:3")
+	msg := err.Error()
+	if strings.Contains(msg, "MIIB") || strings.Contains(msg, "PRIVATE KEY-----\n") || strings.Contains(msg, "abc123") {
+		t.Fatalf("PEM material survived: %s", msg)
+	}
+	if strings.Contains(msg, state.workDir) || !strings.Contains(msg, "apps/x.go:3") {
+		t.Fatalf("location wrong: %s", msg)
+	}
+}

@@ -39,11 +39,20 @@ func TestProjectWorktreePaths(t *testing.T) {
 		{"quoted glob keeps its quoting", `ls "/tmp/clickvibe/wt-lead/apps/*.go"`, `ls 'apps/*.go'`},
 		{"double quoted stays quoted", `cat "/tmp/clickvibe/wt-lead/apps/x"`, `cat 'apps/x'`},
 		{"inner traversal is not proven", `cat /tmp/clickvibe/wt-lead/a/../b`, `cat /tmp/clickvibe/wt-lead/a/../b`},
-		{"assignment value untouched", `FOO=/tmp/clickvibe/wt-lead/x cmd /tmp/clickvibe/wt-lead/y`, `FOO=/tmp/clickvibe/wt-lead/x cmd y`},
+		{"assignment value untouched", `FOO=/tmp/clickvibe/wt-lead/x cmd /tmp/clickvibe/wt-lead/y`, `FOO=/tmp/clickvibe/wt-lead/x cmd /tmp/clickvibe/wt-lead/y`},
+		{"assignment prefix with known command", `FOO=/tmp/clickvibe/wt-lead/x ls /tmp/clickvibe/wt-lead/y`, `FOO=/tmp/clickvibe/wt-lead/x ls y`},
+		{"search pattern kept", `grep -e "/tmp/clickvibe/wt-lead/literal" /tmp/clickvibe/wt-lead/file.go`, `grep -e "/tmp/clickvibe/wt-lead/literal" file.go`},
+		{"rg pattern kept paths projected", `rg board /tmp/clickvibe/wt-lead/a.go /tmp/clickvibe/wt-lead/b.go`, `rg board a.go b.go`},
+		{"find predicate pattern kept", `find /tmp/clickvibe/wt-lead/apps -name "/tmp/clickvibe/wt-lead/*.go" -type f`, `find apps -name "/tmp/clickvibe/wt-lead/*.go" -type f`},
+		{"dash leading relative pinned", `ls /tmp/clickvibe/wt-lead/-n`, `ls ./-n`},
+		{"tilde leading relative pinned", `cat '/tmp/clickvibe/wt-lead/~u/x'`, `cat './~u/x'`},
+		{"unknown command untouched", `go test /tmp/clickvibe/wt-lead/internal/runlog`, `go test /tmp/clickvibe/wt-lead/internal/runlog`},
+		{"codex shell unwrap projects inner script", `bash -lc 'ls /tmp/clickvibe/wt-lead/apps'`, `bash -lc 'ls apps'`},
+		{"double quoted backslash data stays literal", `cat "/tmp/clickvibe/wt-lead/a\nb"`, `cat "/tmp/clickvibe/wt-lead/a\nb"`},
 		{"for word untouched, body arg projected", `for f in /tmp/clickvibe/wt-lead/a; do cat /tmp/clickvibe/wt-lead/a; done`, `for f in /tmp/clickvibe/wt-lead/a; do cat a; done`},
 		{"case pattern untouched, body projected", `case /tmp/clickvibe/wt-lead/x in *) cat /tmp/clickvibe/wt-lead/x;; esac`, `case /tmp/clickvibe/wt-lead/x in *) cat x;; esac`},
-		{"redirect target projected", `grep x < /tmp/clickvibe/wt-lead/apps/a.go`, `grep x < apps/a.go`},
-		{"only the command word is kept", `bash -c /tmp/clickvibe/wt-lead/tool.sh /tmp/clickvibe/wt-lead/data`, `bash -c tool.sh data`},
+		{"redirect target kept conservative", `grep x < /tmp/clickvibe/wt-lead/apps/a.go`, `grep x < /tmp/clickvibe/wt-lead/apps/a.go`},
+		{"shell -c call keeps its operands", `bash -c /tmp/clickvibe/wt-lead/tool.sh /tmp/clickvibe/wt-lead/data`, `bash -c /tmp/clickvibe/wt-lead/tool.sh /tmp/clickvibe/wt-lead/data`},
 		{"find with flags", `find /tmp/clickvibe/wt-lead/apps/daemon/internal/webui/dist -type f`, `find apps/daemon/internal/webui/dist -type f`},
 		{"grep multiple quoted paths", `grep -n "board" "/tmp/clickvibe/wt-lead/apps/web-console/src/components/app-shell.tsx" "/tmp/clickvibe/wt-lead/apps/web-console/src/routes/app-routes.tsx"`,
 			`grep -n "board" 'apps/web-console/src/components/app-shell.tsx' 'apps/web-console/src/routes/app-routes.tsx'`},
@@ -116,5 +125,18 @@ func TestProjectWorktreePathsProvenance(t *testing.T) {
 		if got := ProjectWorktreePaths(tc.script, root); got != tc.want {
 			t.Fatalf("%s: ProjectWorktreePaths = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestProjectDiagnosticPathsQuotedSpaces(t *testing.T) {
+	root := "/tmp/clickvibe/wt-review"
+	if got := ProjectDiagnosticPaths(root, `cannot read '/tmp/clickvibe/wt-review/my dir/x.go':3`); got != `cannot read 'my dir/x.go':3` {
+		t.Fatalf("quoted spaced path = %q", got)
+	}
+	if got := ProjectDiagnosticPaths(root, `cannot read "/tmp/clickvibe/wt-review/other dir/y.go"`); got != `cannot read 'other dir/y.go'` {
+		t.Fatalf("double quoted spaced path = %q", got)
+	}
+	if got := ProjectDiagnosticPaths(root, `cannot read /tmp/clickvibe/wt-review/plain z.go`); !strings.Contains(got, "plain") {
+		t.Fatalf("unquoted spaced token changed unexpectedly: %q", got)
 	}
 }
