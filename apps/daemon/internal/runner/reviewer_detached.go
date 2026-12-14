@@ -78,6 +78,15 @@ type reviewContinuation struct {
 	StructuredOutput bool                `json:"structured_output,omitempty"`
 	Result           *reviewerTurnResult `json:"result,omitempty"`
 	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
+	// Retry budget of the temporary model-limit wait episode (#516), frozen
+	// beside the run so restarts and admissions preserve the deadline and
+	// the attempt count. RetryFirstFailedAt starts the finite total
+	// deadline; RetryAttempts counts the wait parks already spent; the
+	// hint itself (RetryNotBefore) is recorded only for diagnostics —
+	// fresh failures re-read it from the new terminal error.
+	RetryNotBefore     time.Time `json:"retry_not_before,omitempty"`
+	RetryFirstFailedAt time.Time `json:"retry_first_failed_at,omitempty"`
+	RetryAttempts      int       `json:"retry_attempts,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -383,31 +392,40 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 			cause = errors.Join(cause, e.saveReviewerModel(ctx, &run, session.SessionID(), reportedSessionModel(session.DetachableSession)))
 		}
 		if strings.Contains(err.Error(), "cyberPolicy") && !hotDetach(ctx, err) {
-			if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, terminalTurnError{cause}); handled {
+			cause := terminalTurnError{cause}
+			if handled, settleErr := e.settleOrTakeover(ctx, task, run, binding, ws, scratch, session, writer, cause); handled {
+				return settleErr
+			}
+			if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, cause); handled {
 				return takeoverErr
 			}
 		}
 		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch, cause)
 	}
-	verdict, result, err := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
-	if err != nil {
-		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
+	verdict, result, turnErr, retryable := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
+	if turnErr != nil {
+		if errors.Is(turnErr, ErrHotDetach) || hotDetach(ctx, nil) {
 			// Hot-cancel: the deferred release detaches and closes the writer
 			// without finalizing; the active run, scratch and frozen
 			// continuation stay for the next owner.
 			return ErrHotDetach
 		}
-		if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, err); handled {
+		if retryable {
+			if handled, settleErr := e.settleOrTakeover(ctx, task, run, binding, ws, scratch, session, writer, turnErr); handled {
+				return settleErr
+			}
+		}
+		if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, turnErr); handled {
 			return takeoverErr
 		}
 		// Determinate turn failure: finish the failed run durably before
 		// closing the driver; Engine.Run routes the redacted cause into
 		// e.fail. A failed finish keeps the shim handle (the deferred
 		// release detaches it) and never removes the scratch or sidecar.
-		if ferr := finishReviewerRun(ctx, writer, run, err); ferr != nil {
-			return errors.Join(err, ferr)
+		if ferr := finishReviewerRun(ctx, writer, run, turnErr); ferr != nil {
+			return errors.Join(turnErr, ferr)
 		}
-		return errors.Join(err, e.teardownDetachedReviewer(ctx, session, ws, scratch, run))
+		return errors.Join(turnErr, e.teardownDetachedReviewer(ctx, session, ws, scratch, run))
 	}
 	// The initial completion shares the resumed path's safe complete+
 	// finalize helper, so known gate failures settle the task through
@@ -588,7 +606,7 @@ func finishReviewerRun(ctx context.Context, writer *runlog.Writer, run store.Run
 // anything: the caller owns teardown on every branch.
 func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSession, writer *runlog.Writer,
 	run *store.Run, scratch Workspace, head string,
-) (*review.Verdict, *reviewerTurnResult, error) {
+) (*review.Verdict, *reviewerTurnResult, error, bool) {
 	hooks := Hooks{
 		Trace: func(entry runlog.Entry) error {
 			if entry.Type == "" {
@@ -603,40 +621,43 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 	res, err := waitSingleTurn(ctx, session, hooks)
 	if err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, err) {
-			return nil, nil, ErrHotDetach
+			return nil, nil, ErrHotDetach, false
 		}
-		return nil, nil, err
+		// A trusted provider retry hint (issue #516) reaches the caller
+		// unchanged inside the typed terminal wrapper; the settle path reads
+		// it through errors.As and keeps other callers' handling intact.
+		return nil, nil, err, !retryNotBefore(err).IsZero()
 	}
 	// Verify and persist the session identity of the finished turn. A run
 	// that already carries an identity must never be rewritten; a driver
 	// that can emit a terminal turn without a session identity is accepted.
 	if res.SessionID != "" && run.SessionID != "" && run.SessionID != res.SessionID {
 		return nil, nil, fmt.Errorf("reviewer turn session identity %q does not match the stored run identity %q",
-			res.SessionID, run.SessionID)
+			res.SessionID, run.SessionID), false
 	}
 	if run.SessionID == "" && res.SessionID != "" {
 		if err := e.Store.SetRunSession(ctx, run.ID, res.SessionID); err != nil {
-			return nil, nil, fmt.Errorf("persist reviewer session id: %w", err)
+			return nil, nil, fmt.Errorf("persist reviewer session id: %w", err), false
 		}
 		run.SessionID = res.SessionID
 	}
 	parsed, err := review.Parse(res.Text)
 	if err != nil {
-		return nil, nil, terminalTurnError{err}
+		return nil, nil, terminalTurnError{err}, false
 	}
 	local, err := e.Worktrees.Head(ctx, scratch)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, err, false
 	}
 	if parsed.Baseline != head || local != head {
-		return nil, nil, errors.New("review verdict does not match the frozen candidate HEAD")
+		return nil, nil, errors.New("review verdict does not match the frozen candidate HEAD"), false
 	}
 	run.Summary = safeAttentionReport(parsed.Summary)
 	run.TokensIn, run.TokensOut = res.Usage.In, res.Usage.Out
 	return parsed, &reviewerTurnResult{
 		Text: res.Text, SessionID: run.SessionID,
 		TokensIn: res.Usage.In, TokensOut: res.Usage.Out,
-	}, nil
+	}, nil, false
 }
 
 func (e *Engine) saveReviewerModel(ctx context.Context, run *store.Run, id, model string) error {
@@ -917,10 +938,19 @@ func (e *Engine) resumeLiveReviewer(ctx context.Context, task store.Task, repo c
 	}
 	if verdict == nil {
 		var err error
-		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
+		var retryable bool
+		verdict, result, err, retryable = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
 		if err != nil {
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
+			}
+			if retryable {
+				if handled, settleErr := e.settleOrTakeover(ctx, &task, run, binding, ws, scratch, session, writer, err); handled {
+					if settleErr == nil {
+						notify()
+					}
+					return settleErr
+				}
 			}
 			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
 				if takeoverErr == nil {
@@ -974,12 +1004,20 @@ func (e *Engine) resumeOfflineReviewer(ctx context.Context, task store.Task, rep
 			return fmt.Errorf("runner: reviewer run %d finished without a durable result", run.ID)
 		}
 		var err error
-		verdict, result, err = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
+		var retryable bool
+		verdict, result, err, retryable = e.consumeReviewerTurn(ctx, session, writer, &run, scratch, binding.CandidateHEAD)
 		if err != nil {
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
 			}
-
+			if retryable {
+				if handled, settleErr := e.settleOrTakeover(ctx, &task, run, binding, ws, scratch, session, writer, err); handled {
+					if settleErr == nil {
+						notify()
+					}
+					return settleErr
+				}
+			}
 			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
 				if takeoverErr == nil {
 					notify()

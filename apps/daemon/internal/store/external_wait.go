@@ -110,6 +110,16 @@ type WaitEpisode struct {
 	NoticeGithub  string    `json:"notice_github,omitempty"`
 }
 
+// RetryAttempts reports the durable budget of the review model-wait
+// episode (issue #516): the recorded park count when the episode names the
+// reviewer cause, zero for any other episode or none.
+func (e *WaitEpisode) RetryAttempts() int {
+	if e == nil || e.CauseKey != "reviewer_rate_limit" {
+		return 0
+	}
+	return e.Attempts
+}
+
 // WaitNoticeGithubCommentID returns the delivered GitHub comment id
 // recorded on the episode, or 0 when the delivery state is not a recorded
 // id (not attempted, unknown outcome, or definitively refused).
@@ -377,6 +387,66 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		if err := tx.waitGroupJoin(current, parked, park.FailedAt); err != nil {
 			return current, err
 		}
+	}
+	return current, nil
+}
+
+// ExternalWaitParkReview is the review model-wait park (issue #516): the
+// task is parked on the ordinary queued state with resume_state=reviewing
+// so the due admission re-enters the ordinary review entry gates, and the
+// wait episode's Class is WaitClassWaitable so every generic wait consumer
+// (overlay projection, notices, recovery guidance) renders the same
+// temporary-wait semantics as any other parked failure. The reason is the
+// caller's bounded, redacted single line naming the retry instant.
+type ExternalWaitParkReview struct {
+	ReviewBinding
+	RunID       int64
+	Reason      string
+	FailedAt    time.Time
+	NextAttempt time.Time
+}
+
+// ParkExternalWaitReview parks a reviewing task on the temporary
+// model-limit wait inside the caller's transaction, after FinishRun. The
+// caller's current snapshot must still own the task (revision and
+// execution generation match; state reviewing, no pending effect), so a
+// concurrent claim, cancel or human takeover turns the park into a benign
+// conflict. The park carries the wait episode with the caller's already
+// persisted attempt budget, preserving FirstFailedAt so the finite total
+// deadline survives restarts and admissions.
+func (tx *Tx) ParkExternalWaitReview(expected Task, park ExternalWaitParkReview, attempts int) (Task, error) {
+	if expected.State != Reviewing || expected.PendingEffect != "" || park.NextAttempt.IsZero() || park.FailedAt.IsZero() {
+		return expected, ErrConflict
+	}
+	if park.Reason == "" {
+		return expected, fmt.Errorf("external wait review park requires the redacted reason")
+	}
+	next := boundWaitCause(park.Reason)
+	episode := WaitEpisode{
+		Class:         WaitClassWaitable,
+		CauseKey:      "reviewer_rate_limit",
+		Reason:        next,
+		Phase:         Reviewing,
+		Attempts:      attempts + 1,
+		FirstFailedAt: park.FailedAt,
+	}
+	overlay := ExternalWait{
+		Phase:         Reviewing,
+		Class:         WaitClassWaitable,
+		Reason:        next,
+		Attempts:      episode.Attempts,
+		FirstFailedAt: park.FailedAt,
+		NextAttemptAt: park.NextAttempt,
+	}
+	current := expected
+	current.ExternalWait = &overlay
+	current.WaitEpisode = &episode
+	current.WaitDue = park.NextAttempt
+	current.State = Queued
+	current.ResumeState = Reviewing
+	current.ReconcileAction = reconcile.Resume
+	if err := tx.SaveTask(&current); err != nil {
+		return current, err
 	}
 	return current, nil
 }
