@@ -50,12 +50,15 @@ func (b *TaskBranch) UnmarshalJSON(data []byte) error {
 
 // Task is the minimum typed view of the contract Task schema.
 type Task struct {
-	ID              string    `json:"id"`
-	IssueKey        string    `json:"issue_key"`
-	Repo            string    `json:"repo"`
-	Title           string    `json:"title"`
-	State           string    `json:"state"`
-	PRURL           string    `json:"pr_url,omitempty"`
+	ID       string `json:"id"`
+	IssueKey string `json:"issue_key"`
+	Repo     string `json:"repo"`
+	Title    string `json:"title"`
+	State    string `json:"state"`
+	PRURL    string `json:"pr_url,omitempty"`
+	// PRNumber identifies the pull request the URL links to. The daemon
+	// requires it before a merged partial delivery can start another round.
+	PRNumber        int       `json:"pr_number,omitempty"`
 	ReviewReport    string    `json:"review_report,omitempty"`
 	ReconcileReason string    `json:"reconcile_reason,omitempty"`
 	PendingEffect   string    `json:"pending_effect,omitempty"`

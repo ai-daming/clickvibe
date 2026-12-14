@@ -218,12 +218,15 @@ func TestContinueAttemptReplayDoesNotPostAgain(t *testing.T) {
 // TestContinueRefusalNamesLiveState pins the typed-refusal reply (issue
 // #478): a 409 continue_unavailable is answered with the state the
 // daemon refused in (bounded live read) and only that state's valid
-// recovery commands — never the generic conflict text.
+// recovery commands — never the generic conflict text. A live state that
+// accepts the command again is not called unable to start a round, and a
+// record the daemon refuses for good offers no command.
 func TestContinueRefusalNamesLiveState(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		liveState    string
 		livePartial  bool
+		livePRNumber int
 		wantHead     string
 		wantCommands []string
 	}{
@@ -241,9 +244,13 @@ func TestContinueRefusalNamesLiveState(t *testing.T) {
 			wantCommands: []string{"/steer"},
 		},
 		{
-			name: "eligible again after a further partial round", liveState: stateMerged, livePartial: true,
-			wantHead:     "继续指令未生效：任务当前阶段（已合并，部分交付）不能开始下一轮。",
+			name: "eligible again when the command raced the merge", liveState: stateMerged, livePartial: true, livePRNumber: 12,
+			wantHead:     "继续指令未生效：发送时任务还不能开始下一轮；任务当前已合并（部分交付），可以重新发送。",
 			wantCommands: []string{"/continue"},
+		},
+		{
+			name: "merged partial delivery without a pull request identity", liveState: stateMerged, livePartial: true,
+			wantHead: continueRefusalBrokenRecord,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,6 +278,7 @@ func TestContinueRefusalNamesLiveState(t *testing.T) {
 							t.Fatalf("refusal re-read must be bounded, deadline=%v", deadline)
 						}
 						live := testTask(tc.liveState)
+						live.PRNumber = tc.livePRNumber
 						if tc.livePartial {
 							live.PartialDelivery = &daemonclient.PartialDelivery{TurnID: 12}
 						}
@@ -489,6 +497,31 @@ func TestContinuedRoundStartNoticeDeliversAfterRoundOne(t *testing.T) {
 	item, ok := notificationItem(t, st, notifyKey(testIssue, "start", "r2"))
 	if !ok {
 		t.Fatalf("continued start notice missing under %q (pending: %v)", notifyKey(testIssue, "start", "r2"), pendingKeys(t, st))
+	}
+	if text := decodePayload(t, item).Text; !strings.Contains(text, "第 2 轮") || !strings.Contains(text, "#12") {
+		t.Fatalf("continued start notice = %q", text)
+	}
+}
+
+// TestContinuedRoundStartNoticeSurvivesAMissedQueuedFrame pins the delivery
+// path after a restart or resync between the accepted continue and the
+// queued frame: the next observation is merged -> running, which must still
+// produce the continued round's start notice.
+func TestContinuedRoundStartNoticeSurvivesAMissedQueuedFrame(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newTestService(t, testRoute("compact"))
+	binding := seedBinding(t, st, testIssue, testRequester, stateMerged)
+
+	running := testTask(stateRunning)
+	running.DeliveryHistory = continueHistory(daemonclient.DeliveryRecord{
+		Round: 1, PRNumber: 12, PRURL: running.PRURL, MergedAt: running.UpdatedAt,
+	})
+	if err := svc.notifyTaskEvent(ctx, testRoute("compact"), binding, running, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	item, ok := notificationItem(t, st, notifyKey(testIssue, "start", "r2"))
+	if !ok {
+		t.Fatalf("continued start notice missing after the missed queued frame (pending: %v)", pendingKeys(t, st))
 	}
 	if text := decodePayload(t, item).Text; !strings.Contains(text, "第 2 轮") || !strings.Contains(text, "#12") {
 		t.Fatalf("continued start notice = %q", text)

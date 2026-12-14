@@ -142,7 +142,7 @@ Feishu Bridge 内置 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contra
 | 独立 Review 打回 & 自动热修 | 不发 | 不发（自动修好不打扰） | 发简短摘要 |
 | `needs_input`（需人工追问） | **发** | **发**（@提出人，说人话提问） | **发** |
 | `ready_to_merge`（PR 就绪待批） | **发** | **发**（人话改动摘要 + PR 链接 + 提示可回「批准」或直接提修改意见；部分交付时抬头先写明合并后不关闭来源 Issue、本轮未交付的验收事项见 PR 描述，并列出人同意本轮不要求的验收证据） | **发** |
-| `merged`（已合并交付） | **发** | **发**（1 句话交付确认 + PR 链接；兼容 `auto-if-green` 自动合并；部分交付时改为「PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述。」，不说需求完成） | **发** |
+| `merged`（已合并交付） | **发** | **发**（1 句话交付确认 + PR 链接；兼容 `auto-if-green` 自动合并；部分交付时改为「PR 已合并，本轮为部分交付：源 Issue 保持打开，剩余事项见 PR 描述；如需开始下一轮，请回复 /continue。」，不说需求完成；下一轮经 `merged → queued → running` 重新进入执行，漏看 `queued` 帧时 `merged → running/reviewing` 同样算开始） | **发** |
 | `reconcile_required`（异常核对） | **发** | **发**（@话题中发起该需求的人） | **发** |
 | 外部失败自动等待（`queued` + `external_wait` 覆盖层，issue #455） | 不发（无卡片无知会） | **不发新消息**：原进度卡片保持打开并原位 PATCH，顶部摘要行显示「自动等待中：<脱敏原因> · 第 N 次 · 下次 HH:MM（北京时间）」；根消息表情保持执行中 `StatusInFlight`，不用 `ERROR`，不产生 @ 待办 | 同 compact |
 

@@ -72,13 +72,21 @@ func (s *Service) recordReplyFailure(ctx context.Context, binding *store.Binding
 // inventing a state and offers no commands.
 const staticContinueUnavailable = "继续指令未生效：只有已合并的部分交付能开始下一轮，任务当前不接受该指令。请查看话题内最新进展。"
 
+// continueRefusalBrokenRecord answers a refusal that will repeat: the daemon
+// refuses a merged partial delivery whose finished round has no pull request
+// identity every time, so no command is offered with it.
+const continueRefusalBrokenRecord = "继续指令未生效：这条已合并的部分交付缺少 PR 身份，无法开始下一轮，请在控制台核对该任务。"
+
 // recordContinueRefusal answers the daemon's typed 409 continue_unavailable
 // refusal (issue #478): the continue write only wakes a merged partial
 // delivery, so the notice names the state the daemon refused in and offers
 // only that state's valid recovery commands, reusing the shared recovery
-// matrix. A bounded live read backs the phase claim; a failed read keeps a
-// bounded redacted cause, and a read that no longer matches the binding
-// never quotes a foreign task's phase.
+// matrix. A merged partial delivery that carries its pull request accepts
+// the command again, so a refusal there belonged to the moment the command
+// arrived; a head claiming the round cannot start would contradict the
+// /continue the notice offers. A bounded live read backs the claim; a failed
+// read keeps a bounded redacted cause, and a read that no longer matches the
+// binding never quotes a foreign task's phase.
 func (s *Service) recordContinueRefusal(ctx context.Context, binding *store.Binding, msg Message,
 	client *daemonclient.Client, plan *actionPlan) error {
 	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
@@ -88,8 +96,14 @@ func (s *Service) recordContinueRefusal(ctx context.Context, binding *store.Bind
 		if route, ok := s.Config.Route(binding.Bot, binding.ChatID); ok &&
 			taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
 			phase := s.recoveryDiagnostic(stateLabelFor(detail.State, detail.PartialDelivery != nil), 40)
-			text := recoveryNotice("继续指令未生效：任务当前阶段（"+phase+"）不能开始下一轮。", route, binding, &detail, &msg)
-			return s.recordActionOutcome(ctx, binding, msg, plan, text)
+			head := "继续指令未生效：任务当前阶段（" + phase + "）不能开始下一轮。"
+			if detail.State == stateMerged && detail.PartialDelivery != nil {
+				if detail.PRNumber <= 0 {
+					return s.recordActionOutcome(ctx, binding, msg, plan, continueRefusalBrokenRecord)
+				}
+				head = "继续指令未生效：发送时任务还不能开始下一轮；任务当前已合并（部分交付），可以重新发送。"
+			}
+			return s.recordActionOutcome(ctx, binding, msg, plan, recoveryNotice(head, route, binding, &detail, &msg))
 		}
 		return s.recordActionOutcome(ctx, binding, msg, plan, staticContinueUnavailable)
 	}

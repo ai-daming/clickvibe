@@ -133,13 +133,15 @@ func startCandidatesFor(mode, state string) bool {
 }
 
 // isStartTransition reports whether prev->next is the first entry into
-// running/reviewing (the “start” notification of the matrix).
+// running/reviewing (the “start” notification of the matrix). A merged task
+// re-enters them only through a continued round, whose brief queued frame a
+// restart or resync can miss; that entry is a start too.
 func isStartTransition(prev, next string) bool {
 	if next != stateRunning && next != stateReviewing {
 		return false
 	}
 	switch prev {
-	case "", stateWaitingDeps, stateQueued:
+	case "", stateWaitingDeps, stateQueued, stateMerged:
 		return true
 	}
 	return false
