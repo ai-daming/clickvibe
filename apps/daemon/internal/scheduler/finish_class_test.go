@@ -207,12 +207,12 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 	}
 
 	var attempts int
-	backoff := func(int) time.Duration {
-		attempts++
-		// A minute-long first interval keeps the parked wait deterministically
-		// not yet due across the fixture reads below: a short real interval
-		// let a shard-load stall past the due instant admit this task into the
-		// unrelated claim's slot (run 3635).
+	backoff := func(n int) time.Duration {
+		attempts = n
+		// A minute-long interval for every attempt keeps the parked wait
+		// deterministically not yet due across the fixture reads below: a
+		// short real interval let a shard-load stall past the due instant
+		// admit this task into the unrelated claim's slot.
 		return time.Minute
 	}
 	finishTask(ctx, db, first,
