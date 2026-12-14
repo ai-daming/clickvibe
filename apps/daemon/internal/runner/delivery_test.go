@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -25,6 +26,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/gitexec"
 )
 
 // partialDeliveryReply is the human's agreement in the partial-delivery
@@ -2475,6 +2477,19 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 						return nil
 					}
 					writeErr := client.UpdatePRBody(ctx, repo, number, body)
+					if tc.failure == "HTTP 499" {
+						// Corroboration against the real adapter: a plain HTTP 499
+						// PR body edit carries the provider's reconcile-and-retry
+						// recovery rule while the generic CLI classifier reads it
+						// as deterministic. The runner's authoritative read-back
+						// branch must therefore use the read failure's class.
+						if got := codehost.BodyWriteRecoveryFor(writeErr); got != codehost.BodyWriteReconcileAndRetry {
+							t.Fatalf("real adapter HTTP 499 recovery = %v, want reconcile-and-retry", got)
+						}
+						if class, ok := gitexec.FailureClassOf(writeErr); !ok || class != gitexec.FailureDeterministic {
+							t.Fatalf("real adapter HTTP 499 class = %q, %v; want deterministic", class, ok)
+						}
+					}
 					if tc.cancelAtWrite {
 						cancel()
 					}

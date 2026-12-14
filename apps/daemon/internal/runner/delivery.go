@@ -185,7 +185,18 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 			if writeErr == nil {
 				return readErr
 			}
-			return fmt.Errorf("could not reconcile the PR body update (%w): %w", readErr, boundedPhaseCause(writeErr))
+			writeCause := boundedPhaseCause(writeErr)
+			if recovery == codehost.BodyWriteReconcileAndRetry {
+				// The write is a provider-recognized uncertainty whose generic
+				// CLI class can be deterministic (a plain HTTP 499 on the PR
+				// body edit). The authoritative read-back is the phase
+				// evidence that decides whether the task waits or pauses:
+				// carry the read error with its own class and diagnostic, and
+				// keep the bounded, redacted write cause as text only so the
+				// generic write class cannot veto a waitable read failure.
+				return fmt.Errorf("could not reconcile the PR body update (%w): %s", readErr, writeCause.Error())
+			}
+			return fmt.Errorf("could not reconcile the PR body update (%w): %w", readErr, writeCause)
 		}
 		if writeErr == nil || deliveredBodyMatches(pr.Body, body) {
 			return e.recordDeliveredPR(ctx, task, pr, head)
