@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,7 @@ type fakePRHost struct {
 	onRead             func()
 	lifecycleReads     int
 	pr                 merge.PullRequest
+	prs                map[int]merge.PullRequest
 	origin             string
 	git                func(dir string, args ...string) string
 	published          int
@@ -91,11 +93,16 @@ func (h *fakePRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, numbe
 	return h.GetPR(ctx, repo, number)
 }
 
-func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
+func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, n int) (merge.PullRequest, error) {
 	if h.onRead != nil {
 		h.onRead()
 	}
 	actual := h.pr
+	if n > 0 && n != h.pr.Number {
+		if stored, ok := h.prs[n]; ok {
+			actual = stored
+		}
+	}
 	actual.SameRepositoryHead = true
 	actual.HeadSHA = h.branchHead(actual.HeadBranch)
 	if h.observedHeadBranch != "" {
@@ -114,10 +121,21 @@ func (h *fakePRHost) FindPR(ctx context.Context, repo config.Repo, _ string) (me
 
 func (h *fakePRHost) CreatePR(ctx context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
 	h.published++
-	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
-	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", !h.failChecks
-	h.pr.Title, h.pr.Body = title, body
-	return h.GetPR(ctx, repo, h.pr.Number)
+	number := 17 + h.published - 1
+	if h.origin != "" && h.git != nil {
+		h.pr.BaseSHA = h.git(h.origin, "rev-parse", "refs/heads/"+repo.BaseBranch)
+	}
+	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = number, head, repo.BaseBranch
+	h.pr.URL, h.pr.State, h.pr.ChecksGreen = fmt.Sprintf("https://example.test/pull/%d", number), "open", !h.failChecks
+	h.pr.Title, h.pr.Body, h.pr.MergeCommitOID = title, body, ""
+	pr, err := h.GetPR(ctx, repo, h.pr.Number)
+	if err == nil {
+		if h.prs == nil {
+			h.prs = make(map[int]merge.PullRequest)
+		}
+		h.prs[pr.Number] = pr
+	}
+	return pr, err
 }
 
 func (h *fakePRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int, body string) error {
@@ -125,6 +143,9 @@ func (h *fakePRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int, 
 		return fmt.Errorf("PR body edit targets another PR")
 	}
 	h.pr.Body = body
+	if h.prs != nil {
+		h.prs[number] = h.pr
+	}
 	h.bodyEdits++
 	if h.loseEdit {
 		h.loseEdit = false
@@ -172,6 +193,12 @@ func (h *fakePRHost) MergePR(ctx context.Context, repo config.Repo, n int, sha s
 	}
 	h.pr.State = "merged"
 	h.merged++
+	if h.prs == nil {
+		h.prs = make(map[int]merge.PullRequest)
+	}
+	mergedPR := h.pr
+	mergedPR.HeadSHA = current.HeadSHA
+	h.prs[n] = mergedPR
 	if h.issueClosedByMerge {
 		h.issueState = "closed"
 	}
@@ -234,22 +261,24 @@ func TestDeliveryLocalGit(t *testing.T) {
 	// against hangs instead of being consumed by contention.
 	lane := make(chan struct{}, deliveryLanes)
 	for _, scenario := range []struct {
-		name, mode     string
-		interruptCall  int
-		reviewCap      bool
-		lostMerge      bool
-		asks           bool
-		manualRework   bool
-		setupRetry     bool
-		ciAction       string
-		ciLimit        int
-		reviewWait     bool
-		bodyOnly       bool
-		lostBodyEdit   bool
-		autoClosed     bool
-		sealOnMerge    bool
-		wrongMergeHead bool
-		partial        bool
+		name, mode        string
+		interruptCall     int
+		reviewCap         bool
+		lostMerge         bool
+		asks              bool
+		manualRework      bool
+		setupRetry        bool
+		ciAction          string
+		ciLimit           int
+		reviewWait        bool
+		bodyOnly          bool
+		lostBodyEdit      bool
+		autoClosed        bool
+		sealOnMerge       bool
+		wrongMergeHead    bool
+		partial           bool
+		continueRound     bool
+		closeBeforeRound2 bool
 	}{
 		{name: "manual-approval", mode: "manual"},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -261,6 +290,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "recover-interrupted-review-rework", mode: "auto-if-green", interruptCall: 2},
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
 		{name: "partial-delivery-keeps-source-issue-open", mode: "auto-if-green", partial: true},
+		{name: "continue-after-partial-delivery-starts-an-ordinary-round", mode: "auto-if-green", partial: true, continueRound: true},
+		{name: "continue-then-closed-source-issue-keeps-the-delivered-record", mode: "auto-if-green", partial: true, continueRound: true, closeBeforeRound2: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
 		{name: "review-wait-returns-to-lead-before-review", mode: "auto-if-green", reviewWait: true},
@@ -351,10 +382,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 				t.Fatal(err)
 			}
 			const leadSession = "8fbce9cb-bff9-4c5e-8aa2-b08809daf18c"
+			const leadSession2 = "2c7a4f10-3e8d-4b2a-9c51-6d8e0f1a2b3c"
 			var leadCalls, reviews int
 			var closingSHA string
 			var cleaned int
-			var leadDir string
+			var leadDir, round1Dir, round1MergeOID string
+			var round2 bool
 			var reviewDirs []string
 			const deliverySummary = "Lead completed and tested the change"
 			description := func() string {
@@ -380,17 +413,53 @@ func TestDeliveryLocalGit(t *testing.T) {
 						if req.ReadOnly || req.WorkDir == "" || req.Env["FIXTURE_LEAD_RUN"] == "" {
 							return Result{}, errors.New("Lead does not have a writable checkout and worker environment")
 						}
-						if leadCalls == 1 && (req.Resume || req.SessionID != "") {
+						freshLead := leadCalls == 1 || (round2 && leadCalls == 7)
+						wantSession := leadSession
+						if round2 {
+							wantSession = leadSession2
+						}
+						if freshLead && (req.Resume || req.SessionID != "") {
 							return Result{}, errors.New("a new Lead incorrectly inherited a session")
 						}
-						if leadCalls == 1 && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
+						if freshLead && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
 							return Result{}, errors.New("new Lead prompt omitted the task-local CI diagnostics command")
 						}
-						if leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
+						if !freshLead && (!req.Resume || req.SessionID != wantSession) {
 							return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
 						}
-						if err := hooks.Session(leadSession); err != nil {
+						if err := hooks.Session(wantSession); err != nil {
 							return Result{}, err
+						}
+						if round2 {
+							if scenario.closeBeforeRound2 {
+								return Result{}, errors.New("Lead must not start when the source Issue is already closed")
+							}
+							if strings.Contains(req.Prompt, "A partial delivery is in effect") {
+								return Result{}, errors.New("continued round prompt claimed a partial delivery is still in effect")
+							}
+							if !strings.Contains(req.Prompt, `"identifier":"真实机构验收","command":"./verify-real-tenant.sh"`) {
+								return Result{}, errors.New("continued round Lead was not asked to verify the previously deferred evidence")
+							}
+							if req.WorkDir == round1Dir || filepath.Base(req.WorkDir) != "issue-1-r2" {
+								return Result{}, fmt.Errorf("continued round workspace = %q (round 1 was %q), want leaf issue-1-r2", req.WorkDir, round1Dir)
+							}
+							if gotBranch := git(req.WorkDir, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "clickvibe/issue-1-r2" {
+								return Result{}, fmt.Errorf("continued round branch = %q, want clickvibe/issue-1-r2", gotBranch)
+							}
+							if gotBase := git(req.WorkDir, "rev-parse", "HEAD"); gotBase != round1MergeOID {
+								return Result{}, fmt.Errorf("continued round HEAD = %s, want fetched post-round-1 base %s", gotBase, round1MergeOID)
+							}
+							if err := os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("second slice\n"), 0600); err != nil {
+								return Result{}, err
+							}
+							git(req.WorkDir, "add", ".")
+							git(req.WorkDir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
+								"commit", "-m", "feat: complete remaining slice (closes #1)")
+							result, err := json.Marshal(leadResult{Status: "done", Summary: deliverySummary})
+							if err != nil {
+								return Result{}, err
+							}
+							return Result{Text: string(result)}, nil
 						}
 						if scenario.asks && leadCalls == 1 {
 							return Result{Text: `{"status":"needs_input","question":"Which outcome is expected?"}`}, nil
@@ -581,7 +650,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 						}
 						expectedBody := "Closes #1\n\n" + description()
-						if scenario.partial {
+						if scenario.partial && !round2 {
 							expectedBody = "Refs #1\n\n" +
 								"> **部分交付 / Partial delivery** — 本 PR 合并后不关闭 #1，来源 Issue 保持打开。\n" +
 								">\n" +
@@ -598,6 +667,20 @@ func TestDeliveryLocalGit(t *testing.T) {
 								return Result{}, errors.New("the reviewed candidate does not carry the reworded history:\n" + history)
 							}
 						}
+						if round2 {
+							if scenario.closeBeforeRound2 {
+								return Result{}, errors.New("reviewer must not run when the source Issue is already closed")
+							}
+							if strings.Contains(req.Prompt, "This PR is a partial delivery the human agreed to") {
+								return Result{}, errors.New("continued round reviewer prompt still claimed a partial delivery")
+							}
+							if !strings.Contains(req.Prompt, "provide a `manual_evidence` entry") {
+								return Result{}, errors.New("continued round reviewer was not asked for the previously deferred manual evidence")
+							}
+							if !strings.HasPrefix(remote.pr.Body, "Closes #1") {
+								return Result{}, fmt.Errorf("continued round PR body did not begin with Closes #1: %q", remote.pr.Body)
+							}
+						}
 						if remote.pr.Body != expectedBody || !strings.Contains(req.Prompt, "PR Title: Update docs\nPR Body:\n"+expectedBody+"\n\nFrozen base SHA:") {
 							return Result{}, errors.New("the delivered PR title and body are missing from the frozen review prompt")
 						}
@@ -608,15 +691,29 @@ func TestDeliveryLocalGit(t *testing.T) {
 						if scenario.reviewWait && reviews == 1 {
 							decision = review.Wait
 						}
-						data, err := json.Marshal(map[string]any{"decision": decision, "baseline": head,
+						verdict := map[string]any{"decision": decision, "baseline": head,
 							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict",
-							"decisionBrief": "Restore the external test service"})
+							"decisionBrief": "Restore the external test service"}
+						if round2 {
+							verdict["manual_evidence"] = []review.ManualEvidence{{
+								Name:         "真实机构验收",
+								CandidateSHA: head,
+								Command:      "./verify-real-tenant.sh",
+								Result:       "pass",
+								EvidenceURL:  "https://example.test/runs/round-2",
+							}}
+						}
+						data, err := json.Marshal(verdict)
 						return Result{Text: string(data)}, err
 					}
 					return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 				})}
 			engine.NewDriver = func(config.Role) (SessionDriver, error) {
-				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
+				session := leadSession
+				if round2 {
+					session = leadSession2
+				}
+				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: session, events: make(chan SessionEvent, 4)}, nil
 			}
 			if scenario.ciAction == "external" {
 				// Close idle actor sessions once the waiting state is durable.
@@ -926,6 +1023,173 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			if remote.issueCloseCalls != wantCloses || remote.issueState != wantIssueState {
 				t.Fatalf("source issue state=%s, close calls=%d, want %s with %d calls", remote.issueState, remote.issueCloseCalls, wantIssueState, wantCloses)
+			}
+			if scenario.continueRound {
+				round1 := final
+				round1Dir = leadDir
+				round1PR := remote.prs[round1.PRNumber]
+				round1MergeOID = round1PR.MergeCommitOID
+				if round1.PRNumber != 17 || round1.Branch != "clickvibe/issue-1" ||
+					filepath.Base(round1Dir) != "issue-1" || round1MergeOID == "" ||
+					round1PR.State != "merged" || !strings.HasPrefix(round1PR.Body, "Refs #1") {
+					t.Fatalf("unexpected round 1 delivery snapshot: task=%+v dir=%q pr=%+v", round1, round1Dir, round1PR)
+				}
+				var continued store.Task
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					var err error
+					continued, err = hitl.Apply(ctx, tx, round1.ID, "continue", hitl.ChannelControlAPI, nil)
+					return err
+				}); err != nil {
+					t.Fatalf("continue action: %v", err)
+				}
+				reloaded, err := db.Task(ctx, round1.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantHistory := []store.TaskDeliveryRound{{
+					Round:     1,
+					PRNumber:  round1.PRNumber,
+					PRURL:     round1.PRURL,
+					Remaining: "- [ ] 真实机构验收",
+					Deferred:  []string{"真实机构验收"},
+					MergedAt:  round1.UpdatedAt,
+				}}
+				if continued.State != store.Queued || reloaded.State != store.Queued ||
+					reloaded.PRNumber != 0 || reloaded.PRURL != "" || reloaded.Branch != "" ||
+					reloaded.PartialDelivery != nil || reloaded.Revision != round1.Revision+1 ||
+					len(reloaded.DeliveryHistory) != 1 || reloaded.DeliveryHistory[0].MergedAt.IsZero() ||
+					!reflect.DeepEqual(reloaded.DeliveryHistory, wantHistory) {
+					t.Fatalf("task after continue = %+v (returned %+v), want queued round 2 with history %+v and revision %d",
+						reloaded, continued, wantHistory, round1.Revision+1)
+				}
+				leadActor, err := db.Actor(ctx, round1.ID, store.LeadActorID(round1.ID))
+				if err != nil || leadActor.State != store.ActorIdle || leadActor.SessionID != "" || leadActor.WorktreePath != "" {
+					t.Fatalf("Lead actor after continue = %+v (%v), want blank idle actor", leadActor, err)
+				}
+				round2 = true
+				if scenario.closeBeforeRound2 {
+					remote.issueState = "closed"
+					final = dispatch()
+					if final.State != store.Cancelled || final.PartialDelivery != nil ||
+						final.PendingEffect != "" || final.ReconcileReason != "" || final.ReconcileAction != "" ||
+						final.PRNumber != 0 || final.PRURL != "" || final.Branch != "" ||
+						!reflect.DeepEqual(final.DeliveryHistory, wantHistory) {
+						t.Fatalf("cancelled continued round damaged records: %+v, want history %+v", final, wantHistory)
+					}
+					if leadCalls != 6 || reviews != 2 || remote.published != 1 || remote.merged != 1 ||
+						remote.issueCloseCalls != 0 || remote.issueState != "closed" || cleaned != 2 {
+						t.Fatalf("closed source issue triggered round 2 work: lead=%d reviews=%d published=%d merged=%d closes=%d state=%q cleaned=%d",
+							leadCalls, reviews, remote.published, remote.merged, remote.issueCloseCalls, remote.issueState, cleaned)
+					}
+					if gotPR17 := remote.prs[17]; !reflect.DeepEqual(gotPR17, round1PR) {
+						t.Fatalf("round 1 PR changed after round 2 cancel: got=%+v want=%+v", gotPR17, round1PR)
+					}
+					if gotMain := git(origin, "rev-parse", "refs/heads/main"); gotMain != round1MergeOID {
+						t.Fatalf("origin main moved after round 2 cancel: %s want %s", gotMain, round1MergeOID)
+					}
+					if gotRef := git(origin, "for-each-ref", "--format=%(refname)", "refs/heads/clickvibe/issue-1-r2"); gotRef != "" {
+						t.Fatalf("round 2 branch was pushed for closed source issue: %q", gotRef)
+					}
+					if _, err := os.Stat(filepath.Join(filepath.Dir(round1Dir), "issue-1-r2")); !os.IsNotExist(err) {
+						t.Fatalf("round 2 worktree existed after closed-issue cancel: %v", err)
+					}
+					replayErr := db.Change(ctx, func(tx *store.Tx) error {
+						_, err := hitl.Apply(ctx, tx, final.ID, "continue", hitl.ChannelControlAPI, nil)
+						return err
+					})
+					var unavailable *store.ContinueUnavailableError
+					if !errors.As(replayErr, &unavailable) || unavailable.State != store.Cancelled {
+						t.Fatalf("continue on cancelled continued round = %v, want *store.ContinueUnavailableError(cancelled)", replayErr)
+					}
+					return
+				}
+				final = dispatch()
+				if final.State != store.Merged || final.PendingEffect != "" || final.PartialDelivery != nil ||
+					final.ExternalMerge != nil || final.ReviewRounds != 1 ||
+					final.PRNumber == 0 || final.PRNumber == round1.PRNumber || final.PRNumber != 18 ||
+					final.PRURL != "https://example.test/pull/18" || final.Branch != "clickvibe/issue-1-r2" ||
+					!reflect.DeepEqual(final.DeliveryHistory, wantHistory) {
+					t.Fatalf("round 2 merged task mismatch: %+v (round 1 PR #%d, want history %+v)", final, round1.PRNumber, wantHistory)
+				}
+				if leadDir == round1Dir || filepath.Base(leadDir) != "issue-1-r2" {
+					t.Fatalf("round 2 worktree = %q (round 1 was %q), want distinct leaf issue-1-r2", leadDir, round1Dir)
+				}
+				if gotBranch := git(round1Dir, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "clickvibe/issue-1" {
+					t.Fatalf("round 1 worktree branch was reused or mutated: %q", gotBranch)
+				}
+				if gotHead := git(round1Dir, "rev-parse", "HEAD"); gotHead != round1PR.HeadSHA {
+					t.Fatalf("round 1 worktree HEAD moved: %s want %s", gotHead, round1PR.HeadSHA)
+				}
+				if remote.published != 2 || remote.merged != 2 || remote.issueCloseCalls != 1 || remote.issueState != "closed" {
+					t.Fatalf("round 2 remote counts: published=%d merged=%d closes=%d state=%q",
+						remote.published, remote.merged, remote.issueCloseCalls, remote.issueState)
+				}
+				pr18 := remote.prs[final.PRNumber]
+				if pr18.State != "merged" || pr18.HeadBranch != "clickvibe/issue-1-r2" || !strings.HasPrefix(pr18.Body, "Closes #1") {
+					t.Fatalf("round 2 PR mismatch: %+v", pr18)
+				}
+				if gotPR17 := remote.prs[round1.PRNumber]; !reflect.DeepEqual(gotPR17, round1PR) {
+					t.Fatalf("round 1 PR was modified during round 2: got=%+v want=%+v", gotPR17, round1PR)
+				}
+				replayErr := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, final.ID, "continue", hitl.ChannelControlAPI, nil)
+					return err
+				})
+				var unavailable *store.ContinueUnavailableError
+				if !errors.As(replayErr, &unavailable) || unavailable.State != store.Merged {
+					t.Fatalf("replay continue on finished round 2 = %v, want *store.ContinueUnavailableError(merged)", replayErr)
+				}
+				if cleaned != 3 || leadCalls != 7 || reviews != 3 {
+					t.Fatalf("round 2 counts: cleaned=%d leadCalls=%d reviews=%d, want 3/7/3", cleaned, leadCalls, reviews)
+				}
+				for _, dir := range reviewDirs {
+					if _, err := os.Stat(dir); !os.IsNotExist(err) {
+						t.Fatalf("review worktree was not removed: %s (%v)", dir, err)
+					}
+				}
+				if git(leadDir, "status", "--porcelain") != "" || strings.Contains(git(leadDir, "worktree", "list", "--porcelain"), "/.reviews/") {
+					t.Fatal("review artifacts polluted the round 2 Lead workspace or remained registered in Git")
+				}
+				runs, err := db.Runs(ctx, final.ID, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var latestLead int64
+				var sawRound1Session, sawRound2Session bool
+				for _, run := range runs {
+					switch run.Role {
+					case "lead":
+						if run.Label == "worktree setup" {
+							continue
+						}
+						latestLead = run.ID
+						switch run.SessionID {
+						case leadSession:
+							if sawRound2Session {
+								t.Fatalf("round 2 reused round 1 Lead session: %+v", run)
+							}
+							sawRound1Session = true
+						case leadSession2:
+							sawRound2Session = true
+						default:
+							t.Fatalf("Lead run recorded unexpected session: %+v", run)
+						}
+					case "reviewer", "merge":
+						if run.ParentRunID == nil || *run.ParentRunID != latestLead {
+							t.Fatalf("wrong run parent: %+v, Lead %d", run, latestLead)
+						}
+					}
+				}
+				if !sawRound1Session || !sawRound2Session {
+					t.Fatalf("expected distinct Lead sessions across rounds: round1=%v round2=%v", sawRound1Session, sawRound2Session)
+				}
+				if contents := git(origin, "show", "refs/heads/"+final.Branch+":readme.txt"); contents != "second slice" {
+					t.Fatalf("round 2 branch does not contain round 2 change: %q", contents)
+				}
+				if contents := git(origin, "show", "refs/heads/"+round1.Branch+":readme.txt"); contents != "fixed" {
+					t.Fatalf("round 1 branch was modified: %q", contents)
+				}
+				return
 			}
 			if scenario.sealOnMerge {
 				select {
