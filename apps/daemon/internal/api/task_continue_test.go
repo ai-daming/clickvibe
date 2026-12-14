@@ -116,17 +116,23 @@ func TestContinueActionRoute(t *testing.T) {
 	for _, tc := range []struct {
 		number int
 		state  string
+		name   string
+		// withoutPR leaves a merged partial delivery without a pull request
+		// identity: a broken row, refused with its own line.
+		withoutPR bool
 	}{
-		{10, store.Queued},
-		{11, store.Running},
-		{12, store.NeedsInput},
-		{13, store.Cancelled},
-		{14, store.Merged}, // merged without a partial-delivery record
+		{10, store.Queued, "queued", false},
+		{11, store.Running, "running", false},
+		{12, store.NeedsInput, "needs_input", false},
+		{13, store.Cancelled, "cancelled", false},
+		// merged without a partial-delivery record
+		{14, store.Merged, "merged", false},
+		{15, store.Merged, "merged-without-pr-identity", true},
 	} {
-		t.Run("409-"+tc.state, func(t *testing.T) {
+		t.Run("409-"+tc.name, func(t *testing.T) {
 			task := seedContinueTask(t, db, tc.number, tc.state)
-			if tc.state == store.Queued {
-				if _, err := db.UpdateTask(context.Background(), task.ID, store.Queued, func(task *store.Task) error {
+			if tc.state == store.Queued || tc.withoutPR {
+				if _, err := db.UpdateTask(context.Background(), task.ID, tc.state, func(task *store.Task) error {
 					task.PartialDelivery = &store.TaskPartialDelivery{TurnID: 3}
 					return nil
 				}); err != nil {
@@ -137,12 +143,19 @@ func TestContinueActionRoute(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The refusal is spelled out here on purpose instead of being read
-			// back from the function under test: the contract promises a
-			// fixed single line that names the task's phase.
+			// Each refusal is spelled out here on purpose instead of being
+			// read back from the function under test: the contract promises
+			// fixed single lines that say why the task cannot start another
+			// round.
+			want := "Only a merged partial delivery can start another round; this task is " + before.State + "."
+			switch {
+			case tc.withoutPR:
+				want = "Only a merged partial delivery can start another round; this task's partial delivery carries no pull request identity, so its finished round cannot be recorded."
+			case tc.state == store.Merged:
+				want = "Only a merged partial delivery can start another round; this task merged without a partial-delivery record."
+			}
 			requireAPIError(t, request(h, http.MethodPost, "/api/v1/tasks/"+task.ID+"/actions/continue", "", headersWithoutKey(headers)),
-				http.StatusConflict, "continue_unavailable",
-				fmt.Sprintf("Only a merged partial delivery can start another round; this task is %s.", before.State))
+				http.StatusConflict, "continue_unavailable", want)
 			after, err := db.Task(context.Background(), task.ID)
 			if err != nil || after.Revision != before.Revision {
 				t.Fatalf("refused task changed: %+v (%v)", after, err)

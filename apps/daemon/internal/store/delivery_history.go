@@ -32,23 +32,39 @@ type TaskDeliveryRound struct {
 	MergedAt time.Time `json:"merged_at"`
 }
 
-// ContinueUnavailableError refuses a continue action for a task that is not a
-// merged partial delivery. It wraps ErrConflict — the refusal is a state
-// conflict — and carries the task's phase for the bounded client-facing
-// message, which the Control API maps to 409 continue_unavailable.
+// ContinueUnavailableError refuses a continue action. It wraps ErrConflict —
+// the refusal is a state conflict — and carries what the bounded
+// client-facing message names: the task's phase, or a merged partial delivery
+// whose pull request identity is missing. The Control API maps it to
+// 409 continue_unavailable.
 type ContinueUnavailableError struct {
 	State string
+	// WithoutPRIdentity marks a merged partial delivery whose pull request
+	// identity is missing: its finished round cannot be recorded.
+	WithoutPRIdentity bool
 }
 
 func (e *ContinueUnavailableError) Error() string {
+	if e.WithoutPRIdentity {
+		return ContinueWithoutPRIdentityMessage
+	}
 	return ContinueUnavailableMessage(e.State)
 }
 
 func (e *ContinueUnavailableError) Unwrap() error { return ErrConflict }
 
+// ContinueWithoutPRIdentityMessage is the fixed single-line refusal for a
+// merged partial delivery whose pull request identity is missing.
+const ContinueWithoutPRIdentityMessage = "Only a merged partial delivery can start another round; this task's partial delivery carries no pull request identity, so its finished round cannot be recorded."
+
 // ContinueUnavailableMessage renders the fixed single-line refusal that names
-// the task's phase. It is shown to clients verbatim: no internal details.
+// the task's phase. It is shown to clients verbatim: no internal details. A
+// merged task is refused because its merge left no partial-delivery record;
+// naming that phase alone would contradict the sentence before it.
 func ContinueUnavailableMessage(state string) string {
+	if state == Merged {
+		return "Only a merged partial delivery can start another round; this task merged without a partial-delivery record."
+	}
 	return "Only a merged partial delivery can start another round; this task is " + state + "."
 }
 
@@ -60,14 +76,17 @@ var partialRoundRepoSlug = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[
 // partialRoundPRURL renders the public pull-request link of a finished round
 // from the task's stored URL, falling back to the canonical
 // github.com/<owner>/<repo>/pull/<n> form for a validated owner/repo slug
-// when the task row never recorded one.
+// when the task row never recorded one. A row without a pull request number
+// has no identity to render, whatever it stored.
 func partialRoundPRURL(task Task) string {
+	if task.PRNumber <= 0 {
+		return ""
+	}
 	if task.PRURL != "" {
 		return task.PRURL
 	}
 	_, repoName, _ := strings.Cut(task.Repo, "/")
-	if task.PRNumber <= 0 || len(task.Repo) > 140 ||
-		!partialRoundRepoSlug.MatchString(task.Repo) || repoName == "." || repoName == ".." {
+	if len(task.Repo) > 140 || !partialRoundRepoSlug.MatchString(task.Repo) || repoName == "." || repoName == ".." {
 		return ""
 	}
 	return fmt.Sprintf("https://github.com/%s/pull/%d", task.Repo, task.PRNumber)
@@ -103,10 +122,11 @@ func (tx *Tx) ContinuePartialDeliveryRound(taskID string) (Task, error) {
 	// The console client drops a whole history array over an empty pr_url or
 	// a non-positive pr_number, and a merged partial delivery always carries
 	// its pull request; anything else is a broken row this transition refuses
-	// to record instead of writing a round the client cannot read.
+	// to record instead of writing a round the client cannot read. The
+	// refusal is typed like the phase refusal: a client learns it is definite.
 	prURL := partialRoundPRURL(task)
 	if prURL == "" {
-		return Task{}, fmt.Errorf("continue: the finished round carries no pull request identity for %s PR %d", task.Repo, task.PRNumber)
+		return Task{}, &ContinueUnavailableError{State: task.State, WithoutPRIdentity: true}
 	}
 	task.DeliveryHistory = append(task.DeliveryHistory, TaskDeliveryRound{
 		Round:     len(task.DeliveryHistory) + 1,

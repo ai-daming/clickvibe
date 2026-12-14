@@ -321,17 +321,18 @@ func TestContinuePartialDeliveryRoundRefusesIneligibleTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refuse := func(t *testing.T, task Task) {
+	// The wanted message is written out, not rendered by the function under
+	// test: the merged case must say why, not just name the phase.
+	refuse := func(t *testing.T, task Task, want string) {
 		t.Helper()
 		_, err := s.ContinuePartialDeliveryRound(ctx, task.ID)
 		var unavailable *ContinueUnavailableError
-		if !errors.As(err, &unavailable) {
-			t.Fatalf("continue = %v, want a ContinueUnavailableError", err)
+		if !errors.As(err, &unavailable) || unavailable.WithoutPRIdentity {
+			t.Fatalf("continue = %v, want a phase refusal", err)
 		}
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("refusal %v must stay a conflict", err)
 		}
-		want := ContinueUnavailableMessage(task.State)
 		if err.Error() != want {
 			t.Fatalf("refusal message = %q, want %q", err.Error(), want)
 		}
@@ -342,7 +343,7 @@ func TestContinuePartialDeliveryRoundRefusesIneligibleTasks(t *testing.T) {
 	}
 
 	t.Run("merged without a record", func(t *testing.T) {
-		refuse(t, before)
+		refuse(t, before, "Only a merged partial delivery can start another round; this task merged without a partial-delivery record.")
 	})
 
 	for i, state := range []string{WaitingDeps, Queued, Running, NeedsInput, Reviewing, ReadyToMerge, Merging, Reconcile, Cancelled} {
@@ -361,7 +362,7 @@ func TestContinuePartialDeliveryRoundRefusesIneligibleTasks(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Run(state, func(t *testing.T) {
-			refuse(t, task)
+			refuse(t, task, "Only a merged partial delivery can start another round; this task is "+state+".")
 		})
 	}
 	t.Run("missing task", func(t *testing.T) {
@@ -637,8 +638,9 @@ func TestTaskDeliveryHistoryWireShape(t *testing.T) {
 
 // A finished round always carries its pull request: a merged row without a
 // stored URL gets the canonical github.com link derived from a validated
-// owner/repo slug, and a row whose repository has no valid slug is refused
-// instead of writing a round the client would drop.
+// owner/repo slug, and a row without a pull request number or whose
+// repository has no valid slug is refused instead of writing a round the
+// client would drop.
 func TestContinuePartialDeliveryRoundPRIdentity(t *testing.T) {
 	ctx, s, merged := mergedPartialFixture(t)
 	if _, err := s.db.Exec(`UPDATE tasks SET pr_url='' WHERE id=?`, merged.ID); err != nil {
@@ -654,39 +656,65 @@ func TestContinuePartialDeliveryRoundPRIdentity(t *testing.T) {
 		t.Fatalf("derived round identity = %+v, want the canonical github link", continued.DeliveryHistory)
 	}
 
-	invalid := time.Now().UTC().Add(time.Minute)
-	if _, err := s.GetOrStartCursor(ctx, "not a slug repo", invalid); err != nil {
-		t.Fatal(err)
+	// mergedWithoutPR leaves a merged partial delivery of the fixture
+	// repository at the stored row shape the case needs.
+	mergedWithoutPR := func(t *testing.T, number int, repo string, prNumber int, prURL string) Task {
+		t.Helper()
+		invalid := time.Now().UTC().Add(time.Minute)
+		if _, err := s.GetOrStartCursor(ctx, repo, invalid); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CommitDiscovery(ctx, repo, invalid, []Task{{
+			Repo: repo, IssueKey: repo + "#" + itoa(number), IssueNumber: number,
+			State: Queued, CreatedAt: invalid,
+		}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		tasks, _, err := s.Tasks(ctx, Filter{Repo: repo})
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("seed %s: %d tasks (%v)", repo, len(tasks), err)
+		}
+		if _, err = s.UpdateTask(ctx, tasks[0].ID, Queued, func(task *Task) error {
+			task.State, task.PRNumber, task.PRURL, task.PartialDelivery = Merged, prNumber, prURL,
+				&TaskPartialDelivery{TurnID: 3, Remaining: "- [ ] x"}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		broken, err := s.Task(ctx, tasks[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return broken
 	}
-	if err := s.CommitDiscovery(ctx, "not a slug repo", invalid, []Task{{
-		Repo: "not a slug repo", IssueKey: "not a slug repo#2", IssueNumber: 2,
-		State: Queued, CreatedAt: invalid,
-	}}, nil); err != nil {
-		t.Fatal(err)
+	requireRefusedWithoutPRIdentity(t, s, mergedWithoutPR(t, 2, "not a slug repo", 8, ""))
+	// A stored link does not make up for a missing pull request number.
+	requireRefusedWithoutPRIdentity(t, s,
+		mergedWithoutPR(t, 3, "org/stored-link", 0, "https://github.com/org/stored-link/pull/3"))
+}
+
+// requireRefusedWithoutPRIdentity checks the typed refusal of a merged
+// partial delivery without a pull request identity, and that the row is
+// left exactly as it was.
+func requireRefusedWithoutPRIdentity(t *testing.T, s *Store, task Task) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := s.ContinuePartialDeliveryRound(ctx, task.ID)
+	var unavailable *ContinueUnavailableError
+	if !errors.As(err, &unavailable) || !unavailable.WithoutPRIdentity || unavailable.State != Merged {
+		t.Fatalf("continue without a PR identity = %v, want the typed refusal naming the merged task", err)
 	}
-	tasks, _, err := s.Tasks(ctx, Filter{Repo: "not a slug repo"})
-	if err != nil || len(tasks) != 1 {
-		t.Fatalf("seed: %d tasks (%v)", len(tasks), err)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("refusal %v must stay a conflict", err)
 	}
-	broken := tasks[0]
-	if _, err = s.UpdateTask(ctx, broken.ID, Queued, func(task *Task) error {
-		task.State, task.PRNumber, task.PartialDelivery = Merged, 8,
-			&TaskPartialDelivery{TurnID: 3, Remaining: "- [ ] x"}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	const want = "Only a merged partial delivery can start another round; this task's partial delivery carries no pull request identity, so its finished round cannot be recorded."
+	if err.Error() != want {
+		t.Fatalf("refusal message = %q, want %q", err.Error(), want)
 	}
-	before, err := s.Task(ctx, broken.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.ContinuePartialDeliveryRound(ctx, broken.ID)
-	if err == nil || !strings.Contains(err.Error(), "no pull request identity") {
-		t.Fatalf("continue without a PR identity = %v, want a named refusal", err)
-	}
-	after, err := s.Task(ctx, broken.ID)
-	if err != nil || after.Revision != before.Revision || after.State != Merged ||
-		len(after.DeliveryHistory) != 0 || after.PartialDelivery == nil {
+	after, err := s.Task(ctx, task.ID)
+	if err != nil || after.Revision != task.Revision || after.State != Merged ||
+		len(after.DeliveryHistory) != 0 || after.PartialDelivery == nil || after.PRNumber != task.PRNumber ||
+		after.PRURL != task.PRURL {
 		t.Fatalf("refused transition changed the row: %+v (%v)", after, err)
 	}
 }
