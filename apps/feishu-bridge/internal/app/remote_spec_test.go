@@ -234,7 +234,7 @@ func TestRemoteSpecWatchResumesAfterRestartAndStopsOnTerminal(t *testing.T) {
 		t.Fatalf("edit confirm prompt missing: %v", err)
 	}
 	var ep store.OutboundPayload
-	if json.Unmarshal(edited.Payload, &ep) != nil || ep.Text != "确认修改 Issue 正文 3" {
+	if json.Unmarshal(edited.Payload, &ep) != nil || !strings.Contains(ep.Text, "请原提出人回复「确认修改 Issue 正文 3」") {
 		t.Fatalf("edit confirm prompt = %+v (%v)", ep, err)
 	}
 	d.mu.Lock()
@@ -363,6 +363,28 @@ func TestRemoteSpecUnboundConfirmAwaitingCreatesIssueOnly(t *testing.T) {
 	in := inputs[0]
 	if in.Kind != "confirm" || !in.CreateOnly || in.Revision != 5 || in.Actor != "owner" || in.Text != "确认只建单" || in.SentAt != 1700000000000 || in.ParentMessageID != "" {
 		t.Fatalf("bad confirm input: %+v", in)
+	}
+}
+
+func TestRemoteSpecCurrentOfferSupersedesOldFailure(t *testing.T) {
+	session := specSession("sess-9")
+	session.Messages = []daemonclient.IntakeMessage{
+		{ID: "old", Role: "assistant", Attachments: []daemonclient.IntakeAttachment{{ID: "old-document", DeliveryState: "failed"}}},
+		{ID: "reply", Role: "user", Text: "改成文字核对"},
+		{ID: "new", Role: "assistant", Text: "规格核对：" + session.SpecSummary + "\n" + session.SpecQuestion},
+	}
+	if latestSpecProposalUndelivered(session) {
+		t.Error("old failure blocked the new text-only proposal")
+	}
+	route := config.Route{Bot: "bot", ChatID: "chat", Repo: session.Repo, AllowIntake: true}
+	app, _ := specFixture(t, newSpecDaemon(nil).handler, route)
+	if err := app.syncRemoteSpecPrompts(t.Context(), route, "root", session); err != nil {
+		t.Fatal(err)
+	}
+	for kind, content := range map[string]string{"summary": session.SpecSummary, "question": session.SpecQuestion} {
+		if _, err := app.Store.OutboxItem(t.Context(), remoteSpecPromptKey(session.ID, kind, content)); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("duplicate %s: %v", kind, err)
+		}
 	}
 }
 

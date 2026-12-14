@@ -151,6 +151,9 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 				override = r.Branch
 			}
 			offerText := intakeagent.DiscussionOffer(override, result)
+			if r.SpecEnabled && r.Origin != nil && strings.HasPrefix(r.Origin.Connector, "feishu:") {
+				offerText += "\n回复「确认建单」会在规格就绪后按项目策略安排实施；若只需要 Issue，请回复「确认只建单」。"
+			}
 			const overlongNote = "\n（范围说明过长，本轮未完整展示范围，也未进入建单确认；可继续补充。）"
 			if utf8.RuneCountInString(offerText) > 3500 {
 				appendAssistant(r, limitText(intakeagent.PlainReply(result.Reply), 3500-utf8.RuneCountInString(overlongNote))+overlongNote)

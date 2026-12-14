@@ -221,6 +221,8 @@ describe('intake conversation rendering', () => {
 
   it('only offers create-only where enabled and separates issue creation from Spec completion', () => {
     expect(render(baseSession())).not.toContain('只建单')
+    expect(render(baseSession())).toContain('确认建单')
+    expect(render(baseSession())).not.toContain('确认并实施')
     const html = render(baseSession({ status: 'completed', actions: [], spec_status: 'question' }))
     expect(html).toContain('已建单')
     expect(html).not.toContain('已完成')

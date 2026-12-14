@@ -157,18 +157,8 @@ func latestSpecProposalUndelivered(s daemonclient.IntakeSession) bool {
 		if m.Role != "assistant" {
 			continue
 		}
-		tracked := false
 		for _, att := range m.Attachments {
-			if att.DeliveryState != "" {
-				tracked = true
-				break
-			}
-		}
-		if !tracked {
-			continue
-		}
-		for _, att := range m.Attachments {
-			if att.DeliveryState != "delivered" || att.DeliveredMessageID == "" {
+			if att.DeliveryState != "" && (att.DeliveryState != "delivered" || att.DeliveredMessageID == "") {
 				return true
 			}
 		}
@@ -213,7 +203,7 @@ func (a *App) syncRemoteSpecPrompts(ctx context.Context, route config.Route, roo
 	if s.Origin == nil {
 		return nil
 	}
-	if s.SpecSummary != "" {
+	if s.SpecSummary != "" && !assistantMessageContains(s, s.SpecSummary) {
 		if err := a.queueRemoteIntakeText(ctx, remoteSpecPromptKey(s.ID, "summary", s.SpecSummary), route.Bot, route.ChatID, root, "需求小结："+s.SpecSummary); err != nil {
 			return err
 		}
@@ -230,13 +220,13 @@ func (a *App) syncRemoteSpecPrompts(ctx context.Context, route config.Route, roo
 	if assistantMessageContains(s, edit) {
 		return nil
 	}
-	return a.queueRemoteIntakeText(ctx, remoteIntakeKey(s.ID, "spec-edit-confirm/"+strconv.FormatInt(s.Revision, 10)), route.Bot, route.ChatID, root, edit)
+	return a.queueRemoteIntakeText(ctx, remoteIntakeKey(s.ID, "spec-edit-confirm/"+strconv.FormatInt(s.Revision, 10)), route.Bot, route.ChatID, root, "如同意上面的改动，请原提出人回复「"+edit+"」。也可以直接补充意见。")
 }
 
 func assistantMessageContains(s daemonclient.IntakeSession, text string) bool {
 	for i := len(s.Messages) - 1; i >= 0; i-- {
-		if s.Messages[i].Role == "assistant" && strings.Contains(s.Messages[i].Text, text) {
-			return true
+		if s.Messages[i].Role == "assistant" {
+			return strings.Contains(s.Messages[i].Text, text)
 		}
 	}
 	return false

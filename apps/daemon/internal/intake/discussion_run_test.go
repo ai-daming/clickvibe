@@ -1,9 +1,11 @@
 package intake
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
 )
 
@@ -22,6 +24,24 @@ func assertNoWrite(t *testing.T, g *recoveryGitHub) {
 	t.Helper()
 	if g.posts != 0 || g.lookups != 0 || g.lists != 0 {
 		t.Fatalf("discussion round must not write: posts=%d lookups=%d lists=%d", g.posts, g.lookups, g.lists)
+	}
+}
+
+func TestIntakeFeishuConfirmationExplainsEnabledScopes(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		db, _ := openIntakeStore(t)
+		service := New(db, func(ctx context.Context, name string) (config.Repo, error) {
+			repo, err := testResolve(ctx, name)
+			repo.RequireSpec = enabled
+			return repo, err
+		})
+		session := seedFeishu(t, service, "acme/app", "room/topic", nil)
+		agent := &recoveryAgent{results: []intakeagent.Result{{Intent: intakeagent.IntentSupplement, Reply: "只改标题。", ScopeRestatement: "修改标题。"}}}
+		service.runDue(t.Context(), WorkerOptions{Agent: agent, GitHub: &recoveryGitHub{}})
+		view, err := service.Get(t.Context(), "", session.ID)
+		if err != nil || view.SpecEnabled != enabled || len(view.Messages) != 2 || strings.Contains(view.Messages[1].Text, "确认只建单") != enabled {
+			t.Fatalf("enabled=%v: %+v %v", enabled, view, err)
+		}
 	}
 }
 

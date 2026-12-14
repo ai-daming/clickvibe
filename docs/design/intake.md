@@ -28,6 +28,10 @@ Issue 创建或沿用后，现有执行流程以该 Issue 启动或继续对应�
 
 预上传使用 `POST /api/v1/intake-materials`，会话内使用 `POST /api/v1/intakes/{id}/materials`，请求体为原始字节，`Idempotency-Key` 绑定一次操作。回执不明先以 `operation_id` 查询。Web 使用登录人、仓库与创建键；渠道使用实例、话题和原提出人。首条消息和追加消息在同一事务绑定引用，目录与下载继承会话归属。大文件单件上限 50 MiB；对话内联旧格式、单轮展开预算和持久化是三个不同的限制。没有展开的原件不表示已阅读，也不自动上传到 GitHub。
 
+Web 确认时可用 `publish_material_ids` 逐件选择自己的 PNG、JPEG、GIF 原图；默认不选，不把展示稿、录音、派生件或整段对话交给仓库读者。发布前重新核对原件归属、文件类型和实际内容。无附件发布能力时，正文仅列获准文件的名称并提示联系提出人获取。飞书消息先按实例、话题与原提出人查操作，不能携带 Web 的 `create_key`；飞书实际接收预算取路由配置与 20 MiB 上限中较小者。
+
+部署媒体能力时按需提供 `ffmpeg`、`ffprobe` 及 PDF 工具 `pdfinfo`、`pdftotext`、`pdftoppm`。语音转写使用 `CLICKVIBE_TRANSCRIBE_COMMAND` 指定一个可执行文件，参数依次是本地素材路径、起始毫秒、结束毫秒，标准输出为含 `start_ms`、`end_ms`、`text` 的 JSON 片段数组。缺少工具时未解析片段不能当作已核对。单轮展开最多 8 件、总计约 20 MiB；存入材料库不代表已完整传给模型。
+
 ## 2. 用飞书和 Web Console 验证共用接口
 
 | 接口能力 | 首版覆盖 |

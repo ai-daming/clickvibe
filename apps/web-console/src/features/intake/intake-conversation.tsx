@@ -329,6 +329,7 @@ export function IntakeConversation({
                         m.role === 'user' &&
                         materialId &&
                         summary?.role === 'original' &&
+                        /\.(png|jpe?g|gif)$/i.test(a.name) &&
                         kind === 'image' ? (
                           <label className="flex items-center gap-2 text-xs">
                             <input
@@ -467,7 +468,7 @@ export function IntakeConversation({
                   data-action-kind={a}
                   onClick={() => onAction(a, { publishMaterialIds })}
                 >
-                  {ACTION_LABELS[a]}
+                  {session.spec_enabled ? ACTION_LABELS[a] : '确认建单'}
                 </Button>
                 {session.spec_enabled ? (
                   <Button

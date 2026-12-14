@@ -2,6 +2,7 @@ package daemonclient
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,15 @@ type MaterialView struct {
 	Name        string `json:"name"`
 	ContentType string `json:"content_type,omitempty"`
 	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
 	State       string `json:"state"`
+}
+
+func (view MaterialView) verifiedReplay(name, contentType string, data []byte) (MaterialView, error) {
+	if view.ID == "" || view.SHA256 != "" && (view.Name != name || view.ContentType != contentType || view.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data))) {
+		return MaterialView{}, fmt.Errorf("%w: 已登记的附件与本次文件不一致", ErrInvalidArgument)
+	}
+	return view, nil
 }
 
 // originQuery renders the trusted origin triple the daemon requires on every
@@ -95,7 +104,7 @@ func (c *Client) UploadIntakeMaterial(ctx context.Context, origin *IntakeOrigin,
 	var known MaterialView
 	err := c.doJSON(ctx, http.MethodGet, intakeMaterialsPath+"?"+q.Encode(), nil, &known)
 	if err == nil {
-		return known, nil
+		return known.verifiedReplay(name, contentType, data)
 	}
 	var apiErr *Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
@@ -131,7 +140,7 @@ func (c *Client) UploadSessionMaterial(ctx context.Context, id string, origin *I
 	var known MaterialView
 	err := c.doJSON(ctx, http.MethodGet, base+"?"+q.Encode(), nil, &known)
 	if err == nil {
-		return known, nil
+		return known.verifiedReplay(name, contentType, data)
 	}
 	var apiErr *Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {

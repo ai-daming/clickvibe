@@ -82,6 +82,24 @@ func TestUploadIntakeMaterialVerifiesThenSendsRawBytes(t *testing.T) {
 	}
 }
 
+func TestIntakeMaterialReplayRejectsDifferentBytes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != "GET" {
+			t.Error("must not upload a different file on the same operation")
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(writer, `{"id":"old","name":"a.png","content_type":"image/png","size":4,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`)
+	}))
+	defer server.Close()
+	client := newNodeClient(t, server)
+	if _, err := client.UploadIntakeMaterial(t.Context(), testOrigin, "acme/app", "op1", "a.png", "image/png", []byte("data")); err == nil {
+		t.Error("changed first upload was silently adopted")
+	}
+	if _, err := client.UploadSessionMaterial(t.Context(), "session", testOrigin, "op2", "a.png", "image/png", []byte("data")); err == nil {
+		t.Error("changed session upload was silently adopted")
+	}
+}
+
 func TestUploadIntakeMaterialReplaysKnownOperationWithoutResending(t *testing.T) {
 	var posts int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +155,10 @@ func TestUploadIntakeMaterialUnknownOutcomeNeverBlindRetries(t *testing.T) {
 
 func TestUploadIntakeMaterialValidationWithoutRequest(t *testing.T) {
 	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		fmt.Fprint(w, `{"id":"known","name":"a.png","content_type":"image/png","size":1,"sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}`)
+	}))
 	defer srv.Close()
 	c := newNodeClient(t, srv)
 	data := []byte("x")
