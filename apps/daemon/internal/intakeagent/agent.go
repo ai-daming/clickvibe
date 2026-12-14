@@ -172,8 +172,9 @@ type Result struct {
 	// ScopeUnchanged marks a discussion reply that only explains or repeats
 	// existing material with no substantive scope impact; it never carries a
 	// scope restatement and can never authorize issue creation.
-	ScopeUnchanged bool     `json:"scope_unchanged,omitempty"`
-	MaterialIDs    []string `json:"material_ids,omitempty"`
+	ScopeUnchanged bool       `json:"scope_unchanged,omitempty"`
+	MaterialIDs    []string   `json:"material_ids,omitempty"`
+	Artifacts      []Artifact `json:"artifacts,omitempty"`
 }
 
 type Observation struct {

@@ -93,6 +93,7 @@ type SpecResult struct {
 	IssueDigest    string              `json:"issue_digest,omitempty"`
 	ChangeProposal *SpecChangeProposal `json:"change_proposal,omitempty"`
 	Evidence       []PreflightEvidence `json:"evidence,omitempty"`
+	Artifacts      []Artifact          `json:"artifacts,omitempty"`
 }
 
 var (
@@ -111,6 +112,7 @@ type specModelResult struct {
 	Question       string              `json:"question,omitempty"`
 	ChangeProposal *SpecChangeProposal `json:"change_proposal,omitempty"`
 	Evidence       []PreflightEvidence `json:"evidence,omitempty"`
+	Artifacts      []Artifact          `json:"artifacts,omitempty"`
 }
 
 // specOutcome classifies one rejected model output for backend-specific
@@ -673,7 +675,7 @@ func buildSpecPrompt(req SpecRequest, baseSHA string, views []specAttachmentView
 4. 不扩大验收范围：需求之外的问题只记入现状与风险，发现额外入口或共用影响也如实记录，不直接升级为新增验收。只有业务验收本身确需变更时才附 change_proposal；解法选择等普通技术取舍自行调查后决定，不必附提案。
 5. 基线、输入版本与 Issue 摘要由系统绑定，不要在结果中自行声明这些值。
 
-输出契约：只输出一个合法 JSON 对象，不输出任何其他文字；按状态取舍，在以下四种封闭形状中选一种。字段名与类型必须与示例完全一致，不要生成示例之外的键，字符串字段不得写成对象或数组。
+输出契约：只输出一个合法 JSON 对象，不输出任何其他文字；按状态取舍，在以下四种封闭形状中选一种。字段名与类型必须与示例完全一致，除下述成品说明中的顶层 "artifacts" 数组外不要生成示例之外的键，字符串字段不得写成对象或数组。
 ready（逐项核对完成，附规格与证据）：
 {"status":"ready","summary":"一两句话结论","specification":"单个 Markdown 字符串：交付边界、非目标、逐条验收标准（每条映射到事实、来源片段、实现边界与验证路径）、尚需真实环境实测的事项；小单允许短规格但不缺验收映射","evidence":[{"path":"internal/foo/bar.go","fact":"核对的代码事实，可含行号"}]}
 satisfied（核实完整诉求已被现有代码满足，或有证据确认不适用；仅是建议，不执行任何操作、不关闭任何单）：
@@ -687,7 +689,10 @@ blocked（无法继续调查）：
 - specification 是单个 Markdown 字符串，不是对象或数组；question 是单个字符串。
 - evidence 数组每条为 {"path":"…","fact":"…"}：path 只填你在快照中用只读工具核实过的普通文件的仓库内相对路径，不加行号、不用目录、不用 Issue 或聊天标识；行号与出处写进 fact。question 可附 evidence，但每条必须真实存在于快照中。
 - change_proposal 的 before 必须原样出现且仅出现一次，after 是替换后的片段；提案仅供人单独授权，不是授权本身，不得假定正文已按提案修改。
-- blocked 不附 evidence，原因全部写在 summary。`)
+- blocked 不附 evidence，原因全部写在 summary。
+` + ArtifactPrompt + `
+
+当且仅当按上述成品说明追加了 "artifacts" 数组时，它才是四种封闭形状之外唯一允许的顶层键；不生成成品时结果保持示例的封闭形状。`)
 	return b.String()
 }
 
@@ -791,7 +796,7 @@ func (m specModelResult) specResult(req SpecRequest) (SpecResult, error) {
 			return SpecResult{}, errors.New("spec evidence fact is blank")
 		}
 	}
-	res := SpecResult{Status: m.Status, Summary: m.Summary, Specification: m.Specification, Question: m.Question, Evidence: m.Evidence}
+	res := SpecResult{Status: m.Status, Summary: m.Summary, Specification: m.Specification, Question: m.Question, Evidence: m.Evidence, Artifacts: m.Artifacts}
 	if m.ChangeProposal != nil {
 		proposal := *m.ChangeProposal
 		if strings.TrimSpace(proposal.Before) == "" || strings.TrimSpace(proposal.After) == "" || strings.TrimSpace(proposal.Reason) == "" {
