@@ -30,6 +30,17 @@ import (
 // scenario of TestDeliveryLocalGit.
 const partialDeliveryReply = "同意本轮部分交付，真实机构验收留到下一轮"
 
+// deliveryLanes bounds how many TestDeliveryLocalGit scenarios run at once.
+// Each scenario is spawn-heavy, so its wall time grows with the number of
+// scenarios sharing the machine; a fixed lane count keeps every scenario
+// inside its hang-guard budget under the race detector and machine load.
+// Eight was chosen from measurements: it keeps a scenario's own execution
+// near its solo time (about half the budget with the race detector on a
+// loaded machine) while the whole test keeps close to its unrestricted
+// duration, both with and without the race detector. It is deliberately
+// independent of GOMAXPROCS: the shared budget is wall-clock, not CPU.
+const deliveryLanes = 8
+
 type fakePRHost struct {
 	branchHead         func(string) string
 	onRead             func()
@@ -213,6 +224,15 @@ func (d *fixtureLeadDriver) Abort(context.Context) error { return nil }
 func (d *fixtureLeadDriver) Close() error                { close(d.events); return nil }
 
 func TestDeliveryLocalGit(t *testing.T) {
+	// Every scenario drives the real engine against local Git repositories,
+	// so a scenario spends most of its wall time in a few hundred short
+	// Git process spawns whose cost grows with machine load. The scenarios'
+	// fixed context budget below exists only to catch a hang. Run at most
+	// deliveryLanes scenarios at once — a fixed size, independent of
+	// GOMAXPROCS and of the race detector — so each scenario keeps a
+	// predictable share of the machine and its budget keeps guarding
+	// against hangs instead of being consumed by contention.
+	lane := make(chan struct{}, deliveryLanes)
 	for _, scenario := range []struct {
 		name, mode     string
 		interruptCall  int
@@ -256,6 +276,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			// Each scenario owns its temp root, store, and Git repositories.
 			t.Parallel()
+			lane <- struct{}{}
+			defer func() { <-lane }()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			root := t.TempDir()

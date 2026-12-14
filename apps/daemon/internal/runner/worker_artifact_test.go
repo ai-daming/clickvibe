@@ -37,19 +37,6 @@ func retainFixtureArtifact(t *testing.T, ctx context.Context, logRoot string, ta
 	return ref.String()
 }
 
-// awaitControllerReady blocks until the harness Run loop installed its
-// context, so a direct wake call never races the goroutine startup.
-func awaitControllerReady(t *testing.T, h *controllerHarness) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for h.c.ctx == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("controller Run never started")
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 func TestManagedArtifactResolutionBinding(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
@@ -393,12 +380,11 @@ func TestWorkerVerificationWakeArtifactAndRunID(t *testing.T) {
 	gitT(t, wsDir, "add", "-A")
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.\n\n## Verification\n\n- Manual: unit | make unit\n")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 
 	ref := retainFixtureArtifact(t, t.Context(), logRoot, h.task, "w-unit", 77, "unit.log", "unit output\n")
@@ -510,12 +496,11 @@ func TestWorkerVerificationWakeStaysBoundedForGBArtifacts(t *testing.T) {
 	gitT(t, wsDir, "add", "-A")
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 
 	// One gigabyte of logical evidence must not grow the injected advisory:
@@ -582,12 +567,11 @@ func TestWorkerArtifactWakeListsRetainedRefsByExactRun(t *testing.T) {
 	gitT(t, wsDir, "add", "-A")
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 	ctx := t.Context()
 
@@ -778,12 +762,11 @@ func TestWorkerVerificationWakeBatchedRunsDoNotRelabel(t *testing.T) {
 	gitT(t, wsDir, "add", "-A")
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 	ctx := t.Context()
 
@@ -903,12 +886,11 @@ func TestWorkerVerificationWakeUnboundRecordStaysUnlabeled(t *testing.T) {
 	gitT(t, wsDir, "add", "-A")
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	logRoot := h.c.config.LogRoot
 	ctx := t.Context()
 	record := func(worker, request, identifier, artifact string) int64 {
@@ -1017,12 +999,11 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 	}{{"log root is a file", unavailable, "managed artifact discovery failed"},
 		{"log root is empty", "", "managed artifact discovery is unavailable"}} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+			h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 				h.c.config.Workspace = Workspace{Dir: wsDir}
 				h.c.config.LogRoot = tc.logRoot
 				h.c.config.VerificationIssueDigest = digest
 			})
-			awaitControllerReady(t, h)
 			wake := h.c.workerArtifactWake([]store.ActorMessage{
 				{ID: 31, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
 				{ID: 32, Kind: "worker_failed", FromActorID: "w-b", Payload: json.RawMessage(`{"run_id":78}`)},
@@ -1065,12 +1046,11 @@ func TestWorkerArtifactWakeDiscoveryFailureStaysBounded(t *testing.T) {
 	if err := os.WriteFile(leaky, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = leaky
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	wake := h.c.workerArtifactWake([]store.ActorMessage{
 		{ID: 33, Kind: "worker_failed", FromActorID: "w-a", Payload: json.RawMessage(`{"run_id":77}`)},
 	})
@@ -1123,12 +1103,11 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 
 	// Reachable root: the wake keeps the normal guidance, and per-run
 	// discovery (intact or ordinarily degraded) never raises the root flag.
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = filepath.Join(root, "logs")
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	ctx := t.Context()
 	retainFixtureArtifact(t, ctx, h.c.config.LogRoot, h.task, "w-a", 77, "a.log", "a\n")
 	if page := h.c.runArtifactPage(ctx, workerRunRef{WorkerID: "w-a", RunID: 77}); page.rootUnavailable {
@@ -1148,12 +1127,11 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h = newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h = newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = blocked
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	if page := h.c.runArtifactPage(ctx, workerRunRef{WorkerID: "w-a", RunID: 77}); !page.rootUnavailable ||
 		!strings.Contains(page.Cause, "cannot open the log root: not a directory") ||
 		!strings.Contains(page.Cause, "restore the log root with its owner") ||
@@ -1184,12 +1162,11 @@ func TestWorkerArtifactWakeGuidanceTracksRootAvailability(t *testing.T) {
 
 	// Unconfigured root: the wake cause offers only the configuration-path
 	// recovery, never a read of the same missing root.
-	h = newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h = newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = ""
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	wake = h.c.leadWorkerHandoff(messages, digest)
 	if !strings.Contains(wake, "managed artifact discovery is unavailable: log root is not configured") ||
 		!strings.Contains(wake, "restore the log root configuration with the daemon owner") ||
@@ -1290,12 +1267,11 @@ func TestLeadHandoffCompositionObservesRootFailureFromLegacyRecordOnly(t *testin
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
 	logRoot := filepath.Join(root, "logs")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = logRoot
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	ref := retainFixtureArtifact(t, t.Context(), logRoot, h.task, "w-unit", 5, "unit.log", "unit output\n")
 	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",
 		Result: verification.ResultPass, Scopes: []string{"one"}, ArtifactIndex: ref}
@@ -1436,12 +1412,11 @@ func TestLeadHandoffMixedObservationsStayDiagnostic(t *testing.T) {
 	gitT(t, wsDir, "commit", "-qm", "fixture")
 	digest := issueReviewDigest("Fix it.")
 	logRoot := filepath.Join(root, "logs")
-	h := newControllerHarness(t, time.Minute, func(h *controllerHarness) {
+	h := newDetachedControllerHarness(t, time.Minute, func(h *controllerHarness) {
 		h.c.config.Workspace = Workspace{Dir: wsDir}
 		h.c.config.LogRoot = logRoot
 		h.c.config.VerificationIssueDigest = digest
 	})
-	awaitControllerReady(t, h)
 	ctx := t.Context()
 	ref := retainFixtureArtifact(t, ctx, logRoot, h.task, "w-valid", 5, "unit.log", "unit output\n")
 	ev := verification.Evidence{Source: verification.SourceWorker, Identifier: "unit", Command: "make unit",

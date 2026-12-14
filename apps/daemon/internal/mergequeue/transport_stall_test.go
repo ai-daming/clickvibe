@@ -303,6 +303,11 @@ func TestProgressingSlowTransferIsNotCutOff(t *testing.T) {
 	}
 }
 
+// hungTransferPhases are the phases that perform the transfer the scenarios
+// below hang: preparing a candidate, and inspecting a target with each kind
+// of cache.
+var hungTransferPhases = []string{"candidate", "persistent inspection cache", "temporary inspection cache"}
+
 // TestHungTransferWithoutTransportStallFailsWaitable pins the remaining
 // hang class: a transport the stall mechanism cannot observe (a local
 // file remote, an agent shim) parks the attempt, the phase budget ends it,
@@ -310,43 +315,200 @@ func TestProgressingSlowTransferIsNotCutOff(t *testing.T) {
 // the bounded retry happens only on a later attempt with a fresh budget,
 // never against the budget that just ran out.
 func TestHungTransferWithoutTransportStallFailsWaitable(t *testing.T) {
-	for _, phase := range []string{"candidate", "persistent inspection cache", "temporary inspection cache"} {
+	for _, phase := range hungTransferPhases {
 		t.Run(phase, func(t *testing.T) {
-			mq, remote, seed, _ := newCacheFixture(t)
-			head, tip := publishAndAdvance(t, mq, remote, seed)
-			change := pushChange(t, seed, "task-b", "b.txt")
-			shim := t.TempDir()
-			marker := writeFetchShim(t, shim)
-			t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("CV_TEST_HANG_FIRST_TRANSFER", "1")
+			err, marker := hungTransfer(t, phase, 3*time.Second, "")
+			assertHungTransfer(t, phase, err, marker)
+		})
+	}
+}
 
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			var err error
-			if phase == "candidate" {
-				_, err = mq.Prepare(ctx, remote, "dev", tip, []GitChange{{Ref: "refs/heads/task-b", Head: change}})
-			} else {
-				var opts InspectOptions
-				if phase == "persistent inspection cache" {
-					opts.Repo = inspectTestRepo
-				}
-				_, _, err = mq.Inspect(ctx, remote, "dev", head, opts)
-			}
-			cancel()
-			if err == nil {
-				t.Fatalf("hung %s transfer must fail once the phase budget runs out", phase)
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("deadline identity lost: %v", err)
-			}
-			if got := fetchCount(t, marker); got != 1 {
-				t.Fatalf("fetch attempts = %d, want exactly one against the exhausted budget", got)
-			}
-			if strings.Contains(err.Error(), "\n") {
-				t.Fatalf("diagnostic must stay single-line, got %q", err.Error())
-			}
-			if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
-				t.Fatalf("phase-budget hang class = (%s, %v), want waitable", class, ok)
+// TestHungTransferBudgetStartsAtTheFetch pins where that budget begins.
+// The Git work before the fetch follows the machine's load, and on a loaded
+// machine it has used up a budget that began with the phase before the fetch
+// was attempted at all. Here every Git call before the fetch is delayed, so
+// each phase reaches the fetch only after a budget begun with the phase
+// would already be gone; the budget that ends the hang must still be the
+// whole one, measured from the fetch.
+func TestHungTransferBudgetStartsAtTheFetch(t *testing.T) {
+	const budget = time.Second
+	// Before the fetch a phase makes four Git calls that are not the fetch
+	// (candidate, temporary cache) or ten (persistent cache); this delay
+	// keeps the sum above the budget in every phase.
+	const slowGit = "0.3"
+	for _, phase := range []string{"candidate", "persistent inspection cache"} {
+		t.Run(phase, func(t *testing.T) {
+			err, marker := hungTransfer(t, phase, budget, slowGit)
+			assertHungTransfer(t, phase, err, marker)
+			if before := marker.budgetStartIntoPhase(); before < budget {
+				t.Fatalf("the budget began %s into the phase: the work ahead of the fetch had not yet outlasted the %s budget", before, budget)
 			}
 		})
+	}
+}
+
+// hungTransfer drives one phase against the hanging first fetch under a
+// transferBudget of the given size. slowGit delays every Git call that is
+// not the fetch by that many seconds (empty for none).
+func hungTransfer(t *testing.T, phase string, budget time.Duration, slowGit string) (error, *hungTransferMarker) {
+	t.Helper()
+	mq, remote, seed, _ := newCacheFixture(t)
+	head, tip := publishAndAdvance(t, mq, remote, seed)
+	change := pushChange(t, seed, "task-b", "b.txt")
+	shim := t.TempDir()
+	marker := &hungTransferMarker{path: writeFetchShim(t, shim)}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CV_TEST_HANG_FIRST_TRANSFER", "1")
+	t.Setenv("CV_TEST_SLOW_GIT_SECONDS", slowGit)
+
+	// The guard only ends a phase that never reaches its fetch; the budget
+	// that ends the hang is the one that starts at the fetch.
+	guard, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	marker.budget = newTransferBudget(guard, marker.path, budget)
+	marker.started = time.Now()
+	if phase == "candidate" {
+		_, err := mq.Prepare(marker.budget, remote, "dev", tip, []GitChange{{Ref: "refs/heads/task-b", Head: change}})
+		return err, marker
+	}
+	var opts InspectOptions
+	if phase == "persistent inspection cache" {
+		opts.Repo = inspectTestRepo
+	}
+	_, _, err := mq.Inspect(marker.budget, remote, "dev", head, opts)
+	return err, marker
+}
+
+// hungTransferMarker is the fetch counter of one hung-transfer phase and the
+// budget that ended it.
+type hungTransferMarker struct {
+	path    string
+	budget  *transferBudget
+	started time.Time // when the phase began
+}
+
+func (m *hungTransferMarker) count(t *testing.T) int {
+	t.Helper()
+	return fetchCount(t, m.path)
+}
+
+// budgetStartIntoPhase reports how long after the phase began its budget
+// did: the Git work ahead of the fetch, which the budget must not pay for.
+func (m *hungTransferMarker) budgetStartIntoPhase() time.Duration {
+	return m.budget.startedAfter(m.started)
+}
+
+// assertHungTransfer checks the contract of a phase whose transfer hung: the
+// budget ended it, it stayed a deadline, nothing was retried against the
+// exhausted budget, and the failure is a single-line waitable diagnostic.
+func assertHungTransfer(t *testing.T, phase string, err error, marker *hungTransferMarker) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("hung %s transfer must fail once the phase budget runs out", phase)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline identity lost: %v", err)
+	}
+	if got := marker.count(t); got != 1 {
+		t.Fatalf("fetch attempts = %d, want exactly one against the exhausted budget", got)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("diagnostic must stay single-line, got %q", err.Error())
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("phase-budget hang class = (%s, %v), want waitable", class, ok)
+	}
+}
+
+// transferBudget is the phase budget of the hung-transfer scenarios. The
+// scenario is about a transfer that hangs, so the budget starts when the
+// hung fetch is first attempted, not when the phase begins: the Git work
+// ahead of the fetch follows the machine's load, and a budget begun with the
+// phase can be gone before the fetch exists. Until the fetch is attempted
+// the budget reports no deadline, as a context without one does; from then
+// on Deadline is exactly the budget away, Done closes when it passes and Err
+// reports context.DeadlineExceeded — what the phase sees with a real
+// deadline that began at the fetch. The parent context still ends the phase
+// whenever it ends.
+type transferBudget struct {
+	context.Context
+	marker string
+	budget time.Duration
+	done   chan struct{}
+
+	mu    sync.Mutex
+	armed time.Time // zero until the first fetch attempt was seen
+	cause error     // set before done closes
+}
+
+func newTransferBudget(ctx context.Context, marker string, budget time.Duration) *transferBudget {
+	b := &transferBudget{Context: ctx, marker: marker, budget: budget, done: make(chan struct{})}
+	go func() {
+		poll := time.NewTicker(5 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			if _, err := os.Stat(b.marker); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				b.end(ctx.Err())
+				return
+			case <-poll.C:
+			}
+		}
+		b.mu.Lock()
+		b.armed = time.Now()
+		deadline := b.armed.Add(b.budget)
+		b.mu.Unlock()
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			b.end(ctx.Err())
+		case <-timer.C:
+			b.end(context.DeadlineExceeded)
+		}
+	}()
+	return b
+}
+
+func (b *transferBudget) end(cause error) {
+	b.mu.Lock()
+	b.cause = cause
+	b.mu.Unlock()
+	close(b.done)
+}
+
+// startedAfter reports how long after from the budget began; it is negative
+// while the budget has not begun.
+func (b *transferBudget) startedAfter(from time.Time) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.armed.IsZero() {
+		return -1
+	}
+	return b.armed.Sub(from)
+}
+
+func (b *transferBudget) Deadline() (time.Time, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.armed.IsZero() {
+		return time.Time{}, false
+	}
+	return b.armed.Add(b.budget), true
+}
+
+func (b *transferBudget) Done() <-chan struct{} { return b.done }
+
+func (b *transferBudget) Err() error {
+	select {
+	case <-b.done:
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.cause
+	default:
+		return nil
 	}
 }
