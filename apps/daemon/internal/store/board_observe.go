@@ -536,6 +536,21 @@ func (s *Store) BoardObserveAgents(ctx context.Context, q BoardObserveAgentQuery
 	if searchCond != "" {
 		conds = append(conds, searchCond)
 	}
+	// filteredWhere covers only the view's scope and filters and drives the
+	// total: the full count of matching rows, independent of any cursor.
+	filteredWhere := ""
+	if len(conds) > 0 {
+		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
+	}
+	baseArgs := append([]any{}, actArgs...)
+	baseArgs = append(baseArgs, searchArgs...)
+	totalQuery := fmt.Sprintf(`WITH %s SELECT count(*) FROM snap%s`, boardObserveAgentsCTE(actSQL), filteredWhere)
+	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
+		return page, fmt.Errorf("board observe agents: %w", err)
+	}
+	// The keyset predicate narrows only the page SELECT; its bindings follow
+	// the filtered args exactly as the page predicates demand.
+	pageConds := append([]string{}, conds...)
 	var keysetArgs []any
 	if q.Cursor != "" {
 		fields, err := boardObserveDecodeCursor("ag", q.Cursor)
@@ -545,24 +560,18 @@ func (s *Store) BoardObserveAgents(ctx context.Context, q BoardObserveAgentQuery
 		if len(fields) != 2 {
 			return page, fmt.Errorf("%w: cursor", ErrBoardObserveInvalid)
 		}
-		conds = append(conds, "(snap.agent_name, snap.agent_id) > (?,?)")
+		pageConds = append(pageConds, "(snap.agent_name, snap.agent_id) > (?,?)")
 		keysetArgs = []any{fields[0], fields[1]}
 	}
-	where := ""
-	if len(conds) > 0 {
-		where = " WHERE " + strings.Join(conds, " AND ")
-	}
-	baseArgs := append([]any{}, actArgs...)
-	baseArgs = append(baseArgs, searchArgs...)
-	totalQuery := fmt.Sprintf(`WITH %s SELECT count(*) FROM snap%s`, boardObserveAgentsCTE(actSQL), where)
-	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
-		return page, fmt.Errorf("board observe agents: %w", err)
+	pageWhere := ""
+	if len(pageConds) > 0 {
+		pageWhere = " WHERE " + strings.Join(pageConds, " AND ")
 	}
 	query := fmt.Sprintf(`WITH %s
 		SELECT %s, coalesce(counts.posts,0), coalesce(counts.reads,0), coalesce(counts.quotes,0)
 		FROM snap JOIN counts ON counts.agent_id=snap.agent_id%s
 		ORDER BY snap.agent_name, snap.agent_id LIMIT ?`,
-		boardObserveAgentsCTE(actSQL), boardObserveAgentSnapCols, where)
+		boardObserveAgentsCTE(actSQL), boardObserveAgentSnapCols, pageWhere)
 	rows, err := s.db.QueryContext(ctx, query, append(append(baseArgs, keysetArgs...), limit)...)
 	if err != nil {
 		return page, fmt.Errorf("board observe agents: %w", err)

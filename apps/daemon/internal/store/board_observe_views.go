@@ -638,7 +638,21 @@ func (s *Store) BoardObserveEdges(ctx context.Context, q BoardObserveEdgeQuery) 
 		conds = append(conds, "((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))")
 		filterArgs = append(filterArgs, q.Agent, q.Peer, q.Peer, q.Agent)
 	}
-
+	// filteredWhere covers only the view's scope and filters and drives the
+	// total: the full count of matching edges, independent of any cursor.
+	filteredWhere := ""
+	if len(conds) > 0 {
+		filteredWhere = " WHERE " + strings.Join(conds, " AND ")
+	}
+	baseArgs := append(append([]any{}, linkArgs...), filterArgs...)
+	totalQuery := fmt.Sprintf(`WITH %s, %s, %s SELECT count(*) FROM agg%s`,
+		linkCTEs, linksSQL, aggSQL, filteredWhere)
+	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
+		return page, fmt.Errorf("board observe edges: %w", err)
+	}
+	// The keyset predicate narrows only the page SELECT; its bindings follow
+	// the filtered args exactly as the page predicates demand.
+	pageConds := append([]string{}, conds...)
 	var keysetArgs []any
 	if q.Cursor != "" {
 		fields, err := boardObserveDecodeCursor("ed", q.Cursor)
@@ -648,23 +662,17 @@ func (s *Store) BoardObserveEdges(ctx context.Context, q BoardObserveEdgeQuery) 
 		if len(fields) != 2 {
 			return page, fmt.Errorf("%w: cursor", ErrBoardObserveInvalid)
 		}
-		conds = append(conds, "(from_id, to_id) > (?,?)")
+		pageConds = append(pageConds, "(from_id, to_id) > (?,?)")
 		keysetArgs = []any{fields[0], fields[1]}
 	}
-	where := ""
-	if len(conds) > 0 {
-		where = " WHERE " + strings.Join(conds, " AND ")
-	}
-	baseArgs := append(append([]any{}, linkArgs...), filterArgs...)
-	totalQuery := fmt.Sprintf(`WITH %s, %s, %s SELECT count(*) FROM agg%s`,
-		linkCTEs, linksSQL, aggSQL, where)
-	if err := s.db.QueryRowContext(ctx, totalQuery, baseArgs...).Scan(&page.Total); err != nil {
-		return page, fmt.Errorf("board observe edges: %w", err)
+	pageWhere := ""
+	if len(pageConds) > 0 {
+		pageWhere = " WHERE " + strings.Join(pageConds, " AND ")
 	}
 	pageQuery := fmt.Sprintf(`WITH %s, %s, %s
 		SELECT from_id, to_id, reads, distinct_posts, returned_posts, quotes
 		FROM agg%s ORDER BY from_id, to_id LIMIT ?`,
-		linkCTEs, linksSQL, aggSQL, where)
+		linkCTEs, linksSQL, aggSQL, pageWhere)
 	rows, err := s.db.QueryContext(ctx, pageQuery, append(append(append([]any{}, baseArgs...), keysetArgs...), limit)...)
 	if err != nil {
 		return page, fmt.Errorf("board observe edges: %w", err)

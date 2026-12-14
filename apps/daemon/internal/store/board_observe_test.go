@@ -944,6 +944,144 @@ func TestBoardObserveSQLiteFailureKeepsPhaseAndSafeCause(t *testing.T) {
 	}
 }
 
+// TestBoardObserveFilteredCursorPagesKeepFilteredTotals covers keyset
+// pagination on the agents and edges views with limit=1 across >=2 matching
+// rows: the filtered full total must stay the same on the cursor page, page 2
+// must return exactly the subsequent rows without overlap, the ordering must
+// stay stable, and the inclusive edges cutoff must keep agreeing with the
+// totals while paging.
+func TestBoardObserveFilteredCursorPagesKeepFilteredTotals(t *testing.T) {
+	s := observeSeedScenario(t)
+	ctx := t.Context()
+
+	// Agents: the search filter over labels matches exactly Alpha and Beta
+	// (two agents), ordered by name then stable ID.
+	full, err := s.db.BoardObserveAgents(ctx, BoardObserveAgentQuery{Scope: s.scope, Search: "board-"})
+	if err != nil {
+		t.Fatalf("agents full: %v", err)
+	}
+	if full.Total != 2 || len(full.Items) != 2 || full.NextCursor != "" {
+		t.Fatalf("filtered agents = total %d items %+v, want Alpha and Beta without a cursor", full.Total, full.Items)
+	}
+	if full.Items[0].ID != s.agentA || full.Items[1].ID != s.agentB {
+		t.Fatalf("filtered agent order = %s,%s; want name order %s,%s", full.Items[0].ID, full.Items[1].ID, s.agentA, s.agentB)
+	}
+	page1, err := s.db.BoardObserveAgents(ctx, BoardObserveAgentQuery{Scope: s.scope, Search: "board-", Limit: 1})
+	if err != nil {
+		t.Fatalf("agents page 1: %v", err)
+	}
+	if page1.Total != 2 || len(page1.Items) != 1 || page1.Items[0].ID != s.agentA || page1.NextCursor == "" {
+		t.Fatalf("agents page 1 = total %d items %+v cursor %q, want Alpha with a cursor and the filtered total 2", page1.Total, page1.Items, page1.NextCursor)
+	}
+	page2, err := s.db.BoardObserveAgents(ctx, BoardObserveAgentQuery{Scope: s.scope, Search: "board-", Limit: 1, Cursor: page1.NextCursor})
+	if err != nil {
+		t.Fatalf("agents page 2: %v", err)
+	}
+	if page2.Total != 2 {
+		t.Fatalf("agents page 2 total = %d, want the same filtered total 2 (cursor must not shrink the count)", page2.Total)
+	}
+	if len(page2.Items) != 1 || page2.Items[0].ID != s.agentB {
+		t.Fatalf("agents page 2 = items %+v, want Beta only", page2.Items)
+	}
+	// A full final page still carries a cursor; the empty terminator page
+	// ends the walk with the same filtered total.
+	if page2.NextCursor != "" {
+		terminator, err := s.db.BoardObserveAgents(ctx, BoardObserveAgentQuery{Scope: s.scope, Search: "board-", Limit: 1, Cursor: page2.NextCursor})
+		if err != nil {
+			t.Fatalf("agents terminator: %v", err)
+		}
+		if len(terminator.Items) != 0 || terminator.Total != 2 || terminator.NextCursor != "" {
+			t.Fatalf("agents terminator = items %d total %d cursor %q, want an empty end page with the filtered total", len(terminator.Items), terminator.Total, terminator.NextCursor)
+		}
+	} else {
+		t.Fatal("agents page 2 missing its terminator cursor")
+	}
+
+	// Edges: scoped directional edges out of A, ordered by directed pair.
+	edgeFull, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out"})
+	if err != nil {
+		t.Fatalf("edges full: %v", err)
+	}
+	if edgeFull.Total != 2 || len(edgeFull.Items) != 2 {
+		t.Fatalf("scoped edges = total %d items %d, want A->B and A->C", edgeFull.Total, len(edgeFull.Items))
+	}
+	edgePage1, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Limit: 1})
+	if err != nil {
+		t.Fatalf("edges page 1: %v", err)
+	}
+	if edgePage1.Total != 2 || len(edgePage1.Items) != 1 || edgePage1.Items[0].To.ID != s.agentB || edgePage1.NextCursor == "" {
+		t.Fatalf("edges page 1 = total %d items %+v cursor %q, want A->B with a cursor and the total 2", edgePage1.Total, edgePage1.Items, edgePage1.NextCursor)
+	}
+	edgePage2, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Limit: 1, Cursor: edgePage1.NextCursor})
+	if err != nil {
+		t.Fatalf("edges page 2: %v", err)
+	}
+	if edgePage2.Total != 2 {
+		t.Fatalf("edges page 2 total = %d, want the same filtered total 2", edgePage2.Total)
+	}
+	if len(edgePage2.Items) != 1 || edgePage2.Items[0].To.ID != s.agentC || edgePage2.Items[0].From.ID != s.agentA {
+		t.Fatalf("edges page 2 = items %+v, want A->C only", edgePage2.Items)
+	}
+	if edgePage1.Items[0].To.ID == edgePage2.Items[0].To.ID {
+		t.Fatal("edge pages overlap")
+	}
+	// The full page 2 carries its terminator cursor; walking it yields the
+	// empty end page with the same filtered total.
+	if edgePage2.NextCursor != "" {
+		edgeTerminator, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Limit: 1, Cursor: edgePage2.NextCursor})
+		if err != nil {
+			t.Fatalf("edges terminator: %v", err)
+		}
+		if len(edgeTerminator.Items) != 0 || edgeTerminator.Total != 2 || edgeTerminator.NextCursor != "" {
+			t.Fatalf("edges terminator = items %d total %d cursor %q, want an empty end page with the filtered total", len(edgeTerminator.Items), edgeTerminator.Total, edgeTerminator.NextCursor)
+		}
+	} else {
+		t.Fatal("edges page 2 missing its terminator cursor")
+	}
+
+	// Inclusive through cutoff while paging: the cutoff at A's last read
+	// (readE, empty) still includes read1 and read2, so both edges remain;
+	// the cutoff at read2 excludes read1's returned posts beyond b1 but the
+	// pair survives with the boundary read itself counted.
+	events, err := s.db.BoardObserveEvents(ctx, BoardObserveEventQuery{Scope: s.scope, Agent: s.agentA, Direction: "own", Kind: "read", Sort: "asc"})
+	if err != nil || len(events.Items) != 3 {
+		t.Fatalf("A read events = %d items (%v), want 3", len(events.Items), err)
+	}
+	read1Key, read2Key, readEKey := events.Items[0].EventKey, events.Items[1].EventKey, events.Items[2].EventKey
+	throughPage1, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Through: readEKey, Limit: 1})
+	if err != nil {
+		t.Fatalf("edges through page 1: %v", err)
+	}
+	if throughPage1.Total != 2 || len(throughPage1.Items) != 1 || throughPage1.NextCursor == "" {
+		t.Fatalf("edges through page 1 = total %d items %d cursor %q, want total 2 with a cursor", throughPage1.Total, len(throughPage1.Items), throughPage1.NextCursor)
+	}
+	throughPage2, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Through: readEKey, Limit: 1, Cursor: throughPage1.NextCursor})
+	if err != nil {
+		t.Fatalf("edges through page 2: %v", err)
+	}
+	if throughPage2.Total != 2 || len(throughPage2.Items) != 1 || throughPage2.Items[0].To.ID != s.agentC {
+		t.Fatalf("edges through page 2 = total %d items %+v, want A->C with the same total 2", throughPage2.Total, throughPage2.Items)
+	}
+	boundary, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Through: read1Key, Limit: 1})
+	if err != nil {
+		t.Fatalf("edges through read1: %v", err)
+	}
+	if boundary.Total != 2 || len(boundary.Items) != 1 || boundary.Items[0].To.ID != s.agentB || boundary.Items[0].ReturnedPosts != 2 {
+		t.Fatalf("edges through read1 = total %d items %+v, want A->B inclusive with read1's two returned posts", boundary.Total, boundary.Items)
+	}
+	// The cutoff exactly at read2 still includes the earlier read1, so both
+	// pairs remain and the boundary read itself is counted (ReturnedPosts 3
+	// = read1's b1,b2,c1 plus read2's b1 on the A->B edge).
+	afterBoundary, err := s.db.BoardObserveEdges(ctx, BoardObserveEdgeQuery{Scope: s.scope, Agent: s.agentA, Direction: "out", Through: read2Key, Limit: 1})
+	if err != nil {
+		t.Fatalf("edges through read2: %v", err)
+	}
+	if afterBoundary.Total != 2 || len(afterBoundary.Items) != 1 || afterBoundary.Items[0].To.ID != s.agentB ||
+		afterBoundary.Items[0].Reads != 2 || afterBoundary.Items[0].ReturnedPosts != 3 || afterBoundary.NextCursor == "" {
+		t.Fatalf("edges through read2 = total %d items %+v cursor %q, want A->B inclusive with reads 1 and 2", afterBoundary.Total, afterBoundary.Items, afterBoundary.NextCursor)
+	}
+}
+
 func TestBoardObserveLeavesBoardTablesUntouched(t *testing.T) {
 	s := observeSeedScenario(t)
 	ctx := t.Context()
