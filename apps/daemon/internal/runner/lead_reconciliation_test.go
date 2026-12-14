@@ -1942,9 +1942,8 @@ func TestLeadPreflightKeepsPartialDeliveryRecord(t *testing.T) {
 // continued task depends on: the continue transition clears the recorded PR
 // number, and a running task without one is never converged by the merged-PR
 // preflight — not even when a merged PR exists remotely — and proceeds into
-// the ordinary Lead flow, preparing the worktree under its round's names.
-// The fixture cannot set the delivery history yet, so the round here is the
-// task's current round (the first until the history lands).
+// the ordinary Lead flow, preparing the worktree under its round's names:
+// with one finished round in the history this is round 2.
 func TestLeadPreflightLeavesAContinuedRoundAlone(t *testing.T) {
 	ctx := t.Context()
 	_, logs := checkpointDir(t)
@@ -1956,8 +1955,9 @@ func TestLeadPreflightLeavesAContinuedRoundAlone(t *testing.T) {
 	origin := newOriginRepo(t)
 	w := newWorktrees(t, origin)
 	repo := testRepo("unused")
-	// A merged PR for the issue's branch waits behind the preflight: if the
-	// precheck ever read it, the task would converge straight to merged.
+	// A merged PR for the issue's round-1 branch waits behind the preflight:
+	// if the precheck ever read it, the task would converge straight to
+	// merged.
 	host := &reconHost{t: t, pr: mergedPR(47, "clickvibe/issue-47", repo.BaseBranch)}
 	// The failing worktree setup stops the flow deterministically right
 	// after the worktree preparation, before any Lead session starts.
@@ -1965,6 +1965,9 @@ func TestLeadPreflightLeavesAContinuedRoundAlone(t *testing.T) {
 	task := newReconTask(t, db, "clickvibe/issue-47", func(latest *store.Task) {
 		latest.Branch = "" // the continue transition clears the recorded branch
 		latest.PRNumber = 0
+		latest.DeliveryHistory = []store.TaskDeliveryRound{{
+			Round: 1, PRNumber: 46, PRURL: "https://example.test/pull/46", MergedAt: time.Now().UTC(),
+		}}
 	})
 	repo.Repo = task.Repo
 	rw := &reconWorktrees{Worktrees: w}
@@ -1981,14 +1984,14 @@ func TestLeadPreflightLeavesAContinuedRoundAlone(t *testing.T) {
 	if host.getIssues != 1 {
 		t.Fatalf("issue reads = %d, want exactly 1 on the ordinary Lead flow", host.getIssues)
 	}
-	if rw.prepares != 1 || len(rw.rounds) != 1 {
-		t.Fatalf("worktree preparations = %d (%v), want exactly 1", rw.prepares, rw.rounds)
+	if rw.prepares != 1 || len(rw.rounds) != 1 || rw.rounds[0] != 2 {
+		t.Fatalf("worktree preparations = %d (rounds %v), want exactly one for round 2", rw.prepares, rw.rounds)
 	}
-	if rw.workspace.Branch != taskBranchName(task.IssueNumber, rw.rounds[0]) ||
-		!strings.HasSuffix(filepath.Clean(rw.workspace.Dir), filepath.Join("worktrees", taskWorktreeLeaf(task.IssueNumber, rw.rounds[0]))) {
-		t.Fatalf("continued round prepared %+v, want the round %d names", rw.workspace, rw.rounds[0])
+	if rw.workspace.Branch != "clickvibe/issue-47-r2" ||
+		!strings.HasSuffix(filepath.Clean(rw.workspace.Dir), filepath.Join("worktrees", "issue-47-r2")) {
+		t.Fatalf("continued round prepared %+v, want the round 2 names", rw.workspace)
 	}
-	if task.Branch != rw.workspace.Branch {
-		t.Fatalf("the prepared branch %q was not recorded on the task (%q)", rw.workspace.Branch, task.Branch)
+	if task.Branch != "clickvibe/issue-47-r2" {
+		t.Fatalf("the prepared branch was not recorded on the task (%q)", task.Branch)
 	}
 }
