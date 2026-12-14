@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,7 +76,7 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 		return errors.New("intake route has no owning daemon")
 	}
 	origin := daemonclient.IntakeOrigin{Connector: "feishu:" + route.Bot, Conversation: route.ChatID + "/" + root, Requester: msg.SenderOpenID}
-	var session daemonclient.IntakeSession
+	session := daemonclient.IntakeSession{}
 	if !initial {
 		sessions, err := node.Intakes(ctx, origin.Connector, origin.Conversation, false)
 		if err != nil {
@@ -90,37 +89,61 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 			return errors.New("intake scope does not match source topic")
 		}
 		session = sessions[0]
-		if session.Status == "completed" || session.Status == "cancelled" {
+		if session.Status == "cancelled" {
+			return nil
+		}
+		if session.Status == "completed" && !remoteSpecActive(session.SpecStatus) {
 			return nil
 		}
 		if err := a.reportRemoteIntakeDelivery(ctx, node, session); err != nil {
 			return err
 		}
 	}
+	return a.submitRemoteIntakeMessage(ctx, node, route, root, origin, session, msg, initial)
+}
+
+// submitRemoteIntakeMessage is the one submission pipeline shared by first
+// contact, unbound follow-ups and bound Spec sessions: it reports the
+// unsupported-format notice, uploads the message's materials, upgrades an
+// exact command into a formal action the daemon currently offers, forwards
+// the input and mirrors the resulting session back into the topic. Material
+// bytes are uploaded up front and scoped by the topic origin (follow-ups
+// use the session's original requester); create/submit payloads carry only
+// material ids.
+func (a *App) submitRemoteIntakeMessage(ctx context.Context, node *daemonclient.Client, route config.Route, root string, origin daemonclient.IntakeOrigin, s daemonclient.IntakeSession, msg feishu.Message, initial bool) error {
 	if msg.Unsupported {
-		if err := a.queueRemoteIntakeText(ctx, remoteIntakeKey("unsupported", msg.MessageID), route.Bot, route.ChatID, root, "暂时不支持这种消息格式，请用文字、截图或文件描述你的需求。"); err != nil {
-			return err
-		}
-		return nil
+		return a.queueRemoteIntakeText(ctx, remoteIntakeKey("unsupported", msg.MessageID), route.Bot, route.ChatID, root, "暂时不支持这种消息格式，请用文字、截图或文件描述你的需求。")
 	}
-	attachments, err := a.remoteIntakeAttachments(ctx, route.Bot, msg)
-	if errors.Is(err, feishu.ErrAttachmentTooLarge) {
+	materialOrigin := &origin
+	createKey := ""
+	if initial {
+		createKey = msg.MessageID
+	} else if s.Origin != nil {
+		materialOrigin = s.Origin
+	}
+	attachments, phase, err := a.uploadRemoteIntakeMaterials(ctx, node, route, msg, materialOrigin, s.ID, createKey)
+	switch {
+	case errors.Is(err, feishu.ErrAttachmentTooLarge):
 		return a.queueRemoteIntakeText(ctx, remoteIntakeKey("oversize", msg.MessageID), route.Bot, route.ChatID, root, "附件超过大小限制，请缩小后重新发送。")
-	}
-	if err != nil {
-		return fmt.Errorf("download intake attachment: %w", err)
+	case err != nil:
+		text := "附件" + materialPhaseLabel(phase) + "失败（" + remoteIntakeCauseLine(err.Error()) + "）。请缩小或重新发送该附件。"
+		return a.queueRemoteIntakeText(ctx, remoteIntakeKey("material-failure/"+msg.MessageID, phase), route.Bot, route.ChatID, root, text)
 	}
 	if strings.TrimSpace(msg.Text) == "" && len(attachments) == 0 {
 		return nil
 	}
-	input := daemonclient.IntakeInput{ID: msg.MessageID, Kind: "message", Actor: msg.SenderOpenID, Text: msg.Text, Attachments: attachments, ParentMessageID: remoteIntakeParentEvidence(msg.ParentID, root)}
-	if !msg.CreatedAt.IsZero() {
-		input.SentAt = msg.CreatedAt.UnixMilli()
+	input, consumed, err := a.remoteSpecOfficialInput(ctx, route, root, s, msg, attachments)
+	if err != nil {
+		return err
 	}
+	if !consumed {
+		return nil
+	}
+	var session daemonclient.IntakeSession
 	if initial {
 		session, err = node.CreateIntake(ctx, route.Repo, &origin, input)
 	} else {
-		session, err = node.SubmitIntake(ctx, session.ID, input)
+		session, err = node.SubmitIntake(ctx, s.ID, input)
 	}
 	if err != nil {
 		var apiError *daemonclient.Error
@@ -140,17 +163,35 @@ func (a *App) submitRemoteIntake(ctx context.Context, route config.Route, msg fe
 	return a.syncRemoteIntake(ctx, node, route, root, session)
 }
 
-func (a *App) remoteIntakeAttachments(ctx context.Context, bot string, msg feishu.Message) ([]daemonclient.IntakeAttachment, error) {
-	if len(msg.Resources) == 0 {
-		return nil, nil
+// materialPhaseLabel renders the failed phase for the human-facing notice.
+func materialPhaseLabel(phase string) string {
+	if phase == "upload" {
+		return "上传"
 	}
-	client := a.Bots[bot]
+	return "下载"
+}
+
+// uploadRemoteIntakeMaterials downloads every resource of msg and uploads
+// its original bytes to the Daemon exactly once, per item, before the input
+// is forwarded. Each item uses a stable operation key derived from the bot,
+// the message id and the resource key, so a re-handled message reconciles by
+// operation lookup instead of re-sending bytes. The first message of a topic
+// uploads standalone with create_key = its own message id; follow-ups upload
+// into the existing session under the session's original origin. The
+// returned attachments carry only id/name/content_type — bytes never ride
+// the intake payloads. phase is "download" or "upload" so failures are
+// reported at the exact step that failed.
+func (a *App) uploadRemoteIntakeMaterials(ctx context.Context, node *daemonclient.Client, route config.Route, msg feishu.Message, origin *daemonclient.IntakeOrigin, sessionID, createKey string) ([]daemonclient.IntakeAttachment, string, error) {
+	if len(msg.Resources) == 0 {
+		return nil, "", nil
+	}
+	client := a.Bots[route.Bot]
 	if client == nil {
-		return nil, errors.New("intake attachment bot unavailable")
+		return nil, "download", errors.New("intake attachment bot unavailable")
 	}
 	dir, err := os.MkdirTemp("", "clickvibe-feishu-intake-")
 	if err != nil {
-		return nil, errors.New("create private attachment directory")
+		return nil, "download", errors.New("create private attachment directory")
 	}
 	defer os.RemoveAll(dir)
 	remaining := int64(remoteIntakeAttachmentLimit)
@@ -160,23 +201,43 @@ func (a *App) remoteIntakeAttachments(ctx context.Context, bot string, msg feish
 	var result []daemonclient.IntakeAttachment
 	for _, resource := range msg.Resources {
 		if remaining <= 0 {
-			return nil, feishu.ErrAttachmentTooLarge
+			return nil, "download", feishu.ErrAttachmentTooLarge
 		}
 		att, err := client.Download(ctx, msg.MessageID, resource, dir, remaining)
 		if err != nil {
-			return nil, err
+			return nil, "download", err
 		}
 		b, err := os.ReadFile(att.Path)
 		if err != nil {
-			return nil, errors.New("read downloaded intake attachment")
+			return nil, "download", errors.New("read downloaded intake attachment")
 		}
 		if int64(len(b)) > remaining {
-			return nil, feishu.ErrAttachmentTooLarge
+			return nil, "download", feishu.ErrAttachmentTooLarge
 		}
 		remaining -= int64(len(b))
-		result = append(result, daemonclient.IntakeAttachment{Name: att.Name, ContentType: http.DetectContentType(b), DataBase64: base64.StdEncoding.EncodeToString(b)})
+		// safeFilename prefixes a 12-hex digest for on-disk uniqueness; the
+		// Daemon records the display name without that disk prefix.
+		displayName := att.Name
+		if len(displayName) > 13 && displayName[12] == '-' {
+			displayName = displayName[13:]
+		}
+		contentType := att.ContentType
+		if contentType == "" {
+			contentType = http.DetectContentType(b)
+		}
+		operation := route.Bot + ":" + msg.MessageID + ":" + resource.Key
+		var view daemonclient.MaterialView
+		if createKey != "" {
+			view, err = node.UploadIntakeMaterial(ctx, origin, route.Repo, createKey, operation, displayName, contentType, b)
+		} else {
+			view, err = node.UploadSessionMaterial(ctx, sessionID, origin, operation, displayName, contentType, b)
+		}
+		if err != nil {
+			return nil, "upload", err
+		}
+		result = append(result, daemonclient.IntakeAttachment{ID: view.ID, Name: displayName, ContentType: contentType})
 	}
-	return result, nil
+	return result, "", nil
 }
 
 func remoteIntakeKey(session, id string) string {
@@ -223,6 +284,7 @@ func (a *App) runRemoteIntake(drain, op context.Context) error {
 }
 func (a *App) pollRemoteIntake(ctx context.Context) {
 	seen := map[string]bool{}
+	active := map[string]bool{}
 	for _, route := range a.Config.Routes {
 		node := a.Routing[lowerRepo(route.Repo)]
 		if node == nil || !route.AllowIntake {
@@ -256,8 +318,11 @@ func (a *App) pollRemoteIntake(ctx context.Context) {
 			if err := a.syncRemoteIntake(ctx, node, target, root, s); err != nil && ctx.Err() == nil {
 				a.logger().Warn("sync intake", "phase", "飞书需求状态同步", "cause", store.RootReactionPersistenceCause(err))
 			}
+			active[s.ID] = true
 		}
 	}
+	a.pollRemoteSpecWatches(ctx, active)
+	a.flushRemoteArtifactReceipts(ctx)
 }
 
 func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, route config.Route, root string, s daemonclient.IntakeSession) error {
@@ -275,6 +340,15 @@ func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, r
 			return err
 		}
 	}
+	if err := a.enqueueRemoteIntakeArtifacts(ctx, node, route, root, s); err != nil {
+		return err
+	}
+	if err := a.syncRemoteSpecWatch(ctx, node, route, root, s); err != nil {
+		return fmt.Errorf("remote spec watch: %w", err)
+	}
+	if err := a.syncRemoteSpecPrompts(ctx, route, root, s); err != nil {
+		return fmt.Errorf("remote spec prompt: %w", err)
+	}
 	if err := a.reportRemoteIntakeDelivery(ctx, node, s); err != nil {
 		return err
 	}
@@ -286,13 +360,26 @@ func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, r
 		}
 		return a.queueRemoteIntakeText(ctx, remoteIntakeKey(s.ID, "status/"+s.Status+"/"+strconv.FormatInt(s.Revision, 10)), route.Bot, route.ChatID, root, note)
 	case "completed":
+		specBoundKey := ""
+		if s.SpecStatus != "" {
+			specBoundKey = "remote-spec/bound/" + s.ID
+			if _, err := a.Store.LoadAction(ctx, specBoundKey); err == nil {
+				return nil
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
 		repo, number, ok := strings.Cut(s.IssueKey, "#")
 		n, err := strconv.Atoi(number)
 		if !ok || err != nil || n < 1 || !strings.EqualFold(repo, route.Repo) {
 			return errors.New("completed intake issue does not match source repository")
 		}
 		issueURL := "https://github.com/" + repo + "/issues/" + strconv.Itoa(n)
-		data, err := json.Marshal(store.OutboundPayload{Text: "需求已关联 Issue：" + issueURL, ReplyTo: root})
+		text := "需求已关联 Issue：" + issueURL
+		if s.CreateOnly {
+			text = "需求已建单，尚未启动执行：" + issueURL
+		}
+		data, err := json.Marshal(store.OutboundPayload{Text: text, ReplyTo: root})
 		if err != nil {
 			return err
 		}
@@ -309,7 +396,50 @@ func (a *App) syncRemoteIntake(ctx context.Context, node *daemonclient.Client, r
 			return err
 		}
 		_, err = node.SubmitIntake(ctx, s.ID, daemonclient.IntakeInput{ID: remoteIntakeKey(s.ID, "bound"), Kind: "bound", Actor: s.Origin.Requester})
-		return err
+		if err != nil {
+			return err
+		}
+		if specBoundKey != "" {
+			if err := a.Store.SaveAction(ctx, specBoundKey, []byte(strconv.FormatInt(s.Revision, 10))); err != nil {
+				return fmt.Errorf("mark remote spec bound: %w", err)
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+// enqueueRemoteIntakeArtifacts queues one independent outbox row per
+// assistant attachment (issue #506), even when its message has no text.
+// Rows carry only artifact metadata — bytes are read from the daemon at
+// dispatch time. Items the Daemon already reports delivered are never
+// re-sent; unknown items are only verified upstream and never re-enqueued.
+func (a *App) enqueueRemoteIntakeArtifacts(ctx context.Context, node *daemonclient.Client, route config.Route, root string, s daemonclient.IntakeSession) error {
+	if s.Origin == nil {
+		return nil
+	}
+	for _, m := range s.Messages {
+		if m.Role != "assistant" {
+			continue
+		}
+		for _, att := range m.Attachments {
+			if att.ID == "" || att.DeliveryState == "delivered" || att.DeliveryState == "unknown" {
+				continue
+			}
+			payload, err := json.Marshal(store.OutboundPayload{
+				ReplyTo: root,
+				RemoteArtifact: &store.RemoteArtifact{
+					SessionID: s.ID, NodeID: node.ID(), Repo: s.Repo,
+					Requester: s.Origin.Requester, ID: att.ID, Name: att.Name, ContentType: att.ContentType,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := a.Store.EnqueueOutbox(ctx, store.Outbox{Key: remoteIntakeKey(s.ID, "artifact/"+att.ID), Bot: route.Bot, ChatID: route.ChatID, RootMessageID: root, Payload: payload}); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
