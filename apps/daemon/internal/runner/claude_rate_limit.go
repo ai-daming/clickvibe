@@ -9,12 +9,6 @@ import (
 	"time"
 )
 
-// maxClaudeRetryWindow bounds how far ahead a provider reset stays
-// representable as an ordinary hint. A later explicit reset is still
-// carried as-is so the lifecycle Worker can reject it outside its own
-// budget; it must never collapse into an earlier retry.
-const maxClaudeRetryWindow = 7 * 24 * time.Hour
-
 // claudeRejectedEnvelope is the native Claude result tail for a provider
 // rejection: the HTTP status and the provider business code occupy fixed,
 // anchored fields before the opaque diagnostic message. Only the two
@@ -209,6 +203,7 @@ func (e *claudeLimitEvidence) addDelay(raw json.RawMessage, unit time.Duration) 
 	}
 	delay := time.Duration(seconds * float64(unit))
 	if delay <= 0 || seconds > math.MaxInt64/float64(unit) {
+		// Not representable as a duration: rejected rather than guessed.
 		e.brokenHint = true
 		return
 	}
@@ -249,36 +244,26 @@ func (e *claudeLimitEvidence) addAbsolute(raw json.RawMessage, now time.Time) {
 	e.resets = append(e.resets, candidate)
 }
 
-// latestRetry picks the latest explicit candidate. An explicit reset beyond
-// maxClaudeRetryWindow is preserved verbatim so the lifecycle Worker can
-// reject it against its own budget; it is never shortened.
+// latestRetry returns max(latest absolute reset, now + longest positive
+// delay), preserving every explicit provider hint verbatim: any window
+// policy belongs to the lifecycle Worker, never to this parser.
 func (e *claudeLimitEvidence) latestRetry(now time.Time) time.Time {
-	var latestReset time.Time
+	var latest time.Time
 	for _, candidate := range e.resets {
-		if candidate.After(latestReset) {
-			latestReset = candidate
+		if candidate.After(latest) {
+			latest = candidate
 		}
 	}
-	if !latestReset.IsZero() {
-		// An explicit reset is preserved verbatim, even beyond
-		// maxClaudeRetryWindow: the lifecycle Worker rejects it against
-		// its own budget instead of this parser shortening it.
-		return latestReset
-	}
-	var latestDelay time.Duration
+	var longest time.Duration
 	for _, delay := range e.delays {
-		if delay > latestDelay {
-			latestDelay = delay
+		if delay > longest {
+			longest = delay
 		}
 	}
-	if latestDelay == 0 {
-		return time.Time{}
+	if candidate := now.Add(longest); longest > 0 && candidate.After(latest) {
+		latest = candidate
 	}
-	if latestDelay > maxClaudeRetryWindow {
-		// A relative hint with no representable schedule is dropped.
-		return time.Time{}
-	}
-	return now.Add(latestDelay)
+	return latest
 }
 
 func claudeScalar(raw json.RawMessage) (string, bool) {

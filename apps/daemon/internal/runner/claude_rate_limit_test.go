@@ -113,11 +113,21 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 			},
 		},
 		{
-			name: "over window delay is not scheduled",
+			name: "long relative delay is preserved verbatim",
 			raw: map[string]any{
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"retry_after_seconds": 8 * 24 * 3600,
 			},
+			want: now.Add(8 * 24 * time.Hour),
+		},
+		{
+			name: "longer relative delay wins over sooner absolute reset",
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302,
+				"resets_at":           now.Add(2 * time.Minute).Format(time.RFC3339),
+				"retry_after_seconds": 8 * 24 * 3600,
+			},
+			want: now.Add(8 * 24 * time.Hour),
 		},
 	}
 	for _, tc := range cases {
