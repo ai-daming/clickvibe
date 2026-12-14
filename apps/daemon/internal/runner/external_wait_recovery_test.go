@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -43,6 +44,57 @@ import (
 // class exactly like gitexec.ClassifyFailure does for real Git and gh stderr.
 func waitableWriteErr(op string) error {
 	return gitexec.WithFailureClass(fmt.Errorf("%s: connection reset by peer", op), gitexec.FailureWaitable)
+}
+
+// reconcile499BodyWriteErr carries the historical HTTP 499 PR body write
+// contract at the runner boundary: the generic CLI classifier reads a plain
+// HTTP 499 as deterministic (gitexec.FailureDeterministic, verified by the
+// adapter-level TestPRBodyWriteReconciliation), while the provider's PR-body
+// recovery rule is reconcile-and-retry (codehost.BodyWriteReconcileAndRetry),
+// so updatePRBody performs its bounded backoff and authoritative read-back
+// before any replay. The runner's authoritative read-back branch must let the
+// read failure's own class decide the phase evidence instead of letting this
+// generic deterministic write class veto it.
+type reconcile499BodyWriteErr struct{ detail string }
+
+func (e reconcile499BodyWriteErr) Error() string { return e.detail }
+
+func (e reconcile499BodyWriteErr) FailureClass() (gitexec.FailureClass, bool) {
+	return gitexec.FailureDeterministic, true
+}
+
+func (e reconcile499BodyWriteErr) BodyWriteRecovery() codehost.BodyWriteRecovery {
+	return codehost.BodyWriteReconcileAndRetry
+}
+
+// reconcile499BodyHost injects the historical 499 PR-body write into the
+// journal journey. failing keeps the write failing with the typed 499
+// contract; lands records the remote mutation before the lost acknowledgement
+// and armOutage makes the FIRST inline authoritative read after the write
+// fail — the real updatePRBody order (write, bounded backoff, read-back)
+// rather than a park before the inline read.
+type reconcile499BodyHost struct {
+	*waitRecoveryHost
+	lands     bool
+	failing   bool
+	armOutage bool
+}
+
+func (h *reconcile499BodyHost) UpdatePRBody(ctx context.Context, repo config.Repo, number int, body string) error {
+	h.bodyTries++
+	if !h.failing {
+		return h.strictPRHost.UpdatePRBody(ctx, repo, number, body)
+	}
+	if h.lands {
+		if err := h.strictPRHost.UpdatePRBody(ctx, repo, number, body); err != nil {
+			return err
+		}
+	}
+	if h.armOutage {
+		h.armOutage = false
+		h.prReadFailures = 1
+	}
+	return reconcile499BodyWriteErr{detail: "write PR body: HTTP 499"}
 }
 
 // waitRecoveryWorktrees counts the candidate pushes and models the two
@@ -97,6 +149,19 @@ type waitRecoveryHost struct {
 	// outage window in which neither the write acknowledgement nor the
 	// immediate read-back could be observed.
 	issueReadFailures int
+	// prReadFailures fails the next PR reads waitably, modelling the outage
+	// that swallows the first reconciliation read of a journaled PR body
+	// write whose own acknowledgement was already lost.
+	prReadFailures int
+	// prReadDefinitive turns the armed PR read outage into a definitive
+	// failure (no waitable class), proving the runner keeps the reconcile
+	// pause when the authoritative read itself is not waitable.
+	prReadDefinitive bool
+	// prReads, lifecycleReads and deliveryReads count the PR reads by path so
+	// the recovery journeys assert exact narrow read counts.
+	prReads        int
+	lifecycleReads int
+	deliveryReads  int
 }
 
 func (h *waitRecoveryHost) CreatePR(ctx context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
@@ -129,6 +194,33 @@ func (h *waitRecoveryHost) UpdatePRBody(_ context.Context, repo config.Repo, num
 }
 
 func (h *waitRecoveryHost) GetPRMetadata(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
+// GetPR and GetPRDelivery arm the PR read outage: the delivery read path
+// (the narrow GetPRDelivery projection) and the lifecycle read share the
+// same fault so every reconciliation read of the journaled write fails
+// waitably until the caller clears the window.
+func (h *waitRecoveryHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	h.prReads++
+	pr, err := h.strictPRHost.GetPR(ctx, repo, number)
+	if h.prReadFailures > 0 {
+		h.prReadFailures--
+		if h.prReadDefinitive {
+			return pr, gitexec.WithFailureClass(errors.New("read delivery PR: HTTP 403: authorization required"), gitexec.FailureDeterministic)
+		}
+		return pr, waitableWriteErr("read delivery PR")
+	}
+	return pr, err
+}
+
+func (h *waitRecoveryHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	h.lifecycleReads++
+	return h.GetPR(ctx, repo, number)
+}
+
+func (h *waitRecoveryHost) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	h.deliveryReads++
 	return h.GetPR(ctx, repo, number)
 }
 
@@ -579,6 +671,201 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 			t.Fatalf("retargeted PR did not pause with its journal: state=%s reason=%q effect=%q tries=%d",
 				final.State, final.ReconcileReason, final.PendingEffect, f.faultHost.bodyTries)
 		}
+	})
+
+	// update_pr_body/499-landed-inline-read-outage-recovers-once proves
+	// issue #491 AC 5 with the historical HTTP 499 PR-body write at the
+	// runner boundary: the write is an uncertain waitable outcome
+	// (BodyWriteReconcileAndRetry), so updatePRBody takes its bounded
+	// backoff and performs the FIRST inline authoritative read inside the
+	// same attempt — and that read hits the outage. The landed write parks
+	// on the durable external_wait, any further outage read re-parks
+	// without a write, and once the read is available the original single
+	// write is confirmed and settled.
+	t.Run("update_pr_body/499-landed-inline-read-outage-recovers-once", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		head := seedBodyJournal(t, f)
+		host := reconcile499BodyHost{
+			waitRecoveryHost: f.faultHost,
+			lands:            true,
+			failing:          true,
+			armOutage:        true,
+		}
+		f.engine.GitHub = &host
+
+		// Admission one: the write lands, returns the typed 499 contract and
+		// arms the outage so the first inline read-back fails. The run parks
+		// with the journal intact: 3 PR reads (lifecycle, delivery entry,
+		// inline read-back), 1 write attempt.
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 2)
+		if f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 1 ||
+			f.faultHost.lifecycleReads != 1 || f.faultHost.deliveryReads != 2 {
+			t.Fatalf("first 499 admission counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+		if !strings.Contains(parked.ExternalWait.Reason, "could not reconcile the PR body update") ||
+			!strings.Contains(parked.ExternalWait.Reason, "HTTP 499") {
+			t.Fatalf("parked wait lost the bounded 499 reconciliation cause: %q", parked.ExternalWait.Reason)
+		}
+
+		// Admission two: another read outage. The recheck parks again on
+		// attempt three with zero writes and the landed body untouched.
+		f.faultHost.prReadFailures = 1
+		parked = f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 3)
+		if f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 1 ||
+			f.faultHost.lifecycleReads != 2 || f.faultHost.deliveryReads != 2 {
+			t.Fatalf("outage recheck counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+
+		// Admission three: the read is available. The landed body is
+		// confirmed and the delivery settles with the original single write:
+		// recovery entry uses the lifecycle and narrow delivery reads, and no
+		// further write happens.
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 1 ||
+			f.faultHost.lifecycleReads != 3 || f.faultHost.deliveryReads != 3 {
+			t.Fatalf("confirmed landed 499 write counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+		if !deliveredBodyMatches(f.faultHost.pr.Body, buildPRBody(&final)) || final.State != store.ReadyToMerge ||
+			final.PendingEffect != "" || final.ExternalWait != nil {
+			t.Fatalf("the recovered 499 write did not settle: state=%s effect=%q body=%q",
+				final.State, final.PendingEffect, f.faultHost.pr.Body)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	// update_pr_body/absent-write-sustained-outage-parks-without-replay
+	// proves the sustained-outage half of the same acceptance: a write that
+	// never reached the remote re-parks through every read outage with an
+	// escalating attempt counter and zero replays; only the read-back that
+	// proves the body absent admits the single gated replay.
+	t.Run("update_pr_body/absent-write-sustained-outage-parks-without-replay", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		f.faultHost.bodyDropped = true
+		head := seedBodyJournal(t, f)
+
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 2)
+
+		// Two consecutive rechecks cannot read the PR back: each re-parks,
+		// neither writes, and the wait episode escalates.
+		f.faultHost.prReadFailures = 2
+		for attempt := 3; attempt <= 4; attempt++ {
+			parked = f.runRecovery(f.reclaim())
+			requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, attempt)
+			if f.faultHost.bodyTries != 1 {
+				t.Fatalf("the sustained-outage recheck wrote: tries=%d", f.faultHost.bodyTries)
+			}
+		}
+
+		// The outage ends: the read proves the write absent, and exactly one
+		// gated replay delivers the intended content once.
+		f.faultHost.bodyDropped = false
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.bodyTries != 2 {
+			t.Fatalf("the absent write did not replay exactly once: tries=%d", f.faultHost.bodyTries)
+		}
+		if !deliveredBodyMatches(f.faultHost.pr.Body, buildPRBody(&final)) || final.State != store.ReadyToMerge ||
+			final.PendingEffect != "" {
+			t.Fatalf("the replayed body did not settle: state=%s effect=%q", final.State, final.PendingEffect)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	// update_pr_body/499-absent-inline-read-outage-replays-once-under-gates
+	// covers the absent half of the same 499 contract: the uncertain write
+	// never lands, the inline read-back fails, and the durable wait parks.
+	// While evidence is missing no replay happens; the re-admitted read
+	// that proves the body absent admits exactly one gated write, which
+	// settles.
+	t.Run("update_pr_body/499-absent-inline-read-outage-replays-once-under-gates", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		head := seedBodyJournal(t, f)
+		host := reconcile499BodyHost{
+			waitRecoveryHost: f.faultHost,
+			failing:          true,
+			armOutage:        true,
+		}
+		f.engine.GitHub = &host
+
+		// Admission one: the 499 write never lands and its inline read
+		// fails: park on attempt two.
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 2)
+		if f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 0 ||
+			f.faultHost.lifecycleReads != 1 || f.faultHost.deliveryReads != 2 {
+			t.Fatalf("first absent 499 admission counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+
+		// Admission two: the read outage persists: no replay, park on attempt
+		// three, journal untouched.
+		f.faultHost.prReadFailures = 1
+		parked = f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 3)
+		if f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 0 ||
+			f.faultHost.lifecycleReads != 2 || f.faultHost.deliveryReads != 2 {
+			t.Fatalf("absent sustained-outage counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+
+		// Admission three: the write fault ends and the read proves the body
+		// absent: exactly one gated replay lands the intended body, and the
+		// post-write confirmation read settles it.
+		host.failing = false
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.bodyTries != 2 || f.faultHost.bodyEdits != 1 ||
+			f.faultHost.lifecycleReads != 3 || f.faultHost.deliveryReads != 4 {
+			t.Fatalf("absent replay counts: tries=%d edits=%d lifecycle=%d delivery=%d",
+				f.faultHost.bodyTries, f.faultHost.bodyEdits, f.faultHost.lifecycleReads, f.faultHost.deliveryReads)
+		}
+		if !deliveredBodyMatches(f.faultHost.pr.Body, buildPRBody(&final)) || final.State != store.ReadyToMerge ||
+			final.PendingEffect != "" || final.ExternalWait != nil {
+			t.Fatalf("the replayed 499 write did not settle: state=%s effect=%q body=%q",
+				final.State, final.PendingEffect, f.faultHost.pr.Body)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	// update_pr_body/499-landed-definitive-read-failure-pauses proves the
+	// fix stays scoped to waitable read failures: when the authoritative
+	// read after a landed uncertain 499 write fails definitively (its own
+	// deterministic class, no waitable evidence), the task keeps the
+	// existing reconcile pause with the journal intact and no replay.
+	t.Run("update_pr_body/499-landed-definitive-read-failure-pauses", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		head := seedBodyJournal(t, f)
+		f.faultHost.prReadDefinitive = true
+		host := reconcile499BodyHost{
+			waitRecoveryHost: f.faultHost,
+			lands:            true,
+			failing:          true,
+			armOutage:        true,
+		}
+		f.engine.GitHub = &host
+
+		final := f.runRecovery(f.reclaim())
+		if final.State != store.Reconcile || final.ExternalWait != nil || final.WaitEpisode != nil ||
+			final.WaitDue != (time.Time{}) {
+			t.Fatalf("the definitive read failure parked on the wait: state=%s overlay=%+v episode=%+v due=%s",
+				final.State, final.ExternalWait, final.WaitEpisode, final.WaitDue)
+		}
+		if final.PendingEffect != "update_pr_body:"+head || f.faultHost.bodyTries != 1 || f.faultHost.bodyEdits != 1 {
+			t.Fatalf("the definitive read failure lost the journal or replayed: effect=%q tries=%d edits=%d",
+				final.PendingEffect, f.faultHost.bodyTries, f.faultHost.bodyEdits)
+		}
+		if !strings.Contains(final.ReconcileReason, "阶段暂停") ||
+			!strings.Contains(final.ReconcileReason, "could not reconcile the PR body update") ||
+			!strings.Contains(final.ReconcileReason, "HTTP 403") ||
+			!strings.Contains(final.ReconcileReason, "HTTP 499") ||
+			strings.ContainsAny(final.ReconcileReason, "\n\r") {
+			t.Fatalf("the pause prompt lost the phase or bounded cause: %q", final.ReconcileReason)
+		}
+		requireNoConsentLeak(t, final)
 	})
 
 	// seedMetadataJournal parks a task whose proven push continues into the
