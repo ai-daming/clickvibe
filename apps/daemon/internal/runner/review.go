@@ -108,7 +108,11 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 				return boundedPhaseCause(fmt.Errorf("review entry: read Issue: %w", err))
 			}
 			liveIssue = snapshot
-			return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+			// The frozen-base check fetches real Git refs: bound it by the
+			// task context, never the hosted-CI poll window (see fetchBase in
+			// the guarded merge) so an expiring window cannot kill a git
+			// update-ref mid-flight.
+			return e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen)
 		}
 		if !pr.ChecksGreen && pr.ChecksPending && !pr.IsDraft && !pr.Conflicting {
 			// An eligible reviewer can start during CI after the final entry gate.
@@ -338,7 +342,7 @@ func (e *Engine) completeReviewBound(ctx context.Context, task *store.Task, repo
 						return fmt.Errorf("candidate baseline changed while verifying required checks")
 					}
 				}
-				return e.gateFrozenBase(readCtx, ctx, task, repo, ws, frozen)
+				return e.gateFrozenBase(ctx, ctx, task, repo, ws, frozen)
 			}, ciWaitOptions{
 				stage: store.Reviewing, head: head, baseBranch: repo.BaseBranch,
 				prDigest: digest, issueDigest: issueDigest, deferred: deferred,

@@ -950,10 +950,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	if err != nil {
 		return err
 	}
-	fetchBase := func(ctx context.Context) (string, error) {
+	fetchBase := func(context.Context) (string, error) {
 		// Fresh Git read through the shared worktree; the guard runs this
 		// under the (repo, base_branch) merge lock so a concurrent merge can
-		// never advance the base between the check and the merge.
+		// never advance the base between the check and the merge. The fetch
+		// is deliberately bounded by the task context, never by the hosted-CI
+		// poll window: a window expiry mid-fetch must not kill a real git
+		// update-ref (a killed ref update strands a tracking-ref lock and
+		// hides an I/O failure as pending), it only ends the poll cycle.
 		base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 		if err != nil {
 			return "", boundedPhaseCause(err)

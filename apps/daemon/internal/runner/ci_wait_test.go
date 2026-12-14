@@ -299,13 +299,13 @@ func TestHostedCIWaitParentCancelIsNotAPark(t *testing.T) {
 	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
 	f.engine.CIPollInterval = time.Millisecond
 	f.engine.CIWaitLimit = 5 * time.Second
+	task := f.claimQueued()
+	f.taskID = task.ID
 	ctx, cancel := context.WithCancel(f.ctx)
 	go func() {
 		time.Sleep(50 * time.Millisecond)
 		cancel()
 	}()
-	task := f.claimQueued()
-	f.taskID = task.ID
 	err := f.engine.Run(ctx, task)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled wait = %v, want context.Canceled", err)
@@ -314,8 +314,10 @@ func TestHostedCIWaitParentCancelIsNotAPark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.CIWait != nil || !current.WaitDue.IsZero() || current.State == store.Queued && current.ResumeState == store.Reviewing && current.ExternalWait == nil && current.WaitEpisode != nil && false {
-		t.Fatalf("cancel wrote a park: %+v", current)
+	if current.CIWait != nil || !current.WaitDue.IsZero() ||
+		current.State != task.State || current.ResumeState != task.ResumeState {
+		t.Fatalf("cancel wrote a park or moved the claimed task: state=%s/%s want %s/%s ci_wait=%+v due=%s",
+			current.State, current.ResumeState, task.State, task.ResumeState, current.CIWait, current.WaitDue)
 	}
 }
 
@@ -375,6 +377,106 @@ func TestMergeWaitsDurablyAndResumesThroughFullGuard(t *testing.T) {
 	}
 	if parked2, err := f.db.Task(f.ctx, f.taskID); err != nil || parked2.ReviewedBaseSHA != base {
 		t.Fatalf("merge resume lost the frozen base: %+v (%v)", parked2.ReviewedBaseSHA, err)
+	}
+}
+
+// The hosted-CI poll window bounds the pending poll cycle only: a window
+// expiring while the guarded merge's real Git fetch is in flight must not
+// kill the fetch — a killed git update-ref strands a tracking-ref lock and
+// an I/O failure would surface disguised as pending. The fetch is blocked
+// past the window deterministically; the run still parks and the resumed
+// attempt merges through the full guard exactly once.
+type fetchGateManager struct {
+	WorktreeManager
+	entered chan struct{}
+	release chan struct{}
+	// windowCut records a FetchBase invoked under an already-expired
+	// context: exactly what the poll window must never do to real Git I/O.
+	windowCut bool
+}
+
+func (g *fetchGateManager) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	g.entered <- struct{}{}
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		// The context died while the guarded fetch was held blocked: the
+		// poll window cut real Git I/O.
+		g.windowCut = true
+		return "", ctx.Err()
+	}
+	if ctx.Err() != nil {
+		g.windowCut = true
+		return "", ctx.Err()
+	}
+	return g.WorktreeManager.FetchBase(ctx, repo, ws)
+}
+
+func TestMergeWaitWindowDoesNotCutGuardFetch(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	base := f.originBase()
+	pending := f.host.pr
+	pending.ChecksGreen, pending.ChecksPending = false, true
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 500 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	gate := &fetchGateManager{WorktreeManager: f.engine.Worktrees,
+		entered: make(chan struct{}), release: make(chan struct{})}
+	f.engine.Worktrees = gate
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, pending.URL
+		task.ResumeState, task.ReviewedSHA, task.ReviewedBaseSHA = store.Merging, head, base
+	})
+	claimed := f.claimMerging()
+	done := make(chan error, 1)
+	go func() { done <- f.engine.Run(f.ctx, claimed) }()
+	select {
+	case <-gate.entered:
+	case err := <-done:
+		t.Fatalf("park run finished before the guarded fetch: %v", err)
+	}
+	// The 500ms window expires while the fetch is provably in flight.
+	time.Sleep(800 * time.Millisecond)
+	close(gate.release)
+	if err := <-done; err != nil {
+		t.Fatalf("park run with an expiring window cut no fetch but failed: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.State != store.Queued || parked.ResumeState != store.Merging {
+		t.Fatalf("mid-fetch window expiry parked as %s/%s reason=%q", parked.State, parked.ResumeState, parked.ReconcileReason)
+	}
+	if parked.CIWait == nil || parked.CIWait.Phase != store.CIWaitMerging ||
+		parked.CIWait.HeadSHA != head || parked.CIWait.BaseSHA != base {
+		t.Fatalf("mid-fetch park record = %+v", parked.CIWait)
+	}
+	if gate.windowCut {
+		t.Fatalf("the poll window cut the guarded base fetch (the run still parked, hiding a killed git update-ref)")
+	}
+
+	// Green: the resumed attempt re-runs the guarded merge exactly once.
+	// The tight window was only needed to expire mid-fetch; the resume gets
+	// the ordinary fixture budget so its intent journal and merge run
+	// unconstrained by the parked wait's poll window.
+	f.engine.Worktrees = gate.WorktreeManager
+	f.engine.CIWaitLimit = 5 * time.Second
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "green"}}
+	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatalf("merge resume run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || final.State != store.Merged {
+		t.Fatalf("merged task = %+v (%v)", final, err)
+	}
+	if f.host.mergeCalls != 1 || f.host.merged != 1 {
+		t.Fatalf("guarded merge ran %d times, want exactly one", f.host.mergeCalls)
 	}
 }
 
