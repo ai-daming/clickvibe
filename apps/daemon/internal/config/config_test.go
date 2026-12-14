@@ -12,6 +12,16 @@ import (
 	"time"
 )
 
+func TestRepoRequireSpecOptIn(t *testing.T) {
+	parsed, err := Parse([]byte(`{"node_id":"n","state_dir":"state","repos":[{"repo":"team/old"},{"repo":"team/pilot","require_spec":true}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Repos[0].RequireSpec || !parsed.Repos[1].RequireSpec {
+		t.Fatal("require_spec must be opt-in per repository")
+	}
+}
+
 func TestRepoMaxActiveTasksConfiguration(t *testing.T) {
 	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"state","repos":[
 		{"repo":"acme/omitted"},{"repo":"acme/zero","max_active_tasks":0},

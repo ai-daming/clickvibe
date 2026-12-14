@@ -254,6 +254,7 @@ type Repo struct {
 	MaxConsecutiveDesignTrips int      `json:"max_consecutive_design_trips"`
 	LeadSessionResetTokens    int      `json:"lead_session_reset_tokens"`
 	RequiredLabel             string   `json:"required_label,omitempty"`
+	RequireSpec               bool     `json:"require_spec,omitempty"`
 	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
 	AuthorizedResponders      []string `json:"authorized_responders"`
 	Roles                     Roles    `json:"roles"`
@@ -329,6 +330,7 @@ type defaultsDoc struct {
 	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
 	LeadSessionResetTokens    *int     `json:"lead_session_reset_tokens,omitempty"`
 	RequiredLabel             *string  `json:"required_label,omitempty"`
+	RequireSpec               *bool    `json:"require_spec,omitempty"`
 	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
 	AuthorizedResponders      []string `json:"authorized_responders,omitempty"`
 	Roles                     *Roles   `json:"roles,omitempty"`
@@ -770,6 +772,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.RequiredLabel != nil {
 		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
+	}
+	if ov.RequireSpec != nil {
+		dst.RequireSpec = *ov.RequireSpec
 	}
 	if ov.GitHubCommentFeedback != nil {
 		dst.GitHubCommentFeedback = *ov.GitHubCommentFeedback

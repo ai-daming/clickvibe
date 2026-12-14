@@ -357,7 +357,12 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		// stay in the execution phase. An empty branch with a non-empty
 		// diagnostic marks a broken declaration for Attention at execution.
 		baseBranch, baseBranchErr := issue.ParseBaseBranch(is.Body)
+		var spec *store.DiscoverySpec
+		if repo.RequireSpec {
+			spec = &store.DiscoverySpec{Body: is.Body}
+		}
 		tasks = append(tasks, store.Task{
+			SpecInput:       spec,
 			IssueKey:        key,
 			Repo:            repo.Repo,
 			IssueNumber:     is.Number,
