@@ -157,25 +157,15 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 			}
 			return service.DB.ReleaseSpec(ctx, job)
 		}
-		materialRequest, cleanup, err := service.makeAgentRequest(ctx, options, row, rec, repo)
+		materialRequest, cleanup, err := service.prepareModelRequest(ctx, options, row, rec, repo, nil)
 		if err != nil {
 			return block(err)
 		}
 		defer cleanup()
 		materialRequest.BaseBranch = repo.BaseBranch
 		request.Request = materialRequest
-		for _, decision := range rec.Decisions {
-			data, err := json.Marshal(decision)
-			if err != nil {
-				return block(err)
-			}
-			request.Decisions = append(request.Decisions, string(data))
-		}
-		for _, message := range rec.Messages {
-			for _, file := range message.Attachments {
-				request.Materials = append(request.Materials, fmt.Sprintf("%s: %s %s %s", message.ID, file.ID, file.Name, file.ContentType))
-			}
-		}
+		request.Decisions, request.Request.RecordEvidence = materialRequest.RecordEvidence, nil
+		request.Materials = materialRequest.MaterialDirectory
 	} else {
 		request.Decisions, err = service.DB.ResolvedReplies(ctx, job.Task.ID, 64)
 		if err != nil {
@@ -185,9 +175,28 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 	if !admitting(ctx, options) {
 		return store.ErrConflict
 	}
+	reads := []intakeagent.Request{request.Request}
 	analysis, err := analyzer.AnalyzeSpec(ctx, request)
+	if err == nil && analysis.MaterialIDs != nil && job.IntakeID != "" {
+		materialRequest, release, readErr := service.prepareModelRequest(ctx, options, row, rec, repo, analysis.MaterialIDs)
+		if readErr != nil {
+			return block(readErr)
+		}
+		defer release()
+		materialRequest.BaseBranch = repo.BaseBranch
+		request.Request = materialRequest
+		request.Decisions, request.Request.RecordEvidence = materialRequest.RecordEvidence, nil
+		if !admitting(ctx, options) {
+			return store.ErrConflict
+		}
+		reads = append(reads, request.Request)
+		analysis, err = analyzer.AnalyzeSpec(ctx, request)
+	}
 	if err != nil {
 		return block(err)
+	}
+	if analysis.MaterialIDs != nil {
+		return block(errors.New("补读后仍缺少规格结论，请指明待核对的材料"))
 	}
 	if analysis.Status != store.SpecBlocked && (analysis.BaseSHA != snapshot.base || analysis.InputVersion != request.InputVersion) {
 		return block(errors.New("分析结果与目标基线或输入版本不匹配"))
@@ -221,10 +230,10 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 			result.Question += "\n请有权限的人修改原 Issue 后回复。"
 		}
 	}
-	return service.finishSpec(ctx, job, result, analysis.ChangeProposal, batch)
+	return service.finishSpec(ctx, job, result, analysis.ChangeProposal, batch, reads...)
 }
 
-func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, proposal *intakeagent.SpecChangeProposal, batch artifactBatch) error {
+func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, proposal *intakeagent.SpecChangeProposal, batch artifactBatch, reads ...intakeagent.Request) error {
 	return service.DB.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.FinishSpec(job, result); err != nil {
 			return err
@@ -246,6 +255,9 @@ func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, resul
 		}
 		if rec.SpecRevision != job.InputRevision || !strings.EqualFold(rec.IssueKey, job.Task.IssueKey) {
 			return store.ErrConflict
+		}
+		if err := rec.notePreparedMaterials(tx, row, reads); err != nil {
+			return err
 		}
 		rec.SpecStatus, rec.SpecQuestion, rec.SpecSummary = result.Status, result.Question, result.Summary
 		if proposal != nil {

@@ -1,6 +1,7 @@
 package intake
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 
@@ -266,18 +267,56 @@ func pendingMaterials(r record) int {
 	return pending
 }
 
-func (r *record) notePreparedMaterials(request intakeagent.Request) {
-	available := make(map[string][]intakeagent.AttachmentRef)
-	for _, turn := range request.Turns {
-		available[turn.MessageID] = turn.Attachments
-	}
-	for index := range r.Materials {
-		entry := &r.Materials[index]
-		files := available[entry.MessageID]
-		if !entry.Verified && entry.Fragment >= 0 && entry.Fragment < len(files) && files[entry.Fragment].Path != "" {
-			entry.Verified, entry.VerifiedAt = true, nowMilli()
+func (r *record) notePreparedMaterials(tx *store.Tx, row store.IntakeRow, requests []intakeagent.Request) error {
+	files := make(map[string][]Attachment)
+	for _, message := range r.Messages {
+		if message.Role == intakeagent.RoleUser {
+			files[message.ID] = message.Attachments
 		}
 	}
+	for _, request := range requests {
+		for _, turn := range request.Turns {
+			for _, read := range turn.MaterialReads {
+				if read.Index < 0 || read.Index >= len(files[turn.MessageID]) {
+					continue
+				}
+				file := files[turn.MessageID][read.Index]
+				if !read.Unread {
+					for index := range r.Materials {
+						entry := &r.Materials[index]
+						if !entry.Verified && entry.MessageID == turn.MessageID && entry.Fragment == read.Index {
+							entry.Verified, entry.VerifiedAt = true, nowMilli()
+						}
+					}
+				}
+				if file.ID == "" {
+					continue
+				}
+				meta, err := tx.MaterialMeta(file.ID)
+				if err != nil {
+					return err
+				}
+				if meta.IntakeID != row.ID || meta.Role != MaterialRoleOriginal {
+					continue
+				}
+				state := MaterialReady
+				if read.Unread || read.Partial {
+					state = MaterialPartial
+				}
+				if err := tx.SaveMaterialState(file.ID, state, read.Locator); err != nil {
+					return err
+				}
+				if read.Transcript != "" {
+					digest := sha256.Sum256([]byte(read.Transcript))
+					_, err := registerMaterial(tx, row, MaterialRegistration{Role: MaterialRoleDerived, Name: "transcript.txt", ParentID: file.ID, State: state, ContentType: "text/plain", Locator: read.Locator, OperationID: fmt.Sprintf("transcript:%s:%x", file.ID, digest), Data: []byte(read.Transcript)})
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // recordDecision appends one evidence entry and returns its identifier.

@@ -104,7 +104,7 @@ func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch s
 }
 
 func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := s.makeAgentRequest(ctx, o, row, r, repo)
+	req, cleanup, err := s.prepareModelRequest(ctx, o, row, r, repo, nil)
 	if err != nil {
 		return s.failRead(ctx, row, "准备需求材料", err, false)
 	}
@@ -115,7 +115,21 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	}
 	obs := newRunObserver()
 	req.Observe = obs.receive
+	reads := []intakeagent.Request{req}
 	result, err := intakeagent.Discuss(ctx, o.Agent, req)
+	if err == nil && result.MaterialIDs != nil {
+		var release func()
+		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
+		defer release()
+		if err == nil {
+			req.Observe = obs.receive
+			reads = append(reads, req)
+			result, err = intakeagent.Discuss(ctx, o.Agent, req)
+			if err == nil && result.MaterialIDs != nil {
+				err = errors.New("补读后仍缺少结论，请指明待核对的材料")
+			}
+		}
+	}
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
@@ -124,7 +138,9 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	_, err = s.mutateTx(ctx, row, func(tx *store.Tx, row *store.IntakeRow, r *record) error {
 		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
 		row.NextAt = 0
-		r.notePreparedMaterials(req)
+		if err := r.notePreparedMaterials(tx, *row, reads); err != nil {
+			return err
+		}
 		switch {
 		case result.Intent == intakeagent.IntentAlreadySatisfied:
 			offerPreflight(r, result)
@@ -197,7 +213,7 @@ func offer(r *record, status, text string) {
 }
 
 func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := s.makeAgentRequest(ctx, o, row, r, repo)
+	req, cleanup, err := s.prepareModelRequest(ctx, o, row, r, repo, nil)
 	if err != nil {
 		return s.failRead(ctx, row, "准备建单材料", err, false)
 	}
@@ -213,6 +229,15 @@ func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.Int
 	obs := newRunObserver()
 	req.Observe = obs.receive
 	result, err := intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+	if err == nil && result.MaterialIDs != nil {
+		var release func()
+		req, release, err = s.prepareModelRequest(ctx, o, row, r, repo, result.MaterialIDs)
+		defer release()
+		if err == nil {
+			req.Observe = obs.receive
+			result, err = intakeagent.Summarize(ctx, o.Agent, req, r.ApprovedID, r.DuplicateChoice, duplicateNumber)
+		}
+	}
 	row = s.finishRun(ctx, row, obs, err)
 	if err != nil {
 		return s.failRead(ctx, row, "建单摘要（尚未创建 Issue，可从本步继续）", err, intakeagent.Retryable(err))

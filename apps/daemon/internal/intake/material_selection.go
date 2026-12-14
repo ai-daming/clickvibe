@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -20,12 +21,14 @@ const (
 )
 
 type materialDirEntry struct {
-	ID          string `json:"id"`
-	MessageID   string `json:"message_id"`
-	Ordinal     int    `json:"ordinal"`
-	Name        string `json:"name"`
-	ContentType string `json:"content_type"`
-	Kind        string `json:"kind"`
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
+	ID                 string `json:"id"`
+	MessageID          string `json:"message_id"`
+	Ordinal            int    `json:"ordinal"`
+	Name               string `json:"name"`
+	ContentType        string `json:"content_type"`
+	Kind               string `json:"kind"`
 }
 
 type selectedMaterial struct {
@@ -39,6 +42,10 @@ type selectedMaterial struct {
 }
 
 func materialDirectory(rec record) []string {
+	return buildDirectory(rec, false)
+}
+
+func buildDirectory(rec record, short bool) []string {
 	out := make([]string, 0)
 	for _, message := range rec.Messages {
 		for attIdx, attachment := range message.Attachments {
@@ -50,7 +57,11 @@ func materialDirectory(rec record) []string {
 			if name == "" {
 				name = id
 			}
+			if short {
+				id = strconv.Itoa(len(out) + 1)
+			}
 			line, _ := json.Marshal(materialDirEntry{
+				DeliveryState: attachment.DeliveryState, DeliveredMessageID: attachment.DeliveredMessageID,
 				ID: id, MessageID: message.ID, Ordinal: attIdx + 1, Name: name,
 				ContentType: attachment.ContentType, Kind: attachmentKind(attachment.ContentType, name),
 			})
@@ -58,6 +69,71 @@ func materialDirectory(rec record) []string {
 		}
 	}
 	return out
+}
+
+func resolveMaterialReference(rec record, ref string) string {
+	ordinal, err := strconv.Atoi(ref)
+	if err != nil || ordinal <= 0 || strconv.Itoa(ordinal) != ref {
+		return ref
+	}
+	for _, message := range rec.Messages {
+		if ordinal > len(message.Attachments) {
+			ordinal -= len(message.Attachments)
+			continue
+		}
+		file := message.Attachments[ordinal-1]
+		if file.ID != "" {
+			return file.ID
+		}
+		if file.DataBase64 != "" {
+			return legacyMaterialID(rec.ID, message.ID, ordinal-1)
+		}
+		break
+	}
+	return ref
+}
+
+func (service *Service) prepareModelRequest(ctx context.Context, options WorkerOptions, row store.IntakeRow, rec record, repo config.Repo, ids []string) (intakeagent.Request, func(), error) {
+	var req intakeagent.Request
+	var cleanup func()
+	var err error
+	if ids == nil {
+		req, cleanup, err = service.makeAgentRequest(ctx, options, row, rec, repo)
+		req.MaterialDirectory = buildDirectory(rec, true)
+	} else {
+		resolved := make([]string, len(ids))
+		for index, ref := range ids {
+			resolved[index] = resolveMaterialReference(rec, ref)
+		}
+		req, cleanup, err = service.selectMaterials(ctx, options, row, rec, repo, resolved)
+	}
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return intakeagent.Request{}, func() {}, err
+	}
+	for _, message := range rec.Messages {
+		if message.ParentMessageID != "" || message.ReplacesMessageID != "" {
+			data, _ := json.Marshal(map[string]string{"message_id": message.ID, "parent_message_id": message.ParentMessageID, "replaces_message_id": message.ReplacesMessageID})
+			req.RecordEvidence = append(req.RecordEvidence, string(data))
+		}
+	}
+	for _, decision := range rec.Decisions {
+		data, _ := json.Marshal(decision)
+		req.RecordEvidence = append(req.RecordEvidence, string(data))
+	}
+	if ids != nil {
+		data, _ := json.Marshal(ids)
+		req.RecordEvidence = append(req.RecordEvidence, "本轮按请求重新展开的材料："+string(data))
+	}
+	mediaCleanup, err := prepareMedia(ctx, &req)
+	if err != nil {
+		mediaCleanup()
+		cleanup()
+		return intakeagent.Request{}, func() {}, err
+	}
+	return req, func() { mediaCleanup(); cleanup() }, nil
 }
 
 func materialLedgerKey(sessionID string, messages []Message, item materialItem) string {

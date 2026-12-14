@@ -24,6 +24,7 @@ func (service *Service) prepareArtifacts(ctx context.Context, row store.IntakeRo
 	for index, proposal := range proposals[:min(len(proposals), 8)] {
 		var source []byte
 		if proposal.SourceID != "" {
+			proposal.SourceID = resolveMaterialReference(rec, proposal.SourceID)
 			meta, data, err := service.ReadMaterial(ctx, scope, row.ID, proposal.SourceID)
 			if err != nil {
 				continue

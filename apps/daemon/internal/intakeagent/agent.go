@@ -40,11 +40,12 @@ const (
 
 // Turn is one inbound user message in a debounced batch.
 type Turn struct {
-	MessageID    string
-	SenderOpenID string
-	Text         string
-	CreatedAt    time.Time
-	Attachments  []AttachmentRef
+	MaterialReads []MaterialRead
+	MessageID     string
+	SenderOpenID  string
+	Text          string
+	CreatedAt     time.Time
+	Attachments   []AttachmentRef
 	// Role marks the sender's role in this intake: "requester" for the
 	// person the request belongs to, anything else (or empty) for other
 	// group members. Set by the service, never by the model.
@@ -56,6 +57,14 @@ type Turn struct {
 	// user turns both sent and admitted strictly after the matching durable
 	// delivery receipt. Validation also checks requester authorship.
 	AfterPreflight bool
+}
+
+type MaterialRead struct {
+	Index      int
+	Locator    string
+	Partial    bool
+	Unread     bool
+	Transcript string
 }
 
 // AttachmentRef points at a local, already-downloaded file.
@@ -87,6 +96,7 @@ type Request struct {
 	// uncovered difference. It gates the stricter pending validation rules.
 	PendingPreflight  bool
 	MaterialDirectory []string
+	RecordEvidence    []string
 	phase             intakePhase
 	checkRepo         bool
 	// explicitBranch requires a fresh remote ref before using the snapshot.

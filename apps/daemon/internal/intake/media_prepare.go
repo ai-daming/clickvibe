@@ -96,14 +96,21 @@ func (state *mediaState) prepareTurn(parent, readCtx context.Context, turn *inta
 			return "", parentErr
 		}
 		if err != nil {
-			if !turn.Handled {
+			if !turn.Handled && strings.TrimSpace(turn.Text) == "" {
 				return "", fmt.Errorf("attachment %d: %w", index+1, err)
 			}
+			turn.MaterialReads = append(turn.MaterialReads, intakeagent.MaterialRead{Index: index, Unread: true, Locator: err.Error()})
 			fmt.Fprintf(&note, "%s 未读：%s\n", mediaClip(ref.Name, locatorLimit), err)
 			continue
 		}
+		start := note.Len()
 		writeMediaEvidence(&note, result)
-		if len(result.Data) > 0 {
+		read := intakeagent.MaterialRead{Index: index, Locator: result.Locator, Partial: result.Partial || len(result.Unread) > 0}
+		if len(result.Segments) > 0 {
+			read.Transcript = note.String()[start:]
+		}
+		turn.MaterialReads = append(turn.MaterialReads, read)
+		if len(result.Data) > 0 || ((result.Kind == intakemedia.KindMarkdown || result.Kind == intakemedia.KindText) && ref.Size > 0 && ref.Size <= noteSectionLimit && !read.Partial) {
 			kept = append(kept, ref)
 		}
 	}

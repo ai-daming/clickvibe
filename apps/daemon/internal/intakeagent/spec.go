@@ -83,6 +83,7 @@ type SpecChangeProposal struct {
 // InputVersion and IssueDigest are bound by Go from the values it resolved
 // and hashed itself; they are not model fields.
 type SpecResult struct {
+	MaterialIDs    []string            `json:"material_ids,omitempty"`
 	SchemaVersion  int                 `json:"schema_version"`
 	Status         string              `json:"status"`
 	Summary        string              `json:"summary"`
@@ -106,6 +107,7 @@ var (
 // fields are rejected, so a model cannot smuggle in baseline or version
 // metadata of its own.
 type specModelResult struct {
+	MaterialIDs    []string            `json:"material_ids,omitempty"`
 	Status         string              `json:"status"`
 	Summary        string              `json:"summary"`
 	Specification  string              `json:"specification,omitempty"`
@@ -693,6 +695,7 @@ blocked（无法继续调查）：
 ` + ArtifactPrompt + `
 
 当且仅当按上述成品说明追加了 "artifacts" 数组时，它才是四种封闭形状之外唯一允许的顶层键；不生成成品时结果保持示例的封闭形状。`)
+	writeMaterialContext(&b, req.Request)
 	return b.String()
 }
 
@@ -704,6 +707,12 @@ func evaluateSpecOutput(out []byte, snap, sha string, req SpecRequest) (SpecResu
 	var model specModelResult
 	if err := parseBoundedJSON(out, &model); err != nil {
 		return SpecResult{}, specBadJSON, err
+	}
+	if model.MaterialIDs != nil {
+		if err := validateMaterialRequest(Result{MaterialIDs: model.MaterialIDs}, req.Request); err != nil {
+			return SpecResult{}, specBadContract, err
+		}
+		return SpecResult{MaterialIDs: model.MaterialIDs}, specOK, nil
 	}
 	res, err := model.specResult(req)
 	if err != nil {
