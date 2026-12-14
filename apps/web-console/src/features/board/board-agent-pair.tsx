@@ -20,11 +20,11 @@ import { useBoardPage } from './board-page'
  *
  * Both sides render their real identity (stable avatar, verified name or
  * stable ID, role/repo/issue, counts) with 聚焦 and 查看留言 actions and a
- * swap control; the timeline between/below them is the reserved mount for
- * the pair-replay component owned by the activity worker. Only genuine
- * records between the two appear there once integrated — this shell never
- * invents ties. Switching to either side (聚焦) and native back restore the
- * previous counterpart exactly, because every step is a URL entry.
+ * swap control; the timeline between/below them is the integrated pair
+ * record mount. Only genuine records between the two appear there — this
+ * shell never invents ties. Switching to either side (聚焦) and native back
+ * restore the previous counterpart exactly, because every step is a URL
+ * entry.
  */
 export function BoardPairView() {
   const { repo, nav, activityView } = useBoardPage()
@@ -62,7 +62,7 @@ export function BoardPairView() {
         agent={agent}
         peer={peer}
         nav={nav}
-        label="双人记录时间线组件尚未接入；此处为预留挂载点，不属于本次交付范围。"
+        label="双人记录时间线组件未挂载。"
         testId="board-activity-slot-pair"
       />
     </div>

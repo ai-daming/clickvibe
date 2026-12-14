@@ -30,8 +30,8 @@ import { useBoardPage } from './board-page'
  * Agent view (`/board/agents`): three-column focus layout.
  *
  * Center: the focused agent (stable avatar, verified name or stable ID, task
- * label, role/repo/issue, aggregate counts) plus the reserved mount for the
- * personal-timeline component. Left: contacts this agent has read
+ * label, role/repo/issue, aggregate counts) plus the integrated
+ * personal-timeline/replay mount. Left: contacts this agent has read
  * (`/edges?agent=&direction=out`); right: contacts that read this agent
  * (`direction=in`). Both columns page with Load-more whose cursor lives in
  * the URL (`out_cursor`/`in_cursor`), so native back restores the exact
@@ -220,7 +220,7 @@ function FocusedAgent({
             repo={repo}
             agent={agentId}
             nav={nav}
-            label="个人足迹（时间线与回放）组件尚未接入；此处为预留挂载点，不属于本次交付范围。"
+            label="个人足迹（时间线与回放）组件未挂载。"
             testId="board-activity-slot-personal"
           />
         </div>

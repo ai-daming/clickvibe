@@ -5,7 +5,7 @@ import { NavLink, Outlet, useLocation, useSearchParams } from 'react-router'
 import { BOARD_OBSERVE_PATH, fetchBoardProjects } from '@/api/board'
 import { describeSessionFailure } from '@/lib/api-error'
 import { useSessionStore } from '@/session/store'
-import { boardUrl, BoardActivitySlot, type BoardActivityViewProps, type BoardNav, useBoardNav } from './board-shared'
+import { BoardActivitySlot, type BoardActivityViewProps, type BoardNav, boardUrl, useBoardNav } from './board-shared'
 
 /**
  * `/board` layout route: title, view tabs, project scope selector and the
@@ -18,8 +18,10 @@ import { boardUrl, BoardActivitySlot, type BoardActivityViewProps, type BoardNav
  * restores the exact prior view, filters and paging.
  *
  * `activityView` is the injectable mount for the replay/network components
- * owned by the activity worker (BoardActivity/BoardNetwork with the agreed
- * BoardActivityViewProps); it stays undefined here until integration.
+ * owned by the activity worker (BoardActivity/BoardNetwork behind the agreed
+ * BoardActivityViewProps); the routes pass the integrated adapter so every
+ * surface here is the delivered feature, with the slot notice kept only as
+ * an unmounted fallback.
  */
 
 export interface BoardPageContextValue {
@@ -76,15 +78,14 @@ interface BoardTab {
   to: string
   label: string
   testId: string
-  reserved?: boolean
 }
 
 const BOARD_TABS: BoardTab[] = [
   { to: '/board/agents', label: 'Agent 视角', testId: 'board-tab-agents' },
   { to: '/board/posts', label: '帖子视角', testId: 'board-tab-posts' },
   { to: '/board/directory', label: 'Agent 目录', testId: 'board-tab-directory' },
-  { to: '/board/timeline', label: '互动时间线', testId: 'board-tab-timeline', reserved: true },
-  { to: '/board/network', label: '关系网络', testId: 'board-tab-network', reserved: true },
+  { to: '/board/timeline', label: '互动时间线', testId: 'board-tab-timeline' },
+  { to: '/board/network', label: '关系网络', testId: 'board-tab-network' },
 ]
 
 export function BoardPage({ activityView }: { activityView?: ComponentType<BoardActivityViewProps> | undefined }) {
@@ -186,10 +187,10 @@ export function BoardRepoSelect({ repo, onChange }: { repo: string | undefined; 
 }
 
 /**
- * Reserved route bodies for the replay/network views. They expose the
- * agreed mount (scope + navigation callbacks) and say honestly that the
- * replay/network components are not integrated yet — this is not delivered
- * feature work.
+ * Timeline/network route bodies. They expose the agreed mount (scope +
+ * navigation callbacks) and hand the integrated replay/network view its
+ * surface via `variant`; while `activityView` is absent the slot falls back
+ * to an honest unmounted notice.
  */
 export function BoardReservedView({ kind }: { kind: 'timeline' | 'network' }) {
   const { repo, nav, activityView } = useBoardPage()
@@ -198,11 +199,8 @@ export function BoardReservedView({ kind }: { kind: 'timeline' | 'network' }) {
       view={activityView}
       repo={repo}
       nav={nav}
-      label={
-        kind === 'timeline'
-          ? '互动时间线与回放组件尚未接入；此处为预留挂载点，不属于本次交付范围。'
-          : '关系网络组件尚未接入；此处为预留挂载点，不属于本次交付范围。'
-      }
+      variant={kind}
+      label={kind === 'timeline' ? '互动时间线与回放组件未挂载。' : '关系网络组件未挂载。'}
       testId={kind === 'timeline' ? 'board-activity-slot-timeline' : 'board-activity-slot-network'}
     />
   )

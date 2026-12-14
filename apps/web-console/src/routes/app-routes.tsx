@@ -7,6 +7,7 @@ import { WorkerRecommendations } from '@/features/cockpit/worker-recommendations
 import { IntakePage } from '@/features/intake/intake-page'
 import { MaintenancePage } from '@/features/maintenance/maintenance-page'
 import { BoardPage, BoardReservedView } from '@/features/board/board-page'
+import { BoardActivityView } from '@/features/board/board-activity-view'
 import { BoardAgentView } from '@/features/board/board-agent'
 import { BoardAgentDirectory } from '@/features/board/board-agent-directory'
 import { BoardPairView } from '@/features/board/board-agent-pair'
@@ -64,12 +65,12 @@ export function AppRoutes() {
          * Board (issue #484): URL-scoped read-only observation views. State
          * lives in the child path + search params (repo/agent/peer/q/sort/
          * cursor and per-list cursors), so native browser history restores
-         * the exact prior view and paging. timeline/network are reserved
-         * mount points for the replay/network worker's components (passed
-         * later via <BoardPage activityView={...} />; integration is a later
-         * worker's wiring) — they are not delivered feature work.
+         * the exact prior view and paging. timeline/network mount the
+         * integrated replay/network view (BoardActivityView) through the
+         * BoardPage activityView seam; agents and pair mount its timeline
+         * surface in their slots.
          */}
-        <Route path="board" element={<BoardPage />}>
+        <Route path="board" element={<BoardPage activityView={BoardActivityView} />}>
           <Route index element={<Navigate to="/board/agents" replace />} />
           <Route path="agents" element={<BoardAgentView />} />
           <Route path="pair" element={<BoardPairView />} />

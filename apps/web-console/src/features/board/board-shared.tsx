@@ -39,11 +39,15 @@ export interface BoardNav {
  * Public props of the replay/network components owned by the activity
  * worker (agreed via Lead): scope plus the shared navigation callbacks.
  * `repo` absent means all visible projects; `agent`/`peer` are opaque IDs.
+ * `variant` picks which surface the slot mounts: `timeline` (the global,
+ * personal and pair timeline/replay, also the default) or `network` (the
+ * global contact network).
  */
 export interface BoardActivityViewProps extends BoardNav {
   repo?: string | undefined
   agent?: string | undefined
   peer?: string | undefined
+  variant?: 'timeline' | 'network' | undefined
 }
 
 /** Build /board URLs with URLSearchParams, skipping absent values. */
@@ -86,6 +90,7 @@ export function BoardActivitySlot({
   repo,
   agent,
   peer,
+  variant,
 }: {
   view?: ComponentType<BoardActivityViewProps> | undefined
   nav: BoardNav
@@ -94,6 +99,7 @@ export function BoardActivitySlot({
   peer?: string | undefined
   label: string
   testId?: string
+  variant?: 'timeline' | 'network' | undefined
 }) {
   if (view) {
     const ActivityView = view
@@ -102,6 +108,7 @@ export function BoardActivitySlot({
         repo={repo}
         agent={agent}
         peer={peer}
+        variant={variant}
         openPost={nav.openPost}
         openAgent={nav.openAgent}
         openRead={nav.openRead}
