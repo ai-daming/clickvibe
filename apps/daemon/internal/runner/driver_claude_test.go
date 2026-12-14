@@ -66,7 +66,6 @@ func TestClaudeModelLimitResultClassification(t *testing.T) {
 		name      string
 		fields    map[string]any
 		wantTyped bool
-		wantCause string
 	}{
 		{
 			name:      "native anchored envelope",
@@ -79,7 +78,7 @@ func TestClaudeModelLimitResultClassification(t *testing.T) {
 			wantTyped: true,
 		},
 		{
-			name: "structured provider status and business code",
+			name: "corroborated structured status and business code",
 			fields: map[string]any{
 				"result": "", "status": 429, "code": 1302,
 			},
@@ -97,12 +96,25 @@ func TestClaudeModelLimitResultClassification(t *testing.T) {
 			wantTyped: true,
 		},
 		{
-			name: "arbitrary 429 without business code",
+			name: "bare 429 without business code",
 			fields: map[string]any{
 				"result": "", "status": 429,
 			},
-			wantTyped: true,
-			wantCause: "Claude model provider rate limit (HTTP 429)",
+			wantTyped: false,
+		},
+		{
+			name: "ambiguous rate-limit enum without provider fields",
+			fields: map[string]any{
+				"result": "", "error_type": "rate_limit_error",
+			},
+			wantTyped: false,
+		},
+		{
+			name: "rate-limit enum cannot corroborate bare 429",
+			fields: map[string]any{
+				"result": "", "status": 429, "error_type": "rate_limit_error",
+			},
+			wantTyped: false,
 		},
 		{
 			name:      "429 business code 1308 five-hour quota",
@@ -151,6 +163,14 @@ func TestClaudeModelLimitResultClassification(t *testing.T) {
 			wantTyped: false,
 		},
 		{
+			name: "corroborated fields with over-window explicit hint",
+			fields: map[string]any{
+				"result": "", "status": 429, "code": 1302,
+				"resets_at": "2099-01-01T00:00:00Z",
+			},
+			wantTyped: true,
+		},
+		{
 			name:      "anchored envelope with trailing detail",
 			fields:    map[string]any{"result": rateEnvelope + " retry now"},
 			wantTyped: false,
@@ -167,68 +187,20 @@ func TestClaudeModelLimitResultClassification(t *testing.T) {
 				return
 			}
 			signal := requireClaudeRetrySignal(t, err)
+			if tc.name == "corroborated fields with over-window explicit hint" {
+				if want := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC); !signal.ReviewerRetryNotBefore().Equal(want) {
+					t.Fatalf("over-window explicit reset = %v, want preserved %v", signal.ReviewerRetryNotBefore(), want)
+				}
+				return
+			}
 			if got := signal.ReviewerRetryNotBefore(); !got.IsZero() {
 				t.Fatalf("unexpected retry hint %v for result without timing", got)
 			}
-			wantCause := tc.wantCause
-			if wantCause == "" {
-				wantCause = claudeRateLimitCause
-			}
-			if err.Error() != wantCause {
-				t.Fatalf("typed error = %q, want fixed %q", err, wantCause)
+			if err.Error() != claudeRateLimitCause {
+				t.Fatalf("typed error = %q, want fixed %q", err, claudeRateLimitCause)
 			}
 		})
 	}
-}
-
-func TestClaudeAssistantFailureNeedsTerminalResultEvidence(t *testing.T) {
-	run := func(t *testing.T, assistantError string, fields map[string]any) SessionEvent {
-		t.Helper()
-		d := newStdioDriver(CLI{}, SessionConfig{}, &claudeProtocol{pending: []string{"original"}})
-		turn := &driverTurn{done: make(chan struct{})}
-		d.mu.Lock()
-		d.turn = turn
-		d.mu.Unlock()
-		assistant := map[string]any{
-			"type": "assistant", "user_message_uuid": "original", "error": assistantError,
-			"message": map[string]any{"role": "assistant", "content": []any{}},
-		}
-		raw, err := json.Marshal(assistant)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d.onLine(raw)
-		select {
-		case <-turn.done:
-			t.Fatal("assistant error frame alone must not finish the turn")
-		default:
-		}
-		fields["user_message_uuid"] = "original"
-		result := map[string]any{"type": "result", "is_error": true}
-		for key, value := range fields {
-			result[key] = value
-		}
-		raw, err = json.Marshal(result)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d.onLine(raw)
-		return finishedEvent(t, d, turn)
-	}
-	t.Run("rate limit assistant error beside terminal is_error", func(t *testing.T) {
-		event := run(t, "rate_limit", map[string]any{"result": "provider rejected the request"})
-		signal := requireClaudeRetrySignal(t, event.Err)
-		if !signal.ReviewerRetryNotBefore().IsZero() {
-			t.Fatalf("retry hint = %v, want zero without explicit timing", signal.ReviewerRetryNotBefore())
-		}
-	})
-	t.Run("rate limit envelope lacks spoof protection from billing error", func(t *testing.T) {
-		event := run(t, "billing_error", map[string]any{"result": "", "status": 429, "code": 1302})
-		requireNoClaudeRetrySignal(t, event.Err)
-		if event.Err == nil {
-			t.Fatal("expected existing terminal error")
-		}
-	})
 }
 
 func TestClaudeModelLimitResultExplicitRetryTiming(t *testing.T) {

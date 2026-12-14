@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// maxClaudeRetryWindow bounds provider-supplied retry/reset evidence. A
-// longer value is not trusted as timing for a reviewer retry; the typed
-// cause still reaches the lifecycle Worker, which applies its own policy.
+// maxClaudeRetryWindow bounds how far ahead a provider reset stays
+// representable as an ordinary hint. A later explicit reset is still
+// carried as-is so the lifecycle Worker can reject it outside its own
+// budget; it must never collapse into an earlier retry.
 const maxClaudeRetryWindow = 7 * 24 * time.Hour
 
 // claudeRejectedEnvelope is the native Claude result tail for a provider
@@ -24,24 +25,11 @@ var claudeRejectedEnvelope = regexp.MustCompile(`^Request rejected \(([0-9]{3})\
 // terminal cause. It is the only Claude driver error that implements the
 // lifecycle Worker's structural reviewer retry interface.
 type claudeModelLimitError struct {
-	status    int
-	code      string
 	notBefore time.Time
 }
 
 func (e *claudeModelLimitError) Error() string {
-	cause := "Claude model provider rate limit"
-	if e.status == 429 {
-		cause += " (HTTP 429"
-		if e.code != "" {
-			cause += ", code " + e.code
-		}
-		return cause + ")"
-	}
-	if e.code != "" {
-		return cause + " (code " + e.code + ")"
-	}
-	return cause
+	return "Claude model provider rate limit (HTTP 429, code 1302)"
 }
 
 // ReviewerRetryNotBefore carries only explicit provider timing. A zero time
@@ -57,8 +45,7 @@ type claudeProviderFields struct {
 	Status            json.RawMessage `json:"status"`
 	StatusCode        json.RawMessage `json:"status_code"`
 	Code              json.RawMessage `json:"code"`
-	Type              json.RawMessage `json:"type"`
-	ErrorType         json.RawMessage `json:"error_type"`
+	Type              json.RawMessage `json:"error_type"`
 	RetryAfter        json.RawMessage `json:"retry_after"`
 	RetryAfterSeconds json.RawMessage `json:"retry_after_seconds"`
 	RetryAfterMillis  json.RawMessage `json:"retry_after_ms"`
@@ -77,35 +64,39 @@ type claudeResultEvidence struct {
 	claudeProviderFields
 }
 
+// claudeLimitEvidence accumulates one terminal result's provider fields.
+// The typed signal requires corroboration: HTTP 429 and business code 1302
+// together, either as structured fields or inside the anchored native
+// envelope. Enumerated types never contribute positive evidence; they only
+// veto contradictions.
 type claudeLimitEvidence struct {
-	statuses []string
-	codes    []string
-	types    []string
-	times    []time.Time
+	sawStatus    bool
+	sawCode      bool
+	statusOK     bool // starts true; any observed non-429 status clears it
+	codeOK       bool // starts true; any observed non-1302 code clears it
+	contradicted bool
+	brokenHint   bool
+	delays       []time.Duration
+	resets       []time.Time
+}
+
+func newClaudeLimitEvidence() claudeLimitEvidence {
+	return claudeLimitEvidence{statusOK: true, codeOK: true}
 }
 
 // claudeResultModelLimitError recognizes a transient model limit only from a
-// native Claude terminal result whose is_error flag is set. The evidence is
-// either the provider's structured status/business-code fields or the exact
-// anchored rejection envelope. Successful results, assistant text, tool
-// output, stderr and unknown exits never reach this parser.
+// native Claude terminal result whose is_error flag is set and whose frame
+// corroborates 429 and 1302. Successful results, assistant text, tool
+// output, stderr and unknown exits never reach this parser. A present but
+// unrepresentable timing hint falls back to the existing human path instead
+// of any retry.
 func claudeResultModelLimitError(raw json.RawMessage, now time.Time) *claudeModelLimitError {
-	return claudeResultModelLimitErrorWithFailure(raw, "", now)
-}
-
-// claudeResultModelLimitErrorWithFailure also accepts the native Claude
-// assistant error enum captured from the same turn. It is only consulted
-// beside an is_error terminal result, never as sole evidence.
-func claudeResultModelLimitErrorWithFailure(raw json.RawMessage, assistantFailure string, now time.Time) *claudeModelLimitError {
 	var frame claudeResultEvidence
 	if json.Unmarshal(raw, &frame) != nil || frame.Type != "result" || !frame.IsError {
 		return nil
 	}
-	var evidence claudeLimitEvidence
+	evidence := newClaudeLimitEvidence()
 	evidence.addFrame(frame, now)
-	if value := strings.ToLower(strings.TrimSpace(assistantFailure)); value != "" {
-		evidence.types = append(evidence.types, value)
-	}
 	// An empty result may carry the native terminal diagnostic in errors.
 	if strings.TrimSpace(frame.Result) != "" {
 		evidence.addEnvelope(frame.Result)
@@ -113,11 +104,14 @@ func claudeResultModelLimitErrorWithFailure(raw json.RawMessage, assistantFailur
 	for _, entry := range frame.Errors {
 		evidence.addEnvelope(entry)
 	}
-	status, code, ok := evidence.rateLimit()
-	if !ok {
+	if !evidence.sawStatus || !evidence.sawCode || !evidence.statusOK || !evidence.codeOK || evidence.contradicted {
 		return nil
 	}
-	return &claudeModelLimitError{status: status, code: code, notBefore: evidence.latestRetry(now)}
+	if evidence.brokenHint {
+		// Timing was offered but cannot be trusted for any schedule.
+		return nil
+	}
+	return &claudeModelLimitError{notBefore: evidence.latestRetry(now)}
 }
 
 func (e *claudeLimitEvidence) addFrame(frame claudeResultEvidence, now time.Time) {
@@ -128,46 +122,56 @@ func (e *claudeLimitEvidence) addFrame(frame claudeResultEvidence, now time.Time
 	var nested claudeProviderFields
 	if json.Unmarshal(frame.Error, &nested) == nil {
 		e.addFields(nested, now)
-		return
-	}
-	if value, ok := claudeScalar(frame.Error); ok {
-		e.types = append(e.types, strings.ToLower(value))
 	}
 }
 
 func (e *claudeLimitEvidence) addFields(fields claudeProviderFields, now time.Time) {
 	for _, raw := range []json.RawMessage{fields.Status, fields.StatusCode} {
-		if value, ok := claudeScalar(raw); ok {
-			e.statuses = append(e.statuses, value)
+		value, ok := claudeScalar(raw)
+		if !ok {
+			if len(raw) != 0 && string(raw) != "null" {
+				e.statusOK = false
+			}
+			continue
+		}
+		e.sawStatus = true
+		if value != "429" {
+			e.statusOK = false
 		}
 	}
-	if value, ok := claudeScalar(fields.Code); ok {
-		e.codes = append(e.codes, value)
-	}
-	for _, raw := range []json.RawMessage{fields.Type, fields.ErrorType} {
-		if value, ok := claudeScalar(raw); ok {
-			e.types = append(e.types, strings.ToLower(value))
+	switch value, ok := claudeScalar(fields.Code); {
+	case !ok:
+		if len(fields.Code) != 0 && string(fields.Code) != "null" {
+			e.codeOK = false
 		}
+	case value == "1302":
+		e.sawCode = true
+	default:
+		e.sawCode = true
+		e.codeOK = false
+	}
+	switch value, ok := claudeScalar(fields.Type); {
+	case ok:
+		switch strings.ToLower(value) {
+		case "rate_limit", "rate_limit_error", "rate_limit_exceeded", "too_many_requests", "too_many_requests_error":
+			// A rate-limit enum alone is ambiguous; it never corroborates.
+		default:
+			e.contradicted = true
+		}
+	case len(fields.Type) != 0 && string(fields.Type) != "null":
+		e.contradicted = true
 	}
 	for _, raw := range []json.RawMessage{fields.RetryAfter} {
-		if delay, ok := claudeSeconds(raw, time.Second); ok {
-			e.times = append(e.times, now.Add(delay))
-		}
+		e.addDelay(raw, time.Second)
 	}
 	for _, raw := range []json.RawMessage{fields.RetryAfterSeconds} {
-		if delay, ok := claudeSeconds(raw, time.Second); ok {
-			e.times = append(e.times, now.Add(delay))
-		}
+		e.addDelay(raw, time.Second)
 	}
 	for _, raw := range []json.RawMessage{fields.RetryAfterMillis} {
-		if delay, ok := claudeSeconds(raw, time.Millisecond); ok {
-			e.times = append(e.times, now.Add(delay))
-		}
+		e.addDelay(raw, time.Millisecond)
 	}
 	for _, raw := range []json.RawMessage{fields.RetryAt, fields.ResetsAt, fields.ResetAt, fields.Reset} {
-		if at, ok := claudeAbsoluteTime(raw, now); ok {
-			e.times = append(e.times, at)
-		}
+		e.addAbsolute(raw, now)
 	}
 }
 
@@ -176,57 +180,105 @@ func (e *claudeLimitEvidence) addEnvelope(detail string) {
 	if match == nil {
 		return
 	}
-	e.statuses = append(e.statuses, match[1])
-	e.codes = append(e.codes, match[2])
+	e.sawStatus = true
+	if match[1] != "429" {
+		e.statusOK = false
+	}
+	e.sawCode = true
+	if match[2] != "1302" {
+		e.codeOK = false
+	}
 }
 
-// rateLimit accepts only evidence that is unambiguously a transient limit.
-// A quota/billing code, an authentication/parameter type, or a conflicting
-// status makes the result a different terminal failure. A plain 429 with no
-// business code remains eligible but carries no timing hint.
-func (e *claudeLimitEvidence) rateLimit() (int, string, bool) {
-	status, code, positive := 0, "", false
-	for _, value := range e.statuses {
-		if value != "429" {
-			return 0, "", false
-		}
-		status, positive = 429, true
+// addDelay records one explicit relative hint. A present but unrepresentable
+// value marks the whole result unusable for scheduling (human path), never a
+// shorter retry.
+func (e *claudeLimitEvidence) addDelay(raw json.RawMessage, unit time.Duration) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
 	}
-	for _, value := range e.codes {
-		if value != "1302" {
-			return 0, "", false
-		}
-		code, positive = value, true
+	value, ok := claudeScalar(raw)
+	if !ok {
+		e.brokenHint = true
+		return
 	}
-	for _, value := range e.types {
-		switch value {
-		case "rate_limit", "rate_limit_error", "rate_limit_exceeded", "too_many_requests", "too_many_requests_error":
-			positive = true
-		case "", "error":
-		case "insufficient_quota", "quota_exceeded", "billing_error", "billing_hard_limit_reached", "billing_not_active",
-			"authentication_error", "authentication_failed", "permission_denied", "invalid_request", "invalid_request_error",
-			"invalid_parameter", "model_not_found", "context_length_exceeded":
-			return 0, "", false
-		}
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
+		e.brokenHint = true
+		return
 	}
-	if !positive {
-		return 0, "", false
+	delay := time.Duration(seconds * float64(unit))
+	if delay <= 0 || seconds > math.MaxInt64/float64(unit) {
+		e.brokenHint = true
+		return
 	}
-	return status, code, true
+	e.delays = append(e.delays, delay)
 }
 
-// latestRetry chooses the latest usable explicit candidate. A shorter value
-// beside a later reset cannot cause a premature retry; malformed, past or
-// over-window values are ignored, and no candidate means no hint.
+func (e *claudeLimitEvidence) addAbsolute(raw json.RawMessage, now time.Time) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	value, ok := claudeScalar(raw)
+	if !ok {
+		e.brokenHint = true
+		return
+	}
+	var candidate time.Time
+	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
+		candidate = parsed
+	} else if integer, err := strconv.ParseInt(value, 10, 64); err == nil && integer > 0 {
+		switch {
+		case integer >= 1_000_000_000_000:
+			candidate = time.UnixMilli(integer)
+		case integer >= 1_000_000_000:
+			candidate = time.Unix(integer, 0)
+		default:
+			e.brokenHint = true
+			return
+		}
+	} else {
+		e.brokenHint = true
+		return
+	}
+	if !candidate.After(now) {
+		// An expired reset is exhausted evidence: it leaves no hint rather
+		// than deferring the retry.
+		return
+	}
+	e.resets = append(e.resets, candidate)
+}
+
+// latestRetry picks the latest explicit candidate. An explicit reset beyond
+// maxClaudeRetryWindow is preserved verbatim so the lifecycle Worker can
+// reject it against its own budget; it is never shortened.
 func (e *claudeLimitEvidence) latestRetry(now time.Time) time.Time {
-	var latest time.Time
-	limit := now.Add(maxClaudeRetryWindow)
-	for _, candidate := range e.times {
-		if candidate.After(now) && !candidate.After(limit) && candidate.After(latest) {
-			latest = candidate
+	var latestReset time.Time
+	for _, candidate := range e.resets {
+		if candidate.After(latestReset) {
+			latestReset = candidate
 		}
 	}
-	return latest
+	if !latestReset.IsZero() {
+		// An explicit reset is preserved verbatim, even beyond
+		// maxClaudeRetryWindow: the lifecycle Worker rejects it against
+		// its own budget instead of this parser shortening it.
+		return latestReset
+	}
+	var latestDelay time.Duration
+	for _, delay := range e.delays {
+		if delay > latestDelay {
+			latestDelay = delay
+		}
+	}
+	if latestDelay == 0 {
+		return time.Time{}
+	}
+	if latestDelay > maxClaudeRetryWindow {
+		// A relative hint with no representable schedule is dropped.
+		return time.Time{}
+	}
+	return now.Add(latestDelay)
 }
 
 func claudeScalar(raw json.RawMessage) (string, bool) {
@@ -244,54 +296,4 @@ func claudeScalar(raw json.RawMessage) (string, bool) {
 		return value, value != ""
 	}
 	return "", false
-}
-
-func claudeSeconds(raw json.RawMessage, unit time.Duration) (time.Duration, bool) {
-	value, ok := claudeScalar(raw)
-	if !ok {
-		return 0, false
-	}
-	seconds, err := strconv.ParseFloat(value, 64)
-	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
-		return 0, false
-	}
-	if seconds > maxClaudeRetryWindow.Seconds()/unit.Seconds() {
-		return 0, false
-	}
-	delay := time.Duration(seconds * float64(unit))
-	if delay <= 0 || delay > maxClaudeRetryWindow {
-		return 0, false
-	}
-	return delay, true
-}
-
-func claudeAbsoluteTime(raw json.RawMessage, now time.Time) (time.Time, bool) {
-	value, ok := claudeScalar(raw)
-	if !ok {
-		return time.Time{}, false
-	}
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return claudeBoundedTime(parsed, now)
-	}
-	integer, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || integer <= 0 {
-		return time.Time{}, false
-	}
-	var candidate time.Time
-	switch {
-	case integer >= 1_000_000_000_000:
-		candidate = time.UnixMilli(integer)
-	case integer >= 1_000_000_000:
-		candidate = time.Unix(integer, 0)
-	default:
-		return time.Time{}, false
-	}
-	return claudeBoundedTime(candidate, now)
-}
-
-func claudeBoundedTime(candidate, now time.Time) (time.Time, bool) {
-	if !candidate.After(now) || candidate.After(now.Add(maxClaudeRetryWindow)) {
-		return time.Time{}, false
-	}
-	return candidate, true
 }

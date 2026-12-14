@@ -13,30 +13,32 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  map[string]any
-		want time.Duration
+		want time.Time
 	}{
 		{
 			name: "anchored envelope has no explicit timing",
 			raw:  map[string]any{"type": "result", "is_error": true, "result": envelope},
 		},
 		{
-			name: "arbitrary 429 has no short retry hint",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429},
-		},
-		{
 			name: "retry_after seconds",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": 90},
-			want: 90 * time.Second,
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": 90,
+			},
+			want: now.Add(90 * time.Second),
 		},
 		{
 			name: "retry_after_seconds string",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after_seconds": "45"},
-			want: 45 * time.Second,
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after_seconds": "45",
+			},
+			want: now.Add(45 * time.Second),
 		},
 		{
 			name: "retry_after_ms",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after_ms": 2500},
-			want: 2500 * time.Millisecond,
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after_ms": 2500,
+			},
+			want: now.Add(2500 * time.Millisecond),
 		},
 		{
 			name: "resets_at RFC3339",
@@ -44,7 +46,7 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"resets_at": now.Add(2 * time.Minute).Format(time.RFC3339),
 			},
-			want: 2 * time.Minute,
+			want: now.Add(2 * time.Minute),
 		},
 		{
 			name: "resets_at unix seconds",
@@ -52,7 +54,7 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"resets_at": now.Add(3 * time.Minute).Unix(),
 			},
-			want: 3 * time.Minute,
+			want: now.Add(3 * time.Minute),
 		},
 		{
 			name: "reset_at unix milliseconds",
@@ -60,7 +62,7 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"reset_at": now.Add(4 * time.Minute).UnixMilli(),
 			},
-			want: 4 * time.Minute,
+			want: now.Add(4 * time.Minute),
 		},
 		{
 			name: "reset RFC3339",
@@ -68,7 +70,7 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"reset": now.Add(5 * time.Minute).Format(time.RFC3339),
 			},
-			want: 5 * time.Minute,
+			want: now.Add(5 * time.Minute),
 		},
 		{
 			name: "conflicting hints keep the later reset",
@@ -77,7 +79,7 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"retry_after": 30,
 				"resets_at":   now.Add(5 * time.Minute).Format(time.RFC3339),
 			},
-			want: 5 * time.Minute,
+			want: now.Add(5 * time.Minute),
 		},
 		{
 			name: "nested provider error timing",
@@ -85,36 +87,36 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 				"type": "result", "is_error": true,
 				"error": map[string]any{"status": 429, "code": 1302, "retry_after_seconds": 12},
 			},
-			want: 12 * time.Second,
+			want: now.Add(12 * time.Second),
 		},
 		{
-			name: "malformed retry_after",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": "soon"},
+			name: "long window reset is preserved verbatim",
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302,
+				"resets_at": now.Add(5 * time.Hour).Format(time.RFC3339),
+			},
+			want: now.Add(5 * time.Hour),
 		},
 		{
-			name: "negative retry_after",
-			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": -5},
+			name: "over window reset is preserved for lifecycle to reject",
+			raw: map[string]any{
+				"type": "result", "is_error": true, "status": 429, "code": 1302,
+				"resets_at": now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+			},
+			want: now.Add(8 * 24 * time.Hour),
 		},
 		{
-			name: "past reset is ignored",
+			name: "expired reset leaves no hint",
 			raw: map[string]any{
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
 				"resets_at": now.Add(-time.Minute).Format(time.RFC3339),
 			},
 		},
 		{
-			name: "long window reset is preserved",
+			name: "over window delay is not scheduled",
 			raw: map[string]any{
 				"type": "result", "is_error": true, "status": 429, "code": 1302,
-				"resets_at": now.Add(5 * time.Hour).Format(time.RFC3339),
-			},
-			want: 5 * time.Hour,
-		},
-		{
-			name: "over window reset is ignored",
-			raw: map[string]any{
-				"type": "result", "is_error": true, "status": 429, "code": 1302,
-				"resets_at": now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+				"retry_after_seconds": 8 * 24 * 3600,
 			},
 		},
 	}
@@ -135,13 +137,8 @@ func TestClaudeResultModelLimitTimingEvidence(t *testing.T) {
 			if !errors.As(limit, &signal) {
 				t.Fatalf("error %T does not implement the reviewer retry signal", limit)
 			}
-			got := signal.ReviewerRetryNotBefore()
-			want := time.Time{}
-			if tc.want != 0 {
-				want = now.Add(tc.want)
-			}
-			if !got.Equal(want) {
-				t.Fatalf("retry hint = %v, want %v", got, want)
+			if got := signal.ReviewerRetryNotBefore(); !got.Equal(tc.want) {
+				t.Fatalf("retry hint = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -172,12 +169,28 @@ func TestClaudeResultModelLimitRequiresNativeTerminalEvidence(t *testing.T) {
 			raw:  map[string]any{"is_error": true, "result": envelope},
 		},
 		{
-			name: "result without provider fields",
-			raw:  map[string]any{"type": "result", "is_error": true, "result": "provider exploded"},
+			name: "bare 429 without business code",
+			raw:  map[string]any{"type": "result", "is_error": true, "status": 429},
+		},
+		{
+			name: "bare 1302 without status",
+			raw:  map[string]any{"type": "result", "is_error": true, "code": 1302},
+		},
+		{
+			name: "ambiguous rate-limit enum alone",
+			raw:  map[string]any{"type": "result", "is_error": true, "error": "rate_limit_error"},
+		},
+		{
+			name: "ambiguous rate-limit enum beside bare 429",
+			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "error_type": "rate_limit_error"},
 		},
 		{
 			name: "wrong business code",
 			raw:  map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1308},
+		},
+		{
+			name: "wrong status beside correct code",
+			raw:  map[string]any{"type": "result", "is_error": true, "status": 401, "code": 1302},
 		},
 		{
 			name: "conflicting non-rate type",
@@ -189,14 +202,14 @@ func TestClaudeResultModelLimitRequiresNativeTerminalEvidence(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "structured rate type",
-			raw:     map[string]any{"type": "result", "is_error": true, "error": "rate_limit_error"},
-			wantErr: true,
+			name:    "malformed hint falls back to the human path",
+			raw:     map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": "soon"},
+			wantErr: false,
 		},
 		{
-			name:    "over-window timing still typed without hint",
-			raw:     map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after_seconds": 8 * 24 * 3600},
-			wantErr: true,
+			name:    "negative hint falls back to the human path",
+			raw:     map[string]any{"type": "result", "is_error": true, "status": 429, "code": 1302, "retry_after": -5},
+			wantErr: false,
 		},
 	}
 	for _, tc := range cases {
