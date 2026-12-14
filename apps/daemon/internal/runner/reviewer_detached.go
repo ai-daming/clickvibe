@@ -383,31 +383,38 @@ func (e *Engine) reviewDetachedBound(ctx context.Context, task *store.Task, repo
 			cause = errors.Join(cause, e.saveReviewerModel(ctx, &run, session.SessionID(), reportedSessionModel(session.DetachableSession)))
 		}
 		if strings.Contains(err.Error(), "cyberPolicy") && !hotDetach(ctx, err) {
-			if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, terminalTurnError{cause}); handled {
+			cause := terminalTurnError{cause}
+			if handled, settleErr := e.settleOrTakeover(ctx, task, run, binding, ws, scratch, session, writer, cause); handled {
+				return settleErr
+			}
+			if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, cause); handled {
 				return takeoverErr
 			}
 		}
 		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch, cause)
 	}
-	verdict, result, err := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
-	if err != nil {
-		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
+	verdict, result, turnErr := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
+	if turnErr != nil {
+		if errors.Is(turnErr, ErrHotDetach) || hotDetach(ctx, nil) {
 			// Hot-cancel: the deferred release detaches and closes the writer
 			// without finalizing; the active run, scratch and frozen
 			// continuation stay for the next owner.
 			return ErrHotDetach
 		}
-		if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, err); handled {
+		if handled, settleErr := e.settleOrTakeover(ctx, task, run, binding, ws, scratch, session, writer, turnErr); handled {
+			return settleErr
+		}
+		if handled, takeoverErr := e.finishReviewerTakeover(ctx, task, repo, run, binding, ws, scratch, session, writer, turnErr); handled {
 			return takeoverErr
 		}
 		// Determinate turn failure: finish the failed run durably before
 		// closing the driver; Engine.Run routes the redacted cause into
 		// e.fail. A failed finish keeps the shim handle (the deferred
 		// release detaches it) and never removes the scratch or sidecar.
-		if ferr := finishReviewerRun(ctx, writer, run, err); ferr != nil {
-			return errors.Join(err, ferr)
+		if ferr := finishReviewerRun(ctx, writer, run, turnErr); ferr != nil {
+			return errors.Join(turnErr, ferr)
 		}
-		return errors.Join(err, e.teardownDetachedReviewer(ctx, session, ws, scratch, run))
+		return errors.Join(turnErr, e.teardownDetachedReviewer(ctx, session, ws, scratch, run))
 	}
 	// The initial completion shares the resumed path's safe complete+
 	// finalize helper, so known gate failures settle the task through
@@ -922,6 +929,12 @@ func (e *Engine) resumeLiveReviewer(ctx context.Context, task store.Task, repo c
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
 			}
+			if handled, settleErr := e.settleOrTakeover(ctx, &task, run, binding, ws, scratch, session, writer, err); handled {
+				if settleErr == nil {
+					notify()
+				}
+				return settleErr
+			}
 			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
 				if takeoverErr == nil {
 					notify()
@@ -979,7 +992,12 @@ func (e *Engine) resumeOfflineReviewer(ctx context.Context, task store.Task, rep
 			if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 				return ErrHotDetach
 			}
-
+			if handled, settleErr := e.settleOrTakeover(ctx, &task, run, binding, ws, scratch, session, writer, err); handled {
+				if settleErr == nil {
+					notify()
+				}
+				return settleErr
+			}
 			if handled, takeoverErr := e.finishReviewerTakeover(ctx, &task, repo, run, binding, ws, scratch, session, writer, err); handled {
 				if takeoverErr == nil {
 					notify()

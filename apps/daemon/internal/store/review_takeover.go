@@ -46,6 +46,38 @@ type HumanReview struct {
 	RequestedVerdict string                     `json:"requested_verdict,omitempty"`
 }
 
+// ReviewRetryExhaustedReason renders the bounded single-line exhaustion
+// cause of the Reviewer model-wait budget (issue #516): the redacted
+// provider failure plus the exact attempted count. The ordinary
+// review_takeover attention appends its fixed submission guidance, so the
+// notice names only actions that actually exist.
+func ReviewRetryExhaustedReason(cause string, attempts int) string {
+	return fmt.Sprintf("独立审查遭遇持续的临时模型限流，自动重审预算已用尽（已尝试 %d 次）。最近一次原因：%s", attempts, cause)
+}
+
+// CompleteReviewRetryEpisode ends the model-wait budget on the exhaustion
+// upgrade, in the caller's transaction. The budget only completes when its
+// recorded attempt count still matches the caller's read, so a
+// concurrently moved episode is never silently dropped and the budget can
+// never restart after the upgrade.
+func (tx *Tx) CompleteReviewRetryEpisode(task Task, attempts int) error {
+	current, err := tx.Task(task.ID)
+	if err != nil {
+		return err
+	}
+	episode := current.WaitEpisode
+	if episode == nil || episode.ModelRetryAttempts == 0 {
+		// A first-attempt exhaustion never opened a model budget: nothing
+		// to complete.
+		return nil
+	}
+	if episode.ModelRetryAttempts != attempts {
+		return ErrConflict
+	}
+	current.WaitEpisode = nil
+	return tx.SaveTask(&current)
+}
+
 func (a Attention) ReviewTakeover() *ReviewTakeover {
 	var detail ReviewTakeover
 	if a.Kind != AttentionReviewTakeover || json.Unmarshal([]byte(a.ExternalRefs[reviewTakeoverRef]), &detail) != nil {

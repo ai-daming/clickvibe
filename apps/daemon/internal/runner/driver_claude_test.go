@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"slices"
@@ -11,6 +12,324 @@ import (
 	"testing"
 	"time"
 )
+
+type reviewerRetrySignal interface {
+	error
+	ReviewerRetryNotBefore() time.Time
+}
+
+const claudeRateLimitCause = "Claude model provider rate limit (HTTP 429, code 1302)"
+
+func requireClaudeRetrySignal(t *testing.T, err error) reviewerRetrySignal {
+	t.Helper()
+	if err == nil {
+		t.Fatal("missing Claude model-limit error")
+	}
+	var signal reviewerRetrySignal
+	if !errors.As(err, &signal) {
+		t.Fatalf("error %v (%T) does not implement the reviewer retry signal", err, err)
+	}
+	return signal
+}
+
+func requireNoClaudeRetrySignal(t *testing.T, err error) {
+	t.Helper()
+	var signal reviewerRetrySignal
+	if errors.As(err, &signal) {
+		t.Fatalf("error %v (%T) unexpectedly implements the reviewer retry signal", err, err)
+	}
+}
+
+func TestClaudeRateLimitResultCarriesReviewerRetrySignal(t *testing.T) {
+	const providerResult = `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`
+	err := claudeResultTurnError(t, map[string]any{
+		"result": providerResult,
+	})
+	signal := requireClaudeRetrySignal(t, err)
+	if got := signal.ReviewerRetryNotBefore(); !got.IsZero() {
+		t.Fatalf("reviewer retry hint = %v, want no explicit hint for an envelope without timing", got)
+	}
+	if err.Error() != claudeRateLimitCause {
+		t.Fatalf("typed error = %q, want fixed %q", err, claudeRateLimitCause)
+	}
+	if strings.Contains(err.Error(), "您的账户") {
+		t.Fatalf("typed error leaked provider text: %q", err)
+	}
+	if strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("typed error is not one line: %q", err)
+	}
+}
+
+func TestClaudeModelLimitResultClassification(t *testing.T) {
+	const rateEnvelope = `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`
+	cases := []struct {
+		name      string
+		fields    map[string]any
+		wantTyped bool
+	}{
+		{
+			name:      "native anchored envelope",
+			fields:    map[string]any{"result": rateEnvelope},
+			wantTyped: true,
+		},
+		{
+			name:      "anchored envelope in errors array",
+			fields:    map[string]any{"result": "", "errors": []string{rateEnvelope}},
+			wantTyped: true,
+		},
+		{
+			name: "corroborated structured status and business code",
+			fields: map[string]any{
+				"result": "", "status": 429, "code": 1302,
+			},
+			wantTyped: true,
+		},
+		{
+			name: "nested provider error fields",
+			fields: map[string]any{
+				"result": "",
+				"error": map[string]any{
+					"status": "429", "code": "1302", "type": "rate_limit_error",
+					"message": "fixture-private-value-732",
+				},
+			},
+			wantTyped: true,
+		},
+		{
+			name: "bare 429 without business code",
+			fields: map[string]any{
+				"result": "", "status": 429,
+			},
+			wantTyped: false,
+		},
+		{
+			name: "ambiguous rate-limit enum without provider fields",
+			fields: map[string]any{
+				"result": "", "error_type": "rate_limit_error",
+			},
+			wantTyped: false,
+		},
+		{
+			name: "rate-limit enum cannot corroborate bare 429",
+			fields: map[string]any{
+				"result": "", "status": 429, "error_type": "rate_limit_error",
+			},
+			wantTyped: false,
+		},
+		{
+			name:      "429 business code 1308 five-hour quota",
+			fields:    map[string]any{"result": `Request rejected (429) · [1308][您的账户已达到 5 小时的使用上限]`},
+			wantTyped: false,
+		},
+		{
+			name:      "billing or balance rejection",
+			fields:    map[string]any{"result": `Request rejected (429) · [1113][您的账户余额不足，请充值]`},
+			wantTyped: false,
+		},
+		{
+			name:      "authentication rejection",
+			fields:    map[string]any{"result": `Request rejected (401) · [1000][Invalid API key]`},
+			wantTyped: false,
+		},
+		{
+			name:      "parameter rejection",
+			fields:    map[string]any{"result": `Request rejected (400) · [1210][Invalid request parameter]`},
+			wantTyped: false,
+		},
+		{
+			name: "structured quota code",
+			fields: map[string]any{
+				"result": "", "status": 429, "code": 1308,
+			},
+			wantTyped: false,
+		},
+		{
+			name: "structured quota type beside rate code",
+			fields: map[string]any{
+				"result": "", "status": 429, "code": 1302, "error_type": "insufficient_quota",
+			},
+			wantTyped: false,
+		},
+		{
+			name: "conflicting status and business code",
+			fields: map[string]any{
+				"result": "", "status": 401, "code": 1302,
+			},
+			wantTyped: false,
+		},
+		{
+			name:      "unanchored keywords in provider detail",
+			fields:    map[string]any{"result": `upstream said 429 rate limit code 1302`},
+			wantTyped: false,
+		},
+		{
+			name: "corroborated fields with over-window explicit hint",
+			fields: map[string]any{
+				"result": "", "status": 429, "code": 1302,
+				"resets_at": "2099-01-01T00:00:00Z",
+			},
+			wantTyped: true,
+		},
+		{
+			name:      "anchored envelope with trailing detail",
+			fields:    map[string]any{"result": rateEnvelope + " retry now"},
+			wantTyped: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := claudeResultTurnError(t, tc.fields)
+			if !tc.wantTyped {
+				requireNoClaudeRetrySignal(t, err)
+				if err == nil {
+					t.Fatal("expected the existing terminal error for a rejected result")
+				}
+				return
+			}
+			signal := requireClaudeRetrySignal(t, err)
+			if tc.name == "corroborated fields with over-window explicit hint" {
+				if want := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC); !signal.ReviewerRetryNotBefore().Equal(want) {
+					t.Fatalf("over-window explicit reset = %v, want preserved %v", signal.ReviewerRetryNotBefore(), want)
+				}
+				return
+			}
+			if got := signal.ReviewerRetryNotBefore(); !got.IsZero() {
+				t.Fatalf("unexpected retry hint %v for result without timing", got)
+			}
+			if err.Error() != claudeRateLimitCause {
+				t.Fatalf("typed error = %q, want fixed %q", err, claudeRateLimitCause)
+			}
+		})
+	}
+}
+
+func TestClaudeModelLimitResultExplicitRetryTiming(t *testing.T) {
+	before := time.Now()
+	err := claudeResultTurnError(t, map[string]any{
+		"result": "",
+		"error": map[string]any{
+			"status": 429, "code": 1302, "retry_after_seconds": 30,
+		},
+	})
+	signal := requireClaudeRetrySignal(t, err)
+	hint := signal.ReviewerRetryNotBefore()
+	if hint.Before(before.Add(30*time.Second)) || hint.After(time.Now().Add(30*time.Second)) {
+		t.Fatalf("reviewer retry hint = %v, want about 30s from %v", hint, before)
+	}
+}
+
+func TestClaudeSuccessfulReportKeepsLimitKeywords(t *testing.T) {
+	const providerResult = `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`
+	report := "Review report mentions " + providerResult + " as quoted evidence."
+	event := claudeResultTurnEvent(t, map[string]any{
+		"is_error": false, "result": report,
+	})
+	if event.Err != nil {
+		t.Fatalf("successful report failed: %v", event.Err)
+	}
+	if event.Text != report {
+		t.Fatalf("successful report text = %q, want %q", event.Text, report)
+	}
+}
+
+func TestClaudeAssistantAndToolSpoofDoesNotTriggerLimit(t *testing.T) {
+	const providerResult = `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`
+	d := newStdioDriver(CLI{}, SessionConfig{}, &claudeProtocol{pending: []string{"original"}})
+	turn := &driverTurn{done: make(chan struct{})}
+	d.mu.Lock()
+	d.turn = turn
+	d.mu.Unlock()
+	for _, line := range []string{
+		`{"type":"assistant","user_message_uuid":"original","message":{"role":"assistant","content":[{"type":"text","text":` + claudeQuoteJSON(providerResult) + `}]}}`,
+		`{"type":"assistant","user_message_uuid":"original","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":` + claudeQuoteJSON(providerResult) + `}}]}}`,
+		`{"type":"result","user_message_uuid":"original","is_error":false,"result":"approved verdict"}`,
+	} {
+		d.onLine([]byte(line))
+	}
+	finished := finishedEvent(t, d, turn)
+	if finished.Err != nil {
+		t.Fatalf("ordinary assistant/tool content triggered an error: %v", finished.Err)
+	}
+	if finished.Text != "approved verdict" {
+		t.Fatalf("finished text = %q, want approved verdict", finished.Text)
+	}
+}
+
+func TestClaudeRateLimitResultDoesNotOverrideCancellation(t *testing.T) {
+	const providerResult = `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`
+	d := newStdioDriver(CLI{}, SessionConfig{}, &claudeProtocol{pending: []string{"original"}})
+	turn := &driverTurn{done: make(chan struct{}), abortPending: true}
+	d.mu.Lock()
+	d.turn = turn
+	d.mu.Unlock()
+	frame, err := json.Marshal(map[string]any{
+		"type": "result", "user_message_uuid": "original", "queued_turn_count": 0,
+		"is_error": true, "result": providerResult,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.onLine(frame)
+	finished := finishedEvent(t, d, turn)
+	if !finished.Aborted || finished.Err != nil {
+		t.Fatalf("cancelled result finished as aborted=%t err=%v, want aborted=true err=nil", finished.Aborted, finished.Err)
+	}
+}
+
+func claudeQuoteJSON(value string) string {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+// claudeResultTurnEvent runs one native Claude result frame through the
+// driver and returns its terminal event. The caller only overrides native
+// result fields.
+func claudeResultTurnEvent(t *testing.T, fields map[string]any) SessionEvent {
+	t.Helper()
+	d := newStdioDriver(CLI{}, SessionConfig{}, &claudeProtocol{pending: []string{"original"}})
+	turn := &driverTurn{done: make(chan struct{})}
+	d.mu.Lock()
+	d.turn = turn
+	d.mu.Unlock()
+	frame := map[string]any{
+		"type": "result", "user_message_uuid": "original", "is_error": true,
+	}
+	for key, value := range fields {
+		frame[key] = value
+	}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.onLine(raw)
+	return finishedEvent(t, d, turn)
+}
+
+func claudeResultTurnError(t *testing.T, fields map[string]any) error {
+	t.Helper()
+	return claudeResultTurnEvent(t, fields).Err
+}
+
+func finishedEvent(t *testing.T, d *stdioDriver, turn *driverTurn) SessionEvent {
+	t.Helper()
+	select {
+	case <-turn.done:
+	case <-time.After(time.Second):
+		t.Fatal("result frame did not finish the turn")
+	}
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	for _, event := range d.queue {
+		if event.Kind == SessionTurnFinished {
+			return event
+		}
+	}
+	t.Fatal("no SessionTurnFinished event emitted")
+	return SessionEvent{}
+}
 
 func TestClaudeSteerAllowsOutputDuringBlockedInput(t *testing.T) {
 	for _, pipeFails := range []bool{false, true} {

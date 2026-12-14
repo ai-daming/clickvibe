@@ -57,6 +57,10 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	if os.Getenv("CV_MOCK_AGENT") == "claude" {
+		runMockClaudeAgent(os.Stdout, os.Stdin)
+		os.Exit(0)
+	}
 	if os.Getenv("CV_MOCK_AGENT") != "" {
 		runMockAgent(os.Stdout, os.Stdin)
 		os.Exit(0)
@@ -136,6 +140,132 @@ func runMockAgent(out, in *os.File) {
 	for {
 		time.Sleep(time.Hour)
 	}
+}
+
+// runMockClaudeAgent is a minimal native Claude Code CLI for the joined
+// #516 regression tests: it answers the control requests the claude
+// protocol sends, then terminates each prompt turn with one native
+// stream-json result frame chosen from CV_MOCK_CLAUDE_SCRIPT. The script
+// steps are consumed in order across processes through the shared
+// CV_MOCK_CLAUDE_JOURNAL file, so the first reviewer turn can fail with
+// the provider rate-limit envelope and a fresh admitted turn deliver the
+// structured verdict. Every received stdin line is journaled beside the
+// mock session so tests can assert exactly one prompt per review turn.
+func runMockClaudeAgent(out, in *os.File) {
+	// The native CLI echoes the session identity the client requested;
+	// adopt it from the first inbound frame that carries one.
+	session := ""
+	replySession := func() string { return session }
+	w := bufio.NewWriter(out)
+	writeLine := func(v map[string]any) {
+		line, _ := json.Marshal(v)
+		w.Write(append(line, '\n'))
+		w.Flush()
+	}
+	journal := os.Getenv("CV_MOCK_CLAUDE_JOURNAL")
+	if journal != "" {
+		if dir := filepath.Dir(journal); dir != "" {
+			_ = os.MkdirAll(dir, 0o700)
+		}
+	}
+	scriptStep := func() int {
+		if journal == "" {
+			return 0
+		}
+		data, err := os.ReadFile(journal)
+		if err != nil {
+			return 0
+		}
+		steps := 0
+		for _, l := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(l) != "" {
+				steps++
+			}
+		}
+		return steps
+	}
+	scan := bufio.NewScanner(in)
+	scan.Buffer(make([]byte, 64<<10), 16<<20)
+	for scan.Scan() {
+		line := scan.Bytes()
+		var req struct {
+			RequestID string `json:"request_id"`
+			Type      string `json:"type"`
+			UUID      string `json:"uuid"`
+			SessionID string `json:"session_id"`
+			Request   struct {
+				Subtype string `json:"subtype"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(line, &req) != nil {
+			continue
+		}
+		if req.SessionID != "" && session == "" {
+			session = req.SessionID
+		}
+		switch req.Type {
+		case "control_request":
+			// The native CLI nests the request id inside the response
+			// object; the driver correlates on response.request_id.
+			writeLine(map[string]any{"type": "control_response",
+				"response": map[string]any{"subtype": "success",
+					"request_id": req.RequestID, "result": map[string]any{}}})
+		case "user":
+			// Journal only reviewer prompts: the step counter across the
+			// fresh child processes is the number of prompts already served.
+			step := scriptStep()
+			if journal != "" {
+				if f, err := os.OpenFile(journal, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+					f.Write(append(append([]byte{}, line...), '\n'))
+					f.Close()
+				}
+			}
+			behavior := "verdict"
+			if script := strings.Split(os.Getenv("CV_MOCK_CLAUDE_SCRIPT"), ","); step < len(script) && script[step] != "" {
+				behavior = script[step]
+			}
+			frame := map[string]any{"type": "result", "session_id": replySession(), "user_message_uuid": req.UUID}
+			switch behavior {
+			case "limit1302":
+				frame["is_error"] = true
+				frame["result"] = "Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]"
+			case "limit1308":
+				frame["is_error"] = true
+				frame["result"] = "Request rejected (429) · [1308][您的账户已达到 5 小时的使用上限，将于 18:00 重置]"
+			case "verdict1302text":
+				// A successful review report that merely quotes the rejected
+				// envelope: the verdict must be applied, never re-queued.
+				frame["is_error"] = false
+				frame["result"] = "The provider answered a previous probe with Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]; unrelated evidence."
+				frame["structured_output"] = verdictJSONObject(nil)
+			default: // verdict
+				frame["is_error"] = false
+				frame["result"] = "Review complete; the structured verdict carries the decision."
+				frame["structured_output"] = verdictJSONObject(nil)
+				frame["usage"] = map[string]any{"input_tokens": 2, "output_tokens": 1}
+			}
+			writeLine(frame)
+		}
+	}
+	// Keep serving (duplex sessions idle between turns); only SIGTERM from
+	// a verified driver close ends the mock.
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+// verdictJSONObject decodes the shared approval verdict fixture into the
+// native structured_output object. A nil decoder failure is impossible for
+// the constant fixture; a non-nil t reports it.
+func verdictJSONObject(t *testing.T) map[string]any {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(approveVerdictText()), &obj); err != nil {
+		if t != nil {
+			t.Fatalf("verdict fixture: %v", err)
+		}
+		return map[string]any{}
+	}
+	return obj
 }
 
 func mockSessionConfig(t *testing.T) SessionConfig {
@@ -818,6 +948,63 @@ func TestDetachedUnitClaudeStructuredVerdictReconstruction(t *testing.T) {
 	}
 	if terminals != 1 {
 		t.Fatalf("got %d terminal events, want one", terminals)
+	}
+}
+
+func TestDetachedUnitClaudeModelLimitResultClassification(t *testing.T) {
+	cases := []struct {
+		name      string
+		result    string
+		wantTyped bool
+	}{
+		{
+			name:      "replayed rate limit envelope",
+			result:    `Request rejected (429) · [1302][您的账户已达到速率限制，请您控制请求频率]`,
+			wantTyped: true,
+		},
+		{
+			name:   "replayed 1308 quota",
+			result: `Request rejected (429) · [1308][您的账户已达到 5 小时的使用上限]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := feedReplayDriver(t, "claude", &claudeProtocol{}, 3)
+			if err := d.feedReplay([]shim.Frame{
+				stdinFrame(1, `{"type":"user","session_id":"cl-1","uuid":"u-1","message":{"role":"user","content":"review"}}`),
+				outFrame(3, `{"type":"result","session_id":"cl-1","result":`+claudeQuoteJSON(tc.result)+`,"user_message_uuid":"u-1","queued_turn_count":0,"is_error":true}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d.queueMu.Lock()
+			defer d.queueMu.Unlock()
+			var finished *SessionEvent
+			for i := range d.queue {
+				if d.queue[i].Kind == SessionTurnFinished {
+					finished = &d.queue[i]
+				}
+			}
+			if finished == nil || finished.SourceSeq != 3 {
+				t.Fatalf("replayed Claude terminal = %+v, want SourceSeq 3", finished)
+			}
+			var signal interface {
+				error
+				ReviewerRetryNotBefore() time.Time
+			}
+			typed := errors.As(finished.Err, &signal)
+			if typed != tc.wantTyped {
+				t.Fatalf("replayed typed error = %v (typed=%t), want typed=%t", finished.Err, typed, tc.wantTyped)
+			}
+			if !tc.wantTyped {
+				return
+			}
+			if finished.Err.Error() != claudeRateLimitCause {
+				t.Fatalf("replayed typed error = %q, want fixed %q", finished.Err, claudeRateLimitCause)
+			}
+			if !signal.ReviewerRetryNotBefore().IsZero() {
+				t.Fatalf("replayed retry hint = %v, want zero without timing", signal.ReviewerRetryNotBefore())
+			}
+		})
 	}
 }
 
