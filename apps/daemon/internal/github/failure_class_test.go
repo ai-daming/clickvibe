@@ -91,6 +91,13 @@ func TestCommandFailureCarriesItsClass(t *testing.T) {
 		{"client timeout", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, gitexec.FailureWaitable},
 		{"tls handshake timeout", "dial tcp: TLS handshake timeout", gitexec.FailureWaitable},
 		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)", gitexec.FailureWaitable},
+		// Explicit transport evidence without any status (#491).
+		{"historical two-line connect failure", "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com", gitexec.FailureWaitable},
+		{"connection refused", "dial tcp 140.82.112.3:443: connect: connection refused", gitexec.FailureWaitable},
+		{"broken pipe", "error posting to api.github.com/incomings/abc: write |1: broken pipe", gitexec.FailureWaitable},
+		{"http2 goaway", `http2: server sent GOAWAY and closed the connection; LastStreamID=199, ErrCode=NO_ERROR, debug=""`, gitexec.FailureWaitable},
+		{"response header timeout", `Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, gitexec.FailureWaitable},
+		{"http 408", "gh: request timed out (HTTP 408)", gitexec.FailureWaitable},
 
 		// Only a human can repair these.
 		{"bad credentials", "gh: Bad credentials (HTTP 401)", gitexec.FailureNeedsHuman},
@@ -100,6 +107,11 @@ func TestCommandFailureCarriesItsClass(t *testing.T) {
 
 		// Everything else keeps its existing handling.
 		{"not found", "gh: Not Found (HTTP 404)", gitexec.FailureDeterministic},
+		// A normal 499 stays deterministic: ordinary reads must not replay it.
+		{"http 499", "gh: server unavailable (HTTP 499)", gitexec.FailureDeterministic},
+		// Explicit rejections keep their class even with misleading network words.
+		{"graphql rejection with 499 beats network words", "GraphQL: Something went wrong while executing your query (HTTP 499) connection reset", gitexec.FailureDeterministic},
+		{"credentials beat network words", "gh: Bad credentials (HTTP 401) after GOAWAY and broken pipe", gitexec.FailureNeedsHuman},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			failingGH(t, tc.stderr)
@@ -140,6 +152,98 @@ func TestDeadlineEndedCommandIsWaitable(t *testing.T) {
 	}
 	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
 		t.Fatalf("FailureClassOf(%v) = %q, %t; want %q, true for a call that ran out of time", err, class, ok, gitexec.FailureWaitable)
+	}
+}
+
+// An ordinary execution PR read that first hits the historical gh two-line
+// connect failure recovers on its second attempt within the bounded budget:
+// the lifecycle read continues and nothing replays the failed attempt.
+func TestViewPRTwoLineConnectFailureRetriesThenRecovers(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `[ "$1 $2 $3" = "pr view 17" ] || exit 31
+if [ "$n" -eq 1 ]; then
+  printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2
+  exit 1
+fi
+printf '%s\n' '{"number":17,"url":"https://github.com/testorg/project/pull/17","state":"open","headRefName":"candidate","headRefOid":"headsha","baseRefName":"main","baseRefOid":"basesha","isCrossRepository":false}'
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	pr, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17)
+	if calls := callCount(t, counter); calls != 2 || err != nil || pr.Number != 17 {
+		t.Fatalf("lifecycle read after %d calls: pr=%v err=%v; want recovery on call 2", calls, pr, err)
+	}
+}
+
+// A persistently refused connection exhausts the read budget: the surfaced
+// error, the retry decision and the persisted label all share the waitable
+// classification of the same complete stderr evidence.
+func TestViewPRConnectionRefusedExhaustionKeepsWaitableClass(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `[ "$1 $2 $3" = "pr view 17" ] || exit 31
+printf 'dial tcp 140.82.112.3:443: connect: connection refused\n' >&2
+exit 1
+`)
+	var labels []string
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { labels = append(labels, d.PersistLabel()) }
+	_, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17)
+	if calls := callCount(t, counter); calls != 3 || err == nil {
+		t.Fatalf("connection refused after %d calls: %v; want exhaustion at the three-attempt budget", calls, err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureWaitable {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; want waitable", err, class, ok)
+	}
+	for _, label := range labels {
+		if !strings.Contains(label, "class=transient") {
+			t.Fatalf("diagnostic label %q does not share the waitable classification", label)
+		}
+	}
+}
+
+// A plain HTTP 499 on an ordinary PR read names no transient transport
+// evidence: the read runs once and the failure stays deterministic.
+func TestViewPRPlainHTTP499DoesNotRetry(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `[ "$1 $2 $3" = "pr view 17" ] || exit 31
+printf 'gh: server unavailable (HTTP 499)\n' >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17)
+	if calls := callCount(t, counter); calls != 1 || err == nil {
+		t.Fatalf("HTTP 499 after %d calls: %v; want a single deterministic failure", calls, err)
+	}
+	if class, ok := gitexec.FailureClassOf(err); !ok || class != gitexec.FailureDeterministic {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; want deterministic", err, class, ok)
+	}
+}
+
+// An incomplete capture proves nothing: killed mid-line, its transport words
+// authorize no retry and carry no failure class, even though the visible
+// text would have been waitable evidence on a complete capture.
+func TestTruncatedCaptureDoesNotAuthorizeRetry(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'connection refused' >&2
+kill -TERM $$
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.viewPR(t.Context(), config.Repo{Repo: "testorg/project"}, 17, prLifecycleFields)
+	if calls := callCount(t, counter); calls != 1 || err == nil {
+		t.Fatalf("truncated evidence after %d calls: %v; want a single attempt", calls, err)
+	}
+	var failure *commandError
+	if !errors.As(err, &failure) {
+		t.Fatalf("want a typed command failure, got %T: %v", err, err)
+	}
+	if failure.StderrState() != SourceTruncated {
+		t.Fatalf("capture state = %q, want %q", failure.StderrState(), SourceTruncated)
+	}
+	if class, ok := gitexec.FailureClassOf(failure); ok {
+		t.Fatalf("FailureClassOf(%v) = %q, %t; an incomplete capture must carry no class", failure, class, ok)
 	}
 }
 

@@ -126,11 +126,26 @@ var (
 		regexp.MustCompile(`(?i)\beof\b`),
 		regexp.MustCompile(`(?i)\bi/o timeout\b`),
 		regexp.MustCompile(`(?i)\btls handshake timeout\b`),
-		// gh's own client timeout. A cancellation is left out on purpose:
-		// it says that someone stopped the call, not what the network did.
+		// gh's own client timeout and Go's response-header timeouts: the
+		// connection opened but the server never answered in time. A
+		// cancellation is left out on purpose: it says that someone stopped
+		// the call, not what the network did.
 		regexp.MustCompile(`(?i)\bclient\.timeout exceeded\b`),
+		regexp.MustCompile(`(?i)\btimeout awaiting response headers\b`),
 		regexp.MustCompile(`(?i)\btemporary failure\b`),
 		regexp.MustCompile(`(?i)\bcould not resolve host\b`),
+		// gh's own connection-failure record (#491): the historical two-line
+		// "error connecting to api.github.com / check your internet
+		// connection" carries no status, so the connection failure itself is
+		// the waitable evidence, on either line.
+		regexp.MustCompile(`(?i)\berror connecting to\b`),
+		regexp.MustCompile(`(?i)\bcheck your internet connection\b`),
+		// The dial never completed or the peer dropped the socket.
+		regexp.MustCompile(`(?i)\bconnection refused\b`),
+		regexp.MustCompile(`(?i)\bbroken pipe\b`),
+		// HTTP/2 stream interruptions: the server tore the connection down
+		// mid-session (GOAWAY), before any request verdict existed.
+		regexp.MustCompile(`(?i)\bgoaway\b`),
 	}
 )
 
@@ -167,14 +182,15 @@ func ClassifyEvidence(stderr string) FailureClass {
 
 // gitStatusClass reads one HTTP status the way Git reports it: a bare "HTTP
 // 502", "The requested URL returned error: 503" or a proxy's "CONNECT tunnel
-// failed, response 407".
+// failed, response 407". A request timeout (408) resolves by waiting; an
+// ordinary 499 stays deterministic — it carries no waitable evidence.
 func gitStatusClass(code int, rateLimited bool) FailureClass {
 	switch {
 	case code == 401 || code == 407 || (code == 403 && !rateLimited):
 		return FailureNeedsHuman
 	case code == 429 || (code == 403 && rateLimited):
 		return FailureWaitable
-	case code >= 500:
+	case code == 408 || code >= 500:
 		return FailureWaitable
 	default:
 		return FailureDeterministic
@@ -198,6 +214,13 @@ func ClassifyCLIEvidence(stderr string) FailureClass {
 			found.add(FailureWaitable)
 		case code == 400 || code == 404 || code == 422:
 			found.add(FailureDeterministic)
+		// A request timeout resolves by waiting, but beside a GraphQL server
+		// error it is still the other 4xx of a rejected request; a normal 499
+		// keeps its deterministic handling: it names no transient transport
+		// evidence.
+		case code == 408:
+			found.add(FailureWaitable)
+			otherFourXX = true
 		case code == 500 || code == 502 || code == 503 || code == 504:
 			found.add(FailureWaitable)
 		case code >= 400 && code < 500:

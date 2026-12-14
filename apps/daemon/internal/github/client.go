@@ -221,6 +221,12 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 				return stdout.Bytes(), nil
 			}
 			message := strings.TrimSpace(stderr.Output())
+			capture := stderr.Capture(code < 0)
+			// Only a COMPLETE capture classifies: a truncated or force-closed
+			// record proves nothing about the network, so it authorizes no
+			// retry and no write reconciliation (it may still go through the
+			// readback path, which confirms remotely before anything replays).
+			source, complete := capture.Source()
 			failure := &commandError{
 				mode: mode, attempt: attempt,
 				code: code,
@@ -229,9 +235,9 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 						strings.HasPrefix(message, "no required checks reported on the '")),
 				notFound:              strings.Contains(message, "(HTTP 404)"),
 				detail:                sanitizeCLIError(message),
-				transient:             isTransientCLIError(message),
-				transientPRBodyUpdate: isTransientPRBodyStderr(strings.Join(strings.Fields(message), " ")),
-				capture:               stderr.Capture(code < 0),
+				transient:             complete && isTransientCLIError(source),
+				transientPRBodyUpdate: complete && isTransientPRBodyStderr(strings.Join(strings.Fields(source), " ")),
+				capture:               capture,
 			}
 			c.report(ctx, failure)
 			return stdout.Bytes(), failure

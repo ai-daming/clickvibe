@@ -114,13 +114,16 @@ exit "$FIXTURE_EXIT"
 // source — and the credentials the configured proxy injected are redacted
 // from the local Error text by the same union spans the egress sweep reuses;
 // the intact source rides only Diagnostic.Stderr for the consumer's central
-// redaction.
+// redaction. The transport record (connection refused) is waitable evidence
+// since #491, so the read retried to its three-attempt budget before the
+// labeled failure surfaced.
 func TestClientProxyFailureRedactsCredentials(t *testing.T) {
 	fakeGH(t, `printf 'proxy %s\nconnection refused\n' "$HTTPS_PROXY" >&2
 exit 1
 `)
 	const proxyURL = "http://proxy-user:proxy-secret'fixture@proxy.example:7890"
 	client := New(nil)
+	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 	client.Proxy = config.Proxy{URL: proxyURL}
 	var d Diagnostic
 	client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
@@ -141,7 +144,7 @@ exit 1
 	if !complete || !strings.Contains(source, proxyURL) {
 		t.Fatalf("intact pre-redaction source not handed off: %q (complete=%v)", source, complete)
 	}
-	if got := d.PersistLabel(); got != "gh mode=read attempt=1 exit=1 stderr=complete class=permanent" {
+	if got := d.PersistLabel(); got != "gh mode=read attempt=3 exit=1 stderr=complete class=transient" {
 		t.Fatalf("persist label = %q", got)
 	}
 	for verb, rendered := range map[string]string{"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err)} {

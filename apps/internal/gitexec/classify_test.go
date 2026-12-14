@@ -286,7 +286,18 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		// gh's own client timeout is a network timeout like any other; the
 		// URL beside it is masked before the evidence is read.
 		{"client timeout", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, FailureWaitable},
+		// The response-header phase timed out without a status: the read
+		// resolves by waiting (#491).
+		{"response header timeout", `Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, FailureWaitable},
 		{"graphql server error", "GraphQL: Something went wrong while executing your query (request ID ABCD:1234)\n", FailureWaitable},
+		// gh's historical two-line connection failure (#491): no status at
+		// all, so the transport record on either line is the evidence.
+		{"historical two-line connect failure", "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n", FailureWaitable},
+		{"connection refused", "dial tcp 140.82.112.3:443: connect: connection refused\n", FailureWaitable},
+		{"broken pipe", "error posting to api.github.com/incomings/abc: write |1: broken pipe\n", FailureWaitable},
+		{"http2 goaway", `http2: server sent GOAWAY and closed the connection; LastStreamID=199, ErrCode=NO_ERROR, debug=""`, FailureWaitable},
+		// Structured transient statuses independent of unknown prose.
+		{"http 408", "gh: request timed out (HTTP 408)\n", FailureWaitable},
 
 		// Only a human can repair these.
 		{"bad credentials", "gh: Bad credentials (HTTP 401)\n", FailureNeedsHuman},
@@ -304,6 +315,16 @@ func TestClassifyCLIEvidence(t *testing.T) {
 		// A cancellation is a decision, not evidence of what the network did.
 		{"canceled", `Get "https://api.github.com/": context canceled`, FailureDeterministic},
 		{"plain exit", "repository is not writable\n", FailureDeterministic},
+		// A normal 499 stays deterministic: it names no transient transport
+		// evidence, and ordinary reads must not replay it (#491).
+		{"http 499", "gh: server unavailable (HTTP 499)\n", FailureDeterministic},
+		{"499 request canceled", `gh: net/http: request canceled (HTTP 499)`, FailureDeterministic},
+		// Explicit rejections and stronger evidence keep their class even
+		// when the same capture carries misleading network words.
+		{"graphql rejection with 499 beats network words", "GraphQL: Something went wrong while executing your query (HTTP 499) connection reset\n", FailureDeterministic},
+		{"4xx rejection beats network words", "gh: Unprocessable Entity (HTTP 422) early eof\n", FailureDeterministic},
+		{"credentials beat network words", "gh: Bad credentials (HTTP 401) after GOAWAY and broken pipe\n", FailureNeedsHuman},
+		{"certificate beats network words", `gh: Post "https://api.github.com/graphql": tls: failed to verify certificate: x509: certificate signed by unknown authority (also connection refused)`, FailureNeedsHuman},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ClassifyCLIEvidence(tc.stderr); got != tc.want {
