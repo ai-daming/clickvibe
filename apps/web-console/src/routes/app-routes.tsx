@@ -6,6 +6,13 @@ import { AttentionPage, TasksPage } from '@/features/cockpit'
 import { WorkerRecommendations } from '@/features/cockpit/worker-recommendations'
 import { IntakePage } from '@/features/intake/intake-page'
 import { MaintenancePage } from '@/features/maintenance/maintenance-page'
+import { BoardPage, BoardReservedView } from '@/features/board/board-page'
+import { BoardAgentView } from '@/features/board/board-agent'
+import { BoardAgentDirectory } from '@/features/board/board-agent-directory'
+import { BoardPairView } from '@/features/board/board-agent-pair'
+import { BoardPostsView } from '@/features/board/board-post'
+import { BoardPostDetail } from '@/features/board/board-post-detail'
+import { BoardReadDetail } from '@/features/board/board-read-detail'
 import { SettingsPage } from '@/features/settings/settings-page'
 import { StatsPage } from '@/features/stats/stats-page'
 
@@ -53,6 +60,26 @@ export function AppRoutes() {
         />
         <Route path="intakes" element={<IntakePage />} />
         <Route path="intakes/:id" element={<IntakePage />} />
+        {/**
+         * Board (issue #484): URL-scoped read-only observation views. State
+         * lives in the child path + search params (repo/agent/peer/q/sort/
+         * cursor and per-list cursors), so native browser history restores
+         * the exact prior view and paging. timeline/network are reserved
+         * mount points for the replay/network worker's components (passed
+         * later via <BoardPage activityView={...} />; integration is a later
+         * worker's wiring) — they are not delivered feature work.
+         */}
+        <Route path="board" element={<BoardPage />}>
+          <Route index element={<Navigate to="/board/agents" replace />} />
+          <Route path="agents" element={<BoardAgentView />} />
+          <Route path="pair" element={<BoardPairView />} />
+          <Route path="directory" element={<BoardAgentDirectory />} />
+          <Route path="posts" element={<BoardPostsView />} />
+          <Route path="posts/:id" element={<BoardPostDetail />} />
+          <Route path="reads/:id" element={<BoardReadDetail />} />
+          <Route path="timeline" element={<BoardReservedView kind="timeline" />} />
+          <Route path="network" element={<BoardReservedView kind="network" />} />
+        </Route>
         <Route path="attention" element={<AttentionPage />} />
         <Route path="worker-recommendations" element={<WorkerRecommendations />} />
         <Route path="maintenance" element={<MaintenancePage />} />

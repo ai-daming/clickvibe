@@ -78,6 +78,25 @@ it('keeps desktop and mobile account access alongside the cockpit navigation', (
   expect(html).toContain('Sign out failed.')
 })
 
+it('adds the board entry to the sidebar and the six-tab mobile bar', () => {
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={seedNodeInfo('1')}>
+      <MemoryRouter>
+        <AppShell />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+  // The read-only board (issue #484) is reachable from both navigation
+  // surfaces without dropping an existing destination.
+  expect(html.match(/href="\/board"/g)).toHaveLength(2)
+  expect(html.match(/留言板/g)).toHaveLength(2)
+  const tabs = html.match(/data-testid="bottom-tabs"[\s\S]*?<\/nav>/)?.[0] ?? ''
+  expect(tabs).toContain('grid-cols-6')
+  for (const to of ['/tasks', '/intakes', '/board', '/attention', '/settings', '/stats']) {
+    expect(tabs).toContain(`href="${to}"`)
+  }
+})
+
 describe('daemon version display', () => {
   it.each([
     { version: 'v1.0.0', expected: 'v1.0.0' },
