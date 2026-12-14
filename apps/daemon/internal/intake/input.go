@@ -56,6 +56,18 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 	if r.Origin == nil || in.Actor == "" {
 		return ErrInvalid
 	}
+	if !validPlatformAnchor(in.ReplacesMessageID) {
+		return ErrInvalid
+	}
+	if len(in.Decisions) > 0 || in.ReplacesMessageID != "" {
+		if r.Writing || r.Status == statusWriteUnknown || isTerminal(r.Status) {
+			return store.ErrConflict
+		}
+		if err := r.applyEvidence(in); err != nil {
+			return err
+		}
+		return addDiscussionInput(r, row, in, bearer)
+	}
 	switch in.Kind {
 	case "delivered":
 		if !bearer || in.Actor != r.Origin.Requester || in.DeliveryID == "" ||
@@ -69,12 +81,14 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 		if r.DeliveredMessageID == "" {
 			r.DeliveredMessageID = in.DeliveredMessageID
 		}
+		r.appendDecision(DecisionRecord{Kind: decisionReceipt, Basis: in.ID, Actor: in.Actor, DeliveryID: in.DeliveryID, DeliveredMessageID: r.DeliveredMessageID})
 		return nil
 	case "bound":
 		if !bearer || in.Actor != r.Origin.Requester || r.Status != statusCompleted || r.IssueKey == "" {
 			return store.ErrConflict
 		}
 		r.Bound = true
+		r.recordDecision(decisionExternal, "", 0, in.ID, in.Actor)
 		return nil
 	case "binding_conflict":
 		if !bearer || !strings.HasPrefix(r.Origin.Connector, "feishu:") || in.Actor != r.Origin.Requester || r.Bound ||
@@ -134,6 +148,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	if bytes > 56<<20 {
 		return ErrInvalid
 	}
+	// Park the still-usable offer or approval before the follow-up clears
+	// the live state, so an unchanged-scope analysis can restore it.
+	r.captureProposal()
 	branch, selected, malformed := intakeagent.ParseTargetBranch(in.Text)
 	if selected {
 		if in.Actor != r.Origin.Requester {
@@ -144,6 +161,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 		}
 		r.Branch, r.ExplicitBranch = branch, branch != ""
 		r.Preflight, r.PreflightAt = false, 0
+		// A branch switch retires the parked proposal: its offer or
+		// approval was made for the previous target.
+		r.Proposal = proposalSnapshot{}
 	} else if r.Status == statusAwaitingPreflight {
 		if in.Actor != r.Origin.Requester || (bearer && !r.followsDelivery(in)) {
 			return store.ErrConflict
@@ -163,6 +183,9 @@ func addDiscussionInput(r *record, row *store.IntakeRow, in Input, bearer bool) 
 	// approval, so no later approval can ever send the old persisted body.
 	clearCreateJournal(r)
 	r.Revision++
+	r.SpecRevision++
+	r.UnanalyzedInputs++
+	r.markMaterialVersions(in)
 	r.Status, r.Pending, r.Error = statusProcessing, pendingDiscussion, ""
 	r.ApprovedID, r.ApprovedRevision = "", 0
 	r.DuplicateNumber, r.DuplicateChoice = 0, ""
@@ -205,6 +228,9 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 			return store.ErrConflict
 		}
 		r.Pending = pendingSummary
+		r.ScopeRevision++
+		r.SpecRevision++
+		r.authorizeScope(in.ID, in.Actor)
 	case "reuse", "new":
 		if r.Status != statusAwaitingDuplicate || r.DuplicateNumber <= 0 || (in.Kind == "reuse" && r.BindingConflict) ||
 			(bearer && !r.followsDelivery(in)) {
@@ -212,6 +238,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.DuplicateChoice = in.Kind
 		r.BindingConflict = false
+		r.authorizeScope(in.ID, in.Actor)
 		r.Pending = pendingSummary
 		if in.Kind == "reuse" {
 			r.Pending = pendingReuse
@@ -222,7 +249,11 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		}
 		r.Status, r.Pending, r.Error = statusCancelled, "", ""
 		r.ApprovedID, r.ApprovedRevision = "", 0
+		r.Proposal = proposalSnapshot{}
 		clearCreateJournal(r)
+		if id, ok := r.activeAuthorization(); ok {
+			r.revokeDecision(id, in.ID, in.Actor)
+		}
 		r.clearOffer()
 		row.NextAt = 0
 		return nil
@@ -246,6 +277,7 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 		in.Text = map[string]string{"confirm": "确认建单", "reuse": "沿用", "new": "新建"}[in.Kind]
 	}
 	r.Messages = append(r.Messages, inputMessage(in))
+	r.UnanalyzedInputs = 0
 	r.ApprovedID, r.ApprovedRevision = in.ID, r.Revision
 	r.Status, r.Error, r.Attempts = statusProcessing, "", 0
 	r.clearOffer()

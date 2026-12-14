@@ -53,6 +53,10 @@ func unpack(row store.IntakeRow) (record, error) {
 	if r.Session.ID == "" {
 		r.Session.ID = row.ID
 	}
+	r.Decisions = copyDecisions(r.RequirementDecisions)
+	r.Materials = copyMaterials(r.RequirementMaterials)
+	r.PendingMaterials = pendingMaterials(r)
+	assignSequences(&r)
 	return r, nil
 }
 
@@ -64,6 +68,12 @@ func pack(row *store.IntakeRow, r record) error {
 	if r.Session.Status != statusProcessing && r.Session.Status != statusRetrying {
 		r.closeRunningRuns(runInterrupted, "会话已离开处理状态，未收到该尝试的完成结果")
 	}
+	// The parked snapshot only matters while a discussion round is open;
+	// once the record settles anywhere else the leftover copy is stale.
+	if r.Pending != pendingDiscussion {
+		r.Proposal = proposalSnapshot{}
+	}
+	assignSequences(&r)
 	data, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("encode intake session %s: %w", row.ID, err)
@@ -84,11 +94,8 @@ func digest(in Input) string {
 // inputMessage converts an inbound input into a stored user message.
 func inputMessage(in Input) Message {
 	return Message{
-		ID:          in.ID,
-		Role:        "user",
-		Text:        in.Text,
-		Actor:       in.Actor,
-		SentAt:      in.SentAt,
+		ID: in.ID, Role: "user", Text: in.Text, Actor: in.Actor, SentAt: in.SentAt,
+		ParentMessageID: in.ParentMessageID, ReplacesMessageID: in.ReplacesMessageID,
 		Attachments: in.Attachments,
 	}
 }
@@ -202,6 +209,9 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 	if err != nil {
 		return Session{}, err
 	}
+	if !validPlatformAnchor(input.ParentMessageID) || input.ReplacesMessageID != "" || len(input.Decisions) > 0 {
+		return Session{}, fmt.Errorf("%w: message anchor", ErrInvalid)
+	}
 	inDigest := digest(input)
 	replay := func(row store.IntakeRow) (Session, error) {
 		r, err := unpack(row)
@@ -247,12 +257,14 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 		}
 		r := record{
 			Session: Session{
-				ID:       id,
-				Repo:     repo.Repo,
-				Revision: 1,
-				Status:   statusProcessing,
-				Origin:   &origin,
-				Messages: []Message{inputMessage(input)},
+				ID:               id,
+				Repo:             repo.Repo,
+				Revision:         1,
+				Status:           statusProcessing,
+				Origin:           &origin,
+				Messages:         []Message{inputMessage(input)},
+				SpecRevision:     1,
+				UnanalyzedInputs: 1,
 			},
 			Seen:        map[string]string{input.ID: inDigest},
 			Branch:      repo.BaseBranch,
@@ -263,6 +275,7 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			return ErrInvalid
 		}
 		r.CreateOnly = input.CreateOnly
+		r.markMaterialVersions(input)
 		branch, selected, malformed := intakeagent.ParseTargetBranch(input.Text)
 		if malformed {
 			return ErrInvalid
@@ -271,7 +284,10 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 			r.Branch, r.ExplicitBranch = branch, true
 		}
 		if !selected && intakeagent.DirectCreate(input.Text) {
+			r.ScopeRevision = 1
 			r.ApprovedID, r.ApprovedRevision, r.Pending = input.ID, r.Revision, pendingSummary
+			r.UnanalyzedInputs = 0
+			r.authorizeScope(input.ID, input.Actor)
 		}
 		row = store.IntakeRow{
 			ID:           id,
