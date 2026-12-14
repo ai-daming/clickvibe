@@ -171,6 +171,9 @@ export interface DeliveryHistoryRound {
   merged_at: string
 }
 
+/** The wire contract's date-time format (RFC 3339) of a round's merge instant. */
+const RFC3339_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+
 export function readDeliveryHistory(value: unknown): DeliveryHistoryRound[] | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined
   const rounds: DeliveryHistoryRound[] = []
@@ -194,7 +197,7 @@ export function readDeliveryHistory(value: unknown): DeliveryHistoryRound[] | un
       typeof entry.pr_url !== 'string' ||
       entry.pr_url === '' ||
       typeof entry.merged_at !== 'string' ||
-      entry.merged_at === '' ||
+      !RFC3339_DATE_TIME.test(entry.merged_at) ||
       (entry.remaining !== undefined && typeof entry.remaining !== 'string') ||
       (entry.deferred !== undefined &&
         (!Array.isArray(entry.deferred) || entry.deferred.some((name) => typeof name !== 'string' || name === '')))

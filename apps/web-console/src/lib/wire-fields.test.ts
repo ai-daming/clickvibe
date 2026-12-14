@@ -351,6 +351,13 @@ describe('readDeliveryHistory (issue #478 second half)', () => {
     expect(readDeliveryHistory([ROUND1, ROUND2])).toEqual([ROUND1, { ...ROUND2, remaining: undefined }])
     // Extra unknown fields ride along with a valid shape.
     expect(readDeliveryHistory([{ ...ROUND1, future_field: true }])).toEqual([ROUND1])
+    // The merge instant is an RFC 3339 date-time as the daemon writes it:
+    // nanosecond precision and a zone offset are both fine.
+    const fractional = '2026-12-01T09:30:00.123456789+08:00'
+    expect(readDeliveryHistory([{ ...ROUND2, merged_at: fractional }])).toEqual([
+      { ...ROUND2, merged_at: fractional, remaining: undefined },
+    ])
+    expect(readDeliveryHistory([{ ...ROUND2, merged_at: '0001-01-01T00:00:00Z' }])).toBeDefined()
   })
 
   it('treats an absent or empty history as absent', () => {
@@ -384,6 +391,9 @@ describe('readDeliveryHistory (issue #478 second half)', () => {
       [ROUND1, { ...ROUND2, merged_at: '' }],
       [ROUND1, { ...ROUND2, merged_at: 1701412300000 }],
       [ROUND1, { ...ROUND2, merged_at: undefined }],
+      [ROUND1, { ...ROUND2, merged_at: 'yesterday' }],
+      [ROUND1, { ...ROUND2, merged_at: '2026-12-01 09:30:00' }],
+      [ROUND1, { ...ROUND2, merged_at: '2026-12-01' }],
       [ROUND1, { ...ROUND2, remaining: 42 }],
       [ROUND1, { ...ROUND2, deferred: '真实机构验收' }],
       [ROUND1, { ...ROUND2, deferred: null }],
