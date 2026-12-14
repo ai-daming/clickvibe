@@ -1,6 +1,7 @@
 package runlog
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -34,9 +35,18 @@ func TestProjectWorktreePaths(t *testing.T) {
 		name, script, want string
 	}{
 		{"plain ls", `ls /tmp/clickvibe/wt-lead/apps/web-console/qa`, `ls apps/web-console/qa`},
+		{"executable operand is not rewritten", `/tmp/clickvibe/wt-lead/ls -la /tmp/clickvibe/wt-lead/apps`, `/tmp/clickvibe/wt-lead/ls -la apps`},
+		{"quoted glob keeps its quoting", `ls "/tmp/clickvibe/wt-lead/apps/*.go"`, `ls 'apps/*.go'`},
+		{"double quoted stays quoted", `cat "/tmp/clickvibe/wt-lead/apps/x"`, `cat 'apps/x'`},
+		{"inner traversal is not proven", `cat /tmp/clickvibe/wt-lead/a/../b`, `cat /tmp/clickvibe/wt-lead/a/../b`},
+		{"assignment value untouched", `FOO=/tmp/clickvibe/wt-lead/x cmd /tmp/clickvibe/wt-lead/y`, `FOO=/tmp/clickvibe/wt-lead/x cmd y`},
+		{"for word untouched, body arg projected", `for f in /tmp/clickvibe/wt-lead/a; do cat /tmp/clickvibe/wt-lead/a; done`, `for f in /tmp/clickvibe/wt-lead/a; do cat a; done`},
+		{"case pattern untouched, body projected", `case /tmp/clickvibe/wt-lead/x in *) cat /tmp/clickvibe/wt-lead/x;; esac`, `case /tmp/clickvibe/wt-lead/x in *) cat x;; esac`},
+		{"redirect target projected", `grep x < /tmp/clickvibe/wt-lead/apps/a.go`, `grep x < apps/a.go`},
+		{"only the command word is kept", `bash -c /tmp/clickvibe/wt-lead/tool.sh /tmp/clickvibe/wt-lead/data`, `bash -c tool.sh data`},
 		{"find with flags", `find /tmp/clickvibe/wt-lead/apps/daemon/internal/webui/dist -type f`, `find apps/daemon/internal/webui/dist -type f`},
 		{"grep multiple quoted paths", `grep -n "board" "/tmp/clickvibe/wt-lead/apps/web-console/src/components/app-shell.tsx" "/tmp/clickvibe/wt-lead/apps/web-console/src/routes/app-routes.tsx"`,
-			`grep -n "board" apps/web-console/src/components/app-shell.tsx apps/web-console/src/routes/app-routes.tsx`},
+			`grep -n "board" 'apps/web-console/src/components/app-shell.tsx' 'apps/web-console/src/routes/app-routes.tsx'`},
 		{"path with space stays quoted", `ls "/tmp/clickvibe/wt-lead/my dir/x.txt"`, `ls 'my dir/x.txt'`},
 		{"mixed inside and outside", `grep x /tmp/clickvibe/wt-lead/apps/a.go /tmp/elsewhere/b.go`, `grep x apps/a.go /tmp/elsewhere/b.go`},
 		{"adjacent root untouched", `ls /tmp/clickvibe/wt-lead-other/x`, `ls /tmp/clickvibe/wt-lead-other/x`},
@@ -69,6 +79,10 @@ func TestProjectDiagnosticPaths(t *testing.T) {
 		{"adjacent root kept", "cannot read /tmp/clickvibe/wt-review2/b.go", "cannot read /tmp/clickvibe/wt-review2/b.go"},
 		{"redacted marker kept whole", "token=[REDACTED] in /tmp/clickvibe/wt-review/apps/c.go:3", "token=[REDACTED] in apps/c.go:3"},
 		{"no path unchanged", "context deadline exceeded", "context deadline exceeded"},
+		{"normal link kept whole", "see https://example.com/docs/guide or /tmp/clickvibe/wt-review/apps/d.go:9",
+			"see https://example.com/docs/guide or apps/d.go:9"},
+		{"redacted url host kept", "POST https://[REDACTED]/v1 failed at /tmp/clickvibe/wt-review/apps/e.go:2",
+			"POST https://[REDACTED]/v1 failed at apps/e.go:2"},
 	} {
 		if got := ProjectDiagnosticPaths(root, tc.text); got != tc.want {
 			t.Fatalf("%s: ProjectDiagnosticPaths = %q, want %q", tc.name, got, tc.want)
@@ -76,5 +90,31 @@ func TestProjectDiagnosticPaths(t *testing.T) {
 	}
 	if got := ProjectDiagnosticPaths("", "/tmp/clickvibe/wt-review/apps/c.go:3"); !strings.Contains(got, "/tmp/clickvibe") {
 		t.Fatalf("missing root must not project: %q", got)
+	}
+}
+
+func TestProjectWorktreePathsProvenance(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(root+"/apps", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/apps/a.go", []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, root+"/sym"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, script, want string
+	}{
+		{"existing file projects", "cat " + root + "/apps/a.go", "cat apps/a.go"},
+		{"missing tail uses nearest existing ancestor", "cat " + root + "/newdir/sub/x.go", "cat newdir/sub/x.go"},
+		{"symlinked component is not proven", "cat " + root + "/sym/x", "cat " + root + "/sym/x"},
+		{"missing root child file", "cat " + root + "/gone.txt", "cat gone.txt"},
+	} {
+		if got := ProjectWorktreePaths(tc.script, root); got != tc.want {
+			t.Fatalf("%s: ProjectWorktreePaths = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

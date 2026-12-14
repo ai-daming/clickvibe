@@ -30,7 +30,7 @@ func TestTraceProjectsActorWorktreePathsInBashActions(t *testing.T) {
 		{"find " + workDir + "/apps/daemon/internal/webui/dist -type f",
 			"bash find apps/daemon/internal/webui/dist -type f"},
 		{`grep -n "board" "` + workDir + `/apps/web-console/src/components/app-shell.tsx" "` + workDir + `/apps/web-console/src/routes/app-routes.tsx"`,
-			`bash grep -n "board" apps/web-console/src/components/app-shell.tsx apps/web-console/src/routes/app-routes.tsx`},
+			`bash grep -n "board" 'apps/web-console/src/components/app-shell.tsx' 'apps/web-console/src/routes/app-routes.tsx'`},
 		// Outside and adjacent roots are not proven actor-local; they keep
 		// their absolute text for the conservative downstream guard.
 		{"ls /tmp/elsewhere/private " + workDir + "-other/apps", "bash ls /tmp/elsewhere/private " + workDir + "-other/apps"},

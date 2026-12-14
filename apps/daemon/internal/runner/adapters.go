@@ -141,27 +141,35 @@ func terminalErrorMessage(raw json.RawMessage) string {
 }
 
 var (
-	agentErrorURL    = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
+	agentErrorURL = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	// A quoted value is consumed whole, so a synthetic credential with spaces
+	// survives the fold; the bare form keeps the original character class.
+	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,"';]+)|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
 )
 
 // Keep an actionable diagnostic in the group notice, with full event data
 // still available in the run log.
 func (s *parseState) executionError(detail string) error {
-	detail = summarizeExecutionError(detail)
-	// Keep the file location usable in the failure notice: project proven
-	// worktree paths after credential redaction and clipping, so no rewrite
-	// can hide a value from an earlier pass.
-	if s.workDir != "" {
-		detail = runlog.ProjectDiagnosticPaths(s.workDir, detail)
-	}
+	// Redact credentials fully, project proven actor-local paths, and only
+	// then fold and clip, so a long root cannot push the trailing cause out
+	// of the notice and no rewrite can hide a value from an earlier pass.
+	detail = finalizeExecutionDetail(projectExecutionPaths(redactExecutionDetail(detail), s.workDir))
 	if detail == "" {
 		return fmt.Errorf("%s agent execution failed", s.backend)
 	}
 	return fmt.Errorf("%s agent: %s", s.backend, detail)
 }
 
+// summarizeExecutionError keeps the root-less shape for diagnostics that do
+// not belong to an actor turn: no path projection, only redaction and the
+// display budget.
 func summarizeExecutionError(detail string) string {
+	return finalizeExecutionDetail(redactExecutionDetail(detail))
+}
+
+// redactExecutionDetail folds control characters, strips URL paths and
+// fully redacts credentials, including synthetic values quoted with spaces.
+func redactExecutionDetail(detail string) string {
 	detail = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -174,7 +182,17 @@ func summarizeExecutionError(detail string) string {
 		}
 		return "[URL]"
 	})
-	detail = agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+	return agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+}
+
+func projectExecutionPaths(detail, workDir string) string {
+	if workDir == "" {
+		return detail
+	}
+	return runlog.ProjectDiagnosticPaths(workDir, detail)
+}
+
+func finalizeExecutionDetail(detail string) string {
 	detail = strings.Join(strings.Fields(detail), " ")
 	if runes := []rune(detail); len(runes) > 360 {
 		detail = string(runes[:360]) + "…"
