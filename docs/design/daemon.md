@@ -512,7 +512,7 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | | `GET /api/v1/tasks/{id}/runs/{run_id}/logs` | 读取指定 Lead / Worker / Reviewer 的 NDJSON 过程日志与任务书 |
 | **人工交互** | `POST /api/v1/tasks/{id}/reply` | 提交 `needs_input` 答复 |
 | | `POST /api/v1/tasks/{id}/steer` | 运行中追加 Steering 软约束 |
-| | `POST /api/v1/tasks/{id}/actions/{action}` | `approve_merge` / `resume` / `resolve_unmerged` / `cancel` / `continue` |
+| | `POST /api/v1/tasks/{id}/actions/{action}` | `approve_merge` / `resume` / `resolve_unmerged` / `cancel` / `retry_now` / `review_takeover` / `continue` |
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
 
