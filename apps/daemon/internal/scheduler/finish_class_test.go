@@ -210,7 +210,9 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 	backoff := func(n int) time.Duration {
 		attempts = n
 		if n == 1 {
-			return 10 * time.Millisecond
+			// Well beyond any scheduling delay under load: the immediate
+			// unrelated claim below must run while the park is still undue.
+			return 500 * time.Millisecond
 		}
 		return time.Minute
 	}
@@ -241,7 +243,7 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 	// After the due instant the same task returns through admission into the
 	// pinned phase, the overlay consumed, the episode kept. The unrelated
 	// claim still holds its slot, so the capacity covers both.
-	time.Sleep(12 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	reclaimed, ok, err := db.Claim(ctx, 2, []string{first.Repo})
 	if err != nil || !ok {
 		t.Fatalf("due wait not claimable: %t %v", ok, err)
