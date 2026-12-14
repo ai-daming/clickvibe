@@ -78,6 +78,13 @@ type reviewContinuation struct {
 	StructuredOutput bool                `json:"structured_output,omitempty"`
 	Result           *reviewerTurnResult `json:"result,omitempty"`
 	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
+	// CIWaitParked marks a validated approval that may park the task on the
+	// durable hosted-CI wait (#515). The marker is persisted before the
+	// post-review gates run; CommittedReviewerCIHandoff proves the exact
+	// parked task/run binding before treating it as a committed cleanup
+	// route, so a crash between the park commit and teardown still settles
+	// idempotently without replaying the Reviewer or the CI handoff.
+	CIWaitParked bool `json:"ci_wait_parked,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -482,6 +489,16 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 	}
 	if verdict.Decision == review.Approve {
 		notify()
+	}
+	// Persist the hosted-CI wait marker before the gates: if this execution
+	// parks the task and stops before teardown, restart proves the exact
+	// parked binding below and settles the old reviewer cleanup without
+	// replaying the Reviewer or a CI handoff.
+	if verdict.Decision == review.Approve && !binding.CIWaitParked {
+		binding.CIWaitParked = true
+		if err := saveReviewContinuation(*run, *binding); err != nil {
+			return err
+		}
 	}
 	if err := e.completeReviewBound(ctx, task, repo, ws, binding.CandidateHEAD, binding.FrozenBase,
 		binding.PRDigest, binding.IssueDigest, verdict, result.Text, run.ID); err != nil {

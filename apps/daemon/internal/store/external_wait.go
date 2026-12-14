@@ -355,6 +355,13 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 	causeChanged := previous != nil &&
 		(previous.CauseKey != park.CauseKey || previous.Class != park.Class)
 
+	// A waitable or needs-human external failure supersedes any parked
+	// hosted-CI wait (#515): the healthy wait record is dropped in the same
+	// transaction, so the task never carries two wait families at once and
+	// the resumed attempt re-establishes a fresh CI wait only after the
+	// external episode ends. The external episode's own clocks and the
+	// pending-effect journal are untouched.
+	current.CIWait = nil
 	// The pending-effect journal survives: the next admission reconciles an
 	// uncertain remote write before replaying it. Explicit consent never
 	// rides an automatic admission, so the action is always the ordinary one.

@@ -14,7 +14,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 36
+const schemaVersion = 37
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -945,6 +945,11 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
+		case 36:
+			if err := migrateV37(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:
@@ -1362,6 +1367,27 @@ func migrateV36(tx *Tx) error {
 		}
 	}
 	_, err = tx.Exec("PRAGMA user_version = 36")
+	return err
+}
+
+// migrateV37 adds the durable hosted-CI wait record of a task (issue #515),
+// all additive. ci_wait_json is empty on rows never parked for hosted CI.
+// The record is the internal wait bookkeeping distinct from the #454
+// external-wait overlay: a hosted-CI wait is healthy progress, not an
+// outage, so it never produces task.wait_notice events, needs-human cause
+// groups or a retry-now change. Admission still consumes the parked wait
+// through the existing wait_next_attempt_at due gate.
+func migrateV37(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "ci_wait_json")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec("ALTER TABLE tasks ADD COLUMN ci_wait_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec("PRAGMA user_version = 37")
 	return err
 }
 

@@ -350,7 +350,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 		// The admission instant orders the due gate against the persisted
 		// next-attempt times; parked external waits that are not yet due stay
 		// out of both admission passes.
-		now := time.Now().UTC()
+		now := s.nowUTC()
 		candidatesCond := deferredCond + trackedCond + externalWaitDueGate
 		candidatesArgs := append(append(deferredArgs, trackedArgs...), ns(now))
 		// The merge pass scans every enabled repo, so gate it on one global
@@ -367,7 +367,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 			return err
 		}
 		if pending {
-			task, err := admitQueued(tx, admissions, true, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
+			task, err := admitQueued(tx, admissions, true, candidatesCond, candidatesArgs, deferredCond, deferredArgs, now)
 			if err != nil {
 				return err
 			}
@@ -376,7 +376,7 @@ func (s *Store) ClaimReposExcludingWith(ctx context.Context, capacity int,
 				return nil
 			}
 		}
-		task, err := admitQueued(tx, admissions, false, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
+		task, err := admitQueued(tx, admissions, false, candidatesCond, candidatesArgs, deferredCond, deferredArgs, now)
 		if err != nil {
 			return err
 		}
@@ -405,7 +405,7 @@ func (tx *Tx) hasQueuedMergeHandoff(deferredCond, dueCond string, args ...any) (
 // within a repo are taken FIFO by (created_at, issue_number). Only coding
 // claims advance the repo's last_dispatched_at cursor.
 func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
-	candidatesCond string, candidatesArgs []any, deferredCond string, deferredArgs []any) (Task, error) {
+	candidatesCond string, candidatesArgs []any, deferredCond string, deferredArgs []any, now time.Time) (Task, error) {
 	candidates := "state='queued'" + candidatesCond
 	if mergeOnly {
 		candidates = queuedMergeHandoff + candidatesCond
@@ -458,6 +458,9 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 	// recovery — so a repeat failure continues the same escalation and the
 	// once-per-episode notice clock, and a needs-human cause group keeps
 	// listing this task until progress, a pause or a cause change ends it.
+	// The parked hosted-CI wait (#515) is consumed the same way; its record
+	// rides on the claim so the runner continues the episode (and advances
+	// or clears it on proven progress).
 	selected.ExternalWait = nil
 	selected.WaitDue = time.Time{}
 	if err := tx.SaveTask(&selected); err != nil {
@@ -468,7 +471,7 @@ func admitQueued(tx *Tx, admissions []RepoAdmission, mergeOnly bool,
 		// priority work that obeys the same global limit and must not reorder
 		// coding fairness between equally loaded repos.
 		if _, err := tx.Exec("UPDATE discovery_cursors SET last_dispatched_at=? WHERE repo=?",
-			ns(time.Now().UTC()), chosenRepo); err != nil {
+			ns(now), chosenRepo); err != nil {
 			return Task{}, err
 		}
 	}

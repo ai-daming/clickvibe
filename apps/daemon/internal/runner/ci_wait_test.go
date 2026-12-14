@@ -1,0 +1,554 @@
+package runner
+
+// Durable hosted-CI waiting regressions (issue #515). The tests use the
+// strict local-origin fixture with controlled GitHub snapshots and a
+// deterministic Engine clock, so no test sleeps toward a real deadline:
+// the escalation bounds are crossed by moving the clock.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// scriptedClock advances deterministically: the first observation reads the
+// base instant, every later observation reads base plus the jump.
+type scriptedClock struct {
+	base  time.Time
+	jump  time.Duration
+	calls atomic.Int64
+}
+
+func (c *scriptedClock) Now() time.Time {
+	if c.calls.Add(1) == 1 {
+		return c.base
+	}
+	return c.base.Add(c.jump)
+}
+
+func TestHostedCIWaitParksAndResumesWithoutRerunningReviewer(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+
+	// Park: the in-slot window expires during a normal pending wait.
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.State != store.Queued || parked.ResumeState != store.Reviewing {
+		t.Fatalf("parked state = %s/%s, want queued pinning reviewing", parked.State, parked.ResumeState)
+	}
+	expected, err := f.engine.GitHub.GetPR(f.ctx, f.repo, parked.PRNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.CIWait == nil || parked.CIWait.Phase != store.CIWaitReviewing ||
+		parked.CIWait.PRNumber != parked.PRNumber ||
+		parked.CIWait.HeadSHA != expected.HeadSHA || parked.CIWait.BaseSHA != expected.BaseSHA {
+		t.Fatalf("parked CI wait record = %+v (pr head=%q base=%q)", parked.CIWait, expected.HeadSHA, expected.BaseSHA)
+	}
+	if !strings.Contains(parked.CIWait.Reason, "托管 GitHub CI 等待中") ||
+		strings.Contains(parked.CIWait.Reason, "external service") {
+		t.Fatalf("park reason is not the healthy CI vocabulary: %q", parked.CIWait.Reason)
+	}
+	if parked.CIWait.DeferredReview == nil || !strings.Contains(parked.CIWait.DeferredReview.Text, "APPROVE") {
+		t.Fatalf("park lost the validated deferred approval: %+v", parked.CIWait.DeferredReview)
+	}
+	if parked.WaitDue.IsZero() {
+		t.Fatal("park did not persist the recheck due gate")
+	}
+	if slots, err := f.db.ActiveCount(f.ctx); err != nil || slots != 0 {
+		t.Fatalf("parked CI wait holds a slot: %d (%v)", slots, err)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, parked.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("park produced a human attention: %v", err)
+	}
+	// The verdict is not yet applied: no approval, no round increment.
+	if parked.ReviewedSHA != "" || parked.ApprovedSHA != "" || parked.ReviewRounds != 0 {
+		t.Fatalf("park applied the verdict early: %+v", parked)
+	}
+
+	// The checks turn green before the durable recheck: the resumed attempt
+	// applies the deferred approval exactly once and reaches ready_to_merge
+	// without a second Reviewer turn.
+	reviews := f.reviews
+	// Re-flip the same host instance the engine still reads.
+	if flip, ok := f.engine.GitHub.(*flipHost); ok {
+		flip.host.set("green")
+	}
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatalf("resumed run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.ReadyToMerge || final.ReviewedSHA == "" || final.ReviewRounds != 1 ||
+		final.CIWait != nil || final.CIRepairRounds != 0 {
+		t.Fatalf("resumed task = %+v", final)
+	}
+	if f.reviews != reviews {
+		t.Fatalf("resume re-ran the Reviewer: %d -> %d", reviews, f.reviews)
+	}
+	if f.host.merged != 0 {
+		t.Fatal("manual policy merged without human approval")
+	}
+}
+
+// pendingHost holds the hosted gate state until the test flips it; flipHost
+// serializes every flip against the reads the engine makes.
+type pendingHost struct {
+	mu     sync.Mutex
+	checks string // "pending", "green", "failed"
+	rollup []merge.CheckEvidence
+}
+
+func (h *pendingHost) set(state string) {
+	h.mu.Lock()
+	h.checks = state
+	h.mu.Unlock()
+}
+
+// flipHost serves the strict snapshot but applies the pendingHost flip on
+// every open-PR read the engine makes.
+type flipHost struct {
+	*strictPRHost
+	host *pendingHost
+}
+
+func (h *flipHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	pr, err := h.strictPRHost.GetPR(ctx, repo, number)
+	if err != nil {
+		return pr, err
+	}
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+	switch h.host.checks {
+	case "pending":
+		pr.ChecksGreen, pr.ChecksPending = false, true
+		pr.Checks = h.host.rollup
+	case "failed":
+		pr.ChecksGreen, pr.ChecksPending = false, false
+		pr.Checks = h.host.rollup
+	default:
+		pr.ChecksGreen, pr.ChecksPending = true, false
+		pr.Checks = nil
+	}
+	return pr, nil
+}
+
+// flipRemote adapts the flipped PR host to the merge guard's Remote: the
+// guard reads the same flipped snapshots the engine does, while the merge
+// PUT stays on the counting strict host.
+type flipRemote struct{ flip *flipHost }
+
+func (r flipRemote) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return r.flip.GetPR(ctx, repo, number)
+}
+
+func (r flipRemote) MergePR(ctx context.Context, repo config.Repo, number int, sha string) error {
+	return r.flip.strictPRHost.MergePR(ctx, repo, number, sha)
+}
+
+// Mixed evidence: a pending snapshot that already carries one known optional
+// failure and one in-flight check parks with both recorded for diagnosis,
+// then a terminal rollup failure routes the existing CI handoff exactly
+// once; the disabled-repair rule still pauses for a human.
+func TestHostedCIWaitMixedEvidenceThenTerminalFailureHandsOffOnce(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.repo.MaxCIRepairRounds = 0 // disabled: the handoff pauses, never routes to Lead
+	rollup := []merge.CheckEvidence{
+		{Name: "build", Status: "COMPLETED", Conclusion: "FAILURE"},
+		{Name: "test", Status: "IN_PROGRESS"},
+	}
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: rollup}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.CIWait == nil || len(parked.CIWait.KnownFailures) != 1 ||
+		parked.CIWait.KnownFailures[0].Name != "build" ||
+		len(parked.CIWait.Unfinished) != 1 || parked.CIWait.Unfinished[0].Name != "test" {
+		t.Fatalf("mixed-evidence park = %+v", parked.CIWait)
+	}
+	// Diagnosis only: the failure evidence must not have routed a repair or
+	// opened an attention while the gate still reports pending.
+	if messages, err := f.db.PendingActorMessages(f.ctx, parked.ID, store.LeadActorID(parked.ID)); err != nil || len(messages) != 0 {
+		t.Fatalf("failure evidence routed while pending: %+v (%v)", messages, err)
+	}
+
+	// Terminal rollup failure on the resumed attempt: the existing handoff
+	// fires once and pauses for a human under the disabled rule.
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "failed", rollup: rollup}}
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatalf("terminal run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.NeedsInput || final.ResumeState != store.Running || final.CIRepairRounds != 0 {
+		t.Fatalf("terminal failure task = %+v", final)
+	}
+	if messages, err := f.db.PendingActorMessages(f.ctx, final.ID, store.LeadActorID(final.ID)); err != nil || len(messages) != 0 {
+		t.Fatalf("disabled repair routed to the Lead: %+v (%v)", messages, err)
+	}
+	attention, err := f.db.OpenAttention(f.ctx, final.ID)
+	if err != nil || attention.Kind != store.NeedsInput || !strings.Contains(attention.Prompt, "build") {
+		t.Fatalf("terminal failure attention = %+v (%v)", attention, err)
+	}
+}
+
+// The escalation bounds fire on a deterministic clock: missing evidence at
+// 30m, no progress at 60m, and the overall cap at 4h even with progress.
+// Escalation is the ordinary reconcile pause of the reviewing phase with a
+// bounded single-line prompt naming phase, elapsed, failures and unfinished
+// checks and no commands.
+func TestHostedCIWaitEscalationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		jump     time.Duration
+		rollup   []merge.CheckEvidence
+		contains []string
+	}{
+		{
+			name: "missing-evidence-30m", jump: 31 * time.Minute,
+			contains: []string{"阶段 review", "已等待", "托管 GitHub CI 等待缺少证据"},
+		},
+		{
+			name: "no-progress-60m", jump: 61 * time.Minute,
+			rollup:   []merge.CheckEvidence{{Name: "test", Status: "IN_PROGRESS"}},
+			contains: []string{"托管 GitHub CI 等待停滞", "未完成检查：test (IN_PROGRESS)"},
+		},
+		{
+			name: "overall-cap-4h", jump: 4*time.Hour + time.Minute,
+			rollup:   []merge.CheckEvidence{{Name: "build", Status: "COMPLETED", Conclusion: "FAILURE"}, {Name: "test", Status: "IN_PROGRESS"}},
+			contains: []string{"托管 GitHub CI 等待超上限", "已知失败检查：build (FAILURE)"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			clock := &scriptedClock{base: time.Now().UTC(), jump: tc.jump}
+			f.engine.Now = clock.Now
+			f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending", rollup: tc.rollup}}
+			f.engine.CIPollInterval = time.Millisecond
+			f.engine.CIWaitLimit = 40 * time.Millisecond
+			f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+
+			task := f.claimQueued()
+			f.taskID = task.ID
+			if err := f.engine.Run(f.ctx, task); err != nil {
+				t.Fatalf("escalating run: %v", err)
+			}
+			final, err := f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if final.State != store.Reconcile || final.ResumeState != store.Reviewing || final.CIWait != nil {
+				t.Fatalf("escalated task = %+v", final)
+			}
+			prompt := final.ReconcileReason
+			if strings.ContainsAny(prompt, "\r\n") || len([]rune(prompt)) > 600 {
+				t.Fatalf("escalation prompt is not a bounded single line: %q", prompt)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("prompt misses %q: %q", want, prompt)
+				}
+			}
+			if strings.Contains(prompt, "/resume") || strings.Contains(prompt, "/cancel") {
+				t.Errorf("prompt embeds commands: %q", prompt)
+			}
+			if attention, err := f.db.OpenAttention(f.ctx, final.ID); err != nil || attention.Kind != "reconcile_required" {
+				t.Fatalf("escalation attention = %+v (%v)", attention, err)
+			}
+		})
+	}
+}
+
+// A parent cancellation inside the pending window is a decision, not a
+// window expiry: the run reports the context error and writes no park.
+func TestHostedCIWaitParentCancelIsNotAPark(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 5 * time.Second
+	ctx, cancel := context.WithCancel(f.ctx)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	task := f.claimQueued()
+	f.taskID = task.ID
+	err := f.engine.Run(ctx, task)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wait = %v, want context.Canceled", err)
+	}
+	current, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.CIWait != nil || !current.WaitDue.IsZero() || current.State == store.Queued && current.ResumeState == store.Reviewing && current.ExternalWait == nil && current.WaitEpisode != nil && false {
+		t.Fatalf("cancel wrote a park: %+v", current)
+	}
+}
+
+// The merge phase waits durably the same way: an expiring pending window
+// during the guarded merge parks the queued merge hand-off, and the resumed
+// attempt re-runs the full guarded merge exactly once.
+func TestMergeWaitsDurablyAndResumesThroughFullGuard(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	base := f.originBase()
+	pending := f.host.pr
+	pending.ChecksGreen, pending.ChecksPending = false, true
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
+	f.engine.CIPollInterval = 5 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	f.engine.CIWaitLimit = 300 * time.Millisecond
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, pending.URL
+		task.ResumeState, task.ReviewedSHA, task.ReviewedBaseSHA = store.Merging, head, base
+	})
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatalf("merging park run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.State != store.Queued || parked.ResumeState != store.Merging {
+		t.Fatalf("merge park state = %s/%s reason=%q", parked.State, parked.ResumeState, parked.ReconcileReason)
+	}
+	if parked.CIWait == nil || parked.CIWait.Phase != store.CIWaitMerging ||
+		parked.CIWait.HeadSHA != head || parked.CIWait.BaseSHA != base {
+		t.Fatalf("merge park record = %+v", parked.CIWait)
+	}
+	if parked.PendingEffect != "" {
+		t.Fatalf("merge park journaled an intent early: %q", parked.PendingEffect)
+	}
+
+	// Green: the resumed attempt re-runs the guarded merge exactly once and
+	// finalizes the delivery.
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "green"}}
+	f.engine.Guard = merge.New(flipRemote{flip: f.engine.GitHub.(*flipHost)})
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatalf("merge resume run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.Merged || final.ReviewedSHA != head || final.CIWait != nil {
+		t.Fatalf("merged task = %+v", final)
+	}
+	if f.host.mergeCalls != 1 || f.host.merged != 1 {
+		t.Fatalf("guarded merge ran %d times, want exactly one", f.host.mergeCalls)
+	}
+	if parked2, err := f.db.Task(f.ctx, f.taskID); err != nil || parked2.ReviewedBaseSHA != base {
+		t.Fatalf("merge resume lost the frozen base: %+v (%v)", parked2.ReviewedBaseSHA, err)
+	}
+}
+
+// Cancelling a parked CI wait ends the wait cleanly: the record and due
+// stamp drop with the terminal save and no further remote writes happen.
+func TestHostedCIWaitCancelClearsRecord(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || parked.CIWait == nil {
+		t.Fatalf("parked task = %+v (%v)", parked, err)
+	}
+	merges := f.host.merged
+	final := f.hitl("cancel", "")
+	if final.State != store.Cancelled {
+		t.Fatalf("cancel state = %s", final.State)
+	}
+	current, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || current.CIWait != nil || !current.WaitDue.IsZero() {
+		t.Fatalf("cancelled task kept CI wait: %+v (%v)", current.CIWait, err)
+	}
+	if f.host.merged != merges || f.host.published != 1 {
+		t.Fatalf("cancel wrote remotely: published=%d merged=%d", f.host.published, f.host.merged)
+	}
+}
+
+// A binding change (moved candidate or base) retires the stale wait record
+// before the resume acts: the deferred verdict is discarded and the task
+// re-enters its phase without applying obsolete evidence.
+func TestHostedCIWaitStaleBindingIsRetired(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.engine.GitHub = &flipHost{strictPRHost: f.host, host: &pendingHost{checks: "pending"}}
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.CIWaitLimit = 40 * time.Millisecond
+	f.engine.CIWaitRecheck = func(int) time.Duration { return time.Millisecond }
+	task := f.claimQueued()
+	f.taskID = task.ID
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("parking run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || parked.CIWait == nil {
+		t.Fatalf("parked task = %+v (%v)", parked, err)
+	}
+	// The candidate moved externally: the record must retire on the next
+	// save against the moved row.
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(parked.ID)
+		if err != nil {
+			return err
+		}
+		current.ReviewedBaseSHA = "cccccccccccccccccccccccccccccccccccccccc"
+		return tx.SaveTask(&current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || current.CIWait != nil {
+		t.Fatalf("stale binding kept the CI wait: %+v (%v)", current.CIWait, err)
+	}
+}
+
+// The poll-window classifier distinguishes a local deadline expiring during
+// a normal pending wait from a parent cancellation and from an exit-carrying
+// remote diagnostic (including the close race where the process already
+// exited with stderr evidence as the context died).
+func TestPollWindowExpiryClassification(t *testing.T) {
+	parent, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	window, windowCancel := context.WithTimeout(parent, time.Millisecond)
+	defer windowCancel()
+	time.Sleep(5 * time.Millisecond)
+	if !pollWindowExpired(window, parent, nil) {
+		t.Error("a pure local deadline expiry is not classified as window expiry")
+	}
+	if !pollWindowExpired(window, parent, fmt.Errorf("required GitHub checks still pending: %w", context.DeadlineExceeded)) {
+		t.Error("a deadline-wrapped benign cause must stay a window expiry")
+	}
+	parentCancel()
+	if pollWindowExpired(window, parent, nil) {
+		t.Error("a parent cancellation must never classify as window expiry")
+	}
+	var exit exitCause
+	if pollWindowExpired(window, context.Background(), &exit) {
+		t.Error("an exit-carrying remote diagnostic must stay a read error")
+	}
+}
+
+// exitCause carries a completed process exit, the shape the close-race
+// guard looks for.
+type exitCause struct{}
+
+func (*exitCause) Error() string                 { return "gh read attempt failed after exit" }
+func (*exitCause) ExitCode() (code int, ok bool) { return 1, true }
+
+// A crash between the deferred-verdict park commit and the detached
+// reviewer teardown leaves a committed cleanup route: startup proves the
+// exact parked binding from the frozen sidecar and settles idempotently
+// without replaying the Reviewer or applying the verdict twice.
+func TestDetachedCIParkCommittedRecovery(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+		current.ReviewedBaseSHA = reviewFrozenBase
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding.Result = &reviewerTurnResult{Text: approveVerdictText(), SessionID: "sess-ci"}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	// The resumed task parks on the hosted-CI wait with the validated
+	// detached result frozen in the wait record and the sidecar marker set.
+	digest := prDigest("fixture title", "fixture body")
+	record := &store.CIWait{
+		Phase: store.CIWaitReviewing, PRNumber: task.PRNumber, HeadSHA: reviewCandidateHEAD,
+		BaseSHA: reviewFrozenBase, BaseBranch: repo.BaseBranch, PRDigest: digest,
+		Reason:   "托管 GitHub CI 等待中（阶段 reviewing，已等待 1s）",
+		Attempts: 1, FirstPendingAt: time.Now().UTC().Add(-time.Second), LastProgressAt: time.Now().UTC().Add(-time.Second),
+		DeferredReview: &store.DeferredReview{
+			Text: approveVerdictText(), PRDigest: digest, IssueDigest: binding.IssueDigest,
+			RunID: run.ID, Attempt: run.Attempt,
+		},
+	}
+	parked, err := engine.Store.ParkCIWait(ctx, task, store.Reviewing, nil, record, time.Now().UTC().Add(-time.Second))
+	if err != nil {
+		t.Fatalf("park: %v (task rev=%d gen=%d state=%s phase=%s pe=%q)",
+			err, task.Revision, task.ExecutionGeneration, task.State, record.Phase, task.PendingEffect)
+	}
+	// Without the sidecar marker the committed route does not claim it.
+	binding.CIWaitParked = false
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	old := reviewerExecution{task: parked, run: run, binding: binding}
+	if proven, err := old.committedCIWaitPark(ctx, engine.Store); err != nil || proven {
+		t.Fatalf("unmarked sidecar claimed the committed park: %t (%v)", proven, err)
+	}
+	// Marking the sidecar proves the exact parked binding.
+	binding.CIWaitParked = true
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	old.binding = binding
+	proven, err := old.committedCIWaitPark(ctx, engine.Store)
+	if err != nil || !proven {
+		t.Fatalf("marked sidecar did not prove the committed park: %t (%v)", proven, err)
+	}
+	// A moved binding (different head) never proves the route.
+	moved, err := engine.Store.UpdateTask(ctx, parked.ID, parked.State, func(current *store.Task) error {
+		current.ReviewedBaseSHA = "dddddddddddddddddddddddddddddddddddddddd"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.task = moved
+	if proven, err := old.committedCIWaitPark(ctx, engine.Store); err != nil || proven {
+		t.Fatalf("moved binding proved the committed park: %t (%v)", proven, err)
+	}
+}
