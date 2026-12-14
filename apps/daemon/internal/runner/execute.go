@@ -113,7 +113,9 @@ type Engine struct {
 	// CIRerunSendDelay overrides the fixed inter-send delay in tests only;
 	// zero uses the production ciRerunSendDelay.
 	CIRerunSendDelay time.Duration
-
+	// cirerunPrePostHook is the test seam that runs between the durable send
+	// claim and the pre-POST admission fence; production leaves it nil.
+	cirerunPrePostHook func()
 
 	// ExternalBackoff spaces consecutive attempts on one waitable or
 	// needs-human external failure (issue #454). It reads the hot baseline

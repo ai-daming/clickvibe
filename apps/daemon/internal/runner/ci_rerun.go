@@ -2,33 +2,41 @@ package runner
 
 // Review-phase CI rerun orchestration (issue #517).
 //
-// Before the existing CI repair counter/handoff runs, an eligible
-// infrastructure failure of the required checks on the exact reviewed
-// candidate can be repaired by rerunning the exact failed workflow job:
-//   - the durable journal lives in Task.CIRerunJSON (store v39, opaque to
-//     every other stage);
-//   - admission and the exact repo/PR/head/original attempt/failed job
-//     identity are persisted before the first send, and only one
-//     transaction winner may send for any exact attempt, even under
-//     concurrent callbacks;
-//   - remote writes are single-attempt; an uncertain outcome is reconciled
-//     by reading the exact run's latest attempt, never by reissuing the
-//     POST while the original attempt is still visible;
-//   - initial zero/unknown observation outcomes are fail-closed;
-//   - a resolved rerun keeps the last approved review (ReviewedSHA /
-//     ReviewReport stay intact) so re-entry passes the ordinary fresh
-//     gates without a duplicate Reviewer turn or approval;
-//   - a genuinely red rerun, an ineligible failure and a true code failure
-//     fall through to the original repair flow unchanged;
-//   - an infrastructure retry or its exhaustion never charges
-//     CIRepairRounds; effect uncertainty, definitive rejection and
-//     exhaustion each get exactly one transactional escalation per episode
-//     with valid existing recovery actions only.
+// Explicit, small state machine over the durable journal in
+// Task.CIRerunJSON (store v39, opaque to every other stage):
 //
-// The gateway is the private, testable boundary in front of the typed
-// GitHub adapter (evaluate / observe / exact failed-job single POST). The
-// engine field is nil until the adapter lands; a nil gateway preserves the
-// original flow byte for byte. No live GitHub code lives here.
+//	load journal (BEFORE any evaluation)
+//	  ├─ outstanding unproven send → one pure Observe per admission:
+//	  │     strictly newer exact fresh attempt success + candidate green
+//	  │       → resolved: clear journal, keep the last approved review
+//	  │     strictly newer attempt failure
+//	  │       → red: send slot proven, full NEW infrastructure eligibility
+//	  │           gate before any second fresh claim (distinct newer
+//	  │           attempt, matching run/job, current candidate); budget
+//	  │           bounds total sends per candidate
+//	  │     candidate mismatch / same-attempt cancelled or changed status
+//	  │       → stop: clear journal, never route the stale failure to Lead
+//	  │     anything else (old attempt visible, unknown, read error)
+//	  │       → unproven: within the absolute persisted observation
+//	  │           deadline park durably (Queued + ResumeState=Reviewing +
+//	  │           WaitDue); at the deadline pause with one transactional
+//	  │           escalation and NEVER a second POST on the same attempt
+//	  ├─ armed inter-send delay → durable park until NextSendAt
+//	  └─ no outstanding send → fresh eligibility (Evaluate) → single-winner
+//	        CAS claim → pre-POST generation/state/ctx fence → one POST
+//
+// Invariants: the journal is loaded before any evaluation, so outstanding
+// recovery is never discarded by an ineligible or pending classification;
+// initial zero/unknown outcomes are fail-closed; observation success is
+// only adopted from a strictly newer exact attempt with run-ID-bound
+// evidence and fresh candidate checks; a concurrent losing local path
+// parks instead of falling through to repair; effect uncertainty,
+// definitive rejection and exhaustion each get exactly one transactional
+// escalation per episode with valid existing recovery actions only; an
+// infrastructure retry never charges CIRepairRounds. The gateway is the
+// private, testable boundary in front of the typed GitHub adapter; it is
+// nil until the adapter lands and nil preserves the original flow. No
+// live GitHub code lives here.
 
 import (
 	"context"
@@ -45,11 +53,14 @@ import (
 )
 
 const (
-	// ciRerunMaxSends bounds the daemon-issued rerun POSTs per candidate
-	// episode. Shared with the Lead and the Actions adapter.
+	// ciRerunMaxSends bounds the daemon-issued rerun POSTs per candidate,
+	// across episodes (a second send needs a genuinely newer completed
+	// attempt plus fresh infrastructure eligibility). Shared with the Lead
+	// and the Actions adapter.
 	ciRerunMaxSends = 2
 	// ciRerunSendDelay is the fixed delay between two rerun sends of one
-	// episode. Shared with the Lead and the Actions adapter.
+	// candidate, persisted as the durable queue gate (WaitDue). Shared with
+	// the Lead and the Actions adapter.
 	ciRerunSendDelay = 30 * time.Second
 	// ciRerunJournalVersion guards the opaque journal encoding.
 	ciRerunJournalVersion = 1
@@ -63,6 +74,20 @@ func (e *Engine) cirerunSendDelay() time.Duration {
 		return e.CIRerunSendDelay
 	}
 	return ciRerunSendDelay
+}
+
+func (e *Engine) cirerunPollInterval() time.Duration {
+	if e.CIPollInterval > 0 {
+		return e.CIPollInterval
+	}
+	return 15 * time.Second
+}
+
+func (e *Engine) cirerunWaitLimit() time.Duration {
+	if e.CIWaitLimit > 0 {
+		return e.CIWaitLimit
+	}
+	return 15 * time.Minute
 }
 
 // ciRerunTarget is the admitted immutable rerun identity the gateway
@@ -87,12 +112,16 @@ type ciRerunTarget struct {
 
 // ciRerunObservation is one pure read of the exact target run's latest
 // attempt plus the live candidate's required checks. Zero values are
-// unknown and fail closed.
+// unknown and fail closed. RunID binds the evidence to the exact target
+// run: any other run ID is foreign evidence and never proves an outcome.
 type ciRerunObservation struct {
+	// RunID is the run the evidence belongs to; zero means unbound.
+	RunID int64
 	// Attempt is the exact target run's latest attempt number; zero means
 	// the read could not correlate an attempt.
 	Attempt int
-	// Status is "pending", "success" or "failure"; empty is indeterminate.
+	// Status is "pending", "success", "failure" or "cancelled"; empty is
+	// indeterminate.
 	Status string
 	// CandidateGreen reports the live required checks of the candidate head.
 	CandidateGreen bool
@@ -131,7 +160,10 @@ type ciRerunGateway interface {
 }
 
 // ciRerunJournal is the durable, opaque journal persisted in
-// Task.CIRerunJSON for one rerun episode of one exact attempt.
+// Task.CIRerunJSON for the rerun recovery of one candidate. Sends counts
+// every POST for the candidate across episodes; ObservedSends counts only
+// sends with a proven observation outcome, so an unconfirmed send is never
+// marked observed and never silently reissued.
 type ciRerunJournal struct {
 	V               int       `json:"v"`
 	Repo            string    `json:"repo"`
@@ -149,11 +181,23 @@ type ciRerunJournal struct {
 	Sends           int       `json:"sends"`
 	ObservedSends   int       `json:"observed_sends"`
 	NextSendAt      time.Time `json:"next_send_at,omitempty"`
-	Escalated       bool      `json:"escalated,omitempty"`
+	ObsDeadline     time.Time `json:"obs_deadline,omitempty"`
+	NextDue         time.Time `json:"next_due,omitempty"`
+	// Adopted marks that a red observation proved this send slot and a
+	// fresh eligibility evaluation admitted the strictly newer attempt
+	// recorded in the target fields; PrevAttempt/PrevRunID keep the
+	// previous exact attempt so the newer-attempt proof survives a restart.
+	Adopted     bool  `json:"adopted,omitempty"`
+	PrevAttempt int   `json:"prev_attempt,omitempty"`
+	PrevRunID   int64 `json:"prev_run_id,omitempty"`
+	Escalated   bool  `json:"escalated,omitempty"`
+	// Generation is the task execution generation the send was claimed
+	// under, so a stale callback cannot POST for a superseded execution.
+	Generation int64 `json:"generation,omitempty"`
 }
 
-// identity fingerprints the exact attempt the journal owns. Any field
-// change means the journal is stale and needs its own distinct claim.
+// identity fingerprints the exact attempt the journal currently owns. Any
+// field change means the journal moved to another exact attempt.
 func (j *ciRerunJournal) identity() string {
 	return fmt.Sprintf("%s#%d@%s/run%d/attempt%d/job%d", j.Repo, j.PRNumber, j.HeadSHA,
 		j.RunID, j.OriginalAttempt, j.FailedJobID)
@@ -162,6 +206,36 @@ func (j *ciRerunJournal) identity() string {
 func (j *ciRerunJournal) matchesTarget(t *ciRerunTarget) bool {
 	return t != nil && j.Repo == t.Repo && j.PRNumber == t.PRNumber && j.HeadSHA == t.HeadSHA &&
 		j.RunID == t.RunID && j.OriginalAttempt == t.OriginalAttempt && j.FailedJobID == t.FailedJobID
+}
+
+// prevIdentity is the identity the journal had before a durable adoption
+// of the strictly newer attempt. A CAS save during an adoption accepts
+// either the current or this previous identity.
+func (j *ciRerunJournal) prevIdentity() string {
+	return fmt.Sprintf("%s#%d@%s/run%d/attempt%d/job%d", j.Repo, j.PRNumber, j.HeadSHA,
+		j.PrevRunID, j.PrevAttempt, j.FailedJobID)
+}
+
+// identityAccepted accepts the journal's own identity or, while an adoption
+// is pending persistence, its previous identity.
+func (j *ciRerunJournal) identityAccepted(latest *ciRerunJournal) bool {
+	if latest.identity() == j.identity() {
+		return true
+	}
+	return j.Adopted && latest.identity() == j.prevIdentity()
+}
+
+func (j *ciRerunJournal) target() *ciRerunTarget {
+	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
+		BaseBranch: j.BaseBranch, RunID: j.RunID, OriginalAttempt: j.OriginalAttempt,
+		FailedJobID: j.FailedJobID, WorkflowPath: j.WorkflowPath, Step: j.Step,
+		RunURL: j.RunURL, SkippedEvidence: j.SkippedEvidence}
+}
+
+func (j *ciRerunJournal) adoptTarget(t *ciRerunTarget) {
+	j.Repo, j.PRNumber, j.HeadSHA, j.BaseBranch = t.Repo, t.PRNumber, t.HeadSHA, t.BaseBranch
+	j.RunID, j.OriginalAttempt, j.FailedJobID = t.RunID, t.OriginalAttempt, t.FailedJobID
+	j.WorkflowPath, j.Step, j.RunURL, j.SkippedEvidence = t.WorkflowPath, t.Step, t.RunURL, t.SkippedEvidence
 }
 
 func encodeCIRerunJournal(j *ciRerunJournal) string {
@@ -185,19 +259,17 @@ func decodeCIRerunJournal(raw string) *ciRerunJournal {
 	return &j
 }
 
-func (j *ciRerunJournal) target() *ciRerunTarget {
-	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
-		BaseBranch: j.BaseBranch, RunID: j.RunID, OriginalAttempt: j.OriginalAttempt,
-		FailedJobID: j.FailedJobID, WorkflowPath: j.WorkflowPath, Step: j.Step,
-		RunURL: j.RunURL, SkippedEvidence: j.SkippedEvidence}
-}
+// errCIRerunFenced marks a send claim whose pre-POST admission fence found
+// a moved row or a superseded execution generation: the POST is blocked,
+// the unsent claim released, and the outcome handled without repair.
+var errCIRerunFenced = errors.New("ci rerun: local admission moved before POST")
 
-// errCIRerunDelegated marks a same-identity journal that another admission
-// already owns: this callback must not send and must not escalate.
-var errCIRerunDelegated = errors.New("ci rerun: another admission owns this episode")
+// errCIRerunDelegated marks a send slot another admission already claimed:
+// this callback must not send and must not escalate.
+var errCIRerunDelegated = errors.New("ci rerun: another admission owns this send slot")
 
-// ciRerunDrives is the process-local live-driver registry: within one
-// daemon process only one goroutine drives an episode identity, so a
+// ciRerunLiveDrives is the process-local live-driver registry: within one
+// daemon process only one goroutine drives a candidate episode, so a
 // concurrent callback delegates instead of racing the owner's send claim.
 // After a restart the registry is empty and the resumed intent adopts the
 // episode through the ordinary durable claims.
@@ -234,9 +306,21 @@ func (d *ciRerunDrives) enterDrive(identity string) (func(), bool) {
 
 // rerunReviewCI reports whether the review CI failure was handled by the
 // rerun orchestration. handled=true leaves the task row in its next durable
-// state (Reviewing after a resolved rerun, NeedsInput after an escalation)
-// and the caller continues from it; handled=false preserves the original
-// repair flow byte for byte. cause==nil is never handled.
+// state (Reviewing after a resolved rerun, parked Queued behind its due
+// gate while observing, NeedsInput after an escalation) and the caller
+// continues from it; handled=false preserves the original repair flow byte
+// for byte. cause==nil is never handled.
+// rerunReviewCIHandled wraps rerunReviewCI for the detached paths: a
+// durable park is a handled outcome (the row is queued behind its due gate
+// and the scheduler re-admits it), so no error escapes to the settle path.
+func (e *Engine) rerunReviewCIHandled(ctx context.Context, task *store.Task, repo config.Repo, cause error) (bool, error) {
+	handled, err := e.rerunReviewCI(ctx, task, repo, cause)
+	if errors.Is(err, errTaskParked) {
+		return true, nil
+	}
+	return handled, err
+}
+
 func (e *Engine) rerunReviewCI(ctx context.Context, task *store.Task, repo config.Repo, cause error) (bool, error) {
 	if e.CIRerun == nil || task == nil || cause == nil ||
 		task.State != store.Reviewing || task.PendingEffect != "" {
@@ -253,54 +337,274 @@ func (e *Engine) rerunReviewCI(ctx context.Context, task *store.Task, repo confi
 		return false, err
 	}
 
-	target, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, failure.head, failure.summary)
-	if err != nil || !eligible {
-		// Evidence-unavailable or ineligible: fail closed to the original flow.
-		return false, nil
-	}
-	// The journal is read from a fresh local row: a slow remote evaluation
-	// must not miss a journal another admission persisted in between. The
-	// candidate fence below still compares the caller's frozen snapshot.
+	// Journal first: a slow remote evaluation must never discard
+	// outstanding recovery. The journal is read from a fresh local row;
+	// the candidate fence below still compares the caller's frozen
+	// snapshot through every transaction.
 	journalSource := task.CIRerunJSON
 	if row, rowErr := e.Store.Task(ctx, task.ID); rowErr == nil {
 		journalSource = row.CIRerunJSON
 	}
 	journal := decodeCIRerunJournal(journalSource)
-	if journal != nil && journal.Escalated {
-		// The escalation settled this episode; an explicit continuation
-		// (human reply admitted this task back to Reviewing) opens a fresh
-		// episode with its own distinct claim.
+	if journal != nil {
+		if journal.Repo == repo.Repo && journal.PRNumber == failure.prNumber &&
+			journal.HeadSHA == failure.head {
+			// Outstanding recovery for this exact candidate: continue the
+			// state machine without any evaluation call.
+			return e.driveCIRerun(ctx, task, repo, journal, failure)
+		}
+		// The journal belongs to another candidate: stale recovery stops.
+		e.clearCIRerunJournal(ctx, task, journal)
 		journal = nil
 	}
-	if journal != nil && !journal.matchesTarget(target) {
-		// A journal for another exact attempt is stale: a new send needs
-		// fresh proof and its own distinct claim.
-		journal = nil
+
+	// Fresh episode: evaluate the current failure's eligibility.
+	target, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, failure.head, failure.summary)
+	if err != nil || !eligible {
+		// Evidence-unavailable or ineligible: fail closed to the original flow.
+		return false, nil
 	}
-	if journal == nil {
-		journal, err = e.openCIRerunJournal(ctx, task, target, failure)
+	journal = &ciRerunJournal{V: ciRerunJournalVersion, Cause: failure.summary}
+	journal.adoptTarget(target)
+	return e.driveCIRerun(ctx, task, repo, journal, failure)
+}
+
+// driveCIRerun is the journal state machine. Every iteration performs
+// exactly one durable step (observe, park, claim+POST, clear, escalate)
+// and returns; waiting happens behind the durable WaitDue queue gate,
+// never on inline timers.
+func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, repo config.Repo, j *ciRerunJournal, failure *ciFailure) (bool, error) {
+	release, delegated := ciRerunLiveDrives.enterDrive(j.identity())
+	if delegated {
+		// A concurrent callback: the live driver owns the sends and the
+		// escalation; this callback must not fall through to repair — the
+		// durable row already carries the episode.
+		return true, nil
+	}
+	defer release()
+	for hop := 0; hop < 8; hop++ {
+		if j.Sends > j.ObservedSends {
+			// Reconcile the outstanding send by reading the exact run; the
+			// POST is never reissued while the original attempt is visible.
+			obs, err := e.CIRerun.Observe(ctx, j.target())
+			_ = err // a read error is unproven evidence, never a retry trigger
+			switch classifyCIRerun(obs, j.target()) {
+			case ciVerdictResolved:
+				e.clearCIRerunJournal(ctx, task, j)
+				return true, nil
+			case ciVerdictStopped, ciVerdictStale:
+				// Candidate mismatch or same-attempt changed status: stop
+				// stale recovery without routing the stale failure to Lead.
+				e.clearCIRerunJournal(ctx, task, j)
+				return true, nil
+			case ciVerdictRed:
+				// The send slot is now proven; a second send needs full new
+				// infrastructure eligibility for a strictly newer attempt.
+				j.ObservedSends = j.Sends
+				j.Adopted = false
+				if err := e.saveCIRerunJournal(ctx, task, j); err != nil {
+					return true, nil
+				}
+				if j.Sends >= ciRerunMaxSends {
+					return e.escalateCIRerun(ctx, task, j, failure,
+						fmt.Sprintf("已发起 %d 次 CI 重跑，最新一次重跑仍然失败", j.Sends))
+				}
+				next, eligible, err := e.CIRerun.Evaluate(ctx, repo, failure.prNumber, failure.head, failure.summary)
+				if err != nil || !eligible || !j.adoptNext(next) {
+					// No fresh infrastructure eligibility: the genuine red
+					// is a true code failure for the original repair flow.
+					e.clearCIRerunJournal(ctx, task, j)
+					return false, nil
+				}
+				// The newer exact attempt is adopted durably; the send slot
+				// below performs the fresh, distinct claim.
+				continue
+			default: // unproven: old attempt visible, pending, unknown, read error
+				if !j.ObsDeadline.IsZero() && !time.Now().Before(j.ObsDeadline) {
+					// Observation window exhausted without proof: pause with
+					// one escalation, never a second POST on this attempt.
+					return e.escalateCIRerun(ctx, task, j, failure,
+						fmt.Sprintf("已发起 %d 次 CI 重跑，最近一次结果仍无法确认", j.Sends))
+				}
+				due := time.Now().Add(e.cirerunPollInterval())
+				if !j.ObsDeadline.IsZero() && j.ObsDeadline.Before(due) {
+					due = j.ObsDeadline
+				}
+				if err := e.parkCIRerun(ctx, task, j, due); err != nil {
+					// The durable journal owns this episode: never charge the
+					// code-repair budget for an infrastructure retry.
+					return true, nil
+				}
+				return true, errTaskParked
+			}
+		}
+		// No outstanding send.
+		if j.Escalated {
+			// Explicit human continuation admitted the task back to
+			// Reviewing: open a fresh episode with its own claims.
+			*j = ciRerunJournal{V: ciRerunJournalVersion, Cause: failure.summary}
+		}
+		if !j.NextSendAt.IsZero() && time.Now().Before(j.NextSendAt) {
+			if err := e.parkCIRerun(ctx, task, j, j.NextSendAt); err != nil {
+				return true, nil
+			}
+			return true, errTaskParked
+		}
+		if j.Sends >= ciRerunMaxSends {
+			return e.escalateCIRerun(ctx, task, j, failure,
+				fmt.Sprintf("已发起 %d 次 CI 重跑，最近一次结果仍无法确认", j.Sends))
+		}
+		var target *ciRerunTarget
+		switch {
+		case j.Sends == 0:
+			// Fresh episode: rerunReviewCI evaluated this failure once and
+			// adopted the admitted target in the journal.
+			target = j.target()
+			if target.RunID == 0 || target.OriginalAttempt == 0 || target.FailedJobID == 0 {
+				return false, nil
+			}
+		case j.Adopted:
+			// Crash-safe revalidation of the durably adopted newer attempt.
+			target = j.target()
+			if !ciRerunStrictlyNewer(target, j.journalPrevTarget()) {
+				return false, nil
+			}
+		default:
+			return false, nil
+		}
+		claimed, err := e.claimCIRerunSend(ctx, task, j, target, failure)
 		if errors.Is(err, errCIRerunDelegated) {
-			// A concurrent admission drives this exact attempt: this
-			// callback must not send or escalate; the ordinary review wait
-			// observes the rerun.
+			// Concurrent losing local path: never fall through to repair.
 			return true, nil
 		}
 		if err != nil {
-			// Fenced by cancellation, candidate update or admission: the
-			// original flow owns the outcome, exactly as without #517.
-			return false, nil
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if hotDetach(ctx, nil) {
+				return false, ErrHotDetach
+			}
+			if errors.Is(err, store.ErrConflict) {
+				// The row moved (candidate update, cancellation, another
+				// admission): stop without routing a stale failure to repair.
+				return true, nil
+			}
+			return false, err
 		}
+		_ = claimed
+		// Pre-POST fence: local task admission is rechecked after the slow
+		// remote reads and immediately before the single POST. A stale
+		// execution generation, a moved row or cancellation blocks the send
+		// and releases the unsent claim (no remote effect happened).
+		fenced, ferr := e.cirerunAdmissionFence(ctx, task, j)
+		if errors.Is(ferr, errCIRerunFenced) {
+			// Stale local admission blocked the POST and the unsent claim
+			// was released: stop without falling through to repair.
+			return true, nil
+		}
+		if ferr != nil {
+			return false, ferr
+		}
+		if !fenced {
+			return true, nil
+		}
+		result, err := e.CIRerun.RequestRerun(ctx, j.target())
+		if err == nil && result.Outcome == "refused" {
+			// Definitive rejection or permission failure: never retry.
+			return e.escalateCIRerun(ctx, task, j, failure,
+				"CI 重跑请求被明确拒绝： "+github.SummarizeCause(result.Detail))
+		}
+		// started / advanced / unknown all reconcile through observation.
 	}
-	return e.driveCIRerun(ctx, task, journal, failure)
+	return false, nil
 }
 
-// openCIRerunJournal persists admission and the exact identity before the
-// first send, fenced by the same candidate review fence the repair handoff
-// uses. A journal that already exists for the same exact attempt delegates
-// to its owner instead of duplicating a send.
-func (e *Engine) openCIRerunJournal(ctx context.Context, task *store.Task, target *ciRerunTarget, failure *ciFailure) (*ciRerunJournal, error) {
-	var opened *ciRerunJournal
-	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+// journalPrevTarget reconstructs the previous exact attempt from the
+// persisted prev fields for a crash-safe strictly-newer revalidation.
+func (j *ciRerunJournal) journalPrevTarget() *ciRerunTarget {
+	return &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
+		RunID: j.PrevRunID, OriginalAttempt: j.PrevAttempt, FailedJobID: j.FailedJobID}
+}
+
+// adoptNext persists the strictly-newer proof and switches the episode to
+// the newer exact attempt. It returns false when next is not a genuinely
+// newer distinct attempt on the same candidate.
+func (j *ciRerunJournal) adoptNext(t *ciRerunTarget) bool {
+	prev := &ciRerunTarget{Repo: j.Repo, PRNumber: j.PRNumber, HeadSHA: j.HeadSHA,
+		RunID: j.RunID, OriginalAttempt: j.OriginalAttempt, FailedJobID: j.FailedJobID}
+	if !ciRerunStrictlyNewer(t, prev) {
+		return false
+	}
+	j.PrevAttempt, j.PrevRunID = j.OriginalAttempt, j.RunID
+	j.adoptTarget(t)
+	j.Adopted = true
+	return true
+}
+
+// ciRerunStrictlyNewer reports whether next is a genuinely newer exact
+// attempt of the same run and failed job on the same candidate: a second
+// fresh claim needs exactly this plus current-candidate eligibility.
+func ciRerunStrictlyNewer(next, prev *ciRerunTarget) bool {
+	if next == nil || prev == nil {
+		return false
+	}
+	return next.Repo == prev.Repo && next.PRNumber == prev.PRNumber && next.HeadSHA == prev.HeadSHA &&
+		next.RunID == prev.RunID && next.FailedJobID == prev.FailedJobID &&
+		next.OriginalAttempt > prev.OriginalAttempt
+}
+
+type ciRerunVerdict int
+
+const (
+	ciVerdictUnproven ciRerunVerdict = iota
+	ciVerdictResolved
+	ciVerdictRed
+	ciVerdictStale
+	ciVerdictStopped
+)
+
+// classifyCIRerun turns one observation into a verdict. Old-attempt
+// outcomes (including a stale green) stay unproven and never release the
+// episode; only a strictly newer exact attempt with run-ID-bound evidence
+// and fresh candidate checks resolves.
+func classifyCIRerun(obs ciRerunObservation, target *ciRerunTarget) ciRerunVerdict {
+	if obs.Mismatch {
+		return ciVerdictStale
+	}
+	if obs.RunID != 0 && obs.RunID != target.RunID {
+		return ciVerdictUnproven // foreign evidence never proves an outcome
+	}
+	if obs.Attempt > 0 && obs.Attempt <= target.OriginalAttempt {
+		switch obs.Status {
+		case "", "pending", "failure", "success":
+			// The original failure is still visible (or an old success is a
+			// stale green): distinct from the expected newer attempt and
+			// proof of nothing.
+			return ciVerdictUnproven
+		default:
+			// The same attempt shows a changed terminal status: stop.
+			return ciVerdictStopped
+		}
+	}
+	switch obs.Status {
+	case "success":
+		if obs.CandidateGreen {
+			return ciVerdictResolved
+		}
+		return ciVerdictUnproven // success without fresh candidate checks
+	case "failure":
+		return ciVerdictRed
+	default: // pending, cancelled, indeterminate
+		return ciVerdictUnproven
+	}
+}
+
+// parkCIRerun persists the durable queue gate in the same CAS transaction
+// as the journal: queued with the pinned reviewing phase and an absolute
+// WaitDue the real claim path refuses before and clears on claim. No
+// external failure episode, notification or slot retention is created.
+func (e *Engine) parkCIRerun(ctx context.Context, task *store.Task, j *ciRerunJournal, due time.Time) error {
+	return e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
 			return err
@@ -308,33 +612,29 @@ func (e *Engine) openCIRerunJournal(ctx context.Context, task *store.Task, targe
 		if !sameCIReview(&current, task) {
 			return store.ErrConflict
 		}
-		if existing := decodeCIRerunJournal(current.CIRerunJSON); existing != nil {
-			if existing.matchesTarget(target) {
-				return errCIRerunDelegated
-			}
+		latest := decodeCIRerunJournal(current.CIRerunJSON)
+		if latest == nil || !j.identityAccepted(latest) {
+			return store.ErrConflict
 		}
-		j := &ciRerunJournal{V: ciRerunJournalVersion, Repo: target.Repo, PRNumber: target.PRNumber,
-			HeadSHA: target.HeadSHA, BaseBranch: target.BaseBranch, RunID: target.RunID,
-			OriginalAttempt: target.OriginalAttempt, FailedJobID: target.FailedJobID,
-			WorkflowPath: target.WorkflowPath, Step: target.Step, RunURL: target.RunURL,
-			SkippedEvidence: target.SkippedEvidence, Cause: failure.summary}
-		current.CIRerunJSON = encodeCIRerunJournal(j)
+		saved := *j
+		saved.Sends, saved.ObservedSends = max(latest.Sends, j.Sends), max(latest.ObservedSends, j.ObservedSends)
+		saved.NextDue = due
+		*j = saved
+		current.CIRerunJSON = encodeCIRerunJournal(&saved)
+		current.State, current.ResumeState, current.WaitDue = store.Queued, store.Reviewing, due
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
-		opened = j
+		*task = current
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return opened, nil
 }
 
 // claimCIRerunSend is the single-winner send claim: inside one CAS
-// transaction it rechecks admission, counts the send and arms the fixed
-// delay for any successor. Only the transaction winner may POST.
-func (e *Engine) claimCIRerunSend(ctx context.Context, task *store.Task, j *ciRerunJournal) (bool, error) {
+// transaction it rechecks admission, adopts the exact target identity,
+// counts the send, arms the fixed inter-send delay and the absolute
+// observation deadline. Only the transaction winner may POST.
+func (e *Engine) claimCIRerunSend(ctx context.Context, task *store.Task, j *ciRerunJournal, target *ciRerunTarget, failure *ciFailure) (bool, error) {
 	claimed := false
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
@@ -345,25 +645,41 @@ func (e *Engine) claimCIRerunSend(ctx context.Context, task *store.Task, j *ciRe
 			return store.ErrConflict
 		}
 		latest := decodeCIRerunJournal(current.CIRerunJSON)
-		if latest == nil || latest.identity() != j.identity() || latest.Escalated {
+		if latest != nil && latest.Escalated {
 			return store.ErrConflict
 		}
+		if latest == nil {
+			latest = &ciRerunJournal{V: ciRerunJournalVersion, Cause: failure.summary}
+		}
 		if latest.Sends != j.Sends || latest.ObservedSends != j.ObservedSends {
-			// Another winner already claimed or settled this exact send.
+			// Another winner already claimed or settled this exact send slot.
 			return errCIRerunDelegated
 		}
+		if j.Adopted && !j.identityAccepted(latest) {
+			return store.ErrConflict
+		}
+		if j.Adopted {
+			// Carry the adoption proof from the in-memory adopted journal
+			// when no park persisted it in between.
+			latest.PrevAttempt, latest.PrevRunID = j.PrevAttempt, j.PrevRunID
+		}
+		latest.adoptTarget(target)
+		latest.Adopted = false
+		latest.Generation = current.ExecutionGeneration
 		latest.Sends++
 		latest.NextSendAt = time.Now().Add(e.cirerunSendDelay())
+		latest.ObsDeadline = time.Now().Add(e.cirerunWaitLimit())
 		current.CIRerunJSON = encodeCIRerunJournal(latest)
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
 		*j = *latest
+		*task = current
 		claimed = true
 		return nil
 	})
 	if errors.Is(err, errCIRerunDelegated) {
-		return false, nil
+		return false, err
 	}
 	if err != nil {
 		return false, err
@@ -382,20 +698,25 @@ func (e *Engine) saveCIRerunJournal(ctx context.Context, task *store.Task, j *ci
 			return store.ErrConflict
 		}
 		latest := decodeCIRerunJournal(current.CIRerunJSON)
-		if latest == nil || latest.identity() != j.identity() {
+		if latest == nil || !j.identityAccepted(latest) {
 			return store.ErrConflict
 		}
 		saved := *j
 		saved.Sends, saved.ObservedSends = latest.Sends, max(latest.ObservedSends, j.ObservedSends)
 		current.CIRerunJSON = encodeCIRerunJournal(&saved)
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
 		*j = saved
-		return tx.SaveTask(&current)
+		*task = current
+		return nil
 	})
 	return err
 }
 
 // clearCIRerunJournal drops the episode journal once its outcome is proven
-// (resolved, genuinely red or stale), keeping every other field fenced.
+// (resolved, genuinely red with no fresh eligibility, stale or stopped),
+// keeping every other field fenced.
 func (e *Engine) clearCIRerunJournal(ctx context.Context, task *store.Task, j *ciRerunJournal) {
 	_ = e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
@@ -403,151 +724,68 @@ func (e *Engine) clearCIRerunJournal(ctx context.Context, task *store.Task, j *c
 			return err
 		}
 		latest := decodeCIRerunJournal(current.CIRerunJSON)
-		if latest == nil || latest.identity() != j.identity() {
+		if latest == nil || !j.identityAccepted(latest) {
 			return nil // already settled by the winner or a successor episode
 		}
 		current.CIRerunJSON = ""
-		return tx.SaveTask(&current)
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		*task = current
+		return nil
 	})
 }
 
-type ciRerunOutcome int
-
-const (
-	ciRerunOutcomePending ciRerunOutcome = iota // window elapsed without a proven verdict
-	ciRerunOutcomeResolved                      // newer attempt succeeded, candidate fresh green
-	ciRerunOutcomeRed                           // newer attempt genuinely failed again
-	ciRerunOutcomeStale                         // candidate mismatch: stop stale recovery
-)
-
-// observeCIRerun bounds one observation window with the ordinary CI poll
-// settings. Old-attempt failures stay distinct from newer-attempt pending
-// or terminal outcomes and never prove that a POST did not happen.
-func (e *Engine) observeCIRerun(ctx context.Context, task *store.Task, j *ciRerunJournal) ciRerunOutcome {
-	interval, limit := e.CIPollInterval, e.CIWaitLimit
-	if interval <= 0 {
-		interval = 15 * time.Second
+// cirerunAdmissionFence rechecks local task admission immediately before
+// the single POST: the row must still be the same reviewing candidate, with
+// no pending effect, the same execution generation the send was claimed
+// under, and a live context. A stale fence releases the unsent claim so no
+// phantom observation window or duplicate send survives, and reports
+// handled so the caller never falls through to the repair flow.
+func (e *Engine) cirerunAdmissionFence(ctx context.Context, task *store.Task, j *ciRerunJournal) (bool, error) {
+	if e.cirerunPrePostHook != nil {
+		e.cirerunPrePostHook()
 	}
-	if limit <= 0 {
-		limit = 15 * time.Minute
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	deadline := time.Now().Add(limit)
-	target := j.target()
-	for {
-		obs, err := e.CIRerun.Observe(ctx, target)
-		if err == nil {
-			if obs.Mismatch {
-				return ciRerunOutcomeStale
-			}
-			switch obs.Status {
-			case "success":
-				if obs.Attempt > j.OriginalAttempt && obs.CandidateGreen {
-					return ciRerunOutcomeResolved
-				}
-				if obs.Attempt > 0 && obs.CandidateGreen {
-					// A stale attempt cannot prove freshness on its own;
-					// only the live candidate's fresh green does.
-					return ciRerunOutcomeResolved
-				}
-			case "failure":
-				if obs.Attempt > j.OriginalAttempt {
-					return ciRerunOutcomeRed
-				}
-				// Still seeing the original attempt failure is not proof
-				// that an ambiguous write did not happen: keep observing.
-			case "pending":
-				// keep polling
-			}
-		}
-		if time.Now().After(deadline) {
-			return ciRerunOutcomePending
-		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ciRerunOutcomePending
-		case <-timer.C:
-		}
+	if hotDetach(ctx, nil) {
+		return false, ErrHotDetach
 	}
-}
-
-// driveCIRerun owns one episode: send (single-winner claim), observe
-// bounded, retry once after the fixed delay, escalate exactly once on
-// uncertainty, definitive rejection or exhaustion.
-func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, j *ciRerunJournal, failure *ciFailure) (bool, error) {
-	release, delegated := ciRerunLiveDrives.enterDrive(j.identity())
-	defer release()
-	if delegated {
-		// A concurrent callback: the live driver owns the sends and the
-		// escalation; this callback parks the task in the ordinary review
-		// wait without sending or escalating.
+	current, err := e.Store.Task(ctx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	if current.State == store.Reviewing && current.PendingEffect == "" &&
+		current.ExecutionGeneration == j.Generation && current.Revision == task.Revision {
 		return true, nil
 	}
-	for {
-		// A send whose outcome was never observed is reconciled by reading
-		// the exact run first; the POST is never reissued based on the
-		// original attempt still being visible.
-		if j.Sends > j.ObservedSends {
-			outcome := e.observeCIRerun(ctx, task, j)
-			j.ObservedSends = j.Sends
-			switch outcome {
-			case ciRerunOutcomeResolved:
-				e.clearCIRerunJournal(ctx, task, j)
-				return true, nil
-			case ciRerunOutcomeRed, ciRerunOutcomeStale:
-				e.clearCIRerunJournal(ctx, task, j)
-				return false, nil
-			}
-			if err := e.saveCIRerunJournal(ctx, task, j); err != nil {
-				return false, nil
-			}
+	e.releaseCIRerunSend(ctx, task, j)
+	return false, errCIRerunFenced
+}
+
+// releaseCIRerunSend withdraws a claimed but unsent send slot. It is safe
+// because no remote write happened; if the claim cannot be proven the
+// journal is left for the observation path, which never reissues blindly.
+func (e *Engine) releaseCIRerunSend(ctx context.Context, task *store.Task, j *ciRerunJournal) {
+	_ = e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
 		}
-		if j.Sends >= ciRerunMaxSends {
-			// Exhaustion with an unproven outcome: one transactional
-			// escalation per episode, fail-closed.
-			return e.escalateCIRerun(ctx, task, j, failure,
-				fmt.Sprintf("已发起 %d 次 CI 重跑，最近一次结果仍无法确认", j.Sends))
+		latest := decodeCIRerunJournal(current.CIRerunJSON)
+		if latest == nil || latest.identity() != j.identity() ||
+			latest.Sends != j.Sends || latest.ObservedSends != j.ObservedSends {
+			return nil
 		}
-		if !j.NextSendAt.IsZero() {
-			if delay := time.Until(j.NextSendAt); delay > 0 {
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return false, ctx.Err()
-				case <-timer.C:
-				}
-			}
+		if latest.Sends > 0 {
+			latest.Sends--
 		}
-		claimed, err := e.claimCIRerunSend(ctx, task, j)
-		if err != nil || !claimed {
-			// Fenced or delegated: the original flow owns the outcome.
-			return false, nil
-		}
-		// Final admission recheck just before the POST: the fence above is
-		// the durable claim; a moved row between claim and POST is caught by
-		// the observation fence below.
-		result, err := e.CIRerun.RequestRerun(ctx, j.target())
-		if err == nil && result.Outcome == "refused" {
-			// Definitive rejection or permission failure: never retry.
-			return e.escalateCIRerun(ctx, task, j, failure,
-				"CI 重跑请求被明确拒绝： "+github.SummarizeCause(result.Detail))
-		}
-		outcome := e.observeCIRerun(ctx, task, j)
-		j.ObservedSends = j.Sends
-		switch outcome {
-		case ciRerunOutcomeResolved:
-			e.clearCIRerunJournal(ctx, task, j)
-			return true, nil
-		case ciRerunOutcomeRed, ciRerunOutcomeStale:
-			e.clearCIRerunJournal(ctx, task, j)
-			return false, nil
-		}
-		if err := e.saveCIRerunJournal(ctx, task, j); err != nil {
-			return false, nil
-		}
-	}
+		latest.NextSendAt = time.Time{}
+		latest.ObsDeadline = time.Time{}
+		current.CIRerunJSON = encodeCIRerunJournal(latest)
+		return tx.SaveTask(&current)
+	})
 }
 
 // escalateCIRerun performs the single targeted transactional escalation of
@@ -556,7 +794,6 @@ func (e *Engine) driveCIRerun(ctx context.Context, task *store.Task, j *ciRerunJ
 // step, the send attempts, the run link and the explicit tests-skipped vs
 // failed wording, offering only recovery actions valid for this pause.
 func (e *Engine) escalateCIRerun(ctx context.Context, task *store.Task, j *ciRerunJournal, failure *ciFailure, reason string) (bool, error) {
-	escalated := false
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
@@ -566,7 +803,7 @@ func (e *Engine) escalateCIRerun(ctx context.Context, task *store.Task, j *ciRer
 			return store.ErrConflict
 		}
 		latest := decodeCIRerunJournal(current.CIRerunJSON)
-		if latest == nil || latest.identity() != j.identity() || latest.Escalated {
+		if latest == nil || !j.identityAccepted(latest) || latest.Escalated {
 			return errCIRerunDelegated
 		}
 		latest.Escalated = true
@@ -589,14 +826,12 @@ func (e *Engine) escalateCIRerun(ctx context.Context, task *store.Task, j *ciRer
 				"这是基础设施恢复额度用尽或结果不可证，不计入代码修复轮次。请检查运行证据后回复处理指示；"+
 				"证据可证时可用 /resume 继续审查。",
 			latest.PRNumber, latest.HeadSHA, reason, evidence, latest.WorkflowPath, step, runLink)
-		current.CIRerunJSON = encodeCIRerunJournal(latest)
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
 		if err := tx.NewAttention(current, store.NeedsInput, prompt); err != nil {
 			return err
 		}
-		escalated = true
 		*task = current
 		return nil
 	})
@@ -607,6 +842,5 @@ func (e *Engine) escalateCIRerun(ctx context.Context, task *store.Task, j *ciRer
 		// The episode stays unproven; the original flow reports the cause.
 		return false, nil
 	}
-	_ = escalated
 	return true, nil
 }

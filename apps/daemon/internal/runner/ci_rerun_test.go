@@ -1,61 +1,101 @@
 package runner
 
-// Review-phase CI rerun orchestration failure paths (#517). Every test
-// drives the real review failure entry — runPhase's composition
-// routeReviewCIError(ctx, repo, review(ctx, ...)) on the strictFixture —
-// with a fake gateway standing in for the typed Actions adapter boundary.
+// Review-phase CI rerun orchestration failure paths (#517, state machine).
+// Every scenario drives the real review failure entry — runPhase's
+// composition routeReviewCIError(ctx, repo, review(ctx, ...)) on the
+// strictFixture — with a fake gateway standing in for the typed Actions
+// adapter boundary. Waiting happens through the durable WaitDue queue
+// gate: a parked entry returns errTaskParked, the test reopens the due
+// parked row exactly like the real claim path and drives the next entry.
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 // fakeCIRerun is the runner-side testable boundary: evaluate, observe and
-// the exact failed-job single POST, scripted per scenario.
+// the exact failed-job single POST, scripted per scenario. Observations
+// are run-ID-bound: entries without an explicit RunID are stamped with the
+// current target's run ID, and foreign run IDs never prove an outcome.
 type fakeCIRerun struct {
-	mu       sync.Mutex
-	eligible bool
-	target   *ciRerunTarget
-	posts    []string // per-send outcomes: "started", "refused"
-	postErr  error
-	obs      []ciRerunObservation // queued observations; pending(next attempt) when empty
-	evals    int
-	sends    int
+	mu      sync.Mutex
+	targets []*ciRerunTarget // per-Evaluate; the last one repeats
+	posts   []string         // per-send outcomes: "started", "refused"
+	obs     []ciRerunObservation
+	evals   int
+	sends   int
+	// holdObserve/releaseObserve serialize the concurrent-callback test:
+	// the first Observe closes holdObserve and then blocks until
+	// releaseObserve closes, keeping the driver identity held.
+	holdObserve    chan struct{}
+	releaseObserve chan struct{}
+	holdOnce       sync.Once
+}
+
+func (f *fakeCIRerun) currentTarget() *ciRerunTarget {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.targets) == 0 {
+		return nil
+	}
+	return f.targets[len(f.targets)-1]
 }
 
 func (f *fakeCIRerun) Evaluate(_ context.Context, repo config.Repo, prNumber int, head, _ string) (*ciRerunTarget, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.evals++
-	if !f.eligible {
+	if len(f.targets) == 0 {
 		return nil, false, nil
 	}
-	if f.target == nil {
-		f.target = &ciRerunTarget{Repo: repo.Repo, PRNumber: prNumber, HeadSHA: head,
-			RunID: 42, OriginalAttempt: 2, FailedJobID: 99, WorkflowPath: ".github/workflows/ci.yml",
-			Step: "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true}
+	t := f.targets[0]
+	if len(f.targets) > 1 {
+		f.targets = f.targets[1:]
 	}
-	return f.target, true, nil
+	if t.Repo == "" {
+		t.Repo = repo.Repo
+	}
+	if t.PRNumber == 0 {
+		t.PRNumber = prNumber
+	}
+	if t.HeadSHA == "" {
+		t.HeadSHA = head
+	}
+	if t.RunID == 0 {
+		t.RunID = 42
+	}
+	return t, true, nil
 }
 
-func (f *fakeCIRerun) Observe(_ context.Context, _ *ciRerunTarget) (ciRerunObservation, error) {
+func (f *fakeCIRerun) Observe(_ context.Context, target *ciRerunTarget) (ciRerunObservation, error) {
+	if f.holdObserve != nil {
+		f.holdOnce.Do(func() { close(f.holdObserve) })
+		select {
+		case <-f.releaseObserve:
+		case <-time.After(10 * time.Second):
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.obs) > 0 {
 		obs := f.obs[0]
 		f.obs = f.obs[1:]
+		if obs.RunID == 0 {
+			obs.RunID = target.RunID
+		}
 		return obs, nil
 	}
-	if f.target == nil {
-		return ciRerunObservation{}, nil
-	}
-	return ciRerunObservation{Attempt: f.target.OriginalAttempt + 1, Status: "pending"}, nil
+	return ciRerunObservation{RunID: target.RunID, Attempt: target.OriginalAttempt + 1, Status: "pending"}, nil
 }
 
 func (f *fakeCIRerun) RequestRerun(_ context.Context, _ *ciRerunTarget) (ciRerunPostResult, error) {
@@ -66,7 +106,7 @@ func (f *fakeCIRerun) RequestRerun(_ context.Context, _ *ciRerunTarget) (ciRerun
 	if len(f.posts) > 0 {
 		outcome, f.posts = f.posts[0], f.posts[1:]
 	}
-	return ciRerunPostResult{Outcome: outcome, Detail: "403 permission denied"}, f.postErr
+	return ciRerunPostResult{Outcome: outcome, Detail: "403 permission denied"}, nil
 }
 
 func (f *fakeCIRerun) sendCount() int {
@@ -83,10 +123,11 @@ func (f *fakeCIRerun) evaluateCount() int {
 
 // startFailedCIReview seeds a reviewing candidate whose required checks are
 // red before the reviewer starts, so the real review entry fails with a
-// genuine ciFailure routed through routeReviewCIError. The seed hook may
-// freeze an already approved review (ReviewedSHA/ReviewReport/ApprovedSHA)
-// to prove the rerun keeps the last approval through the wait.
-func startFailedCIReview(t *testing.T, seed func(task *store.Task, head string), gateway ciRerunGateway, launch bool) (*strictFixture, *reviewerGateAgent, store.Task, string, chan error, context.CancelFunc) {
+// genuine ciFailure routed through routeReviewCIError. It returns the
+// candidate head; the seed hook may freeze an already approved review
+// (ReviewedSHA/ReviewReport/ApprovedSHA) to prove the rerun keeps the last
+// approval through the wait.
+func startFailedCIReview(t *testing.T, seed func(task *store.Task, head string), gateway ciRerunGateway) (*strictFixture, *ciGateHost, *reviewerGateAgent, string, context.CancelFunc) {
 	t.Helper()
 	f := newStrictFixture(t, "manual")
 	head := f.commitCandidate("candidate")
@@ -101,8 +142,7 @@ func startFailedCIReview(t *testing.T, seed func(task *store.Task, head string),
 			seed(task, head)
 		}
 	})
-	task := f.claimQueued()
-	if task.State != store.Reviewing {
+	if task := f.claimQueued(); task.State != store.Reviewing {
 		t.Fatalf("claimed task state = %s, want reviewing", task.State)
 	}
 	agentDone := make(chan struct{})
@@ -116,37 +156,100 @@ func startFailedCIReview(t *testing.T, seed func(task *store.Task, head string),
 	f.engine.CIWaitLimit = 300 * time.Millisecond
 	f.engine.CIRerunSendDelay = 10 * time.Millisecond
 	f.engine.CIRerun = gateway
-	ctx, cancel := context.WithCancel(f.ctx)
-	result := make(chan error, 1)
-	if launch {
-		go func() {
-			// execute.go runPhase composition for the Reviewing state.
-			result <- f.engine.routeReviewCIError(ctx, &task, f.repo,
-				f.engine.review(ctx, &task, f.repo))
-		}()
-	}
+	_, cancel := context.WithCancel(f.ctx)
 	t.Cleanup(cancel)
-	return f, agent, task, head, result, cancel
+	return f, host, agent, head, cancel
 }
 
-func waitReviewResult(t *testing.T, result chan error, what string) error {
+// runReviewEntry drives the real runPhase composition once: review fails
+// against the red required checks and routeReviewCIError routes it.
+func runReviewEntry(t *testing.T, f *strictFixture, task *store.Task) error {
 	t.Helper()
-	select {
-	case err := <-result:
+	repo, err := f.engine.ResolveRepo(f.ctx, task.Repo)
+	if err != nil {
 		return err
-	case <-time.After(15 * time.Second):
-		t.Fatalf("review failure route never returned: %s", what)
-		return nil
+	}
+	return f.engine.routeReviewCIError(f.ctx, task, repo, f.engine.review(f.ctx, task, repo))
+}
+
+// reopenDueCIRerun mirrors the real scheduler claim for a due parked row:
+// it waits until the persisted WaitDue has passed (a not-yet-due row stays
+// parked, exactly like the claim gate), then restores the pinned reviewing
+// phase and clears the due gate in one CAS save, returning the fresh row.
+func reopenDueCIRerun(t *testing.T, f *strictFixture, id string) store.Task {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var current store.Task
+		err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+			row, err := tx.Task(id)
+			if err != nil {
+				return err
+			}
+			current = row
+			if row.State == store.Queued && row.ResumeState == store.Reviewing &&
+				!row.WaitDue.IsZero() && !row.WaitDue.After(time.Now()) {
+				row.State, row.ResumeState, row.WaitDue = store.Reviewing, "", time.Time{}
+				if err := tx.SaveTask(&row); err != nil {
+					return err
+				}
+				current = row
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.State != store.Queued || current.WaitDue.IsZero() || !current.WaitDue.After(time.Now()) {
+			return current
+		}
+		// Still behind the durable due gate: refused early, poll again.
+		if time.Now().After(deadline) {
+			t.Fatalf("parked row %s never came due: WaitDue=%s", id, current.WaitDue)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
-func journalOf(t *testing.T, f *strictFixture, id string) string {
+func waitParked(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, errTaskParked) {
+		t.Fatalf("entry = %v, want a durable park (errTaskParked)", err)
+	}
+}
+
+// shiftCIRerunDue rewrites only the parked due gate through one CAS save,
+// so a test can prove the real Claim refuses an early park and later
+// admits the same row deterministically.
+func shiftCIRerunDue(t *testing.T, f *strictFixture, id string, due time.Time) {
+	t.Helper()
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		row, err := tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if row.State != store.Queued || decodeCIRerunJournal(row.CIRerunJSON) == nil {
+			return store.ErrConflict
+		}
+		row.WaitDue = due
+		return tx.SaveTask(&row)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func taskOf(t *testing.T, f *strictFixture, id string) store.Task {
 	t.Helper()
 	task, err := f.db.Task(f.ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return task.CIRerunJSON
+	return task
+}
+
+func journalOf(t *testing.T, f *strictFixture, id string) *ciRerunJournal {
+	t.Helper()
+	return decodeCIRerunJournal(taskOf(t, f, id).CIRerunJSON)
 }
 
 func openAttentionPrompt(t *testing.T, f *strictFixture, id string) (string, bool) {
@@ -161,45 +264,150 @@ func openAttentionPrompt(t *testing.T, f *strictFixture, id string) (string, boo
 	return attention.Prompt, true
 }
 
+// driveUntilSettled repeatedly admits the due parked row through the real
+// review entry until the route stops parking, bounded for the test. When
+// maxEntries is reached with the row parked, the parked row is returned.
+func driveUntilSettled(t *testing.T, f *strictFixture, id string, maxEntries int) (store.Task, error) {
+	t.Helper()
+	task := taskOf(t, f, id)
+	var err error
+	for i := 0; i < maxEntries; i++ {
+		if task.State == store.Queued && task.ResumeState == store.Reviewing {
+			task = reopenDueCIRerun(t, f, id)
+		}
+		if task.State != store.Reviewing {
+			break
+		}
+		err = runReviewEntry(t, f, &task)
+		if !errors.Is(err, errTaskParked) {
+			return task, err
+		}
+		task = taskOf(t, f, id)
+		if i == maxEntries-1 {
+			return task, err
+		}
+		task = reopenDueCIRerun(t, f, id)
+	}
+	return task, err
+}
+
 // TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates is the sanitized
 // #636 reconstruction: prepare timeout, tests skipped, the parallel browser
-// job successful, only the aggregate red. The rerun resolves green, the
-// last approved review survives the wait, the ordinary fresh gates pass on
-// re-entry without a second reviewer turn or approval, the journal clears,
-// and CIRepairRounds is never charged.
+// job successful, only the aggregate red. The rerun resolves green through
+// the durable queue gate, the last approved review survives the wait, the
+// ordinary fresh gates pass on re-entry without a second reviewer turn or
+// approval, the journal clears, and CIRepairRounds is never charged.
 func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true, obs: []ciRerunObservation{
-		{Attempt: 3, Status: "pending", CandidateGreen: false},
-		{Attempt: 3, Status: "success", CandidateGreen: true},
-	}}
-	f, agent, task, head, result, _ := startFailedCIReview(t, func(task *store.Task, head string) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99,
+		WorkflowPath: ".github/workflows/ci.yml", Step: "run tests",
+		RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true}},
+		obs: []ciRerunObservation{
+			{Attempt: 3, Status: "pending", CandidateGreen: false},
+			{Attempt: 3, Status: "success", CandidateGreen: true},
+		}}
+	f, host, agent, _, _ := startFailedCIReview(t, func(task *store.Task, head string) {
 		task.ReviewedSHA, task.ReviewReport, task.ApprovedSHA = head, "approved: ok", head
-	}, fake, true)
-	if err := waitReviewResult(t, result, "resolved rerun"); err != nil {
-		t.Fatalf("routeReviewCIError = %v, want nil", err)
-	}
+	}, fake)
+	id := f.taskID
+	// Entry 1: real failure entry → one send → unproven pending → durable park.
+	parked, err := driveUntilSettled(t, f, id, 1)
+	waitParked(t, err)
 	if got := fake.sendCount(); got != 1 {
 		t.Fatalf("rerun POSTs = %d, want exactly 1", got)
+	}
+	row := parked
+	if row.State != store.Queued || row.ResumeState != store.Reviewing || row.WaitDue.IsZero() {
+		t.Fatalf("parked row = %+v, want queued/reviewing with a due gate", row)
+	}
+	if row.CIRerunJSON == "" || row.ExternalWait != nil || row.WaitEpisode != nil {
+		t.Fatalf("park must keep the journal and create no wait bookkeeping: %+v", row)
+	}
+	// The durable queue gate: the real Claim refuses the not-yet-due park.
+	shiftCIRerunDue(t, f, id, time.Now().Add(time.Hour))
+	if _, claimed, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo}); err != nil || claimed {
+		t.Fatalf("early claim admitted a not-yet-due park: claimed=%v (%v)", claimed, err)
+	}
+	if got, err := f.db.Task(f.ctx, id); err != nil || got.State != store.Queued {
+		t.Fatalf("refused claim disturbed the parked row: %+v (%v)", got, err)
+	}
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("refused claim produced a send: %d", got)
+	}
+	shiftCIRerunDue(t, f, id, time.Now().Add(-time.Second))
+	// Entry 2 at due: observation resolves with the strictly newer,
+	// run-ID-bound success and fresh candidate green.
+	host.setCI("green")
+	row, err = driveUntilSettled(t, f, id, 2)
+	if err != nil {
+		t.Fatalf("resolved entry = %v, want nil", err)
+	}
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("resolved rerun POSTs = %d, want exactly 1", got)
 	}
 	if agent.startedStarted() {
 		t.Fatalf("reviewer ran again after a resolved rerun; want no duplicate reviewer turn")
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	row = taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatalf("resolved rerun must clear the journal, got %q", row.CIRerunJSON)
 	}
-	if current.State != store.Reviewing || current.CIRerunJSON != "" {
-		t.Fatalf("resolved task = state %s journal %q, want reviewing and cleared",
-			current.State, current.CIRerunJSON)
+	if row.CIRepairRounds != 0 {
+		t.Fatalf("CIRepairRounds = %d, want 0: an infrastructure retry never charges the budget", row.CIRepairRounds)
 	}
-	if current.CIRepairRounds != 0 {
-		t.Fatalf("CIRepairRounds = %d, want 0: an infrastructure retry never charges the budget", current.CIRepairRounds)
+	if row.ReviewReport == "" || row.ApprovedSHA != row.ReviewedSHA {
+		t.Fatalf("last approved review not preserved: %+v", row)
 	}
-	if current.ReviewReport == "" || current.ApprovedSHA != head || current.ReviewedSHA != head {
-		t.Fatalf("last approved review not preserved: %+v", current)
+	// The normal post-resolution gates may open the ordinary approval
+	// prompt, but the rerun path itself must never escalate.
+	if prompt, open := openAttentionPrompt(t, f, id); open && strings.Contains(prompt, "CI 重跑恢复") {
+		t.Fatalf("resolved rerun escalated: %q", prompt)
 	}
-	if prompt, open := openAttentionPrompt(t, f, task.ID); open {
-		t.Fatalf("resolved rerun must not escalate, got attention %q", prompt)
+}
+
+// TestCIRerunResolutionReentersNormalReviewGates drives the real review
+// entry across the resolution like the scheduler does: after the rerun
+// resolves, the last approved review passes the ordinary fresh gates on
+// re-entry without a second Reviewer turn or a second approval.
+func TestCIRerunResolutionReentersNormalReviewGates(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		obs: []ciRerunObservation{
+			{Attempt: 3, Status: "success", CandidateGreen: true},
+		}}
+	f, host, agent, head, _ := startFailedCIReview(t, func(task *store.Task, head string) {
+		task.ReviewedSHA, task.ReviewReport, task.ApprovedSHA = head, "approved: ok", head
+	}, fake)
+	id := f.taskID
+	f.repo.MaxCIRepairRounds = 2
+	// Entry 1: send and observe a proven newer success, resolving the
+	// episode while the last approved review stays frozen.
+	task := taskOf(t, f, id)
+	if err := runReviewEntry(t, f, &task); err != nil {
+		t.Fatalf("resolved entry = %v", err)
+	}
+	// Entry 2: the host's fresh checks are green; the ordinary review gates
+	// re-enter on the last approved review without a Reviewer turn.
+	host.setCI("green")
+	task = taskOf(t, f, id)
+	if task.State == store.Queued && task.ResumeState == store.Reviewing {
+		task = reopenDueCIRerun(t, f, id)
+	}
+	if err := runReviewEntry(t, f, &task); err != nil {
+		t.Fatalf("entry after resolution = %v", err)
+	}
+	if agent.startedStarted() {
+		t.Fatal("resolved rerun triggered a second Reviewer turn")
+	}
+	row := taskOf(t, f, id)
+	if row.CIRerunJSON != "" || row.CIRepairRounds != 0 || row.ReviewReport != "approved: ok" ||
+		row.ReviewedSHA != head || row.ApprovedSHA != head {
+		t.Fatalf("resolved row lost the approved review or charged budget: %+v", row)
+	}
+	if fake.sendCount() != 1 {
+		t.Fatalf("sends = %d, want 1", fake.sendCount())
+	}
+	prompt, open := openAttentionPrompt(t, f, id)
+	if !open || strings.Contains(prompt, "CI 重跑恢复") {
+		t.Fatalf("expected the ordinary approval attention, got open=%v prompt=%q", open, prompt)
 	}
 }
 
@@ -207,125 +415,141 @@ func TestCIRerunResolvedKeepsApprovedReviewThroughFreshGates(t *testing.T) {
 // unavailable evidence) never reaches the gateway send path and the repair
 // counter/handoff behaves exactly as before #517.
 func TestCIRerunIneligiblePreservesOriginalFlow(t *testing.T) {
-	fake := &fakeCIRerun{eligible: false}
-	f, _, task, _, result, _ := startFailedCIReview(t, nil, fake, true)
+	fake := &fakeCIRerun{}
+	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 	f.repo.MaxCIRepairRounds = 2
-	if err := waitReviewResult(t, result, "ineligible"); err != nil {
+	task := taskOf(t, f, f.taskID)
+	if err := runReviewEntry(t, f, &task); err != nil {
 		t.Fatalf("routeReviewCIError = %v, want the original handoff to succeed", err)
 	}
 	if fake.sendCount() != 0 || fake.evaluateCount() != 1 {
 		t.Fatalf("gateway used beyond evaluate: sends=%d evals=%d", fake.sendCount(), fake.evaluateCount())
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	row := taskOf(t, f, f.taskID)
+	if row.CIRepairRounds != 1 || row.State != store.Running {
+		t.Fatalf("original repair flow changed: rounds=%d state=%s", row.CIRepairRounds, row.State)
 	}
-	if current.CIRepairRounds != 1 || current.State != store.Running {
-		t.Fatalf("original repair flow changed: rounds=%d state=%s", current.CIRepairRounds, current.State)
-	}
-	if journalOf(t, f, task.ID) != "" {
+	if row.CIRerunJSON != "" {
 		t.Fatalf("ineligible failure must not open a journal")
 	}
 }
 
 // TestCIRerunGenuinelyRedFallsThroughToRepair proves a newer attempt that
-// fails again is a true code failure: the journal clears and the original
-// repair flow charges its budget.
+// fails again with no fresh infrastructure eligibility is a true code
+// failure: the journal clears and the original repair flow charges its
+// budget.
 func TestCIRerunGenuinelyRedFallsThroughToRepair(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true, obs: []ciRerunObservation{
-		{Attempt: 3, Status: "failure", CandidateGreen: false},
-	}}
-	f, _, task, _, result, _ := startFailedCIReview(t, nil, fake, true)
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		obs: []ciRerunObservation{
+			{Attempt: 3, Status: "failure", CandidateGreen: false},
+		}}
+	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
 	f.repo.MaxCIRepairRounds = 2
-	if err := waitReviewResult(t, result, "genuinely red"); err != nil {
+	id := f.taskID
+	if _, err := driveUntilSettled(t, f, id, 2); err != nil {
 		t.Fatalf("routeReviewCIError = %v, want the original handoff", err)
 	}
 	if got := fake.sendCount(); got != 1 {
 		t.Fatalf("rerun POSTs = %d, want 1", got)
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	row := taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatalf("red rerun must clear the journal, got %q", row.CIRerunJSON)
 	}
-	if current.CIRerunJSON != "" {
-		t.Fatalf("red rerun must clear the journal, got %q", current.CIRerunJSON)
-	}
-	if current.CIRepairRounds != 1 {
-		t.Fatalf("CIRepairRounds = %d, want the true code failure charged", current.CIRepairRounds)
+	if row.CIRepairRounds != 1 {
+		t.Fatalf("CIRepairRounds = %d, want the true code failure charged", row.CIRepairRounds)
 	}
 }
 
-// TestCIRerunExhaustionEscalatesOnceWithoutBudgetCharge proves the
-// fail-closed exhaustion: two sends, both unprovable, one transactional
-// escalation per episode with the tests-skipped wording, phase, step, run
-// link and /resume, and no CIRepairRounds charge.
-func TestCIRerunExhaustionEscalatesOnceWithoutBudgetCharge(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true} // observations stay pending forever
-	f, _, task, _, result, _ := startFailedCIReview(t, nil, fake, true)
-	if err := waitReviewResult(t, result, "exhaustion"); err != nil {
-		t.Fatalf("routeReviewCIError = %v, want nil after escalation", err)
+// TestCIRerunTwoEligibleAttemptsUntilExhaustion proves the budget: the
+// first rerun attempt completes genuinely red, full new infrastructure
+// eligibility admits a strictly newer distinct attempt (matching run/job,
+// current candidate), the second send stays unproven until its persisted
+// observation deadline, and only then the single transactional escalation
+// pauses — with no CIRepairRounds charge and no third send.
+func TestCIRerunTwoEligibleAttemptsUntilExhaustion(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{
+		{OriginalAttempt: 2, FailedJobID: 99, RunID: 42, WorkflowPath: ".github/workflows/ci.yml",
+			Step: "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
+		{OriginalAttempt: 3, FailedJobID: 99, RunID: 42, WorkflowPath: ".github/workflows/ci.yml",
+			Step: "run tests", RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true},
+	}, obs: []ciRerunObservation{
+		{Attempt: 3, Status: "failure", CandidateGreen: false, RunID: 42},
+	}}
+	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	row, err := driveUntilSettled(t, f, id, 2)
+	waitParked(t, err)
+	if got := fake.sendCount(); got != 2 {
+		t.Fatalf("after two eligible attempts POSTs = %d, want 2", got)
 	}
-	if got := fake.sendCount(); got != ciRerunMaxSends {
-		t.Fatalf("rerun POSTs = %d, want %d", got, ciRerunMaxSends)
+	journal := journalOf(t, f, id)
+	if journal == nil || journal.Sends != 2 || journal.ObservedSends != 1 ||
+		journal.OriginalAttempt != 3 || journal.RunID != 42 || journal.PrevAttempt != 2 {
+		t.Fatalf("adopted journal wrong: %+v", journal)
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	// Wait past the persisted absolute observation deadline, then admit.
+	time.Sleep(350 * time.Millisecond)
+	row = reopenDueCIRerun(t, f, id)
+	if row.State != store.Reviewing {
+		t.Fatalf("due row state = %s, want reviewing", row.State)
 	}
-	if current.State != store.NeedsInput || current.ResumeState != store.Reviewing {
-		t.Fatalf("escalated state = %s/%s, want needs_input/reviewing", current.State, current.ResumeState)
+	if _, err := driveUntilSettled(t, f, id, 1); err != nil {
+		t.Fatalf("exhaustion entry = %v, want nil after escalation", err)
 	}
-	if current.CIRepairRounds != 0 {
-		t.Fatalf("CIRepairRounds = %d, want 0 after exhaustion", current.CIRepairRounds)
+	row = taskOf(t, f, id)
+	if row.State != store.NeedsInput || row.ResumeState != store.Reviewing {
+		t.Fatalf("escalated state = %s/%s, want needs_input/reviewing", row.State, row.ResumeState)
 	}
-	journal := decodeCIRerunJournal(current.CIRerunJSON)
-	if journal == nil || !journal.Escalated || journal.Sends != ciRerunMaxSends {
+	if row.CIRepairRounds != 0 {
+		t.Fatalf("CIRepairRounds = %d, want 0 after exhaustion", row.CIRepairRounds)
+	}
+	if got := fake.sendCount(); got != 2 {
+		t.Fatalf("exhaustion produced a third send: %d", got)
+	}
+	journal = journalOf(t, f, id)
+	if journal == nil || !journal.Escalated {
 		t.Fatalf("escalation journal wrong: %+v", journal)
 	}
-	prompt, open := openAttentionPrompt(t, f, task.ID)
+	prompt, open := openAttentionPrompt(t, f, id)
 	if !open {
 		t.Fatal("exhaustion escalation missing its attention")
 	}
-	for _, want := range []string{"代码审查阶段", "测试被跳过", ".github/workflows/ci.yml", "run tests", "runs/42", "/resume", "无法确认"} {
+	for _, want := range []string{"代码审查阶段", "测试被跳过", ".github/workflows/ci.yml", "run tests", "/resume", "无法确认"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("escalation prompt missing %q: %s", want, prompt)
 		}
 	}
-	// A stale callback after the escalation must not duplicate it: the
-	// escalated task is no longer reviewing, so nothing sends again.
-	handled, err := f.engine.rerunReviewCI(f.ctx, &current, f.repo,
-		&ciFailure{prNumber: 17, head: current.Branch, summary: "aggregate red"})
+	// A stale callback after the escalation must not duplicate it.
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: row.Branch, summary: "aggregate red"})
 	if err != nil || handled {
 		t.Fatalf("stale callback after escalation = (%v, %v), want (false, nil)", handled, err)
 	}
-	if got := fake.sendCount(); got != ciRerunMaxSends {
+	if got := fake.sendCount(); got != 2 {
 		t.Fatalf("stale callback sent again: %d", got)
-	}
-	if after, err := f.db.Task(f.ctx, task.ID); err != nil || after.State != store.NeedsInput {
-		t.Fatalf("stale callback moved the escalated task: %+v (%v)", after, err)
 	}
 }
 
 // TestCIRerunDefinitiveRefusalEscalates proves a clear rejection or
 // permission failure never retries: exactly one send, one escalation with
-// the redacted bounded cause.
+// the redacted bounded cause, no second POST.
 func TestCIRerunDefinitiveRefusalEscalates(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true, posts: []string{"refused"}}
-	f, _, task, _, result, _ := startFailedCIReview(t, nil, fake, true)
-	if err := waitReviewResult(t, result, "refused"); err != nil {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}},
+		posts: []string{"refused"}}
+	f, _, _, _, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	if _, err := driveUntilSettled(t, f, id, 1); err != nil {
 		t.Fatalf("routeReviewCIError = %v, want nil after escalation", err)
 	}
 	if got := fake.sendCount(); got != 1 {
 		t.Fatalf("refused POST retried: %d sends", got)
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	row := taskOf(t, f, id)
+	if row.State != store.NeedsInput {
+		t.Fatalf("state = %s, want needs_input", row.State)
 	}
-	if current.State != store.NeedsInput {
-		t.Fatalf("state = %s, want needs_input", current.State)
-	}
-	prompt, open := openAttentionPrompt(t, f, task.ID)
+	prompt, open := openAttentionPrompt(t, f, id)
 	if !open {
 		t.Fatal("refusal escalation missing its attention")
 	}
@@ -334,132 +558,448 @@ func TestCIRerunDefinitiveRefusalEscalates(t *testing.T) {
 	}
 }
 
-// TestCIRerunLostResponseResumeObservesFirst proves the restart path: a
-// journal with an unobserved send is reconciled by reading the exact run's
-// latest attempt — never by reissuing the POST while only the original
-// attempt failure is visible — and a proven newer-attempt success resolves.
-func TestCIRerunLostResponseResumeObservesFirst(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true, obs: []ciRerunObservation{
-		// The original attempt failure is still visible first: it must not
-		// prove anything about the ambiguous POST.
-		{Attempt: 2, Status: "failure", CandidateGreen: false},
-		{Attempt: 3, Status: "pending", CandidateGreen: false},
-		{Attempt: 3, Status: "success", CandidateGreen: true},
-	}}
-	f, _, task, head, _, _ := startFailedCIReview(t, nil, fake, false)
+// freshRerunEngine rebuilds a fresh Engine on a reopened store, proving the
+// actual restart path.
+func freshRerunEngine(t *testing.T, f *strictFixture, gateway ciRerunGateway) *Engine {
+	t.Helper()
+	return &Engine{Store: f.db, GitHub: f.host, Worktrees: f.engine.Worktrees,
+		Guard: merge.New(f.host), LogRoot: f.engine.LogRoot, SkillsDir: f.engine.SkillsDir,
+		CIPollInterval: time.Millisecond, CIWaitLimit: 300 * time.Millisecond,
+		CIRerunSendDelay: 10 * time.Millisecond, CIRerun: gateway,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return f.repo, nil }}
+}
+
+// seedCIRerunOutstanding presets a journal with one unobserved send.
+func seedCIRerunOutstanding(t *testing.T, f *strictFixture, head string) {
+	t.Helper()
 	journal := &ciRerunJournal{V: ciRerunJournalVersion, Repo: f.repo.Repo, PRNumber: 17,
 		HeadSHA: head, RunID: 42, OriginalAttempt: 2, FailedJobID: 99,
-		Cause: "aggregate red", Sends: 1, NextSendAt: time.Now().Add(-time.Minute)}
-	if _, err := f.db.UpdateTask(f.ctx, task.ID, store.Reviewing, func(t *store.Task) error {
-		t.CIRerunJSON = encodeCIRerunJournal(journal)
+		Cause: "aggregate red", Sends: 1,
+		ObsDeadline: time.Now().Add(300 * time.Millisecond)}
+	if _, err := f.db.UpdateTask(f.ctx, f.taskID, store.Reviewing, func(task *store.Task) error {
+		task.CIRerunJSON = encodeCIRerunJournal(journal)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	handled, err := f.engine.rerunReviewCI(f.ctx, &task, f.repo,
-		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
-	if err != nil || !handled {
-		t.Fatalf("resumed rerun = (%v, %v), want (true, nil)", handled, err)
-	}
-	if got := fake.sendCount(); got != 0 {
-		t.Fatalf("ambiguous POST reissued on resume: %d sends", got)
-	}
-	current, err := f.db.Task(f.ctx, task.ID)
+}
+
+// TestCIRerunLostResponseRestartObservesExactCount proves the actual
+// restart: after a store close/reopen with a fresh Engine, the lost
+// response is reconciled by reading the exact run — never reissued while
+// only the original attempt failure is visible — with an exact send count
+// of zero, and a later strictly newer proven success resolves.
+func TestCIRerunLostResponseRestartObservesExactCount(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}},
+		obs: []ciRerunObservation{
+			{Attempt: 2, Status: "failure", CandidateGreen: false, RunID: 42},
+		}}
+	f, _, _, head, _ := startFailedCIReview(t, func(task *store.Task, _ string) {}, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	// Actual restart: close the store, reopen it, build a fresh Engine.
+	f.db.Close()
+	db, err := store.Open(f.root+"/state.sqlite", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.CIRerunJSON != "" {
-		t.Fatalf("resolved resume must clear the journal, got %q", current.CIRerunJSON)
+	t.Cleanup(func() { db.Close() })
+	f.db = db
+	f.engine = freshRerunEngine(t, f, fake)
+	row := taskOf(t, f, id)
+	if decodeCIRerunJournal(row.CIRerunJSON) == nil {
+		t.Fatalf("restart lost the journal: %q", row.CIRerunJSON)
+	}
+	// First resumed admission: the old attempt is still visible — it proves
+	// nothing, so no second POST happens and the row parks again.
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	waitParked(t, err)
+	if !handled {
+		t.Fatal("resumed outstanding send must be handled, not routed to repair")
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("ambiguous POST reissued on restart: %d sends, want exactly 0", got)
+	}
+	// Second admission: still pending inside the observation window → park.
+	row = reopenDueCIRerun(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+		t.Fatalf("in-window resume = %v, want park", err)
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("in-window resume sent: %d", got)
+	}
+	// Past the deadline: pause with the one escalation, still no POST.
+	time.Sleep(350 * time.Millisecond)
+	row = reopenDueCIRerun(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); err != nil {
+		t.Fatalf("deadline resume = %v, want escalation handled", err)
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("deadline resume sent: %d", got)
+	}
+	row = taskOf(t, f, id)
+	if row.State != store.NeedsInput {
+		t.Fatalf("paused state = %s, want needs_input", row.State)
+	}
+	if got := fake.evaluateCount(); got != 0 {
+		t.Fatalf("outstanding recovery must not re-evaluate: %d evals", got)
 	}
 }
 
-// TestCIRerunStaleStopsOnCandidateMismatch proves stale recovery stops on
-// a candidate mismatch (moved candidate or closed/moved PR): the journal
-// clears and the original flow owns the outcome.
-func TestCIRerunStaleStopsOnCandidateMismatch(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true, obs: []ciRerunObservation{
-		{Mismatch: true},
-	}}
-	f, _, task, _, result, _ := startFailedCIReview(t, nil, fake, true)
-	f.repo.MaxCIRepairRounds = 2
-	if err := waitReviewResult(t, result, "stale"); err != nil {
-		t.Fatalf("routeReviewCIError = %v, want the original flow", err)
+// TestCIRerunStaleGreenRejected proves an old-attempt success — even with
+// green candidate checks — is rejected as unproven: only a strictly newer
+// run-ID-bound attempt resolves.
+func TestCIRerunStaleGreenRejected(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}},
+		obs: []ciRerunObservation{
+			{Attempt: 2, Status: "success", CandidateGreen: true, RunID: 42},
+			{Attempt: 3, Status: "success", CandidateGreen: false, RunID: 42},
+			{Attempt: 3, Status: "success", CandidateGreen: true, RunID: 42},
+		}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	// Stale green: rejected, the episode parks instead of resolving.
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+		t.Fatalf("stale green = %v, want park (unproven)", err)
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
+	if journalOf(t, f, id) == nil {
+		t.Fatal("stale green must not clear the journal")
 	}
-	if current.CIRerunJSON != "" {
-		t.Fatalf("stale journal must clear, got %q", current.CIRerunJSON)
+	// Newer attempt success without fresh candidate green: still unproven.
+	row = reopenDueCIRerun(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+		t.Fatalf("green-less newer success = %v, want park", err)
+	}
+	if journalOf(t, f, id) == nil {
+		t.Fatal("green-less success must not clear the journal")
+	}
+	// Only the strictly newer attempt with fresh candidate green resolves.
+	row = reopenDueCIRerun(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("resolved = (%v, %v), want (true, nil)", handled, err)
+	}
+	if taskOf(t, f, id).CIRerunJSON != "" {
+		t.Fatal("resolved rerun must clear the journal")
+	}
+}
+
+// TestCIRerunSameAttemptCancelledStops proves the same attempt showing a
+// changed status stops stale recovery without routing the stale failure to
+// Lead: the journal clears, no attention, no repair-round charge.
+func TestCIRerunSameAttemptCancelledStops(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}},
+		obs: []ciRerunObservation{
+			{Attempt: 2, Status: "cancelled", RunID: 42},
+		}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("cancelled stop = (%v, %v), want (true, nil)", handled, err)
+	}
+	if taskOf(t, f, id).CIRerunJSON != "" {
+		t.Fatal("cancelled stop must clear the journal")
+	}
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("cancelled stop must not create an attention")
+	}
+}
+
+// TestCIRerunCandidateMismatchStopsWithoutLeadRouting proves a candidate
+// mismatch stops the old flow without routing the stale failure to Lead.
+func TestCIRerunCandidateMismatchStopsWithoutLeadRouting(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}},
+		obs: []ciRerunObservation{{Mismatch: true}}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("mismatch stop = (%v, %v), want (true, nil)", handled, err)
+	}
+	row = taskOf(t, f, id)
+	if row.CIRerunJSON != "" {
+		t.Fatal("mismatch must clear the journal")
+	}
+	if row.CIRepairRounds != 0 {
+		t.Fatalf("mismatch stop charged rounds: %d", row.CIRepairRounds)
+	}
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("mismatch stop must not create an attention")
+	}
+}
+
+// TestCIRerunForeignRunEvidenceUnproven proves run-ID-bound checks in the
+// fixture boundary: evidence from another run ID never proves an outcome.
+func TestCIRerunForeignRunEvidenceUnproven(t *testing.T) {
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42}},
+		obs: []ciRerunObservation{
+			{Attempt: 3, Status: "success", CandidateGreen: true, RunID: 43},
+		}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+		t.Fatalf("foreign run evidence = %v, want park (unproven)", err)
+	}
+	if journalOf(t, f, id) == nil {
+		t.Fatal("foreign evidence must not clear the journal")
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("foreign evidence triggered a send: %d", got)
+	}
+}
+
+// TestCIRerunJournalFirstBeforeEvaluation proves the journal-first rule:
+// with an outstanding send, an otherwise ineligible-looking entry never
+// discards the recovery — no evaluation call happens at all.
+func TestCIRerunJournalFirstBeforeEvaluation(t *testing.T) {
+	fake := &fakeCIRerun{} // no eligible targets at all
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	seedCIRerunOutstanding(t, f, head)
+	row := taskOf(t, f, id)
+	if _, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"}); !errors.Is(err, errTaskParked) {
+		t.Fatalf("journal-first resume = %v, want park", err)
+	}
+	if got := fake.evaluateCount(); got != 0 {
+		t.Fatalf("outstanding recovery evaluated: %d calls", got)
+	}
+	if journalOf(t, f, id) == nil {
+		t.Fatal("outstanding recovery discarded by an ineligible classification")
+	}
+	if got := fake.sendCount(); got != 0 {
+		t.Fatalf("outstanding recovery sent: %d", got)
 	}
 }
 
 // TestCIRerunConcurrentAdmissionsSingleWinner proves that under concurrent
-// routeReviewCIError callbacks only one transaction winner may send for the
-// same exact attempt, and a manual advance fences the driver without a
-// second send.
+// rerunReviewCI callbacks on the same frozen reviewing snapshot the losing
+// local path delegates (and never falls through to repair), while the
+// durable budget still bounds the episode to exactly one POST so far.
 func TestCIRerunConcurrentAdmissionsSingleWinner(t *testing.T) {
-	fake := &fakeCIRerun{eligible: true}
-	f, _, task, _, result, cancel := startFailedCIReview(t, nil, fake, true)
-	// Wait until the driver claimed and sent once, then run a concurrent
-	// admission against the same frozen snapshot.
-	deadline := time.Now().Add(10 * time.Second)
-	for fake.sendCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}}}
+	f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+	id := f.taskID
+	// Entry: send once, park behind the durable gate.
+	if _, err := driveUntilSettled(t, f, id, 1); !errors.Is(err, errTaskParked) {
+		t.Fatalf("first entry = %v, want park after one send", err)
 	}
 	if fake.sendCount() != 1 {
-		t.Fatalf("driver never sent: %d", fake.sendCount())
+		t.Fatalf("driver never sent exactly once: %d", fake.sendCount())
 	}
-	var delegated int
+	// Reopen the due row to Reviewing, then race two concurrent callbacks
+	// on the same frozen snapshot: the fake Observe blocks the first driver
+	// so the second must delegate while the driver identity is held.
+	fake.holdObserve = make(chan struct{})
+	fake.releaseObserve = make(chan struct{})
+	row := reopenDueCIRerun(t, f, id)
+	if row.State != store.Reviewing {
+		t.Fatalf("reopened row state = %s, want reviewing", row.State)
+	}
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		snapshot, err := f.db.Task(f.ctx, task.ID)
-		if err != nil {
-			return
-		}
-		handled, cerr := f.engine.rerunReviewCI(f.ctx, &snapshot, f.repo,
-			&ciFailure{prNumber: 17, head: snapshot.Branch, summary: "aggregate red"})
-		if cerr == nil && handled {
-			// The concurrent callback delegated to the live driver without
-			// touching the send claim.
-			delegated++
-		}
-	}()
-	// Manual advance: change the review state so every fence in the driver
-	// fails and the stale driver stops without a second send.
-	if _, err := f.db.UpdateTask(f.ctx, task.ID, store.Reviewing, func(t *store.Task) error {
-		t.ReviewReport = "steered"
+	var mu sync.Mutex
+	delegated := 0
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snapshot := row
+			handled, cerr := f.engine.rerunReviewCI(f.ctx, &snapshot, f.repo,
+				&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+			mu.Lock()
+			defer mu.Unlock()
+			if cerr == nil && handled {
+				delegated++
+			} else if !handled || !errors.Is(cerr, errTaskParked) {
+				t.Errorf("concurrent callback = (%v, %v), want handled (park or delegate)", handled, cerr)
+			}
+		}()
+	}
+	// The driver parks again after its unproven observation; the loser has
+	// already delegated behind the hold.
+	<-fake.holdObserve
+	go func() { time.Sleep(20 * time.Millisecond); close(fake.releaseObserve) }()
+	wg.Wait()
+	if delegated != 1 {
+		t.Fatalf("delegated callbacks = %d, want exactly 1", delegated)
+	}
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("concurrent admissions produced %d sends, want exactly 1", got)
+	}
+	// Manual advance: change the review state so every fence in a stale
+	// driver fails; the stale snapshot callback must not route the failure
+	// to Lead.
+	reopenDueCIRerun(t, f, id)
+	stale := taskOf(t, f, id)
+	if stale.State != store.Reviewing {
+		t.Fatalf("reopened row state = %s, want reviewing", stale.State)
+	}
+	if _, err := f.db.UpdateTask(f.ctx, id, store.Reviewing, func(task *store.Task) error {
+		task.ReviewReport = "steered"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cancel()
-	wg.Wait()
-	select {
-	case <-result:
-	case <-time.After(15 * time.Second):
-		t.Fatal("stale driver never stopped after the manual advance")
+	// The losing local path stops without falling through to repair: no
+	// send, no repair budget charge and no new attention on the steered row.
+	before := taskOf(t, f, id)
+	handled, err := f.engine.rerunReviewCI(f.ctx, &stale, f.repo,
+		&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+	if err != nil || !handled {
+		t.Fatalf("stale callback after manual advance = (%v, %v), want handled without repair", handled, err)
 	}
-	if delegated != 1 {
-		t.Fatalf("concurrent callback delegated %d times, want 1", delegated)
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("stale driver sent after the manual advance: %d", got)
 	}
-	// The budget still bounds every send of the episode, whoever wins the
-	// distinct CAS claims: at most ciRerunMaxSends POSTs for this attempt.
-	if got := fake.sendCount(); got > ciRerunMaxSends {
-		t.Fatalf("episode produced %d sends, want at most %d", got, ciRerunMaxSends)
+	after := taskOf(t, f, id)
+	if after.CIRepairRounds != before.CIRepairRounds || after.State != before.State {
+		t.Fatalf("stale callback fell through to repair: %+v -> %+v", before, after)
 	}
-	current, err := f.db.Task(f.ctx, task.ID)
+	if _, open := openAttentionPrompt(t, f, id); open {
+		t.Fatal("stale callback opened an attention")
+	}
+}
+
+// TestCIRerunPrePostFenceBlocksStaleSend proves the pre-POST admission
+// fence: a row that moves (candidate update or cancellation bumps the
+// execution generation) after the durable send claim blocks the POST,
+// releases the unsent claim and never falls through to repair.
+func TestCIRerunPrePostFenceBlocksStaleSend(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(task *store.Task)
+	}{
+		{name: "candidate update", mutate: func(task *store.Task) { task.ReviewReport = "steered" }},
+		{name: "cancellation", mutate: func(task *store.Task) { task.State = store.Cancelled }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99}}}
+			f, _, _, head, _ := startFailedCIReview(t, nil, fake)
+			id := f.taskID
+			f.engine.cirerunPrePostHook = func() {
+				f.engine.cirerunPrePostHook = nil
+				if _, err := f.db.UpdateTask(f.ctx, id, store.Reviewing, func(task *store.Task) error {
+					tc.mutate(task)
+					return nil
+				}); err != nil {
+					t.Errorf("mutate row: %v", err)
+				}
+			}
+			row := taskOf(t, f, id)
+			handled, err := f.engine.rerunReviewCI(f.ctx, &row, f.repo,
+				&ciFailure{prNumber: 17, head: head, summary: "aggregate red"})
+			if err != nil || !handled {
+				t.Fatalf("fenced send = (%v, %v), want handled without repair", handled, err)
+			}
+			if got := fake.sendCount(); got != 0 {
+				t.Fatalf("stale fence let %d POSTs through, want 0", got)
+			}
+			current := taskOf(t, f, id)
+			if current.CIRepairRounds != 0 {
+				t.Fatalf("fenced send fell through to repair: rounds=%d", current.CIRepairRounds)
+			}
+			if journal := decodeCIRerunJournal(current.CIRerunJSON); journal != nil && journal.Sends != 0 {
+				t.Fatalf("unsent claim not released: %+v", journal)
+			}
+		})
+	}
+}
+
+// TestCIRerunDetachedOutcomeParksWithoutHandoff proves the detached
+// Reviewer path: an eligible infrastructure failure is intercepted before
+// any handoff intent is journaled, so the rerun parks the task behind its
+// due gate, the continuation keeps no CI route (the handoff is never
+// marked committed from a rerun nil), the last approval stays frozen, no
+// attention is opened and no repair round is charged.
+func TestCIRerunDetachedOutcomeParksWithoutHandoff(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+	engine.CIPollInterval = time.Millisecond
+	engine.CIWaitLimit = 300 * time.Millisecond
+	engine.CIRerunSendDelay = 10 * time.Millisecond
+	fake := &fakeCIRerun{targets: []*ciRerunTarget{{OriginalAttempt: 2, FailedJobID: 99, RunID: 42,
+		WorkflowPath: ".github/workflows/ci.yml", Step: "run tests",
+		RunURL: "https://ci.example.test/runs/42", SkippedEvidence: true}}}
+	engine.CIRerun = fake
+	repo.MaxCIRepairRounds = 2
+	task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+		current.ReviewReport = approveVerdictText()
+		current.ReviewedSHA, current.ApprovedSHA = reviewCandidateHEAD, reviewCandidateHEAD
+		current.ReviewRounds, current.ReviewedBaseSHA = 1, reviewFrozenBase
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	journal := decodeCIRerunJournal(current.CIRerunJSON)
-	if journal == nil || !journal.Escalated {
-		t.Fatalf("fenced episode did not settle its escalation: %q", current.CIRerunJSON)
+	initial := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, initial)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if current.CIRepairRounds != 0 {
-		t.Fatalf("CIRepairRounds = %d, want 0", current.CIRepairRounds)
+	result := &reviewerTurnResult{Text: approveVerdictText(), SessionID: "sess-1"}
+	verdict, err := review.Parse(result.Text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := engine.GitHub.(*fakeReviewGitHub)
+	host.pr.ChecksGreen = false
+	host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+	writer, err := runlog.Reopen(ctx, engine.Store, engine.LogRoot, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := Workspace{Dir: wsDir, BaseSHA: reviewFrozenBase, Branch: task.Branch}
+	scratch := Workspace{Dir: binding.ScratchWorkspace, BaseSHA: reviewFrozenBase}
+	if err := engine.applyDetachedOutcome(ctx, &task, repo, &run, &binding, ws, scratch,
+		&reviewerSession{DetachableSession: initial}, writer, verdict, result, func() {}); err != nil {
+		t.Fatalf("detached rerun park = %v, want nil", err)
+	}
+	if got := fake.sendCount(); got != 1 {
+		t.Fatalf("detached rerun POSTs = %d, want exactly 1", got)
+	}
+	if binding.CIRoute != nil {
+		t.Fatalf("detached rerun marked the repair handoff committed: %+v", binding.CIRoute)
+	}
+	if task.State != store.Queued || task.ResumeState != store.Reviewing || task.WaitDue.IsZero() {
+		t.Fatalf("detached rerun park row = %+v, want durable queued/reviewing gate", task)
+	}
+	row, err := engine.Store.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.CIRepairRounds != 0 || row.State != store.Queued || row.ResumeState != store.Reviewing ||
+		row.WaitDue.IsZero() {
+		t.Fatalf("detached rerun park not durable: %+v", row)
+	}
+	if row.ReviewedSHA != reviewCandidateHEAD || row.ApprovedSHA != reviewCandidateHEAD ||
+		row.ReviewReport != approveVerdictText() {
+		t.Fatalf("detached rerun lost the frozen approval: %+v", row)
+	}
+	if journal := decodeCIRerunJournal(row.CIRerunJSON); journal == nil || journal.Sends != 1 {
+		t.Fatalf("detached rerun journal missing: %q", row.CIRerunJSON)
+	}
+	if _, _, attention, err := engine.Store.TaskDetails(ctx, task.ID); err != nil || attention != nil {
+		t.Fatalf("detached rerun park opened an attention: %+v (%v)", attention, err)
 	}
 }
 

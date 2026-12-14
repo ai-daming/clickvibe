@@ -483,6 +483,7 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 	if verdict.Decision == review.Approve {
 		notify()
 	}
+	rerunHandled := false
 	if err := e.completeReviewBound(ctx, task, repo, ws, binding.CandidateHEAD, binding.FrozenBase,
 		binding.PRDigest, binding.IssueDigest, verdict, result.Text, run.ID); err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
@@ -493,7 +494,7 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		// the task row durable in its next state and falls through to the
 		// run finalization tail; the detached handoff is never marked
 		// committed merely because the rerun path returned nil.
-		handled, rerunErr := e.rerunReviewCI(ctx, task, repo, err)
+		handled, rerunErr := e.rerunReviewCIHandled(ctx, task, repo, err)
 		if rerunErr != nil {
 			return rerunErr
 		}
@@ -558,6 +559,14 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		}
 		// handled by the #517 rerun orchestration: fall through to the
 		// durable run finalization tail with no handoff committed.
+		rerunHandled = true
+	}
+	if rerunHandled {
+		// The rerun path owns the durable row (possibly parked behind its
+		// due gate): refresh so the successor does not re-run a queued task.
+		if current, ferr := e.Store.Task(ctx, task.ID); ferr == nil {
+			*task = current
+		}
 	}
 	// Durable review state: finish the existing run row.
 	if run.Status == "starting" || run.Status == "running" {
@@ -1117,7 +1126,7 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 		// failure before any handoff intent is journaled; a handled outcome
 		// clears the cause so the resumed intent stays uncommitted and the
 		// task continues from its durable row.
-		handled, rerunErr := e.rerunReviewCI(ctx, &task, repo, cause)
+		handled, rerunErr := e.rerunReviewCIHandled(ctx, &task, repo, cause)
 		if rerunErr != nil {
 			return rerunErr
 		}
