@@ -108,16 +108,13 @@ type WaitEpisode struct {
 	NoticeAt      time.Time `json:"notice_at"`
 	PeerWait      bool      `json:"peer_wait,omitempty"`
 	NoticeGithub  string    `json:"notice_github,omitempty"`
-}
-
-// RetryAttempts reports the durable budget of the review model-wait
-// episode (issue #516): the recorded park count when the episode names the
-// reviewer cause, zero for any other episode or none.
-func (e *WaitEpisode) RetryAttempts() int {
-	if e == nil || e.CauseKey != "reviewer_rate_limit" {
-		return 0
-	}
-	return e.Attempts
+	// ModelRetryAttempts and ModelFirstFailedAt carry the independent
+	// Reviewer's temporary model-limit budget (issue #516) across parks:
+	// a generic park — including an unrelated GitHub wait between two model
+	// failures — preserves them, so the bounded model retry deadline and
+	// attempt count survive restarts, admissions and intervening waits.
+	ModelRetryAttempts int       `json:"model_retry_attempts,omitempty"`
+	ModelFirstFailedAt time.Time `json:"model_first_failed_at,omitempty"`
 }
 
 // WaitNoticeGithubCommentID returns the delivered GitHub comment id
@@ -351,6 +348,8 @@ func (tx *Tx) ParkExternalWait(expected Task, park ExternalWaitPark) (Task, erro
 		episode.FirstFailedAt = previous.FirstFailedAt
 		episode.NoticeAt = previous.NoticeAt
 		episode.NoticeGithub = previous.NoticeGithub
+		episode.ModelRetryAttempts = previous.ModelRetryAttempts
+		episode.ModelFirstFailedAt = previous.ModelFirstFailedAt
 	} else {
 		episode.FirstFailedAt = park.FailedAt
 	}
@@ -423,12 +422,14 @@ func (tx *Tx) ParkExternalWaitReview(expected Task, park ExternalWaitParkReview,
 	}
 	next := boundWaitCause(park.Reason)
 	episode := WaitEpisode{
-		Class:         WaitClassWaitable,
-		CauseKey:      "reviewer_rate_limit",
-		Reason:        next,
-		Phase:         Reviewing,
-		Attempts:      attempts + 1,
-		FirstFailedAt: park.FailedAt,
+		Class:              WaitClassWaitable,
+		CauseKey:           "reviewer_rate_limit",
+		Reason:             next,
+		Phase:              Reviewing,
+		Attempts:           attempts + 1,
+		FirstFailedAt:      park.FailedAt,
+		ModelRetryAttempts: attempts + 1,
+		ModelFirstFailedAt: park.FailedAt,
 	}
 	overlay := ExternalWait{
 		Phase:         Reviewing,

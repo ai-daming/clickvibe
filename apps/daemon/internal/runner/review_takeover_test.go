@@ -651,7 +651,8 @@ func TestReviewerRateLimitExhaustionUpgradesOnce(t *testing.T) {
 	if _, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
 		current.WaitEpisode = &store.WaitEpisode{Class: store.WaitClassWaitable,
 			CauseKey: "reviewer_rate_limit", Reason: "429", Phase: store.Reviewing,
-			Attempts: 3, FirstFailedAt: spent}
+			Attempts: 3, FirstFailedAt: spent,
+			ModelRetryAttempts: 3, ModelFirstFailedAt: spent}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -667,10 +668,28 @@ func TestReviewerRateLimitExhaustionUpgradesOnce(t *testing.T) {
 		attention == nil || attention.Kind != store.AttentionReviewTakeover {
 		t.Fatalf("exhaustion did not park for takeover: %+v, %+v (%v)", current, attention, err)
 	}
-	detail := attention.ReviewRetryTakeoverDetail()
-	if detail == nil || detail.Attempts != 3 || !strings.Contains(detail.Reason, "3") ||
-		!strings.Contains(attention.Prompt, "3") || strings.Contains(attention.Prompt, "fixture-secret") {
+	// The upgrade reuses the ordinary review_takeover_v1 shape, so the
+	// existing HITL submission and API handling accept it unchanged.
+	detail := attention.ReviewTakeover()
+	if detail == nil || detail.Reason != attention.ReviewTakeover().Reason ||
+		!strings.Contains(detail.Reason, "3") || !strings.Contains(attention.Prompt, "3") ||
+		!strings.Contains(attention.Prompt, "Submit an independent verdict in the Web Console or reply to the Lead.") ||
+		strings.Contains(attention.Prompt, "fixture-secret") {
 		t.Fatalf("upgrade attention lost the attempted-retry evidence: %+v %q", detail, attention.Prompt)
+	}
+	binding := detail.ReviewBinding
+	submission := store.ReviewSubmission{ReviewBinding: binding, AttentionID: attention.ID,
+		Revision: attention.Revision, Verdict: "pass"}
+	if _, err := store.ParseReviewSubmission(mustJSON(t, submission)); err != nil {
+		t.Fatalf("ordinary takeover submission refused the upgrade attention: %v", err)
+	}
+	if !submission.Matches(current, *attention) {
+		d := attention.ReviewTakeover()
+		t.Fatalf("ordinary HITL matching refused the upgrade attention: task(rev=%d gen=%d state=%s resume=%s base=%s eff=%s revsha=%q) att(id=%d rev=%d) sub(rev=%d att=%d bind=%+v detail=%+v)",
+			current.Revision, current.ExecutionGeneration, current.State, current.ResumeState,
+			current.ReviewedBaseSHA, current.EffectiveBaseBranch, current.ReviewedSHA,
+			attention.ID, attention.Revision, submission.Revision, submission.AttentionID,
+			submission.ReviewBinding, d.ReviewBinding)
 	}
 	if current.WaitEpisode != nil {
 		t.Fatalf("upgrade left the episode alive, the budget could restart: %+v", current.WaitEpisode)
@@ -752,7 +771,7 @@ func TestReviewerHintBeyondDeadlineUpgrades(t *testing.T) {
 	}
 	current, _, attention, err := engine.Store.TaskDetails(ctx, task.ID)
 	if err != nil || current.State != store.NeedsInput || attention == nil ||
-		attention.ReviewRetryTakeoverDetail() == nil || current.WaitEpisode != nil {
+		attention.ReviewTakeover() == nil || current.WaitEpisode != nil {
 		t.Fatalf("long explicit hint did not hand off: %+v, %+v (%v)", current, attention, err)
 	}
 }
@@ -831,5 +850,165 @@ func TestReviewerRateLimitParkedCancellable(t *testing.T) {
 	if err != nil || current.State != store.Cancelled || current.WaitEpisode != nil ||
 		current.ExternalWait != nil || !current.WaitDue.IsZero() {
 		t.Fatalf("parked wait was not cancellable: %+v (%v)", current, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// fixtureTypedLimit carries the typed temporary-model-failure
+// classification with NO provider schedule — the zero not-before is "no
+// hint", not "no typed limit" — so the bounded backoff alone applies.
+type fixtureTypedLimit struct{}
+
+func (fixtureTypedLimit) Error() string {
+	return "Request rejected (429) · [1302] 您的账户已达到速率限制"
+}
+
+func (fixtureTypedLimit) ReviewerRetryNotBefore() time.Time { return time.Time{} }
+
+// A zero provider hint still parks: the typed classification is what
+// routes the terminal turn into the model-wait settle path, the hint only
+// floors the wait.
+func TestReviewerZeroHintTypedLimitParks(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	engine.Worktrees = takeoverWorktrees{engine.Worktrees.(*fakeReviewWorktrees), wsDir}
+	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+		session := &fakeDetachable{events: make(chan SessionEvent, 1)}
+		session.events <- SessionEvent{Kind: SessionExited, Err: fixtureTypedLimit{}}
+		close(session.events)
+		return session
+	}}
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	parked, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || parked.State != store.Queued || parked.ResumeState != store.Reviewing ||
+		parked.WaitEpisode == nil || parked.WaitEpisode.ModelRetryAttempts != 1 {
+		t.Fatalf("zero-hint typed limit did not park: %+v (%v)", parked, err)
+	}
+	if attention, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("zero-hint park created an attention: %+v (%v)", attention, err)
+	}
+}
+
+// cleanupProbeWorktrees runs a hook inside the park's scratch cleanup, so a
+// test can observe admission during the hold window.
+type cleanupProbeWorktrees struct {
+	takeoverWorktrees
+	hook func()
+}
+
+func (w cleanupProbeWorktrees) CleanupReview(ctx context.Context, task, review Workspace) error {
+	if w.hook != nil {
+		w.hook()
+	}
+	return w.fakeReviewWorktrees.CleanupReview(ctx, task, review)
+}
+
+// The admission hold covers the old scratch/sidecar cleanup window: a wait
+// that is already due (manually advanced to now) cannot be claimed while
+// the cleanup runs, and becomes claimable once the settle path finished.
+func TestReviewerRetryCleanupHoldsAdmission(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+	}}
+	claimDuring := func() {
+		// The park just committed; advance the wait to now, like a manual
+		// retry-now, and attempt an immediate claim.
+		if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+			t.Errorf("retry-now during cleanup: %v", err)
+		}
+		if _, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo}); err != nil || ok {
+			t.Errorf("admission was not held during cleanup: ok=%t (%v)", ok, err)
+		}
+	}
+	engine.Worktrees = cleanupProbeWorktrees{takeoverWorktrees: takeoverWorktrees{fakeReviewWorktrees: worktrees, dir: wsDir}, hook: claimDuring}
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	// After the settle path finished the cleanup, the due wait admits.
+	if _, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo}); err != nil || !ok {
+		t.Fatalf("due wait not admitted after cleanup: ok=%t (%v)", ok, err)
+	}
+}
+
+// An unrelated GitHub wait between two model failures preserves the model
+// budget: the generic park keeps the dedicated model bookkeeping, and the
+// next model failure continues the same deadline at the escalated delay.
+func TestReviewerRetryBudgetSurvivesGitHubWait(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	engine.Worktrees = takeoverWorktrees{fakeReviewWorktrees: worktrees, dir: wsDir}
+	engine.GitHub = &takeoverGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub),
+		issue: issue.Issue{Repo: repo.Repo, Number: task.IssueNumber, State: "open", Body: "fixture"}}
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession {
+		return rateLimitedSession(time.Now().UTC().Add(30 * time.Second))
+	}}
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	parked, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || parked.WaitEpisode == nil || parked.WaitEpisode.ModelRetryAttempts != 1 {
+		t.Fatalf("first model park: %+v (%v)", parked, err)
+	}
+	modelFirstFailedAt := parked.WaitEpisode.ModelFirstFailedAt
+	// An unrelated waitable GitHub failure during the next active review
+	// attempt escapes the runner gate and the scheduler parks it generically
+	// on the active task.
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	active, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !ok || active.State != store.Reviewing {
+		t.Fatalf("admission after the first model wait: %+v/%t (%v)", active, ok, err)
+	}
+	if _, err := engine.Store.ParkExternalWait(ctx, active, store.ExternalWaitPark{
+		Class: store.WaitClassWaitable, CauseKey: "waitable", Reason: "connection reset reading GitHub",
+		FailedAt: time.Now().UTC(), NextAttempt: time.Now().UTC().Add(5 * time.Minute),
+		ResumePhase: store.Reviewing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || interrupted.WaitEpisode == nil || interrupted.WaitEpisode.CauseKey != "waitable" ||
+		interrupted.WaitEpisode.ModelRetryAttempts != 1 ||
+		!interrupted.WaitEpisode.ModelFirstFailedAt.Equal(modelFirstFailedAt) {
+		t.Fatalf("generic park lost the model budget: %+v (%v)", interrupted, err)
+	}
+	if _, err := engine.Store.RetryExternalWait(ctx, task.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := engine.Store.Claim(ctx, 1, []string{repo.Repo})
+	if err != nil || !ok || claimed.State != store.Reviewing {
+		t.Fatalf("admission after the GitHub wait: %+v/%t (%v)", claimed, ok, err)
+	}
+	if err := engine.Run(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	parked, err = engine.Store.Task(ctx, task.ID)
+	if err != nil || parked.State != store.Queued || parked.WaitEpisode == nil {
+		t.Fatalf("second model park: %+v (%v)", parked, err)
+	}
+	if parked.WaitEpisode.ModelRetryAttempts != 2 ||
+		!parked.WaitEpisode.ModelFirstFailedAt.Equal(modelFirstFailedAt) {
+		t.Fatalf("model budget did not survive the intervening GitHub wait: %+v", parked.WaitEpisode)
+	}
+	wait := parked.WaitDue.Sub(time.Now().UTC())
+	if wait < time.Minute || wait > 3*time.Minute {
+		t.Fatalf("second wait = %s, want the escalated ~2m delay", wait)
 	}
 }

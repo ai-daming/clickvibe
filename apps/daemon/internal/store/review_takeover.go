@@ -46,62 +46,18 @@ type HumanReview struct {
 	RequestedVerdict string                     `json:"requested_verdict,omitempty"`
 }
 
-// ReviewRetryTakeover is the one-time exhaustion upgrade of the review
-// model-wait episode (issue #516): the bounded wait budget ran out, so the
-// task parks for the ordinary independent-review human takeover with an
-// attention that names the attempted retries instead of a generic failure.
-type ReviewRetryTakeover struct {
-	ReviewBinding
-	RunID        int64                      `json:"run_id"`
-	Attempts     int                        `json:"attempts"`
-	Reason       string                     `json:"reason"`
-	Requirements []review.RequirementStatus `json:"requirements"`
-}
-
-// ReviewRetryExhaustedReason renders the bounded single-line upgrade cause:
-// the redacted provider failure plus the exact attempted wait count, so the
-// takeover notice never presents a temporary wait as a generic daemon
-// failure and names the already-spent budget.
+// ReviewRetryExhaustedReason renders the bounded single-line exhaustion
+// cause of the Reviewer model-wait budget (issue #516): the redacted
+// provider failure plus the exact attempted count. The ordinary
+// review_takeover attention appends its fixed submission guidance, so the
+// notice names only actions that actually exist.
 func ReviewRetryExhaustedReason(cause string, attempts int) string {
-	return fmt.Sprintf("独立审查遭遇持续的临时模型限流，自动重审预算已用尽（已尝试 %d 次）。"+
-		"请提交独立审查结论或稍后手动重试；最近一次原因：%s", attempts, cause)
+	return fmt.Sprintf("独立审查遭遇持续的临时模型限流，自动重审预算已用尽（已尝试 %d 次）。最近一次原因：%s", attempts, cause)
 }
 
-// reviewRetryTakeoverRef is the attention external-ref key carrying the
-// retry-upgrade evidence.
-const reviewRetryTakeoverRef = "review_retry_takeover_v1"
-
-// NewReviewRetryTakeover creates the exhaustion takeover attention in the
-// caller's transaction. The task snapshot must be the parked
-// needs_input/resume reviewing row the settle path committed.
-func (tx *Tx) NewReviewRetryTakeover(task Task, detail ReviewRetryTakeover) error {
-	if task.State != NeedsInput || task.ResumeState != Reviewing || task.PendingEffect != "" || detail.PRNumber != task.PRNumber {
-		return ErrConflict
-	}
-	if detail.Requirements == nil {
-		detail.Requirements = []review.RequirementStatus{}
-	}
-	raw, err := json.Marshal(detail)
-	if err != nil {
-		return err
-	}
-	return tx.newAttention(task, AttentionReviewTakeover, detail.Reason,
-		map[string]string{reviewRetryTakeoverRef: string(raw)})
-}
-
-// ReviewRetryTakeoverDetail reads the retry-upgrade evidence from an open
-// attention; nil when the attention is not a retry upgrade.
-func (a Attention) ReviewRetryTakeoverDetail() *ReviewRetryTakeover {
-	var detail ReviewRetryTakeover
-	if a.Kind != AttentionReviewTakeover || json.Unmarshal([]byte(a.ExternalRefs[reviewRetryTakeoverRef]), &detail) != nil {
-		return nil
-	}
-	return &detail
-}
-
-// CompleteReviewRetryEpisode ends the model-wait episode on the exhaustion
-// upgrade, in the caller's transaction. The episode only completes when it
-// still names the same reviewer cause and the recorded attempt count, so a
+// CompleteReviewRetryEpisode ends the model-wait budget on the exhaustion
+// upgrade, in the caller's transaction. The budget only completes when its
+// recorded attempt count still matches the caller's read, so a
 // concurrently moved episode is never silently dropped and the budget can
 // never restart after the upgrade.
 func (tx *Tx) CompleteReviewRetryEpisode(task Task, attempts int) error {
@@ -110,12 +66,12 @@ func (tx *Tx) CompleteReviewRetryEpisode(task Task, attempts int) error {
 		return err
 	}
 	episode := current.WaitEpisode
-	if episode == nil {
-		// A first-attempt exhaustion never opened an episode: nothing to
-		// complete.
+	if episode == nil || episode.ModelRetryAttempts == 0 {
+		// A first-attempt exhaustion never opened a model budget: nothing
+		// to complete.
 		return nil
 	}
-	if episode.CauseKey != "reviewer_rate_limit" || episode.Attempts != attempts {
+	if episode.ModelRetryAttempts != attempts {
 		return ErrConflict
 	}
 	current.WaitEpisode = nil
