@@ -2,7 +2,7 @@
 // model resolution, session and RPC behavior, replacing its retry policy at
 // the provider fetch boundary and, when the daemon configured a Worker
 // backup model, arming a Pi 1.7.0 virtual model that reroutes one failed
-// inference from the rate-limited primary to the physical backup.
+// inference from a provider-limited primary to the physical backup.
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -50,7 +50,7 @@ AgentSession.prototype._handlePostAgentRun = function () {
     if (message?.stopReason === 'error' && cv) {
         // Fixed local categories only: provider or exception text never
         // reaches this diagnostic channel.
-        cvNote(`alternate not attempted: armed=${cv.armed} rateLimit=${isRateLimitCause(message.errorMessage)} virtual=${isVirtualModel(this.agent?.state?.model)}`);
+        cvNote(`alternate not attempted: armed=${cv.armed} providerLimit=${isProviderLimit(message.errorMessage)} virtual=${isVirtualModel(this.agent?.state?.model)}`);
     }
     if (message?.stopReason === 'error') this.clearQueue();
     // A terminal provider error ends this turn, even when a steer arrived
@@ -121,13 +121,13 @@ function classify(status, body) {
         || /context (length|window).{0,80}(exceed|overflow|too (large|long))|maximum context|context overflow|too many tokens|prompt is too long/i.test(message)) {
         return ['context window exceeded', false];
     }
-    if (hasCode(/^(1308|insufficient_quota|quota_exceeded|billing_error|billing_hard_limit_reached|billing_not_active)$/i)
-        || /insufficient quota|quota (?:exceeded|exhausted)|billing/i.test(message)) {
-        return ['provider quota or billing limit', false];
-    }
     if (hasCode(/^(invalid_parameter|invalid_request_parameter|unsupported_parameter|unknown_parameter)$/i)
         || /^\s*(?:error:\s*)?(?:(?:invalid|unsupported|unknown) (?:request )?parameter\b|(?:the )?(?:request )?parameter\b[^\r\n]{0,80}\bis invalid\b)/i.test(message)) {
         return ['invalid inference parameter', false];
+    }
+    const quotaCode = hasCode(/^(1308|insufficient_quota|quota_exceeded|billing_error|billing_hard_limit_reached|billing_not_active)$/i);
+    if (quotaCode || /insufficient quota|quota (?:exceeded|exhausted)|billing/i.test(message)) {
+        return ['provider quota or billing limit', false, quotaCode || status === 429 || status === 402];
     }
     if (code === '1302') return ['provider rate limit (code 1302)', true, true];
     if (status === 429 || hasCode(/^(rate_limit_exceeded|rate_limit_error|too_many_requests)$/i)) {
@@ -171,14 +171,10 @@ function inferenceFetch(fetch, turnSignal) {
                     signal?.throwIfAborted();
                 }
             }
-            const [cause, retry, strict] = classify(response.status, body);
+            const [cause, retry, switchable] = classify(response.status, body);
             const status = response.status;
-            // Armed routes never replay the same model: the first definite
-            // HTTP 429 or structured 1302 that passes the classifier guards
-            // ends the attempt with the switch marker so the route can fail
-            // the inference over once, while broader legacy limiter matches
-            // end it without retries or a switch. Unarmed sessions keep the
-            // bounded same-model retry ladder.
+            // Armed routes never replay the same model. A quota verdict can
+            // switch providers without permitting a same-model retry.
             if (!retry || attempt === maxAttempts || armed) {
                 const suffix = !armed && retry ? ` after ${attempt} attempts` : '';
                 // Preserve the HTTP status for SDK classification and keep
@@ -188,7 +184,7 @@ function inferenceFetch(fetch, turnSignal) {
                 // emitted only for a strict armed verdict, so the legacy
                 // single-model diagnostic is unchanged.
                 const error = { message: `HTTP ${status} ${cause}${suffix}` };
-                if (armed && strict) error.code = 'clickvibe_rate_limited';
+                if (armed && switchable) error.code = 'clickvibe_provider_limited';
                 return new Response(JSON.stringify({ error }), {
                     status,
                     headers: { 'content-type': 'application/json' },
@@ -256,7 +252,7 @@ const cv = fallbackModel && primaryModel && fallbackModel.ref !== primaryModel.r
     turn: undefined,
     armed: false,
     notes: new Set(),
-    // Rate-limit evidence accumulated across one retry chain, bounded by the
+    // Provider-limit evidence accumulated across one retry chain, bounded by the
     // two actual routes; reset at each new non-retry inference.
     attempts: null,
 } : undefined;
@@ -308,19 +304,19 @@ function cvRegister(runtime) {
     }
 }
 
-// Only the managed fetch classifier's rate-limit verdicts may switch
+// Only the managed fetch classifier's provider-limit verdicts may switch
 // routes. The synthetic error body carries an explicit marker that survives
 // the SDK's error rewrapping, so neither provider text nor composed terminal
 // diagnostics can trigger a switch.
-function isRateLimitCause(message) {
-    return typeof message === 'string' && message.includes('"code":"clickvibe_rate_limited"');
+function isProviderLimit(message) {
+    return typeof message === 'string' && message.includes('"code":"clickvibe_provider_limited"');
 }
 
 // Strip the SDK wrapping and the marker, keeping the bounded classifier
 // verdict for composed terminal diagnostics and cooldown evidence.
-function rateLimitCauseOf(message) {
-    const match = String(message ?? '').match(/HTTP \d{3} [^"]*provider rate limit[^"]*/);
-    return boundedCause(match ? match[0] : message);
+function providerLimitCause(message) {
+    const match = String(message ?? '').match(/HTTP \d{3} provider (?:rate limit(?: \(code 1302\))?|quota or billing limit)/);
+    return match?.[0] ?? 'provider limit';
 }
 
 function readCooldownFile() {
@@ -358,11 +354,11 @@ function cooledCause(ref) {
     return entry && entry.until > now ? entry : undefined;
 }
 
-// Record one confirmed rate limit and report it to the daemon, which owns the
+// Record one confirmed provider limit and report it to the daemon, which owns the
 // shared expiry for every opted-in Pi Worker of this daemon. Only the clean
 // classifier verdict is stored, never SDK wrapping or route markers.
 function cool(ref, cause) {
-    const entry = { until: Date.now() + cooldownTtlMs, cause: rateLimitCauseOf(cause) };
+    const entry = { until: Date.now() + cooldownTtlMs, cause };
     const existing = cv.memory.get(ref);
     if (!existing || existing.until < entry.until) cv.memory.set(ref, entry);
     process.stderr.write(`clickvibe-pi-cooldown: ${ref} ${entry.cause}\n`);
@@ -377,9 +373,9 @@ const pick = (which, request) => ({
 });
 
 function bothLimitedDiag(limitRef, limitCause, otherRef, otherCause, otherCooled) {
-    // Both rate-limit causes only when there is evidence for both; a live
+    // Both limit causes only when there is evidence for both; a live
     // cooldown on the other route is reported as its own bounded cause.
-    const parts = [`rate limit on ${limitRef}: ${limitCause}`];
+    const parts = [`${limitRef}: ${limitCause}`];
     if (otherCause) parts.push(`${otherRef}: ${otherCause}`);
     else if (otherCooled) parts.push(`${otherRef} cooling: ${otherCooled.cause}`);
     else parts.push(`${otherRef} unavailable`);
@@ -427,12 +423,12 @@ function cvRoute(runtime, request) {
         }
         throw new Error(coolingDiag(current, currentCooled, other, otherCooled, otherTried, otherTried ? attempts?.get(other.ref) : undefined));
     }
-    // The failed inference carries a classifier-confirmed strict rate limit
+    // The failed inference carries a classifier-confirmed provider limit
     // on the physical model Pi reports for it.
     const failed = request.failed.model;
     const current = splitModelRef(`${failed.provider}/${failed.id}`);
     const other = current.ref === cv.fallback.ref ? cv.primary : cv.fallback;
-    const cause = rateLimitCauseOf(request.failed.message?.errorMessage);
+    const cause = providerLimitCause(request.failed.message?.errorMessage);
     attempts.set(current.ref, cause);
     // The shared cooldown is marked immediately on the confirmed verdict.
     cool(current.ref, cause);
@@ -443,17 +439,17 @@ function cvRoute(runtime, request) {
         throw new Error(bothLimitedDiag(current.ref, cause, other.ref, otherCause, otherCooled));
     }
     cv.turn = other === cv.fallback ? 'fallback' : 'primary';
-    cvNote(`routing to ${other.ref} after ${current.ref} rate limit`);
+    cvNote(`routing to ${other.ref} after ${current.ref}: ${cause}`);
     return pick(cv.turn, request);
 }
 
 // fallbackActive gates the single alternate attempt: the failed inference is
-// a classifier-confirmed rate limit and this session routes through the
+// a classifier-confirmed provider limit and this session routes through the
 // armed virtual model. The route itself re-checks cooldowns and declines by
 // rejecting the request, which ends the run with both bounded causes.
 function fallbackActive(session, message) {
     return cv?.armed && !session._agentRunAbortRequested
-        && isRateLimitCause(message.errorMessage)
+        && isProviderLimit(message.errorMessage)
         && isVirtualModel(session.agent?.state?.model);
 }
 
