@@ -89,6 +89,8 @@ func TestPiRuntimeInference(t *testing.T) {
 			body: `{"error":{"code":1302,"type":"insufficient_quota","message":"` + rateLimit + `"}}`},
 		{name: "billing-with-429", status: 429, count: 1, wantCause: "provider quota or billing limit",
 			body: `{"error":{"code":"billing_hard_limit_reached","message":"` + rateLimit + `"}}`},
+		{name: "quota-with-429", status: 429, count: 1, wantCause: "HTTP 429 provider quota or billing limit",
+			body: `{"error":{"code":1308,"message":"` + secret + `"}}`},
 		{name: "unknown-string-code", status: 400, count: 1, wantCause: rejected,
 			body: `{"error":{"code":"` + secret + `","message":"Too many requests\r\n\u001b password=fixture-key"}}`},
 		{name: "unknown-code-with-limiter-text", status: 400, count: 1, wantCause: rejected,

@@ -885,47 +885,24 @@ func startPiFallbackController(t *testing.T, cli CLI, ds *DetachedSessions, opti
 // the Lead result mailbox naming both models with one bounded redacted cause
 // each, and the actor is failed.
 func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
-	if os.Getenv("CLICKVIBE_TEST_PI_RUNTIME") == "" {
-		t.Skip("set CLICKVIBE_TEST_PI_RUNTIME=1 with the supported Pi package on PATH")
-	}
-	if _, err := exec.LookPath("pi"); err != nil {
-		t.Skip("no pi executable on PATH")
-	}
-	t.Setenv("PI_OFFLINE", "1")
-	t.Setenv("ZAI_CODING_CN_API_KEY", "fixture-key")
-	t.Setenv("DEEPSEEK_API_KEY", "fixture-key")
-	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
-	t.Setenv("no_proxy", "127.0.0.1,localhost")
-	var zaiRequests, deepseekRequests atomic.Int32
-	zai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		zaiRequests.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusTooManyRequests)
-		fmt.Fprint(w, `{"error":{"code":"1302","message":"busy"}}`)
-	}))
-	defer zai.Close()
-	deepseek := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		deepseekRequests.Add(1)
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusTooManyRequests)
-		fmt.Fprint(w, "Too many requests")
-	}))
-	defer deepseek.Close()
-	agentDir := t.TempDir()
-	models := fmt.Sprintf(`{"providers":{"zai-coding-cn":{"baseUrl":%q,"apiKey":"fixture-key"},"deepseek":{"baseUrl":%q}}}`,
-		zai.URL+"/v1", deepseek.URL+"/v1")
-	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(models), 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	testWorkerPiFallbackFailure(t, `{"error":{"code":"1302","message":"busy"}}`, "Too many requests",
+		"HTTP 429 provider rate limit (code 1302)", "HTTP 429 provider rate limit")
+}
+
+func TestWorkerPiFallbackBothQuotaDeliversOneLeadResult(t *testing.T) {
+	const cause = "HTTP 429 provider quota or billing limit"
+	testWorkerPiFallbackFailure(t, `{"error":{"code":"billing_hard_limit_reached","message":"fixture-key"}}`, "Quota exhausted", cause, cause)
+}
+
+func testWorkerPiFallbackFailure(t *testing.T, primaryBody, backupBody, primaryCause, backupCause string) {
+	t.Helper()
+	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiJSONError(w, http.StatusTooManyRequests, primaryBody)
+	})
+	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writePiStatus(w, http.StatusTooManyRequests, "text/plain; charset=utf-8", backupBody)
+	})
+	newPiFallbackFixture(t, zai, deepseek)
 
 	binary, err := os.Executable()
 	if err != nil {
@@ -969,8 +946,7 @@ func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
 	}
 	// Exactly one Worker failure reaches the Lead result mailbox for this
 	// specific Worker turn, naming both models with two independent bounded
-	// redacted limit causes (the primary's structured 1302 code and the
-	// backup's plain HTTP 429).
+	// redacted limit causes.
 	var stalledPayload json.RawMessage
 	failed, err := db.ListActorMessages(t.Context(), task.ID, 50)
 	if err != nil {
@@ -995,8 +971,8 @@ func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
 		}
 		summary := body.Summary
 		for _, want := range []string{
-			"zai-coding-cn/glm-5.3-flash: HTTP 429 provider rate limit (code 1302)",
-			"deepseek/deepseek-flash: HTTP 429 provider rate limit",
+			"zai-coding-cn/glm-5.3-flash: " + primaryCause,
+			"deepseek/deepseek-flash: " + backupCause,
 		} {
 			if !strings.Contains(summary, want) {
 				t.Fatalf("Lead mailbox summary missing independent cause %s: %q", want, summary)
@@ -1010,17 +986,15 @@ func TestWorkerPiFallbackFailureDeliversOneLeadResult(t *testing.T) {
 	if stalledPayload == nil {
 		t.Fatal("no worker_failed message reached the Lead mailbox")
 	}
-	if got := int(zaiRequests.Load()); got != 1 {
+	if got := zaiCapture.count(); got != 1 {
 		t.Fatalf("primary requests = %d, want 1 armed attempt", got)
 	}
-	if got := int(deepseekRequests.Load()); got != 1 {
+	if got := deepseekCapture.count(); got != 1 {
 		t.Fatalf("backup requests = %d, want 1 armed attempt", got)
 	}
 	// The daemon persisted the shared cooldown for both physical models.
-	data, err := os.ReadFile(shared)
-	if err != nil || !strings.Contains(string(data), "deepseek/deepseek-flash") {
-		t.Fatalf("shared cooldown file = %s, %v", data, err)
-	}
+	awaitPiCooldown(t, shared, "zai-coding-cn/glm-5.3-flash", primaryCause)
+	awaitPiCooldown(t, shared, "deepseek/deepseek-flash", backupCause)
 }
 
 // awaitWorkerState polls the actor until it reaches the wanted state.

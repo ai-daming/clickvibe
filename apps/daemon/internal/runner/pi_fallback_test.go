@@ -360,13 +360,25 @@ func runFallbackTurn(t *testing.T, d SessionDriver, ctx context.Context, prompt 
 // once, its result and the original history reached deepseek, and the
 // omitted failed attempt did not.
 func TestPiFallbackSwitchAfterRateLimit(t *testing.T) {
-	const secret = "fixture-private-value-732"
+	testPiFallbackAfterTool(t, `{"error":{"code":"1302","message":"busy fixture-private-value-732"}}`, "HTTP 429 provider rate limit (code 1302)")
+}
+
+func TestPiFallbackQuotaAfterTool(t *testing.T) {
+	testPiFallbackAfterTool(t, `{"error":{"code":1308,"message":"fixture-private-value-732"}}`, "HTTP 429 provider quota or billing limit")
+}
+
+func TestPiFallbackBillingAfterTool(t *testing.T) {
+	testPiFallbackAfterTool(t, `{"error":{"message":"Billing limit reached fixture-private-value-732"}}`, "HTTP 429 provider quota or billing limit")
+}
+
+func testPiFallbackAfterTool(t *testing.T, body, wantCause string) {
+	t.Helper()
 	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(n int, w http.ResponseWriter, r *http.Request) {
 		if n == 1 {
 			writePiFixtureStream(w, `{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo once >> tool-count\"}"}}]}`, "tool_calls")
 			return
 		}
-		writePiJSONError(w, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy `+secret+`"}}`)
+		writePiJSONError(w, http.StatusTooManyRequests, body)
 	})
 	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
 		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
@@ -405,7 +417,7 @@ func TestPiFallbackSwitchAfterRateLimit(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(cfg.WorkDir, "tool-count")); err != nil || string(got) != "once\n" {
 		t.Fatalf("tool effect = %q, %v", got, err)
 	}
-	if zaiCapture.count() != 2 { // one tool loop plus the single armed rate-limited attempt
+	if zaiCapture.count() != 2 {
 		t.Fatalf("primary requests = %d", zaiCapture.count())
 	}
 	if deepseekCapture.count() != 1 {
@@ -417,15 +429,40 @@ func TestPiFallbackSwitchAfterRateLimit(t *testing.T) {
 			t.Fatalf("backup request missing %s: %s", want, backup)
 		}
 	}
-	if strings.Contains(backup, "HTTP 429 provider rate limit") {
+	if strings.Contains(backup, "HTTP 429") || strings.Contains(backup, "fixture-private-value-732") {
 		t.Fatal("omitted failed attempt leaked into the backup request")
 	}
-	// The shim reported the primary rate limit and the daemon persisted the
+	// The shim reported the primary limit and the daemon persisted the
 	// shared, expiry-aware cooldown for every opted-in Worker.
-	data, err := os.ReadFile(shared)
-	if err != nil || !strings.Contains(string(data), "zai-coding-cn/glm-5.3-flash") ||
-		!strings.Contains(string(data), "provider rate limit") {
-		t.Fatalf("shared cooldown file = %s, %v", data, err)
+	awaitPiCooldown(t, shared, cfg.Role.Model, wantCause)
+}
+
+func awaitPiCooldown(t *testing.T, path, model, wantCause string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err == nil {
+			var state struct {
+				Entries map[string]piCooldownEntry `json:"entries"`
+			}
+			if err := json.Unmarshal(data, &state); err != nil {
+				t.Fatal(err)
+			}
+			if entry, ok := state.Entries[model]; ok {
+				if entry.Cause != wantCause || entry.Until <= time.Now().UnixMilli() || strings.Contains(string(data), "fixture-private-value-732") {
+					t.Fatalf("unexpected cooldown for %s: %s", model, data)
+				}
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing cooldown for %s: %s, %v", model, data, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -434,9 +471,22 @@ func TestPiFallbackSwitchAfterRateLimit(t *testing.T) {
 // redacted cause naming both models, and both models enter the shared
 // cooldown for later turns and sessions.
 func TestPiFallbackBothLimited(t *testing.T) {
+	testPiFallbackBothLimited(t, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy","token":"fixture-private-value-732"}}`, "HTTP 429 provider rate limit (code 1302)")
+}
+
+func TestPiFallbackQuotaAndRateLimit(t *testing.T) {
+	testPiFallbackBothLimited(t, http.StatusBadRequest, `{"error":{"type":"insufficient_quota","message":"fixture-private-value-732"}}`, "HTTP 400 provider quota or billing limit")
+}
+
+func TestPiFallbackBillingAndRateLimit(t *testing.T) {
+	testPiFallbackBothLimited(t, http.StatusPaymentRequired, `{"error":{"message":"Quota exhausted"}}`, "HTTP 402 provider quota or billing limit")
+}
+
+func testPiFallbackBothLimited(t *testing.T, status int, body, primaryCause string) {
+	t.Helper()
 	const secret = "fixture-private-value-732"
 	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
-		writePiJSONError(w, http.StatusTooManyRequests, `{"error":{"code":"1302","message":"busy","token":"`+secret+`"}}`)
+		writePiJSONError(w, status, body)
 	})
 	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
 		writePiStatus(w, http.StatusTooManyRequests, "text/plain; charset=utf-8", "Too many requests "+secret)
@@ -464,38 +514,53 @@ func TestPiFallbackBothLimited(t *testing.T) {
 		t.Fatalf("armed routes must each see exactly one request: zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
 	}
 	cause := ev.Err.Error()
-	for _, want := range []string{"zai-coding-cn/glm-5.3-flash", "deepseek/deepseek-flash", "provider rate limit"} {
+	for _, want := range []string{"zai-coding-cn/glm-5.3-flash: " + primaryCause, "deepseek/deepseek-flash: HTTP 429 provider rate limit"} {
 		if !strings.Contains(cause, want) {
 			t.Fatalf("failure cause missing %s: %q", want, cause)
 		}
 	}
-	if strings.Contains(cause, "unavailable") {
-		t.Fatalf("both attempts have evidence; cause must not say unavailable: %q", cause)
+	if strings.Contains(cause, "unavailable") || strings.Contains(cause, "clickvibe_provider_limited") {
+		t.Fatalf("both attempts must carry clean provider evidence: %q", cause)
 	}
 	if strings.ContainsFunc(cause, unicode.IsControl) || len(cause) > 600 || strings.Contains(cause, secret) {
 		t.Fatalf("failure cause is not one bounded redacted line: %q", cause)
 	}
-	data, err := os.ReadFile(shared)
-	if err != nil {
-		t.Fatalf("shared cooldown file missing: %v", err)
-	}
-	for _, ref := range []string{"zai-coding-cn/glm-5.3-flash", "deepseek/deepseek-flash"} {
-		if !strings.Contains(string(data), ref) {
-			t.Fatalf("cooldown file missing %s: %s", ref, data)
-		}
-	}
+	awaitPiCooldown(t, shared, cfg.Role.Model, primaryCause)
+	awaitPiCooldown(t, shared, cfg.Role.FallbackModel, "HTTP 429 provider rate limit")
 }
 
 // TestPiFallbackAuthDoesNotSwitch verifies that a definitive authentication
 // rejection on the primary never reroutes, leaves the backup untouched, and
 // records no cooldown.
 func TestPiFallbackAuthDoesNotSwitch(t *testing.T) {
-	const secret = "fixture-private-value-732"
+	testPiFallbackRejected(t, http.StatusUnauthorized, `{"error":{"code":1302,"message":"rate limit","token":"fixture-private-value-732"}}`, "authentication")
+}
+
+func TestPiFallbackQuotaGuards(t *testing.T) {
+	t.Run("auth", func(t *testing.T) {
+		testPiFallbackRejected(t, http.StatusForbidden, `{"error":{"code":"billing_error"}}`, "authentication")
+	})
+	t.Run("context", func(t *testing.T) {
+		testPiFallbackRejected(t, http.StatusTooManyRequests, `{"error":{"code":1308,"type":"context_length_exceeded"}}`, "context window exceeded")
+	})
+	t.Run("model", func(t *testing.T) {
+		testPiFallbackRejected(t, http.StatusTooManyRequests, `{"error":{"code":"model_not_found","message":"Quota exceeded"}}`, "model unavailable")
+	})
+	t.Run("parameter", func(t *testing.T) {
+		testPiFallbackRejected(t, http.StatusTooManyRequests, `{"error":{"code":"invalid_parameter","message":"Invalid parameter: billing"}}`, "invalid inference parameter")
+	})
+	t.Run("ambiguous", func(t *testing.T) {
+		testPiFallbackRejected(t, http.StatusServiceUnavailable, `{"error":{"message":"Billing service temporarily unavailable"}}`, "provider quota or billing limit")
+	})
+}
+
+func testPiFallbackRejected(t *testing.T, status int, body, wantCause string) {
+	t.Helper()
 	zaiCapture, zai := captureCompletions(t, "glm-5.3-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
-		writePiJSONError(w, http.StatusUnauthorized, `{"error":{"code":1302,"message":"rate limit","token":"`+secret+`"}}`)
+		writePiJSONError(w, status, body)
 	})
 	deepseekCapture, deepseek := captureCompletions(t, "deepseek-flash", func(_ int, w http.ResponseWriter, _ *http.Request) {
-		t.Error("backup served an auth-rejected primary")
+		t.Error("backup served a non-switchable failure")
 		writePiFixtureStream(w, `{"content":"fixture success"}`, "stop")
 	})
 	newPiFallbackFixture(t, zai, deepseek)
@@ -514,14 +579,14 @@ func TestPiFallbackAuthDoesNotSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := runFallbackTurn(t, d, ctx, "Use the model fixture.")
-	if ev.Err == nil || !strings.Contains(ev.Err.Error(), "authentication") {
+	if ev.Err == nil || !strings.Contains(ev.Err.Error(), wantCause) {
 		t.Fatalf("turn = %+v", ev)
 	}
 	if zaiCapture.count() != 1 || deepseekCapture.count() != 0 {
 		t.Fatalf("request counts zai=%d deepseek=%d", zaiCapture.count(), deepseekCapture.count())
 	}
 	if _, err := os.Stat(shared); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("auth failure recorded cooldown: %v", err)
+		t.Fatalf("non-switchable failure recorded cooldown: %v", err)
 	}
 }
 
