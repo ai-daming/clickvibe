@@ -136,21 +136,24 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 	const historicalReply = "legacy reply with confidential release instructions"
 	const currentReply = "current reply with private validation instructions"
 	for _, tc := range []struct {
-		name, reply, source string
-		history             int
-		timeout, wantStatus bool
+		name, reply, source, wantClass string
+		history                        int
+		timeout, wantStatus            bool
 	}{
-		{"legacy", historicalReply, "complete", 1, false, true},
-		{"current", currentReply, "complete", 1, false, true},
-		{"clipped", currentReply, "truncated", 1, false, false},
+		{"legacy", historicalReply, "complete", "transient", 1, false, true},
+		{"current", currentReply, "complete", "transient", 1, false, true},
+		// A truncated capture proves nothing about the failure: the warning
+		// keeps the permanent label, never infers a safe retry class, and
+		// never evaluates the incomplete stderr.
+		{"clipped", currentReply, "truncated", "permanent", 1, false, false},
 		// Issue #406: reply history past the old envelope cap no longer fails
 		// the cause closed, so the diagnosis renders unchanged.
-		{"overcap", "transient backend outage", "complete", 65, false, true},
+		{"overcap", "transient backend outage", "complete", "transient", 65, false, true},
 		// The single POST is killed while awaiting the response: the comment
 		// may or may not have landed, so the write outcome stays uncertain
 		// and the durable attempted-ref claim must keep every later poll
 		// single-shot.
-		{"timeout", currentReply, "complete", 1, true, true},
+		{"timeout", currentReply, "complete", "", 1, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, task := fixture(t, store.Reviewing)
@@ -215,7 +218,7 @@ esac
 				if fresh.ExternalRefs[store.AttentionCommentRef] != store.AttentionRefAttempted {
 					t.Fatal("uncertain POST left no durable single-attempt claim")
 				}
-			} else if !strings.Contains(err.Error(), "exit=1 stderr="+tc.source+" class=transient") {
+			} else if !strings.Contains(err.Error(), "exit=1 stderr="+tc.source+" class="+tc.wantClass) {
 				t.Fatal("warning lacks the safe CLI classification")
 			}
 			if strings.Contains(err.Error(), "HTTP 503") != tc.wantStatus {
