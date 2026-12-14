@@ -17,6 +17,7 @@ import (
 type issueEdit struct {
 	Proposal       intakeagent.SpecChangeProposal `json:"proposal"`
 	BaseSHA        string                         `json:"base_sha"`
+	TargetDigest   string                         `json:"target_digest"`
 	Authorization  string                         `json:"authorization,omitempty"`
 	Dispatched     bool                           `json:"dispatched,omitempty"`
 	ExpectedDigest string                         `json:"expected_digest,omitempty"`
@@ -27,6 +28,23 @@ var finishedCriterion = regexp.MustCompile(`(?im)^\s*(?:[-*+]|\d+[.)])\s+\[x\]`)
 
 func editDigest(title, body string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(title+"\x00"+body)))
+}
+
+func changeTargetDigest(body, before string) string {
+	if before == "" || strings.Count(body, before) != 1 {
+		return ""
+	}
+	offset := strings.Index(body, before)
+	start := strings.LastIndex(body[:offset], "\n") + 1
+	end := offset + len(before)
+	rest, _, _ := strings.Cut(body[end:], "\n")
+	var heading string
+	for line := range strings.SplitSeq(body[:start], "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			heading = strings.TrimSpace(line)
+		}
+	}
+	return editDigest(heading, body[start:end]+rest)
 }
 
 func validSpecChange(change *intakeagent.SpecChangeProposal, body string) bool {
@@ -104,11 +122,18 @@ func (service *Service) applySpecEdit(ctx context.Context, host specHost, repo c
 		}
 		return service.saveEditBoundary(ctx, job, edit, true)
 	}
-	if snapshot.base != edit.BaseSHA || !validSpecChange(&edit.Proposal, current.Body) {
+	if snapshot.base != edit.BaseSHA || edit.TargetDigest == "" || edit.TargetDigest != changeTargetDigest(current.Body, edit.Proposal.Before) || !validSpecChange(&edit.Proposal, current.Body) {
 		return errors.New("目标基线或获准修改的段落已变化，未写入，请重新核对差异")
 	}
 	updated := strings.Replace(current.Body, edit.Proposal.Before, edit.Proposal.After, 1)
 	edit.ExpectedDigest = editDigest(current.Title, updated)
+	latest, err := host.GetIssue(ctx, repo, job.Task.IssueKey)
+	if err != nil {
+		return fmt.Errorf("写入前复核 Issue 失败，未发送：%w", err)
+	}
+	if latest.IsPullRequest || !strings.EqualFold(latest.Repo, repo.Repo) || latest.Number != current.Number || latest.State != "open" || latest.Body != current.Body || latest.Title != current.Title {
+		return errors.New("写入前原 Issue 再次变化，未发送，请重新核对差异")
+	}
 	edit.Dispatched = true
 	if err := service.saveEditBoundary(ctx, job, edit, false); err != nil {
 		return err

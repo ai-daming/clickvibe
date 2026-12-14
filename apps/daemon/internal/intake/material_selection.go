@@ -42,22 +42,25 @@ type selectedMaterial struct {
 }
 
 func materialDirectory(rec record) []string {
-	return buildDirectory(rec, false)
+	return buildDirectory(rec, nil)
 }
 
-func buildDirectory(rec record, short bool) []string {
+func buildDirectory(rec record, turns []intakeagent.Turn) []string {
 	out := make([]string, 0)
-	for _, message := range rec.Messages {
+	for msgIdx, message := range rec.Messages {
 		for attIdx, attachment := range message.Attachments {
 			id := attachment.ID
 			if id == "" {
 				id = legacyMaterialID(rec.ID, message.ID, attIdx)
 			}
 			name := attachment.Name
+			if name == "" && msgIdx < len(turns) && attIdx < len(turns[msgIdx].Attachments) {
+				name = turns[msgIdx].Attachments[attIdx].Name
+			}
 			if name == "" {
 				name = id
 			}
-			if short {
+			if turns != nil {
 				id = strconv.Itoa(len(out) + 1)
 			}
 			line, _ := json.Marshal(materialDirEntry{
@@ -99,7 +102,7 @@ func (service *Service) prepareModelRequest(ctx context.Context, options WorkerO
 	var err error
 	if ids == nil {
 		req, cleanup, err = service.makeAgentRequest(ctx, options, row, rec, repo)
-		req.MaterialDirectory = buildDirectory(rec, true)
+		req.MaterialDirectory = buildDirectory(rec, req.Turns)
 	} else {
 		resolved := make([]string, len(ids))
 		for index, ref := range ids {

@@ -254,6 +254,62 @@ func TestSpecPilotManualAnswerRechecksBeforeLead(t *testing.T) {
 	}
 }
 
+func TestSpecPilotAdmittedReplyOnlyOnce(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	service.ApplyTaskAction = hitl.Apply
+	ctx := t.Context()
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runDue(ctx, options)
+	service.runSpec(ctx, options)
+	task, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	input := Input{ID: "follow-after-admit", Kind: "message", Actor: "other", Text: "不要动右边"}
+	if _, err := service.Add(ctx, "", session.ID, input); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("foreign reply: %v", err)
+	}
+	input.Actor = "requester"
+	for range 2 {
+		view, err := service.Add(ctx, "", session.ID, input)
+		if err != nil || view.SpecStatus != store.SpecAdmitted {
+			t.Fatalf("reply: %s %v", view.SpecStatus, err)
+		}
+	}
+	service.runSpec(ctx, options)
+	messages, err := service.DB.ListActorMessages(ctx, task.ID, 20)
+	if err != nil || len(messages) != 1 || len(agent.requests) != 1 || host.posts != 1 {
+		t.Fatalf("mail=%d specs=%d creates=%d err=%v", len(messages), len(agent.requests), host.posts, err)
+	}
+}
+
+func TestSpecPilotChangedSameLineRequiresFreshConsent(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	ctx := t.Context()
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runDue(ctx, options)
+	agent.analyze = func(req intakeagent.SpecRequest) intakeagent.SpecResult {
+		return intakeagent.SpecResult{Status: "question", Question: "是否更新验收？", ChangeProposal: &intakeagent.SpecChangeProposal{Before: "before", After: "after", Reason: "验收变化"}}
+	}
+	service.runSpec(ctx, options)
+	view, err := service.Get(ctx, "", session.ID)
+	if err != nil || view.SpecStatus != "question" {
+		t.Fatalf("offer %v %v", view.SpecStatus, err)
+	}
+	if _, err = service.Add(ctx, "", session.ID, Input{ID: "receipt", Kind: "delivered", Actor: "requester", DeliveryID: view.DeliveryID, SentAt: nowMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.Add(ctx, "", session.ID, Input{ID: "edit", Kind: "approve_issue_edit", Actor: "requester", DeliveryID: view.DeliveryID, Revision: view.Revision, SentAt: nowMilli() + 1}); err != nil {
+		t.Fatal(err)
+	}
+	host.current.Body += " (except archived items)"
+	service.runSpec(ctx, options)
+	view, err = service.Get(ctx, "", session.ID)
+	if err != nil || host.changes != 0 || view.SpecStatus != "blocked" {
+		t.Fatalf("changed criterion overwritten: writes=%d status=%s err=%v", host.changes, view.SpecStatus, err)
+	}
+}
+
 func TestSpecPilotReferenceBindingIsAtomic(t *testing.T) {
 	ctx := t.Context()
 	db, _ := openIntakeStore(t)

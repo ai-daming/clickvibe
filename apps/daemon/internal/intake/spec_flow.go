@@ -218,6 +218,7 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		return block(err)
 	}
 	result := store.SpecResult{Status: analysis.Status, Summary: analysis.Summary, Question: analysis.Question, Specification: analysis.Specification, BaseSHA: analysis.BaseSHA, IssueDigest: store.SpecIssueDigest(fresh.issue.Title, fresh.issue.Body), Details: details}
+	var edit *issueEdit
 	if proposal := analysis.ChangeProposal; proposal != nil {
 		if result.Status != store.SpecQuestion || !validSpecChange(proposal, fresh.issue.Body) {
 			return block(errors.New("无法定位待修改的唯一验收片段，请核对 Issue"))
@@ -228,12 +229,14 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		}
 		if job.IntakeID == "" {
 			result.Question += "\n请有权限的人修改原 Issue 后回复。"
+		} else {
+			edit = &issueEdit{Proposal: *proposal, BaseSHA: result.BaseSHA, TargetDigest: changeTargetDigest(fresh.issue.Body, proposal.Before)}
 		}
 	}
-	return service.finishSpec(ctx, job, result, analysis.ChangeProposal, batch, reads...)
+	return service.finishSpec(ctx, job, result, edit, batch, reads...)
 }
 
-func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, proposal *intakeagent.SpecChangeProposal, batch artifactBatch, reads ...intakeagent.Request) error {
+func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, edit *issueEdit, batch artifactBatch, reads ...intakeagent.Request) error {
 	return service.DB.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.FinishSpec(job, result); err != nil {
 			return err
@@ -260,8 +263,8 @@ func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, resul
 			return err
 		}
 		rec.SpecStatus, rec.SpecQuestion, rec.SpecSummary = result.Status, result.Question, result.Summary
-		if proposal != nil {
-			rec.IssueEdit = &issueEdit{Proposal: *proposal, BaseSHA: result.BaseSHA}
+		if edit != nil || rec.IssueEdit != nil && !rec.IssueEdit.Dispatched {
+			rec.IssueEdit = edit
 		}
 		if result.Status == store.SpecReady {
 			if rec.CreateOnly {
