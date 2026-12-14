@@ -134,6 +134,14 @@ async function innerTextOf(testId) {
   return (await (await visible(testId)).innerText()).replace(/\s+/g, ' ')
 }
 
+/** Column inner text once the expected contact row actually rendered (not still 加载中…). */
+async function columnTextWhenReady(testId, agentName) {
+  const column = page.getByTestId(testId)
+  await column.waitFor({ state: 'visible', timeout: WAIT_MS })
+  await column.getByText(agentName).first().waitFor({ state: 'visible', timeout: WAIT_MS })
+  return (await column.innerText()).replace(/\s+/g, ' ')
+}
+
 function expectEqual(actual, expected, label) {
   if (actual !== expected) fail(`${label}: got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`)
 }
@@ -323,10 +331,10 @@ async function main() {
   )
 
   await step('A contact columns carry the exact pair counts', async () => {
-    const out = await innerTextOf('board-contacts-out')
+    const out = await columnTextWhenReady('board-contacts-out', AGENT_B)
     expectContains(out, `${AGENT_B} 读取 2 · 帖子 2`, 'A->B edge (2 distinct reads, 2 different posts)')
     expectContains(out, `${AGENT_C} 读取 1 · 帖子 1`, 'A->C edge')
-    const inColumn = await innerTextOf('board-contacts-in')
+    const inColumn = await columnTextWhenReady('board-contacts-in', AGENT_B)
     expectContains(inColumn, '引用 1', 'B->A quote edge (explicit quote only)')
     return 'out: B 读取 2 · 帖子 2, C 读取 1 · 帖子 1; in: B 引用 1'
   })
@@ -459,7 +467,7 @@ async function main() {
   await step('menu walk reaches the B-focused Agent view', async () => {
     await focusAgent(AGENT_B)
     expectEqual(await condensed('board-focus-stats'), '留言 3 · 读取 0 · 引用 1', 'B stats')
-    const inColumn = await innerTextOf('board-contacts-in')
+    const inColumn = await columnTextWhenReady('board-contacts-in', AGENT_A)
     expectContains(inColumn, `${AGENT_A} 读取 2 · 帖子 2`, 'B incoming reads from A')
     return page.url()
   })
