@@ -33,6 +33,36 @@ export interface BoardPageContextValue {
   activityView: ComponentType<BoardActivityViewProps> | undefined
 }
 
+/**
+ * Every cursor parameter the board views keep in the URL. They are all
+ * scope-bound: a cursor handed out under one project (or the unscoped feed)
+ * is meaningless after the scope changes, so a scope change drops them all
+ * while keeping the other view-specific filters intact.
+ */
+export const BOARD_CURSOR_PARAMS = [
+  'cursor',
+  'out_cursor',
+  'in_cursor',
+  'before_cursor',
+  'readers_cursor',
+  'quotes_cursor',
+] as const
+
+/**
+ * Scope change parameters: keep view-specific filters, drop scope-bound
+ * cursors, and set/clear `repo`. Pure so the router callback stays thin.
+ */
+export function boardScopeSearchParams(
+  searchParams: URLSearchParams,
+  next: string,
+): URLSearchParams {
+  const params = new URLSearchParams(searchParams)
+  if (next === '') params.delete('repo')
+  else params.set('repo', next)
+  for (const cursor of BOARD_CURSOR_PARAMS) params.delete(cursor)
+  return params
+}
+
 const BoardPageContext = createContext<BoardPageContextValue | null>(null)
 
 export function useBoardPage(): BoardPageContextValue {
@@ -96,11 +126,7 @@ export function BoardPage({ activityView }: { activityView?: ComponentType<Board
 
   /** Scope change: keep view-specific filters, drop scope-bound cursors. */
   const setRepo = (next: string) => {
-    const params = new URLSearchParams(searchParams)
-    if (next === '') params.delete('repo')
-    else params.set('repo', next)
-    params.delete('cursor')
-    setSearchParams(params, { replace: false })
+    setSearchParams(boardScopeSearchParams(searchParams, next), { replace: false })
   }
 
   const context: BoardPageContextValue = { repo, nav, activityView }
