@@ -157,20 +157,29 @@ func redactExecutionKeyAssignments(text string) string {
 			// behind the mask. Treat the escaped quote as the value's real
 			// opening quote and mask through its matching closing quote.
 			if text[at] == '\\' && at+1 < len(text) && strings.ContainsRune(`"'`+"`", rune(text[at+1])) {
-				if close := quotedExecutionKeyValueEnd(text, at+1, text[at+1], private); close >= 0 {
+				quote := text[at+1]
+				if close := quotedExecutionKeyValueEnd(text, at+1, quote, private); close >= 0 {
 					start, end = at, close+1
-				} else if close := escapedQuotedValueEnd(text, at+1, text[at+1]); close >= 0 {
+				} else if close := escapedQuotedValueEnd(text, at+1, quote); close >= 0 {
 					// Every quote of the value is escaped, so no unescaped
 					// closing quote exists: end at the escaped quote a shell
 					// would still read as the value's closing delimiter.
 					start, end = at, close
+				} else {
+					// Unclosed: an older producer clipped the closing quote, so
+					// no reliably identifiable end exists. Mask conservatively
+					// through the rest of the line; later lines stay readable.
+					start = at
+					if nl := strings.IndexAny(text[at:], "\r\n"); nl >= 0 {
+						end = at + nl
+					} else {
+						end = len(text)
+					}
 				}
-				if end > start {
-					result.WriteString(text[cursor:start])
-					result.WriteString("[REDACTED]")
-					cursor = end
-					continue
-				}
+				result.WriteString(text[cursor:start])
+				result.WriteString("[REDACTED]")
+				cursor = end
+				continue
 			}
 			if rest, ok := strings.CutPrefix(text[at:], "[REDACTED]"); ok {
 				plainStart = len(text) - len(rest)

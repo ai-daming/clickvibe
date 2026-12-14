@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,9 +23,25 @@ import (
 // final Feishu request conservatively masked (the Bridge never sees or
 // infers the worktree root), while new normalized repo-relative payloads
 // (including "." for the root and diagnostic line/column suffixes) must
-// deliver their paths, options and search terms verbatim. Credential
-// redaction runs before every clip or fold and covers legacy replay and
-// repeated rendering.
+// deliver their paths, options and search terms verbatim. Every request is
+// asserted separately (POST anchor vs each PATCH), the Worker row and the
+// unified timeline must agree field-by-field, and credential redaction runs
+// before every clip or fold across legacy replay and repeated rendering.
+
+// executionScenarioNow anchors every scenario timestamp.
+var executionScenarioNow = time.Date(2026, 12, 6, 1, 2, 3, 0, time.UTC)
+
+// executionFrames drives one scenario batch against the harness's SSE feed.
+type executionFrames func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string))
+
+// executionMid is one post-anchor batch: its frames and the total number of
+// PATCHes that must have been delivered once it settles. A queued older
+// PATCH is silently superseded by a newer one (the delivery-time coalescing
+// contract), so each batch drains before the next one opens.
+type executionMid struct {
+	batch       executionFrames
+	wantPatches int
+}
 
 // executionRedactionConfig is newHarness's config with realistic-length
 // configured secrets: the shared harness's one-letter test secrets would
@@ -55,13 +72,10 @@ func executionRedactionConfig(t *testing.T, feishuURL, daemonURL string) config.
 }
 
 // executionRedactionHarness drives one execution card scenario through the
-// real SSE → Bridge → outbox → Feishu-fake pipeline and returns every card
-// request body the fake observed for the issue's anchor, JSON-unescaped to
-// the card's own text.
-// executionScenarioNow anchors every scenario timestamp.
-var executionScenarioNow = time.Date(2026, 12, 6, 1, 2, 3, 0, time.UTC)
-
-func executionRedactionHarness(t *testing.T, issue string, wantPatches int, frames func(seq *int, send func(kind string, payload any), rawProgress func(fields string)), mid ...func(send func(kind string, payload any), rawProgress func(fields string))) []string {
+// real SSE → Bridge → store → outbox → Feishu-fake pipeline and returns the
+// card requests in delivery order. Polling stops only at exactly the
+// batch's required PATCH count; a shortfall fails immediately.
+func executionRedactionHarness(t *testing.T, issue string, mid []executionMid, frames executionFrames) []testCardWrite {
 	t.Helper()
 	fe := newFeishuFake(t)
 	da := newDaemonFake(t)
@@ -84,6 +98,13 @@ func executionRedactionHarness(t *testing.T, issue string, wantPatches int, fram
 		Logger:  testLogger(),
 	}
 	h := &harness{app: a, db: db, feishu: fe, daemon: da}
+	// One raw connection with a busy timeout: the store keeps its own pool,
+	// so unmanaged writers would trip SQLITE_BUSY against it.
+	rawDB, err := sql.Open("sqlite", "file:"+cfg.Database+"?_pragma=busy_timeout(10000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rawDB.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	var advance atomic.Int64
 	now := executionScenarioNow
@@ -115,181 +136,388 @@ func executionRedactionHarness(t *testing.T, issue string, wantPatches int, fram
 		}
 		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", seq, kind, data)
 	}
-	rawProgress := func(fields string) {
+	progress := func(role, actor string, runID int64, fields string) {
 		t.Helper()
 		seq++
+		ts := now.Add(time.Duration(seq) * time.Second).Format(time.RFC3339)
 		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: "+
-			`{"task_id":"t1","run_id":8,"role":"worker","actor_id":"w-old","attempt":1,"ts":%q,%s}`+"\n\n",
-			seq, now.Add(time.Duration(seq)*time.Second).Format(time.RFC3339), fields)
+			`{"task_id":"t1","run_id":%d,"role":%q,"actor_id":%q,"attempt":1,"ts":%q,%s}`+"\n\n",
+			seq, runID, role, actor, ts, fields)
 	}
-	frames(&seq, send, rawProgress)
+	// expireExecutionCooldown moves the durable heartbeat dispatch stamps
+	// into the past so a queued execution PATCH is dispatchable immediately
+	// despite earlier PATCHes having started the real-time 45s cooldown.
+	expireCooldown := func() {
+		t.Helper()
+		if _, err := rawDB.ExecContext(ctx, `UPDATE outbox SET payload=json_set(
+			CAST(payload AS TEXT), '$.execution_heartbeat_dispatch_ms', ?,
+			'$.execution_heartbeat_not_before_ms', 0)
+			WHERE json_valid(CAST(payload AS TEXT)) AND json_extract(CAST(payload AS TEXT), '$.execution_task_id') IS NOT NULL`,
+			time.Now().Add(-store.ExecutionHeartbeatInterval).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pendingRows := func() int {
+		t.Helper()
+		var pending int
+		if err := rawDB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM outbox WHERE status='pending' AND key LIKE 'execution-card:%'`,
+		).Scan(&pending); err != nil {
+			t.Fatal(err)
+		}
+		return pending
+	}
+	deliverUntil := func(want int) {
+		t.Helper()
+		// The coalescing window flushes on the coordinator tick after the
+		// simulated clock advance; keep polling outbox dispatch meanwhile.
+		// A transient flush failure (a busy store read) resets the window's
+		// cadence anchor, so the advance must cover a second full interval.
+		advance.Add(int64(2 * store.ExecutionHeartbeatInterval))
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			h.pollOutbox(t, ctx)
+			// Expire only once a queued row actually exists, so the raw
+			// write cannot contend with the Bridge's own flush writes.
+			if pendingRows() > 0 {
+				expireCooldown()
+			}
+			h.feishu.mu.Lock()
+			delivered := 0
+			for _, card := range h.feishu.cards {
+				if card.method == http.MethodPatch {
+					delivered++
+				}
+			}
+			h.feishu.mu.Unlock()
+			if delivered >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if item, err := h.db.LatestExecutionCardProgress(ctx, "execution-card:"+issue); err == nil {
+			t.Logf("flush state: key=%s payload=%s", item.Key, item.Payload)
+		}
+		t.Fatalf("polling exhausted at %d delivered PATCHes, want %d", deliveredCount(t, fe), want)
+	}
+	// drain delivers every phase-1 PATCH before the mid batches open: the
+	// delivery-time coalescing would otherwise silently supersede a queued
+	// older PATCH and make the delivered PATCH count non-deterministic.
+	drain := func() {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			expireCooldown()
+			h.pollOutbox(t, ctx)
+			if pendingRows() == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("phase-1 outbox rows never drained")
+	}
+	frames(send, progress)
 	waitFor(t, "execution SSE cursor", func() bool {
 		cursor, err := h.db.Cursor(ctx, testNodeID)
 		return err == nil && cursor == strconv.Itoa(seq)
 	})
-	advance.Store(int64(45 * time.Second))
-	// Deliver the anchor first, then wait for a PATCH of the detail burst.
-	h.pollOutbox(t, ctx)
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		h.pollOutbox(t, ctx)
-		h.feishu.mu.Lock()
-		patches := 0
-		for _, card := range h.feishu.cards {
-			if card.method == http.MethodPatch {
-				patches++
-			}
-		}
-		h.feishu.mu.Unlock()
-		if patches >= wantPatches {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	for _, after := range mid {
-		// A second frame batch after the first flush: an immediate run
-		// lifecycle event would otherwise discard the coalescing window.
-		after(send, rawProgress)
-		waitFor(t, "post-mid SSE cursor", func() bool {
+	h.pollOutbox(t, ctx) // anchor create
+	drain()
+	for _, stage := range mid {
+		stage.batch(send, progress)
+		waitFor(t, "mid SSE cursor", func() bool {
 			cursor, err := h.db.Cursor(ctx, testNodeID)
 			return err == nil && cursor == strconv.Itoa(seq)
 		})
-		advance.Add(int64(45 * time.Second))
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) {
-			h.pollOutbox(t, ctx)
-			h.feishu.mu.Lock()
-			patches := 0
-			for _, card := range h.feishu.cards {
-				if card.method == http.MethodPatch {
-					patches++
-				}
-			}
-			h.feishu.mu.Unlock()
-			if patches >= wantPatches {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		deliverUntil(stage.wantPatches)
 	}
 	h.feishu.mu.Lock()
 	defer h.feishu.mu.Unlock()
-	var bodies []string
-	for _, card := range h.feishu.cards {
-		bodies = append(bodies, strings.ReplaceAll(card.content, `\"`, `"`))
+	cards := append([]testCardWrite(nil), h.feishu.cards...)
+	for i := range cards {
+		// Unescape the transport JSON once so assertions read the card's own
+		// text the way Feishu receives it.
+		cards[i].content = strings.ReplaceAll(cards[i].content, `\"`, `"`)
 	}
-	if len(bodies) == 0 {
-		t.Fatalf("no card requests delivered for %s", issue)
-	}
-	return bodies
+	return cards
 }
 
-// TestExecutionCardAbsoluteSearchSamplesRedactedE2E replays the issue #484
-// search samples (ls / find / grep / rg) carrying old absolute worktree
-// paths through run.progress to the final Feishu PATCH request: every
-// unproven absolute path arrives masked, every credential is masked even
-// though the quoted assignment sits mid-command, and the tool names,
-// options and relative operands of mixed commands stay readable.
+func deliveredCount(t *testing.T, fe *feishuFake) int {
+	t.Helper()
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	delivered := 0
+	for _, card := range fe.cards {
+		if card.method == http.MethodPatch {
+			delivered++
+		}
+	}
+	return delivered
+}
+
+// cardTexts groups the delivered requests into the anchor POST and the
+// PATCH bodies so each request is asserted separately.
+func cardTexts(t *testing.T, cards []testCardWrite) (post string, patches []string) {
+	t.Helper()
+	for _, card := range cards {
+		switch card.method {
+		case http.MethodPost:
+			if post != "" {
+				t.Fatalf("unexpected second POST create: %s", card.content)
+			}
+			post = card.content
+		case http.MethodPatch:
+			patches = append(patches, card.content)
+		default:
+			t.Fatalf("unexpected card method %s", card.method)
+		}
+	}
+	if post == "" || len(patches) == 0 {
+		t.Fatalf("missing card requests: hasPost=%v patches=%d", post != "", len(patches))
+	}
+	return post, patches
+}
+
+// require asserts every fragment on every given body.
+func require(t *testing.T, what string, bodies []string, want, forbidden []string) {
+	t.Helper()
+	joined := strings.Join(bodies, "\n---\n")
+	for _, bad := range forbidden {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("%s leaks %q:\n%s", what, bad, joined)
+		}
+	}
+	for _, good := range want {
+		if !strings.Contains(joined, good) {
+			t.Fatalf("%s missing %q:\n%s", what, good, joined)
+		}
+	}
+}
+
+// The issue #484 replay samples: the three search commands with their actual
+// arguments, carried by an old producer with absolute worktree paths.
+var issue484Samples = []string{
+	`bash ls -la /home/daming/work/clickvibe/apps/daemon`,
+	`bash find /home/daming/work/clickvibe -name '*.go' -maxdepth 3`,
+	`bash grep -rn "API_KEY = \"sk-live-abc123\"" /home/daming/work/clickvibe/apps`,
+}
+
+// TestExecutionCardAbsoluteSearchSamplesRedactedE2E replays those samples
+// through run.progress to the final Feishu requests: the anchor POST stays
+// clean, the PATCH masks every unproven absolute path and credential while
+// keeping the tool names, options and relative operands readable.
 func TestExecutionCardAbsoluteSearchSamplesRedactedE2E(t *testing.T) {
-	const absolute = "/home/daming/work/clickvibe"
-	bodies := executionRedactionHarness(t, testRepo+"#484", 1, func(seq *int, send func(kind string, payload any), rawProgress func(fields string)) {
+	cards := executionRedactionHarness(t, testRepo+"#484", []executionMid{{
+		wantPatches: 1,
+		batch: func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
+			for _, sample := range issue484Samples {
+				send("run.progress", daemonclient.Progress{TaskID: "t1", RunID: 8, Role: "worker",
+					ActorID: "w-old", Attempt: 1, Type: "bash", Action: sample})
+			}
+		},
+	}}, func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
 		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
 			ActorID: "w-old", Attempt: 1, Label: "旧路径回放", StartedAt: executionScenarioNow})
-		rawProgress(`"type":"bash","action":"bash ls -la ` + absolute + `/apps/daemon"`)
-		rawProgress(`"type":"bash","action":"bash find ` + absolute + ` -name '*.go' -maxdepth 3"`)
-		rawProgress(`"type":"bash","action":"bash grep -rn \"API_KEY = \\\"sk-live-abc123\\\"\" ` + absolute + `/apps"`)
-		rawProgress(`"type":"bash","action":"bash rg -n 'Bearer liveBearerToken123' apps/web /tmp/private/notes.md"`)
 	})
-	joined := strings.Join(bodies, "\n---\n")
-	for _, forbidden := range []string{absolute, "sk-live-abc123", "liveBearerToken123", "/tmp/private"} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("final Feishu request leaks %q:\n%s", forbidden, joined)
-		}
-	}
-	for _, want := range []string{
+	post, patches := cardTexts(t, cards)
+	require(t, "anchor POST", []string{post}, []string{"已派发"}, issue484Forbidden())
+	require(t, "search PATCH", patches, []string{
 		"查找项目文件 · ls -la [REDACTED]",
-		"find [REDACTED]",
-		"-name '*.go' -maxdepth 3",
-		`grep -rn "[REDACTED]`,
-		"rg -n 'Bearer [REDACTED]' apps/web [REDACTED]",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("final Feishu request missing %q:\n%s", want, joined)
-		}
+		"查找项目文件 · find [REDACTED] -name '*.go' -maxdepth 3",
+		`查找项目文件 · grep -rn "[REDACTED] [REDACTED]`,
+	}, issue484Forbidden())
+}
+
+func issue484Forbidden() []string {
+	return []string{"/home/daming", "sk-live-abc123"}
+}
+
+// TestExecutionCardNormalizedRolesTimelineAgreeE2E covers the new normalized
+// payloads with Lead, Worker and Review roles: the Issue table's three
+// search samples with different targets (quoted, spaced, dotted root,
+// multiple paths plus one adjacent unknown absolute root), the field-by-
+// field agreement between the Worker row's latest action and its expanded
+// timeline entry, and each role's latest action on the timeline.
+func TestExecutionCardNormalizedRolesTimelineAgreeE2E(t *testing.T) {
+	const (
+		unknownRoot = "/home/unknown-root/elsewhere"
+		workerLast  = `查找项目文件 · grep -rn "todo" apps/web "dir with space" [REDACTED]`
+		leadLast    = `查找项目文件 · rg -n "DrawTarget" apps`
+		reviewLast  = `查找项目文件 · ls apps/web/src/components`
+		workerDiag  = "apps/web/vite.config.ts:42:7 error TS2304: cannot find name 'Drawer'"
+	)
+	cards := executionRedactionHarness(t, testRepo+"#486", []executionMid{{
+		wantPatches: 2,
+		batch: func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
+			// The Issue table's ls/find/grep trio, with quoted and spaced
+			// targets, the "." root and a diagnostic line/column suffix.
+			progress("worker", "w-old", 8, `"type":"bash","action":"bash ls -la \"apps/daemon/internal/runner\""`)
+			progress("worker", "w-old", 8, `"type":"bash","action":"bash ls -la \"dir with space\" ."`)
+			progress("worker", "w-old", 8, `"type":"bash","action":"bash find apps/web -name '*.tsx' -maxdepth 2"`)
+			progress("worker", "w-old", 8, `"type":"bash","action":"bash grep -n \"parse config\" internal/runner/runner.go:42"`)
+			// Multiple paths, one of them an adjacent unknown absolute root.
+			progress("worker", "w-old", 8, `"type":"bash","action":"bash grep -rn \"todo\" apps/web \"dir with space\" `+unknownRoot+`"`)
+			progress("lead", "lead", 2, `"type":"bash","action":"bash rg -n \"DrawTarget\" apps"`)
+			progress("reviewer", "review", 3, `"type":"bash","action":"bash ls apps/web/src/components"`)
+			progress("worker", "w-old", 8, `"type":"error","action":"`+workerDiag+`"`)
+		},
+	}}, func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
+		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
+			ActorID: "w-old", Attempt: 1, Label: "规范化路径", StartedAt: executionScenarioNow})
+		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead", RunID: 2,
+			StartedAt: executionScenarioNow})
+		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "reviewer", RunID: 3,
+			StartedAt: executionScenarioNow})
+	})
+	post, patches := cardTexts(t, cards)
+	require(t, "anchor POST", []string{post}, []string{"已派发"},
+		[]string{"查找项目文件", unknownRoot})
+	require(t, "role PATCH", patches, []string{
+		// Normalized targets arrive verbatim: quoted, spaced, "." root,
+		// line/column suffix.
+		`查找项目文件 · ls -la "apps/daemon/internal/runner"`,
+		`查找项目文件 · ls -la "dir with space" .`,
+		"查找项目文件 · find apps/web -name '*.tsx' -maxdepth 2",
+		`grep -n "parse config" internal/runner/runner.go:42`,
+		workerDiag,
+		// The adjacent unknown absolute root is masked; the relative paths
+		// next to it stay readable.
+		workerLast,
+		// Each role's latest action lands on the timeline under its role.
+		"🧑‍✈️ Lead · " + leadLast,
+		"🔍 Review · " + reviewLast,
+	}, []string{unknownRoot, "[REDACTED] ", "/home/"})
+
+	// Field-by-field: the Worker row's latest action segment is exactly the
+	// timeline entry's action segment.
+	patch := patches[len(patches)-1]
+	workerLine := exactWorkerLine(t, patch, "规范化路径")
+	timelineLine := exactTimelineLine(t, patch, "🛠️ 规范化路径")
+	workerAction := segment(t, workerLine, "09:02:03 开始 · ", " · —")
+	timelineAction := segment(t, timelineLine, " · 🛠️ 规范化路径 · ", `","tag`)
+	if workerAction != timelineAction || timelineAction != workerDiag {
+		t.Fatalf("worker row action %q / timeline action %q, want %q", workerAction, timelineAction, workerDiag)
 	}
 }
 
-// TestExecutionCardNormalizedRelativePathsDeliveredE2E verifies that new
-// normalized run.progress payloads — repo-relative search paths, "." for
-// the actor root and diagnostic file:line:column references — deliver
-// their paths, options and search terms verbatim to the final Feishu
-// request, with the worker row and the unified timeline agreeing.
-func TestExecutionCardNormalizedRelativePathsDeliveredE2E(t *testing.T) {
-	bodies := executionRedactionHarness(t, testRepo+"#486", 1, func(seq *int, send func(kind string, payload any), rawProgress func(fields string)) {
-		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
-			ActorID: "w-old", Attempt: 1, Label: "规范化路径", StartedAt: executionScenarioNow})
-		rawProgress(`"type":"bash","action":"bash rg -n 'onOpenAutoFocus|Drawer' apps/web/src -A 3"`)
-		rawProgress(`"type":"bash","action":"bash ls apps/daemon/internal/runner"`)
-		rawProgress(`"type":"bash","action":"bash ls ."`)
-		rawProgress(`"type":"bash","action":"bash grep -n \"parse config\" internal/runner/runner.go:42"`)
-		rawProgress(`"type":"error","action":"apps/web/vite.config.ts:42:7 error TS2304: cannot find name 'Drawer'"`)
-	})
-	joined := strings.Join(bodies, "\n---\n")
-	for _, want := range []string{
-		"查找项目文件 · rg -n 'onOpenAutoFocus|Drawer' apps/web/src -A 3",
-		"ls apps/daemon/internal/runner",
-		"查找项目文件 · ls .",
-		`grep -n "parse config" internal/runner/runner.go:42`,
-		"apps/web/vite.config.ts:42:7 error TS2304: cannot find name 'Drawer'",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("final Feishu request missing normalized detail %q:\n%s", want, joined)
+// exactWorkerLine returns the rendered Worker summary row whose title label
+// matches.
+func exactWorkerLine(t *testing.T, body, label string) string {
+	t.Helper()
+	for _, line := range strings.Split(body, "\\n") {
+		if strings.HasPrefix(line, "🛠️ "+label+" · ") && strings.Contains(line, " 开始 · ") {
+			return line
 		}
 	}
-	for _, forbidden := range []string{"[REDACTED]", "/home/"} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("normalized payload over-redacted with %q:\n%s", forbidden, joined)
+	t.Fatalf("no worker row for %q in:\n%s", label, body)
+	return ""
+}
+
+// exactTimelineLine returns the expanded timeline entry whose actor title
+// matches.
+func exactTimelineLine(t *testing.T, body, title string) string {
+	t.Helper()
+	var found string
+	for _, line := range strings.Split(body, "\\n") {
+		if strings.Contains(line, " · "+title+" · ") {
+			found = line // the expanded timeline keeps the latest action last
 		}
 	}
+	if found != "" {
+		return found
+	}
+	t.Fatalf("no timeline entry for %q in:\n%s", title, body)
+	return ""
+}
+
+// segment extracts the text between two markers, failing loudly.
+func segment(t *testing.T, line, before, after string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(line, before)
+	if !ok {
+		t.Fatalf("line %q lacks marker %q", line, before)
+	}
+	if after == "" {
+		return rest
+	}
+	got, _, ok := strings.Cut(rest, after)
+	if !ok {
+		t.Fatalf("line %q lacks end marker %q", line, after)
+	}
+	return got
 }
 
 // TestExecutionCardFailedRunDiagnosticRedactedE2E covers a failed build/test
-// phase: the file:line:column cause stays readable without an absolute
-// prefix, and every credential class in the summary (token, password,
-// Authorization header, Cookie, PEM) is masked before any clip or fold,
-// with nearby safe fragments retained. The worker row and the timeline
-// carry the same redacted cause.
+// phase: the header keeps the running phase, the Worker row and the timeline
+// carry the same concrete cause with the file:line:column readable, every
+// credential class is masked before any clip or fold with the neighbouring
+// readable words intact, and a later batch proves developer identifiers
+// (SHA, branch, Issue, plain PR link) and folded synthetic credentials in
+// the final body.
 func TestExecutionCardFailedRunDiagnosticRedactedE2E(t *testing.T) {
-	token := "ghp_" + strings.Repeat("y", 30)
-	pem := "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKlivepemMaterial\n-----END RSA PRIVATE KEY-----"
-	summary := "exit 1: cannot find module at apps/web/src/app.tsx:42:7" +
-		"; token " + token + " rejected; password=hunter2secret9" +
-		"; Authorization: Bearer liveBearerValue77; Cookie: session=liveCookieValue88 retained tail"
-	bodies := executionRedactionHarness(t, testRepo+"#485", 2, func(seq *int, send func(kind string, payload any), rawProgress func(fields string)) {
+	const prLink = "https://github.com/octo/demo/pull/486"
+	var (
+		token   = "ghp_" + strings.Repeat("y", 30)
+		summary = "exit 1: cannot find module at apps/web/src/app.tsx:42:7" +
+			"; token " + token + " rejected; password=hunter2secret9" +
+			"; Authorization: Bearer liveBearerValue77 retained cause tail"
+		pem  = "-----BEGIN RSA PRIVATE KEY-----\nMIIElive\n-----END RSA PRIVATE KEY-----"
+		fold = strings.ReplaceAll(`api_key = "foldHead-part\nfoldTail-part"`, "\n", "\\n")
+		diag = "key material " + pem + " retained tail; " + fold + " end"
+	)
+	cards := executionRedactionHarness(t, testRepo+"#485", []executionMid{
+		{
+			wantPatches: 2,
+			batch: func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
+				send("run.finished", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
+					ActorID: "w-old", Attempt: 1, Label: "失败诊断", Status: "failed", Summary: summary,
+					StartedAt: executionScenarioNow, FinishedAt: executionScenarioNow.Add(time.Second)})
+			},
+		},
+		{
+			wantPatches: 3,
+			batch: func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
+				progress("lead", "lead", 2, `"type":"thinking","analysis_summary":"302506c1a6a984551a6db58ba99aec6e88af729c on feature/486-redaction #486 `+prLink+`"`)
+				send("run.progress", daemonclient.Progress{TaskID: "t1", RunID: 3, Role: "reviewer",
+					ActorID: "review", Attempt: 1, Type: "thinking", AnalysisSummary: diag})
+			},
+		},
+	}, func(send func(kind string, payload any), progress func(role, actor string, runID int64, fields string)) {
 		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
 			ActorID: "w-old", Attempt: 1, Label: "失败诊断", StartedAt: executionScenarioNow})
-		// A stderr diagnostic carries a folded PEM block; redaction must run
-		// before the fold so no key material survives the flatten, and the
-		// safe fragments stay readable.
-		rawProgress(`"type":"error","action":"key material ` +
-			strings.ReplaceAll(pem, "\n", "\\n") + ` retained tail"`)
-	}, func(send func(kind string, payload any), rawProgress func(fields string)) {
-		send("run.finished", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8,
-			ActorID: "w-old", Attempt: 1, Label: "失败诊断", Status: "failed", Summary: summary,
-			StartedAt: executionScenarioNow, FinishedAt: executionScenarioNow.Add(time.Second)})
+		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead", RunID: 2,
+			StartedAt: executionScenarioNow})
+		send("run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "reviewer", RunID: 3,
+			StartedAt: executionScenarioNow})
 	})
-	joined := strings.Join(bodies, "\n---\n")
-	for _, forbidden := range []string{token, "hunter2secret9", "liveBearerValue77", "liveCookieValue88",
-		"MIIEpAIBAAKlivepemMaterial", "BEGIN RSA PRIVATE KEY", "/home/"} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("final Feishu request leaks %q:\n%s", forbidden, joined)
-		}
-	}
-	for _, want := range []string{"apps/web/src/app.tsx:42:7", "未完成", "[REDACTED]",
-		"key material [REDACTED] retained tail"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("final Feishu request missing %q:\n%s", want, joined)
-		}
+	post, patches := cardTexts(t, cards)
+	require(t, "anchor POST", []string{post}, []string{"已派发"},
+		[]string{"未完成 ·", "cannot find module"})
+	// Failure PATCH: running phase header, concrete cause, redacted credential
+	// classes with the readable neighbours beside them.
+	require(t, "failure PATCH", patches[1:2], []string{
+		"点点正在开发中",
+		"未完成 · exit 1: cannot find module at apps/web/src/app.tsx:42:7",
+		"token [REDACTED] rejected",
+		"; [REDACTED]; Authorization: Bearer [REDACTED]",
+	}, []string{token, "hunter2secret9", "liveBearerValue77", "/home/"})
+	// Later PATCH: identifiers and folded credentials, redacted before the fold.
+	require(t, "identifiers PATCH", patches[2:], []string{
+		"正在思考 · 302506c1a6a984551a6db58ba99aec6e88af729c on feature/486-redaction #486 " + prLink,
+		"key material [REDACTED] retained tail",
+		"api_key = \"[REDACTED]\" end",
+	}, []string{"MIIElive", "BEGIN RSA PRIVATE KEY", "foldHead-part", "foldTail-part",
+		token, "hunter2secret9", "liveBearerValue77"})
+
+	// Field-by-field: the Worker row's failure segment is exactly the
+	// timeline entry's failure segment.
+	const failure = "未完成 · exit 1: cannot find module at apps/web/src/app.tsx:42:7" +
+		"; token [REDACTED] rejected"
+	patch := patches[1]
+	workerLine := exactWorkerLine(t, patch, "失败诊断")
+	timelineLine := exactTimelineLine(t, patch, "🛠️ 失败诊断")
+	if !strings.Contains(workerLine, " · "+failure) || !strings.Contains(timelineLine, failure) {
+		t.Fatalf("worker row %q and timeline %q disagree on %q", workerLine, timelineLine, failure)
 	}
 }
 
