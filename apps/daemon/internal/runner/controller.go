@@ -405,17 +405,25 @@ func (c *TaskController) initialize() error {
 	if err != nil {
 		return c.initFailure(err)
 	}
+	// A continued delivery round (issue #478) reset its Lead row to a blank
+	// idle actor carrying the earlier rounds' turn history; that round seeds
+	// a fresh Lead control round like a new task.
+	var continuedLead bool
 	for _, actor := range actors {
 		turns, err := c.config.Store.ActorTurns(c.ctx, c.task.ID, actor.ID)
 		if err != nil {
 			return c.initFailure(err)
 		}
 		// A legacy HITL transaction can leave an idle Lead placeholder with a
-		// blank setup. Hydrate that same row in place — never a replacement —
-		// so its mailbox and identity are preserved, binding the configured
-		// backend, model, session directory, worktree and base.
-		if actor.Role == roleLead && actor.State == store.ActorIdle && actor.Backend == "" &&
-			actor.WorktreePath == "" && actor.SessionID == "" && len(turns) == 0 {
+		// blank setup, and a continued round's Lead row is reset to that same
+		// blank idle shape with its turn history retained. Hydrate that same
+		// row in place — never a replacement — so its mailbox and identity are
+		// preserved, binding the configured backend, model, session directory,
+		// worktree and base of the current round.
+		blankIdle := actor.Role == roleLead && actor.State == store.ActorIdle &&
+			actor.Backend == "" && actor.WorktreePath == "" && actor.SessionID == ""
+		if blankIdle && (len(turns) == 0 || len(c.task.DeliveryHistory) > 0) {
+			continuedLead = continuedLead || len(turns) > 0
 			hydrated := newLeadActor(c.task.ID, c.config.Repo, c.config.LeadSessionDir, c.config.Workspace)
 			if hydrated.Backend == "" {
 				return c.initFailure(errors.New("lead placeholder hydration refused: no Lead backend is configured"))
@@ -525,7 +533,9 @@ func (c *TaskController) initialize() error {
 		c.result = &ControllerResult{Verdict: plan.Verdict, LeadTurnID: decision.TurnID}
 		return nil
 	}
-	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone || lead.actor.LastAction == "lead_failed" || lead.actor.LastAction == leadAdmissionHandoff
+	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone ||
+		lead.actor.LastAction == "lead_failed" || lead.actor.LastAction == leadAdmissionHandoff ||
+		continuedLead
 	if err := c.attachAdopted(); err != nil {
 		c.adoptionFailed = true
 		return c.initFailure(err)
