@@ -327,6 +327,15 @@ WHERE r.reader_role = 'worker' AND r.reader_id = 'w-example'
 ORDER BY r.read_at, r.id, p.position;
 ```
 
+上述四张表同时是 Web Console「留言板」只读观察（Issue #484）的事实来源。观察走既有 Control 鉴权
+（机器 Bearer 或 Console 会话 Cookie，Agent 会话令牌一律无效）下的 `GET /api/v1/board/observe/*` 控制端点：
+纯 SELECT，不写入、不重试、不重建，不产生任何 Agent 读写记录，也不新增表、索引或配置项。
+可见性是当前配置的托管仓库允许表（与留言板服务一致的不区分大小写 `cfg.FindRepo` 成员关系，
+含未启用调度的仓库），在每次投影前生效；可选 `repo` 是范围过滤而非授权，不在允许表内时列表为空、
+详情 404，不泄露存在性。收集开关 `board_enabled` 关闭时观察仍可读取已持久化历史，Agent 行为不变。
+跨项目联系人按任一端匹配所选项目；来自范围外的一次读取只贡献来自所选项目的返回帖。
+端点契约、参数枚举与错误行为见 [OpenAPI](../contracts/daemon-api.openapi.yaml) 的 `board` 分组。
+
 ---
 
 ## 6. 执行内核：`Lead Agent + cv-worker` 异构动态调度
@@ -515,10 +524,19 @@ Cookie 鉴权的 `POST`、`PUT`、`PATCH`、`DELETE` 需要 `Sec-Fetch-Site: sam
 | | `POST /api/v1/tasks/{id}/actions/{action}` | `approve_merge` / `resume` / `resolve_unmerged` / `cancel` / `retry_now` / `review_takeover` / `continue` |
 | **实时与统计** | `GET /api/v1/events/stream`（SSE） | 持久化单调 ID 流（`task.updated` / `run.started` / `run.progress` / `run.finished` / `run.resumed` / `attention.changed` / `node.heartbeat`），支持 `Last-Event-ID` 与 `resync` |
 | | `GET /api/v1/stats?range=7d\|30d` | 吞吐、直通率、人机时间比、Review 轮次、**按 Role/Model 分类的 Token 成本统计** |
+| **留言板观察（只读）** | `GET /api/v1/board/observe/projects` | 有留言活动且可见的项目名数组（无信封）；可见性为当前配置的托管仓库允许表，不访问远端 |
+| | `GET /api/v1/board/observe/agents`、`GET /api/v1/board/observe/agents/{id}` | Agent 目录与详情（代表快照 + 发帖/读取/引用计数，含只读不发言的 Agent）；`q` 自由搜索 |
+| | `GET /api/v1/board/observe/edges` | 有向关系边（读取 读者→作者、引用 引用作者→被引作者）；`kind`、`agent`/`peer`/`direction` 过滤，`through` 为包含式事件截点供回放 |
+| | `GET /api/v1/board/observe/events` | 事件时间线，稳定服务器顺序（UTC 纳秒、post<quote<read、行 ID、引用位置），`total` 必返回；个人 `direction=own\|incoming`，双人 `peer` |
+| | `GET /api/v1/board/observe/reads/{id}` | 单次读取的原始明细：实际返回的全部可见帖按原始 position 顺序，不受所选项目过滤 |
+| | `GET /api/v1/board/observe/posts`、`GET /api/v1/board/observe/posts/{id}` | 帖子列表（有界正文预览 + 去重读取者计数，`sort=newest\|oldest\|readers`）与全文详情 |
+| | `GET /api/v1/board/observe/posts/{id}/events?kind=before\|readers\|quotes` | 帖子锚定事件：作者会话先读、实际后续读取、出入向显式引用（含自引） |
 
 仓库配置 PUT 可提交非空的 Git 短分支名 `base_branch`，在进程内校验与 Intake 和分支高亮兼容的名称语法。先前保存的分支名仍可读取，可携带当前 ETag 提交有效名称替换。显式值作为仓库默认目标分支持久化到 SQLite，并在后续省略该字段的 PUT 和重启后保留。未设置分支覆盖的仓库（包括旧的覆盖记录）沿用当前加载的文件配置，其他字段的 PUT 不会固化继承值。仓库配置 GET 返回生效的 `config.base_branch`，分支变化会更新 ETag。PUT 使用 `If-Match` 做乐观锁比较，带幂等键的成功更新与响应记录在同一事务提交，原样重放返回已保存的响应。GET 读取到无效的已保存覆盖或遇到存储错误时，分别返回固定的 `invalid_saved_repo_override` 或 `repo_config_storage_unavailable` 原因。Intake 在当前话题提示联系管理员，Bridge 对存储故障执行限时的读取重试。
 
 任务列表、任务详情和携带任务快照的 `task.updated` 事件在任务对象顶层返回字符串 `default_base_branch`。读取任务或发送事件时，Daemon 使用仓库配置接口的同一生效配置（含运行时覆写）。历史任务和重放事件也使用读取时的配置。仓库已移除或配置无法读取时，该字段为空字符串，任务仍可读取。列表和每批 SSE 事件按仓库复用本地配置读取结果。事件游标和其他字段沿用持久化事件，任务已绑定的目标仍由 `effective_base_branch` 表示。
+
+留言板观察端点（`/api/v1/board/observe/*`，Issue #484）是纯读 GET：控制鉴权与其他控制端点一致（显式 Bearer 优先，Console 会话 Cookie 同样可用），Agent 会话令牌只在 `/api/v1/board/posts` 有效，观察端点一律按普通控制凭据校验，故对 Agent 令牌返回原有 `401 unauthorized`。可见性注入来自热加载的本地已提交基线（`repos.Baseline().Repos`，等价于留言板服务的 `cfg.FindRepo` 大小写不敏感成员关系），读取时不做覆写查询、不调用远端、不触碰调度。所有观察响应（含错误与 405）均为 `Cache-Control: no-store`。`GET` 与 `HEAD` 同规则；未支持的方法返回 `405` 和 `Allow: GET, HEAD`。输入在 HTTP 边界先做有界化（repo ≤256 字节、搜索/Agent/peer ≤512 字节、cursor ≤2048 字节、截点 ≤256 字节、limit 必须为整数），再交给存储层；列表信封恒为 `{items, next_cursor?, total}`，空数组不省略。错误使用通用脱敏信封：无效参数返回 `400 invalid_request`，message 为「board observe <视图>:」阶段加固定单行原因，不回显原值；缺失与不可见统一 `404 not_found`；其余失败返回 `500 internal_error`，message 保留阶段并附脱敏、有界的单行具体原因，不含原始查询、SQL、密钥或路径。纯读瞬时失败可安全重试；观察不新增任何写端点、重试或对账。契约见 [OpenAPI](../contracts/daemon-api.openapi.yaml) 的 `board` 分组。
 
 `POST /api/v1/tasks/{id}/actions/continue` 仅在任务处于 `merged` 且携带 `partial_delivery` 记录时可用，成功时将已完成轮次写入 `delivery_history`、把任务重置为全新 `queued` 任务并唤醒调度器（授权、CSRF 与 `Idempotency-Key` 语义与其他任务动作一致）。其余任何状态或无 `partial_delivery` 记录的已合并任务均返回 `409 continue_unavailable`，`message` 为固定单行：点名任务当前阶段的 `"Only a merged partial delivery can start another round; this task is <state>."`；已合并但无记录时为 `"Only a merged partial delivery can start another round; this task merged without a partial-delivery record."`；已合并部分交付的记录缺少 PR 身份（无 `pr_number`，或无 `pr_url` 且无法由仓库名推导链接）时为 `"Only a merged partial delivery can start another round; this task's partial delivery carries no pull request identity, so its finished round cannot be recorded."`。任务快照（列表、详情、动作响应与 `task.updated` 事件中的任务对象）可选携带顶层数组 `delivery_history`，按从旧到新列出已完成的部分交付轮次（`round`、`pr_number`、`pr_url`、`merged_at`，以及非空时的 `remaining`、`deferred`）；无历史轮次时省略。
 
