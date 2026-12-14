@@ -3,8 +3,9 @@ import { type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { describe, expect, it } from 'vitest'
-import type { BoardList } from '@/api/board'
+import { type BoardAgent, type BoardList } from '@/api/board'
 import type { BoardAgentRef, BoardEdge } from './board-activity-data'
+import { AgentRow } from './board-agent'
 import {
   AgentAvatar,
   appendChainPage,
@@ -15,8 +16,12 @@ import {
   BoardEmptyPanel,
   BoardFailurePanel,
   type BoardReplayCutoff,
+  boardAgentTitle,
   boardDisplayName,
+  boardDuplicateTitles,
   boardReadRetry,
+  boardShortId,
+  boardTrustedName,
   boardUrl,
   describeBoardFailure,
   formatBoardTime,
@@ -75,6 +80,103 @@ describe('AgentAvatar', () => {
     expect(html).toContain('>W<')
     expect(boardDisplayName({ id: 'worker:x-9', name: '' })).toBe('worker:x-9')
     expect(boardDisplayName({ id: 'worker:x-9', name: '命名后' })).toBe('命名后')
+  })
+})
+
+describe('board recognition titles (#509)', () => {
+  const named = { id: 'worker:qa-identity-a', name: 'QA-Agent-A', label: 'qa-worker-a' }
+  const idAsName = { id: 'worker:run-42', name: 'worker:run-42', label: 'qa-worker-b' }
+  const unnamedLabeled = { id: 'worker:qa-task-x:run-7f3', name: '', label: 'qa-worker-shared' }
+  const unnamedLabeledSibling = { id: 'worker:qa-task-x:run-9c2', name: '', label: 'qa-worker-shared' }
+  const unnamedBare = { id: 'worker:660e8400-e29b-41d4-a716-446655440000', name: '', label: '' }
+
+  it('keeps the trusted profile name as the primary title', () => {
+    expect(boardTrustedName(named)).toBe('QA-Agent-A')
+    expect(boardAgentTitle(named)).toBe('QA-Agent-A')
+    expect(boardAgentTitle(named)).not.toContain('qa-identity-a')
+  })
+
+  it('never treats the wire id fallback as a trusted name', () => {
+    expect(boardTrustedName(idAsName)).toBe('')
+    expect(boardTrustedName({ id: 'worker:run-42', name: '' })).toBe('')
+  })
+
+  it('falls back to the work label with a short id tail, not the long id', () => {
+    expect(boardShortId(unnamedLabeled.id)).toBe('run-7f3')
+    expect(boardAgentTitle(unnamedLabeled)).toBe('qa-worker-shared · run-7f3')
+    expect(boardAgentTitle(unnamedLabeled)).not.toContain(unnamedLabeled.id)
+  })
+
+  it('caps very long id tails so the title stays compact', () => {
+    expect(boardShortId(unnamedBare.id)).toBe('…446655440000')
+  })
+
+  it('keeps a distinguishable fallback without name and label', () => {
+    expect(boardAgentTitle(unnamedBare)).toBe('未命名 · …446655440000')
+    expect(boardAgentTitle(idAsName)).toBe('qa-worker-b · run-42')
+  })
+
+  it('keeps same-task same-label identities apart by their id tails', () => {
+    const first = boardAgentTitle(unnamedLabeled)
+    const second = boardAgentTitle(unnamedLabeledSibling)
+    expect(first).not.toBe(second)
+    expect(boardDuplicateTitles([unnamedLabeled, unnamedLabeledSibling]).has(first)).toBe(false)
+  })
+
+  it('flags repeated titles in one list so colliding rows fall back to the full id line', () => {
+    const twins = [
+      { id: 'worker:qa-identity-a', name: '甲', label: '' },
+      { id: 'worker:qa-identity-b', name: '甲', label: '' },
+      { id: 'worker:qa-identity-c', name: '乙', label: '' },
+    ]
+    expect(boardDuplicateTitles(twins)).toEqual(new Set(['甲']))
+    expect(boardAgentTitle(twins[0]!, { numbered: false })).toBe('甲')
+  })
+
+  it('flags equal id tails of same-label nameless ids so rows fall back to the full id line', () => {
+    const first = { id: 'worker:project-aaaaaaaa-9999-4000-8f01-466adbbccdde', name: '', label: 'cv-worker' }
+    const second = { id: 'worker:project-aaaaaaaa-9999-4000-8f02-466adbbccdde', name: '', label: 'cv-worker' }
+    expect(boardShortId(first.id)).toBe('…466adbbccdde')
+    expect(boardShortId(first.id)).toBe(boardShortId(second.id))
+    expect(boardAgentTitle(first)).toBe(boardAgentTitle(second))
+    expect(boardDuplicateTitles([first, second])).toEqual(new Set([boardAgentTitle(first)]))
+    expect(boardAgentTitle(first, { numbered: false })).toBe('cv-worker')
+  })
+
+  it('treats whitespace-only names and labels as blank', () => {
+    expect(boardTrustedName({ id: 'worker:run-7', name: '   ' })).toBe('')
+    expect(boardTrustedName({ id: 'worker:run-7', name: ' worker:run-7 ' })).toBe('')
+    expect(boardAgentTitle({ id: 'worker:run-7', name: '   ', label: '  ' })).toBe('未命名 · run-7')
+    expect(boardAgentTitle({ id: 'worker:run-7', name: ' QA ', label: '' })).toBe('QA')
+  })
+
+  it('directory rows keep the original display name, truncation and label meta', () => {
+    const directoryAgent: BoardAgent = {
+      id: 'agent:dir-1',
+      name: '甲',
+      role: 'worker',
+      repo: 'alpha',
+      issue: 7,
+      task_id: 't-1',
+      label: 'board',
+      posts: 2,
+      reads: 3,
+      quotes: 1,
+    }
+    const html = render(new QueryClient(), <AgentRow agent={directoryAgent} onOpen={() => undefined} />)
+    expect(html.match(/data-testid="board-agent-row"/g)).toHaveLength(1)
+    expect(html).toContain('<span class="truncate text-sm font-medium text-foreground">甲</span>')
+    expect(html).toContain('<span class="truncate text-xs text-muted-foreground">worker · alpha · #7 · board</span>')
+    expect(html).toContain(
+      '<span class="shrink-0 text-xs text-muted-foreground" data-testid="board-agent-row-counts">留言 2 · 读取 3 · 引用 1</span>',
+    )
+    expect(html).not.toContain('data-testid="board-agent-row-title"')
+    expect(html).not.toContain('flex-wrap')
+    const unnamedHtml = render(
+      new QueryClient(),
+      <AgentRow agent={{ ...directoryAgent, id: 'worker:dir-2', name: '', label: '' }} onOpen={() => undefined} />,
+    )
+    expect(unnamedHtml).toContain('<span class="truncate text-sm font-medium text-foreground">worker:dir-2</span>')
   })
 })
 

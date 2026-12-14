@@ -21,8 +21,12 @@ import {
   BoardLoadingPanel,
   type BoardNav,
   type BoardReplayCutoff,
+  boardAgentTitle,
   boardDisplayName,
+  boardDuplicateTitles,
   boardReadRetry,
+  boardShortId,
+  boardTrustedName,
   boardUrl,
   LoadMoreButton,
   ReplayEdgeSummary,
@@ -67,24 +71,55 @@ export function BoardAgentView() {
 }
 
 /** One searchable agent row shared by picker, search results and directory. */
-export function AgentRow({ agent, onOpen }: { agent: BoardAgent; onOpen: (id: string) => void }) {
+export function AgentRow({
+  agent,
+  onOpen,
+  duplicateTitles,
+}: {
+  agent: BoardAgent
+  onOpen: (id: string) => void
+  duplicateTitles?: ReadonlySet<string> | undefined
+}) {
+  const agentMode = duplicateTitles !== undefined
+  const collision = duplicateTitles?.has(boardAgentTitle(agent)) === true
+  const trusted = boardTrustedName(agent)
+  const title = agentMode
+    ? collision
+      ? boardAgentTitle(agent, { numbered: false })
+      : boardAgentTitle(agent)
+    : boardDisplayName(agent)
+  const labelPart = trusted === '' || agent.label.trim() === '' ? '' : agent.label.trim()
+  const metaParts = [
+    agent.role,
+    agent.repo,
+    agent.issue !== null ? `#${agent.issue}` : '',
+    agentMode ? labelPart : agent.label,
+    collision ? agent.id : '',
+  ]
+  const rowClassName = agentMode
+    ? 'flex min-w-0 w-full flex-wrap items-center gap-3 gap-y-1 rounded-lg border bg-card p-3 text-left transition-colors hover:bg-accent'
+    : 'flex min-w-0 w-full items-center gap-3 rounded-lg border bg-card p-3 text-left transition-colors hover:bg-accent'
+  const titleClassName = agentMode
+    ? 'wrap-anywhere text-sm font-medium text-foreground'
+    : 'truncate text-sm font-medium text-foreground'
+  const metaClassName = agentMode
+    ? 'wrap-anywhere text-xs text-muted-foreground'
+    : 'truncate text-xs text-muted-foreground'
+  const countsClassName = agentMode
+    ? 'w-full shrink-0 text-xs text-muted-foreground sm:w-auto'
+    : 'shrink-0 text-xs text-muted-foreground'
   return (
-    <button
-      type="button"
-      onClick={() => onOpen(agent.id)}
-      data-testid="board-agent-row"
-      className="flex min-w-0 w-full items-center gap-3 rounded-lg border bg-card p-3 text-left transition-colors hover:bg-accent"
-    >
+    <button type="button" onClick={() => onOpen(agent.id)} data-testid="board-agent-row" className={rowClassName}>
       <AgentAvatar agent={agent} />
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-sm font-medium text-foreground">{boardDisplayName(agent)}</span>
-        <span className="truncate text-xs text-muted-foreground">
-          {[agent.role, agent.repo, agent.issue !== null ? `#${agent.issue}` : '', agent.label]
-            .filter((part) => part !== '')
-            .join(' · ')}
+        <span className={titleClassName} data-testid={agentMode ? 'board-agent-row-title' : undefined}>
+          {title}
+        </span>
+        <span className={metaClassName} data-testid={agentMode ? 'board-agent-row-meta' : undefined}>
+          {metaParts.filter((part) => part !== '').join(' · ')}
         </span>
       </span>
-      <span className="shrink-0 text-xs text-muted-foreground" data-testid="board-agent-row-counts">
+      <span className={countsClassName} data-testid="board-agent-row-counts">
         留言 {agent.posts} · 读取 {agent.reads} · 引用 {agent.quotes}
       </span>
     </button>
@@ -167,9 +202,7 @@ function AgentPicker({
         )
       ) : (
         <div className="flex flex-col gap-2">
-          {agents.items.map((agent) => (
-            <AgentRow key={agent.id} agent={agent} onOpen={nav.openAgent} />
-          ))}
+          <ListItemRows agents={agents.items} onOpen={nav.openAgent} />
           {agents.hasMore && (
             <p className="text-xs text-muted-foreground">
               这里只显示前 {BOARD_PAGE_LIMIT} 位；浏览全部请到{' '}
@@ -182,6 +215,17 @@ function AgentPicker({
         </div>
       )}
     </div>
+  )
+}
+
+function ListItemRows({ agents, onOpen }: { agents: BoardAgent[]; onOpen: (id: string) => void }) {
+  const duplicateTitles = boardDuplicateTitles(agents)
+  return (
+    <>
+      {agents.map((agent) => (
+        <AgentRow key={agent.id} agent={agent} onOpen={onOpen} duplicateTitles={duplicateTitles} />
+      ))}
+    </>
   )
 }
 
@@ -316,7 +360,7 @@ function SearchResultsPanel({
       className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-3"
       data-testid="board-agent-search-results"
     >
-      <h2 className="text-sm font-medium text-foreground">搜索「{q}」的 Agent</h2>
+      <h2 className="wrap-anywhere text-sm font-medium text-foreground">搜索「{q}」的 Agent</h2>
       {agents.isPending ? (
         <BoardLoadingPanel testId="board-search-loading" />
       ) : agents.error !== null ? (
@@ -324,7 +368,7 @@ function SearchResultsPanel({
       ) : agents.items.length === 0 ? (
         <BoardEmptyPanel results title="没有匹配的 Agent" hint="换个关键词，或到 Agent 目录浏览全部。" />
       ) : (
-        agents.items.map((agent) => <AgentRow key={agent.id} agent={agent} onOpen={onOpen} />)
+        <ListItemRows agents={agents.items} onOpen={onOpen} />
       )}
       <Link
         to={boardUrl('/board/directory', { repo, q })}
@@ -365,20 +409,27 @@ function FocusedAgentCard({
   }
   const agent = detail.data
   if (agent === undefined) return null
+  const trusted = boardTrustedName(agent)
+  const title =
+    replaying === true
+      ? trusted !== ''
+        ? trusted
+        : boardShortId(agent.id)
+      : boardAgentTitle(agent, { numbered: false })
   return (
     <section className="flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-4" data-testid="board-focus-card">
       <div className="flex min-w-0 items-center gap-3">
         <AgentAvatar agent={agent} size="lg" testId="board-focus-avatar" />
         <div className="flex min-w-0 flex-col">
-          <h2 className="truncate text-base font-semibold text-foreground" data-testid="board-focus-name">
-            {boardDisplayName(agent)}
+          <h2 className="wrap-anywhere text-base font-semibold text-foreground" data-testid="board-focus-name">
+            {title}
           </h2>
-          <p className="truncate text-xs text-muted-foreground" data-testid="board-focus-id" title={agent.id}>
+          <p className="wrap-anywhere text-xs text-muted-foreground" data-testid="board-focus-id">
             {agent.id}
           </p>
-          {agent.label !== '' && (
+          {agent.label.trim() !== '' && trusted !== '' && !replaying && (
             <span
-              className="mt-1 w-fit max-w-full truncate rounded bg-secondary px-1.5 py-0.5 text-xs text-secondary-foreground"
+              className="mt-1 w-fit max-w-full wrap-anywhere rounded bg-secondary px-1.5 py-0.5 text-xs text-secondary-foreground"
               data-testid="board-focus-label"
             >
               {agent.label}
@@ -386,7 +437,7 @@ function FocusedAgentCard({
           )}
         </div>
       </div>
-      <p className="truncate text-xs text-muted-foreground" data-testid="board-focus-meta">
+      <p className="wrap-anywhere text-xs text-muted-foreground" data-testid="board-focus-meta">
         {[agent.role, agent.repo, agent.issue !== null ? `#${agent.issue}` : ''].filter((p) => p !== '').join(' · ')}
       </p>
       {replaying ? (
@@ -454,13 +505,13 @@ function ContactColumn({ title, testId, agentId, repo, direction, nav }: Contact
         <BoardEmptyPanel title={emptyTitle} hint={emptyHint} testId={`${testId}-empty`} />
       ) : (
         <div className="flex min-w-0 flex-col gap-2">
-          <ul className="flex min-w-0 flex-col gap-1.5" data-testid={`${testId}-list`}>
-            {chain.items.map((edge, index) => (
-              <li key={`${edge.from.id}->${edge.to.id}-${index}`}>
-                <ContactRow edge={edge} selfId={agentId} direction={direction} nav={nav} />
-              </li>
-            ))}
-          </ul>
+          <ContactRows
+            edges={chain.items}
+            selfId={agentId}
+            direction={direction}
+            nav={nav}
+            listTestId={`${testId}-list`}
+          />
           {chain.hasMore && (
             <LoadMoreButton
               cursorParam={cursorParam}
@@ -494,16 +545,44 @@ function ContactColumn({ title, testId, agentId, repo, direction, nav }: Contact
   )
 }
 
+function ContactRows({
+  edges,
+  selfId,
+  direction,
+  nav,
+  listTestId,
+}: {
+  edges: BoardEdge[]
+  selfId: string
+  direction: 'in' | 'out'
+  nav: BoardNav
+  listTestId: string
+}) {
+  const contacts = edges.map((edge) => (direction === 'out' ? edge.to : edge.from))
+  const duplicateTitles = boardDuplicateTitles(contacts)
+  return (
+    <ul className="flex min-w-0 flex-col gap-1.5" data-testid={listTestId}>
+      {edges.map((edge, index) => (
+        <li key={`${edge.from.id}->${edge.to.id}-${index}`}>
+          <ContactRow edge={edge} selfId={selfId} direction={direction} nav={nav} duplicateTitles={duplicateTitles} />
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 function ContactRow({
   edge,
   selfId,
   direction,
   nav,
+  duplicateTitles,
 }: {
   edge: BoardEdge
   selfId: string
   direction: 'in' | 'out'
   nav: BoardNav
+  duplicateTitles: ReadonlySet<string>
 }) {
   const contact = direction === 'out' ? edge.to : edge.from
   const pairFrom = direction === 'out' ? selfId : contact.id
@@ -515,6 +594,12 @@ function ContactRow({
   ]
     .filter((part) => part !== '')
     .join(' · ')
+  const unnamed = boardTrustedName(contact) === ''
+  const base = counts === '' ? [contact.repo] : [counts]
+  const collision = duplicateTitles.has(boardAgentTitle(contact))
+  const parts = unnamed || contact.label.trim() === '' ? base : [...base, contact.label.trim()]
+  if (collision === true) parts.push(contact.id)
+  const summary = parts.join(' · ')
   return (
     <div className="flex min-w-0 items-center gap-2 rounded-md border border-transparent p-1.5 transition-colors hover:bg-accent/60">
       <button
@@ -522,13 +607,14 @@ function ContactRow({
         onClick={() => nav.openAgent(contact.id)}
         className="flex min-w-0 flex-1 items-center gap-2 text-left"
         data-testid="board-contact-focus"
-        title={`聚焦 ${boardDisplayName(contact)}`}
       >
         <AgentAvatar agent={contact} size="sm" />
         <span className="flex min-w-0 flex-col">
-          <span className="truncate text-sm text-foreground">{boardDisplayName(contact)}</span>
-          <span className="truncate text-xs text-muted-foreground" data-testid="board-contact-counts">
-            {counts === '' ? contact.repo : counts}
+          <span className="wrap-anywhere text-sm text-foreground" data-testid="board-contact-name">
+            {collision === true ? boardAgentTitle(contact, { numbered: false }) : boardAgentTitle(contact)}
+          </span>
+          <span className="wrap-anywhere text-xs text-muted-foreground" data-testid="board-contact-counts">
+            {summary}
           </span>
         </span>
       </button>

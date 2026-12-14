@@ -199,6 +199,41 @@ export function boardDisplayName(agent: Pick<BoardIdentity, 'name' | 'id'>): str
   return agent.name !== '' ? agent.name : agent.id
 }
 
+export function boardTrustedName(agent: Pick<BoardIdentity, 'id' | 'name'>): string {
+  const name = agent.name.trim()
+  return name !== '' && name !== agent.id ? name : ''
+}
+
+export function boardShortId(id: string): string {
+  const trimmed = id.trim()
+  if (trimmed === '') return ''
+  const cut = trimmed.lastIndexOf(':')
+  const local = (cut === -1 ? trimmed : trimmed.slice(cut + 1)).trim()
+  const base = local !== '' ? local : trimmed
+  return base.length > 12 ? `…${base.slice(-12)}` : base
+}
+
+export function boardAgentTitle(
+  agent: Pick<BoardIdentity, 'id' | 'name' | 'label'>,
+  options?: { numbered?: boolean | undefined },
+): string {
+  const trusted = boardTrustedName(agent)
+  const label = agent.label.trim()
+  const base = trusted !== '' ? trusted : label !== '' ? label : '未命名'
+  if (options?.numbered === false || trusted !== '') return base
+  const tail = boardShortId(agent.id)
+  return base.endsWith(` · ${tail}`) ? base : `${base} · ${tail}`
+}
+
+export function boardDuplicateTitles(agents: ReadonlyArray<Pick<BoardIdentity, 'id' | 'name' | 'label'>>): Set<string> {
+  const counts = new Map<string, number>()
+  for (const agent of agents) {
+    const title = boardAgentTitle(agent)
+    counts.set(title, (counts.get(title) ?? 0) + 1)
+  }
+  return new Set([...counts].filter(([, count]) => count > 1).map(([title]) => title))
+}
+
 /**
  * Renders post bodies as untrusted text with the original whitespace and
  * newlines preserved (React escapes; CSS keeps the layout).
