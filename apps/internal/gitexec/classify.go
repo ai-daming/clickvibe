@@ -106,12 +106,23 @@ var (
 		regexp.MustCompile(`(?i)^proxy connect aborted(?: due to timeout)?$`),
 		regexp.MustCompile(`(?i)^received http code 5\d\d from proxy after connect$`),
 		regexp.MustCompile(`(?i)^could not resolve proxy: \S+$`),
+		// curl's send failure: the peer closed the connection while Git was
+		// still sending (the Ubuntu record behind #490, verified as a fatal
+		// access record). The cause is waitable only as its own line; as
+		// prose beside anything else it is data.
+		regexp.MustCompile(`(?i)^send failure: broken pipe$`),
 		// The peer answered with nothing, or dropped the transfer mid-read.
 		regexp.MustCompile(`(?i)^empty reply from server$`),
 		regexp.MustCompile(`(?i)^openssl ssl_read: unexpected eof reading, errno \d+$`),
-		// RPC failure only with concrete curl 18/28/56 evidence; a bare
-		// "RPC failed" record is never waitable evidence on its own.
-		regexp.MustCompile(`(?i)rpc failed.*\bcurl (?:18|28|56)\b`),
+		// RPC failure only with concrete curl evidence; a bare "RPC failed"
+		// record is never waitable evidence on its own. The codes are the ones
+		// whose causes resolve by waiting: truncated transfer (18), low-speed
+		// abort (28), receive failure (56), send failure (55), empty reply
+		// (52) and an HTTP/2 stream error (92).
+		regexp.MustCompile(`(?i)rpc failed.*\bcurl (?:18|28|52|55|56|92)\b`),
+		// The same evidence in Git's structured framing: the record carries
+		// the result and status together, and the result code alone decides.
+		regexp.MustCompile(`(?i)\bcurl_result = (?:18|28|52|55|56|92)(?:,|\))`),
 	}
 
 	// The GitHub CLI folds a whole line before classification, so its
@@ -136,9 +147,11 @@ var (
 
 // ClassifyEvidence classifies the stderr of a failed Git command. Git frames
 // one failure per line, so each masked, normalized line is read on its own.
+// Progress lines are separated by bare CR, so CR is a line boundary too: a
+// failure record after progress output is still read on its own.
 func ClassifyEvidence(stderr string) FailureClass {
 	var found classes
-	for _, line := range strings.Split(normalizeDiagnostics(maskEvidence(stderr)), "\n") {
+	for _, line := range strings.Split(normalizeDiagnostics(maskEvidence(crToLines(stderr))), "\n") {
 		if line == "" {
 			continue
 		}
@@ -219,6 +232,13 @@ func ClassifyCLIEvidence(stderr string) FailureClass {
 		found.add(FailureWaitable)
 	}
 	return found.strongest()
+}
+
+// crToLines turns CR line boundaries into newlines, so Git progress output
+// separated only by CR never glues a failure record to a preceding line.
+func crToLines(stderr string) string {
+	s := strings.ReplaceAll(stderr, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
 }
 
 func statusCodes(re *regexp.Regexp, text string) []int {
