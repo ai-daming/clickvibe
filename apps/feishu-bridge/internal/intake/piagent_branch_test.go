@@ -432,6 +432,8 @@ func TestPrepareFetchFailureKeepsCacheClosed(t *testing.T) {
 		contextErr   error
 	}{
 		{"stale_default_exhaustion", false, "The requested URL returned error: 503", "503", 3, nil},
+		{"broken_pipe_exhaustion", false, "error: RPC failed; curl 55 Send failure: Broken pipe", "Broken pipe", 3, nil},
+		{"cancel_backoff_broken_pipe", true, "error: RPC failed; curl 55 Send failure: Broken pipe", "retry backoff: context canceled", 1, context.Canceled},
 		{"warm_explicit_exhaustion", true, "The requested URL returned error: 503", "503", 3, nil},
 		{"authentication", true, "The requested URL returned error: 503\nAuthentication failed", "Authentication failed", 1, nil},
 		{"proxy_authentication", true, "The requested URL returned error: 503\nfatal: unable to access https://example.test: CONNECT tunnel failed, response 407", "response 407", 1, nil},
