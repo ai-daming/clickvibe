@@ -32,3 +32,13 @@ func TestSpecHandoffSnapshot(t *testing.T) {
 		t.Fatal("pending result escaped admission")
 	}
 }
+
+func TestSpecHandoffKeepsHumanCheckboxUpdates(t *testing.T) {
+	before := "## Acceptance Criteria\n- [ ] can read the original"
+	current := issue.Issue{Title: "Board", Body: strings.Replace(before, "[ ]", "[x]", 1)}
+	job := store.SpecJob{Status: store.SpecAdmitted, Result: store.SpecResult{Status: store.SpecReady, BaseSHA: "base", IssueDigest: store.SpecIssueDigest(current.Title, before), Specification: "first evidence"}}
+	prompt, err := specHandoff(job, current, "base")
+	if err != nil || !strings.Contains(prompt, job.Result.Specification) {
+		t.Fatalf("unrelated checkbox lost evidence: %s %v", prompt, err)
+	}
+}

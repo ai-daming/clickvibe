@@ -26,6 +26,8 @@ type specHost interface {
 	UpdateIssueBody(context.Context, config.Repo, int, string) error
 }
 
+var _ specHost = (*github.Client)(nil)
+
 type specSnapshot struct {
 	issue    issue.Issue
 	base     string
@@ -159,7 +161,7 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		defer cleanup()
 		materialRequest.BaseBranch = repo.BaseBranch
 		request.Request = materialRequest
-		for _, decision := range rec.RequirementDecisions {
+		for _, decision := range rec.Decisions {
 			data, err := json.Marshal(decision)
 			if err != nil {
 				return block(err)

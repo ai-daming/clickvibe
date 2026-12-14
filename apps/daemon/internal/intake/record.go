@@ -74,7 +74,7 @@ func (r *record) applyEvidence(in Input) error {
 				return ErrInvalid
 			}
 			found := false
-			for _, entry := range r.RequirementDecisions {
+			for _, entry := range r.Decisions {
 				if entry.ID == choice.Revokes && entry.Kind == decisionDecision && entry.Revokes == "" && entry.Basis != in.ID {
 					found = r.revokeDecision(entry.ID, in.ID, in.Actor)
 					break
@@ -240,7 +240,7 @@ func (r *record) restoreProposal(snap proposalSnapshot, row *store.IntakeRow) {
 // unverified material version the moment the message lands.
 func (r *record) markMaterialVersions(in Input) {
 	for i := range in.Attachments {
-		r.RequirementMaterials = append(r.RequirementMaterials, MaterialEntry{MessageID: in.ID, Fragment: i, Version: r.SpecRevision})
+		r.Materials = append(r.Materials, MaterialEntry{MessageID: in.ID, Fragment: i, Version: r.SpecRevision})
 	}
 }
 
@@ -248,8 +248,8 @@ func (r *record) markMaterialVersions(in Input) {
 // version as checked and returns how many entries it settled.
 func (r *record) verifyMaterials(version int64) int {
 	verified := 0
-	for i := range r.RequirementMaterials {
-		if m := &r.RequirementMaterials[i]; m.Version == version && !m.Verified {
+	for i := range r.Materials {
+		if m := &r.Materials[i]; m.Version == version && !m.Verified {
 			m.Verified, m.VerifiedAt, verified = true, nowMilli(), verified+1
 		}
 	}
@@ -266,6 +266,20 @@ func pendingMaterials(r record) int {
 	return pending
 }
 
+func (r *record) notePreparedMaterials(request intakeagent.Request) {
+	available := make(map[string][]intakeagent.AttachmentRef)
+	for _, turn := range request.Turns {
+		available[turn.MessageID] = turn.Attachments
+	}
+	for index := range r.Materials {
+		entry := &r.Materials[index]
+		files := available[entry.MessageID]
+		if !entry.Verified && entry.Fragment >= 0 && entry.Fragment < len(files) && files[entry.Fragment].Path != "" {
+			entry.Verified, entry.VerifiedAt = true, nowMilli()
+		}
+	}
+}
+
 // recordDecision appends one evidence entry and returns its identifier.
 func (r *record) recordDecision(kind, subject string, version int64, basis, actor string) string {
 	return r.appendDecision(DecisionRecord{Kind: kind, Subject: subject, Version: version, Basis: basis, Actor: actor})
@@ -279,17 +293,17 @@ func (r *record) authorizeScope(basis, actor string) {
 }
 
 func (r *record) appendDecision(d DecisionRecord) string {
-	d.ID = fmt.Sprintf("decision:%d", len(r.RequirementDecisions)+1)
+	d.ID = fmt.Sprintf("decision:%d", len(r.Decisions)+1)
 	d.At = nowMilli()
-	r.RequirementDecisions = append(r.RequirementDecisions, d)
+	r.Decisions = append(r.Decisions, d)
 	return d.ID
 }
 
 // revokeDecision marks one decision revoked by a new evidence entry. Only
 // the original proposer may revoke their own authorization or decision.
 func (r *record) revokeDecision(target, basis, actor string) bool {
-	for i := range r.RequirementDecisions {
-		d := &r.RequirementDecisions[i]
+	for i := range r.Decisions {
+		d := &r.Decisions[i]
 		if d.ID != target || d.RevokedBy != "" || d.Actor != actor {
 			continue
 		}
@@ -299,15 +313,15 @@ func (r *record) revokeDecision(target, basis, actor string) bool {
 		revokedBy := r.appendDecision(DecisionRecord{Kind: decisionDecision, Subject: d.Subject, Version: d.Version, Basis: basis, Actor: actor, Revokes: d.ID})
 		// The append above may reallocate the backing array, so the target
 		// is marked through its index, not the stale pointer.
-		r.RequirementDecisions[i].RevokedBy = revokedBy
+		r.Decisions[i].RevokedBy = revokedBy
 		return true
 	}
 	return false
 }
 
 func (r *record) activeAuthorization() (string, bool) {
-	for i := len(r.RequirementDecisions) - 1; i >= 0; i-- {
-		if d := r.RequirementDecisions[i]; d.Kind == decisionAuthorization && d.RevokedBy == "" {
+	for i := len(r.Decisions) - 1; i >= 0; i-- {
+		if d := r.Decisions[i]; d.Kind == decisionAuthorization && d.RevokedBy == "" {
 			return d.ID, true
 		}
 	}
@@ -315,8 +329,8 @@ func (r *record) activeAuthorization() (string, bool) {
 }
 
 func (r *record) decisionEvidence(subject string, version int64) (DecisionRecord, bool) {
-	for i := len(r.RequirementDecisions) - 1; i >= 0; i-- {
-		if d := r.RequirementDecisions[i]; (d.Kind == decisionAuthorization || d.Kind == decisionDecision) &&
+	for i := len(r.Decisions) - 1; i >= 0; i-- {
+		if d := r.Decisions[i]; (d.Kind == decisionAuthorization || d.Kind == decisionDecision) &&
 			d.Subject == subject && d.Version == version && d.RevokedBy == "" && d.Revokes == "" {
 			return d, true
 		}

@@ -52,6 +52,15 @@ func viewActions(r record) []string {
 	}
 }
 
+func resetReusedIssue(r *record, row *store.IntakeRow) {
+	r.IssueKey, r.IssueURL, r.DuplicateChoice, r.Error = "", "", "", ""
+	r.IssueReused = false
+	r.ApprovedID, r.ApprovedRevision, r.Pending = "", 0, ""
+	r.SpecStatus, r.SpecSummary, r.SpecQuestion = "", "", ""
+	r.BindingConflict, row.NextAt = true, 0
+	offer(r, statusAwaitingDuplicate, "这个 Issue 已绑定到其他会话。仍需建单时请回复「新建」，也可以取消当前需求。")
+}
+
 func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 	if r.Origin == nil || in.Actor == "" {
 		return ErrInvalid
@@ -96,11 +105,7 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 			r.DuplicateNumber <= 0 || r.IssueKey == "" {
 			return store.ErrConflict
 		}
-		r.IssueKey, r.IssueURL, r.DuplicateChoice, r.Error = "", "", "", ""
-		r.IssueReused = false
-		r.ApprovedID, r.ApprovedRevision, r.Pending = "", 0, ""
-		r.BindingConflict, row.NextAt = true, 0
-		offer(r, statusAwaitingDuplicate, "这个 Issue 已绑定到其他飞书话题。仍需建单时请回复「新建」，也可以取消当前需求。")
+		resetReusedIssue(r, row)
 		return nil
 	}
 	if r.Writing || r.Status == statusWriteUnknown || isTerminal(r.Status) {

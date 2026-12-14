@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -52,7 +51,8 @@ func (rec *record) bufferSupplement(input Input, hash, owner string) error {
 		input.SentAt = nowMilli()
 	}
 	preview := *rec
-	preview.RequirementDecisions = copyDecisions(rec.RequirementDecisions)
+	preview.Messages = append([]Message(nil), rec.Messages...)
+	preview.Decisions = copyDecisions(rec.Decisions)
 	for _, pending := range rec.Buffered {
 		if err := preview.applyEvidence(pending.Input); err != nil {
 			return err
@@ -91,7 +91,7 @@ func (rec *record) appendSupplement(input Input) {
 	rec.SpecStatus, rec.SpecQuestion, rec.SpecSummary = store.SpecPending, "", "已收到补充，等待核对。"
 }
 
-func routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input, owner string) error {
+func (service *Service) routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input, owner string) error {
 	if rec.Origin == nil || input.Actor == "" || len(rec.Messages) >= 200 {
 		return ErrInvalid
 	}
@@ -144,7 +144,10 @@ func routeSupplement(ctx context.Context, tx *store.Tx, rec *record, input Input
 		if err != nil {
 			return err
 		}
-		if _, err = hitl.Apply(ctx, tx, task.ID, "reply", rec.Origin.Connector, payload); err != nil {
+		if service.ApplyTaskAction == nil {
+			return store.ErrConflict
+		}
+		if _, err = service.ApplyTaskAction(ctx, tx, task.ID, "reply", rec.Origin.Connector, payload); err != nil {
 			return err
 		}
 		rec.SpecStatus, rec.SpecSummary = store.SpecAdmitted, "已交给当前实施任务。"

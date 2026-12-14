@@ -1,5 +1,7 @@
 # `apps/daemon` 架构重构设计：Actor + Mailbox + 全双工调度（废除 `cv-worker wait`）
 
+启用 `require_spec` 的项目在首次实施前完成 [独立规格分析](intake.md#规格交接与恢复)。分析不占用执行名额；等待用户答复不创建 Worker。首次派工固定规格代次，Lead 和 Reviewer 从存储读取同一份验收映射；按任务分工提供必要证据，不整体转发会话材料。派工后的补充仍走既有人工回复与 Lead 信箱。
+
 > **文档定位**：`apps/daemon` 调度与执行层的“一步到位”重构规格书，替代 [daemon.md](./daemon.md) 中原有的“一次性进程 + `cv-worker wait` 同步阻塞 + `leadLease` 强杀”设计。\
 > **实施定位**：当前处于开发阶段、无历史包袱，不保留过渡态兼容层，直接按本规格一次性落地。
 

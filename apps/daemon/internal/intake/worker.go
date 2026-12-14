@@ -131,11 +131,15 @@ func (s *Service) mutate(ctx context.Context, expected store.IntakeRow, update f
 			}
 			if !wasLinked && r.IssueKey != "" {
 				r.SpecRevision = max(1, r.SpecRevision)
-				if err := tx.BindSpec(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly); err != nil {
+				err := tx.BindSpec(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly)
+				if r.IssueReused && errors.Is(err, store.ErrConflict) {
+					resetReusedIssue(&r, &row)
+				} else if err != nil {
 					return err
+				} else {
+					r.SpecStatus = store.SpecPending
+					r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
 				}
-				r.SpecStatus = store.SpecPending
-				r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
 			}
 		}
 		if err := pack(&row, r); err != nil {

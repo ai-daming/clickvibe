@@ -53,8 +53,6 @@ func unpack(row store.IntakeRow) (record, error) {
 	if r.Session.ID == "" {
 		r.Session.ID = row.ID
 	}
-	r.Decisions = copyDecisions(r.RequirementDecisions)
-	r.Materials = copyMaterials(r.RequirementMaterials)
 	r.PendingMaterials = pendingMaterials(r)
 	assignSequences(&r)
 	return r, nil

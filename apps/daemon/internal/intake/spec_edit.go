@@ -2,8 +2,10 @@ package intake
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -20,8 +22,26 @@ type issueEdit struct {
 	ExpectedDigest string                         `json:"expected_digest,omitempty"`
 }
 
+var businessSection = regexp.MustCompile(`(?i)^#{1,6}\s+(?:goals?|non-goals?|goals?\s*(?:&|and)\s*non-goals?|acceptance criteria|目标|非目标|目标与非目标|验收标准)\s*$`)
+var finishedCriterion = regexp.MustCompile(`(?im)^\s*(?:[-*+]|\d+[.)])\s+\[x\]`)
+
+func editDigest(title, body string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(title+"\x00"+body)))
+}
+
 func validSpecChange(change *intakeagent.SpecChangeProposal, body string) bool {
 	if change == nil || strings.TrimSpace(change.Before) == "" || strings.TrimSpace(change.After) == "" || change.Before == change.After || strings.Count(body, change.Before) != 1 {
+		return false
+	}
+	offset := strings.Index(body, change.Before)
+	start := strings.LastIndex(body[:offset], "\n") + 1
+	section := false
+	for _, line := range strings.Split(body[:start], "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			section = businessSection.MatchString(strings.TrimSpace(line))
+		}
+	}
+	if !section || finishedCriterion.MatchString(body[start:offset+len(change.Before)]) || finishedCriterion.MatchString(body[start:offset]+change.After) {
 		return false
 	}
 	for _, part := range []string{change.Before, change.After} {
@@ -79,7 +99,7 @@ func (service *Service) saveEditBoundary(ctx context.Context, job store.SpecJob,
 func (service *Service) applySpecEdit(ctx context.Context, host specHost, repo config.Repo, job store.SpecJob, snapshot specSnapshot, edit issueEdit) error {
 	current := snapshot.issue
 	if edit.Dispatched {
-		if store.SpecIssueDigest(current.Title, current.Body) != edit.ExpectedDigest {
+		if editDigest(current.Title, current.Body) != edit.ExpectedDigest {
 			return errors.New("修改 Issue 回执未能核实，未重发，请核对原单")
 		}
 		return service.saveEditBoundary(ctx, job, edit, true)
@@ -88,7 +108,7 @@ func (service *Service) applySpecEdit(ctx context.Context, host specHost, repo c
 		return errors.New("目标基线或获准修改的段落已变化，未写入，请重新核对差异")
 	}
 	updated := strings.Replace(current.Body, edit.Proposal.Before, edit.Proposal.After, 1)
-	edit.ExpectedDigest = store.SpecIssueDigest(current.Title, updated)
+	edit.ExpectedDigest = editDigest(current.Title, updated)
 	edit.Dispatched = true
 	if err := service.saveEditBoundary(ctx, job, edit, false); err != nil {
 		return err
@@ -98,7 +118,7 @@ func (service *Service) applySpecEdit(ctx context.Context, host specHost, repo c
 	if err != nil {
 		return fmt.Errorf("修改 Issue 回读失败，未重发：%w", err)
 	}
-	if !strings.EqualFold(confirmed.Repo, repo.Repo) || confirmed.Number != current.Number || confirmed.IsPullRequest || confirmed.State != "open" || store.SpecIssueDigest(confirmed.Title, confirmed.Body) != edit.ExpectedDigest {
+	if !strings.EqualFold(confirmed.Repo, repo.Repo) || confirmed.Number != current.Number || confirmed.IsPullRequest || confirmed.State != "open" || editDigest(confirmed.Title, confirmed.Body) != edit.ExpectedDigest {
 		if writeErr != nil {
 			return fmt.Errorf("修改 Issue 结果未核实，未重发：%s", github.SummarizeDiagnostic(writeErr.Error()))
 		}

@@ -3,6 +3,7 @@ package intake
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,49 @@ type pilotHost struct {
 	current     issue.Issue
 	changes     int
 	loseReceipt bool
+}
+
+func (host *pilotHost) GetIntakeIssue(context.Context, config.Repo, int) (codehost.IntakeIssue, error) {
+	return codehost.IntakeIssue{Number: 42, State: "open", URL: "https://github.com/acme/app/issues/42"}, nil
+}
+
+func TestSpecPilotReuseDoesNotReplaceAnotherOrigin(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	ctx := t.Context()
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runDue(ctx, options)
+	other := startDirectCreate(t, service, "room/other")
+	if _, err := service.mutate(ctx, mustRow(t, service.DB, other.ID), func(_ *store.IntakeRow, rec *record) error {
+		rec.DuplicateChoice, rec.DuplicateNumber, rec.Pending = "reuse", 42, pendingReuse
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.runDue(ctx, options)
+	row, got := loadIntakeRecord(t, service.DB, other.ID)
+	if !got.BindingConflict || got.Status != statusAwaitingDuplicate || got.IssueKey != "" || row.NextAt != 0 {
+		t.Fatalf("reuse remains dispatchable: %s %s %d", got.Status, got.IssueKey, row.NextAt)
+	}
+	job, err := service.DB.ReadSpec(ctx, session.Repo+"#42")
+	if err != nil || job.IntakeID != session.ID {
+		t.Fatalf("original association lost: %s %v", job.IntakeID, err)
+	}
+}
+
+func TestSpecChangePreservesMetadataAndAcceptanceTicks(t *testing.T) {
+	body := "## Goal\nold goal\n## Acceptance Criteria\n- [x] done\n- [ ] before\n## Dependencies\nDepends-on: #5"
+	for _, change := range []intakeagent.SpecChangeProposal{
+		{Before: "5", After: "9"}, {Before: "- [x] done", After: "- [ ] done"},
+		{Before: "before", After: "after\nDepends-on: #6"}, {Before: "old goal", After: "new goal\n## Metadata"},
+	} {
+		if validSpecChange(&change, body) {
+			t.Errorf("invalid proposal accepted: %+v", change)
+		}
+	}
+	change := intakeagent.SpecChangeProposal{Before: "- [ ] before", After: "- [ ] after\n- [ ] another"}
+	if !validSpecChange(&change, body) {
+		t.Fatal("valid additional criterion rejected")
+	}
 }
 
 func (host *pilotHost) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
@@ -244,4 +288,37 @@ func TestSpecPilotReferenceBindingIsAtomic(t *testing.T) {
 	if err != nil || len(current.Messages) != 2 || current.Messages[0].Attachments[0].ID != view.ID || current.SpecRevision != 2 {
 		t.Fatalf("reference replay changed transcript: %+v %v", current, err)
 	}
+	agent := &materialDiscussion{data: string(upload.Data)}
+	options := WorkerOptions{Agent: agent, GitHub: &recoveryGitHub{}, AttachmentDir: t.TempDir()}
+	service.runDue(ctx, options)
+	first, err := service.Get(ctx, scope.Owner, session.ID)
+	if err != nil || first.Status != statusAwaitingConfirmation || !agent.read {
+		t.Fatalf("referenced file unavailable to discussion: %s %s %v", first.Status, first.Error, err)
+	}
+	if _, err := service.Add(ctx, scope.Owner, session.ID, Input{ID: "follow-up", Kind: "message", Text: "左侧是哪里？"}); err != nil {
+		t.Fatal(err)
+	}
+	service.runDue(ctx, options)
+	second, err := service.Get(ctx, scope.Owner, session.ID)
+	if err != nil || second.Status != first.Status || second.DeliveryID != first.DeliveryID || second.ScopeRevision != first.ScopeRevision || second.UnanalyzedInputs != 0 {
+		t.Fatalf("follow-up lost original offer: %s %s %v", second.Status, second.Error, err)
+	}
+}
+
+type materialDiscussion struct {
+	recoveryAgent
+	data string
+	read bool
+}
+
+func (agent *materialDiscussion) Intake(_ context.Context, request intakeagent.Request) (intakeagent.Result, error) {
+	if agent.read {
+		return intakeagent.Result{Intent: intakeagent.IntentSupplement, Reply: "左侧是列表。", ScopeUnchanged: true}, nil
+	}
+	data, err := os.ReadFile(request.Turns[0].Attachments[0].Path)
+	if err != nil || string(data) != agent.data {
+		return intakeagent.Result{}, errors.New("original not received")
+	}
+	agent.read = true
+	return intakeagent.Result{Intent: intakeagent.IntentSupplement, Reply: "会保留左侧。", ScopeRestatement: agent.data}, nil
 }

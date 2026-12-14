@@ -381,6 +381,9 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 
 	var unblockIDs []string
 	for _, wt := range waiting {
+		if _, refreshed := admitted[wt.IssueKey]; repo.RequireSpec && refreshed {
+			continue
+		}
 		if s.depsSatisfied(ctx, repo, wt.IssueKey, wt.DependsOn, &checks) {
 			unblockIDs = append(unblockIDs, wt.ID)
 		}

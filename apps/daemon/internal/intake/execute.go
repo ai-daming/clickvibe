@@ -104,7 +104,7 @@ func (s *Service) resetTarget(ctx context.Context, row store.IntakeRow, branch s
 }
 
 func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := makeAgentRequest(o, r, repo)
+	req, cleanup, err := s.makeAgentRequest(ctx, o, row, r, repo)
 	if err != nil {
 		return s.failRead(ctx, row, "准备需求材料", err, false)
 	}
@@ -123,6 +123,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
 		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
 		row.NextAt = 0
+		r.notePreparedMaterials(req)
 		switch {
 		case result.Intent == intakeagent.IntentAlreadySatisfied:
 			offerPreflight(r, result)
@@ -142,6 +143,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 		default:
 			appendAssistant(r, intakeagent.PlainReply(result.Reply))
 		}
+		resolveDiscussionScope(r, row, result.ScopeUnchanged)
 		return nil
 	})
 	return err
@@ -194,7 +196,7 @@ func offer(r *record, status, text string) {
 }
 
 func (s *Service) runSummary(ctx context.Context, o WorkerOptions, row store.IntakeRow, r record, repo config.Repo) error {
-	req, cleanup, err := makeAgentRequest(o, r, repo)
+	req, cleanup, err := s.makeAgentRequest(ctx, o, row, r, repo)
 	if err != nil {
 		return s.failRead(ctx, row, "准备建单材料", err, false)
 	}

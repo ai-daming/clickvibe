@@ -148,10 +148,11 @@ type Session struct {
 
 // Service wires intake handling to persistent storage and repo resolution.
 type Service struct {
-	DB          *store.Store
-	Resolve     func(context.Context, string) (config.Repo, error)
-	LookupIssue IssueLookup
-	Scan        func(string)
+	DB              *store.Store
+	Resolve         func(context.Context, string) (config.Repo, error)
+	LookupIssue     IssueLookup
+	ApplyTaskAction func(context.Context, *store.Tx, string, string, string, []byte) (store.Task, error)
+	Scan            func(string)
 }
 
 // New builds a Service over db using resolve to map repos.
@@ -223,9 +224,7 @@ type record struct {
 	// the per-version material references. Session-level versions and the
 	// unanalyzed count live on the embedded Session; missing fields decode
 	// as unknown.
-	Proposal             proposalSnapshot `json:"proposal,omitempty"`
-	RequirementDecisions []DecisionRecord `json:"decisions,omitempty"`
-	RequirementMaterials []MaterialEntry  `json:"materials,omitempty"`
+	Proposal proposalSnapshot `json:"proposal,omitempty"`
 }
 
 // Pending kind values.
@@ -251,9 +250,9 @@ func (r *record) snapshot() *record {
 		out.Messages[i] = m
 	}
 	out.UnanalyzedInputs = r.UnanalyzedInputs
-	out.Materials = copyMaterials(r.RequirementMaterials)
+	out.Materials = copyMaterials(r.Materials)
 	out.PendingMaterials = pendingMaterials(out)
-	out.Decisions = copyDecisions(r.RequirementDecisions)
+	out.Decisions = copyDecisions(r.Decisions)
 	assignSequences(&out)
 	return &out
 }

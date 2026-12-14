@@ -140,3 +140,43 @@ func TestSpecWaitingAndCreateOnlySurviveRestart(t *testing.T) {
 		t.Fatalf("create only started: %v %v", ok, err)
 	}
 }
+
+func TestSpecReAdmissionAndLateExclusion(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := t.Context()
+	const repo = "team/board"
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	task := Task{IssueKey: repo + "#8", IssueNumber: 8, Repo: repo, Title: "layout", State: Queued, CreatedAt: now}
+	scan := func() {
+		t.Helper()
+		if err := db.CommitDiscovery(ctx, repo, now, []Task{task}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan()
+	task.SpecInput = &DiscoverySpec{Body: "before"}
+	scan()
+	job, claimed, err := db.ClaimSpec(ctx, repo)
+	if !claimed || err != nil {
+		t.Fatalf("existing unstarted task bypassed pilot %v %v", claimed, err)
+	}
+	result := SpecResult{Status: SpecReady, BaseSHA: "abc", IssueDigest: SpecIssueDigest(task.Title, task.SpecInput.Body), Specification: "left"}
+	if err := db.Change(ctx, func(tx *Tx) error { return tx.FinishSpec(job, result) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, nil, []string{task.IssueKey}); err != nil {
+		t.Fatal(err)
+	}
+	if _, claimed, err := db.Claim(ctx, 1, []string{repo}); claimed || err != nil {
+		t.Fatalf("excluded task dispatched: %v %v", claimed, err)
+	}
+	task.State, task.DependsOn = WaitingDeps, []string{repo + "#7"}
+	task.SpecInput.Body = "after"
+	scan()
+	if _, claimed, err := db.ClaimSpec(ctx, repo); claimed || err != nil {
+		t.Fatalf("new dependencies not respected: %v %v", claimed, err)
+	}
+}

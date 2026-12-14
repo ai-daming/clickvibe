@@ -135,12 +135,18 @@ func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session,
 			session = r.snapshot().Session
 			return tx.SaveIntake(row)
 		}
+		previousIssue := r.IssueKey
 		if r.SpecEnabled && r.IssueKey != "" && (in.Kind == "message" || in.Kind == "approve_issue_edit") {
-			if err := routeSupplement(ctx, tx, &r, in, owner); err != nil {
+			if err := s.routeSupplement(ctx, tx, &r, in, owner); err != nil {
 				return err
 			}
 		} else if err := applyInput(&r, &row, in, owner == ""); err != nil {
 			return err
+		}
+		if in.Kind == "binding_conflict" && r.SpecEnabled && previousIssue != "" && r.IssueKey == "" {
+			if err := tx.ReleaseUnboundSpec(previousIssue, id); err != nil {
+				return err
+			}
 		}
 		r.Seen[in.ID] = d
 		if err := pack(&row, r); err != nil {

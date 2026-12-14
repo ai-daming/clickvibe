@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 )
 
 const (
@@ -21,7 +23,8 @@ const (
 )
 
 const specAdmissionGate = ` AND NOT EXISTS (SELECT 1 FROM task_specs spec WHERE spec.issue_key=tasks.issue_key
-	AND spec.status!='admitted' AND (spec.status!='ready' OR spec.create_only!=0))`
+	AND spec.status!='admitted' AND (spec.status!='ready' OR spec.create_only!=0 OR EXISTS
+	(SELECT 1 FROM deferred_issues WHERE repo=tasks.repo AND issue_key=tasks.issue_key)))`
 
 type DiscoverySpec struct{ Body string }
 
@@ -59,16 +62,41 @@ func migrateSpecs(tx *Tx) error {
 }
 
 func SpecIssueDigest(title, body string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(title+"\x00"+body)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(title+"\x00"+issue.ReviewDigest(body))))
 }
 
 func (tx *Tx) discoverSpec(task Task, inserted bool) error {
 	digest := SpecIssueDigest(task.Title, task.SpecInput.Body)
 	if !inserted {
-		_, err := tx.Exec(`UPDATE task_specs SET discovery_digest=?, generation=generation+1,
-			status=CASE WHEN status='linking' THEN status ELSE 'pending' END
-			WHERE issue_key=? AND status!='admitted' AND discovery_digest!=?`, digest, task.IssueKey, digest)
-		return err
+		var eligible bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND state IN ('queued','waiting_deps')
+			AND branch='' AND resume_state='' AND session_id='' AND lead_session_id='' AND pr_number=0 AND effective_base_branch=''
+			AND NOT EXISTS(SELECT 1 FROM task_specs WHERE issue_key=tasks.issue_key AND status='admitted'))`, task.IssueKey).Scan(&eligible)
+		if err != nil || !eligible {
+			return err
+		}
+		dependencies, err := json.Marshal(task.DependsOn)
+		if err != nil {
+			return err
+		}
+		changed, err := tx.Exec(`UPDATE tasks SET title=?,state=?,depends_on_json=?,base_branch=?,base_branch_error=?,revision=revision+1,updated_at=?
+			WHERE issue_key=? AND (title!=? OR state!=? OR depends_on_json!=? OR base_branch!=? OR base_branch_error!=?)`,
+			task.Title, task.State, string(dependencies), task.BaseBranch, task.BaseBranchError, ns(task.UpdatedAt), task.IssueKey,
+			task.Title, task.State, string(dependencies), task.BaseBranch, task.BaseBranchError)
+		if err != nil {
+			return err
+		}
+		if count, err := changed.RowsAffected(); err != nil {
+			return err
+		} else if count > 0 {
+			fresh, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			if err := tx.Event("task.updated", fresh.ID, fresh); err != nil {
+				return err
+			}
+		}
 	}
 	status := SpecPending
 	if strings.Contains(task.SpecInput.Body, "<!-- clickvibe-intake-create:") {
@@ -85,7 +113,9 @@ func (tx *Tx) discoverSpec(task Task, inserted bool) error {
 		}
 	}
 	_, err := tx.Exec(`INSERT INTO task_specs(issue_key,status,discovery_digest) VALUES(?,?,?)
-		ON CONFLICT(issue_key) DO UPDATE SET discovery_digest=excluded.discovery_digest`, task.IssueKey, status, digest)
+		ON CONFLICT(issue_key) DO UPDATE SET discovery_digest=excluded.discovery_digest,
+		generation=generation+1,status=CASE WHEN intake_id='' THEN excluded.status ELSE 'pending' END
+		WHERE status!='admitted' AND discovery_digest!=excluded.discovery_digest`, task.IssueKey, status, digest)
 	return err
 }
 
@@ -95,7 +125,7 @@ func (tx *Tx) BindSpec(key, intakeID string, revision int64, createOnly bool) er
 	}
 	result, err := tx.Exec(`INSERT INTO task_specs(issue_key,intake_id,input_revision,create_only,status)
 		VALUES(?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM tasks WHERE issue_key=? AND
-		(state NOT IN ('queued','waiting_deps') OR branch!='' OR resume_state!='' OR session_id!='' OR pr_number>0))
+		(state NOT IN ('queued','waiting_deps') OR branch!='' OR resume_state!='' OR session_id!='' OR lead_session_id!='' OR effective_base_branch!='' OR pr_number>0))
 		THEN 'admitted' ELSE 'pending' END)
 		ON CONFLICT(issue_key) DO UPDATE SET intake_id=excluded.intake_id, input_revision=excluded.input_revision,
 		create_only=MAX(create_only,excluded.create_only),
@@ -103,6 +133,16 @@ func (tx *Tx) BindSpec(key, intakeID string, revision int64, createOnly bool) er
 		status=CASE WHEN status='admitted' OR (intake_id!='' AND input_revision=excluded.input_revision)
 			THEN status ELSE 'pending' END
 		WHERE intake_id='' OR (intake_id=excluded.intake_id AND input_revision<=excluded.input_revision)`, key, intakeID, revision, createOnly, key)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
+func (tx *Tx) ReleaseUnboundSpec(key, intakeID string) error {
+	result, err := tx.Exec(`UPDATE task_specs SET intake_id='',input_revision=0,generation=generation+1,
+		create_only=0,status=CASE WHEN status='admitted' THEN status ELSE 'pending' END
+		WHERE issue_key=? AND intake_id=? AND status IN ('pending','admitted')`, key, intakeID)
 	if err != nil {
 		return err
 	}
@@ -171,6 +211,8 @@ func (tx *Tx) ResumeManualSpec(task Task, text, channel string) (bool, error) {
 
 const specEligible = ` FROM tasks JOIN task_specs USING(issue_key) JOIN discovery_cursors USING(repo)
 	WHERE task_specs.status='pending' AND tasks.state='queued' AND discovery_cursors.enabled=1
+	AND NOT EXISTS(SELECT 1 FROM intake_sessions AS src WHERE src.id=task_specs.intake_id AND src.connector LIKE 'feishu:%'
+		AND json_extract(CAST(src.data AS TEXT),'$.issue_reused')=1 AND json_extract(CAST(src.data AS TEXT),'$.bound')=0)
 	AND NOT EXISTS(SELECT 1 FROM deferred_issues WHERE deferred_issues.issue_key=tasks.issue_key)`
 
 func (db *Store) PendingSpecRepos(ctx context.Context) ([]string, error) {

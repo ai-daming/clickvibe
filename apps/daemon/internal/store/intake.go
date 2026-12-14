@@ -103,7 +103,8 @@ func (s *Store) IntakeRows(ctx context.Context, filter IntakeFilter) ([]IntakeRo
 	if filter.Active && filter.Conversation == "" {
 		query += ` AND (status NOT IN ('cancelled','completed') OR
 			(status='completed' AND (NOT json_extract(CAST(data AS TEXT),'$.bound')
-			OR json_extract(CAST(data AS TEXT),'$.spec_status') IN ('pending','question','blocked','satisfied','ready'))))`
+			OR EXISTS (SELECT 1 FROM task_specs WHERE intake_id=intake_sessions.id AND status!='admitted')
+			OR (json_extract(CAST(data AS TEXT),'$.delivery_id')!='' AND json_extract(CAST(data AS TEXT),'$.delivered_at')=0))))`
 	}
 	if filter.PendingBy > 0 {
 		query += " AND next_at>0 AND next_at<=?"
