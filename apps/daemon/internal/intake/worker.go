@@ -108,6 +108,12 @@ func (s *Service) runDue(ctx context.Context, o WorkerOptions) {
 // mutate applies an observation only to the exact state that was observed.
 // The check and update run inside the same SQLite transaction.
 func (s *Service) mutate(ctx context.Context, expected store.IntakeRow, update func(*store.IntakeRow, *record) error) (store.IntakeRow, error) {
+	return s.mutateTx(ctx, expected, func(_ *store.Tx, row *store.IntakeRow, rec *record) error {
+		return update(row, rec)
+	})
+}
+
+func (s *Service) mutateTx(ctx context.Context, expected store.IntakeRow, update func(*store.Tx, *store.IntakeRow, *record) error) (store.IntakeRow, error) {
 	var result store.IntakeRow
 	err := s.DB.Change(ctx, func(tx *store.Tx) error {
 		row, err := tx.Intake(expected.ID)
@@ -122,7 +128,7 @@ func (s *Service) mutate(ctx context.Context, expected store.IntakeRow, update f
 			return err
 		}
 		wasLinked := r.IssueKey != ""
-		if err := update(&row, &r); err != nil {
+		if err := update(tx, &row, &r); err != nil {
 			return err
 		}
 		if r.SpecEnabled && !r.Writing && r.Status != statusWriteUnknown {

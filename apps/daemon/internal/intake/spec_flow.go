@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -123,7 +124,7 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		if errors.Is(cause, store.ErrConflict) {
 			return cause
 		}
-		return service.finishSpec(ctx, job, store.SpecResult{Status: store.SpecBlocked, Summary: "规格核对暂停：" + github.SummarizeDiagnostic(cause.Error()) + "。请核对后补充说明继续。"}, nil)
+		return service.finishSpec(ctx, job, store.SpecResult{Status: store.SpecBlocked, Summary: "规格核对暂停：" + github.SummarizeDiagnostic(cause.Error()) + "。请核对后补充说明继续。"}, nil, artifactBatch{})
 	}
 	if job.Task.BaseBranch != "" {
 		repo.BaseBranch = job.Task.BaseBranch
@@ -133,12 +134,14 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 		return block(err)
 	}
 	request := intakeagent.SpecRequest{Request: intakeagent.Request{Repo: repo.Repo, BaseBranch: repo.BaseBranch, GHConfigDir: repo.GHConfigDir}, IssueTitle: snapshot.issue.Title, IssueBody: snapshot.issue.Body, IssueNumber: job.Task.IssueNumber, Comments: snapshot.comments, BaseSHA: snapshot.base, PreviousSpec: job.Result.Specification, InputVersion: fmt.Sprintf("%s:%d:%d", job.Task.IssueKey, job.InputRevision, job.Generation)}
+	var row store.IntakeRow
+	var rec record
 	if job.IntakeID != "" {
-		row, err := service.DB.ReadIntake(ctx, job.IntakeID)
+		row, err = service.DB.ReadIntake(ctx, job.IntakeID)
 		if err != nil {
 			return block(err)
 		}
-		rec, err := unpack(row)
+		rec, err = unpack(row)
 		if err != nil {
 			return block(err)
 		}
@@ -196,6 +199,11 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 	if !admitting(ctx, options) || fresh.base != snapshot.base || fresh.issue.Body != snapshot.issue.Body || fresh.issue.Title != snapshot.issue.Title || !slices.Equal(fresh.comments, snapshot.comments) {
 		return store.ErrConflict
 	}
+	var batch artifactBatch
+	if job.IntakeID != "" {
+		batch = service.prepareArtifacts(ctx, row, rec, analysis.Artifacts)
+	}
+	analysis.Artifacts = nil
 	details, err := json.Marshal(analysis)
 	if err != nil {
 		return block(err)
@@ -206,14 +214,17 @@ func (service *Service) analyzeSpec(ctx context.Context, options WorkerOptions, 
 			return block(errors.New("无法定位待修改的唯一验收片段，请核对 Issue"))
 		}
 		result.Question += fmt.Sprintf("\n原文：%s\n修改为：%s\n原因：%s", proposal.Before, proposal.After, proposal.Reason)
+		if utf8.RuneCountInString("规格核对："+result.Summary+"\n"+result.Question) > 3500 {
+			return block(errors.New("变更说明过长，未能完整展示，未开放修改授权"))
+		}
 		if job.IntakeID == "" {
 			result.Question += "\n请有权限的人修改原 Issue 后回复。"
 		}
 	}
-	return service.finishSpec(ctx, job, result, analysis.ChangeProposal)
+	return service.finishSpec(ctx, job, result, analysis.ChangeProposal, batch)
 }
 
-func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, proposal *intakeagent.SpecChangeProposal) error {
+func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, result store.SpecResult, proposal *intakeagent.SpecChangeProposal, batch artifactBatch) error {
 	return service.DB.Change(ctx, func(tx *store.Tx) error {
 		if err := tx.FinishSpec(job, result); err != nil {
 			return err
@@ -250,6 +261,9 @@ func (service *Service) finishSpec(ctx context.Context, job store.SpecJob, resul
 		rec.UnanalyzedInputs = 0
 		rec.clearOffer()
 		offer(&rec, statusCompleted, "规格核对："+text)
+		if err := batch.attach(tx, row, &rec); err != nil {
+			return err
+		}
 		if err := pack(&row, rec); err != nil {
 			return err
 		}

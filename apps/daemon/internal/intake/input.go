@@ -65,6 +65,12 @@ func applyInput(r *record, row *store.IntakeRow, in Input, bearer bool) error {
 	if r.Origin == nil || in.Actor == "" {
 		return ErrInvalid
 	}
+	if in.Kind == "artifact_receipt" {
+		if !bearer || in.Actor != r.Origin.Requester || len(in.Decisions) != 0 || in.ReplacesMessageID != "" {
+			return store.ErrConflict
+		}
+		return r.applyArtifactReceipt(in)
+	}
 	if !validPlatformAnchor(in.ReplacesMessageID) {
 		return ErrInvalid
 	}

@@ -503,6 +503,23 @@ func (s *Service) RegisterMaterial(ctx context.Context, scope MaterialScope, ses
 	if !scope.valid() {
 		return MaterialView{}, fmt.Errorf("%w: material scope", ErrInvalid)
 	}
+	var view MaterialView
+	err := s.DB.Change(ctx, func(tx *store.Tx) error {
+		row, err := tx.Intake(sessionID)
+		if err != nil {
+			return err
+		}
+		if err := checkMaterialScope(row, scope); err != nil {
+			return err
+		}
+		view, err = registerMaterial(tx, row, in)
+		return err
+	})
+	return view, err
+}
+
+func registerMaterial(tx *store.Tx, row store.IntakeRow, in MaterialRegistration) (MaterialView, error) {
+	sessionID := row.ID
 	if !materialRoles[in.Role] || !validAttachmentName(in.Name) || !validOperationID(in.OperationID) ||
 		!validMaterialContentType(in.ContentType) || len(in.Data) > MaxMaterialBytes {
 		return MaterialView{}, fmt.Errorf("%w: material registration fields", ErrInvalid)
@@ -516,40 +533,27 @@ func (s *Service) RegisterMaterial(ctx context.Context, scope MaterialScope, ses
 	sum := sha256.Sum256(in.Data)
 	d := hex.EncodeToString(sum[:])
 	var view MaterialView
-	err := s.DB.Change(ctx, func(tx *store.Tx) error {
-		row, err := tx.Intake(sessionID)
-		if err != nil {
-			return err
-		}
-		if err := checkMaterialScope(row, scope); err != nil {
-			return err
-		}
-		if prior, err := tx.MaterialByIntakeOperation(sessionID, in.OperationID); err == nil {
-			view, err = replayMaterial(prior, in.Name, in.ContentType, in.ParentID, in.Role, in.Locator, d)
-			return err
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		if in.Role == MaterialRoleDerived && in.ParentID == "" {
-			return fmt.Errorf("%w: derived material requires a parent", ErrInvalid)
-		}
-		if err := materialParentInSession(tx, sessionID, in.ParentID); err != nil {
-			return err
-		}
-		owner, connector, conversation, requester, srcErr := materialSource(row)
-		if srcErr != nil {
-			return srcErr
-		}
-		return insertMaterial(tx, &view, store.MaterialRow{
-			IntakeID: sessionID, ParentID: in.ParentID, Role: in.Role, Name: in.Name, ContentType: in.ContentType,
-			SHA256: d, State: in.State, Locator: in.Locator, UploadKey: in.OperationID, Data: in.Data, CreatedAt: nowMilli(),
-			Owner: owner, Connector: connector, Conversation: conversation, Requester: requester, Author: "assistant",
-		})
-	})
-	if err != nil {
+	if prior, err := tx.MaterialByIntakeOperation(sessionID, in.OperationID); err == nil {
+		return replayMaterial(prior, in.Name, in.ContentType, in.ParentID, in.Role, in.Locator, d)
+	} else if !errors.Is(err, store.ErrNotFound) {
 		return MaterialView{}, err
 	}
-	return view, nil
+	if in.Role == MaterialRoleDerived && in.ParentID == "" {
+		return MaterialView{}, fmt.Errorf("%w: derived material requires a parent", ErrInvalid)
+	}
+	if err := materialParentInSession(tx, sessionID, in.ParentID); err != nil {
+		return MaterialView{}, err
+	}
+	owner, connector, conversation, requester, srcErr := materialSource(row)
+	if srcErr != nil {
+		return MaterialView{}, srcErr
+	}
+	err := insertMaterial(tx, &view, store.MaterialRow{
+		IntakeID: sessionID, ParentID: in.ParentID, Role: in.Role, Name: in.Name, ContentType: in.ContentType,
+		SHA256: d, State: in.State, Locator: in.Locator, UploadKey: in.OperationID, Data: in.Data, CreatedAt: nowMilli(),
+		Owner: owner, Connector: connector, Conversation: conversation, Requester: requester, Author: "assistant",
+	})
+	return view, err
 }
 
 func (s *Service) SetMaterialState(ctx context.Context, scope MaterialScope, sessionID, id, state, locator string) error {

@@ -31,15 +31,19 @@ type Origin struct {
 
 // Attachment is a single inbound file carried alongside an input.
 type Attachment struct {
-	Name        string `json:"name"`
-	ContentType string `json:"content_type"`
-	DataBase64  string `json:"data_base64,omitempty"`
-	ID          string `json:"id,omitempty"`
+	DeliveryState      string `json:"delivery_state,omitempty"`
+	DeliveredMessageID string `json:"delivered_message_id,omitempty"`
+	Name               string `json:"name"`
+	ContentType        string `json:"content_type"`
+	DataBase64         string `json:"data_base64,omitempty"`
+	ID                 string `json:"id,omitempty"`
 }
 
 // Input is an inbound message from a connector.
 type Input struct {
-	CreateOnly bool `json:"create_only,omitempty"`
+	ArtifactID    string `json:"artifact_id,omitempty"`
+	DeliveryState string `json:"delivery_state,omitempty"`
+	CreateOnly    bool   `json:"create_only,omitempty"`
 
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`

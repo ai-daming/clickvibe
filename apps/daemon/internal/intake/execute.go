@@ -120,7 +120,8 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 	if err != nil {
 		return s.failRead(ctx, row, "需求澄清", err, intakeagent.Retryable(err))
 	}
-	_, err = s.mutate(ctx, row, func(row *store.IntakeRow, r *record) error {
+	batch := s.prepareArtifacts(ctx, row, r, result.Artifacts)
+	_, err = s.mutateTx(ctx, row, func(tx *store.Tx, row *store.IntakeRow, r *record) error {
 		r.Status, r.Error, r.Pending, r.Attempts = statusCollecting, "", "", 0
 		row.NextAt = 0
 		r.notePreparedMaterials(req)
@@ -144,7 +145,7 @@ func (s *Service) runDiscussion(ctx context.Context, o WorkerOptions, row store.
 			appendAssistant(r, intakeagent.PlainReply(result.Reply))
 		}
 		resolveDiscussionScope(r, row, result.ScopeUnchanged)
-		return nil
+		return batch.attach(tx, *row, r)
 	})
 	return err
 }

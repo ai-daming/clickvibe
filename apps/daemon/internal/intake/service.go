@@ -33,6 +33,7 @@ const (
 
 // inputKinds are the recognized inbound input kinds.
 var inputKinds = map[string]bool{
+	"artifact_receipt":   true,
 	"approve_issue_edit": true,
 	"message":            true, "confirm": true, "pause": true, "cancel": true,
 	"resume": true, "reuse": true, "new": true, "delivered": true, "bound": true,
@@ -138,6 +139,9 @@ func validateMessage(in Input) error {
 	}
 	var cumulativeRaw int
 	for _, a := range in.Attachments {
+		if a.DeliveryState != "" || a.DeliveredMessageID != "" {
+			return fmt.Errorf("%w: unexpected outbound attachment metadata", ErrInvalid)
+		}
 		if a.ID != "" {
 			if !validPlatformAnchor(a.ID) || a.DataBase64 != "" || (a.Name != "" && !validAttachmentName(a.Name)) {
 				return fmt.Errorf("%w: invalid attachment reference", ErrInvalid)

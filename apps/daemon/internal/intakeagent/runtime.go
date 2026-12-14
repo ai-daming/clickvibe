@@ -62,7 +62,7 @@ func unverifiedClarification(first Result, cause error) Result {
 func usableDiscussion(res Result) bool {
 	return strings.TrimSpace(res.Reply) != "" || res.ScopeRestatement != "" ||
 		res.ScopeUnchanged || len(res.PreflightEvidence) > 0 || res.DecisionMessageID != "" ||
-		len(res.MaterialIDs) > 0
+		len(res.MaterialIDs) > 0 || len(res.Artifacts) > 0
 }
 
 func limitRunes(text string, limit int) string {

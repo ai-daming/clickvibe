@@ -87,6 +87,7 @@ type discussionResult struct {
 	DecisionSenderOpenID string              `json:"decision_sender_open_id,omitempty"`
 	PreflightEvidence    []PreflightEvidence `json:"preflight_evidence,omitempty"`
 	MaterialIDs          []string            `json:"material_ids,omitempty"`
+	Artifacts            []Artifact          `json:"artifacts,omitempty"`
 }
 
 func parseIntakePhaseResult(out []byte, phase intakePhase) (Result, error) {
@@ -106,7 +107,7 @@ func parseIntakePhaseResult(out []byte, phase intakePhase) (Result, error) {
 		Intent: res.Intent, Reply: res.Reply, ScopeRestatement: res.ScopeRestatement,
 		Investigate: res.Investigate, ScopeUnchanged: res.ScopeUnchanged,
 		DecisionMessageID: res.DecisionMessageID, DecisionSenderOpenID: res.DecisionSenderOpenID,
-		PreflightEvidence: res.PreflightEvidence, MaterialIDs: res.MaterialIDs,
+		PreflightEvidence: res.PreflightEvidence, MaterialIDs: res.MaterialIDs, Artifacts: res.Artifacts,
 	}, nil
 }
 
@@ -115,7 +116,7 @@ func validateMaterialRequest(res Result, req Request) error {
 		return errors.New("material request without a server directory")
 	}
 	if res.Intent != "" || res.Reply != "" || res.ScopeRestatement != "" || res.ScopeUnchanged ||
-		res.Investigate || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
+		res.Investigate || len(res.Artifacts) != 0 || res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" ||
 		res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 ||
 		len(res.PreflightEvidence) > 0 || res.PreflightDifferenceMessageID != "" || res.PreflightDifference != "" {
 		return errors.New("material request must be the only output")
