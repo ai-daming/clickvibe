@@ -594,9 +594,16 @@ func (s *Service) makeAgentRequest(ctx context.Context, o WorkerOptions, row sto
 	return buildAgentRequest(ctx, s.DB, row, o, r, repo)
 }
 
-func buildAgentRequest(ctx context.Context, db *store.Store, row store.IntakeRow, o WorkerOptions, r record, repo config.Repo) (intakeagent.Request, func(), error) {
+type materialItem struct {
+	id, inline, name, ct string
+	size                 int64
+	msgIndex, attIndex   int
+	current              bool
+}
+
+func agentRequestHeader(r record, repo config.Repo) (intakeagent.Request, error) {
 	if r.Origin == nil || r.Origin.Requester == "" {
-		return intakeagent.Request{}, func() {}, errors.New("intake requester is unavailable")
+		return intakeagent.Request{}, errors.New("intake requester is unavailable")
 	}
 	req := intakeagent.Request{Repo: repo.Repo, BaseBranch: repo.BaseBranch, GHConfigDir: repo.GHConfigDir, RequesterOpenID: r.Origin.Requester}
 	req.PendingPreflight = r.Preflight
@@ -607,12 +614,75 @@ func buildAgentRequest(ctx context.Context, db *store.Store, row store.IntakeRow
 	if r.DuplicateNumber > 0 && r.DuplicateChoice != "" {
 		req.PendingQuestion = fmt.Sprintf("是否沿用已有 Issue #%d？", r.DuplicateNumber)
 	}
+	return req, nil
+}
+
+func agentTurnItems(r record) ([]intakeagent.Turn, []materialItem) {
 	current := r.ApprovedID
-	for i := len(r.Messages) - 1; i >= 0 && current == ""; i-- {
-		if r.Messages[i].Role == intakeagent.RoleUser {
-			current = r.Messages[i].ID
+	for idx := len(r.Messages) - 1; idx >= 0 && current == ""; idx-- {
+		if r.Messages[idx].Role == intakeagent.RoleUser {
+			current = r.Messages[idx].ID
 		}
 	}
+	turns := make([]intakeagent.Turn, 0, len(r.Messages))
+	var items []materialItem
+	for msgIdx, message := range r.Messages {
+		turn := intakeagent.Turn{
+			MessageID: message.ID, SenderOpenID: message.Actor, Role: message.Role, Text: message.Text,
+			CreatedAt: time.UnixMilli(message.SentAt), Handled: message.ID != current,
+			AfterPreflight: r.PreflightAt > 0 && message.SentAt > r.PreflightAt,
+		}
+		turns = append(turns, turn)
+		for attIdx, attachment := range message.Attachments {
+			ref := intakeagent.AttachmentRef{Name: attachment.Name, Kind: attachmentKind(attachment.ContentType, attachment.Name)}
+			turns[msgIdx].Attachments = append(turns[msgIdx].Attachments, ref)
+			items = append(items, materialItem{
+				id: attachment.ID, inline: attachment.DataBase64, name: attachment.Name,
+				ct: attachment.ContentType, msgIndex: msgIdx, attIndex: attIdx, current: message.ID == current,
+			})
+		}
+	}
+	return turns, items
+}
+
+func materialFileName(id string, msgIndex, attIndex int, name string) string {
+	file := sanitizeMaterialName(name)
+	if id != "" {
+		file = id + "_" + file
+	} else {
+		file = fmt.Sprintf("%d-%d-%s", msgIndex, attIndex, file)
+	}
+	if len(file) > 255 {
+		file = file[:255]
+	}
+	return file
+}
+
+func writeMaterialFile(o WorkerOptions, dir *string, file string, data []byte) (string, error) {
+	if *dir == "" {
+		if err := os.MkdirAll(o.AttachmentDir, 0700); err != nil {
+			return "", errors.New("prepare private intake attachments")
+		}
+		created, err := os.MkdirTemp(o.AttachmentDir, "turn-")
+		if err != nil {
+			return "", errors.New("prepare private intake attachments")
+		}
+		*dir = created
+	}
+	path := filepath.Join(*dir, file)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return "", errors.New("write private intake attachment")
+	}
+	return path, nil
+}
+
+func buildAgentRequest(ctx context.Context, db *store.Store, row store.IntakeRow, o WorkerOptions, r record, repo config.Repo) (intakeagent.Request, func(), error) {
+	req, err := agentRequestHeader(r, repo)
+	if err != nil {
+		return intakeagent.Request{}, func() {}, err
+	}
+	var items []materialItem
+	req.Turns, items = agentTurnItems(r)
 	var dir string
 	cleanup := func() {
 		if dir != "" {
@@ -621,30 +691,6 @@ func buildAgentRequest(ctx context.Context, db *store.Store, row store.IntakeRow
 	}
 	const maxFiles = 8
 	const maxBytes = 20 << 20
-	req.Turns = make([]intakeagent.Turn, 0, len(r.Messages))
-	type materialItem struct {
-		id, inline, name, ct string
-		size                 int64
-		msgIndex, attIndex   int
-		current              bool
-	}
-	var items []materialItem
-	for i, message := range r.Messages {
-		turn := intakeagent.Turn{
-			MessageID: message.ID, SenderOpenID: message.Actor, Role: message.Role, Text: message.Text,
-			CreatedAt: time.UnixMilli(message.SentAt), Handled: message.ID != current,
-			AfterPreflight: r.PreflightAt > 0 && message.SentAt > r.PreflightAt,
-		}
-		req.Turns = append(req.Turns, turn)
-		for j, attachment := range message.Attachments {
-			ref := intakeagent.AttachmentRef{Name: attachment.Name, Kind: attachmentKind(attachment.ContentType, attachment.Name)}
-			req.Turns[i].Attachments = append(req.Turns[i].Attachments, ref)
-			items = append(items, materialItem{
-				id: attachment.ID, inline: attachment.DataBase64, name: attachment.Name,
-				ct: attachment.ContentType, msgIndex: i, attIndex: j, current: message.ID == current,
-			})
-		}
-	}
 	for i := range items {
 		if items[i].id == "" || db == nil {
 			continue
@@ -706,29 +752,10 @@ func buildAgentRequest(ctx context.Context, db *store.Store, row store.IntakeRow
 		if len(data) == 0 {
 			continue
 		}
-		if dir == "" {
-			if err := os.MkdirAll(o.AttachmentDir, 0700); err != nil {
-				return intakeagent.Request{}, cleanup, errors.New("prepare private intake attachments")
-			}
-			created, err := os.MkdirTemp(o.AttachmentDir, "turn-")
-			if err != nil {
-				return intakeagent.Request{}, cleanup, errors.New("prepare private intake attachments")
-			}
-			dir = created
-		}
-		file := sanitizeMaterialName(item.name)
-		if item.id != "" {
-			file = item.id + "_" + file
-		} else {
-			file = fmt.Sprintf("%d-%d-%s", item.msgIndex, item.attIndex, file)
-		}
-		if len(file) > 255 {
-			file = file[:255]
-		}
-		path := filepath.Join(dir, file)
-		if err := os.WriteFile(path, data, 0600); err != nil {
+		path, writeErr := writeMaterialFile(o, &dir, materialFileName(item.id, item.msgIndex, item.attIndex, item.name), data)
+		if writeErr != nil {
 			cleanup()
-			return intakeagent.Request{}, func() {}, errors.New("write private intake attachment")
+			return intakeagent.Request{}, cleanup, writeErr
 		}
 		ref := &req.Turns[item.msgIndex].Attachments[item.attIndex]
 		ref.Path = path
