@@ -1,8 +1,8 @@
 import { useSearchParams } from 'react-router'
 import { type BoardAgent, fetchBoardAgents } from '@/api/board'
-import { BoardEmptyPanel, BoardFailurePanel, BoardLoadingPanel, LoadMoreButton, useBoardChain } from './board-shared'
 import { AgentRow, AgentSearchBox } from './board-agent'
 import { useBoardPage } from './board-page'
+import { BoardEmptyPanel, BoardFailurePanel, BoardLoadingPanel, LoadMoreButton, useBoardChain } from './board-shared'
 
 /**
  * Agent directory (`/board/directory`): the complete, searchable, paginated

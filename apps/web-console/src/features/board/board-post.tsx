@@ -1,24 +1,24 @@
 import { skipToken, useQuery } from '@tanstack/react-query'
 import { Eye, Search, X } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { type FormEvent, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { type BoardPost, fetchBoardAgent, fetchBoardPost, fetchBoardPosts } from '@/api/board'
 import { Button } from '@/components/ui/button'
 import { useSessionStore } from '@/session/store'
+import { useBoardPage } from './board-page'
 import {
   AgentAvatar,
   BoardEmptyPanel,
   BoardFailurePanel,
   BoardLoadingPanel,
-  LoadMoreButton,
-  SafeBody,
+  type BoardNav,
   boardDisplayName,
   boardUrl,
   formatBoardTime,
+  LoadMoreButton,
+  SafeBody,
   useBoardChain,
-  type BoardNav,
 } from './board-shared'
-import { useBoardPage } from './board-page'
 
 /**
  * Posts view (`/board/posts`): the message stream with author filter,

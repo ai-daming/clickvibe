@@ -52,10 +52,7 @@ export const BOARD_CURSOR_PARAMS = [
  * Scope change parameters: keep view-specific filters, drop scope-bound
  * cursors, and set/clear `repo`. Pure so the router callback stays thin.
  */
-export function boardScopeSearchParams(
-  searchParams: URLSearchParams,
-  next: string,
-): URLSearchParams {
+export function boardScopeSearchParams(searchParams: URLSearchParams, next: string): URLSearchParams {
   const params = new URLSearchParams(searchParams)
   if (next === '') params.delete('repo')
   else params.set('repo', next)

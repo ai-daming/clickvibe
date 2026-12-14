@@ -4,8 +4,8 @@ import {
   BookOpen,
   CheckCircle2,
   ListTodo,
-  MessagesSquare,
   MessageSquarePlus,
+  MessagesSquare,
   Settings2,
   TriangleAlert,
 } from 'lucide-react'
