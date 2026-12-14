@@ -10,8 +10,8 @@
 #      the daemon stops again
 #   3. board-observe-seed.py populates the synthetic fixture (strict bounds)
 #   4. counts snapshot (board_posts/board_reads/board_read_posts/board_quotes)
-#   5. real Control account created with the CLI (`user reset-password`),
-#      daemon restarted on 127.0.0.1:<free port>
+#   5. daemon restarted on 127.0.0.1:<free port>; the disposable Control
+#      account is created through the real setup form in the browser
 #   6. counts snapshot immediately before the browser run
 #   7. board-observe-real.mjs drives real Chromium through the actual login,
 #      menu walk, replay interactions, 390px/theme passes (bounded by
@@ -63,7 +63,7 @@ cleanup() {
 		kill -TERM "$DAEMON_PID" 2>/dev/null || true
 		wait "$DAEMON_PID" 2>/dev/null || true
 	fi
-	if [ "$KEEP_STATE" = "1" ]; then
+	if [ "${KEEP_STATE:-0}" = "1" ]; then
 		log "state kept: $STATE"
 	else
 		rm -rf "$STATE"
@@ -151,9 +151,7 @@ python3 "$QA_DIR/board-observe-seed.py" --db "$DB" | tee "$OUT/seed-manifest.jso
 python3 "$QA_DIR/board-observe-seed.py" --db "$DB" --verify > "$OUT/counts-before-seed.json"
 log "counts before: $(cat "$OUT/counts-before-seed.json")"
 
-# --- 5. real Control account + serve -------------------------------------------
-printf '%s\n' "$PASSWORD" | "$BIN" user reset-password "$USERNAME" --config "$CONFIG" > "$OUT/user-setup.log" 2>&1 ||
-	die "web user creation failed; see $OUT/user-setup.log"
+# --- 5. serve; the browser creates the disposable Control account -------------
 log "starting daemon on 127.0.0.1:$PORT (timeout 12m)…"
 start_daemon
 await_ready
