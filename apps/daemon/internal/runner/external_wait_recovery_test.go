@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -43,6 +44,40 @@ import (
 // class exactly like gitexec.ClassifyFailure does for real Git and gh stderr.
 func waitableWriteErr(op string) error {
 	return gitexec.WithFailureClass(fmt.Errorf("%s: connection reset by peer", op), gitexec.FailureWaitable)
+}
+
+// readbackOnlyWriteErr carries the readback-only recovery classification of
+// the known statusless GraphQL diagnostic (codehost.BodyWriteReadbackOnly,
+// the same typed surface the github client's prBodyReadbackError exposes):
+// the write outcome is uncertain but never transport-transient, so only an
+// authoritative readback may settle it and the runner must never enter the
+// automatic wait-and-replay lane on its behalf.
+type readbackOnlyWriteErr struct{ detail string }
+
+func (e readbackOnlyWriteErr) Error() string { return e.detail }
+
+func (e readbackOnlyWriteErr) BodyWriteRecovery() codehost.BodyWriteRecovery {
+	return codehost.BodyWriteReadbackOnly
+}
+
+// readbackOnlyBodyHost replaces only the PR body write with the typed
+// readback-only failure; every other surface stays the counting fault host.
+type readbackOnlyBodyHost struct {
+	*waitRecoveryHost
+	err error
+	// failReadback arms one PR-read outage only after the failed write, so
+	// the entry read succeeds and the write's own reconciliation read is the
+	// one that hits the outage.
+	failReadback bool
+}
+
+	func (h *readbackOnlyBodyHost) UpdatePRBody(_ context.Context, _ config.Repo, _ int, _ string) error {
+	h.bodyTries++
+	if h.failReadback {
+		h.failReadback = false
+		h.prReadFailures = 1
+	}
+	return h.err
 }
 
 // waitRecoveryWorktrees counts the candidate pushes and models the two
@@ -97,6 +132,10 @@ type waitRecoveryHost struct {
 	// outage window in which neither the write acknowledgement nor the
 	// immediate read-back could be observed.
 	issueReadFailures int
+	// prReadFailures fails the next PR reads waitably, modelling the outage
+	// that swallows the first reconciliation read of a journaled PR body
+	// write whose own acknowledgement was already lost.
+	prReadFailures int
 }
 
 func (h *waitRecoveryHost) CreatePR(ctx context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
@@ -129,6 +168,23 @@ func (h *waitRecoveryHost) UpdatePRBody(_ context.Context, repo config.Repo, num
 }
 
 func (h *waitRecoveryHost) GetPRMetadata(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
+// GetPR and GetPRDelivery arm the PR read outage: the delivery read path
+// (the narrow GetPRDelivery projection) and the lifecycle read share the
+// same fault so every reconciliation read of the journaled write fails
+// waitably until the caller clears the window.
+func (h *waitRecoveryHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	pr, err := h.strictPRHost.GetPR(ctx, repo, number)
+	if h.prReadFailures > 0 {
+		h.prReadFailures--
+		return pr, waitableWriteErr("read delivery PR")
+	}
+	return pr, err
+}
+
+func (h *waitRecoveryHost) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	return h.GetPR(ctx, repo, number)
 }
 
@@ -578,6 +634,164 @@ func TestExternalWaitRecoversDeliveryEffects(t *testing.T) {
 			final.PendingEffect != "update_pr_body:"+head || f.faultHost.bodyTries != 1 {
 			t.Fatalf("retargeted PR did not pause with its journal: state=%s reason=%q effect=%q tries=%d",
 				final.State, final.ReconcileReason, final.PendingEffect, f.faultHost.bodyTries)
+		}
+	})
+
+	// update_pr_body/lost-ack-read-outage-reparks-then-settles proves issue
+	// #491 AC 5 for the body write: the write lands but its acknowledgement
+	// is lost, and the first reconciliation read hits the same outage. The
+	// journey parks on the durable external wait — never a human pause —
+	// escalates while the read outage lasts, and confirms the landed effect
+	// with exactly the original single write once the read is available.
+	t.Run("update_pr_body/lost-ack-read-outage-reparks-then-settles", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		f.faultHost.bodyLostAck = true
+		head := seedBodyJournal(t, f)
+
+		// The due recheck continues the proven push into the drifted body;
+		// the write lands and its acknowledgement is lost: attempt two parks.
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 2)
+
+		// The first reconciliation read of the journaled write hits the same
+		// outage: the recheck re-parks with the journal untouched and zero
+		// writes, and the reason stays a bounded single-line cause.
+		f.faultHost.prReadFailures = 1
+		parked = f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 3)
+		if f.faultHost.bodyTries != 1 {
+			t.Fatalf("the read outage recheck wrote: tries=%d", f.faultHost.bodyTries)
+		}
+
+		// The outage ends: the read-back proves the write landed and the
+		// delivery settles with zero further writes.
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.bodyTries != 1 {
+			t.Fatalf("the confirmed landed write replayed: tries=%d", f.faultHost.bodyTries)
+		}
+		if !deliveredBodyMatches(f.faultHost.pr.Body, buildPRBody(&final)) || final.State != store.ReadyToMerge ||
+			final.PendingEffect != "" {
+			t.Fatalf("the recovered body did not settle: state=%s effect=%q body=%q",
+				final.State, final.PendingEffect, f.faultHost.pr.Body)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	// update_pr_body/absent-write-sustained-outage-parks-without-replay
+	// proves the sustained-outage half of the same acceptance: a write that
+	// never reached the remote re-parks through every read outage with an
+	// escalating attempt counter and zero replays; only the read-back that
+	// proves the body absent admits the single gated replay.
+	t.Run("update_pr_body/absent-write-sustained-outage-parks-without-replay", func(t *testing.T) {
+		f := newWaitRecoveryFixture(t)
+		f.faultHost.bodyDropped = true
+		head := seedBodyJournal(t, f)
+
+		parked := f.runRecovery(f.reclaim())
+		requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, 2)
+
+		// Two consecutive rechecks cannot read the PR back: each re-parks,
+		// neither writes, and the wait episode escalates.
+		f.faultHost.prReadFailures = 2
+		for attempt := 3; attempt <= 4; attempt++ {
+			parked = f.runRecovery(f.reclaim())
+			requireWaitPark(f, parked, store.Running, "update_pr_body:"+head, attempt)
+			if f.faultHost.bodyTries != 1 {
+				t.Fatalf("the sustained-outage recheck wrote: tries=%d", f.faultHost.bodyTries)
+			}
+		}
+
+		// The outage ends: the read proves the write absent, and exactly one
+		// gated replay delivers the intended content once.
+		f.faultHost.bodyDropped = false
+		final := f.runRecovery(f.reclaim())
+		if f.faultHost.bodyTries != 2 {
+			t.Fatalf("the absent write did not replay exactly once: tries=%d", f.faultHost.bodyTries)
+		}
+		if !deliveredBodyMatches(f.faultHost.pr.Body, buildPRBody(&final)) || final.State != store.ReadyToMerge ||
+			final.PendingEffect != "" {
+			t.Fatalf("the replayed body did not settle: state=%s effect=%q", final.State, final.PendingEffect)
+		}
+		requireNoConsentLeak(t, final)
+	})
+
+	// update_pr_body/statusless-readback-only-never-enters-the-wait pins the
+	// readback-only/499 distinction at the runner boundary: a write failure
+	// carrying the readback-only classification of the known statusless
+	// GraphQL diagnostic is a deliberate uncertainty that never rides the
+	// automatic wait-and-replay lane. Whether its reconciliation read fails
+	// or proves the body absent, the task lands in the existing reconcile
+	// pause with the journal and the bounded redacted cause — the wait
+	// episode never engages and no second write ever happens.
+	t.Run("update_pr_body/statusless-readback-only-never-enters-the-wait", func(t *testing.T) {
+		const statusless = "GraphQL: Something went wrong while executing your query. Please include EXAMPLE:REQ when reporting this issue."
+		for _, tc := range []struct {
+			name          string
+			readOutage    bool
+			wantCauseText string
+		}{
+			{name: "read outage keeps the reconcile pause", readOutage: true, wantCauseText: "could not reconcile the PR body update"},
+			{name: "absent readback keeps the update pending", wantCauseText: "PR body update not confirmed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newWaitRecoveryFixture(t)
+				head := seedBodyJournal(t, f)
+
+				// The body write fails with the typed readback-only
+				// uncertainty — the statusless GraphQL classification —
+				// without any waitable transport evidence.
+				host := readbackOnlyBodyHost{
+					waitRecoveryHost: f.faultHost,
+					err:              readbackOnlyWriteErr{detail: "write PR body: " + statusless},
+				}
+				if tc.readOutage {
+					host.failReadback = true
+				}
+				f.engine.GitHub = &host
+
+				final := f.runRecovery(f.reclaim())
+				wantCause := tc.wantCauseText
+				if f.faultHost.bodyTries != 1 {
+					t.Fatalf("the readback-only uncertainty wrote again: tries=%d", f.faultHost.bodyTries)
+				}
+				if tc.readOutage {
+					// The waitable evidence belongs to the reconciliation
+					// read's transport outage, not to the write: the outage
+					// parks the durable wait. The re-admitted recheck then
+					// follows the existing replay gates every journaled write
+					// obeys — the read-back proves the body absent first, one
+					// authorized write runs, and the still-uncertain result
+					// pauses pending a human, never settling silently and
+					// never writing a third time.
+					if final.State != store.Queued || final.ExternalWait == nil {
+						t.Fatalf("the read outage did not park on the wait: state=%s overlay=%+v", final.State, final.ExternalWait)
+					}
+					requireWaitPark(f, final, store.Running, "update_pr_body:"+head, 2)
+					final = f.runRecovery(f.reclaim())
+					if f.faultHost.bodyTries != 2 || final.State != store.Reconcile {
+						t.Fatalf("the parked recheck did not replay exactly once and pause: tries=%d state=%s",
+							f.faultHost.bodyTries, final.State)
+					}
+					wantCause = "PR body update not confirmed"
+				}
+				if final.State != store.Reconcile || final.ExternalWait != nil || final.WaitEpisode != nil ||
+					final.WaitDue != (time.Time{}) {
+					t.Fatalf("the readback-only uncertainty parked on the wait: state=%s overlay=%+v episode=%+v due=%s",
+						final.State, final.ExternalWait, final.WaitEpisode, final.WaitDue)
+				}
+				if final.PendingEffect != "update_pr_body:"+head {
+					t.Fatalf("the reconcile pause lost the journal: %q", final.PendingEffect)
+				}
+				// The pause prompt names the phase, carries the bounded
+				// single-line cause, and invites no invalid recovery.
+				if !strings.Contains(final.ReconcileReason, "阶段暂停") ||
+					!strings.Contains(final.ReconcileReason, wantCause) ||
+					!strings.Contains(final.ReconcileReason, "GraphQL: Something went wrong") ||
+					strings.ContainsAny(final.ReconcileReason, "\n\r") {
+					t.Fatalf("the pause prompt lost the phase or bounded cause: %q", final.ReconcileReason)
+				}
+				requireNoConsentLeak(t, final)
+			})
 		}
 	})
 
