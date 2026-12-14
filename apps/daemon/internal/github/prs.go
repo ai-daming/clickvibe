@@ -203,18 +203,26 @@ func checkGateWithFailures(mergeStatus string, out []byte, noChecks bool, rollup
 			return false, false, nil, fmt.Errorf("invalid required-check evidence")
 		}
 	}
+	// Validate every required entry before deciding so a failure cannot mask
+	// malformed evidence that appears later in the list. Required failures
+	// still take priority over pending checks in either input order.
+	requiredFailed := false
+	requiredPending := false
 	for _, check := range checks {
-		switch check.Bucket {
+		switch strings.ToLower(strings.TrimSpace(check.Bucket)) {
 		case "pass", "skipping":
 		case "pending":
-			pending = true
+			requiredPending = true
 		case "fail", "cancel":
-			return false, false, requiredFailedChecks(checks), nil
+			requiredFailed = true
 		default:
 			return false, false, nil, fmt.Errorf("unknown required-check state")
 		}
 	}
-	if pending {
+	if requiredFailed {
+		return false, false, requiredFailedChecks(checks), nil
+	}
+	if requiredPending {
 		return false, true, nil, nil
 	}
 	if mergeStatus == "CLEAN" || (len(checks) > 0 && mergeStatus == "HAS_HOOKS") {
@@ -224,17 +232,54 @@ func checkGateWithFailures(mergeStatus string, out []byte, noChecks bool, rollup
 		return false, true, nil, nil
 	}
 	if mergeStatus == "UNSTABLE" {
-		for _, check := range rollup {
-			if check.State == "PENDING" || check.State == "EXPECTED" {
-				return false, true, nil, nil
-			}
-			switch check.Status {
-			case "QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED":
-				return false, true, nil, nil
-			}
-		}
+		return unstableFallbackGate(rollup)
 	}
 	return false, false, nil, nil
+}
+
+// unstableFallbackGate consumes the ordinary rollup only when GitHub reports
+// UNSTABLE without required-check failures. Any pending or indeterminate rollup
+// evidence keeps the gate pending so missing check state is never treated as a
+// confirmed failure or as green. A fully terminal rollup follows the existing
+// failure path; its failures remain available through PullRequest.Checks for
+// diagnostics, never as confirmed required failures.
+func unstableFallbackGate(rollup []merge.CheckEvidence) (green, pending bool, failures []merge.CheckEvidence, err error) {
+	if len(rollup) == 0 {
+		return false, true, nil, nil
+	}
+	allTerminal := true
+	for _, check := range rollup {
+		if checkEvidencePending(check) {
+			return false, true, nil, nil
+		}
+		if !checkEvidenceTerminal(check) {
+			allTerminal = false
+		}
+	}
+	if !allTerminal {
+		return false, true, nil, nil
+	}
+	return false, false, nil, nil
+}
+
+func checkEvidencePending(check merge.CheckEvidence) bool {
+	for _, value := range []string{check.State, check.Status, check.Conclusion} {
+		switch strings.ToUpper(strings.TrimSpace(value)) {
+		case "PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED":
+			return true
+		}
+	}
+	return false
+}
+
+func checkEvidenceTerminal(check merge.CheckEvidence) bool {
+	for _, value := range []string{check.Status, check.State, check.Conclusion} {
+		switch strings.ToUpper(strings.TrimSpace(value)) {
+		case "COMPLETED", "SUCCESS", "FAILURE", "ERROR", "NEUTRAL", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "SKIPPED", "STALE", "STARTUP_FAILURE":
+			return true
+		}
+	}
+	return false
 }
 
 func requiredFailedChecks(checks []checkPayload) []merge.CheckEvidence {
@@ -243,7 +288,7 @@ func requiredFailedChecks(checks []checkPayload) []merge.CheckEvidence {
 		if strings.TrimSpace(check.Name) == "" {
 			continue
 		}
-		switch check.Bucket {
+		switch strings.ToLower(strings.TrimSpace(check.Bucket)) {
 		case "fail":
 			failures = append(failures, merge.CheckEvidence{Name: check.Name, Conclusion: check.State})
 		case "cancel":
