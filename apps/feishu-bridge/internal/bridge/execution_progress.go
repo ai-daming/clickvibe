@@ -152,6 +152,26 @@ func redactExecutionKeyAssignments(text string) string {
 			}
 		default:
 			plainStart := at
+			// A shell-escaped opening quote (\"value\") in a legacy row used
+			// to end the plain scan at the quote itself, leaving the secret
+			// behind the mask. Treat the escaped quote as the value's real
+			// opening quote and mask through its matching closing quote.
+			if text[at] == '\\' && at+1 < len(text) && strings.ContainsRune(`"'`+"`", rune(text[at+1])) {
+				if close := quotedExecutionKeyValueEnd(text, at+1, text[at+1], private); close >= 0 {
+					start, end = at, close+1
+				} else if close := escapedQuotedValueEnd(text, at+1, text[at+1]); close >= 0 {
+					// Every quote of the value is escaped, so no unescaped
+					// closing quote exists: end at the escaped quote a shell
+					// would still read as the value's closing delimiter.
+					start, end = at, close
+				}
+				if end > start {
+					result.WriteString(text[cursor:start])
+					result.WriteString("[REDACTED]")
+					cursor = end
+					continue
+				}
+			}
 			if rest, ok := strings.CutPrefix(text[at:], "[REDACTED]"); ok {
 				plainStart = len(text) - len(rest)
 			}
@@ -182,6 +202,22 @@ func executionKeyValueStart(text string, at int) int {
 		}
 	}
 	return len(text)
+}
+
+// escapedQuotedValueEnd finds the end of a value whose quotes are ALL
+// backslash-escaped (\"…\"): the closing delimiter is the escaped quote
+// directly followed by whitespace or end of text. It reports -1 when no
+// such delimiter exists.
+func escapedQuotedValueEnd(text string, at int, quote byte) int {
+	for i := at + 1; i+1 < len(text); i++ {
+		if text[i] == '\\' && text[i+1] == quote {
+			if i+2 >= len(text) || unicode.IsSpace(rune(text[i+2])) {
+				return i + 2
+			}
+			i++
+		}
+	}
+	return -1
 }
 
 func quotedExecutionKeyValueEnd(text string, at int, quote byte, private bool) int {
