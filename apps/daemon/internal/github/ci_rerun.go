@@ -24,12 +24,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 // Evidence caps. per_page values respect GitHub's documented maximum of 100;
@@ -115,6 +115,9 @@ type CIRerunCheck struct {
 	Name       string
 	Conclusion string
 	CheckSuite int64
+	// CheckRunID is the positive check-run ID; each run job binds to exactly
+	// one via its check_run_url, and mismatched bindings fail closed.
+	CheckRunID int64
 }
 
 // CIRerunJobIdentity is one job of the latest attempt, exposed so the runner
@@ -163,6 +166,7 @@ type rerunJob struct {
 	Name        string      `json:"name"`
 	Status      string      `json:"status"`
 	Conclusion  string      `json:"conclusion"`
+	CheckRunURL string      `json:"check_run_url"`
 	StartedAt   *time.Time  `json:"started_at"`
 	CompletedAt *time.Time  `json:"completed_at"`
 	Steps       []rerunStep `json:"steps"`
@@ -174,6 +178,7 @@ type rerunJobs struct {
 }
 
 type rerunCheckRun struct {
+	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	Conclusion string `json:"conclusion"`
 	CheckSuite struct {
@@ -291,8 +296,9 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 		return CIRerunResult{}, err
 	}
 
-	// 6. Failed check identities and legacy commit statuses on the HEAD.
-	checks, err := c.rerunFailedChecks(ctx, repo, cand.Head)
+	// 6. Check-run identities bound to the attempt's jobs, and legacy commit
+	// statuses on the HEAD.
+	checks, err := c.rerunCheckEvidenceFor(ctx, repo, cand.Head, jobs)
 	if err != nil {
 		return CIRerunResult{}, err
 	}
@@ -302,10 +308,7 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 	}
 
 	target, decision, detail := classifyRerun(policy, run, jobs, checks, legacyFailed, content)
-	checkIDs := make([]CIRerunCheck, len(checks))
-	for i, ck := range checks {
-		checkIDs[i] = CIRerunCheck{Name: ck.Name, Conclusion: ck.Conclusion, CheckSuite: ck.CheckSuite.ID}
-	}
+	checkIDs := rerunBoundChecks(checks)
 	if decision == CIRerunReplaySafe {
 		// Positive, narrowly scoped corroboration: only an exact pinned
 		// runner-timeout marker on a line attributed to the root job's exact
@@ -486,20 +489,51 @@ func (c *Client) rerunJobs(ctx context.Context, repo config.Repo, runID int64, a
 		return nil, fmt.Errorf("Actions run %d has more jobs than the evidence cap (%d listed of %d)", runID, len(payload.Jobs), payload.TotalCount)
 	}
 	seen := make(map[int64]bool)
+	names := make(map[string]bool)
 	for _, job := range payload.Jobs {
 		if job.ID <= 0 || seen[job.ID] {
 			return nil, errors.New("GitHub Actions returned an invalid or duplicate job ID")
 		}
 		seen[job.ID] = true
+		if names[job.Name] {
+			return nil, fmt.Errorf("Actions run %d has duplicate job name %q: check identity would be ambiguous", runID, SummarizeDiagnostic(job.Name))
+		}
+		names[job.Name] = true
 	}
 	return payload.Jobs, nil
 }
 
-// rerunFailedChecks reads the failed check-run identities on the HEAD.
-// Conclusions that mean "did not pass" — including timed_out, cancelled,
-// action_required and startup_failure — count as failures; pagination beyond
-// one documented-cap page fails closed.
-func (c *Client) rerunFailedChecks(ctx context.Context, repo config.Repo, head string) ([]rerunCheckRun, error) {
+// rerunCheckEvidence binds the candidate HEAD's check-runs to the audited
+// attempt's jobs by positive check-run ID: every job carries a
+// check_run_url, names are unique (enforced by rerunJobs), and any check-run
+// whose ID disagrees with the binding fails closed. Checks records every
+// bound check, green or not, so the runner can gate on actual latest states
+// instead of assuming a green PR rollup is fresh.
+type rerunCheckEvidence struct {
+	// bound lists every check-run bound to a run job, any conclusion.
+	bound []rerunCheckRun
+	// failed lists failing check-runs, including unbound foreign ones.
+	failed []rerunCheckRun
+	// binding maps the (unique) job name to its check-run ID.
+	binding map[string]int64
+}
+
+// rerunCheckRunID parses the positive check-run ID from a check_run_url.
+func rerunCheckRunID(url string) (int64, error) {
+	_, tail, ok := strings.Cut(url, "/check-runs/")
+	if !ok {
+		return 0, fmt.Errorf("check_run_url %q names no check run", SummarizeDiagnostic(url))
+	}
+	id, err := strconv.ParseInt(tail, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("check_run_url %q carries no valid check-run ID", SummarizeDiagnostic(url))
+	}
+	return id, nil
+}
+
+// rerunCheckEvidenceFor reads the HEAD check-runs and binds them to the
+// attempt's jobs. Pagination beyond one documented-cap page fails closed.
+func (c *Client) rerunCheckEvidenceFor(ctx context.Context, repo config.Repo, head string, jobs []rerunJob) (*rerunCheckEvidence, error) {
 	out, err := c.apiGET(ctx, repo,
 		fmt.Sprintf("repos/%s/commits/%s/check-runs?per_page=%d", repo.Repo, head, maxCIRerunChecks))
 	if err != nil {
@@ -512,14 +546,38 @@ func (c *Client) rerunFailedChecks(ctx context.Context, repo config.Repo, head s
 	if payload.TotalCount > maxCIRerunChecks || payload.TotalCount > len(payload.CheckRuns) {
 		return nil, fmt.Errorf("candidate HEAD has more check-runs than the evidence cap (%d listed of %d)", len(payload.CheckRuns), payload.TotalCount)
 	}
-	var failed []rerunCheckRun
+	evidence := &rerunCheckEvidence{binding: make(map[string]int64, len(jobs))}
+	for _, job := range jobs {
+		id, err := rerunCheckRunID(job.CheckRunURL)
+		if err != nil {
+			return nil, fmt.Errorf("job %q: %w", SummarizeDiagnostic(job.Name), err)
+		}
+		evidence.binding[job.Name] = id
+	}
 	for _, cr := range payload.CheckRuns {
-		switch cr.Conclusion {
-		case "failure", "timed_out", "cancelled", "action_required", "startup_failure":
-			failed = append(failed, cr)
+		if cr.ID <= 0 {
+			return nil, errors.New("GitHub Actions returned an invalid check-run ID")
+		}
+		if boundID, bound := evidence.binding[cr.Name]; bound {
+			if boundID != cr.ID {
+				return nil, fmt.Errorf("check-run %q (ID %d) does not match the job's bound ID %d: stale or mismatched check identity", SummarizeDiagnostic(cr.Name), cr.ID, boundID)
+			}
+			evidence.bound = append(evidence.bound, cr)
+		}
+		if rerunFailingCheckConclusions[cr.Conclusion] {
+			evidence.failed = append(evidence.failed, cr)
 		}
 	}
-	return failed, nil
+	return evidence, nil
+}
+
+// rerunBoundChecks projects the bound evidence for runner gating.
+func rerunBoundChecks(evidence *rerunCheckEvidence) []CIRerunCheck {
+	out := make([]CIRerunCheck, 0, len(evidence.bound))
+	for _, cr := range evidence.bound {
+		out = append(out, CIRerunCheck{Name: cr.Name, Conclusion: cr.Conclusion, CheckSuite: cr.CheckSuite.ID, CheckRunID: cr.ID})
+	}
+	return out
 }
 
 // rerunFailedLegacyStatuses reads legacy commit statuses, which the
@@ -543,79 +601,183 @@ func (c *Client) rerunFailedLegacyStatuses(ctx context.Context, repo config.Repo
 	return "", nil
 }
 
-// rerunWorkflowGraph is the audited dependency graph of the pinned workflow.
+// rerunWorkflowGraph is the audited dependency graph of the pinned workflow,
+// decoded through yaml.Node so unsupported shapes fail closed instead of
+// being silently ignored by line-level pattern matching.
 type rerunWorkflowGraph struct {
-	// jobs lists every job key declared under jobs:.
-	jobs map[string]bool
+	// jobs lists every job key declared under jobs:, in declaration order.
+	jobs []string
 	// needs maps job name to the job names it declared as needs.
 	needs map[string][]string
-	// environments names jobs declaring an environment deployment.
-	environments map[string]bool
+	// environments names jobs declaring an environment deployment, in
+	// declaration order (deterministic validation, no map-order output).
+	environments []string
+	// reusable marks jobs invoking reusable workflows via uses:, whose
+	// dependency/safety closure lives outside this file.
+	reusable []string
+	// names maps job key to its declared display name, when a plain scalar.
+	names map[string]string
 }
 
-var (
-	rerunJobKeyLine  = regexp.MustCompile(`^  ([^\s#][^\s:]*):\s*$`)
-	rerunNeedsInline = regexp.MustCompile(`^\s+needs:\s*\[([^\]]*)\]\s*$`)
-	rerunNeedsBlock  = regexp.MustCompile(`^\s+needs:\s*$`)
-	rerunNeedsItem   = regexp.MustCompile(`^\s+-\s+(\S+)\s*$`)
-	rerunEnvironment = regexp.MustCompile(`^\s+environment\s*:`)
-	rerunTopLevelKey = regexp.MustCompile(`^[^\s#]`)
-)
+func (g *rerunWorkflowGraph) hasJob(name string) bool {
+	for _, job := range g.jobs {
+		if job == name {
+			return true
+		}
+	}
+	return false
+}
 
-// parseRerunWorkflowGraph extracts the job dependency graph and environment
-// declarations from the pinned workflow bytes. The bytes are trusted (pinned
-// by the operator); parsing is deliberately conservative — anything it
-// cannot attribute unambiguously fails closed at the caller.
+// rerunCheckNoTrustedNodes rejects anchors, aliases, merges and non-standard
+// tags anywhere in the pinned bytes: every supported construct must be
+// attributed by the explicit walk below, and indirection that could hide
+// dependency or environment declarations is refused outright.
+func rerunCheckNoTrustedNodes(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.AliasNode {
+		return fmt.Errorf("yaml alias %q is not supported in the pinned workflow audit", SummarizeDiagnostic(node.Value))
+	}
+	if node.Anchor != "" {
+		return fmt.Errorf("yaml anchor %q is not supported in the pinned workflow audit", SummarizeDiagnostic(node.Anchor))
+	}
+	if node.Tag == "!!merge" {
+		return errors.New("yaml merge keys are not supported in the pinned workflow audit")
+	}
+	for _, child := range node.Content {
+		if err := rerunCheckNoTrustedNodes(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rerunMappingKey reads one scalar mapping key with duplicate detection.
+func rerunMappingKey(mapping *yaml.Node, seen map[string]bool) ([][2]*yaml.Node, error) {
+	if mapping.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("expected a YAML mapping at line %d", mapping.Line)
+	}
+	var pairs [][2]*yaml.Node
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key, value := mapping.Content[i], mapping.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			return nil, fmt.Errorf("unsupported mapping key %q at line %d", SummarizeDiagnostic(key.Value), key.Line)
+		}
+		if seen[key.Value] {
+			return nil, fmt.Errorf("duplicate key %q at line %d", SummarizeDiagnostic(key.Value), key.Line)
+		}
+		seen[key.Value] = true
+		pairs = append(pairs, [2]*yaml.Node{key, value})
+	}
+	return pairs, nil
+}
+
+// parseRerunWorkflowGraph decodes the pinned workflow bytes with yaml.Node
+// and audits the job graph fail-closed: anchors, aliases, merges, duplicate
+// keys, non-scalar job IDs, display-name expressions, unknown needs targets,
+// environment deployments and reusable-workflow invocations are all refused
+// rather than silently ignored.
 func parseRerunWorkflowGraph(content string) (*rerunWorkflowGraph, error) {
-	graph := &rerunWorkflowGraph{jobs: map[string]bool{}, needs: map[string][]string{}, environments: map[string]bool{}}
-	inJobs, currentJob, inNeedsBlock := false, "", false
-	for _, line := range strings.Split(content, "\n") {
-		if rerunTopLevelKey.MatchString(line) {
-			inJobs = line == "jobs:"
-			currentJob, inNeedsBlock = "", false
-			continue
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		return nil, fmt.Errorf("pinned workflow is not valid YAML: %s", SummarizeDiagnostic(err.Error()))
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, errors.New("pinned workflow must be exactly one YAML document")
+	}
+	root := doc.Content[0]
+	if err := rerunCheckNoTrustedNodes(root); err != nil {
+		return nil, err
+	}
+	graph := &rerunWorkflowGraph{needs: map[string][]string{}, names: map[string]string{}}
+	topPairs, err := rerunMappingKey(root, map[string]bool{})
+	if err != nil {
+		return nil, fmt.Errorf("pinned workflow top level: %w", err)
+	}
+	var jobsNode *yaml.Node
+	for _, pair := range topPairs {
+		if pair[0].Value == "jobs" {
+			jobsNode = pair[1]
 		}
-		if !inJobs {
-			continue
-		}
-		if m := rerunJobKeyLine.FindStringSubmatch(line); m != nil {
-			currentJob, inNeedsBlock = m[1], false
-			graph.jobs[currentJob] = true
-			continue
-		}
-		if currentJob == "" {
-			continue
-		}
-		if rerunEnvironment.MatchString(line) {
-			graph.environments[currentJob] = true
-			inNeedsBlock = false
-			continue
-		}
-		if m := rerunNeedsInline.FindStringSubmatch(line); m != nil {
-			for _, dep := range strings.Split(m[1], ",") {
-				if dep = strings.TrimSpace(dep); dep != "" {
-					graph.needs[currentJob] = append(graph.needs[currentJob], dep)
-				}
+	}
+	if jobsNode == nil {
+		return nil, errors.New("pinned workflow carries no jobs mapping")
+	}
+	jobPairs, err := rerunMappingKey(jobsNode, map[string]bool{})
+	if err != nil {
+		return nil, fmt.Errorf("pinned workflow jobs: %w", err)
+	}
+	for _, pair := range jobPairs {
+		jobID := pair[0].Value
+		graph.jobs = append(graph.jobs, jobID)
+		value := pair[1]
+		if value.Kind != yaml.MappingNode {
+			// A null job body is a valid empty job; anything else scalar is
+			// unsupported shape.
+			if !(value.Kind == yaml.ScalarNode && value.Tag == "!!null") {
+				return nil, fmt.Errorf("job %q must be a mapping", SummarizeDiagnostic(jobID))
 			}
-			inNeedsBlock = false
 			continue
 		}
-		if rerunNeedsBlock.MatchString(line) {
-			inNeedsBlock = true
-			continue
+		jobPairs, err := rerunMappingKey(value, map[string]bool{})
+		if err != nil {
+			return nil, fmt.Errorf("pinned workflow job %q: %w", SummarizeDiagnostic(jobID), err)
 		}
-		if inNeedsBlock {
-			if m := rerunNeedsItem.FindStringSubmatch(line); m != nil {
-				graph.needs[currentJob] = append(graph.needs[currentJob], m[1])
-			} else {
-				inNeedsBlock = false
+		for _, jp := range jobPairs {
+			key, entry := jp[0].Value, jp[1]
+			switch key {
+			case "needs":
+				deps, err := rerunNeedsList(entry)
+				if err != nil {
+					return nil, fmt.Errorf("job %q needs: %w", SummarizeDiagnostic(jobID), err)
+				}
+				graph.needs[jobID] = deps
+			case "environment":
+				graph.environments = append(graph.environments, jobID)
+			case "uses":
+				graph.reusable = append(graph.reusable, jobID)
+			case "name":
+				if entry.Kind != yaml.ScalarNode || entry.Tag != "!!str" {
+					return nil, fmt.Errorf("job %q name must be a plain string", SummarizeDiagnostic(jobID))
+				}
+				if strings.Contains(entry.Value, "${{") {
+					return nil, fmt.Errorf("job %q display-name expressions are not supported in the audit", SummarizeDiagnostic(jobID))
+				}
+				graph.names[jobID] = entry.Value
 			}
 		}
 	}
 	if len(graph.jobs) == 0 {
-		return nil, errors.New("pinned workflow carries no parseable job graph")
+		return nil, errors.New("pinned workflow carries no job graph")
+	}
+	for _, jobID := range graph.jobs {
+		for _, dep := range graph.needs[jobID] {
+			if !graph.hasJob(dep) {
+				return nil, fmt.Errorf("job %q needs unknown job %q", SummarizeDiagnostic(jobID), SummarizeDiagnostic(dep))
+			}
+		}
 	}
 	return graph, nil
+}
+
+// rerunNeedsList reads a needs entry: one scalar or a sequence of scalars.
+func rerunNeedsList(entry *yaml.Node) ([]string, error) {
+	switch {
+	case entry.Kind == yaml.ScalarNode && entry.Tag == "!!str":
+		return []string{entry.Value}, nil
+	case entry.Kind == yaml.SequenceNode:
+		var deps []string
+		for _, item := range entry.Content {
+			if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
+				return nil, fmt.Errorf("unsupported needs entry at line %d", item.Line)
+			}
+			deps = append(deps, item.Value)
+		}
+		return deps, nil
+	default:
+		return nil, fmt.Errorf("unsupported needs shape at line %d", entry.Line)
+	}
 }
 
 // rerunDependsOn reports whether job transitively depends on root.
@@ -654,7 +816,7 @@ var rerunFailingCheckConclusions = map[string]bool{
 // deployment, declared test steps must exist behind the root and be skipped,
 // and every failed check must positively map onto the root or a dependent
 // aggregate by check identity.
-func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJob, checks []rerunCheckRun, legacyFailedContext string, content string) (CIRerunTarget, CIRerunDecision, string) {
+func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJob, checks *rerunCheckEvidence, legacyFailedContext string, content string) (CIRerunTarget, CIRerunDecision, string) {
 	target := CIRerunTarget{RunID: run.ID, Attempt: run.RunAttempt, WorkflowPath: run.Path}
 	reject := func(detail string) (CIRerunTarget, CIRerunDecision, string) {
 		return target, CIRerunRejected, detail
@@ -686,10 +848,13 @@ func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJ
 	}
 	if len(graph.environments) > 0 {
 		names := make([]string, 0, len(graph.environments))
-		for name := range graph.environments {
+		for _, name := range graph.environments {
 			names = append(names, SummarizeDiagnostic(name))
 		}
 		return reject(fmt.Sprintf("workflow jobs declare environment deployments (%s): replay may repeat side effects", strings.Join(names, ",")))
+	}
+	if len(graph.reusable) > 0 {
+		return reject("workflow jobs invoke reusable workflows: their dependency and safety closure is outside the pinned file")
 	}
 
 	var root *rerunJob
@@ -753,33 +918,27 @@ func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJ
 		return reject(err.Error())
 	}
 
-	// Every failed aggregate must actually depend on the root in the audited
-	// graph; a name match alone is not evidence of dependency.
-	for _, agg := range aggregates {
-		if !graph.rerunDependsOn(agg.Name, target.JobName) {
-			return reject(fmt.Sprintf("failed aggregate %q does not depend on the root in the pinned workflow graph", SummarizeDiagnostic(agg.Name)))
-		}
-	}
-
 	// Every failed check identity must belong to this run's check suite,
-	// carry a failing conclusion, and map by name onto the root or an allowed
-	// aggregate; the root itself must be positively present as a failed
-	// check. Unexplained foreign failures are mixed evidence.
+	// carry a failing conclusion, and map by positive check-run ID onto the
+	// root or a dependent aggregate; the root itself must be positively
+	// present as a failed check bound by ID. Unexplained foreign failures
+	// are mixed evidence. (ID mismatches already failed closed inside
+	// rerunCheckEvidenceFor.)
 	rootCheckSeen := false
-	for _, ck := range checks {
+	for _, ck := range checks.failed {
 		if !rerunFailingCheckConclusions[ck.Conclusion] {
 			continue
 		}
 		if ck.CheckSuite.ID != run.CheckSuiteID || run.CheckSuiteID <= 0 {
 			return reject(fmt.Sprintf("failed check %q belongs to another workflow's check suite: mixed failure", SummarizeDiagnostic(ck.Name)))
 		}
-		if ck.Name == root.Name {
+		if ck.Name == root.Name && checks.binding[root.Name] == ck.ID {
 			rootCheckSeen = true
 			continue
 		}
 		mapped := false
 		for _, agg := range aggregates {
-			if ck.Name == agg.Name {
+			if ck.Name == agg.Name && checks.binding[agg.Name] == ck.ID {
 				mapped = true
 				break
 			}
@@ -790,6 +949,30 @@ func classifyRerun(policy *config.CIRerunPolicy, run rerunRESTRun, jobs []rerunJ
 	}
 	if !rootCheckSeen {
 		return unknown(fmt.Sprintf("no failed check %q on the candidate: the root's failure is not positively associated with the PR checks", SummarizeDiagnostic(root.Name)))
+	}
+
+	// Resolve the root against the audited graph: a job is identified by its
+	// key or a plain declared display name; anything else is unvalidated.
+	rootGraphName := ""
+	for _, candidate := range []string{target.JobName, graph.names[target.JobName]} {
+		if candidate != "" && graph.hasJob(candidate) {
+			rootGraphName = candidate
+			break
+		}
+	}
+	if rootGraphName == "" {
+		return unknown(fmt.Sprintf("failed root job %q is not a declared job of the pinned workflow", SummarizeDiagnostic(target.JobName)))
+	}
+	// Every failed aggregate must actually depend on the root in the audited
+	// graph; a name match alone is not evidence of dependency.
+	for _, agg := range aggregates {
+		aggGraphName := agg.Name
+		if !graph.hasJob(aggGraphName) && graph.hasJob(graph.names[agg.Name]) {
+			aggGraphName = graph.names[agg.Name]
+		}
+		if !graph.hasJob(aggGraphName) || !graph.rerunDependsOn(aggGraphName, rootGraphName) {
+			return reject(fmt.Sprintf("failed aggregate %q does not depend on the root in the pinned workflow graph", SummarizeDiagnostic(agg.Name)))
+		}
 	}
 
 	return target, CIRerunReplaySafe, target.Cause
@@ -826,7 +1009,11 @@ func rerunVetoExecutedTestSteps(policy *config.CIRerunPolicy, jobs []rerunJob) e
 func rerunAuditTestStepShape(graph *rerunWorkflowGraph, policy *config.CIRerunPolicy, failedStep *rerunStep, jobs []rerunJob, rootName string) error {
 	testSeen := false
 	for _, job := range jobs {
-		jobBehindRoot := job.Name == rootName || graph.rerunDependsOn(job.Name, rootName)
+		jobGraphName := job.Name
+		if !graph.hasJob(jobGraphName) && graph.hasJob(graph.names[job.Name]) {
+			jobGraphName = graph.names[job.Name]
+		}
+		jobBehindRoot := jobGraphName == rootName || graph.rerunDependsOn(jobGraphName, rootName)
 		for i := range job.Steps {
 			step := &job.Steps[i]
 			if !containsExact(policy.TestSteps, step.Name) {
@@ -921,8 +1108,13 @@ const rerunLogUnknownStep = "UNKNOWN STEP"
 
 // rerunCorroborate reads the root job's bounded failed-step log and requires
 // an exact operator-pinned runner-timeout marker on a line attributed to the
-// root job's exact failed step. Free-form text never arms a write; a
-// truncated read, or lines without step provenance, never corroborate.
+// root job's exact failed step. Known limitation, documented in the evidence
+// report: GitHub's job/step metadata carries no trusted timeout-attribution
+// field, so this corroboration is a step-scoped substring of job output —
+// candidate-authored bytes that a step could spoof by echoing the marker
+// phrase. It is therefore one signal inside the multi-signal bundle, never
+// sufficient alone; a truncated read, unattributed lines, or lines from other
+// jobs or steps never corroborate.
 func (c *Client) rerunCorroborate(ctx context.Context, repo config.Repo, target CIRerunTarget, stepName string, policy *config.CIRerunPolicy) (string, bool) {
 	env := c.Environment(repo)
 	out, truncated, err := c.readCIEvidenceRetried(ctx, env, maxCILog,
@@ -1051,24 +1243,24 @@ func (c *Client) CIRerunObserve(ctx context.Context, repo config.Repo, cand CIRe
 		obs.Status = CIRerunStopped
 		obs.Detail = fmt.Sprintf("audited attempt %d is now %s/%s", run.RunAttempt, run.Status, run.Conclusion)
 	}
-	// Exact latest-attempt evidence for runner gating; a suite ID alone
-	// cannot prove fresh status, so the exact job and check identities are
-	// read here.
+	// Exact latest-attempt evidence for runner gating; a name+suite alone
+	// cannot prove fresh status, so the exact job and positively ID-bound
+	// check identities are read here.
+	var latestJobs []rerunJob
 	if jobs, err := c.rerunJobs(ctx, repo, run.ID, run.RunAttempt); err != nil {
 		obs.Status = CIRerunObserveUnknown
 		obs.Detail = "latest-attempt job evidence unavailable: " + err.Error()
 	} else {
+		latestJobs = jobs
 		for _, job := range jobs {
 			obs.Jobs = append(obs.Jobs, CIRerunJobIdentity{JobID: job.ID, Name: job.Name, Conclusion: job.Conclusion})
 		}
 	}
-	if checks, err := c.rerunFailedChecks(ctx, repo, cand.Head); err != nil {
+	if evidence, err := c.rerunCheckEvidenceFor(ctx, repo, cand.Head, latestJobs); err != nil {
 		obs.Status = CIRerunObserveUnknown
 		obs.Detail = "latest check evidence unavailable: " + err.Error()
 	} else {
-		for _, ck := range checks {
-			obs.Checks = append(obs.Checks, CIRerunCheck{Name: ck.Name, Conclusion: ck.Conclusion, CheckSuite: ck.CheckSuite.ID})
-		}
+		obs.Checks = rerunBoundChecks(evidence)
 	}
 	return obs, nil
 }
@@ -1134,7 +1326,7 @@ func (c *Client) CIRerunJob(ctx context.Context, repo config.Repo, target CIReru
 	if errors.As(err, &exit) {
 		// Only a COMPLETE stderr capture classifies the server status; a
 		// truncated or force-closed record proves nothing and stays uncertain.
-		source, complete := exit.capture.Source()
+		_, complete := exit.capture.Source()
 		if !complete {
 			outcome.Status = CIRerunWriteUncertain
 			outcome.Detail = err.Error()
@@ -1150,16 +1342,11 @@ func (c *Client) CIRerunJob(ctx context.Context, repo config.Repo, target CIReru
 		case strings.Contains(exit.detail, "(HTTP 404)"):
 			outcome.Status = CIRerunWriteRefused
 			outcome.Detail = "job is stale or missing: " + err.Error()
-		case strings.Contains(exit.detail, "(HTTP 499)"), strings.Contains(exit.detail, "(HTTP 5"), isTransientCLIError(strings.Join(strings.Fields(source), " ")):
-			// Server-side 5xx, connection resets and other transient or
-			// status-less failures leave the outcome unknown — never a
-			// refusal, never a success.
-			outcome.Status = CIRerunWriteUncertain
-			outcome.Detail = err.Error()
 		default:
-			// Any other complete, typed server status is a proven permanent
-			// refusal, never a success.
-			outcome.Status = CIRerunWriteRefused
+			// 408, 429, 5xx, 499, resets/EOF, and any other status without a
+			// documented proven-permanent rerun semantic stay bounded
+			// unknown: only the 403 above is a proven permission denial.
+			outcome.Status = CIRerunWriteUncertain
 			outcome.Detail = err.Error()
 		}
 		return outcome, nil

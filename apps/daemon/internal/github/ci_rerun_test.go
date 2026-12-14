@@ -94,10 +94,10 @@ func rerunRunJSON(attempt int, conclusion string) string {
 
 func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
 	jobs := fmt.Sprintf(`{"total_count":3,"jobs":[
-		{"id":100,"name":"browser-tests","status":"completed","conclusion":"success",
+		{"id":100,"name":"browser-tests","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900001",
 		 "steps":[{"name":"Prepare FFmpeg","number":1,"status":"completed","conclusion":"success",
 		           "started_at":"2026-12-14T17:40:00Z","completed_at":"2026-12-14T17:40:14Z"}]},
-		{"id":%d,"name":"server-tests","status":"completed","conclusion":"failure",
+		{"id":%d,"name":"server-tests","status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900002",
 		 "steps":[{"name":"Set up Java","number":1,"status":"completed","conclusion":"success",
 		           "started_at":"2026-12-14T17:49:00Z","completed_at":"2026-12-14T17:50:30Z"},
 		          {"name":"Prepare FFmpeg","number":2,"status":"completed","conclusion":%q,
@@ -106,21 +106,21 @@ func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
 		           "started_at":null,"completed_at":null},
 		          {"name":"Post Cache FFmpeg","number":4,"status":"completed","conclusion":"success",
 		           "started_at":"2026-12-14T18:00:38Z","completed_at":"2026-12-14T18:00:39Z"}]},
-		{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure",
+		{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900003",
 		 "steps":[{"name":"Run server tests","number":1,"status":"completed","conclusion":"skipped",
 		           "started_at":null,"completed_at":null},
 		          {"name":"Collect results","number":2,"status":"completed","conclusion":"failure",
 		           "started_at":"2026-12-14T18:00:40Z","completed_at":"2026-12-14T18:00:41Z"}]}]}`,
 		rerunRootJobID, rootStepConclusion)
 	if secondRootJob != "" {
-		jobs = fmt.Sprintf(`{"total_count":4,"jobs":[{"id":100,"name":"browser-tests","status":"completed","conclusion":"success"},
-			{"id":%d,"name":"server-tests","status":"completed","conclusion":"failure",
+		jobs = fmt.Sprintf(`{"total_count":4,"jobs":[{"id":100,"name":"browser-tests","status":"completed","conclusion":"success","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900001"},
+			{"id":%d,"name":"server-tests","status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900002",
 			 "steps":[{"name":"Prepare FFmpeg","number":1,"status":"completed","conclusion":%q,
 			           "started_at":"2026-12-14T17:50:30Z","completed_at":"2026-12-14T18:00:38Z"}]},
-			{"id":400,"name":%q,"status":"completed","conclusion":"failure",
+			{"id":400,"name":%q,"status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900004",
 			 "steps":[{"name":"Also broken","number":1,"status":"completed","conclusion":"failure",
 			           "started_at":"2026-12-14T17:50:30Z","completed_at":"2026-12-14T18:00:38Z"}]},
-			{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure"}]}`,
+			{"id":300,"name":"ci-summary","status":"completed","conclusion":"failure","check_run_url":"https://api.github.com/repos/testorg/project/check-runs/900003"}]}`,
 			rerunRootJobID, rootStepConclusion, secondRootJob)
 	}
 	return strings.NewReplacer("\n", " ", "\t", "").Replace(jobs)
@@ -132,9 +132,9 @@ func rerunChecksJSON(foreignSuite bool) string {
 		suite = 888
 	}
 	return fmt.Sprintf(`{"total_count":3,"check_runs":[
-		{"name":"browser-tests","conclusion":"success","check_suite":{"id":%d}},
-		{"name":"server-tests","conclusion":"failure","check_suite":{"id":%d}},
-		{"name":"ci-summary","conclusion":"failure","check_suite":{"id":%d}}]}`,
+		{"id":900001,"name":"browser-tests","conclusion":"success","check_suite":{"id":%d}},
+		{"id":900002,"name":"server-tests","conclusion":"failure","check_suite":{"id":%d}},
+		{"id":900003,"name":"ci-summary","conclusion":"failure","check_suite":{"id":%d}}]}`,
 		suite, suite, suite)
 }
 
@@ -247,13 +247,19 @@ func TestCIRerunEvaluateReplays636PreparationTimeout(t *testing.T) {
 	if !strings.Contains(result.Target.Cause, "Prepare FFmpeg") || len(result.Target.Cause) > 300 {
 		t.Fatalf("bad bounded cause: %q", result.Target.Cause)
 	}
-	if len(result.Checks) != 2 {
-		t.Fatalf("want exactly the failed check identities, got %+v", result.Checks)
+	if len(result.Checks) != 3 {
+		t.Fatalf("want all bound check states (green included), got %+v", result.Checks)
 	}
+	bound := map[string]CIRerunCheck{}
 	for _, ck := range result.Checks {
-		if ck.CheckSuite != rerunSuite {
-			t.Fatalf("check identity lost its suite: %+v", ck)
+		if ck.CheckSuite != rerunSuite || ck.CheckRunID <= 0 {
+			t.Fatalf("check identity lost its suite or check-run ID: %+v", ck)
 		}
+		bound[ck.Name] = ck
+	}
+	if bound["browser-tests"].Conclusion != "success" || bound["browser-tests"].CheckRunID != 900001 ||
+		bound["server-tests"].CheckRunID != 900002 || bound["ci-summary"].CheckRunID != 900003 {
+		t.Fatalf("bound check IDs wrong: %+v", result.Checks)
 	}
 }
 
@@ -311,7 +317,8 @@ func TestCIRerunEvaluateFailClosedContrasts(t *testing.T) {
 				`"name":"mystery-check","conclusion":"failure"`, 1)
 		}, nil, CIRerunRejected, "maps to no rerunnable root"},
 		{"root failed check missing", func(f *rerunFixtures) {
-			f.checks = strings.Replace(f.checks, `"name":"server-tests","conclusion":"failure"`, `"name":"ci-summary","conclusion":"failure"`, 1)
+			f.checks = strings.Replace(f.checks, `{"id":900002,"name":"server-tests","conclusion":"failure","check_suite":{"id":777}}`,
+				`{"id":900003,"name":"ci-summary","conclusion":"failure","check_suite":{"id":777}}`, 1)
 		}, nil, CIRerunUnknown, "not positively associated"},
 		{"root timed-out check is still failing evidence", func(f *rerunFixtures) {
 			f.checks = strings.Replace(f.checks, `"name":"server-tests","conclusion":"failure"`,
@@ -490,6 +497,15 @@ func TestCIRerunEvaluateJobsEvidenceIntegrity(t *testing.T) {
 			t.Fatalf("want evidence cap error, got %v", err)
 		}
 	})
+	t.Run("mismatched check-run ID fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.checks = strings.Replace(f.checks, `{"id":900002,"name":"server-tests"`, `{"id":999999,"name":"server-tests"`, 1)
+		})
+		_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err == nil || !strings.Contains(err.Error(), "does not match the job's bound ID") {
+			t.Fatalf("want binding mismatch error, got %v", err)
+		}
+	})
 	t.Run("check-runs truncation fails closed", func(t *testing.T) {
 		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
 			f.checks = strings.Replace(f.checks, `"total_count":3`, `"total_count":150`, 1)
@@ -499,6 +515,91 @@ func TestCIRerunEvaluateJobsEvidenceIntegrity(t *testing.T) {
 			t.Fatalf("want evidence cap error, got %v", err)
 		}
 	})
+}
+
+// TestCIRerunEvaluateGraphAuditRegression pins the yaml.Node audit: valid
+// YAML variants parse (block-list needs included) while anchors, aliases,
+// duplicate keys, unknown needs, display-name expressions, reusable workflow
+// invocations, non-scalar job IDs and invalid YAML fail closed.
+func TestCIRerunEvaluateGraphAuditRegression(t *testing.T) {
+	blockNeeds := `name: CI
+on: pull_request
+jobs:
+  server-tests:
+    steps: []
+  ci-summary:
+    needs:
+      - server-tests
+`
+	for _, tc := range []struct {
+		name, content, want string
+		wantDecision        CIRerunDecision
+	}{
+		{"block-list needs is supported", blockNeeds, "", CIRerunReplaySafe},
+		{"anchors are rejected", `name: CI
+jobs:
+  a: &base
+    steps: []
+  b: *base
+`, "yaml anchor", CIRerunUnknown},
+		{"bare anchor is rejected", `name: CI
+jobs:
+  a: &base
+    steps: []
+`, "yaml anchor", CIRerunUnknown},
+		{"duplicate job keys are rejected", `name: CI
+jobs:
+  a:
+    steps: []
+  a:
+    steps: []
+`, "duplicate key", CIRerunUnknown},
+		{"unknown needs are rejected", `name: CI
+jobs:
+  a:
+    steps: []
+  b:
+    needs: [ghost]
+`, "unknown job", CIRerunUnknown},
+		{"display-name expressions are rejected", `name: CI
+jobs:
+  a:
+    name: Deploy ${{ github.ref }}
+`, "display-name expressions", CIRerunUnknown},
+		{"reusable workflow invocations are rejected", `name: CI
+jobs:
+  a:
+    uses: ./.github/workflows/reusable.yml
+`, "reusable workflows", CIRerunRejected},
+		{"non-scalar job keys are rejected", `name: CI
+jobs:
+  ? [a, b]
+  : {}
+`, "unsupported mapping key", CIRerunUnknown},
+		{"non-string job keys are rejected", `name: CI
+jobs:
+  1:
+    steps: []
+`, "unsupported mapping key", CIRerunUnknown},
+		{"invalid YAML is rejected", "jobs: [::\n", "not valid YAML", CIRerunUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+				f.contents = rerunContentsJSON(tc.content)
+			})
+			result, err := client.CIRerunEvaluate(t.Context(),
+				rerunRepoWith(rerunPolicyForContent(t, tc.content)), rerunCandidate())
+			if err != nil {
+				t.Fatalf("evaluate: %v", err)
+			}
+			if result.Decision != tc.wantDecision {
+				t.Fatalf("want %v, got %v (%s)", tc.wantDecision, result.Decision, result.Detail)
+			}
+			if tc.want != "" && !strings.Contains(result.Detail, tc.want) {
+				t.Fatalf("detail %q misses %q", result.Detail, tc.want)
+			}
+		})
+	}
 }
 
 // TestCIRerunObserveUngated covers the pre-write readback and the
@@ -677,7 +778,9 @@ exit 0
 		{"client-closed 499 is uncertain", "gh: Client closed request (HTTP 499)\n", "1", CIRerunWriteUncertain, "HTTP 499"},
 		{"connection reset with no status is uncertain", "gh: Post \"https://api.github.com/repos/testorg/project/actions/jobs/151876383478/rerun\": connection reset by peer\n", "1", CIRerunWriteUncertain, "connection reset"},
 		{"unexpected EOF is uncertain", "gh: unexpected EOF\n", "1", CIRerunWriteUncertain, "EOF"},
-		{"untyped permanent refusal stays refused", "gh: Unprocessable Entity (HTTP 422)\n", "1", CIRerunWriteRefused, "HTTP 422"},
+		{"rate limit 429 is bounded unknown", "gh: API rate limit exceeded (HTTP 429)\n", "1", CIRerunWriteUncertain, "HTTP 429"},
+		{"request timeout 408 is bounded unknown", "gh: Request timeout (HTTP 408)\n", "1", CIRerunWriteUncertain, "HTTP 408"},
+		{"generic unsupported 4xx is bounded unknown", "gh: Unprocessable Entity (HTTP 422)\n", "1", CIRerunWriteUncertain, "HTTP 422"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
