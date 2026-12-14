@@ -64,6 +64,7 @@ func (s *Service) Run(ctx context.Context, o WorkerOptions) {
 	defer ticker.Stop()
 	for {
 		s.runDue(ctx, o)
+		s.runSpec(ctx, o)
 		select {
 		case <-ctx.Done():
 			return
@@ -113,15 +114,29 @@ func (s *Service) mutate(ctx context.Context, expected store.IntakeRow, update f
 		if err != nil {
 			return err
 		}
-		if row.NextAt != expected.NextAt || !bytes.Equal(row.Data, expected.Data) {
+		if row.NextAt != expected.NextAt || (!bytes.Equal(row.Data, expected.Data) && !onlyBufferedInputsChanged(expected, row)) {
 			return store.ErrConflict
 		}
 		r, err := unpack(row)
 		if err != nil {
 			return err
 		}
+		wasLinked := r.IssueKey != ""
 		if err := update(&row, &r); err != nil {
 			return err
+		}
+		if r.SpecEnabled && !r.Writing && r.Status != statusWriteUnknown {
+			if err := r.settleSupplements(&row); err != nil {
+				return err
+			}
+			if !wasLinked && r.IssueKey != "" {
+				r.SpecRevision = max(1, r.SpecRevision)
+				if err := tx.BindSpec(r.IssueKey, r.ID, r.SpecRevision, r.CreateOnly); err != nil {
+					return err
+				}
+				r.SpecStatus = store.SpecPending
+				r.SpecSummary = "已关联 Issue，等待准入和依赖核对，尚未启动实施。"
+			}
 		}
 		if err := pack(&row, r); err != nil {
 			return err

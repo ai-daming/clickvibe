@@ -24,6 +24,9 @@ var chatActions = map[string]string{
 }
 
 func viewActions(r record) []string {
+	if r.Status == statusCompleted && r.SpecStatus == store.SpecQuestion && r.IssueEdit != nil && r.IssueEdit.Authorization == "" {
+		return []string{"approve_issue_edit"}
+	}
 	if r.Writing {
 		return nil
 	}
@@ -193,6 +196,10 @@ func applyDecision(r *record, row *store.IntakeRow, in Input, bearer bool) error
 	}
 	switch in.Kind {
 	case "confirm":
+		if in.CreateOnly && !r.SpecEnabled {
+			return ErrInvalid
+		}
+		r.CreateOnly = r.CreateOnly || in.CreateOnly
 		if r.Status != statusAwaitingConfirmation || (bearer && !r.followsDelivery(in)) ||
 			!confirmsCurrentPrompt(r, in) {
 			return store.ErrConflict

@@ -117,7 +117,21 @@ func (s *Service) Add(ctx context.Context, owner, id string, in Input) (Session,
 		if len(r.Seen) >= 512 {
 			return ErrInvalid
 		}
-		if err := applyInput(&r, &row, in, owner == ""); err != nil {
+		if r.SpecEnabled && in.Kind == "message" && (r.Writing || r.Status == statusWriteUnknown) && r.WritePhase == writeIssue {
+			if err := r.bufferSupplement(in, d, owner); err != nil {
+				return err
+			}
+			if err := pack(&row, r); err != nil {
+				return err
+			}
+			session = r.snapshot().Session
+			return tx.SaveIntake(row)
+		}
+		if r.SpecEnabled && r.IssueKey != "" && (in.Kind == "message" || in.Kind == "approve_issue_edit") {
+			if err := routeSupplement(ctx, tx, &r, in, owner); err != nil {
+				return err
+			}
+		} else if err := applyInput(&r, &row, in, owner == ""); err != nil {
 			return err
 		}
 		r.Seen[in.ID] = d

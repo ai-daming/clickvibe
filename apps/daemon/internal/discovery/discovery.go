@@ -147,6 +147,10 @@ func ParseDependencies(repo string, body string, native []string) []string {
 // then always exclude, honoring clickvibe:ignored as a case-insensitive
 // alias of clickvibe:ignore so either canonical spelling blocks admission.
 func admits(repo config.Repo, is Issue) bool {
+	return Admits(repo, is)
+}
+
+func Admits(repo config.Repo, is Issue) bool {
 	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
 		return false
 	}

@@ -142,6 +142,35 @@ func (db *Store) ReleaseSpec(ctx context.Context, job SpecJob) error {
 	})
 }
 
+func (tx *Tx) ResumeManualSpec(task Task, text, channel string) (bool, error) {
+	job, err := tx.TaskSpec(task.IssueKey)
+	if errors.Is(err, ErrNotFound) || job.Status == SpecAdmitted {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if job.IntakeID != "" || (job.Status != SpecQuestion && job.Status != SpecBlocked && job.Status != SpecSatisfied) {
+		return false, ErrConflict
+	}
+	attention, err := tx.OpenAttention(task.ID)
+	if err != nil {
+		return false, err
+	}
+	if err = tx.ResolveAttention(attention, channel, text); err != nil {
+		return false, err
+	}
+	result, err := tx.Exec(`UPDATE task_specs SET status='pending',input_revision=input_revision+1,generation=generation+1 WHERE issue_key=? AND generation=?`, task.IssueKey, job.Generation)
+	if err != nil {
+		return false, err
+	}
+	if err = requireOne(result); err != nil {
+		return false, err
+	}
+	task.State, task.ResumeState = Queued, ""
+	return true, tx.SaveTask(&task)
+}
+
 const specEligible = ` FROM tasks JOIN task_specs USING(issue_key) JOIN discovery_cursors USING(repo)
 	WHERE task_specs.status='pending' AND tasks.state='queued' AND discovery_cursors.enabled=1
 	AND NOT EXISTS(SELECT 1 FROM deferred_issues WHERE deferred_issues.issue_key=tasks.issue_key)`

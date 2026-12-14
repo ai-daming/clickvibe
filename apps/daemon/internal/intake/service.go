@@ -33,7 +33,8 @@ const (
 
 // inputKinds are the recognized inbound input kinds.
 var inputKinds = map[string]bool{
-	"message": true, "confirm": true, "pause": true, "cancel": true,
+	"approve_issue_edit": true,
+	"message":            true, "confirm": true, "pause": true, "cancel": true,
 	"resume": true, "reuse": true, "new": true, "delivered": true, "bound": true,
 	"binding_conflict": true,
 }
@@ -253,10 +254,15 @@ func (s *Service) Start(ctx context.Context, owner, key string, req Create) (Ses
 				Origin:   &origin,
 				Messages: []Message{inputMessage(input)},
 			},
-			Seen:    map[string]string{input.ID: inDigest},
-			Branch:  repo.BaseBranch,
-			Pending: pendingDiscussion,
+			Seen:        map[string]string{input.ID: inDigest},
+			Branch:      repo.BaseBranch,
+			SpecEnabled: repo.RequireSpec,
+			Pending:     pendingDiscussion,
 		}
+		if input.CreateOnly && !repo.RequireSpec {
+			return ErrInvalid
+		}
+		r.CreateOnly = input.CreateOnly
 		branch, selected, malformed := intakeagent.ParseTargetBranch(input.Text)
 		if malformed {
 			return ErrInvalid
@@ -304,7 +310,7 @@ func (s *Service) Get(ctx context.Context, owner, id string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	return r.snapshot().Session, nil
+	return s.specView(ctx, r)
 }
 
 // isTerminal reports whether a status ends a session lifecycle.
@@ -330,7 +336,11 @@ func (s *Service) List(ctx context.Context, owner, connector, conversation strin
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r.snapshot().Session)
+		session, err := s.specView(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, session)
 	}
 	return out, nil
 }

@@ -1,0 +1,171 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/codehost"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/intakeagent"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+type pilotHost struct {
+	createGitHub
+	current     issue.Issue
+	changes     int
+	loseReceipt bool
+}
+
+func (host *pilotHost) GetIssue(context.Context, config.Repo, string) (issue.Issue, error) {
+	return host.current, nil
+}
+func (host *pilotHost) Comments(context.Context, config.Repo, int) ([]codehost.Comment, error) {
+	return []codehost.Comment{{ID: 13, Author: "requester", Body: "important exception"}}, nil
+}
+func (host *pilotHost) GetBranchSHA(context.Context, config.Repo, string) (string, bool, error) {
+	return strings.Repeat("a", 40), true, nil
+}
+func (host *pilotHost) UpdateIssueBody(_ context.Context, _ config.Repo, _ int, body string) error {
+	host.changes++
+	host.current.Body = body
+	if host.loseReceipt {
+		return errors.New("lost acknowledgement")
+	}
+	return nil
+}
+
+type pilotAgent struct {
+	createAgent
+	requests []intakeagent.SpecRequest
+	analyze  func(intakeagent.SpecRequest) intakeagent.SpecResult
+}
+
+func (agent *pilotAgent) AnalyzeSpec(_ context.Context, request intakeagent.SpecRequest) (intakeagent.SpecResult, error) {
+	agent.requests = append(agent.requests, request)
+	result := agent.analyze(request)
+	result.BaseSHA = request.BaseSHA
+	result.InputVersion = request.InputVersion
+	return result, nil
+}
+
+func pilotFixture(t *testing.T) (*Service, Session, *pilotHost, *pilotAgent) {
+	t.Helper()
+	db, _ := openIntakeStore(t)
+	service := New(db, func(ctx context.Context, name string) (config.Repo, error) {
+		repo, err := testResolve(ctx, name)
+		repo.RequireSpec = true
+		return repo, err
+	})
+	session := startDirectCreate(t, service, "room/root")
+	host := &pilotHost{current: issue.Issue{Repo: session.Repo, Number: 42, Title: "Issue", Body: strings.Repeat("正文", 700) + "\n## Acceptance Criteria\n- [ ] before", State: "open"}}
+	agent := &pilotAgent{analyze: func(intakeagent.SpecRequest) intakeagent.SpecResult {
+		return intakeagent.SpecResult{Status: "ready", Summary: "核对完成", Specification: "verify both entries"}
+	}}
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(t.Context(), session.Repo, now); err != nil {
+		t.Fatal(err)
+	}
+	host.postErr = func(int) error {
+		if err := db.CommitDiscovery(t.Context(), session.Repo, now, []store.Task{{Repo: session.Repo, Title: "Issue", IssueNumber: 42, IssueKey: session.Repo + "#42", State: store.Queued, CreatedAt: now, SpecInput: &store.DiscoverySpec{Body: host.postBodies[0]}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := db.Claim(t.Context(), 1, []string{session.Repo}); ok || err != nil {
+			t.Fatalf("early dispatch %v %v", ok, err)
+		}
+		return nil
+	}
+	return service, session, host, agent
+}
+
+func TestSpecPilotCreateAndConcurrentSupplement(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	ctx := t.Context()
+	scan := host.postErr
+	supplement := Input{ID: "supplement", Kind: "message", Actor: "requester", Text: "保留右边的内容", ParentMessageID: "original"}
+	host.postErr = func(attempt int) error {
+		if err := scan(attempt); err != nil {
+			return err
+		}
+		if _, err := service.Add(ctx, "", session.ID, supplement); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runDue(ctx, options)
+	if _, err := service.Add(ctx, "", session.ID, supplement); err != nil {
+		t.Fatal(err)
+	}
+	agent.analyze = func(req intakeagent.SpecRequest) intakeagent.SpecResult {
+		if !strings.Contains(req.IssueBody, "before") || len(req.Comments) != 1 || len(req.Request.Turns) < 2 {
+			t.Fatalf("missing original evidence: %+v", req)
+		}
+		if len(agent.requests) == 1 {
+			if _, err := service.Add(ctx, "", session.ID, Input{ID: "correction", Kind: "message", Actor: "requester", Text: "是左边"}); err != nil {
+				t.Fatal(err)
+			}
+			return intakeagent.SpecResult{Status: "ready", Specification: "obsolete"}
+		}
+		return intakeagent.SpecResult{Status: "ready", Specification: "corrected", Summary: "按更正核验"}
+	}
+	service.runSpec(ctx, options)
+	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); ok || err != nil {
+		t.Fatalf("stale dispatch %v %v", ok, err)
+	}
+	service.runSpec(ctx, options)
+	got, err := service.Get(ctx, "", session.ID)
+	if err != nil || got.SpecStatus != "ready" || got.SpecSummary != "按更正核验" || host.posts != 1 || len(agent.requests) != 2 {
+		t.Fatalf("result=%+v posts=%d analyses=%d err=%v", got, host.posts, len(agent.requests), err)
+	}
+	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); !ok || err != nil {
+		t.Fatalf("missing admission %v %v", ok, err)
+	}
+}
+
+func TestSpecPilotChangeNeedsAuthorizedReadback(t *testing.T) {
+	service, session, host, agent := pilotFixture(t)
+	ctx := t.Context()
+	options := WorkerOptions{GitHub: host, Agent: agent}
+	service.runDue(ctx, options)
+	agent.analyze = func(req intakeagent.SpecRequest) intakeagent.SpecResult {
+		if strings.Contains(req.IssueBody, "after") {
+			return intakeagent.SpecResult{Status: "ready", Specification: "changed acceptance"}
+		}
+		return intakeagent.SpecResult{Status: "question", Question: "是否更新验收？", ChangeProposal: &intakeagent.SpecChangeProposal{Before: "- [ ] before", After: "- [ ] after", Reason: "需求发生变化"}}
+	}
+	service.runSpec(ctx, options)
+	got, err := service.Get(ctx, "", session.ID)
+	if err != nil || got.SpecStatus != "question" || host.changes != 0 || !strings.Contains(got.SpecQuestion, "before") {
+		t.Fatalf("no actionable diff: %+v %v", got, err)
+	}
+	approval := Input{Actor: "other", Kind: "approve_issue_edit", ID: "approval", Revision: got.Revision, DeliveryID: got.DeliveryID, SentAt: nowMilli() + 1}
+	if _, err := service.Add(ctx, "", session.ID, approval); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("foreign authorization: %v", err)
+	}
+	approval.Actor = "requester"
+	if _, err := service.Add(ctx, "", session.ID, approval); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("undelivered authorization: %v", err)
+	}
+	if _, err := service.Add(ctx, "", session.ID, Input{ID: "receipt", Kind: "delivered", Actor: "requester", DeliveryID: got.DeliveryID, SentAt: nowMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	approval.SentAt = nowMilli() + 2
+	if _, err := service.Add(ctx, "", session.ID, approval); err != nil {
+		t.Fatal(err)
+	}
+	host.current.Body = "preserve third-party edit\n" + host.current.Body
+	host.loseReceipt = true
+	service.runSpec(ctx, options)
+	service.runSpec(ctx, options)
+	if host.changes != 1 || !strings.Contains(host.current.Body, "preserve third-party edit") || !strings.Contains(host.current.Body, "- [ ] after") {
+		t.Fatalf("changes=%d body=%v", host.changes, host.current.Body)
+	}
+	if _, ok, err := service.DB.Claim(ctx, 1, []string{session.Repo}); !ok || err != nil {
+		t.Fatalf("missing readback admission %v %v", ok, err)
+	}
+}

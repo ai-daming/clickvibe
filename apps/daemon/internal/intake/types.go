@@ -38,6 +38,8 @@ type Attachment struct {
 
 // Input is an inbound message from a connector.
 type Input struct {
+	CreateOnly bool `json:"create_only,omitempty"`
+
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
 	Actor      string `json:"actor"`
@@ -95,6 +97,11 @@ type Run struct {
 
 // Session is the public view of an intake conversation.
 type Session struct {
+	SpecStatus   string `json:"spec_status,omitempty"`
+	SpecSummary  string `json:"spec_summary,omitempty"`
+	SpecQuestion string `json:"spec_question,omitempty"`
+	CreateOnly   bool   `json:"create_only,omitempty"`
+
 	ID          string    `json:"id"`
 	Repo        string    `json:"repo"`
 	Status      string    `json:"status"`
@@ -127,7 +134,10 @@ func New(db *store.Store, resolve func(context.Context, string) (config.Repo, er
 
 // record is the private, persisted form of a session with bookkeeping state.
 type record struct {
-	Session `json:",inline"`
+	Session     `json:",inline"`
+	SpecEnabled bool            `json:"spec_enabled,omitempty"`
+	Buffered    []bufferedInput `json:"buffered_inputs,omitempty"`
+	IssueEdit   *issueEdit      `json:"issue_edit,omitempty"`
 
 	Seen        map[string]string `json:"seen"`
 	DeliveredAt int64             `json:"delivered_at"`
