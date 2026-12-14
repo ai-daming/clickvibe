@@ -210,9 +210,9 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 	backoff := func(n int) time.Duration {
 		attempts = n
 		if n == 1 {
-			// Well beyond any scheduling delay under load: the immediate
-			// unrelated claim below must run while the park is still undue.
-			return 500 * time.Millisecond
+			// Far beyond the test horizon: the due gate below is exercised
+			// deterministically through RetryExternalWait, not by sleeping.
+			return time.Hour
 		}
 		return time.Minute
 	}
@@ -235,15 +235,19 @@ func TestFinishTaskWaitReclaimCapacityReclaim(t *testing.T) {
 		t.Fatalf("parked wait blocked the unrelated claim: %t %+v %v", ok, other, err)
 	}
 
-	// The parked task is not claimable before its due instant.
-	if due, ok, err := db.Claim(ctx, 1, []string{first.Repo}); err != nil || ok {
-		t.Fatalf("not-yet-due wait claimed: %+v %t %v", due, ok, err)
+	// The parked task is not claimable even with free capacity: the due
+	// gate, not slot exhaustion, is what holds it back.
+	if due, ok, err := db.Claim(ctx, 2, []string{first.Repo}); err != nil || ok {
+		t.Fatalf("not-yet-due wait claimed with free capacity: %+v %t %v", due, ok, err)
 	}
 
-	// After the due instant the same task returns through admission into the
-	// pinned phase, the overlay consumed, the episode kept. The unrelated
-	// claim still holds its slot, so the capacity covers both.
-	time.Sleep(600 * time.Millisecond)
+	// Retry-now advances the due instant deterministically; the same task
+	// then returns through admission into the pinned phase, the overlay
+	// consumed, the episode kept. The unrelated claim still holds its slot,
+	// so the capacity covers both.
+	if _, err := db.RetryExternalWait(ctx, first.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("retry external wait: %v", err)
+	}
 	reclaimed, ok, err := db.Claim(ctx, 2, []string{first.Repo})
 	if err != nil || !ok {
 		t.Fatalf("due wait not claimable: %t %v", ok, err)
