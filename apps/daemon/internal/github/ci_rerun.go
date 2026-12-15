@@ -8,8 +8,11 @@
 //
 // Trust model: nothing candidate-authored is trusted. Workflow identity is a
 // content pin (sha256 over the file at the candidate HEAD) from the trusted
-// operator policy — only for pull_request events, where the merge ref carries
-// the candidate's file version; step identities, marker phrases and the
+// operator policy — only for pull_request events, and only when the pinned
+// content is additionally proven identical at the base branch tip and the
+// base branch's workflow file is proven unchanged since the run was created:
+// the run actually executed the merge-ref version, not the candidate HEAD's;
+// step identities, marker phrases and the
 // replay-safety attestation come only from that policy; free-form log text
 // never arms a write — only an exact pinned runner-timeout marker on a line
 // attributed to the root job's exact failed step corroborates the deadline;
@@ -150,6 +153,15 @@ type rerunRESTRun struct {
 	Event        string `json:"event"`
 	Path         string `json:"path"`
 	CheckSuiteID int64  `json:"check_suite_id"`
+	// CreatedAt dates the run: the executed pull_request workflow bytes come
+	// from the merge ref at this instant, so the base branch's workflow file
+	// must be provably unchanged since then for the pin to apply.
+	CreatedAt *time.Time `json:"created_at"`
+	// HeadRepository ties the run to the candidate repository: a fork's
+	// pull_request run must never be attributed to the candidate.
+	HeadRepository *struct {
+		FullName string `json:"full_name"`
+	} `json:"head_repository"`
 }
 
 type rerunStep struct {
@@ -275,7 +287,7 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 	if err != nil {
 		return CIRerunResult{}, err
 	}
-	if mismatch := rerunVerifyRunIdentity(run, runs[0], cand); mismatch != "" {
+	if mismatch := rerunVerifyRunIdentity(run, runs[0], cand, repo.Repo); mismatch != "" {
 		return CIRerunResult{Decision: CIRerunUnknown, Detail: mismatch}, nil
 	}
 	if run.Event != rerunEligibleEvent {
@@ -283,10 +295,30 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 			Detail: fmt.Sprintf("run event %q is not %s: the workflow version the run executed cannot be verified from the candidate", SummarizeDiagnostic(run.Event), rerunEligibleEvent)}, nil
 	}
 
+	// 3b. The head commit must be associated with exactly the candidate PR.
+	// The run and check-suite objects carry no reliable PR number (verified
+	// read-only against the production repository: pull_requests is empty
+	// and display_title carries none), so a same-head commit opened against
+	// several PRs is ambiguous evidence.
+	if err := c.rerunTieRunToPR(ctx, repo, cand); err != nil {
+		return CIRerunResult{}, err
+	}
+
 	// 4. The pinned workflow content identity at the candidate HEAD, kept as
 	// the audited workflow graph for the dependency-closure audit.
 	content, err := c.rerunPinnedWorkflowContent(ctx, repo, cand, run.Path, policy)
 	if err != nil {
+		return CIRerunResult{Decision: CIRerunUnknown, Detail: err.Error()}, nil
+	}
+
+	// 4b. The executed workflow bytes: a pull_request run executes the file
+	// from the merge ref, not the candidate HEAD, so the pin at the HEAD
+	// alone proves nothing about what actually ran. The bytes are provable
+	// only when the pinned content is identical at the candidate HEAD and at
+	// the base branch tip, and no commit on the base branch touched the
+	// workflow path after the run was created: the merge of two identical
+	// versions is that version. Anything else fails closed.
+	if err := c.rerunExecutedWorkflowEvidence(ctx, repo, cand, run.Path, run.CreatedAt, policy); err != nil {
 		return CIRerunResult{Decision: CIRerunUnknown, Detail: err.Error()}, nil
 	}
 
@@ -324,7 +356,7 @@ func (c *Client) CIRerunEvaluate(ctx context.Context, repo config.Repo, cand CIR
 // rerunVerifyRunIdentity re-checks the audited run object against the list
 // entry and the candidate. It verifies the repository-scoped identity: exact
 // head SHA, branch, workflow path, positive attempt and completed failure.
-func rerunVerifyRunIdentity(run, listed rerunRESTRun, cand CIRerunCandidate) string {
+func rerunVerifyRunIdentity(run, listed rerunRESTRun, cand CIRerunCandidate, repoFullName string) string {
 	if run.ID != listed.ID || !strings.EqualFold(run.HeadSHA, cand.Head) {
 		return "audited run no longer belongs to the candidate"
 	}
@@ -333,6 +365,13 @@ func rerunVerifyRunIdentity(run, listed rerunRESTRun, cand CIRerunCandidate) str
 	}
 	if run.Path != listed.Path || run.Status != "completed" || run.Conclusion != listed.Conclusion {
 		return "the failed run changed between the list and detail reads"
+	}
+	if run.HeadRepository == nil || !strings.EqualFold(run.HeadRepository.FullName, repoFullName) {
+		name := ""
+		if run.HeadRepository != nil {
+			name = SummarizeDiagnostic(run.HeadRepository.FullName)
+		}
+		return fmt.Sprintf("audited run head repository %q is not %s: fork run provenance cannot serve the candidate", name, repoFullName)
 	}
 	if run.RunAttempt < 1 {
 		return "audited run carries no valid attempt number"
@@ -426,6 +465,12 @@ func (c *Client) rerunRunDetail(ctx context.Context, repo config.Repo, runID int
 // candidate HEAD, requires its sha256 to equal the operator pin for that
 // path, and returns the audited bytes for the graph audit.
 func (c *Client) rerunPinnedWorkflowContent(ctx context.Context, repo config.Repo, cand CIRerunCandidate, path string, policy *config.CIRerunPolicy) (string, error) {
+	return c.rerunPinnedContentAt(ctx, repo, path, cand.Head, policy)
+}
+
+// rerunPinnedContentAt reads the workflow file at one ref and requires its
+// sha256 to equal the operator pin for that path.
+func (c *Client) rerunPinnedContentAt(ctx context.Context, repo config.Repo, path, ref string, policy *config.CIRerunPolicy) (string, error) {
 	if path == "" {
 		return "", errors.New("failed run carries no workflow path")
 	}
@@ -434,7 +479,7 @@ func (c *Client) rerunPinnedWorkflowContent(ctx context.Context, repo config.Rep
 		return "", fmt.Errorf("workflow %s is not pinned by the ci_rerun policy", path)
 	}
 	out, err := c.apiGET(ctx, repo,
-		fmt.Sprintf("repos/%s/contents/%s?ref=%s", repo.Repo, path, cand.Head))
+		fmt.Sprintf("repos/%s/contents/%s?ref=%s", repo.Repo, path, ref))
 	if err != nil {
 		return "", fmt.Errorf("read pinned workflow %s: %w", path, err)
 	}
@@ -460,6 +505,87 @@ func (c *Client) rerunPinnedWorkflowContent(ctx context.Context, repo config.Rep
 		return "", fmt.Errorf("workflow %s content does not match the pinned identity", path)
 	}
 	return string(raw), nil
+}
+
+// rerunCommitPull is one pull request the documented commit→pulls endpoint
+// associates with a commit SHA. In practice (verified read-only against the
+// production repository) workflow-run and check-suite objects carry an empty
+// pull_requests array, so this is the only documented run-side metadata that
+// ties a head SHA to its exact pull request.
+type rerunCommitPull struct {
+	Number int64 `json:"number"`
+}
+
+// rerunCommits is the commit-list payload used to prove the base branch's
+// workflow file did not change after the audited run was created.
+type rerunCommits struct {
+	TotalCount int `json:"total_count"`
+	Commits    []struct {
+		SHA string `json:"sha"`
+	} `json:"commits"`
+}
+
+// rerunTieRunToPR requires the candidate head commit to be associated with
+// exactly the candidate pull request, using the documented
+// repos/{repo}/commits/{sha}/pulls endpoint. Zero or several associated PRs
+// (the same head commit opened against different bases) is ambiguous
+// identity: the audited run's merge ref — and therefore its executed bytes —
+// cannot be attributed, and a genuine mismatch is typed as such.
+func (c *Client) rerunTieRunToPR(ctx context.Context, repo config.Repo, cand CIRerunCandidate) error {
+	out, err := c.apiGET(ctx, repo, fmt.Sprintf("repos/%s/commits/%s/pulls", repo.Repo, cand.Head))
+	if err != nil {
+		return fmt.Errorf("read pull requests associated with the candidate head: %w", err)
+	}
+	var pulls []rerunCommitPull
+	if err := json.Unmarshal(out, &pulls); err != nil {
+		return fmt.Errorf("decode pull requests associated with the candidate head: %s", SummarizeDiagnostic(err.Error()))
+	}
+	switch {
+	case len(pulls) == 0:
+		return &rerunMismatchError{detail: fmt.Sprintf("no pull request is associated with the candidate head %s", SummarizeDiagnostic(cand.Head))}
+	case len(pulls) > 1:
+		return &rerunMismatchError{detail: fmt.Sprintf("%d pull requests share the candidate head: the executed merge ref is ambiguous", len(pulls))}
+	}
+	if pulls[0].Number != int64(cand.PRNumber) {
+		return &rerunMismatchError{detail: fmt.Sprintf("candidate head is associated with PR #%d, not #%d", pulls[0].Number, cand.PRNumber)}
+	}
+	return nil
+}
+
+// rerunExecutedWorkflowEvidence closes the merge-ref gap: the executed
+// pull_request workflow bytes come from refs/pull/N/merge, not the candidate
+// HEAD. They are provably the pinned bytes only when the pinned content is
+// identical at the candidate HEAD and at the base branch tip (read here)
+// AND no commit on the base branch touched the workflow path after the run
+// was created. Any missing timestamp, divergent content or later base change
+// fails closed.
+func (c *Client) rerunExecutedWorkflowEvidence(ctx context.Context, repo config.Repo, cand CIRerunCandidate, path string, createdAt *time.Time, policy *config.CIRerunPolicy) error {
+	if createdAt == nil || createdAt.IsZero() {
+		return errors.New("audited run carries no creation timestamp: the executed merge-ref workflow version cannot be dated")
+	}
+	if repo.BaseBranch == "" {
+		return errors.New("candidate carries no base branch: the executed merge-ref workflow version cannot be audited")
+	}
+	if _, err := c.rerunPinnedContentAt(ctx, repo, path, repo.BaseBranch, policy); err != nil {
+		return fmt.Errorf("base-branch workflow identity: %w", err)
+	}
+	out, err := c.apiGET(ctx, repo,
+		fmt.Sprintf("repos/%s/commits?sha=%s&path=%s&since=%s&per_page=%d",
+			repo.Repo, repo.BaseBranch, path, createdAt.UTC().Format(time.RFC3339), maxCIRerunRuns))
+	if err != nil {
+		return fmt.Errorf("read base-branch history for %s: %w", path, err)
+	}
+	var payload rerunCommits
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return fmt.Errorf("decode base-branch history for %s: %s", path, SummarizeDiagnostic(err.Error()))
+	}
+	if payload.TotalCount > maxCIRerunRuns || payload.TotalCount > len(payload.Commits) {
+		return fmt.Errorf("base branch %s has more workflow-path commits than the evidence cap (%d listed of %d)", SummarizeDiagnostic(repo.BaseBranch), len(payload.Commits), payload.TotalCount)
+	}
+	if payload.TotalCount != 0 {
+		return fmt.Errorf("%d commit(s) touched %s on base after the run was created: the executed merge-ref workflow version is no longer provable", payload.TotalCount, SummarizeDiagnostic(path))
+	}
+	return nil
 }
 
 // rerunPinFor returns the operator pin digest for the workflow path, if any.
@@ -1245,15 +1371,26 @@ func (c *Client) CIRerunObserve(ctx context.Context, repo config.Repo, cand CIRe
 	}
 	// Exact latest-attempt evidence for runner gating; a name+suite alone
 	// cannot prove fresh status, so the exact job and positively ID-bound
-	// check identities are read here.
+	// check identities are read here. The original failed job must still be
+	// positively present in the latest attempt (reruns keep job IDs); its
+	// absence is missing evidence, never adoption.
 	var latestJobs []rerunJob
 	if jobs, err := c.rerunJobs(ctx, repo, run.ID, run.RunAttempt); err != nil {
 		obs.Status = CIRerunObserveUnknown
 		obs.Detail = "latest-attempt job evidence unavailable: " + err.Error()
 	} else {
 		latestJobs = jobs
+		rootPresent := false
 		for _, job := range jobs {
 			obs.Jobs = append(obs.Jobs, CIRerunJobIdentity{JobID: job.ID, Name: job.Name, Conclusion: job.Conclusion})
+			if job.ID == target.JobID {
+				rootPresent = true
+			}
+		}
+		if !rootPresent {
+			obs.Status = CIRerunObserveUnknown
+			obs.Detail = fmt.Sprintf("original failed job %d is absent from the latest attempt: evidence incomplete", target.JobID)
+			return obs, nil
 		}
 	}
 	if evidence, err := c.rerunCheckEvidenceFor(ctx, repo, cand.Head, latestJobs); err != nil {

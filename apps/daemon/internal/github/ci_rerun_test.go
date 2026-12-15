@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -88,8 +89,18 @@ func rerunRunsJSON(conclusion string) string {
 }
 
 func rerunRunJSON(attempt int, conclusion string) string {
-	return fmt.Sprintf(`{"id":%d,"run_attempt":%d,"status":"completed","conclusion":%q,"head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d}`,
-		rerunRunID, attempt, conclusion, rerunHead, rerunBranch, rerunSuite)
+	return fmt.Sprintf(`{"id":%d,"run_attempt":%d,"status":"completed","conclusion":%q,"head_sha":%q,"head_branch":%q,"event":"pull_request","path":".github/workflows/ci.yml","check_suite_id":%d,"created_at":"2026-12-14T17:49:00Z","head_repository":{"full_name":%q}}`,
+		rerunRunID, attempt, conclusion, rerunHead, rerunBranch, rerunSuite, rerunRepo)
+}
+
+// rerunPullsJSON lists the pull requests the commit→pulls endpoint
+// associates with the candidate head; the production shape is a bare array.
+func rerunPullsJSON(numbers ...int) string {
+	items := make([]string, 0, len(numbers))
+	for _, n := range numbers {
+		items = append(items, fmt.Sprintf(`{"number":%d}`, n))
+	}
+	return "[" + strings.Join(items, ",") + "]"
 }
 
 func rerunJobsJSON(rootStepConclusion, secondRootJob string) string {
@@ -165,18 +176,22 @@ func rerunLegacyStatusJSON() string {
 
 // rerunFixtures holds the evidence an isolated fake gh serves.
 type rerunFixtures struct {
-	pr, runs, runDetail, contents, jobs, checks, legacy, log string
+	pr, runs, runDetail, contents, baseContents, pulls, baseCommits, jobs, checks, legacy, log string
 }
 
 func rerunDefaultFixtures() rerunFixtures {
+	contents := ""
 	return rerunFixtures{
-		pr:        rerunPRJSON(),
-		runs:      rerunRunsJSON("failure"),
-		runDetail: rerunRunJSON(rerunAttempt, "failure"),
-		contents:  rerunContentsJSON(rerunWorkflowContent),
-		jobs:      rerunJobsJSON("failure", ""),
-		checks:    rerunChecksJSON(false),
-		legacy:    rerunLegacyStatusJSON(),
+		pr:           rerunPRJSON(),
+		runs:         rerunRunsJSON("failure"),
+		runDetail:    rerunRunJSON(rerunAttempt, "failure"),
+		contents:     rerunContentsJSON(rerunWorkflowContent),
+		baseContents: contents,
+		pulls:        rerunPullsJSON(636),
+		baseCommits:  `{"total_count":0,"commits":[]}`,
+		jobs:         rerunJobsJSON("failure", ""),
+		checks:       rerunChecksJSON(false),
+		legacy:       rerunLegacyStatusJSON(),
 		log: fmt.Sprintf(`printf '%%b\n' 'server-tests\tPrepare FFmpeg\t2026-12-14T18:00:38.0000000Z %s';`,
 			rerunMarker),
 	}
@@ -201,12 +216,16 @@ func rerunFixture(t *testing.T, f rerunFixtures) *Client {
       "repos/testorg/project/actions/runs/%d/attempts/"*"jobs?per_page=100") printf '%%s' '%s';;
       "repos/testorg/project/commits/%s/check-runs?per_page=100") printf '%%s' '%s';;
       "repos/testorg/project/commits/%s/status") printf '%%s' '%s';;
+      "repos/testorg/project/commits/%s/pulls") printf '%%s' '%s';;
+      "repos/testorg/project/contents/.github/workflows/ci.yml?ref="*) printf '%%s' '%s';;
+      "repos/testorg/project/commits?sha="*) printf '%%s' '%s';;
       *) exit 31;;
     esac;;
 esac
 `, rerunRunID, f.log, f.pr, rerunHead, rerunBranch, f.runs,
 		rerunRunID, f.runDetail, rerunHead, f.contents,
-		rerunRunID, f.jobs, rerunHead, f.checks, rerunHead, f.legacy))
+		rerunRunID, f.jobs, rerunHead, f.checks, rerunHead, f.legacy,
+		rerunHead, f.pulls, f.baseContents, f.baseCommits))
 	client := New(nil)
 	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
 	return client
@@ -217,6 +236,11 @@ func rerunDefaultFixture(t *testing.T, mutate func(*rerunFixtures)) *Client {
 	f := rerunDefaultFixtures()
 	if mutate != nil {
 		mutate(&f)
+	}
+	// The base tip serves the same pinned content unless a test explicitly
+	// drifts it away; empty means "same as the head content".
+	if f.baseContents == "" {
+		f.baseContents = f.contents
 	}
 	return rerunFixture(t, f)
 }
@@ -877,5 +901,111 @@ func TestCIRerunCandidateValidation(t *testing.T) {
 		if bad.Valid() {
 			t.Fatalf("invalid candidate accepted: %+v", bad)
 		}
+	}
+}
+
+// TestCIRerunEvaluateTiesRunToExactPR covers the same-head ambiguity closure:
+// the documented commit→pulls endpoint must associate the candidate head with
+// exactly the candidate PR; zero, several or a different PR fail closed as a
+// typed mismatch, never as adoption.
+func TestCIRerunEvaluateTiesRunToExactPR(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pulls string
+		want  string
+	}{
+		{"no PR is associated with the head", "[]", "no pull request is associated"},
+		{"several PRs share the head", rerunPullsJSON(636, 700), "ambiguous"},
+		{"the head belongs to another PR", rerunPullsJSON(700), "not #636"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := rerunDefaultFixture(t, func(f *rerunFixtures) { f.pulls = tc.pulls })
+			_, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+			var mismatch *rerunMismatchError
+			if !errors.As(err, &mismatch) {
+				t.Fatalf("want typed mismatch, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("mismatch %q misses %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestCIRerunEvaluateForkRunsFailClosed rejects a run whose head repository
+// is not the candidate repository: fork provenance cannot serve the
+// same-repo candidate identity.
+func TestCIRerunEvaluateForkRunsFailClosed(t *testing.T) {
+	client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+		f.runDetail = strings.Replace(rerunRunJSON(rerunAttempt, "failure"),
+			`"head_repository":{"full_name":"testorg/project"}`,
+			`"head_repository":{"full_name":"other/fork"}`, 1)
+	})
+	result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "fork run provenance") {
+		t.Fatalf("want unknown fork-provenance refusal, got %v (%s)", result.Decision, result.Detail)
+	}
+}
+
+// TestCIRerunEvaluateExecutedWorkflowBytes reproduces the merge-ref defect:
+// a pull_request run executes the workflow file from refs/pull/N/merge, so a
+// pin over the candidate HEAD alone proves nothing about the executed bytes.
+// Divergent base content, base history after the run and a missing run
+// timestamp must all fail closed.
+func TestCIRerunEvaluateExecutedWorkflowBytes(t *testing.T) {
+	t.Run("divergent base content fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.baseContents = rerunContentsJSON(rerunWorkflowContent + "\n# deployed variant\n")
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "base-branch workflow identity") {
+			t.Fatalf("want unknown base-identity refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("base commit touching the workflow after the run fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.baseCommits = `{"total_count":1,"commits":[{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}`
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "no longer provable") {
+			t.Fatalf("want unknown merge-ref refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+	t.Run("missing run timestamp fails closed", func(t *testing.T) {
+		client := rerunDefaultFixture(t, func(f *rerunFixtures) {
+			f.runDetail = strings.Replace(rerunRunJSON(rerunAttempt, "failure"), `"created_at":"2026-12-14T17:49:00Z",`, "", 1)
+		})
+		result, err := client.CIRerunEvaluate(t.Context(), rerunRepoWith(rerunPolicy(t)), rerunCandidate())
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if result.Decision != CIRerunUnknown || !strings.Contains(result.Detail, "creation timestamp") {
+			t.Fatalf("want unknown timestamp refusal, got %v (%s)", result.Decision, result.Detail)
+		}
+	})
+}
+
+// TestCIRerunObserveRequiresOriginalFailedJob covers the final-observe
+// closure: the exact original failed job must still be positively present in
+// the latest attempt; its absence is missing evidence, never adoption.
+func TestCIRerunObserveRequiresOriginalFailedJob(t *testing.T) {
+	target := CIRerunTarget{RunID: rerunRunID, Attempt: rerunAttempt, JobID: 999999, WorkflowPath: ".github/workflows/ci.yml"}
+	repo := config.Repo{Repo: rerunRepo, BaseBranch: rerunBaseBranch}
+	client := rerunDefaultFixture(t, nil)
+	obs, err := client.CIRerunObserve(t.Context(), repo, rerunCandidate(), target)
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if obs.Status != CIRerunObserveUnknown || !strings.Contains(obs.Detail, "original failed job 999999 is absent") {
+		t.Fatalf("want unknown absent-root refusal, got %v (%s)", obs.Status, obs.Detail)
 	}
 }
